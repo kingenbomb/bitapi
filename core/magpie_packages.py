@@ -3,7 +3,6 @@ import base64
 from dataclasses import dataclass
 import gzip
 import hashlib
-from http.client import HTTPException
 import io
 import json
 import os
@@ -14,50 +13,19 @@ import subprocess
 import tarfile
 import threading
 import time
-import urllib.error
-import urllib.request
 import zlib
 
 import config
+from core.magpie_download import (MIRROR, NPM, InstallProgress, PackageError,
+                                  SourceUnavailable as _SourceUnavailable, download as _download)
 
 REGISTRY = "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json"
-NPM = "https://registry.npmjs.org/"
 PACKAGE = re.compile(r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*")
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
 _RELEASE_LIMIT = 12 << 20
 _CATALOG_LOCK = threading.Lock()
 _cache = (0, [])
-
-
-class PackageError(ValueError):
-    pass
-
-
-class _SourceUnavailable(PackageError):
-    """连接中断或源站暂时不可用，可改查同一来源的另一份元数据。"""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, _fp, code, msg, headers, _newurl):
-        raise PackageError("插件源发生重定向，已停止下载")
-
-
-def _download(url, limit):
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "bit-api/plugin-market"})
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=15) as response:
-            data = response.read(limit + 1)
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        if exc.code == 404:
-            raise PackageError("未找到对应的 npm 包或版本，请核对包名或稍后再试") from None
-        error = _SourceUnavailable if exc.code in (502, 503, 504) else PackageError
-        raise error(f"插件源暂不可用（HTTP {exc.code}）") from None
-    except (OSError, HTTPException):
-        raise _SourceUnavailable("连接插件源失败，请检查服务端网络后重试") from None
-    if len(data) > limit:
-        raise PackageError("插件源返回的数据超过大小限制")
-    return data
+_last_archive = None
 
 
 def _document(url):
@@ -215,11 +183,29 @@ class Release:
     dependencies: tuple
     page: bool = False
 
-    def download(self):
-        data = _download(self.url, _RELEASE_LIMIT)
-        if "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode() != self.integrity:
-            raise PackageError("npm 包完整性校验失败，未安装")
-        return data
+    def download(self, progress=None):
+        global _last_archive
+        progress = progress or InstallProgress(self.package, self.version)
+        # Keep at most one verified npm tarball (up to 12 MiB). A retry after
+        # a failed Bun install can use it without downloading the same bytes.
+        cached = _last_archive
+        if cached and cached[0] > time.monotonic() and cached[1] == self:
+            progress.stage("cached")
+            return cached[2]
+        sources = [self.url]
+        if progress.mirror:
+            sources.insert(0, MIRROR + self.url.removeprefix(NPM))
+        for source in sources:
+            try:
+                data = _download(source, _RELEASE_LIMIT, progress)
+                progress.stage("verify")
+                if "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode() != self.integrity:
+                    raise PackageError("npm 包完整性校验失败，未安装")
+                _last_archive = (time.monotonic() + 600, self, data)
+                return data
+            except PackageError:
+                if source == self.url:
+                    raise
 
 
 def _dependency_specs(info):
@@ -291,28 +277,36 @@ def bun():
     return shutil.which("bun.exe" if os.name == "nt" else "bun")
 
 
-def _dependencies(root, dependencies):
-    if not dependencies:
-        return
-    tool = bun()
-    if not tool:
-        raise PackageError("此插件带运行依赖，请先在服务端安装 Bun")
-    # Never run bun in a package-controlled project. Only copy its production dependency list.
-    (root / "package.json").write_text(json.dumps({"private": True, "dependencies": dependencies}), "utf-8")
+def _bun_add(tool, root, release_info, archive, progress):
+    # Bun installs the exact tarball we measured and verified. Never run a package's
+    # install hooks or let its .npmrc configure the parent workspace.
+    work = root.parent / "installer"
+    work.mkdir()
+    (work / "package.json").write_text('{"private":true}', "utf-8")
+    (work / "plugin.tgz").write_bytes(archive)
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TMP", "TEMP") if k in os.environ}
-    env.update(HOME=str(root.parent), USERPROFILE=str(root.parent), BUN_INSTALL_CACHE_DIR=str(root.parent / ".cache"),
-               BUN_INSTALL_REGISTRY=NPM, BUN_INSTALL_GLOBAL_DIR=str(root.parent / ".global"))
+    env.update(HOME=str(work), USERPROFILE=str(work), BUN_INSTALL_CACHE_DIR=str(work / ".cache"),
+               BUN_INSTALL_GLOBAL_DIR=str(work / ".global"))
+    progress.stage("dependencies" if release_info.dependencies else "install")
     try:
-        subprocess.run([tool, "install", "--production", "--ignore-scripts", "--no-progress",
-                        "--backend=copyfile", "--linker=hoisted"], cwd=root, env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=90,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        subprocess.run([tool, "add", "--ignore-scripts", "--production", "--no-progress",
+                        "--backend=copyfile", "--linker=hoisted", "--registry=" + NPM, "./plugin.tgz"],
+                       cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, timeout=90, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
-        raise PackageError("Bun 安装运行依赖失败，请检查依赖版本与 npm 连接") from None
+        raise PackageError("Bun 安装失败，请检查运行依赖和 npm 连接") from None
+    modules = work / "node_modules"
+    installed = modules / release_info.package
+    if (not installed.is_dir() or installed.resolve() != installed or modules.resolve() != modules
+            or not installed.is_relative_to(work) or root.resolve() != root):
+        raise PackageError("Bun 未生成预期的插件目录")
+    installed.rename(root / "package")
+    modules.rename(root / "node_modules")
 
 
 def _extract(archive, root, prefix="package"):
     total = 0
+    manifest = None
     # Bound the whole expansion, including metadata and padding outside file bodies.
     with gzip.GzipFile(fileobj=io.BytesIO(archive)) as stream:
         unpacked = stream.read((48 << 20) + 1)
@@ -334,17 +328,29 @@ def _extract(archive, root, prefix="package"):
             total += member.size
             if total > 40 << 20:
                 raise PackageError("插件解压后体积超过 40 MiB")
+            if pieces[1:] == ["package.json"]:
+                if manifest is not None:
+                    raise PackageError("插件清单重复")
+                manifest = tar.extractfile(member).read()
+            if root is None:
+                continue
             target = root.joinpath("package", *pieces[1:])
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as output:
                 shutil.copyfileobj(tar.extractfile(member), output)
+    return manifest
 
 
-def prepare(release_info, root):
-    archive = release_info.download()
+def prepare(release_info, root, progress=None):
+    progress = progress or InstallProgress(release_info.package, release_info.version)
+    tool = bun()
+    if release_info.dependencies and not tool:
+        raise PackageError("此插件带运行依赖，请先在服务端安装 Bun")
+    archive = release_info.download(progress)
+    progress.stage("unpack")
     try:
-        _extract(archive, root, FINGERPRINT if release_info.page else "package")
-        manifest = json.loads((root / "package" / "package.json").read_text("utf-8"))
+        raw = _extract(archive, None if tool else root, FINGERPRINT if release_info.page else "package")
+        manifest = json.loads(raw or b"")
     except (OSError, tarfile.TarError, EOFError, UnicodeError, json.JSONDecodeError, RecursionError, zlib.error):
         raise PackageError("无法读取插件压缩包或 package.json") from None
     if (not isinstance(manifest, dict) or manifest.get("name") != release_info.package
@@ -354,4 +360,7 @@ def prepare(release_info, root):
         raise PackageError("插件依赖与预览不一致，请刷新后重新核对")
     if release_info.page and not _supported_page({**manifest, "dist": {"integrity": release_info.integrity}}):
         raise PackageError("页面插件清单与预览不一致")
-    _dependencies(root, dict(release_info.dependencies))
+    if tool:
+        _bun_add(tool, root, release_info, archive, progress)
+        if (root / "package" / "package.json").read_bytes() != raw:
+            raise PackageError("Bun 安装的插件清单与下载包不一致")

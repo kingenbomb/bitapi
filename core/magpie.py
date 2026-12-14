@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from uuid import uuid4
 
 from adapters.openai_compat import UpstreamError
@@ -16,6 +17,15 @@ from core.provider_host import ProviderHost
 _RUNNER = Path(__file__).with_name("magpie_worker.mjs")
 _MANIFEST = "magpie_packages"
 _INSTALLING = threading.Lock()
+_active = None
+_previewed = None
+
+
+def installation(db, user_id):
+    active = _active
+    if active and active[:2] == (db.path, user_id):
+        return active[2].snapshot()
+    return None
 
 
 def _store(db):
@@ -143,6 +153,7 @@ def mounted(db, existing, restart):
 
 
 def preview(db, package, version=None):
+    global _previewed
     packages.node()
     release = packages.release(package, version)
     prior = magpie_pages.record(db) if release.page else (db.get_setting(_MANIFEST) or {}).get(package, {})
@@ -150,6 +161,9 @@ def preview(db, package, version=None):
         raise PackageError("请先停用模型指纹检测，再重新安装")
     if release.dependencies and not packages.bun():
         raise PackageError("该插件有运行依赖，需要在服务端安装 Bun")
+    # Only reuse the exact immutable release the admin just reviewed. State checks
+    # below and digest verification against the downloaded bytes are never skipped.
+    _previewed = (time.monotonic() + 120, release, db.path)
     return {"package": package, "version": release.version, "integrity": release.integrity,
             "kind": "page" if release.page else "provider",
             "dependencies": [f"{name}@{spec}" for name, spec in release.dependencies],
@@ -201,15 +215,23 @@ def _publish(db, release, previous, providers, root):
         return [plugins.PROVIDERS[uid].describe(db) for uid in providers]
 
 
-def install(db, package, version, integrity, previous):
+def install(db, package, version, integrity, previous, *, user_id=None, mirror=False):
+    global _active
     if not _INSTALLING.acquire(blocking=False):
         raise PackageError("已有插件正在安装，请稍后再试")
     try:
+        progress = packages.InstallProgress(package, version, mirror)
+        _active = (db.path, user_id, progress)
         if package != packages.FINGERPRINT:
             with model_catalog.write_lock:
                 _check_previous(db, db.get_setting(_MANIFEST) or {}, package, previous)
         packages.node()
-        release = packages.release(package, version)
+        cached = _previewed
+        if (cached and cached[0] > time.monotonic() and cached[2] == db.path and cached[1].package == package
+                and cached[1].version == version and cached[1].integrity == integrity):
+            release = cached[1]
+        else:
+            release = packages.release(package, version)
         if integrity != release.integrity:
             raise PackageError("安装包与确认的校验值不一致，请重新核对")
         store = _store(db)
@@ -219,12 +241,16 @@ def install(db, package, version, integrity, previous):
         with tempfile.TemporaryDirectory(dir=store, prefix="install-") as temp:
             root = Path(temp) / "runtime"
             root.mkdir()
-            packages.prepare(release, root)
+            packages.prepare(release, root, progress)
             if release.page:
+                progress.stage("publish")
                 return [magpie_pages.publish(db, release, previous, root)]
+            progress.stage("inspect")
             providers = _metadata(package, _inspect(root))
+            progress.stage("publish")
             return _publish(db, release, previous, providers, root)
     except OSError as exc:
         raise PackageError("无法读取或保存插件，请检查插件目录权限和可用空间") from exc
     finally:
+        _active = None
         _INSTALLING.release()

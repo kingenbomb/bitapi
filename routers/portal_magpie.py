@@ -4,7 +4,7 @@ from typing import Literal
 from urllib.parse import quote
 
 import httpx
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
@@ -23,6 +23,13 @@ class Install(Preview):
     integrity: str = Field(min_length=95, max_length=95)
     previous: str | None = Field(default=None, max_length=95)
     trusted: StrictBool
+    mirror: StrictBool = False
+
+
+@router.get("/admin/plugins/magpie/progress")
+def install_progress(response: Response, user=Depends(require_admin)):
+    response.headers["Cache-Control"] = "no-store"
+    return {"progress": magpie.installation(portal_state.USER_DB, user["id"])}
 
 
 @router.get("/admin/plugins/magpie")
@@ -60,7 +67,8 @@ def install(req: Install, user=Depends(require_admin)):
     if not req.trusted:
         raise HTTPException(400, "请核对版本并确认信任该插件及其依赖")
     try:
-        items = magpie.install(portal_state.USER_DB, req.package, req.version, req.integrity, req.previous)
+        items = magpie.install(portal_state.USER_DB, req.package, req.version, req.integrity, req.previous,
+                               user_id=user["id"], mirror=req.mirror)
     except packages.PackageError as exc:
         raise HTTPException(409, str(exc)) from exc
     if req.package == packages.FINGERPRINT:

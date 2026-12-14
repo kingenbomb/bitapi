@@ -4531,13 +4531,87 @@
     return {package:parts[1],version:parts[2]};
   }
 
+  const installStage = {
+    resolve:"核对安装版本",connect:"正在连接下载源",download:"正在下载插件包",
+    verify:"正在核对安装包",cached:"使用已下载的安装包",unpack:"正在检查文件",install:"正在安装插件",
+    dependencies:"正在安装运行依赖",inspect:"正在检查兼容性",publish:"正在保存插件"
+  };
+  function transferSize(bytes) {
+    if (bytes<1024) return bytes+" B";
+    if (bytes<1048576) return (bytes/1024).toFixed(1)+" KiB";
+    return (bytes/1048576).toFixed(2)+" MiB";
+  }
+
+  const InstallProgress = {
+    props:["initial","resumed"],
+    emits:["finish"],
+    setup(props,{emit}) {
+      const data=ref(props.initial), offline=ref(false);
+      const percent=computed(()=>{
+        const {total,received}=data.value;
+        return total>0 ? Math.min(100,Math.floor(100*received/total)) : null;
+      });
+      const eta=computed(()=>{
+        const {stage,total,received,bytes_per_second:rate,idle}=data.value;
+        return stage==="download" && idle<3 && total>received && rate>0 ? Math.ceil((total-received)/rate) : 0;
+      });
+      let timer, stopped=false;
+      async function poll() {
+        try {
+          const {progress}=await api("GET","/admin/plugins/magpie/progress",undefined,{timeout:4500});
+          if (stopped) return;
+          offline.value=false;
+          if (progress && progress.package===props.initial.package && progress.version===props.initial.version) {
+            data.value=progress;
+          } else if (props.resumed) {
+            emit("finish");
+            return;
+          }
+        } catch { offline.value=true; }
+        if (!stopped) timer=setTimeout(poll,offline.value?1800:600);
+      }
+      Vue.onMounted(()=>{timer=setTimeout(poll,200);});
+      Vue.onUnmounted(()=>{stopped=true; clearTimeout(timer);});
+      return {data,percent,eta,offline,installStage,transferSize};
+    },
+    template:`
+<section class="plugin-transfer">
+  <div v-if="resumed" class="transfer-name">{{data.package}} · v{{data.version}}</div>
+  <div class="transfer-line">
+    <strong role="status">{{installStage[data.stage]}}</strong>
+    <b v-if="data.stage==='download' && percent!=null">{{percent}}%</b>
+    <small v-else>已用 {{data.elapsed||0}} 秒</small>
+  </div>
+  <progress aria-label="插件下载进度" v-if="data.stage==='download' && percent!=null" :value="data.received" :max="data.total"></progress>
+  <progress aria-label="安装中" v-else></progress>
+  <div class="transfer-line" v-if="data.stage==='download'">
+    <span>{{transferSize(data.received)}}<template v-if="data.total"> / {{transferSize(data.total)}}</template></span>
+    <span v-if="data.bytes_per_second">平均 {{transferSize(data.bytes_per_second)}}/s</span>
+    <span v-if="eta">约剩 {{eta}} 秒</span>
+  </div>
+  <div class="transfer-line" v-if="data.source">
+    <span>{{data.fallback?'镜像不可用，已切换至 npm 官方源':data.source==='npmmirror'?'国内镜像 · npmmirror':'npm 官方源'}}</span>
+    <span v-if="data.retries">已重试 {{data.retries}} 次</span>
+    <span v-if="data.stage==='download' && percent!=null">已用 {{data.elapsed}} 秒</span>
+  </div>
+  <span v-if="offline" class="transfer-wait">进度连接暂时中断，正在重连…</span>
+  <span v-else-if="data.stage==='download' && data.idle>=4" class="transfer-wait">已等待 {{data.idle}} 秒，正在接收下一段数据…</span>
+</section>`
+  };
+
   const MagpieMarket = {
-    components:{Ic:P.Ic,PluginLogo},
+    components:{Ic:P.Ic,PluginLogo,InstallProgress},
     props:["providers","initial","search"],
     emits:["back","installed","manage"],
     setup(props,{emit}) {
       const entries=ref([]), extensions=ref([]), q=ref(props.initial || props.search || ""), page=ref(1), loading=ref(false);
-      const problem=ref(""), runtime=ref(""), bun=ref(false), preview=ref(null), trusted=ref(false);
+      const problem=ref(""), runtime=ref(""), bun=ref(false), preview=ref(null);
+      const mirror=ref(false);
+      try { mirror.value=localStorage.getItem("bitapi.plugin.mirror")==="true"; } catch {}
+      function setMirror(value) {
+        mirror.value=value;
+        try { localStorage.setItem("bitapi.plugin.mirror",String(value)); } catch {}
+      }
       const checking=ref(""), saving=ref(false), failure=ref("");
       const installed=computed(()=>new Map(props.providers.filter(p=>p.package&&p.installed).map(p=>[p.package,p])));
       const input=computed(()=>parseNpmInput(q.value));
@@ -4605,24 +4679,24 @@
       const review=async (selected)=>{
         if (checking.value||saving.value||!selected||unsupported(selected)) return;
         const {package:name,version}=selected;
-        checking.value=name; trusted.value=false; failure.value="";
-        preview.value={package:name,version,providers:selected.providers,remote:selected.remote,icon:selected.icon};
+        checking.value=name; failure.value="";
+        preview.value={package:name,name:selected.name,version,providers:selected.providers,remote:selected.remote,icon:selected.icon};
         try {
           const info=await api("POST","/admin/plugins/magpie/preview",{package:name,version});
-          preview.value={...preview.value,...info};
+          preview.value={...preview.value,...info,stage:"resolve"};
         } catch(e) { failure.value=e.message; }
         finally { checking.value=""; }
       };
       const install=async ()=>{
-        if (saving.value || !trusted.value || !preview.value?.integrity) return;
+        if (saving.value || !preview.value?.integrity) return;
         saving.value=true; failure.value="";
         const {package:name,version,integrity,previous}=preview.value;
         try {
-          const result=await api("POST","/admin/plugins/magpie/install",{package:name,version,integrity,previous,trusted:true});
+          const result=await api("POST","/admin/plugins/magpie/install",{package:name,version,integrity,previous,trusted:true,mirror:mirror.value});
           msg.success(result.page?"已安装模型指纹检测，启用后可打开页面":"已安装 "+result.providers.length+" 个供应商，启用后可新建渠道");
           preview.value=null;
           emit("installed",result.page?[result.page]:result.providers);
-        } catch(e) {failure.value=e.message; }
+        } catch(e) { failure.value=e.message; }
         finally {saving.value=false;}
       };
       Vue.onMounted(()=>{
@@ -4635,7 +4709,7 @@
       });
       return {entries,q,filtered,rows,page,installed,refresh,loading,problem,runtime,bun,
         input,lookup,pending,lookupError,pluginKinds,unsupported,
-        preview,review,checking,saving,install,failure,trusted};
+        preview,review,checking,saving,install,failure,mirror,setMirror};
     },
     template:`
 <section class="magpie-market">
@@ -4678,32 +4752,39 @@
     <n-pagination v-if="filtered.length>10" v-model:page="page" :item-count="filtered.length" :page-size="10" :page-slot="5"/>
   </template>
 </section>
-<n-modal :show="!!preview" preset="card" title="核对插件" style="width:min(540px,94vw)"
+<n-modal :show="!!preview" preset="card" :title="saving?'正在安装插件':'安装插件'" style="width:min(500px,94vw)"
   :closable="!checking&&!saving" :close-on-esc="!checking&&!saving" :mask-closable="false" @update:show="v=>{if(!v)preview=null}">
   <div v-if="preview" class="magpie-review">
-    <div class="plugin-name"><PluginLogo :item="preview"/><b>{{preview.package}}</b></div>
+    <div class="plugin-name"><PluginLogo :item="preview"/>
+      <div><b>{{preview.name||preview.package}}</b>
+        <small><template v-if="preview.name&&preview.name!==preview.package">{{preview.package}} · </template><template v-if="preview.version">v{{preview.version}}</template></small>
+      </div>
+    </div>
     <span v-if="checking">正在核对 npm 发布信息…</span>
-    <template v-if="preview.integrity">
-      <div>npm 官方源 · {{preview.previous_version?'原版本 '+preview.previous_version+' → ':''}}v{{preview.version}}</div>
-      <details><summary>查看 SHA-512 和 {{preview.dependencies.length}} 个直接依赖</summary>
-        <code>{{preview.integrity}}</code><p v-if="preview.dependencies.length">{{preview.dependencies.join('、')}}</p></details>
-      <n-alert v-if="preview.kind==='page'" type="warning" :bordered="false">启用后将在服务器运行第三方页面服务。插件可联网，单独保存检测记录和手动添加的密钥。发起检测可能产生调用费用。</n-alert>
-      <n-alert v-else type="warning" :bordered="false">兼容检查会运行第三方代码。插件可以访问网络，使用时可读取该渠道的 Key 和请求内容。请核对发布者并仅安装可信插件。</n-alert>
-      <small v-if="preview.kind==='page'">安装后默认停用，不会自动导入平台渠道密钥。</small>
-      <small v-else>安装后默认停用。更新前请先停用同一包的全部供应商。安装失败将保留原有版本。</small>
-      <n-checkbox v-model:checked="trusted" :disabled="saving">我信任这个版本及其依赖，允许加载并检查</n-checkbox>
+    <InstallProgress v-else-if="saving" :initial="preview"/>
+    <template v-else-if="preview.integrity">
+      <div class="transfer-setting">
+        <label for="install-mirror">国内下载镜像</label>
+        <n-switch :value="mirror" @update:value="setMirror" aria-label="国内下载镜像" id="install-mirror"/>
+      </div>
+      <small v-if="mirror">优先使用 npmmirror，缺包或连接失败时自动切换至 npm 官方源。</small>
+      <details v-if="preview.dependencies.length"><summary>{{preview.dependencies.length}} 个运行依赖</summary><code>{{preview.dependencies.join('、')}}</code></details>
+      <n-alert :bordered="false" type="warning" v-if="preview.kind==='page'">启用后插件可联网，单独保存检测记录与手动添加的密钥。检测可能产生上游费用。</n-alert>
+      <n-alert :bordered="false" type="warning" v-else>兼容检查会运行第三方代码。插件可联网，使用时可读取渠道密钥和请求内容。</n-alert>
+      <small>仅安装你信任的插件。安装后默认停用。</small>
     </template>
     <n-alert v-if="failure" type="error" :bordered="false" role="alert">{{failure}}</n-alert>
   </div>
-  <template #footer><n-space justify="end">
-    <n-button :disabled="!!checking||saving" @click="preview=null">取消</n-button>
-    <n-button v-if="preview?.integrity" type="primary" :disabled="!trusted" :loading="saving" @click="install">{{saving?'安装并检查兼容性':'确认安装'}}</n-button>
+  <template #footer v-if="!saving"><n-space justify="end">
+    <n-button :disabled="!!checking" @click="preview=null">取消</n-button>
+    <n-button v-if="preview?.integrity" type="primary" @click="install">{{failure?'重试安装':'确认安装'}}</n-button>
+    <n-button v-else-if="failure" type="primary" @click="review(preview)">重新获取版本</n-button>
   </n-space></template>
 </n-modal>`
   };
 
   const PluginMarket = {
-    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket,PluginLogo,FingerprintPage},
+    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket,PluginLogo,FingerprintPage,InstallProgress},
     setup() {
       const catalog = {
         "shared-key":["共享 Key","key","共享资源","接收用户共享的 Key，为指定渠道设置余额奖励。"],
@@ -4712,7 +4793,7 @@
       const shared = ref(null), deployed = ref([]), providers = ref([]);
       const pages=ref([]), viewer=ref(false);
       const q = ref(""), scope = ref("all"), category = ref(null);
-      const market=ref(false), initialPackage=ref("");
+      const market=ref(false), initialPackage=ref(""), installation=ref(null);
       const selected = ref(""), show = ref(false), busy = ref(""), form = ref({});
       const contributions = ref([]), channels = ref([]), historyError = ref(""), reading = ref(false);
       let seq = 0;
@@ -4726,6 +4807,7 @@
       const sync = data => {
         providers.value = data.providers || [];
         pages.value = data.pages || [];
+        installation.value = data.installation || null;
         deployed.value = data.deployed.filter(p=>!["affiliate_fixed","affiliate_percent","affiliate_revshare"].includes(p.id));
         shared.value = data.shared;
         channels.value = (data.reward_channels || []).map(name=>({label:name,value:name}));
@@ -4903,7 +4985,7 @@
           onPositiveClick:()=>change(action,policy)});
       };
       return {...state,items,tabs,q,scope,category,categories,list,current,pane,show,busy,form,contributions,
-        historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,providers,pages,viewer,pageAction,openPage,showMagpie,installed,manage,
+        historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,installation,providers,pages,viewer,pageAction,openPage,showMagpie,installed,manage,
         channels,dirty,invalid,open,confirm,change,resetForm,absTime,providerAction,providerLink};
     },
     template:`
@@ -4911,11 +4993,12 @@
   <n-button v-if="market" secondary @click="market=false">返回我的插件</n-button>
   <template v-else>
     <n-button secondary :loading="loading" :disabled="!!busy" @click="reload">刷新状态</n-button>
-    <n-button type="primary" :disabled="!!busy||loading||!!error" @click="showMagpie()">安装插件</n-button>
+    <n-button type="primary" :disabled="!!busy||loading||!!error||!!installation" @click="showMagpie()">安装插件</n-button>
   </template>
 </AdminIntro>
 <MagpieMarket v-if="market" :initial="initialPackage" :search="q" :providers="[...providers,...pages]" @installed="installed" @manage="manage"/>
 <Load v-else :loading="loading" :error="error" :on-retry="reload">
+  <InstallProgress v-if="installation" :initial="installation" :resumed="true" @finish="installation=null; reload()"/>
   <div class="plugin-bar">
     <nav class="plugin-tabs" aria-label="插件列表">
       <button v-for="t in tabs" :key="t.key" type="button" :aria-pressed="scope===t.key" @click="scope=t.key">{{t.label}} <span>{{t.count}}</span></button>

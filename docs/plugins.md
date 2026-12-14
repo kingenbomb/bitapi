@@ -6,16 +6,18 @@
 
 管理员打开 `/portal#/admin?tab=plugins`。`GET /api/admin/plugins` 返回反代插件 `providers`、已安装的页面插件 `pages`、共享 Key `shared`、部署插件 `deployed` 和奖励候选 `reward_channels`。插件目录按需联网读取。部署事件插件只展示加载情况。
 
+管理员点「确认安装」后，弹窗显示当前步骤、已收字节、平均速度和用时。下载源提供总大小时还会显示百分比和预计剩余时间。刷新页面后可在商城继续查看自己的安装进度。国内下载镜像开关保存在当前浏览器，仅对插件主包生效。镜像未同步或内容不匹配时自动使用官方源。
+
 ## 模型指纹检测
 
-在「安装插件」粘贴 [npm 详情页](https://www.npmjs.com/package/magpie-fingerprint-lab) 或输入 `magpie-fingerprint-lab@0.1.4`。点击「查看并安装」，核对版本、权限与 SHA-512，确认信任后安装。默认停用。点击「启用插件 → 打开页面」，在「检测」中手动添加供应商和模型。首次比对前从「参考库」检查更新，准备参考数据。检测会从服务器向所选上游发起请求，可能产生上游费用。
+在「安装插件」粘贴 [npm 详情页](https://www.npmjs.com/package/magpie-fingerprint-lab) 或输入 `magpie-fingerprint-lab@0.1.4`。点击「查看并安装」，核对版本和权限后点「确认安装」。默认停用。点击「启用插件 → 打开页面」，在「检测」中手动添加供应商和模型。首次比对前从「参考库」检查更新，准备参考数据。检测会从服务器向所选上游发起请求，可能产生上游费用。
 
 仅适配上述版本，校验包内容后使用随包提供的检测 SDK。安装不导入站点密钥，默认关闭供应商同步和自动更新。管理员共用此插件的配置与记录。关闭页面后定时任务继续运行，停用插件会停止服务。卸载保留包目录、密钥、配置与检测记录。
 
 ## 对话供应商插件
 
-1. 在「插件商城 → 安装插件」搜索名称、包名，或粘贴 npm 包详情页链接。默认浏览供应商及已适配的页面插件，搜索时也可查看目录收录的其他扩展。粘贴 npm 链接、输入 magpie 包名或指定版本时会自动查询 npm 公开元数据。其他完整包名可点击「查询 npm」。查询结果标明插件类型和安装限制，不授予安装权限。兼容喜鹊的 API Key 对话供应商插件。也可以输入 `包名@精确版本`，例如 `magpie-provider-litellm@0.1.5`。默认接受[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json)中声明供应商的包、`@magpie-community/` 作用域和站点通过 `BITAPI_MAGPIE_PACKAGES` 补充的包名。仅从 npm 官方源取包，目录收录不保证包已发布或能通过检查。
-2. 核对包名、版本、SHA-512 和直接依赖。**仅安装信任的发布者和依赖。** 确认后才会下载、解包并执行第三方代码做兼容检查。SHA-512 用于核对 npm 主包内容，不能证明作者身份。依赖按声明的版本范围解析，重装时可能变化。插件能联网，运行时会读到该请求的上游 Key 和内容。Node 权限限制和独立进程不能隔离恶意代码。
+1. 在「插件商城 → 安装插件」搜索名称、包名，或粘贴 npm 包详情页链接。默认浏览供应商及已适配的页面插件，搜索时也可查看目录收录的其他扩展。粘贴 npm 链接、输入 magpie 包名或指定版本时会自动查询 npm 公开元数据。其他完整包名可点击「查询 npm」。查询结果标明插件类型和安装限制，不授予安装权限。兼容喜鹊的 API Key 对话供应商插件。也可以输入 `包名@精确版本`，例如 `magpie-provider-litellm@0.1.5`。默认接受[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json)中声明供应商的包、`@magpie-community/` 作用域和站点通过 `BITAPI_MAGPIE_PACKAGES` 补充的包名。默认从 npm 官方源取包，可在安装弹窗选择国内下载镜像。目录收录不保证包已发布或能通过检查。
+2. 核对包名、版本和直接依赖。**仅安装信任的发布者和依赖。** 确认后才会下载、解包并执行第三方代码做兼容检查。服务端自动按 npm 声明的完整性值核对主包，仍需自行判断发布者是否可信。依赖按声明的版本范围解析，重装时可能变化。插件能联网，运行时会读到该请求的上游 Key 和内容。Node 权限限制和独立进程不能隔离恶意代码。
 3. 检查通过后，包中的兼容供应商分别出现在「已安装」，默认停用。启用后点击「新建反代渠道」，填写渠道标识。固定地址由插件声明，要求自定义地址的插件可填写本方服务的 API 基址。建好后不能改地址。可选预置型号、用上游 Key 查询型号或手动填入模型清单。需要时配置对外名与上游名的映射。
 4. 新渠道默认下线。导入上游 Key，分别测试普通和流式请求，再定价、核对路由并上线。测试会调用所选上游。用户继续使用本站 Key，平台负责调度、用量、计费和审计。
 5. 更新前停用同一包的全部供应商，再从详情「检查版本」核对。版本变动、校验不符、加载失败或新版本无法匹配已有渠道时，原版本继续保留。升级或重装后要重新启用。卸载只解除该供应商的安装状态，保留已绑定渠道、密钥、账单及本地包目录。同一个包和供应商 ID 重新安装并启用后可复用既有渠道。
@@ -27,13 +29,14 @@
 | `GET /api/admin/plugins/magpie` | 供应商目录、其他扩展及运行环境。服务端缓存 15 分钟，`?refresh=true` 主动更新。 |
 | `GET /api/admin/plugins/magpie/lookup` | 传 `package` 和可选精确 `version`，仅查询 npm 元数据。单版本接口临时不可达时，会从同一 npm 源的版本列表核对目标版本。不会下载或执行安装包。 |
 | `POST /api/admin/plugins/magpie/preview` | 传 `package` 和可选 `version`，只读取元数据，返回版本、校验值、依赖和原有版本信息。 |
-| `POST /api/admin/plugins/magpie/install` | 回传核对过的 `package`、`version`、`integrity`、`previous` 和 `trusted: true`，供应商安装成功返回 `providers`，页面插件另返回 `page`。 |
+| `POST /api/admin/plugins/magpie/install` | 回传核对过的 `package`、`version`、`integrity`、`previous` 和 `trusted: true`，可传 `mirror: true` 优先使用国内镜像。供应商安装成功返回 `providers`，页面插件另返回 `page`。 |
+| `GET /api/admin/plugins/magpie/progress` | 返回当前管理员的 `progress`，空闲时为 `null`。`GET /api/admin/plugins` 的 `installation` 提供相同数据。`received` 与 `total` 以字节计，未知总大小时 `total` 为 `null`。 |
 | `POST /api/admin/plugins/magpie/fingerprint/state` | 传当前 `integrity` 和 `action`，支持 `enable`、`disable`、`uninstall`。卸载前须停用。 |
 | `GET /api/admin/plugins/magpie/fingerprint/ui` | 仅在启用时返回隔离页面所需模块与样式。 |
 | `/api/admin/plugins/magpie/fingerprint/api/{path}` | 管理员会话代理插件的 JSON 请求和实时事件流，目标固定为本机插件服务。 |
 | `POST /api/admin/plugins/providers/{id}` | 按返回的供应商 ID 执行 `enable`、`disable`、`uninstall`。模型查询走同一路径下的 `/models`，新建渠道时 `type` 填该 ID。 |
 
-运行时和备份见[部署说明](deploy.md#喜鹊插件运行环境)。本地回归运行 `python -m pytest tests/test_magpie.py tests/test_provider_plugins.py -q`。测试使用临时数据库、内存 npm 包、真实 Node 进程和本地模拟上游，覆盖供应商转发以及页面插件版本校验、启停、会话隔离、实时事件与卸载。
+运行时和备份见[部署说明](deploy.md#喜鹊插件运行环境)。本地回归运行 `python -m pytest tests/test_magpie.py tests/test_provider_plugins.py -q`。测试使用临时数据库、内存 npm 包、真实 Node 进程和本地模拟上游，覆盖断点续传、镜像回退、下载进度、供应商转发以及页面插件版本校验、启停、会话隔离、实时事件与卸载。
 
 ## Anthropic Messages 反代
 

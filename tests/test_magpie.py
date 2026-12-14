@@ -95,8 +95,9 @@ def fixture_source(base_url):
 @pytest.fixture
 def market(gateway, monkeypatch):
     source = fixture_source(gateway.base)
+    monkeypatch.setattr(packages, "_last_archive", None)
     monkeypatch.setattr(packages, "_cache", (0, []))
-    monkeypatch.setattr(packages, "_download", lambda url, _limit: source[url])
+    monkeypatch.setattr(packages, "_download", lambda url, _limit, progress=None: source[url])
     monkeypatch.setenv("BITAPI_JWT_SECRET", "fixture-not-for-the-plugin")
     return gateway
 
@@ -184,6 +185,106 @@ def test_lookup_falls_back_only_when_npm_is_temporarily_unavailable(monkeypatch)
     assert calls == [base + "/latest"]
 
 
+class _Transfer(io.BytesIO):
+    def __init__(self, data, span=None):
+        if span is None:
+            self.status, self.headers = 200, {}
+            super().__init__(data)
+            return
+        start, stop = span[0], min(span[1], len(data))
+        self.status = 206
+        self.headers = {"Content-Range": f"bytes {start}-{stop - 1}/{len(data)}",
+                        "Content-Length": str(stop - start)}
+        super().__init__(data[start:stop])
+
+
+def test_package_download_resumes_range_and_reports_real_bytes(monkeypatch):
+    from core import magpie_download as transfer
+    body = b"0123456789abcdefg"
+    requests = []
+
+    def source(url, span):
+        requests.append(span)
+        response = _Transfer(body, span)
+        if span == (0, 8):
+            response.truncate(3)
+        return response
+
+    monkeypatch.setattr(transfer, "_PART", 8)
+    monkeypatch.setattr(transfer, "_open", source)
+    progress = transfer.InstallProgress(PACKAGE, VERSION)
+    assert transfer.download(packages.NPM, 50, progress) == body
+    assert sorted(requests) == [(0, 8), (3, 8), (8, 16), (16, 17)]
+    report = progress.snapshot()
+    assert report["received"] == report["total"] == len(body)
+    assert report["retries"] == 1
+
+
+def test_unbounded_stream_limits_and_invalid_content_range(monkeypatch):
+    from core import magpie_download as transfer
+    progress = transfer.InstallProgress(PACKAGE, VERSION)
+    monkeypatch.setattr(transfer, "_open", lambda *_: _Transfer(b"12345"))
+    assert transfer.download(packages.NPM, 5, progress) == b"12345"
+    assert progress.snapshot()["total"] is None and progress.snapshot()["received"] == 5
+    with pytest.raises(packages.PackageError, match="超过大小限制"):
+        transfer.download(packages.NPM, 4, progress)
+    monkeypatch.setattr(transfer, "_open", lambda *_: _Transfer(b"12345", (1, 3)))
+    with pytest.raises(packages.PackageError, match="分段"):
+        transfer.download(packages.NPM, 10, progress)
+
+
+def test_install_progress_and_mirror_fallback(market, monkeypatch):
+    from core import magpie_download as transfer
+    import threading
+
+    c = market
+    req = review(c)
+    # Use the exact archive reviewed above, including its tar header timestamp.
+    url = packages.NPM + PACKAGE + "/-/" + PACKAGE.split("/")[-1] + "-" + VERSION + ".tgz"
+    original = packages._download(url, 12 << 20)
+    started, resume = threading.Event(), threading.Event()
+    calls = []
+
+    class Pause(_Transfer):
+        def read1(self, count):
+            if self.tell() == 0:
+                return super().read1(20)
+            started.set()
+            assert resume.wait(8)
+            return super().read1(count)
+
+    def get(url, span):
+        calls.append(url)
+        if url.startswith(packages.MIRROR):
+            return _Transfer(b"incorrect archive")
+        return Pause(original, span)
+
+    monkeypatch.setattr(packages, "_download", transfer.download)
+    monkeypatch.setattr(transfer, "_open", get)
+    path = BASE + "/progress"
+    assert c.get(path, headers=c.member).status_code == 403
+    assert c.get(path, headers=c.admin).json() == {"progress": None}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        task = worker.submit(c.post, BASE + "/install", headers=c.admin, json=req | {"mirror": True})
+        try:
+            assert started.wait(8)
+            response = c.get(path, headers=c.admin)
+            assert response.headers["cache-control"] == "no-store"
+            progress = response.json()["progress"]
+            assert progress["stage"] == "download" and progress["source"] == "npm" and progress["fallback"]
+            assert progress["received"] == 20 and progress["total"] == len(original)
+            assert magpie.installation(c.db, -1) is None
+            assert c.get("/api/admin/plugins", headers=c.admin).json()["installation"]["received"] == 20
+            assert c.post(BASE + "/install", headers=c.admin, json=req).status_code == 409
+        finally:
+            resume.set()
+        assert task.result().is_success
+    assert c.get(path, headers=c.admin).json()["progress"] is None
+    assert calls == [url.replace(packages.NPM, packages.MIRROR), url]
+    assert c.post(BASE + "/install", headers=c.admin, json=req | {"previous": req["integrity"]}).is_success
+    assert len(calls) == 2  # verified retry used no additional download
+
+
 def test_page_metadata_cannot_start_provider_worker(market, monkeypatch):
     source = fixture_source(market.base)
     key = packages.NPM + PACKAGE.replace("/", "%2f")
@@ -233,7 +334,7 @@ export async function startService() {
     meta["dist"] = {"integrity": digest, "tarball": tarball}
     source = {packages.NPM + name + "/latest": json.dumps(meta).encode(),
               packages.NPM + name: json.dumps({"versions": {version: meta}}).encode(), tarball: data.getvalue()}
-    monkeypatch.setattr(packages, "_download", lambda url, limit: source[url])
+    monkeypatch.setattr(packages, "_download", lambda url, limit, progress=None: source[url])
     url = BASE + "/fingerprint"
     headers = {**c.admin, "X-Bitapi-Session": "cookie"}
     opts = {"package": name, "version": version}

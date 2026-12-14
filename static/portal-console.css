@@ -2289,6 +2289,21 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .magpie-review { display:grid; gap:14px; overflow-wrap:anywhere; }
 .magpie-review summary { color:var(--console-accent); cursor:pointer; }
 .magpie-review code { display:block; margin-top:10px; }
+.magpie-review .plugin-name>div { min-width:0; }
+.magpie-review .plugin-name small { display:block; }
+.transfer-setting,.transfer-line { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px 10px; }
+.transfer-setting { padding-top:14px; border-top:1px solid var(--console-line); font-weight:600; }
+.plugin-transfer { display:grid; gap:10px; padding:16px; border-radius:12px; color:var(--console-muted); background:var(--console-soft);
+  font-size:12px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.transfer-name { color:var(--console-ink); font-weight:600; }
+.transfer-line strong,.transfer-line b { font-size:14px; color:var(--console-ink); }
+.transfer-line b { color:var(--console-accent); }
+.plugin-transfer progress { display:block; width:100%; height:9px; border:0; overflow:hidden; border-radius:8px; accent-color:var(--console-accent); }
+.plugin-transfer progress::-webkit-progress-bar { background:var(--console-line); }
+.plugin-transfer progress[value]::-webkit-progress-value { background:var(--console-accent); transition:width .3s ease; border-radius:8px; }
+.plugin-transfer progress:not([value]) { background:var(--console-line); }
+.transfer-wait { color:var(--console-warning); }
+.plugin-transfer+.plugin-bar { margin-top:16px; }
 .magpie-market .n-pagination { justify-content:center; padding-top:12px; }
 .magpie-empty { padding:42px 0; text-align:center; color:var(--console-muted); }
 @media(max-width:680px) {
