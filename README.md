@@ -116,14 +116,14 @@ Docker Compose 或 systemd 部署可在 `.env` 填写；直接运行 `main.py` �
 | `/portal#/admin?tab=announcements` | 站点公告 | 发布给官网、全部登录用户或指定分组，支持定时、置顶、优先级和详情链接。 |
 | `/portal#/security` | 会话与安全 | 管理本人的设备会话、登录提醒、操作记录与协议记录。 |
 | `/portal#/admin?tab=settings` | 后台设置 | 查看配置状态，按关键词定位设置，核对变更并按分区保存。 |
-| `/portal#/admin?tab=users` | 用户管理 | 筛选角色、状态、默认分组和安全验证，查看账户、个人调用与余额流水。 |
+| `/portal#/admin?tab=users` | 用户管理 | 筛选用户、自选显示列，编辑账户，查看用量和流水，设置返利或申请赠额、扣款。 |
 | `/portal#/admin?tab=stats` | 管理仪表盘 | 查看全站调用、余额实扣、活跃用户、渠道和待处理事项。 |
 | `/portal#/admin?tab=monitor` | 模型监测 | 选择检测模型、间隔、提示词和广场展示范围。 |
 | `/portal#/admin?tab=settings&section=endpoints` | API 端点 | 配置多个客户端接入地址，首项为默认端点。 |
 | `/portal#/ops?tab=proxies` | 代理池 | 批量维护代理，查看绑定账号及连通性。 |
 | `/portal#/admin?tab=logs` | 调用记录 | 按用户、密钥、总耗时或首字延迟定位请求并导出。 |
 | `/portal#/admin?tab=plugins` | 插件商城 | [安装对话供应商插件](docs/plugins.md#对话供应商插件)，管理 Anthropic Messages 反代、共享 Key、关联渠道和部署插件。 |
-| `/portal#/ops` | 团队协作 | 平台团队按岗位处理工单、客户与财务事务，低频操作归入「更多工具」。 |
+| `/portal#/ops` | 团队协作 | 按岗位直接进入首个授权工具，处理工单、客户与财务事务。 |
 | `/portal#/wallet` | 个人钱包 | 查看美元可用额、预占、赠款、冻结与欠费，按请求号查调用结算，按订单号查实付。 |
 | `/portal#/subscriptions` | 订阅套餐 | 选购套餐，逐把绑定密钥，查看三项额度、开通历史及扣费授权。 |
 | `/portal#/admin?tab=catalog` | 商品与收银 | 先发布服务权益，再选择模型、费率适用范围、额度与周期。可设置收款渠道和订单有效期。 |
@@ -373,7 +373,7 @@ python -m scripts.benchmark_gateway --concurrency 64 --requests 256 --rounds 3 -
 python -m pytest tests/test_portal.py::PortalAssetCacheTest tests/test_portal.py::PortalPlazaTest::test_guest_sees_default_group_view -q
 python -m pytest tests/test_governance.py tests/test_generation_chat.py -q
 python -m pytest tests/test_organizations.py tests/test_cases.py tests/test_commerce.py tests/test_invite_rewards.py tests/test_wallet.py tests/test_credit.py tests/test_orders.py tests/test_epay_sign.py tests/test_baipiao_payment.py tests/test_portal_policy.py -q
-python -m pytest tests/test_gateway_charge.py tests/test_stream_billing.py tests/test_routing.py tests/test_admin_ops.py -q
+python -m pytest tests/test_gateway_charge.py tests/test_stream_billing.py tests/test_routing.py tests/test_admin_ops.py tests/test_admin_maas.py -q
 python -m pytest tests/test_channels.py tests/test_pricing.py tests/test_model_status.py tests/test_share_keys.py tests/test_admin_nav_routing.py -q
 python -m pytest tests/test_provider_plugins.py -q  # 临时库和回环模拟上游，验证独立插件进程、流式转发、结算及停用
 python -m pytest tests/test_magpie.py -q  # 需要 Node.js 24，离线模拟 npm 源，测试安装、升级、重装和流式计量

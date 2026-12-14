@@ -1905,7 +1905,7 @@ def admin_list_users(limit: int = 100, offset: int = 0, q: str = None,
         u.pop("totp_last_step", None)
     result = {"users": users, "total": total, "limit": limit, "offset": offset}
     if include_context:
-        result["context"] = db.admin_user_context()
+        result["context"] = {**db.admin_user_context(), "actor_id": user["id"]}
         if include_activity:
             result["overview"] = db.user_overview(now-days*86400)
     return result

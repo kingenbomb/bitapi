@@ -1,0 +1,42 @@
+Provider marks identify the products listed in the plugin marketplace. Trademarks remain with their owners.
+Icons in ../model-icons are from @lobehub/icons-static-svg (MIT, see ../model-icons/LICENSE-LobeHub.txt).
+This directory uses the site or plugin icons supplied by the following sources.
+
+atomcode    https://cdn-static.gitcode.com/static/images/logo-favicon.png
+autoclaw    https://autoclaw.zhipuai.cn/favicon.ico
+bailucode    https://bailucode.com/assets/svg/bailu-logo.svg
+catpaw    https://s3plus.meituan.net/catpaw-external-resources/login/logo.png
+ccode    https://raw.githubusercontent.com/aqiu817/magpie-ccode/main/icon.svg
+deepaicode    https://raw.githubusercontent.com/aqiu817/magpie-deepaicode/main/icon.svg
+dia    https://registry.npmjs.org/dia-bridge/latest
+factory    https://factory.com/apple-touch-icon.png
+fingerprint    https://registry.npmjs.org/magpie-fingerprint-lab/latest
+gumloop    https://www.gumloop.com/favicon.ico
+intern-inkstone    https://raw.githubusercontent.com/magpie-community/plugins/main/packages/inkstone/icon.svg
+joyclaw    https://joyclaw.jd.com/favicon.ico
+joycode    https://joycode.jd.com/img/favicon.ico
+litellm    https://raw.githubusercontent.com/et84121/magpie-provider-litellm/75e700cb1197df0f0077737b0c142681fce51cc1/icon.svg
+lobsterai    https://raw.githubusercontent.com/netease-youdao/LobsterAI/main/public/logo.png
+loomy    https://loomy.xunfei.cn/icon.png
+magnific    https://www.magnific.com/favicon.ico
+mclaw    https://yun.139.com/w/static/img/LOGO.png
+meoo    https://gw.alicdn.com/imgextra/i4/O1CN01MxUXzS1xYRjMwA2la_!!6000000006455-2-tps-184-184.png
+mobook    https://raw.githubusercontent.com/magpie-community/plugins/main/packages/mobook/package.json
+muse    https://raw.githubusercontent.com/sonvivu/magpie-muse-auth/main/icon.svg
+muse-web    https://raw.githubusercontent.com/JohnWangggg/magpie-muse-web/main/connector/icon.svg
+musicbuddy    https://raw.githubusercontent.com/DaBinBinah/Musicbuddy-bridge/main/assets/icon.png
+opendesign    https://open-design.ai/favicon.svg
+orcaterm    https://raw.githubusercontent.com/magpie-community/plugins/main/packages/orcaterm/package.json
+relay-pool    https://raw.githubusercontent.com/aqiu817/magpie-relay-pool/ca30975a20f995fa46a40c875c610bdf845b3d77/icon.svg
+river    https://river.ai/favicon.ico
+sap-aicore    https://raw.githubusercontent.com/simple-icons/simple-icons/develop/icons/sap.svg
+scnet    https://raw.githubusercontent.com/rwjxrj/magpie-scnet-plus/f196f56db7db215ded73b0178c77ef81983a6f4a/icon.png
+sparkdash    https://raw.githubusercontent.com/G36maid/magpie-sparkdash/3a91040ee344ea92386425f72a76d3d0558fcf64/icon.png
+subq    https://docs.subq.ai/logos/subq_symbol.svg
+teleagent    https://raw.githubusercontent.com/anbulang/opencode-teleagent-auth/main/assets/icon.svg
+today    https://registry.npmjs.org/magpie-plugin-today/latest
+ujn-web    https://raw.githubusercontent.com/userzbb/magpie-ujn-web/9fedaf37c5b4cb843363400257e2191471a9953f/docs/logo.svg
+warp    https://www.warp.dev/favicon-96x96.png
+xfyun-maas    https://raw.githubusercontent.com/linjicong/opencode-xfyun-maas-auth/main/icon.svg
+zcode    https://zcode.z.ai/favicon-48x48.png
+zed    https://zed.dev/favicon_black_64.png

@@ -81,6 +81,8 @@ Compose 使用只读根文件系统、可写 `/data` 和 `/tmp`；产号结果�
 
 ## 团队协作与媒体渠道升级
 
+发布插件目录时同步 `routers/portal_magpie.py`、`core/magpie_packages.py`、`static/model-icons/` 和 `static/plugin-icons/`，保留图标许可文件。查询包信息需要服务端可以访问 `registry.npmjs.org`。管理端只加载站内图标。
+
 插件商城与共享 Key 依赖同一版本的 `routers/portal.py`、`core/share.py`、`core/site_settings.py` 和门户资源。安装标记与奖励规则复用 `settings`，无需手动改表。历史站点已配置的共享 Key 奖励或已启用的环境默认值会自动识别为已安装。仅在商城安装插件不会开启新奖励。管理方式见[插件文档](plugins.md)。
 
 内置反代插件随应用发布。保留单 worker，将 `core/provider_plugins.py`、`core/provider_host.py`、`core/provider_worker.py` 和 `plugins/anthropic_messages.py` 与渠道、后台路由、前端资源一起交付。服务账号需要有权启动同一 Python 解释器的子进程并连接所选上游。无需新增端口或配置 `BITAPI_PLUGINS`。已安装版本与部署版本不匹配时，关联渠道暂停调度，在商城升级并核对后再启用。

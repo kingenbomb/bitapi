@@ -875,15 +875,18 @@ class UserDB:
                   WHERE user_id=u.id ORDER BY issued_at DESC,rowid DESC LIMIT 1)
                 WHERE u.id IN ({marks})""", ids)}
             limits = dict(c.execute("SELECT id,concurrency_limit FROM groups"))
+            success = f"COALESCE(json_extract({USAGE_SNAPSHOT_SQL},'$.end_reason'),'done')='done'"
             recent = {r["user_id"]: r for r in c.execute(
-                f"SELECT user_id,COUNT(*) n, COUNT(CASE WHEN COALESCE(json_extract({USAGE_SNAPSHOT_SQL},'$.end_reason'),'done')='done' THEN 1 END) succeeded, "
+                f"SELECT user_id,COUNT(*) n, COUNT(CASE WHEN {success} THEN 1 END) succeeded, "
                 "SUM(input_tokens) input,SUM(output_tokens) output,"
                 "SUM(actual_cost) cost FROM usage_logs "
                 f"WHERE user_id IN ({marks}) AND created_at>=? GROUP BY user_id",
                 [*ids, now - days * 86400])}
-            last = dict(c.execute(
-                "SELECT id,(SELECT MAX(created_at) FROM usage_logs WHERE user_id=users.id) "
-                f"FROM users WHERE id IN ({marks})", ids))
+            last = {r["id"]: r for r in c.execute(
+                "SELECT id, (SELECT MAX(created_at) FROM usage_logs WHERE user_id=users.id) last_call, "
+                f"(SELECT created_at FROM usage_logs WHERE user_id=users.id AND {success} "
+                "ORDER BY created_at DESC LIMIT 1) last_success "
+                f"FROM users WHERE id IN ({marks})", ids)}
         for u in users:
             uid = u["id"]
             row = recent.get(uid)
@@ -893,7 +896,8 @@ class UserDB:
             u["activity"] = {
                 **profile, "concurrency": min((v for v in caps if v), default=0),
                 "succeeded": row["succeeded"] if row else 0,
-                "keys": keys[uid]["n"] if uid in keys else 0, "last_call": last.get(uid),
+                "keys": keys[uid]["n"] if uid in keys else 0,
+                "last_call": last[uid]["last_call"], "last_success": last[uid]["last_success"],
                 "requests": row["n"] if row else 0, "cost": (row["cost"] or 0) if row else 0,
                 "input": (row["input"] or 0) if row else 0, "output": (row["output"] or 0) if row else 0,
                 "effective_group_id": self.effective_group_id(u, now),

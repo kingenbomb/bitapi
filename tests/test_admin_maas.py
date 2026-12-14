@@ -46,6 +46,20 @@ def test_dimensions_freeze_and_admin_usage(env):
     assert users["overview"]["total"] == 2 and users["total"] == users["overview"]["used"] == 1
 
 
+def test_user_directory_last_success_ignores_later_failure_and_date_filter(env):
+    now = int(time.time())
+    previous = now - 8 * 86400
+    for when, reason in [(previous, "done"), (now, "failed")]:
+        with patch("core.user_db.time.time", return_value=when):
+            env.db.add_usage(env.uid, channel="stub", model="sample", pricing_snapshot={"end_reason": reason})
+    result = env.client.get("/api/admin/users", headers=env.admin, params={
+        "user_id": env.uid, "include_activity": True, "days": 7,
+    }).json()
+    activity = result["users"][0]["activity"]
+    assert activity["requests"] == 1 and activity["succeeded"] == 0
+    assert activity["last_call"] == now and activity["last_success"] == previous
+
+
 def test_image_by_short_edge(env):
     rates = dict(billing_mode="per_request", per_request_price=1, price_rules={"image":{"1K":2,"2K":3,"4K":4}})
     for size, amount in (("1024x1536",4),("3072x2048",6),("4096x4096",8),("auto",2)):

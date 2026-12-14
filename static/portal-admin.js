@@ -30,7 +30,7 @@
         h("div", { class: "console-hero-copy" }, [
           props.eyebrow ? h("div", { class: "console-eyebrow" }, props.eyebrow) : null,
           h("h1", { class: "console-hero-title" }, h(P.PageTitle, { text: props.title })),
-          h("p", { class: "console-hero-note" }, props.note),
+          props.note ? h("p", { class: "console-hero-note" }, props.note) : null,
         ]),
         slots.default ? h("div", { class: "console-hero-actions" }, slots.default()) : null,
       ]);
@@ -1793,12 +1793,13 @@
   function tableView(name, all, fixed, defaults = []) {
     const key = "bitapi_admin_columns_" + name;
     const optional = all.filter(c => !fixed.includes(c.key));
-    const hidden = ref(defaults);
+    const savedColumns = ref(null);
+    const hidden = computed(() => savedColumns.value ?? Vue.unref(defaults));
     try {
       const saved = JSON.parse(localStorage.getItem(key));
-      if (Array.isArray(saved)) hidden.value = saved.filter(k => optional.some(c => c.key === k));
+      if (Array.isArray(saved)) savedColumns.value = saved.filter(k => optional.some(c => c.key === k));
     } catch (_) {}
-    watch(hidden, v => { try { localStorage.setItem(key, JSON.stringify(v)); } catch (_) {} });
+    watch(savedColumns, v => { try { if(v) localStorage.setItem(key, JSON.stringify(v)); else localStorage.removeItem(key); } catch (_) {} });
     const shown = computed(() => all.filter(c => !hidden.value.includes(c.key)));
     const picker = computed(() => [
       ...optional.map(c => ({key:c.key, label:c.title,
@@ -1806,7 +1807,7 @@
       {type:"divider",key:"line"}, {key:"reset",label:"恢复默认列"},
     ]);
     const toggle = k => {
-      hidden.value = k === "reset" ? defaults : hidden.value.includes(k) ?
+      savedColumns.value = k === "reset" ? null : hidden.value.includes(k) ?
         hidden.value.filter(t => t !== k) : [...hidden.value,k];
     };
     const width = computed(() => shown.value.reduce((n,c) => n + (c.width || c.minWidth || 100),0));
@@ -1985,15 +1986,16 @@
       const q = ref(params.get("user_id") ? "#" + params.get("user_id") : params.get("q") || "");
       const detailHash = params.has("user_id") ? location.hash : null;
       let openId = detailHash ? P.userLookup(q.value) : null;
-      const overview=ref({}),days=ref(7);
+      const overview=ref({}),days=ref(7),advanced=ref(false);
       const defaults=()=>({role:null,status:null,group_id:null,verified:null,totp:null,sort:null,scope:null});
       const filters=reactive(defaults());
+      const moreCount=computed(()=>["role","group_id","verified","totp","sort"].filter(k=>filters[k]!=null).length);
       const segments=[["total","全部用户"],["created","新增用户"],["used","调用用户"],["verified","邮箱已验证"]];
       const userSort=[["oldest","最早注册"],["last","最近调用"],["balance","余额从高到低"],["spent","消费从高到低"]].map(([value,label])=>({value,label}));
       const scopes=[["personal","个人用户"],["team","团队用户"],["created","期间新增"],["used","期间有调用"]].map(([value,label])=>({value,label}));
       const roles = [{label:"管理员",value:"admin"},{label:"普通用户",value:"user"}];
-      const states = [{label:"启用",value:"active"},{label:"已禁用",value:"disabled"}];
-      const pageSize = ref(PAGE), admins = ref(0), cur = ref(null);
+      const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"}];
+      const pageSize = ref(PAGE), admins = ref(0), actor = ref(null), cur = ref(null);
       const userTask = ref("profile");
       const pw = ref(""), busy = reactive({pw:false});
       const filtered = computed(() => !!(q.value?.trim() || Object.values(filters).some(v=>v!=null)));
@@ -2015,8 +2017,9 @@
         total.value = list.total;
         groups.value = list.context.groups;
         admins.value = list.context.active_admins;
+        actor.value = list.context.actor_id;
         if (cur.value) cur.value = rows.value.find(r=>r.id===cur.value.id) || cur.value;
-        if (openId && rows.value.length === 1 && String(rows.value[0].id) === openId) openLedger(rows.value[0]);
+        if (openId && rows.value.length === 1 && String(rows.value[0].id) === openId) openUser(rows.value[0]);
         openId = null;
       });
       let timer;
@@ -2066,22 +2069,49 @@
           },
         });
       };
+      const displayDate = time => time ? absTime(time).replaceAll("-","/") : "—";
+      const maskedEmail = email => (email || "").replace(/^(.{1,2})[^@]*@/, "$1***@");
+      const nameOf = r => r.display_name || r.email.split("@")[0];
+      const groupOf = r => gname(r.activity?.effective_group_id ?? r.group_id);
+      const callsLink = r => adminLink("logs",{user_id:r.id,hours:days.value*24});
+      const referralLink = r => adminLink("referrals",{section:"users",user_id:r.id});
+      const stateOf = r => r.status==="active" ? "正常" : "已封禁";
+      const operation = (key, icon, title, danger=false, disabled=false) => {
+        const color = danger && !disabled ? "var(--console-negative)" : undefined;
+        return {key,disabled,icon:()=>ic(icon,16,color),label:()=>h("span",{style:{color}},title)};
+      };
       const operations = r => [
-        {key:"security",label:"账号安全"},
-        {key:"balance",label:"调整余额"},
-        {key:"referrals",label:"邀请码与返利"},
-        {key:"ledger",label:"余额流水"},
+        operation("usage","wallet","用量"),
+        operation("grant","gift","赠额",false,actor.value===r.id),
+        operation("referrals","link","邀请码与返利"),
         {key:"divider",type:"divider"},
-        {key:"role",label:r.role === "admin" ? "降为普通用户" : "设为管理员",disabled:protectedAdmin(r)},
-        {key:"status",label:r.status === "active" ? "禁用账号" : "启用账号",disabled:protectedAdmin(r)},
+        operation("status",r.status==="active"?"ban":"circleCheck",r.status==="active"?"封禁":"解封",
+          r.status==="active",protectedAdmin(r)),
+        operation("deduct","minusCircle","扣款",true,actor.value===r.id),
       ];
       const operate = (u,key) => {
-        if(key==="referrals"){location.hash=adminLink("referrals",{section:"users",user_id:u.id});return;}
-        if (key === "role") return patch(u,{role:u.role === "admin" ? "user" : "admin"});
-        if (key === "status") return patch(u,{status:u.status === "active" ? "disabled" : "active"});
-        openLedger(u,key);
+        if (key === "usage") location.hash=callsLink(u);
+        if (key === "referrals") location.hash=referralLink(u);
+        if (["grant","deduct"].includes(key) && actor.value!==u.id)
+          location.hash="#/ops"+qs({tab:"funds",uid:u.id,action:key});
+        if (key === "status" && !protectedAdmin(u))
+          patch(u,{status:u.status==="active"?"disabled":"active"});
       };
-      const openLedger = (u,task = "profile") => {
+      const UserActions = {
+        props:["row"],
+        setup(props) {
+          return () => {
+            const r=props.row;
+            return h("div",{class:"user-row-actions"},[
+              h("button",{type:"button","aria-label":nameOf(r)+" 编辑",onClick:()=>openUser(r)},[ic("pencil",16),"编辑"]),
+              h(naive.NDropdown,{trigger:"click",options:operations(r),placement:"bottom-end",
+                  onSelect:k=>operate(r,k)},()=>h("button",{type:"button","aria-haspopup":"menu",
+                  "aria-label":nameOf(r)+" 更多操作"},[ic("moreHorizontal",18,undefined,3),"更多"])),
+            ]);
+          };
+        },
+      };
+      const openUser = (u,task = "profile") => {
         cur.value = u;
         userTask.value = task;
         pw.value = "";
@@ -2118,61 +2148,70 @@
           .catch((e) => msg.error(e.message)),
       });
 
-      const nameOf = r => r.display_name || r.email.split("@")[0];
-      const groupOf = r => gname(r.activity?.effective_group_id ?? r.group_id);
-      const userTitle = r => h("button",{class:"admin-user-title",onClick:()=>openLedger(r,"profile"),title:r.email},[
-        h("i",nameOf(r).slice(0,1).toUpperCase()),h("span",[
-          h("b",[nameOf(r),h("small"," #"+r.id)]),h("span",r.email),
-        ]),
-      ]);
       const security = [{label:"已开二次验证",value:"yes"},{label:"未开二次验证",value:"no"}];
       const verification = [{label:"邮箱已验证",value:"yes"},{label:"邮箱未验证",value:"no"}];
+      const badge = (label,tone) => h("span",{class:"user-badge is-"+tone},label);
+      const clipped = (text,href) => h(href?"a":"span",
+        {class:"directory-value"+(href?" console-text-link":""),title:text,href},text);
       const cols = [
-        { title:"用户名 / 邮箱", key:"email",minWidth:208,fixed:"left",render:userTitle },
-        {title:"归属",key:"team",width:115,render:r=>r.activity?.teams?stack("团队用户",h("span",{title:r.activity.teams},r.activity.teams.slice(0,10))):muted("个人用户")},
-        { title:"角色与状态",key:"role",width:116,render:r=>stack(
-          h("span",{class:"admin-dot " + (r.status==="active"?"ok":"off")},r.status==="active"?"启用":"禁用"),
-          r.role==="admin"?"管理员":"普通用户") },
-        { title:"生效分组",key:"group_id",minWidth:114,render:r=>stack(groupOf(r),
-          r.plan_group_id && r.activity?.effective_group_id===r.plan_group_id && (!r.plan_expires_at || r.plan_expires_at>Date.now()/1000)
-            ? "订阅分组" : "默认分组") },
-        {title:"并发 / RPM",key:"limit",width:112,align:"right",render:r=>[r.activity?.concurrency||"不限",r.activity?.rpm||"不限"].join(" / ")},
-        { title:"账户安全",key:"security",width:114,render:r=>stack(
-          h("span",{class:!r.totp_enabled && r.role==="admin" ? "admin-warning":""},r.totp_enabled ? "已开 2FA" : "未开 2FA"),
-          r.email_verified_at?"邮箱已验证":"邮箱未验证") },
-        { title:"余额 / 累计消费",key:"balance",width:140,align:"right",render:r=>stack(
-          h("b",{class:r.balance<0?"admin-error":""},"$"+fmt(r.balance)),"已用 $"+fmt(r.total_spent),"flex-end") },
-        {title:"邀请 / 累计奖励",key:"invited",width:122,align:"right",render:r=>stack(
-          h("a",{class:"console-text-link",href:adminLink("referrals",{section:"users",user_id:r.id})},nf(r.activity?.invited||0)+" 人"),
-          "$"+fmt(r.activity?.rewards||0),"flex-end")},
-        { title:"成功 / 总调用",key:"activity",width:125,align:"right",render:r=>r.activity ?
-          stack(h("a",{class:"console-text-link",href:adminLink("logs",{user_id:r.id,hours:days.value*24})},
-            nf(r.activity.succeeded)+" / "+nf(r.activity.requests)),"计量 $"+fmt(r.activity.cost),"flex-end"):muted("—") },
-        { title:"最近登录 / 网段",key:"login",width:154,render:r=>r.activity?.login_at ?
-          stack(h("span",{title:absTime(r.activity.login_at)},relTime(r.activity.login_at)),r.activity.login_network||"—"):muted("—")},
-        { title:"个人密钥",key:"keys",width:90,align:"right",render:r=>r.activity?nf(r.activity.keys):"—" },
-        { title:"最近调用",key:"last",width:128,render:r=>r.activity?.last_call ?
-          h("span",{title:absTime(r.activity.last_call)},relTime(r.activity.last_call)):muted(r.activity?"尚无调用":"—") },
-        { title:"注册日期",key:"created",width:122,render:r=>h("span",{title:absTime(r.created_at)},absTime(r.created_at).slice(0,10)) },
-        { title:"邀请关系",key:"aff_code",width:125,render:r=>stack(
-          h("button",{class:"admin-identity",onClick:()=>copy(r.custom_code||r.aff_code,"已复制邀请码")},r.custom_code||r.aff_code),
-          r.inviter_id ? "邀请人 #"+r.inviter_id:"无邀请人") },
-        { title:"操作", key:"act", width:174, fixed:"right",
-          render:r => h(naive.NSpace,{align:"center",size:15,wrap:false},() => [
-            h(naive.NButton,{text:true,type:"primary",onClick:()=>openLedger(r)},()=>"详情"),
-            h("a",{class:"console-text-link",href:adminLink("logs",{user_id:r.id})},"调用"),
-            h(naive.NDropdown,{options:operations(r),trigger:"click",onSelect:k=>operate(r,k)},
-              ()=>h(naive.NButton,{text:true},() => ["更多",ic("chevronDown",14)])),
-          ]) },
+        {title:"用户名",key:"name",width:124,fixed:"left",render:r=>h("button",{type:"button",
+          class:"user-name-link directory-value",title:nameOf(r)+" #"+r.id,onClick:()=>openUser(r)},nameOf(r))},
+        {title:"邮箱",key:"email",width:164,render:r=>clipped(maskedEmail(r.email))},
+        {title:"最近登录 IP",key:"ip",width:140,render:r=>clipped(r.activity?.login_network||"—")},
+        {title:"类型",key:"type",width:72,render:r=>r.activity?.teams?badge("团队","team"):badge("个人","personal")},
+        {title:"所属团队",key:"team",width:120,render:r=>clipped(r.activity?.teams||"—")},
+        {title:"账号状态",key:"status",width:88,render:r=>badge(stateOf(r),r.status==="active"?"active":"off")},
+        {title:"邮箱验证",key:"verified",width:88,render:r=>r.email_verified_at?"已验证":muted("未验证")},
+        {title:"角色",key:"role",width:94,render:r=>r.role==="admin"?"管理员":"普通用户"},
+        {title:"分组",key:"group",width:85,render:r=>clipped(groupOf(r))},
+        {title:"并发数",key:"concurrency",width:74,align:"right",render:r=>r.activity?r.activity.concurrency||"不限":"—"},
+        {title:"RPM",key:"rpm",width:72,align:"right",render:r=>r.activity?r.activity.rpm||"不限":"—"},
+        {title:"余额",key:"balance",width:100,align:"right",render:r=>h("button",{type:"button",
+          class:"directory-value user-amount"+(r.balance<0?" admin-error":""),title:recordMoney(r.balance),
+          onClick:()=>openUser(r,"ledger")},recordMoney(r.balance))},
+        {title:"累计消费",key:"spent",width:108,align:"right",render:r=>clipped(recordMoney(r.total_spent))},
+        {title:"邀请人数",key:"invited",width:90,align:"right",render:r=>r.activity?recordLink(nf(r.activity.invited),referralLink(r)):"—"},
+        {title:"邀请奖励",key:"rewards",width:98,align:"right",render:r=>r.activity?clipped(recordMoney(r.activity.rewards)):"—"},
+        {get title(){return "近 "+days.value+" 天成功调用";},key:"success",width:135,align:"right",
+          render:r=>r.activity?recordLink(nf(r.activity.succeeded),callsLink(r)):"—"},
+        {get title(){return "近 "+days.value+" 天总调用";},key:"total",width:120,align:"right",
+          render:r=>r.activity?recordLink(nf(r.activity.requests),callsLink(r)):"—"},
+        {title:"最近使用",key:"last",width:166,render:r=>r.activity?.last_success?displayDate(r.activity.last_success):muted("尚未使用")},
+        {title:"加入时间",key:"created",width:166,render:r=>displayDate(r.created_at)},
+        {title:"用户编号",key:"id",width:94,render:r=>"#"+r.id},
+        {title:"二次验证",key:"totp",width:92,render:r=>r.totp_enabled?"已开启":muted("未开启")},
+        {title:"个人密钥",key:"keys",width:92,align:"right",render:r=>r.activity?nf(r.activity.keys):"—"},
+        {title:"邀请码",key:"code",width:116,render:r=>recordButton(r.custom_code||r.aff_code,()=>copy(r.custom_code||r.aff_code,"已复制邀请码"))},
+        {title:"邀请人",key:"inviter",width:100,render:r=>r.inviter_id?recordLink("#"+r.inviter_id,adminLink("users",{user_id:r.inviter_id})):"—"},
+        {title:"操作",key:"act",width:110,fixed:"right",render:r=>h(UserActions,{row:r})},
       ];
+      // 初始列按实际表格宽度排列。用户手选列后保留其选择。
+      const directory=ref(null), space=ref(980);
+      watch(directory,(node,_,onCleanup)=>{
+        if (!node) return;
+        const observer=new ResizeObserver(([entry])=>{space.value=entry.contentRect.width;});
+        observer.observe(node);
+        onCleanup(()=>observer.disconnect());
+      });
+      const priority=["name","act","status","balance","email","created","type","group","success",
+        "concurrency","verified","invited","rewards","ip","last","id"];
+      const defaultHidden=computed(()=>{
+        let remaining=space.value-3;
+        const visible=new Set();
+        for(const key of priority){
+          const width=cols.find(c=>c.key===key).width;
+          if(remaining>=width){visible.add(key);remaining-=width;}
+        }
+        return cols.filter(c=>!visible.has(c.key)).map(c=>c.key);
+      });
       const jump = n => { page.value = n; s.reload(); };
       const resize = n => { pageSize.value = n; refresh(); };
-      return {overview,segments,segment,days,userSort,scopes, rows,total,page,q,cur,userTask,openLedger,closeDetails,protectedAdmin,
-        pw,busy,admins,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
-        nameOf,groupOf,copy,patch,security,verification,operate,operations,compact:useCompactList(),pageSize,resize,refresh,fmt,nf,absTime,MONO,...tableView("users-maas",cols,["email","act"],["aff_code","keys","created"]),...s };
+      return {overview,segments,segment,days,userSort,scopes,advanced,moreCount,rows,total,page,q,cur,userTask,openUser,closeDetails,protectedAdmin,
+        pw,busy,actor,UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
+        nameOf,groupOf,copy,patch,security,verification,compact:useCompactList(),pageSize,resize,refresh,fmt,nf,absTime,MONO,...tableView("users-directory",cols,["name","act"],defaultHidden),...s };
     },
     template: `
-<AdminIntro title="用户管理" note="按个人或团队归属查看用户，管理账号、用量与邀请奖励。">
+<AdminIntro title="用户管理">
   <div class="admin-segments"><button v-for="n in [7,30,90]" :aria-pressed="days===n" @click="days=n">近 {{n}} 天</button></div>
   <a href="#/admin?tab=groups" class="admin-link-btn">管理分组 ↗</a>
   <n-button secondary :loading="loading" @click="reload">刷新</n-button>
@@ -2184,31 +2223,41 @@
     <small>{{key==='total'?'启用 '+nf(overview.enabled||0)+' 人':key==='verified'?'全站累计':'近 '+days+' 天'}}</small>
   </button>
 </div>
-<div class="admin-surface admin-list">
+<div ref="directory" class="admin-surface admin-list user-directory">
   <div class="admin-filter-grid">
-    <n-input v-model:value="q" clearable placeholder="邮箱、昵称、邀请码或 #用户ID" @keyup.enter="refresh"/>
-    <n-select v-model:value="filters.role" clearable placeholder="全部角色" :options="roles"/>
+    <n-input v-model:value="q" clearable placeholder="用户名、邮箱、邀请码或 #用户ID" @keyup.enter="refresh"/>
+    <n-select v-model:value="filters.scope" clearable placeholder="全部用户" :options="scopes"/>
     <n-select v-model:value="filters.status" clearable placeholder="全部状态" :options="states"/>
-    <n-select v-model:value="filters.group_id" clearable filterable placeholder="筛选默认分组" :options="gopts"/>
-    <n-select v-model:value="filters.verified" clearable placeholder="邮箱验证" :options="verification"/>
-    <n-select v-model:value="filters.totp" clearable placeholder="二次验证" :options="security"/>
-    <n-select v-model:value="filters.scope" clearable placeholder="全部用户范围" :options="scopes"/>
-    <n-select v-model:value="filters.sort" clearable placeholder="最近注册" :options="userSort"/>
+    <n-button secondary :aria-expanded="advanced" aria-controls="user-filters" @click="advanced=!advanced">
+      {{advanced?'收起筛选':'更多筛选'}}{{moreCount?' · '+moreCount:''}}
+    </n-button>
     <n-button secondary :disabled="!filtered" @click="reset">重置</n-button>
   </div>
+  <div id="user-filters" v-show="advanced" class="maas-advanced">
+    <n-select v-model:value="filters.role" clearable placeholder="全部角色" :options="roles"/>
+    <n-select v-model:value="filters.group_id" clearable filterable placeholder="默认分组" :options="gopts"/>
+    <n-select v-model:value="filters.verified" clearable placeholder="邮箱验证" :options="verification"/>
+    <n-select v-model:value="filters.totp" clearable placeholder="二次验证" :options="security"/>
+    <n-select v-model:value="filters.sort" clearable placeholder="最近注册" :options="userSort"/>
+  </div>
   <div class="admin-split admin-list-meta">
-    <div><b>{{filtered?'匹配':'全部'}} {{nf(total)}} 位用户</b><span>近 {{days}} 天调用 · 全站启用的管理员 {{admins}} 人</span></div>
-    <n-dropdown v-if="!compact" :options="columnOptions" trigger="click" @select="toggleColumn"><n-button secondary size="small">显示列</n-button></n-dropdown>
+    <b>共 {{nf(total)}} 位用户</b>
+    <n-dropdown v-if="!compact" :options="columnOptions" scrollable placement="bottom-end" trigger="click" @select="toggleColumn"><n-button secondary size="small">显示列</n-button></n-dropdown>
   </div>
   <Load :loading="loading" :error="error" :on-retry="reload">
     <div v-if="compact && rows.length" class="admin-mobile-list">
       <article v-for="u in rows" :key="u.id">
-        <div class="admin-split"><button class="admin-identity" @click="openLedger(u)">{{nameOf(u)}} · #{{u.id}}</button>
-          <n-dropdown trigger="click" :options="operations(u)" @select="k=>operate(u,k)"><n-button text>更多 ▾</n-button></n-dropdown></div>
-        <small>{{u.email}} · {{u.role==='admin'?'管理员':'用户'}} · {{u.status==='active'?'启用':'禁用'}}</small>
-        <span>分组 {{groupOf(u)}} · 余额 {{'$'+fmt(u.balance)}} · {{u.totp_enabled?'已开':'未开'}} 2FA</span>
-        <div class="admin-split"><a class="console-text-link" :href="adminLink('logs',{user_id:u.id,hours:days*24})">近 {{days}} 天 {{u.activity?nf(u.activity.requests)+' 次':'调用'}} ↗</a>
-          <n-button secondary size="small" @click="openLedger(u)">详情</n-button></div>
+        <div class="admin-split">
+          <div><button class="admin-identity" @click="openUser(u)">{{nameOf(u)}}</button><small>{{maskedEmail(u.email)}}</small></div>
+          <component :is="UserActions" :row="u"/>
+        </div>
+        <div class="user-mobile-values">
+          <span>类型<b>{{u.activity?.teams?'团队':'个人'}}</b></span>
+          <span>账号状态<b>{{stateOf(u)}}</b></span>
+          <span>分组<b>{{groupOf(u)}}</b></span>
+          <span>余额<b>{{'$'+fmt(u.balance)}}</b></span>
+        </div>
+        <small>加入时间　{{displayDate(u.created_at)}}</small>
       </article>
     </div>
     <n-data-table v-else-if="rows.length" :columns="cols" :data="rows" size="small" :bordered="false"
@@ -2217,7 +2266,6 @@
       <template #extra><n-button v-if="filtered" @click="reset">清空筛选</n-button></template>
     </n-empty>
     <div class="admin-split admin-pager">
-      <span>{{admins===1?'仅剩一位启用的管理员，已保护其角色与状态。':'用户角色、分组和状态变更需要确认。'}}</span>
       <n-pagination v-if="total" :page="page" :page-size="pageSize" :item-count="total" :page-slot="5"
         show-size-picker :page-sizes="[20,50,100,200]" @update:page="jump" @update:page-size="resize"/>
     </div>
@@ -2226,7 +2274,7 @@
 
 <n-drawer :show="!!cur" width="min(520px, 100vw)" placement="right"
   @update:show="closeDetails">
-  <n-drawer-content v-if="cur" title="用户详情" closable>
+  <n-drawer-content v-if="cur" title="编辑用户" closable>
     <n-space vertical :size="16">
       <div class="admin-split">
         <div class="admin-user-title"><i>{{nameOf(cur).slice(0,1).toUpperCase()}}</i>
@@ -2247,10 +2295,14 @@
         <div><span>所属团队</span><b>{{cur.activity?.teams||'个人用户'}}</b></div>
         <div><span>最近登录</span><b>{{cur.activity?.login_at?absTime(cur.activity.login_at):'—'}} · {{cur.activity?.login_network||'—'}}</b></div>
         <div><span>生效并发 / RPM</span><b>{{cur.activity?.concurrency||'不限'}} / {{cur.activity?.rpm||'不限'}}</b></div>
-        <div><span>已邀 {{cur.activity?.invited||0}} 人</span><a class="console-text-link" :href="adminLink('referrals',{section:'users',user_id:cur.id})">专属邀请码与返利 ↗</a></div>
-        <div><span>角色 / 状态</span><b>{{cur.role==='admin'?'管理员':'普通用户'}} · {{cur.status==='active'?'启用':'禁用'}}</b></div>
+        <div><span>邀请人数</span><b>{{nf(cur.activity?.invited||0)}}</b></div>
+        <div><span>邀请奖励</span><b>{{'$'+fmt(cur.activity?.rewards||0)}}</b></div>
+        <div :title="protectedAdmin(cur)?'最后一位启用的管理员':''"><span>角色</span>
+          <n-select style="width:min(210px,60%)" :options="roles" :value="cur.role" :disabled="protectedAdmin(cur)" @update:value="v=>patch(cur,{role:v})"/></div>
+        <div :title="protectedAdmin(cur)?'最后一位启用的管理员':''"><span>账号状态</span>
+          <n-select style="width:min(210px,60%)" :options="states" :value="cur.status" :disabled="protectedAdmin(cur)" @update:value="v=>patch(cur,{status:v})"/></div>
         <div><span>安全验证</span><b>{{cur.email_verified_at?'邮箱已验证':'邮箱未验证'}} · {{cur.totp_enabled?'已开 2FA':'未开 2FA'}}</b></div>
-        <div><span>注册时间</span><b>{{absTime(cur.created_at)}}</b></div>
+        <div><span>加入时间</span><b>{{displayDate(cur.created_at)}}</b></div>
         <div><span>邀请人</span><a v-if="cur.inviter_id" :href="adminLink('users',{user_id:cur.inviter_id})">#{{cur.inviter_id}} ↗</a><b v-else>无</b></div>
         <div><span>分享邀请码</span><button class="admin-identity" @click="copy(cur.custom_code||cur.aff_code,'已复制邀请码')">{{cur.custom_code||cur.aff_code}} · 复制</button>
           <a class="console-text-link" :href="'#/admin?tab=referrals&section=users&user_id='+cur.id">设置专属返利 ↗</a></div>
@@ -2264,11 +2316,9 @@
           <div><span>近 {{days}} 天输入 / 输出</span><b>{{nf(cur.activity.input)}} / {{nf(cur.activity.output)}} Token</b></div>
           <div><span>近 {{days}} 天计量费用</span><b>{{'$'+fmt(cur.activity.cost)}}</b></div>
         </template>
-        <p class="admin-quiet">近 7 天仅统计此用户的个人调用，费用取自调用记录。核对实际扣款请查看余额流水。</p>
-        <p v-if="protectedAdmin(cur)">当前仅剩此管理员处于启用状态。</p>
       </div>
       <div v-if="userTask === 'balance'" class="ops-inset">
-        <p>调账、冻结与赠款由另一名管理员复核。提交申请前请核对账户和可用余额。</p>
+        <p>资金变动需另一名管理员复核。</p>
         <a class="console-text-link" :href="'#/ops?tab=funds&uid='+cur.id">打开账户 #{{cur.id}} 的钱包 ↗</a>
       </div>
       <n-card v-if="userTask === 'security'" size="small" title="重置密码" :bordered="false" embedded>
@@ -2279,10 +2329,10 @@
             重置</n-button>
         </n-input-group>
         <n-text depth="3" style="font-size:11px;display:block;margin-top:8px">
-          管理员重置无需旧密码,重置后请自行把新密码告知用户;对方所有已登录会话随之作废。
+          重置后现有会话失效。
         </n-text>
-        <n-button v-if="cur.totp_enabled" size="small" secondary type="warning"
-          style="margin-top:10px" @click="disableTotp">关闭对方的二次验证(手机丢了用)</n-button>
+        <n-button v-if="cur.totp_enabled && actor!==cur.id" size="small" secondary type="warning"
+          style="margin-top:10px" @click="disableTotp">关闭二次验证</n-button>
       </n-card>
 
       <Ledger v-if="userTask === 'ledger'" :key="cur.id" :user-id="cur.id"/>
@@ -4309,44 +4359,159 @@
     </section></div>`
   };
 
+  // 仅允许已随站点发布的图标。目录、已安装卡片和详情共用同一组品牌标识。
+  const brandIcons = new Set([
+    "elevenlabs","v0","agnesai","githubcopilot","doubao-color","kimi","opencode","qoder-color",
+    "devin-color","xai","commandcode","xiaomimimo","cursor","kiro-color","workbuddy-color",
+    "cline","trae-color","nousresearch","sensenova-color","huaweicloud-color","googlecloud-color",
+    "workersai-color","bedrock-color","aws-color","magpie","aistudio","tabbit-color","speedai-color",
+    "antigravity-color","mistral-color","spark-color","junie-color","meta-color","baidu-color",
+    "claude-color","openai","minimax-color","gemini-color","qwen-color","stepfun-color",
+  ]);
+  const pluginIcons = new Map([
+    "gumloop.ico","atomcode.png","joycode.ico","zcode.png","factory.png","warp.png","zed.png","catpaw.png",
+    "intern-inkstone.svg","subq.svg","musicbuddy.png","mclaw.png","deepaicode.svg","teleagent.svg",
+    "xfyun-maas.svg","muse.svg","muse-web.svg","bailucode.svg","sparkdash.png","scnet.png","litellm.svg",
+    "meoo.png","ccode.svg","relay-pool.svg","ujn-web.svg","fingerprint.svg","opendesign.svg","loomy.png",
+    "autoclaw.ico","magnific.ico","river.ico","sap-aicore.svg","orcaterm.svg","dia.png","lobsterai.png",
+    "mobook.svg","joyclaw.ico","today.png",
+  ].map(file=>[file.split(".")[0],file]));
+  const brandAliases = new Map(Object.entries({
+    "anthropic-messages":"claude-color","magpie-fingerprint-lab":"fingerprint","today-global":"today",
+    "autoclaw-cn":"autoclaw","qoder-cn":"qoder-color","qoder-team":"qoder-color","qwenwork":"qwen-color",
+    "minimax-code-global":"minimax-color","minimax-design-global":"minimax-color","workbuddy-ai":"workbuddy-color",
+    agnes:"agnesai","agnes-cn":"agnesai","agnes-code":"agnesai","agnes-code-cn":"agnesai",
+    "github-copilot":"githubcopilot","doubao-work":"doubao-color",doubao:"doubao-color",
+    "gemini-web":"gemini-color","gemini-decision":"gemini-color","gemini-mcp-bridge":"gemini-color",
+    "kimi-work":"kimi","opencode-zen-free":"opencode",qoder:"qoder-color",devin:"devin-color",grok:"xai",
+    "commandcode-plan":"commandcode","mimo-app":"xiaomimimo",kiro:"kiro-color",
+    "minimax-code":"minimax-color","minimax-design":"minimax-color",workbuddy:"workbuddy-color",
+    "trae-cn":"trae-color","trae-global":"trae-color","nous-portal":"nousresearch",raccoon:"sensenova-color",
+    "sensenova-token-plan":"sensenova-color",xiaohuanxiong:"sensenova-color",
+    codearts:"huaweicloud-color",deveco:"huaweicloud-color","gcp-ai":"googlecloud-color",stepcode:"stepfun-color",
+    "cloudflare-workers-ai":"workersai-color","openai-decisions":"openai","codex-aeon":"openai",
+    "bedrock-sso":"bedrock-color","aws-quick":"aws-color","magpie-providers-hub":"magpie",
+    astudio:"aistudio",tabbit:"tabbit-color",codar:"speedai-color","agy-cli":"antigravity-color",
+    "agy-tui":"antigravity-color","mistral-vibe":"mistral-color","xfyun-coding":"spark-color",
+    junie:"junie-color","qwen-token-plan-cookie":"qwen-color",comate:"baidu-color",
+  }));
+  const pluginLogo = item => {
+    for (const key of [item.package, item.remote, item.providers?.[0], item.id, item.icon]) {
+      const name = brandAliases.get(key) || key;
+      if (brandIcons.has(name)) return "/static/model-icons/"+name+".svg";
+      if (pluginIcons.has(name)) return "/static/plugin-icons/"+pluginIcons.get(name);
+    }
+    return "";
+  };
+  const PluginLogo = {
+    props:["item"],
+    setup(props) {
+      const broken = ref("");
+      return () => {
+        const item = props.item, src = pluginLogo(item);
+        const fallback = item.package ? "puzzle" : item.icon || "puzzle";
+        const show = src && broken.value !== src;
+        return h("span",{class:["tool-glyph",{"has-logo":show}],"data-kind":fallback,"aria-hidden":"true"},
+          show ? h("img",{key:src,src,alt:"",width:26,height:26,onError:()=>{broken.value=src;}})
+            : h(P.Ic,{name:fallback,size:21}));
+      };
+    },
+  };
+
+  const pluginKinds = {provider:"供应商",page:"页面插件",middleware:"中间件",tools:"工具插件",agent:"智能体",unknown:"npm 包"};
+  const unsupported = row => row.blocked || (row.kind && !["provider","unknown"].includes(row.kind)
+    ? "当前仅支持 API Key 对话供应商，暂不支持安装"+pluginKinds[row.kind]+"。" : "");
+  // 查询和核对版本共用同一解析，URL 只用于提取包名，绝不传给服务端抓取。
+  function parseNpmInput(input) {
+    let value = (input || "").trim();
+    const link = value.match(/^https:\/\/(?:www\.)?npmjs\.com\/package\/([^?#]+)(?:[?#].*)?$/i);
+    if (link) {
+      try { value = decodeURIComponent(link[1]).replace(/\/$/,"").replace(/\/v\/([^/]+)$/,"@$1"); }
+      catch { return null; }
+    }
+    const parts = value.match(/^((?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*)(?:@(\d+\.\d+\.\d+(?:[-+][\w.-]+)?))?$/);
+    if (!parts || parts[1].length>214 || parts[2]?.length>80) return null;
+    return {package:parts[1],version:parts[2]};
+  }
+
   const MagpieMarket = {
-    components:{Ic:P.Ic},
-    props:["providers","initial"],
+    components:{Ic:P.Ic,PluginLogo},
+    props:["providers","initial","search"],
     emits:["back","installed","manage"],
     setup(props,{emit}) {
-      const entries=ref([]), q=ref(props.initial || ""), page=ref(1), loading=ref(false);
+      const entries=ref([]), extensions=ref([]), q=ref(props.initial || props.search || ""), page=ref(1), loading=ref(false);
       const problem=ref(""), runtime=ref(""), bun=ref(false), preview=ref(null), trusted=ref(false);
       const checking=ref(""), saving=ref(false), failure=ref("");
       const installed=computed(()=>new Map(props.providers.filter(p=>p.package&&p.installed).map(p=>[p.package,p])));
-      const filtered=computed(()=>{
-        const term=packageName(q.value||"").toLowerCase().trim();
-        return entries.value.filter(row=>[row.package,row.name,row.summary,...row.providers].join(" ").toLowerCase().includes(term));
+      const input=computed(()=>parseNpmInput(q.value));
+      const match=computed(()=>{
+        const term=(input.value?.package || q.value?.trim() || "").toLowerCase();
+        if(!term) return entries.value;
+        return [...entries.value,...extensions.value].filter(row=>
+          [row.package,row.name,row.summary,...row.providers].join(" ").toLowerCase().includes(term));
       });
+      const pending=ref(false), found=ref(null), lookupError=ref("");
+      const filtered=computed(()=>found.value ? [found.value,...match.value.filter(r=>r.package!==found.value.package)] : match.value);
       const rows=computed(()=>filtered.value.slice((page.value-1)*10,page.value*10));
-      watch(q,()=>page.value=1);
+      let sequence=0, timer;
+      function resetLookup() {
+        clearTimeout(timer);
+        timer=null;
+        sequence++;
+        pending.value=false;
+        lookupError.value="";
+        found.value=null;
+        page.value=1;
+      }
+      async function lookup() {
+        const request=input.value;
+        if(!request || (pending.value && !timer)) return;
+        resetLookup();
+        const current=sequence;
+        pending.value=true;
+        try {
+          const row=await api("GET","/admin/plugins/magpie/lookup"+qs(request));
+          if(current!==sequence) return;
+          const local=match.value.find(r=>r.package===row.package);
+          if(local) {
+            if(row.name===row.package) row.name=local.name;
+            if(!row.providers.length) row.providers=local.providers;
+            if(row.kind==="unknown") row.kind=local.kind;
+            if(!row.icon) row.icon=local.icon;
+          }
+          found.value=row;
+        } catch(e) { if(current===sequence) lookupError.value=e.message; }
+        finally { if(current===sequence) pending.value=false; }
+      }
+      watch(q,()=>{
+        resetLookup();
+        const request=input.value;
+        if(request && (request.version || /^https:\/\//i.test(q.value.trim()) ||
+          /^(?:@magpie-community\/|magpie-)/.test(request.package))) {
+          pending.value=true;
+          timer=setTimeout(lookup,400);
+        }
+      });
+      Vue.onUnmounted(()=>{clearTimeout(timer);sequence++;});
       const refresh=async (force=false)=>{
         if (loading.value) return;
         loading.value=true;
         try {
           const data=await api("GET","/admin/plugins/magpie"+(force?"?refresh=true":""));
-          entries.value=data.entries; problem.value=data.error; runtime.value=data.runtime_error; bun.value=data.bun;
+          entries.value=data.entries; extensions.value=data.extensions || [];
+          problem.value=data.error; runtime.value=data.runtime_error; bun.value=data.bun;
           page.value=1;
         } catch(e) { problem.value=e.message; }
         finally { loading.value=false; }
       };
-      const packageName=source=>{
-        const value=source.trim();
-        const match=value.match(/^https:\/\/(?:www\.)?npmjs\.com\/package\/((?:@[\w.-]+\/)?[\w.-]+)(?:\/v\/([\w.+-]+))?\/?(?:[?#].*)?$/i);
-        return match?match[1]+(match[2]?"@"+match[2]:""):value;
-      };
-      const review=async (text)=>{
-        if (checking.value||saving.value||!text?.trim()) return;
-        const name=packageName(text), at=name.lastIndexOf("@");
-        const selected=at>0 ? {package:name.slice(0,at),version:name.slice(at+1)} : {package:name};
+      const review=async (selected)=>{
+        if (checking.value||saving.value||!selected||unsupported(selected)) return;
+        const {package:name,version}=selected;
         checking.value=name; trusted.value=false; failure.value="";
-        preview.value=selected;
+        preview.value={package:name,version,providers:selected.providers,remote:selected.remote,icon:selected.icon};
         try {
-          preview.value=await api("POST","/admin/plugins/magpie/preview",selected);
+          const info=await api("POST","/admin/plugins/magpie/preview",{package:name,version});
+          preview.value={...preview.value,...info};
         } catch(e) { failure.value=e.message; }
         finally { checking.value=""; }
       };
@@ -4362,34 +4527,55 @@
         } catch(e) {failure.value=e.message; }
         finally {saving.value=false;}
       };
-      Vue.onMounted(()=>{ refresh(); if (props.initial) review(props.initial); });
+      Vue.onMounted(()=>{
+        refresh();
+        if (props.initial) {
+          const target=parseNpmInput(props.initial);
+          if (target) review({...installed.value.get(target.package),...target});
+        }
+        else if (props.search && input.value) lookup();
+      });
       return {entries,q,filtered,rows,page,installed,refresh,loading,problem,runtime,bun,
+        input,lookup,pending,lookupError,pluginKinds,unsupported,
         preview,review,checking,saving,install,failure,trusted};
     },
     template:`
 <section class="magpie-market">
   <div class="magpie-top">
-    <div><b>插件目录</b><p>按供应商搜索，安装前核对版本、权限和兼容性。</p></div>
+    <div><b>插件目录</b><p>搜索供应商及扩展，或粘贴 npm 链接核对指定版本。</p></div>
     <n-button secondary :loading="loading" @click="refresh(true)">刷新目录</n-button>
   </div>
-  <div class="magpie-search">
-    <n-input v-model:value="q" clearable placeholder="搜索供应商，或粘贴 npm 包名、详情页链接" :input-props="{'aria-label':'搜索插件'}">
+  <form class="magpie-search" @submit.prevent="lookup">
+    <n-input v-model:value="q" clearable placeholder="搜索插件、包名或 npm 详情页链接" :input-props="{'aria-label':'搜索插件'}">
       <template #prefix><Ic name="search" :size="16"/></template>
     </n-input>
-    <n-button type="primary" secondary :disabled="!q?.trim() || !!runtime" @click="review(q)">检查并安装</n-button>
-  </div>
-  <small>兼容喜鹊 API Key 对话插件，支持指定版本。仅安装目录内或本站允许的包。</small>
+    <n-button attr-type="submit" type="primary" secondary :disabled="!input" :loading="pending">查询 npm</n-button>
+  </form>
+  <small>支持 API Key 对话供应商。粘贴 npm 链接或输入 magpie 包名可自动查询公开信息，查询不会安装插件。</small>
   <n-alert v-if="runtime" type="warning" :bordered="false">{{runtime}}</n-alert>
-  <n-alert v-if="problem" type="warning" :bordered="false">{{problem}}。{{entries.length?'当前显示已有目录。':'可重试或输入允许的包名。'}}</n-alert>
-  <div v-if="loading && !entries.length" class="magpie-empty"><n-spin size="small"/> 正在读取插件目录</div>
-  <div v-else-if="!rows.length" class="magpie-empty">{{q?'没有匹配的供应商，试试完整的 npm 包名。':'暂时没有可显示的供应商。'}}</div>
-  <template v-else>
-    <div class="magpie-meta"><span>共 {{filtered.length}} 个供应商包</span><span v-if="!runtime">Node.js 24 已就绪 · {{bun?'可安装运行依赖':'仅支持无依赖包'}}</span></div>
+  <n-alert v-if="problem" type="warning" :bordered="false">{{problem}}。{{entries.length?'当前显示已有目录。':'仍可通过完整包名查询 npm。'}}</n-alert>
+  <n-alert v-if="lookupError && input" type="warning" :bordered="false" role="alert">
+    {{lookupError}}
+    <a class="console-text-link" :href="'https://www.npmjs.com/package/'+input.package+(input.version?'/v/'+input.version:'')" target="_blank" rel="noopener noreferrer">在 npm 核对 ↗</a>
+  </n-alert>
+  <div v-if="!rows.length && (pending||loading)" class="magpie-empty" role="status"><n-spin size="small"/> {{pending?'正在查询 npm':'正在读取插件目录'}}</div>
+  <div v-else-if="!rows.length && !lookupError" class="magpie-empty">{{q?'目录里暂无匹配项。可输入完整包名或 npm 链接查询。':'暂时没有可显示的供应商。'}}</div>
+  <template v-else-if="rows.length">
+    <div class="magpie-meta"><span role="status">{{q?'找到 '+filtered.length+' 个插件':'共 '+filtered.length+' 个供应商包'}}</span><span v-if="!runtime">Node.js 24 已就绪 · {{bun?'可安装运行依赖':'仅支持无依赖包'}}</span></div>
     <article class="magpie-row" v-for="row in rows" :key="row.package">
-      <div class="magpie-symbol" aria-hidden="true">{{row.name.slice(0,1).toUpperCase()}}</div>
-      <div><b>{{row.name}}</b> <code>{{row.package}}</code><p>{{row.summary || row.providers.join('、')}}</p></div>
+      <PluginLogo :item="row"/>
+      <div class="magpie-copy">
+        <div class="magpie-title"><b>{{row.name}}</b>
+          <n-tag size="small" :bordered="false" v-if="row.kind && row.kind!=='provider'">{{pluginKinds[row.kind]}}</n-tag>
+          <code v-if="row.version">v{{row.version}}</code>
+        </div>
+        <code>{{row.package}}</code>
+        <p v-if="row.summary || row.providers.length">{{row.summary || row.providers.join('、')}}</p>
+        <p class="magpie-blocked" v-if="unsupported(row)">{{unsupported(row)}}</p>
+      </div>
       <n-button v-if="installed.has(row.package)" size="small" secondary @click="$emit('manage',installed.get(row.package))">管理 v{{installed.get(row.package).version}}</n-button>
-      <n-button v-else size="small" :disabled="!!runtime" :loading="checking===row.package" @click="review(row.package)">查看并安装</n-button>
+      <n-button v-else-if="unsupported(row)" size="small" tag="a" :href="'https://www.npmjs.com/package/'+row.package+(row.version?'/v/'+row.version:'')" target="_blank" rel="noopener noreferrer">查看 npm ↗</n-button>
+      <n-button v-else size="small" :disabled="!!runtime||!!checking||!!(input?.version && !row.version)" :loading="checking===row.package" @click="review(row)">查看并安装</n-button>
     </article>
     <n-pagination v-if="filtered.length>10" v-model:page="page" :item-count="filtered.length" :page-size="10" :page-slot="5"/>
   </template>
@@ -4397,7 +4583,7 @@
 <n-modal :show="!!preview" preset="card" title="核对插件" style="width:min(540px,94vw)"
   :closable="!checking&&!saving" :close-on-esc="!checking&&!saving" :mask-closable="false" @update:show="v=>{if(!v)preview=null}">
   <div v-if="preview" class="magpie-review">
-    <b>{{preview.package}}</b>
+    <div class="plugin-name"><PluginLogo :item="preview"/><b>{{preview.package}}</b></div>
     <span v-if="checking">正在核对 npm 发布信息…</span>
     <template v-if="preview.integrity">
       <div>npm 官方源 · {{preview.previous_version?'原版本 '+preview.previous_version+' → ':''}}v{{preview.version}}</div>
@@ -4417,7 +4603,7 @@
   };
 
   const PluginMarket = {
-    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket},
+    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket,PluginLogo},
     setup() {
       const catalog = {
         "shared-key":["共享 Key","key","共享资源","接收用户共享的 Key，为指定渠道设置余额奖励。"],
@@ -4600,7 +4786,7 @@
     <n-button type="primary" :disabled="!!busy||loading||!!error" @click="showMagpie()">安装插件</n-button>
   </template>
 </AdminIntro>
-<MagpieMarket v-if="market" :initial="initialPackage" :providers="providers" @installed="installed" @manage="manage"/>
+<MagpieMarket v-if="market" :initial="initialPackage" :search="q" :providers="providers" @installed="installed" @manage="manage"/>
 <Load v-else :loading="loading" :error="error" :on-retry="reload">
   <div class="plugin-bar">
     <nav class="plugin-tabs" aria-label="插件列表">
@@ -4616,7 +4802,7 @@
   <div class="plugin-grid" v-if="list.length">
     <article v-for="p in list" :key="p.id" class="plugin-card" :class="{'is-managed':p.managed||p.provider}">
       <div class="plugin-name">
-        <span class="tool-glyph" :data-kind="p.icon"><Ic :name="p.icon" :size="22"/></span>
+        <PluginLogo :item="p"/>
         <div><b>{{p.name}}</b><small>{{p.category}}</small></div>
         <n-tag size="small" :bordered="false" :type="p.active?'success':'default'">{{p.status}}</n-tag>
       </div>
@@ -4650,15 +4836,18 @@
       </footer>
     </article>
   </div>
-  <n-empty v-else :description="q||category?'没有匹配的插件':scope==='active'?'当前没有运行中的插件':'还没有安装插件'" style="padding:64px 0">
-    <template #extra><n-button secondary @click="clear">发现插件</n-button></template>
+  <n-empty v-else :description="q||category?'我的插件中没有匹配项':scope==='active'?'当前没有运行中的插件':'还没有安装插件'" style="padding:64px 0">
+    <template #extra>
+      <n-button v-if="q?.trim()" type="primary" secondary @click="showMagpie()">到插件目录搜索</n-button>
+      <n-button v-else secondary @click="clear">发现插件</n-button>
+    </template>
   </n-empty>
 </Load>
 <n-drawer :show="show" @update:show="v=>{if(!v)close()}" width="min(510px,100vw)" :mask-closable="!busy" :close-on-esc="!busy">
   <n-drawer-content v-if="current" :title="current.name" closable>
     <div class="plugin-info">
       <div class="plugin-name">
-        <span class="tool-glyph" :data-kind="current.icon"><Ic :name="current.icon" :size="22"/></span>
+        <PluginLogo :item="current"/>
         <div><b>{{current.name}}</b><small>{{current.package||current.id}}</small></div>
         <n-tag size="small" :bordered="false" :type="current.active?'success':'default'">{{current.status}}</n-tag>
       </div>

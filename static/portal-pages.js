@@ -1380,7 +1380,7 @@
   const choiceList = labels => Object.entries(labels).map(([value,label]) => ({value,label}));
   const Statement = {
     components:{ Load },
-    props:{ uid:Number, actor:Number, permissions:{type:Array,default:()=>[]}, initial:String, requestId:String },
+    props:{ uid:Number, actor:Number, permissions:{type:Array,default:()=>[]}, initial:String, requestId:String, initialAction:String },
     setup(props) {
       const staff = !!props.uid, view = ref(props.initial || "holds"), input = ref(props.requestId || "");
       const page = ref(1), response = ref({}), busy = ref(false), warning = ref(null), modal = ref(null);
@@ -1410,13 +1410,18 @@
         } catch(e) { if (id === version) error.value = e.message; }
         finally { if (id === version) loading.value = false; }
       };
-      onMounted(reload);
+      onMounted(async () => {
+        await reload();
+        if (canApply && summary.value && ["grant","deduct"].includes(props.initialAction)) {
+          open("apply", null, props.initialAction);
+        }
+      });
       const show = (key, term="") => {
         view.value=key; page.value=1; query=input.value=term.trim(); return reload();
       };
-      const open = (kind, row) => {
-        Object.assign(form,{action:"adjust",amount:null,reason:"",model:"",expires:null,product:null,start:null});
-        modal.value = {kind,row,version:response.value.version};
+      const open = (kind, row, intent) => {
+        Object.assign(form,{action:intent==="grant"?"grant":"adjust",amount:null,reason:"",model:"",expires:null,product:null,start:null});
+        modal.value = {kind,row,intent,version:response.value.version};
       };
       const submit = async() => {
         if (busy.value) return;
@@ -1427,6 +1432,10 @@
         try {
           if (kind==="apply"){
             const payload = {target_id:props.uid,version,action:form.action,amount:form.amount,reason};
+            if (modal.value.intent==="deduct") {
+              if (!(form.amount>0)) return msg.warning("请输入正数金额");
+              payload.amount=-form.amount;
+            }
             if (form.action==="gift_plan"){
               if (!form.product) return msg.warning("请选择赠送套餐");
               Object.assign(payload,{amount:0,version_id:form.product,starts_at:form.start?Math.floor(form.start/1000):null});
@@ -1653,17 +1662,17 @@
     </div>
   </section>
   <n-modal v-if="modal" :show="true" preset="card" style="width:min(490px,94vw)"
-    :title="dialogTitles[modal.kind]" :mask-closable="false" @close="!busy && (modal=null)">
+    :title="modal.intent==='deduct'?'申请扣款':modal.intent==='grant'?'申请赠额':dialogTitles[modal.kind]" :mask-closable="false" @close="!busy && (modal=null)">
     <form class="ops-stack" @submit.prevent="submit">
       <div class="ops-inset">个人账户 #{{uid}} · USD<p>可用 {{usd(bal.available)}} · 已冻结 {{usd(bal.frozen)}}</p></div>
       <template v-if="modal.kind==='apply'">
-        <label>变动类型<n-select v-model:value="form.action" :options="actions"/></label>
+        <label v-if="!modal.intent">变动类型<n-select v-model:value="form.action" :options="actions"/></label>
         <template v-if="form.action==='gift_plan'">
           <label>赠送套餐<n-select v-model:value="form.product" :options="products" placeholder="选择已发布版本"/></label>
           <label>开始时间（留空则复核通过后立即生效）<n-date-picker v-model:value="form.start" type="datetime" clearable/></label>
         </template>
         <label v-else>金额（USD）<n-input-number v-model:value="form.amount" :show-button="false" :precision="8"
-          :placeholder="form.action==='adjust'?'增加填正数，扣减填负数':'请输入正数'"/></label>
+          :min="modal.intent ? 0 : undefined" :placeholder="!modal.intent && form.action==='adjust'?'增加填正数，扣减填负数':'请输入正数'"/></label>
         <template v-if="form.action==='grant'">
           <label>适用模型<n-input v-model:value="form.model" placeholder="完整模型 ID，留空适用全部模型"/></label>
           <label>有效期至（本地时间）<n-date-picker v-model:value="form.expires" type="datetime"/></label>
@@ -1696,6 +1705,7 @@
       const queues = choiceList({all:"全部账户",changes:"有待复核申请",pending:"有待补结算"});
       let filter = {};
       const direct=ref(!!initialView && !!selected.value);
+      const initialAction=ref(selected.value ? target.get("action") : null);
       const f = useFetch(async()=>{
         d.value = await api("GET","/ops/funds"+qs({...filter,offset:(page.value-1)*20}));
       });
@@ -1704,8 +1714,8 @@
         selected.value=null; page.value=1; f.reload();
       };
       const open = uid => {selected.value=uid;};
-      const back = ()=>{ selected.value=null; direct.value=false; f.reload(); };
-      return {...f,d,selected,q,rid,queue,queues,search,open,back,page,
+      const back = ()=>{ selected.value=null; direct.value=false; initialAction.value=null; f.reload(); };
+      return {...f,d,selected,q,rid,queue,queues,search,open,back,page,initialAction,
         initial:()=>direct.value?initialView:filter.queue==="changes"?"changes":filter.queue==="pending"?"pending":"holds",
         request:()=>direct.value?reference:filter.queue==="changes"?"":filter.request_id||"", pageTo:n=>{page.value=n;f.reload();}};
     },
@@ -1733,7 +1743,7 @@
     </section>
     <template v-else-if="d.actor">
       <div><n-button secondary size="small" @click="back">← 返回账户列表</n-button></div>
-      <Statement :uid="selected" :actor="d.actor" :permissions="permissions" :initial="initial()" :request-id="request()"/>
+      <Statement :uid="selected" :actor="d.actor" :permissions="permissions" :initial="initial()" :request-id="request()" :initial-action="initialAction"/>
     </template>
   </div>
 </Load>`,

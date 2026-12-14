@@ -21,13 +21,24 @@ class Install(Preview):
 
 @router.get("/admin/plugins/magpie")
 def marketplace(refresh: bool = False, user=Depends(require_admin)):
-    entries, error = packages.catalog(refresh)
+    rows, error = packages.catalog(refresh, include_extensions=True)
+    entries = [row for row in rows if row["kind"] in ("provider", "unknown")]
+    extensions = [row for row in rows if row["kind"] not in ("provider", "unknown")]
     runtime_error = ""
     try:
         packages.node()
     except packages.PackageError as exc:
         runtime_error = str(exc)
-    return {"entries": entries, "error": error, "runtime_error": runtime_error, "bun": bool(packages.bun())}
+    return {"entries": entries, "extensions": extensions, "error": error,
+            "runtime_error": runtime_error, "bun": bool(packages.bun())}
+
+
+@router.get("/admin/plugins/magpie/lookup")
+def lookup(package: str, version: str | None = None, user=Depends(require_admin)):
+    try:
+        return packages.lookup(package, version)
+    except packages.PackageError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.post("/admin/plugins/magpie/preview")

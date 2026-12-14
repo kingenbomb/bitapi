@@ -8,7 +8,7 @@
 
 ## 对话供应商插件
 
-1. 在「插件商城」搜索名称、包名或粘贴 npm 包详情页链接。兼容喜鹊的 API Key 对话供应商插件。也可以输入 `包名@精确版本`，例如 `magpie-provider-litellm@0.1.5`。默认接受[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json)中声明供应商的包、`@magpie-community/` 作用域和站点通过 `BITAPI_MAGPIE_PACKAGES` 补充的包名。仅从 npm 官方源取包，目录收录不保证包已发布或能通过检查。
+1. 在「插件商城 → 安装插件」搜索名称、包名，或粘贴 npm 包详情页链接。默认浏览供应商，搜索时也可查看目录收录的其他扩展。粘贴 npm 链接、输入 magpie 包名或指定版本时会自动查询 npm 公开元数据。其他完整包名可点击「查询 npm」。查询结果标明插件类型和安装限制，不授予安装权限。兼容喜鹊的 API Key 对话供应商插件。也可以输入 `包名@精确版本`，例如 `magpie-provider-litellm@0.1.5`。默认接受[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json)中声明供应商的包、`@magpie-community/` 作用域和站点通过 `BITAPI_MAGPIE_PACKAGES` 补充的包名。仅从 npm 官方源取包，目录收录不保证包已发布或能通过检查。
 2. 核对包名、版本、SHA-512 和直接依赖。**仅安装信任的发布者和依赖。** 确认后才会下载、解包并执行第三方代码做兼容检查。SHA-512 用于核对 npm 主包内容，不能证明作者身份。依赖按声明的版本范围解析，重装时可能变化。插件能联网，运行时会读到该请求的上游 Key 和内容。Node 权限限制和独立进程不能隔离恶意代码。
 3. 检查通过后，包中的兼容供应商分别出现在「已安装」，默认停用。启用后点击「新建反代渠道」，填写渠道标识。固定地址由插件声明，要求自定义地址的插件可填写本方服务的 API 基址。建好后不能改地址。可选预置型号、用上游 Key 查询型号或手动填入模型清单。需要时配置对外名与上游名的映射。
 4. 新渠道默认下线。导入上游 Key，分别测试普通和流式请求，再定价、核对路由并上线。测试会调用所选上游。用户继续使用本站 Key，平台负责调度、用量、计费和审计。
@@ -18,7 +18,8 @@
 
 | 管理员接口 | 用途 |
 | --- | --- |
-| `GET /api/admin/plugins/magpie` | 供应商目录和运行环境。服务端缓存 15 分钟，`?refresh=true` 主动更新。 |
+| `GET /api/admin/plugins/magpie` | 供应商目录、其他扩展及运行环境。服务端缓存 15 分钟，`?refresh=true` 主动更新。 |
+| `GET /api/admin/plugins/magpie/lookup` | 传 `package` 和可选精确 `version`，仅查询 npm 元数据。单版本接口临时不可达时，会从同一 npm 源的版本列表核对目标版本。不会下载或执行安装包。 |
 | `POST /api/admin/plugins/magpie/preview` | 传 `package` 和可选 `version`，只读取元数据，返回版本、校验值、依赖和原有版本信息。 |
 | `POST /api/admin/plugins/magpie/install` | 回传核对过的 `package`、`version`、`integrity`、`previous` 和 `trusted: true`，成功后返回 `providers`。 |
 | `POST /api/admin/plugins/providers/{id}` | 按返回的供应商 ID 执行 `enable`、`disable`、`uninstall`。模型查询走同一路径下的 `/models`，新建渠道时 `type` 填该 ID。 |

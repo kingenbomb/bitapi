@@ -119,6 +119,80 @@ def install(c):
     return item, api
 
 
+def test_lookup_separates_search_and_installation(market, monkeypatch):
+    catalog = market.get(BASE, headers=market.admin).json()
+    assert [r["package"] for r in catalog["entries"]] == [PACKAGE]
+    assert [(r["package"], r["kind"]) for r in catalog["extensions"]] == [("example", "middleware")]
+    path = BASE + "/lookup"
+    name = "magpie-fingerprint-lab"
+    info = {"name":name, "version":VERSION, "magpie":{
+        "name":"模型指纹检测", "page":{"file":"page/index.html"},
+        "icon":"https://icons.invalid/track.png", "summary":{"zh":"检测模型", "en":"Test"}}}
+    requests = []
+
+    def document(url):
+        requests.append(url)
+        return info
+
+    monkeypatch.setattr(packages, "_document", document)
+    assert market.get(path, headers=market.member, params={"package":name}).status_code == 403
+    for params in ({"package":"https://example.org/name"}, {"package":"../foo"},
+                   {"package":name,"version":"../other"}):
+        assert market.get(path, headers=market.admin, params=params).status_code == 400
+    assert not requests
+    row = market.get(path, headers=market.admin, params={"package":name}).json()
+    assert (row["name"], row["version"], row["kind"], row["summary"]) == ("模型指纹检测",VERSION,"page","检测模型")
+    assert row["icon"] == "" and not row["providers"]
+    assert requests == [packages.NPM + name + "/latest"]
+    assert market.post(BASE+"/preview", headers=market.admin, json={"package":name}).status_code == 400
+    assert not magpie._store(market.db).exists()
+    info.pop("magpie")
+    assert packages.lookup(name)["blocked"]
+    info["name"] = PACKAGE
+    assert packages.lookup(PACKAGE,VERSION)["version"] == VERSION
+    assert requests[-1] == packages.NPM + PACKAGE.replace("/", "%2f") + "/" + VERSION
+    with pytest.raises(packages.PackageError):
+        packages.lookup(PACKAGE,"1.0.0")
+    with pytest.raises(packages.PackageError):
+        packages.lookup(name)
+
+
+def test_lookup_falls_back_only_when_npm_is_temporarily_unavailable(monkeypatch):
+    base = packages.NPM + "sample-page"
+    calls = []
+    unavailable = packages._SourceUnavailable("connection closed")
+    item = {"name": "sample-page", "version": VERSION, "magpie": {"page": {"file": "index.html"}}}
+
+    def metadata(url):
+        calls.append(url)
+        if url != base:
+            raise unavailable
+        return {"dist-tags": {"latest": VERSION}, "versions": {VERSION: item}}
+
+    monkeypatch.setattr(packages, "_document", metadata)
+    assert packages.lookup("sample-page")["kind"] == "page"
+    assert calls == [base + "/latest", base]
+    with pytest.raises(packages.PackageError, match="版本"):
+        packages.lookup("sample-page", "1.0.0")
+    assert calls[-2:] == [base + "/1.0.0", base]
+    unavailable = packages.PackageError("not found")
+    calls.clear()
+    with pytest.raises(packages.PackageError, match="not found"):
+        packages.lookup("sample-page")
+    assert calls == [base + "/latest"]
+
+
+def test_page_metadata_cannot_start_provider_worker(market, monkeypatch):
+    source = fixture_source(market.base)
+    key = packages.NPM + PACKAGE.replace("/", "%2f")
+    data = json.loads(source[key])
+    data["versions"][VERSION]["magpie"] = {"page":{"file":"index.html"}}
+    monkeypatch.setattr(packages, "_document", lambda url: data)
+    res = market.post(BASE+"/preview",headers=market.admin,json={"package":PACKAGE})
+    assert res.status_code == 400 and "运行环境" in res.json()["detail"]
+    assert not magpie._store(market.db).exists()
+
+
 def test_market_install_and_lifecycle(market):
     c = market
     for path in ("", "/preview", "/install"):

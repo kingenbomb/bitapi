@@ -140,16 +140,6 @@
   @media (max-width:860px) {
     .usage-pagination { max-width:100%; overflow-x:auto; padding:4px 0; }
   }
-  /* 用 100vh 而非 100%:中间隔着 n-config-provider 那层无高度的 div,
-     百分比高度传不下来,登录卡会贴顶。 */
-  .authwrap { display:grid; place-items:center; min-height:100vh;
-    padding:32px 20px; box-sizing:border-box; }
-  .authcard { width:100%; max-width:392px;
-    box-shadow:0 24px 60px -30px rgba(15,23,42,.38); }
-  .authbrand { display:flex; align-items:center; gap:12px; margin-bottom:22px; }
-  .authname { font-size:17px; font-weight:750; letter-spacing:-.02em; }
-  .authsub { font-size:12.5px; opacity:.6; margin-top:2px; }
-  .authswitch { text-align:center; font-size:12.5px; opacity:.72; }
   /* 顶栏两个浮层自带 8px 14px 内边距,会把面板自己的分隔线和滚动条挤离圆角。
      用 content-class 去掉,而不是 raw 模式 —— raw 会连底色和圆角一起丢掉。 */
   .n-popover.n-popover-shared > .flushpop { padding:0; }
@@ -213,23 +203,22 @@
     /* 写死宽度的三个浮层:330 / 250 / 224 在 390px 上会顶到屏幕边。 */
     .annpanel, .crpanel, .crpanel-wide { width:auto;
       max-width:calc(100vw - 34px); }
-    .authwrap { padding:20px 14px; }
   }
 </style>
-<link rel="stylesheet" href="/static/portal-console.css?v=maas-console-5">
+<link rel="stylesheet" href="/static/portal-console.css?v=auth-orbit-2">
 </head>
 <body>
 <div id="app"></div>
 <!-- /portal 从根路径提供,资源必须写绝对路径:相对路径会被解析成 /portal/... 而 404。 -->
 <script src="/static/vue.global.prod.js"></script>
 <script src="/static/naive-ui.prod.js"></script>
-<script src="/static/portal-shared.js?v=maas-console-5"></script>
+<script src="/static/portal-shared.js?v=directory-2"></script>
 <template id="portal-modules">
-  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=maas-console-6"></script>
-  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=maas-console-6"></script>
+  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=directory-2"></script>
+  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=directory-2"></script>
   <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=gpt-reset-direct-2"></script>
   <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=maas-console-5"></script>
 </template>
-<script src="/portal-app.js?v=maas-console-6"></script>
+<script src="/portal-app.js?v=auth-orbit-2"></script>
 </body>
 </html>

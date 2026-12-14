@@ -147,6 +147,116 @@
     return route.query.size ? "?" + route.query : "";
   }
 
+  // 点阵球只在挂载时绘制一次。光点和轨道的运动由 CSS 驱动，切换表单时保持连续。
+  const GLOBE_RADIUS = 202;
+  function paintGlobe(canvas) {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const r = GLOBE_RADIUS, tau = 2 * Math.PI;
+    ctx.setTransform(canvas.width / 720, 0, 0, canvas.height / 720, canvas.width / 2, canvas.height / 2);
+    const disk = (x, y, radius, paint) => {
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, tau);
+      ctx.fillStyle = paint;
+      ctx.fill();
+    };
+    const light = (x, y, radius, colors) => {
+      const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
+      for (const [position, color] of colors) gradient.addColorStop(position, color);
+      return gradient;
+    };
+    disk(0, 0, 355, light(0, 0, 355, [[0,"#3264ff"],[.53,"#245bffa6"],[.64,"#175cff46"],[1,"#2544ff00"]]));
+    disk(0, 0, r, light(88, -155, 390, [[0,"#2673fa"],[.32,"#123ba6"],[.7,"#081b59"],[1,"#3226b1"]]));
+    disk(0, 0, r, light(0, 0, r, [[0,"#02093236"],[.76,"#09257200"],[.96,"#418eff50"],[1,"#abe8ffab"]]));
+
+    // 用经纬线采样球面，前后两层有不同的亮度。纬度的偏移构成流动的波纹。
+    for (let row = 1; row < 114; row++) {
+      const lat = Math.PI * (row / 114 - .5);
+      const count = Math.round(Math.cos(lat) * 224);
+      for (let col = 0; col < count; col++) {
+        const lon = tau * col / count;
+        const wave = Math.sin(3 * lon + 5 * lat) + .5 * Math.sin(6 * lon - 4 * lat);
+        const phi = lat + .1 * wave * Math.cos(lat);
+        const x = Math.cos(phi) * Math.sin(lon);
+        const y = Math.sin(phi), z = Math.cos(phi) * Math.cos(lon);
+        const band = .5 + .5 * Math.sin(12 * lat + 3.5 * wave);
+        const strength = .32 + .5 * band + .18 * (1 - Math.abs(z));
+        ctx.globalAlpha = z > 0 ? strength : .12 * strength;
+        disk(r * x, r * (.94 * y - .341 * z), .42 + .79 * strength,
+          band > .82 ? "#d4faff" : x + y > .6 ? "#a4a6ff" : "#72cdff");
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "lighter";
+    disk(100, -174, 122, light(100, -174, 122, [[0,"#b7edff"],[.09,"#65caffbc"],[.38,"#2082ff65"],[1,"#0c5bfa00"]]));
+    disk(-114, 162, 102, light(-114, 162, 102, [[0,"#967fffbd"],[.2,"#754aff75"],[1,"#672cff00"]]));
+  }
+
+  // 省略球背面被遮住的弧段，光点沿同一条可见曲线运行。
+  function signalOrbit(rx, ry, tilt, color, period, delay) {
+    const y = ry * Math.sqrt((rx * rx - GLOBE_RADIUS ** 2) / (rx * rx - ry * ry));
+    const x = Math.sqrt(GLOBE_RADIUS ** 2 - y * y);
+    return { path: "M " + x + " " + -y + " A " + rx + " " + ry + " 0 1 1 " + -x + " " + -y,
+      transform: "rotate(" + tilt + ")", style: {color, "--period": period + "s", "--delay": -delay + "s"} };
+  }
+
+  const AuthFrame = {
+    components: { Ic:P.Ic },
+    setup() {
+      const globe = ref(null);
+      const orbits = [
+        signalOrbit(308, 83, -24, "#85cdff", 11, 3.25),
+        signalOrbit(276, 128, 29, "#98a8ff", 16, 10.6),
+        signalOrbit(260, 64, -61, "#64baff", 13, 1.5),
+      ];
+      onMounted(() => paintGlobe(globe.value));
+      // 鼠标坐标以装饰区中心为原点，移动时只更新背景层，不触发表单重绘。
+      const motion = window.matchMedia("(prefers-reduced-motion: no-preference)");
+      function follow(event) {
+        if (event.pointerType !== "mouse" || !motion.matches) return;
+        const panel = event.currentTarget;
+        const rect = panel.getBoundingClientRect();
+        panel.style.setProperty("--aim-x", (event.clientX - rect.left) * 2 / rect.width - 1);
+        panel.style.setProperty("--aim-y", (event.clientY - rect.top) * 2 / rect.height - 1);
+        panel.classList.add("is-tracking");
+      }
+      function recenter({currentTarget:panel}) {
+        panel.classList.remove("is-tracking");
+        panel.style.removeProperty("--aim-x");
+        panel.style.removeProperty("--aim-y");
+      }
+      return { dark, globe, orbits, follow, recenter };
+    },
+    template:`
+<main class="authwrap">
+  <aside class="auth-scene" @pointermove="follow" @pointerleave="recenter" @pointercancel="recenter">
+    <div class="auth-sky" aria-hidden="true">
+      <canvas ref="globe" width="1440" height="1440"></canvas>
+      <svg viewBox="-360 -360 720 720" fill="none" stroke-linecap="round">
+        <g v-for="o in orbits" :key="o.transform" :transform="o.transform" :style="o.style">
+          <path :d="o.path" stroke="currentColor" stroke-width="0.95" opacity=".55"/>
+          <path :d="o.path" class="auth-signal" pathLength="100" stroke="currentColor" stroke-width="2" stroke-dasharray="7 113" opacity=".6"/>
+          <path :d="o.path" class="auth-signal" pathLength="100" stroke="currentColor" stroke-width="14" stroke-dasharray=".01 119.99" filter="blur(4px)"/>
+          <path :d="o.path" class="auth-signal" pathLength="100" stroke="white" stroke-width="6" stroke-dasharray=".01 119.99"/>
+        </g>
+      </svg>
+    </div>
+    <a class="authbrand" :href="$site.features.home===false ? undefined : '/'">
+      <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
+      <span>{{ $site.name }}</span>
+    </a>
+    <strong class="auth-caption">一个 API，连接多种模型</strong>
+  </aside>
+  <button type="button" class="auth-theme" @click="dark=!dark"
+    :aria-label="dark?'切换为浅色模式':'切换为深色模式'" :title="dark?'浅色模式':'深色模式'">
+    <Ic :name="dark?'sun':'moon'" :size="19"/>
+  </button>
+  <section class="auth-panel">
+    <div class="authcard"><slot/></div>
+  </section>
+</main>`,
+  };
+
   const SmsProof = {
     props: { phone:String, code:String, email:String },
     emits: ["update:phone", "update:code"],
@@ -179,32 +289,33 @@
       return { send, pending, wait, error, sent };
     },
     template:`
-      <div class="sms-proof">
-      <n-form-item label="手机号码" label-placement="top">
+      <div class="auth-field">
+        <label for="auth-phone">手机号码</label>
         <n-input :value="phone" @update:value="$emit('update:phone',$event)" maxlength="32"
-          :disabled="pending" placeholder="大陆手机号或含国际区号的号码" :input-props="{type:'tel',autocomplete:'tel'}"/>
-      </n-form-item>
-      <n-form-item label="短信验证码" label-placement="top">
-        <n-input-group>
+          :disabled="pending" placeholder="大陆手机号或含国际区号的号码" :input-props="{id:'auth-phone',type:'tel',autocomplete:'tel'}"/>
+      </div>
+      <div class="auth-field">
+        <label for="auth-sms">短信验证码</label>
+        <div class="auth-code">
           <n-input :value="code" @update:value="$emit('update:code',$event)" maxlength="6"
-            placeholder="6 位短信码" :input-props="{inputmode:'numeric',autocomplete:'one-time-code'}"/>
-          <n-button :loading="pending" :disabled="wait>0" @click="send">{{ wait ? wait+' 秒后重发' : '发送短信' }}</n-button>
-        </n-input-group>
-      </n-form-item>
-      <n-text v-if="error" type="error">{{error}}</n-text>
-      <n-text v-else-if="sent" depth="3">短信已发送，{{sent}} 分钟内有效。</n-text>
+            placeholder="6 位短信码" :input-props="{id:'auth-sms',inputmode:'numeric',autocomplete:'one-time-code'}"/>
+          <n-button attr-type="button" :loading="pending" :disabled="wait>0" @click="send">{{ wait ? wait+' 秒后重发' : '发送短信' }}</n-button>
+        </div>
+        <small v-if="error" class="auth-error" role="alert">{{error}}</small>
+        <small v-else-if="sent" role="status">短信已发送，{{sent}} 分钟内有效。</small>
       </div>`
   };
 
   /* 注册入口按服务端策略展示。 */
   const Auth = {
-    components: { SmsProof },
+    components: { SmsProof, Ic: P.Ic },
     props: ["mode", "ref0", "next"],
     setup(props) {
       const f = ref({ email: "", password: "", invite: props.ref0 || "", code: "",
         registrationInvite: "", verification_code: "", phone:"", sms_code:"" });
       const busy = ref(false);
       const err = ref("");
+      const ticket = ref("");
       const reg = computed(() => props.mode === "register");
       watch(() => props.ref0, (value) => { f.value.invite = value || ""; f.value.registrationInvite = ""; });
       const registrationPolicy = ref(null), agreement = ref(null), accepted = ref(false);
@@ -213,7 +324,11 @@
         if (agreement.value?.id !== active?.id) accepted.value = false;
         agreement.value = active;
       }).catch(() => { err.value = "协议加载失败，请刷新重试"; });
-      watch(reg, (v) => { if (v) loadTerms(); }, { immediate:true });
+      watch(reg, (v) => {
+        err.value = "";
+        ticket.value = "";
+        if (v) loadTerms();
+      }, { immediate:true });
       onMounted(() => api("GET", "/registration-policy")
         .then((r) => { registrationPolicy.value = r; })
         .catch(() => { err.value = "注册方式加载失败，请刷新页面重试"; }));
@@ -240,15 +355,13 @@
           .catch((e) => { err.value = e.message; })
           .finally(() => { mailBusy.value = false; });
       };
-      /* 开了二次验证的账号:密码对了只拿到一张 5 分钟的票,再要一个验证码。 */
-      const ticket = ref("");
-
       const finish = (r) => {
         setToken(r.token);
         if (reg.value) msg.success("注册成功,你的邀请码 " + r.aff_code);
         location.hash = "#/" + authDestination(props.next);
       };
       const submit = () => {
+        if (busy.value) return;
         err.value = "";
         if (ticket.value) return submitCode();
         const email = (f.value.email || "").trim();
@@ -297,124 +410,103 @@
       };
       const backToPassword = () => { ticket.value = ""; err.value = ""; };
 
-      return { invalidRef: parseHash(location.hash).query.has("invalid_ref"), f, busy, err, reg, registrationPolicy, agreement, accepted, submit, ic,
+      return { invalidRef: parseHash(location.hash).query.has("invalid_ref"), f, busy, err, reg, registrationPolicy, agreement, accepted, submit,
         ticket, backToPassword, mailBusy, mailWait, mailSent, sendRegistrationCode,
         nextQuery: computed(() => loginQuery(authDestination(props.next), props.ref0)) };
     },
     template: `
-<div class="authwrap">
-  <n-card class="authcard" :bordered="false" size="large">
-    <div class="authbrand">
-      <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
-      <div>
-        <div class="authname">{{ $site.name }}</div>
-        <div class="authsub">{{ ticket ? '二次验证' : reg ? '注册新账号' : '登录控制台' }}</div>
-      </div>
+<template v-if="ticket">
+  <h1>二次验证</h1>
+  <p class="auth-subtitle">输入 {{ f.email }} 的身份验证器中显示的 6 位验证码。</p>
+  <form class="auth-form" @submit.prevent="submit">
+    <div class="auth-field">
+      <label for="login-otp">验证码</label>
+      <n-input v-model:value="f.code" placeholder="6 位验证码" maxlength="8"
+        :input-props="{id:'login-otp',inputmode:'numeric',autocomplete:'one-time-code'}"/>
     </div>
-    <n-form v-if="ticket" :show-feedback="false" @submit.prevent="submit">
-      <n-space vertical :size="14">
-        <n-text depth="3" style="font-size:12.5px">
-          {{ f.email }} 开启了二次验证,输入 authenticator 里当前的 6 位验证码。</n-text>
-        <n-form-item label="验证码" label-placement="top">
-          <n-input v-model:value="f.code" placeholder="123456" maxlength="8"
-            :input-props="{inputmode:'numeric',autocomplete:'one-time-code'}"
-            @keyup.enter="submit"/>
-        </n-form-item>
-        <n-alert v-if="err" type="error" :bordered="false" :show-icon="false"
-          style="font-size:12.5px">{{ err }}</n-alert>
-        <n-button type="primary" block :loading="busy" @click="submit">验证并登录</n-button>
-        <div class="authswitch">
-          <n-button text type="primary" @click="backToPassword">返回重新输入密码</n-button>
-        </div>
-      </n-space>
-    </n-form>
-    <section v-if="reg && registrationPolicy && registrationPolicy.closed"
-      class="signup-content" aria-label="当前已关闭注册">
-      <h1 class="signup-title">当前已关闭注册</h1>
-      <p class="signup-intro">站点暂时不再接受新账号。已有账号可以正常登录。</p>
-      <n-button class="signup-primary" type="primary" block tag="a" :href="'#/login' + nextQuery">返回登录</n-button>
-      <p class="signup-verification">如需账号，请联系站长。</p>
-    </section>
-    <section v-else-if="reg && !registrationPolicy" class="signup-content">
-      <n-alert v-if="err" type="error">{{err}}</n-alert><n-spin v-else size="small"/>
-    </section>
-    <n-form v-else :show-feedback="false" @submit.prevent="submit">
-      <n-space vertical :size="14">
-        <n-form-item label="邮箱" label-placement="top">
-          <n-input v-model:value="f.email" placeholder="you@example.com"
-            :input-props="{type:'email',autocomplete:'username'}"/>
-        </n-form-item>
-        <template v-if="reg">
-          <n-text depth="3" style="font-size:12px">
-            {{registrationPolicy?.email_domains?.length?'支持 '+registrationPolicy.email_domains.join('、')+'。':''}}QQ 和 Gmail 请使用主邮箱。
-          </n-text>
-          <n-form-item label="邮件验证码" label-placement="top">
-            <n-input-group>
-              <n-input v-model:value="f.verification_code" placeholder="6 位验证码" maxlength="6"
-                :input-props="{inputmode:'numeric',autocomplete:'one-time-code'}"/>
-              <n-button :loading="mailBusy" :disabled="mailWait > 0" @click="sendRegistrationCode">
-                {{ mailWait ? mailWait + ' 秒后重发' : '发送验证码' }}
-              </n-button>
-            </n-input-group>
-          </n-form-item>
-          <n-text v-if="mailSent" depth="3" style="font-size:12px">
-            验证码已发送至 {{ mailSent.email }}，{{ mailSent.minutes }} 分钟内有效。
-          </n-text>
-          <SmsProof v-if="registrationPolicy?.sms_required" v-model:phone="f.phone" v-model:code="f.sms_code" :email="f.email"/>
-        </template>
-        <n-form-item :label="reg ? '密码(至少 6 位)' : '密码'"
-          label-placement="top">
-          <n-input v-model:value="f.password" type="password"
-            show-password-on="click" placeholder="••••••"
-            :input-props="{autocomplete: reg ? 'new-password' : 'current-password'}"
-            @keyup.enter="submit"/>
-        </n-form-item>
-        <div v-if="reg && agreement">
-          <details class="ops-terms"><summary>{{ agreement.title }} · 第 {{ agreement.id }} 版</summary><p>{{ agreement.content }}</p></details>
-          <n-checkbox v-model:checked="accepted">我已阅读并同意本版协议</n-checkbox>
-        </div>
-        <n-alert v-if="reg && invalidRef" type="warning">邀请链接缺少有效的返佣码，请核对来源。</n-alert>
-        <n-form-item v-if="reg" label="邀请码 / 返佣码" label-placement="top">
-          <n-input v-model:value="f.invite"
-            placeholder="分享链接携带的返佣码或一次性邀请码"
-            @keyup.enter="submit"/>
-        </n-form-item>
-        <n-form-item v-if="reg && f.invite" label="另有一次性注册邀请码" label-placement="top">
-          <n-input v-model:value="f.registrationInvite" placeholder="邀请制开启且已填返佣码时使用"/>
-        </n-form-item>
-        <n-alert v-if="err" type="error" :bordered="false" :show-icon="false"
-          style="font-size:12.5px">{{ err }}</n-alert>
-        <n-button type="primary" block :loading="busy" @click="submit">
-          {{ reg ? '注册' : '登录' }}</n-button>
-        <template v-if="!reg">
-          <div class="authswitch" style="margin-top:-6px;text-align:right">
-            <n-button text size="tiny" tag="a" href="#/forgot">忘记密码?</n-button>
-          </div>
-        </template>
-        <div class="authswitch">
-          <span v-if="reg">已有账号?
-            <n-button text type="primary" tag="a" :href="'#/login' + nextQuery">去登录
-            </n-button></span>
-          <span v-else>还没有账号?
-            <n-button text type="primary" tag="a" :href="'#/register' + nextQuery">注册
-            </n-button></span>
-        </div>
-        <!-- 模型广场不需要登录,登录页得给个入口,否则这页只有知道 hash 的人找得到。 -->
-        <div class="authswitch" style="margin-top:-6px">
-          不想注册也能先看看
-          <n-button v-if="$site.features.public_models!==false" text type="primary" tag="a" href="#/plaza">模型广场
+    <p v-if="err" class="auth-error" role="alert">{{err}}</p>
+    <n-button type="primary" class="auth-submit" attr-type="submit" block :loading="busy">验证并登录</n-button>
+  </form>
+  <div class="authswitch"><button type="button" @click="backToPassword">返回密码登录</button></div>
+</template>
+<template v-else-if="reg && registrationPolicy?.closed">
+  <h1>当前已关闭注册</h1>
+  <p class="auth-subtitle">已有账号可以直接登录。如需新账号，请联系站长。</p>
+  <n-button class="auth-submit" type="primary" block tag="a" :href="'#/login' + nextQuery">返回登录</n-button>
+</template>
+<template v-else-if="reg && !registrationPolicy">
+  <n-alert v-if="err" type="error">{{err}}</n-alert><n-spin v-else size="small" aria-label="正在加载注册方式"/>
+</template>
+<template v-else>
+  <h1>{{reg ? '创建账号' : '欢迎回来'}}</h1>
+  <p v-if="!reg" class="auth-subtitle">登录 {{ $site.name }} 控制台</p>
+  <form class="auth-form" :class="{'is-register':reg}" novalidate @submit.prevent="submit">
+    <div class="auth-field">
+      <label for="auth-email">邮箱</label>
+      <n-input v-model:value="f.email" placeholder="请输入邮箱地址"
+        :input-props="{id:'auth-email',type:'email',autocomplete:'username'}">
+        <template #prefix><Ic name="mail" :size="19"/></template>
+      </n-input>
+      <small v-if="reg">{{ registrationPolicy.email_domains?.length ? '支持 '+registrationPolicy.email_domains.join('、')+'。' : '' }}QQ 和 Gmail 请使用主邮箱。</small>
+    </div>
+    <template v-if="reg">
+      <div class="auth-field">
+        <label for="auth-code">邮件验证码</label>
+        <div class="auth-code">
+          <n-input v-model:value="f.verification_code" placeholder="6 位验证码" maxlength="6"
+            :input-props="{id:'auth-code',inputmode:'numeric',autocomplete:'one-time-code'}"/>
+          <n-button attr-type="button" :loading="mailBusy" :disabled="mailWait>0" @click="sendRegistrationCode">
+            {{mailWait ? mailWait+' 秒后重发' : '发送验证码'}}
           </n-button>
         </div>
-      </n-space>
-    </n-form>
-  </n-card>
-</div>`,
+        <small v-if="mailSent" role="status">已发送至 {{mailSent.email}}，{{mailSent.minutes}} 分钟内有效。</small>
+      </div>
+      <SmsProof v-if="registrationPolicy.sms_required" v-model:phone="f.phone" v-model:code="f.sms_code" :email="f.email"/>
+    </template>
+    <div class="auth-field">
+      <div class="auth-label">
+        <label for="auth-password">密码</label>
+        <a v-if="!reg" href="#/forgot">忘记密码？</a>
+      </div>
+      <n-input v-model:value="f.password" type="password" show-password-on="click"
+        :placeholder="reg ? '至少 6 位' : '请输入密码'"
+        :input-props="{id:'auth-password',autocomplete:reg?'new-password':'current-password'}">
+        <template #prefix><Ic name="key" :size="18"/></template>
+      </n-input>
+    </div>
+    <template v-if="reg">
+      <n-alert v-if="invalidRef" type="warning">邀请链接缺少有效的返佣码，请核对来源。</n-alert>
+      <div class="auth-field">
+        <div class="auth-label">
+          <label for="auth-invite">邀请码 / 返佣码</label>
+          <small>{{registrationPolicy.require_invite ? '需要一次性邀请码' : '选填'}}</small>
+        </div>
+        <n-input v-model:value="f.invite" placeholder="输入邀请码或返佣码" :input-props="{id:'auth-invite'}"/>
+      </div>
+      <div v-if="f.invite" class="auth-field">
+        <label for="auth-extra-invite">另有一次性注册邀请码</label>
+        <n-input v-model:value="f.registrationInvite" placeholder="已填写返佣码时使用" :input-props="{id:'auth-extra-invite'}"/>
+      </div>
+      <div v-if="agreement">
+        <details class="ops-terms"><summary>{{ agreement.title }} · 第 {{ agreement.id }} 版</summary><p>{{ agreement.content }}</p></details>
+        <n-checkbox v-model:checked="accepted">我已阅读并同意本版协议</n-checkbox>
+      </div>
+    </template>
+    <p v-if="err" class="auth-error" role="alert">{{err}}</p>
+    <n-button type="primary" class="auth-submit" attr-type="submit" block :loading="busy">{{reg?'注册':'登录'}}</n-button>
+  </form>
+  <div class="authswitch">
+    <span v-if="reg">已有账号？<a :href="'#/login' + nextQuery">去登录</a></span>
+    <span v-else>还没有账号？<a :href="'#/register' + nextQuery">注册</a></span>
+  </div>
+</template>`,
   };
 
-  /* 找回密码两步共用一张卡:forgot 填邮箱发链接,reset 带着邮件里的 token 设新密码。
+  /* 找回密码两步共用表单:forgot 填邮箱发链接,reset 带着邮件里的 token 设新密码。
      邮箱不存在服务端也回「已发送」(不可枚举),所以这里的成功提示只能说
      「如果该邮箱已注册,会收到邮件」。 */
   const Recover = {
+    components: { Ic:P.Ic },
     props: ["mode", "token"],
     setup(props) {
       const email = ref("");
@@ -455,56 +547,36 @@
       return { email, pw, pw2, busy, err, done, isReset, sendLink, doReset };
     },
     template: `
-<div class="authwrap">
-  <n-card class="authcard" :bordered="false" size="large">
-    <div class="authbrand">
-      <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
-      <div>
-        <div class="authname">{{ $site.name }}</div>
-        <div class="authsub">{{ isReset ? '设置新密码' : '找回密码' }}</div>
-      </div>
+<h1>{{ isReset ? '设置新密码' : '找回密码' }}</h1>
+<p class="auth-subtitle" v-if="!isReset && !done">我们会将重置链接发到你的注册邮箱。</p>
+<n-alert v-if="done" class="auth-sent" type="success" :bordered="false">
+  如果 <b>{{ email }}</b> 已注册，你会收到重置链接，30 分钟内有效。请同时检查垃圾邮件。
+</n-alert>
+<form v-else class="auth-form" novalidate @submit.prevent="isReset ? doReset() : sendLink()">
+  <template v-if="isReset">
+    <div class="auth-field">
+      <label for="reset-password">新密码</label>
+      <n-input v-model:value="pw" type="password" show-password-on="click"
+        placeholder="至少 6 位" :input-props="{id:'reset-password',autocomplete:'new-password'}"/>
     </div>
-    <n-form :show-feedback="false" @submit.prevent="isReset ? doReset() : sendLink()">
-      <n-space vertical :size="14">
-        <template v-if="isReset">
-          <n-form-item label="新密码(至少 6 位)" label-placement="top">
-            <n-input v-model:value="pw" type="password" show-password-on="click"
-              placeholder="••••••" :input-props="{autocomplete:'new-password'}"/>
-          </n-form-item>
-          <n-form-item label="再输一次" label-placement="top">
-            <n-input v-model:value="pw2" type="password" show-password-on="click"
-              placeholder="••••••" :input-props="{autocomplete:'new-password'}"
-              @keyup.enter="doReset"/>
-          </n-form-item>
-          <n-alert v-if="err" type="error" :bordered="false" :show-icon="false"
-            style="font-size:12.5px">{{ err }}</n-alert>
-          <n-button type="primary" block :loading="busy" @click="doReset">
-            重置密码</n-button>
-        </template>
-        <template v-else-if="done">
-          <n-alert type="success" :bordered="false" :show-icon="false">
-            如果 <b>{{ email }}</b> 是已注册的邮箱,重置链接已经发出,30 分钟内有效。
-            没收到请查看垃圾邮件,或稍后再试一次。
-          </n-alert>
-        </template>
-        <template v-else>
-          <n-form-item label="注册邮箱" label-placement="top">
-            <n-input v-model:value="email" placeholder="you@example.com"
-              :input-props="{type:'email',autocomplete:'username'}"
-              @keyup.enter="sendLink"/>
-          </n-form-item>
-          <n-alert v-if="err" type="error" :bordered="false" :show-icon="false"
-            style="font-size:12.5px">{{ err }}</n-alert>
-          <n-button type="primary" block :loading="busy" @click="sendLink">
-            发送重置链接</n-button>
-        </template>
-        <div class="authswitch">
-          <n-button text type="primary" tag="a" href="#/login">返回登录</n-button>
-        </div>
-      </n-space>
-    </n-form>
-  </n-card>
-</div>`,
+    <div class="auth-field">
+      <label for="confirm-password">确认新密码</label>
+      <n-input v-model:value="pw2" type="password" show-password-on="click"
+        placeholder="再次输入新密码" :input-props="{id:'confirm-password',autocomplete:'new-password'}"/>
+    </div>
+  </template>
+  <div v-else class="auth-field">
+    <label for="recover-email">注册邮箱</label>
+    <n-input v-model:value="email" placeholder="请输入邮箱地址" :input-props="{id:'recover-email',type:'email',autocomplete:'username'}">
+      <template #prefix><Ic name="mail" :size="19"/></template>
+    </n-input>
+  </div>
+  <p v-if="err" class="auth-error" role="alert">{{err}}</p>
+  <n-button class="auth-submit" type="primary" block attr-type="submit" :loading="busy">
+    {{ isReset ? '重置密码' : '发送重置链接' }}
+  </n-button>
+</form>
+<div class="authswitch"><a href="#/login">返回登录</a></div>`,
   };
 
   /* 顶栏公告铃铛。已读状态在后端(announcement_reads 表),不放 localStorage ——
@@ -722,7 +794,7 @@
 </n-modal>`,
   };
 
-  // 只组织已授权的页面，父菜单不占用路由。协作概览与侧栏共用常用工具顺序。
+  // 只组织已授权的页面，父菜单不占用路由。无 tab 的旧链接按侧栏顺序进入首个可用工具。
   const teamPriority = ["staff","desk","customers","requests","finance","funds"];
   const teamShortcuts = tools => teamPriority.map(tab => tools.find(t => t.tab === tab)).filter(Boolean);
   const folders = {
@@ -843,38 +915,6 @@
 </div>`,
   };
 
-  const teamHome = {key:"ops", label:"团队协作", icon:"users", group:"平台管理",
-    description:"按岗位分工处理平台事务，管理团队成员和权限"};
-  const TeamHub = {
-    props:["tools","permissions","tab"], components:{Ic:P.Ic},
-    setup(props) {
-      const main = computed(() => {
-        const primary = teamShortcuts(props.tools);
-        return primary.length ? primary : props.tools;
-      });
-      const more = computed(() => props.tools.filter(t=>!main.value.includes(t)));
-      return { main, more };
-    },
-    template:`
-    <div class="team-hub">
-      <div class="team-grid">
-        <a v-for="item in main" :href="'#/'+item.key" :key="item.key" class="team-tool">
-          <span class="tool-glyph"><Ic :name="item.icon" :size="20"/></span>
-          <div><b>{{item.label}}</b><p>{{item.description}}</p></div><Ic name="chevronRight" :size="16"/>
-        </a>
-      </div>
-      <details v-if="more.length" class="team-extra">
-        <summary>更多工具 <span>{{more.length}}</span><Ic name="chevronDown" :size="16"/></summary>
-        <div class="team-grid">
-          <a v-for="item in more" :href="'#/'+item.key" :key="item.key" class="team-tool">
-            <span class="tool-glyph"><Ic :name="item.icon" :size="18"/></span>
-            <div><b>{{item.label}}</b><p>{{item.description}}</p></div><Ic name="chevronRight" :size="16"/>
-          </a>
-        </div>
-      </details>
-    </div>`,
-  };
-
   /* 只有菜单授权过的页面进入搜索。#编号 快捷入口只构造站内链接，不预取账户资料。 */
   const userDestinations = [
     ["users", "用户资料", "user_id"], ["logs", "调用记录", "user_id"],
@@ -950,7 +990,7 @@
   };
 
   const App = {
-    components: { Auth, Recover, Ic: P.Ic, Avatar: P.Avatar,
+    components: { AuthFrame, Auth, Recover, Ic: P.Ic, Avatar: P.Avatar,
       Bell: Bell, Balance: Balance, QuotaMini: QuotaMini, AnnPopup: AnnPopup,
       ConsoleSidebar, QuickFinder },
 
@@ -1035,7 +1075,6 @@
       const page = computed(() => {
         if (path.value === "admin") return adminTab.value === "pool" ? poolAdmin : admin;
         if (!isOps.value) return pagesByKey.get(path.value)?.component;
-        if (!opsTab.value) return TeamHub;
         if (opsTab.value === "desk") return pagesByKey.get("support").component;
         return opsTab.value === "funds" ? funds : ops;
       });
@@ -1048,15 +1087,21 @@
         && (!["finance","funds"].includes(n.tab) || permissions.value.includes("amounts"))
         && (n.tab !== "funds" || permissions.value.includes("finance"))));
       const opsTab = computed(() => route.value.query.get("tab") || "");
-      const opsPage = computed(() => opsTab.value ? staffPages.value.find(n => n.tab === opsTab.value)
-        : staffPages.value.length ? teamHome : null);
+      const primaryTools = computed(() => teamShortcuts(staffPages.value));
+      const opsPage = computed(() => staffPages.value.find(n => n.tab === opsTab.value));
+      watch(() => isOps.value && !opsTab.value && (primaryTools.value[0] || staffPages.value[0]), first => {
+        if (!first) return;
+        const query = new URLSearchParams(route.value.query);
+        query.set("tab", first.tab);
+        history.replaceState(history.state, "", "#/ops?" + query);
+        route.value = {path:"ops", query};
+      }, {immediate:true});
       const activeNav = computed(() => isOps.value ? opsPage.value?.key
         : isAdmin.value && ["settings","governance"].includes(adminTab.value)
           ? P.SETTINGS_NAV.find(n=>n.tab===adminTab.value && n.key===route.value.query.get("section"))?.target ||
             P.SETTINGS_NAV.find(n=>n.tab===adminTab.value)?.target
           : isAdmin.value ? "admin?tab=" + adminTab.value : path.value);
-      const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(opsTab.value==="desk"?{manage:canManage.value}:{}),
-          ...(!opsTab.value ? {tools:staffPages.value} : {}) }
+      const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(opsTab.value==="desk"?{manage:canManage.value}:{}) }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
       const pageKey = computed(() => {
@@ -1068,7 +1113,7 @@
       });
       const meta = computed(() => {
         if (isOps.value) return {title: opsPage.value?.label || "团队协作",
-          sub: opsTab.value ? opsPage.value?.description : canManage.value ? teamHome.description : "这里列出了当前岗位可使用的工具",
+          sub: opsPage.value?.description,
           group: opsPage.value?.group || "团队协作"};
         if (isAdmin.value) {
           const n = P.ADMIN_NAV.find((item) => item.key === adminTab.value);
@@ -1181,12 +1226,11 @@
         const pages = [], tools = staffPages.value;
         if (canManage.value) pages.push({...P.ADMIN_NAV.find(n=>n.key==="stats"),key:"admin?tab=stats"});
         if (tools.length) {
-          const primary = teamShortcuts(tools);
-          pages.push({...teamHome, label:"协作概览", folder:"team"});
-          for (const tool of primary) pages.push({...tool, group:teamHome.group, folder:"team"});
+          const primary = primaryTools.value;
+          for (const tool of primary) pages.push({...tool, group:"平台管理", folder:"team"});
           for (const tool of tools) {
             if (primary.includes(tool) || tool.tab === "terms") continue;
-            pages.push({...tool, group:teamHome.group, folder:null});
+            pages.push({...tool, group:"平台管理", folder:null});
           }
         }
         if (canManage.value) {
@@ -1234,7 +1278,7 @@
           ...P.ADMIN_NAV.map(n => ({ ...n, key: "admin?tab=" + n.key, group: "管理后台 · " + n.group })),
           ...P.SETTINGS_NAV.map(n => ({ ...n, key: n.target, group: "后台设置 · " + n.group })),
         ] : [];
-        const team = staffPages.value.length ? [teamHome, ...staffPages.value] : [];
+        const team = staffPages.value;
         // 同名页面优先当前工作区，例如个人邀请链接与全站返利设置。
         const pages = isOps.value ? [...team, ...management, ...personal]
           : isAdmin.value ? [...management, ...team, ...personal] : [...personal, ...management, ...team];
@@ -1362,22 +1406,29 @@
 <n-config-provider :theme="theme" :theme-overrides="themeOverrides"
   :locale="zhCN" :date-locale="dateZhCN">
 <n-global-style/>
-<template v-if="isAuth">
+<AuthFrame v-if="isAuth">
   <!-- key 按路径:forgot → reset 是同一个组件换 mode,不重建的话表单里的
        邮箱框和上一步的报错会原地留下来。 -->
   <Recover v-if="path === 'forgot' || path === 'reset'" :key="path" :mode="path"
     :token="route.query.get('token') || ''"/>
   <Auth v-else :mode="path" :ref0="route.query.get('ref') || ''" :next="authDestination(route.query.get('next'), route.query)"/>
-</template>
+</AuthFrame>
 <n-layout v-else class="console-shell" has-sider position="absolute">
   <!-- 桌面保留折叠图标栏；手机以独立抽屉呈现同一套导航。 -->
-  <n-layout-sider v-if="!narrow" class="console-sider" bordered collapse-mode="width"
+  <n-layout-sider v-if="!narrow" id="console-desktop-nav" class="console-sider" bordered collapse-mode="width"
     :collapsed-width="68" :width="240" :collapsed="collapsed"
     :native-scrollbar="false"
     @collapse="setSider(true)" @expand="setSider(false)">
     <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed"
       :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @expand="setSider(false)" @nav="nav"/>
   </n-layout-sider>
+  <div v-if="!narrow" class="console-fold-anchor">
+    <button class="console-fold" type="button" aria-controls="console-desktop-nav"
+      :aria-label="collapsed?'展开导航':'收起导航'" :title="collapsed?'展开导航':'收起导航'"
+      :aria-expanded="!collapsed" @click="setSider(!collapsed)">
+      <span><Ic name="chevronRight" :size="14"/></span>
+    </button>
+  </div>
   <!-- 抽屉负责焦点约束、Esc/遮罩关闭与关闭后归还焦点。 -->
   <n-drawer v-if="narrow" v-model:show="drawer" placement="left" :width="288">
     <n-drawer-content title="导航" closable body-content-style="padding:0">
@@ -1393,8 +1444,6 @@
           aria-label="打开导航" @click="setSider(false)">
           <Ic name="menu" :size="19"/>
         </n-button>
-        <button v-else class="console-fold" type="button" :aria-label="collapsed?'展开导航':'收起导航'" :aria-expanded="!collapsed"
-          @click="setSider(!collapsed)"><Ic name="rail" :size="19"/></button>
         <div class="console-breadcrumb" aria-label="当前位置">
           <span>{{ isAdmin || (isOps && canManage) ? '管理后台' : isOps ? '团队协作' : '控制台' }}</span><Ic name="chevronRight" :size="13"/>
           <strong>{{ meta.title }}</strong>
@@ -1444,7 +1493,6 @@
     </header>
     <main class="console-content" :data-page="isAdmin ? adminTab : path">
       <div v-if="!isAdmin && !['dashboard','playground','plaza','leaderboard','media','orgs'].includes(path)" class="console-page-heading">
-        <a v-if="isOps && pageProps.tab && !denied" class="console-text-link" href="#/ops">← 团队协作</a>
         <h1><PageTitle :text="meta.title" :key="path + (pageProps.tab || '')"/></h1><p>{{ meta.sub }}</p>
       </div>
     <n-spin v-if="loadingSite || ((isOps || path === 'admin' || path === 'share') && !me && authed && checkingIdentity)"/>

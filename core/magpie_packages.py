@@ -33,6 +33,10 @@ class PackageError(ValueError):
     pass
 
 
+class _SourceUnavailable(PackageError):
+    """连接中断或源站暂时不可用，可改查同一来源的另一份元数据。"""
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, _fp, code, msg, headers, _newurl):
         raise PackageError("插件源发生重定向，已停止下载")
@@ -47,9 +51,10 @@ def _download(url, limit):
         exc.close()
         if exc.code == 404:
             raise PackageError("未找到对应的 npm 包或版本，请核对包名或稍后再试") from None
-        raise PackageError(f"插件源暂不可用（HTTP {exc.code}）") from None
+        error = _SourceUnavailable if exc.code in (502, 503, 504) else PackageError
+        raise error(f"插件源暂不可用（HTTP {exc.code}）") from None
     except (OSError, HTTPException):
-        raise PackageError("连接插件源失败，请检查服务端网络后重试") from None
+        raise _SourceUnavailable("连接插件源失败，请检查服务端网络后重试") from None
     if len(data) > limit:
         raise PackageError("插件源返回的数据超过大小限制")
     return data
@@ -65,30 +70,51 @@ def _document(url):
     return data
 
 
+# 目录可检索的类型和当前可安装的供应商分开，查询不会授予安装资格。
+_EXTENSION_KINDS = ("page", "middleware", "tools", "agent")
+
+
+def _label(value, limit):
+    if isinstance(value, dict):
+        value = value.get("zh") or value.get("en")
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _plugin_entry(package, metadata):
+    providers = metadata.get("providers")
+    ids = [s[:80] for s in providers[:24] if isinstance(s, str) and s] if isinstance(providers, list) else []
+    kind = metadata.get("kind")
+    if ids:
+        kind = "provider"
+    elif kind not in _EXTENSION_KINDS:
+        kind = next((k for k in _EXTENSION_KINDS if metadata.get(k)), "unknown")
+    # 浏览器仅从站内加载已随版本发布的品牌资源。
+    icon = metadata.get("icon")
+    return {"package": package, "name": _label(metadata.get("name"), 96) or package,
+            "providers": ids, "kind": kind, "summary": _label(metadata.get("summary"), 300),
+            "icon": icon if isinstance(icon, str) and re.fullmatch("[a-z0-9-]{1,64}", icon) else ""}
+
+
 def _catalog():
     plugins = _document(REGISTRY).get("plugins")
     if not isinstance(plugins, list):
-        raise PackageError("喜鹊社区目录格式已改变")
+        raise PackageError("插件目录格式已改变")
     out = {}
     for item in plugins:
         if not isinstance(item, dict):
             continue
         name = item.get("package")
-        ids = item.get("providers")
-        if (not isinstance(name, str) or not PACKAGE.fullmatch(name) or len(name) > 214
-                or not isinstance(ids, list) or not ids):
+        if not isinstance(name, str) or len(name) > 214 or not PACKAGE.fullmatch(name):
             continue
-        summary = item.get("summary") or {}
-        description = summary.get("zh") or summary.get("en") if isinstance(summary, dict) else summary
-        out[name] = {"package": name, "name": str(item.get("name") or name)[:96],
-                     "providers": [s[:80] for s in ids[:24] if isinstance(s, str)],
-                     "summary": str(description or "")[:300]}
+        row = _plugin_entry(name, item)
+        if row["kind"] != "unknown":
+            out[name] = row
     if not out:
-        raise PackageError("社区目录暂无可识别的供应商插件")
+        raise PackageError("目录暂无可识别的插件")
     return list(out.values())
 
 
-def catalog(refresh=False):
+def catalog(refresh=False, *, include_extensions=False):
     global _cache
     error = ""
     with _CATALOG_LOCK:
@@ -99,20 +125,58 @@ def catalog(refresh=False):
                 _cache = (time.monotonic() + 900, items)
             except PackageError as exc:
                 error = str(exc)
-    result = {item["package"]: item for item in items}
+    result = {item["package"]: item for item in items
+              if include_extensions or item["kind"] == "provider"}
     for name in config.env_list("MAGPIE_PACKAGES"):
-        if PACKAGE.fullmatch(name):
-            result.setdefault(name, {"package": name, "name": name, "providers": [], "summary": "本站配置的 npm 包"})
+        if len(name) <= 214 and PACKAGE.fullmatch(name):
+            result.setdefault(name, _plugin_entry(name, {"summary": "本站配置的 npm 包"}))
     return list(result.values()), error
 
 
-def _validate_name(name):
+def _check_name(name):
     if len(name) > 214 or not PACKAGE.fullmatch(name):
         raise PackageError("请输入完整的 npm 包名，不能使用 URL 或文件路径")
+
+
+def _validate_name(name):
+    _check_name(name)
     if not name.startswith("@magpie-community/") and name not in config.env_list("MAGPIE_PACKAGES"):
         entries, error = catalog()
         if not any(entry["package"] == name for entry in entries):
-            raise PackageError(error or "该包不在插件目录或本站允许列表中")
+            raise PackageError(error or "该包不在供应商目录或本站允许列表中")
+
+
+def _npm_entry(package, info):
+    meta = info.get("magpie")
+    item = _plugin_entry(package, meta if isinstance(meta, dict) else {})
+    if not item["summary"]:
+        item["summary"] = _label(info.get("description"), 300)
+    return item
+
+
+def lookup(package, version=None):
+    """只读取指定包单个版本的公开元数据，不下载压缩包、不运行插件。"""
+    _check_name(package)
+    if version is not None and not VERSION.fullmatch(version):
+        raise PackageError("请输入完整的 npm 版本号")
+    url = NPM + package.replace("/", "%2f")
+    try:
+        info = _document(url + "/" + (version or "latest"))
+    except _SourceUnavailable:
+        # 单版本接口不可达时只回退到同一官方源的完整包信息，仍校验包名和版本。
+        info = _published_version(package, version)
+    actual = info.get("version")
+    if (info.get("name") != package or not isinstance(actual, str) or not VERSION.fullmatch(actual)
+            or (version is not None and actual != version)):
+        raise PackageError("npm 包名或版本与查询不符")
+    item = _npm_entry(package, info)
+    item["version"] = actual
+    if item["kind"] not in _EXTENSION_KINDS:
+        try:
+            _validate_name(package)
+        except PackageError as exc:
+            item["blocked"] = str(exc)
+    return item
 
 
 @dataclass(frozen=True)
@@ -140,8 +204,7 @@ def _dependency_specs(info):
     return tuple(sorted(dependencies.items()))
 
 
-def release(package, version=None):
-    _validate_name(package)
+def _published_version(package, version):
     data = _document(NPM + package.replace("/", "%2f"))
     tags, versions = data.get("dist-tags"), data.get("versions")
     if version is None and isinstance(tags, dict):
@@ -151,6 +214,15 @@ def release(package, version=None):
     info = versions.get(version) if isinstance(versions, dict) else None
     if not isinstance(info, dict) or info.get("name") != package or info.get("version") != version:
         raise PackageError("npm 包名或版本与所选版本不符")
+    return info
+
+
+def release(package, version=None):
+    _validate_name(package)
+    info = _published_version(package, version)
+    version = info["version"]
+    if _npm_entry(package, info)["kind"] in _EXTENSION_KINDS:
+        raise PackageError("该扩展需要其他运行环境，目前仅支持 API Key 对话供应商插件")
     dist = info["dist"] if isinstance(info.get("dist"), dict) else {}
     url = NPM + package + "/-/" + package.split("/")[-1] + "-" + version + ".tgz"
     integrity = dist.get("integrity") or ""
