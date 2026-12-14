@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from fastapi.routing import APIRoute
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 import config
 from core import auth
@@ -30,6 +30,9 @@ class SessionRoute(APIRoute):
 
         async def wrapped(request):
             response = await handler(request)
+            # Forwarded streams have no buffered body and cannot issue portal sessions.
+            if isinstance(response, StreamingResponse):
+                return response
             if request.headers.get("x-bitapi-session") == "cookie" and response.headers.get(
                     "content-type", "").startswith("application/json"):
                 body = json.loads(response.body)

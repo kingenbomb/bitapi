@@ -89,9 +89,11 @@ Compose 使用只读根文件系统、可写 `/data` 和 `/tmp`；产号结果�
 
 ### 喜鹊插件运行环境
 
-- 随应用交付 `routers/portal_magpie.py`、`core/magpie.py`、`core/magpie_packages.py`、`core/magpie_worker.mjs` 和商城前端。Dockerfile 从 Node 24 和 Bun 1.3.10 镜像复制运行程序。裸机部署时在服务账号的 PATH 中提供 Node.js 24，安装带生产依赖的包还需要 Bun。基础网关和内置插件可独立运行。
-- 目录和安装需要通过 HTTPS 访问 `raw.githubusercontent.com`、`registry.npmjs.org`。Bun 只接收生产依赖列表并禁用安装脚本。主包限制 12 MiB、2048 个条目、40 MiB 文件总量。运行进程通过标准输入输出通信，无新增监听端口。只向 Node 授予插件目录和兼容程序的读取权限，不授予文件写入和子进程权限。第三方代码可以联网，部署时按可信来源配置出站访问。
-- `settings.magpie_packages` 记录包、版本、校验值和供应商，启停状态按供应商保存。插件文件在数据库同级的 `<数据库文件名>.magpie/`，例如 `/data/bitapi.db.magpie/`。服务账号需能写入此目录。每次安装使用独立目录，旧目录保留，需预留空间。将插件目录和对应的数据库一起备份、恢复，且禁止由静态服务器对外提供。仅恢复数据库后文件缺失的供应商会停止调度，可在商城重新核对并安装。详见[喜鹊社区供应商](plugins.md#喜鹊社区供应商)。
+- 随应用交付 `routers/portal_magpie.py`、`core/magpie.py`、`core/magpie_packages.py`、`core/magpie_worker.mjs`、`core/magpie_pages.py`、`core/magpie_page.mjs` 和商城前端。Dockerfile 从 Node 24 和 Bun 1.3.10 镜像复制运行程序。裸机部署时在服务账号的 PATH 中提供 Node.js 24，安装带生产依赖的包还需要 Bun。基础网关和内置插件可独立运行。
+- 目录和安装需要通过 HTTPS 访问 `raw.githubusercontent.com`、`registry.npmjs.org`。Bun 只接收生产依赖列表并禁用安装脚本。主包限制 12 MiB、2048 个条目、40 MiB 文件总量。供应商进程通过标准输入输出通信，无新增监听端口。只向 Node 授予插件目录和兼容程序的读取权限，不授予文件写入和子进程权限。第三方代码可以联网，部署时按可信来源配置出站访问。
+- [模型指纹检测](plugins.md#模型指纹检测)启用后运行一个 Node.js 24 进程，只在 `127.0.0.1` 监听随机端口，由网关用进程独立的口令访问。无需开放端口。反向代理须允许 `/api/admin/plugins/magpie/fingerprint/api/events` 输出 SSE，关闭该路径的响应缓冲。管理页面使用沙箱 iframe、ES 模块和可传输流。服务器端保留 `settings.magpie_fingerprint_page` 的安装与启用状态，服务重启时自动恢复已启用的插件。
+- 页面进程仅能写入 `<数据库文件名>.magpie/fingerprint-data/`。该目录含管理员保存的供应商密钥、检测记录与参考库，请限制文件和备份访问。检测及手动更新参考库需要允许对应的出站连接。检测 SDK 固定使用包内版本。
+- `settings.magpie_packages` 记录包、版本、校验值和供应商，启停状态按供应商保存。插件文件在数据库同级的 `<数据库文件名>.magpie/`，例如 `/data/bitapi.db.magpie/`。服务账号需能写入此目录。每次安装使用独立目录，旧目录保留，需预留空间。将插件目录和对应的数据库一起备份、恢复，且禁止由静态服务器对外提供。仅恢复数据库后文件缺失的供应商会停止调度，可在商城重新核对并安装。详见[对话供应商插件](plugins.md#对话供应商插件)。
 
 站点公开模型开关控制游客目录，公开检测开关控制游客看到的状态和公告。旧状态页链接指向模型广场。注册流程直接展示需确认的协议。
 

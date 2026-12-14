@@ -69,6 +69,9 @@ PROVIDERS = {_MESSAGES.id: _MESSAGES}
 
 def restore(db, *, restart=False, sync=False):
     global PROVIDERS
+    if restart:
+        from core import magpie_pages
+        magpie_pages.restore(db)
     if restart or sync:
         from core import magpie
         previous = PROVIDERS
@@ -81,6 +84,8 @@ def restore(db, *, restart=False, sync=False):
 
 
 def shutdown():
+    from core import magpie_pages
+    magpie_pages.shutdown()
     for plugin in PROVIDERS.values():
         plugin.host.configure(False)
 

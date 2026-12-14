@@ -72,6 +72,12 @@ def _document(url):
 
 # 目录可检索的类型和当前可安装的供应商分开，查询不会授予安装资格。
 _EXTENSION_KINDS = ("page", "middleware", "tools", "agent")
+# Only this reviewed release has a page service adapter.
+FINGERPRINT = "magpie-fingerprint-lab"
+FINGERPRINT_VERSION = "0.1.4"
+FINGERPRINT_TITLE = "模型指纹检测"
+FINGERPRINT_DESCRIPTION = "检测模型指纹，查看检测记录、信任看板和趋势。"
+FINGERPRINT_INTEGRITY = "sha512-Udzvw6Fk601fA2Mr/eFR233THe6mvSL/r5xXu8maf68afSOP61u9HqJRMjquVdY+dVLZ70eDfXMh7oiXkX+/sA=="
 
 
 def _label(value, limit):
@@ -91,6 +97,7 @@ def _plugin_entry(package, metadata):
     # 浏览器仅从站内加载已随版本发布的品牌资源。
     icon = metadata.get("icon")
     return {"package": package, "name": _label(metadata.get("name"), 96) or package,
+            "page_supported": kind == "page" and package == FINGERPRINT,
             "providers": ids, "kind": kind, "summary": _label(metadata.get("summary"), 300),
             "icon": icon if isinstance(icon, str) and re.fullmatch("[a-z0-9-]{1,64}", icon) else ""}
 
@@ -127,6 +134,12 @@ def catalog(refresh=False, *, include_extensions=False):
                 error = str(exc)
     result = {item["package"]: item for item in items
               if include_extensions or item["kind"] == "provider"}
+    # The community directory can omit standalone pages. Offer the reviewed version
+    # by name even then. Preview and install still check npm independently.
+    if include_extensions:
+        result[FINGERPRINT] = {**_plugin_entry(FINGERPRINT, {
+            "name": FINGERPRINT_TITLE, "kind": "page", "summary": FINGERPRINT_DESCRIPTION,
+            "icon": "fingerprint"}), "version": FINGERPRINT_VERSION}
     for name in config.env_list("MAGPIE_PACKAGES"):
         if len(name) <= 214 and PACKAGE.fullmatch(name):
             result.setdefault(name, _plugin_entry(name, {"summary": "本站配置的 npm 包"}))
@@ -146,9 +159,23 @@ def _validate_name(name):
             raise PackageError(error or "该包不在供应商目录或本站允许列表中")
 
 
+def _supported_page(info):
+    meta = info.get("magpie")
+    page = meta.get("page") if isinstance(meta, dict) else None
+    dist = info.get("dist")
+    return (info.get("name") == FINGERPRINT and info.get("version") == FINGERPRINT_VERSION
+            and isinstance(dist, dict) and dist.get("integrity") == FINGERPRINT_INTEGRITY
+            and isinstance(page, dict) and page.get("file") == "page/index.html"
+            and isinstance(page.get("service"), dict) and not meta.get("permissions")
+            and not meta.get("providers") and not info.get("dependencies"))
+
+
 def _npm_entry(package, info):
     meta = info.get("magpie")
     item = _plugin_entry(package, meta if isinstance(meta, dict) else {})
+    if item["page_supported"] and not _supported_page(info):
+        item["page_supported"] = False
+        item["blocked"] = f"当前支持 {package}@{FINGERPRINT_VERSION}，请核对版本与发布包。"
     if not item["summary"]:
         item["summary"] = _label(info.get("description"), 300)
     return item
@@ -186,6 +213,7 @@ class Release:
     integrity: str
     url: str
     dependencies: tuple
+    page: bool = False
 
     def download(self):
         data = _download(self.url, _RELEASE_LIMIT)
@@ -218,18 +246,31 @@ def _published_version(package, version):
 
 
 def release(package, version=None):
-    _validate_name(package)
-    info = _published_version(package, version)
+    page = package == FINGERPRINT
+    if page:
+        version = version or FINGERPRINT_VERSION
+        if version != FINGERPRINT_VERSION:
+            raise PackageError(f"当前页面运行环境仅支持 {package}@{FINGERPRINT_VERSION}")
+    else:
+        _validate_name(package)
+    try:
+        info = _published_version(package, version)
+    except _SourceUnavailable:
+        if not page:
+            raise
+        info = _document(NPM + package + "/" + version)
+    if page and not _supported_page(info):
+        raise PackageError("模型指纹检测的版本、权限或 npm 校验值与受支持的发布包不符")
     version = info["version"]
-    if _npm_entry(package, info)["kind"] in _EXTENSION_KINDS:
-        raise PackageError("该扩展需要其他运行环境，目前仅支持 API Key 对话供应商插件")
+    if not page and _npm_entry(package, info)["kind"] in _EXTENSION_KINDS:
+        raise PackageError("该扩展需要其他运行环境，无法作为对话供应商安装")
     dist = info["dist"] if isinstance(info.get("dist"), dict) else {}
     url = NPM + package + "/-/" + package.split("/")[-1] + "-" + version + ".tgz"
     integrity = dist.get("integrity") or ""
     if (dist.get("tarball") != url or not isinstance(integrity, str)
             or not re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", integrity)):
         raise PackageError("仅支持 npm 官方源带 SHA-512 校验的发布包")
-    return Release(package, version, integrity, url, _dependency_specs(info))
+    return Release(package, version, integrity, url, _dependency_specs(info), page)
 
 
 def node():
@@ -270,7 +311,7 @@ def _dependencies(root, dependencies):
         raise PackageError("Bun 安装运行依赖失败，请检查依赖版本与 npm 连接") from None
 
 
-def _extract(archive, root):
+def _extract(archive, root, prefix="package"):
     total = 0
     # Bound the whole expansion, including metadata and padding outside file bodies.
     with gzip.GzipFile(fileobj=io.BytesIO(archive)) as stream:
@@ -282,7 +323,7 @@ def _extract(archive, root):
             if index >= 2048:
                 raise PackageError("插件文件数量超限")
             pieces = member.name.rstrip("/").split("/")
-            if (pieces[0] != "package" or any(not part or part in (".", "..") or "\\" in part or ":" in part
+            if (pieces[0] != prefix or any(not part or part in (".", "..") or "\\" in part or ":" in part
                     or part.endswith((" ", ".")) or Path(part).is_reserved() for part in pieces)
                     or len(pieces) > 32 or len(member.name) > 512):
                 raise PackageError("插件包含非法文件路径")
@@ -293,7 +334,7 @@ def _extract(archive, root):
             total += member.size
             if total > 40 << 20:
                 raise PackageError("插件解压后体积超过 40 MiB")
-            target = root.joinpath(*pieces)
+            target = root.joinpath("package", *pieces[1:])
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as output:
                 shutil.copyfileobj(tar.extractfile(member), output)
@@ -302,7 +343,7 @@ def _extract(archive, root):
 def prepare(release_info, root):
     archive = release_info.download()
     try:
-        _extract(archive, root)
+        _extract(archive, root, FINGERPRINT if release_info.page else "package")
         manifest = json.loads((root / "package" / "package.json").read_text("utf-8"))
     except (OSError, tarfile.TarError, EOFError, UnicodeError, json.JSONDecodeError, RecursionError, zlib.error):
         raise PackageError("无法读取插件压缩包或 package.json") from None
@@ -311,4 +352,6 @@ def prepare(release_info, root):
         raise PackageError("插件清单与 npm 版本不匹配")
     if _dependency_specs(manifest) != release_info.dependencies:
         raise PackageError("插件依赖与预览不一致，请刷新后重新核对")
+    if release_info.page and not _supported_page({**manifest, "dist": {"integrity": release_info.integrity}}):
+        raise PackageError("页面插件清单与预览不一致")
     _dependencies(root, dict(release_info.dependencies))

@@ -4418,9 +4418,106 @@
     },
   };
 
+  const pageBase="/admin/plugins/magpie/fingerprint";
+
+  // Runs in an opaque-origin frame. No session cookies, CSRF tokens or local service keys.
+  function bootFingerprint() {
+    addEventListener("message",async event=>{
+      if (event.source!==parent || !event.ports[0]) return;
+      const bridge=event.ports[0];
+      const {modules,style,theme}=event.data;
+      const base=new URL("api/",document.baseURI);
+      window.fetch=(input,init={})=>new Promise((resolve,reject)=>{
+        const url=new URL(input,base);
+        if (!url.href.startsWith(base.href)) return reject(new Error("无效的插件地址"));
+        const {port1,port2}=new MessageChannel();
+        const abort=()=>{
+          port1.postMessage("abort");
+          reject(new DOMException("请求已取消","AbortError"));
+        };
+        if (init.signal?.aborted) return abort();
+        init.signal?.addEventListener("abort",abort,{once:true});
+        port1.onmessage=({data})=>{
+          if (data.error) reject(new Error(data.error));
+          else resolve(new Response(data.body,{status:data.status,headers:{"content-type":data.type}}));
+        };
+        bridge.postMessage({method:init.method||"GET",path:url.href.slice(base.href.length),body:init.body},[port2]);
+      });
+      // Fragment links otherwise resolve against the embedding document in srcdoc.
+      document.addEventListener("click",e=>{
+        const href=e.target.closest?.('a[href^="#"]')?.getAttribute("href");
+        if (href) { e.preventDefault(); location.hash=href; }
+      });
+      try {
+        const css=document.createElement("style");
+        css.textContent=style;
+        document.head.append(css);
+        const imports={};
+        modules["fp/app.js"]=modules["fp/app.js"].replace("new URLSearchParams(location.search)",
+          'new URLSearchParams("embedded=1&lang=zh&theme='+theme+'")');
+        for (const [id,src] of Object.entries(modules)) {
+          imports[id]=URL.createObjectURL(new Blob([src],{type:"text/javascript"}));
+        }
+        const map=document.createElement("script");
+        map.type="importmap";
+        map.textContent=JSON.stringify({imports});
+        document.head.append(map);
+        await import("fp/app.js");
+      } catch {
+        document.getElementById("app").textContent="页面加载失败，请检查插件版本和浏览器兼容性。";
+      }
+    },{once:true});
+  }
+
+  const FingerprintPage = {
+    setup() {
+      const frame=ref(null), ready=ref(false), error=ref("");
+      const channel=new MessageChannel(), lifetime=new AbortController();
+      const srcdoc=`<!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'">
+        </head><body><div id="app" class="app"></div><script>(${bootFingerprint.toString()})()</script></body></html>`;
+      let resources;
+      Vue.onMounted(async()=>{
+        try { resources=await api("GET",pageBase+"/ui"); ready.value=true; }
+        catch (e) { error.value=e.message; }
+      });
+      channel.port1.onmessage=async ({ports,data})=>{
+        const reply=ports[0];
+        if (!reply) return;
+        const {path,method,body}=data;
+        const abort=new AbortController();
+        reply.onmessage=()=>abort.abort();
+        try {
+          const url=new URL(path,location.origin+"/api/");
+          if (url.origin!==location.origin || !url.pathname.startsWith("/api/") ||
+              !["GET","POST","PATCH","PUT","DELETE"].includes(method) ||
+              (body!==undefined && typeof body!=="string")) throw Error();
+          const res=await fetch(P.BASE+"/api"+pageBase+url.pathname+url.search,{
+            method,body,credentials:"same-origin",redirect:"error",
+            headers:{...P.authHeaders(),"Content-Type":"application/json"},
+            signal:AbortSignal.any([lifetime.signal,abort.signal])
+          });
+          const meta={status:res.status,type:res.headers.get("content-type")};
+          // Transfer the stream so that the events feed is never buffered as a whole.
+          reply.postMessage({...meta,body:res.body},res.body?[res.body]:[]);
+        } catch { reply.postMessage({error:"页面服务连接失败"}); }
+      };
+      function mount() {
+        frame.value.contentWindow.postMessage({...resources,theme:P.dark.value?"dark":"light"},"*",[channel.port2]);
+      }
+      Vue.onUnmounted(()=>{ lifetime.abort(); channel.port1.close(); });
+      return {frame,ready,error,srcdoc,mount};
+    },
+    template:`
+      <n-alert v-if="error" type="error">{{error}}</n-alert>
+      <iframe v-else-if="ready" ref="frame" title="模型指纹检测" sandbox="allow-scripts" referrerpolicy="no-referrer"
+        style="display:block;width:100%;height:calc(94dvh - 86px);border:0" :srcdoc="srcdoc" @load.once="mount"></iframe>
+      <n-spin v-else size="small"/>`
+  };
+
   const pluginKinds = {provider:"供应商",page:"页面插件",middleware:"中间件",tools:"工具插件",agent:"智能体",unknown:"npm 包"};
-  const unsupported = row => row.blocked || (row.kind && !["provider","unknown"].includes(row.kind)
-    ? "当前仅支持 API Key 对话供应商，暂不支持安装"+pluginKinds[row.kind]+"。" : "");
+  const unsupported = row => row.blocked || (!row.page_supported && row.kind && !["provider","unknown"].includes(row.kind)
+    ? "暂未适配此"+pluginKinds[row.kind]+"。" : "");
   // 查询和核对版本共用同一解析，URL 只用于提取包名，绝不传给服务端抓取。
   function parseNpmInput(input) {
     let value = (input || "").trim();
@@ -4446,8 +4543,9 @@
       const input=computed(()=>parseNpmInput(q.value));
       const match=computed(()=>{
         const term=(input.value?.package || q.value?.trim() || "").toLowerCase();
-        if(!term) return entries.value;
+        if(!term) return [...extensions.value.filter(row=>row.page_supported),...entries.value];
         return [...entries.value,...extensions.value].filter(row=>
+          (!input.value?.version || !row.version || row.version===input.value.version) &&
           [row.package,row.name,row.summary,...row.providers].join(" ").toLowerCase().includes(term));
       });
       const pending=ref(false), found=ref(null), lookupError=ref("");
@@ -4521,9 +4619,9 @@
         const {package:name,version,integrity,previous}=preview.value;
         try {
           const result=await api("POST","/admin/plugins/magpie/install",{package:name,version,integrity,previous,trusted:true});
-          msg.success("已安装 "+result.providers.length+" 个供应商，启用后可新建渠道");
+          msg.success(result.page?"已安装模型指纹检测，启用后可打开页面":"已安装 "+result.providers.length+" 个供应商，启用后可新建渠道");
           preview.value=null;
-          emit("installed",result.providers);
+          emit("installed",result.page?[result.page]:result.providers);
         } catch(e) {failure.value=e.message; }
         finally {saving.value=false;}
       };
@@ -4551,7 +4649,7 @@
     </n-input>
     <n-button attr-type="submit" type="primary" secondary :disabled="!input" :loading="pending">查询 npm</n-button>
   </form>
-  <small>支持 API Key 对话供应商。粘贴 npm 链接或输入 magpie 包名可自动查询公开信息，查询不会安装插件。</small>
+  <small>支持 API Key 对话供应商和模型指纹检测。查询不会安装插件。</small>
   <n-alert v-if="runtime" type="warning" :bordered="false">{{runtime}}</n-alert>
   <n-alert v-if="problem" type="warning" :bordered="false">{{problem}}。{{entries.length?'当前显示已有目录。':'仍可通过完整包名查询 npm。'}}</n-alert>
   <n-alert v-if="lookupError && input" type="warning" :bordered="false" role="alert">
@@ -4559,9 +4657,9 @@
     <a class="console-text-link" :href="'https://www.npmjs.com/package/'+input.package+(input.version?'/v/'+input.version:'')" target="_blank" rel="noopener noreferrer">在 npm 核对 ↗</a>
   </n-alert>
   <div v-if="!rows.length && (pending||loading)" class="magpie-empty" role="status"><n-spin size="small"/> {{pending?'正在查询 npm':'正在读取插件目录'}}</div>
-  <div v-else-if="!rows.length && !lookupError" class="magpie-empty">{{q?'目录里暂无匹配项。可输入完整包名或 npm 链接查询。':'暂时没有可显示的供应商。'}}</div>
+  <div v-else-if="!rows.length && !lookupError" class="magpie-empty">{{q?'目录里暂无匹配项。可输入完整包名或 npm 链接查询。':'暂时没有可显示的插件。'}}</div>
   <template v-else-if="rows.length">
-    <div class="magpie-meta"><span role="status">{{q?'找到 '+filtered.length+' 个插件':'共 '+filtered.length+' 个供应商包'}}</span><span v-if="!runtime">Node.js 24 已就绪 · {{bun?'可安装运行依赖':'仅支持无依赖包'}}</span></div>
+    <div class="magpie-meta"><span role="status">{{q?'找到 '+filtered.length+' 个插件':'共 '+filtered.length+' 个插件'}}</span><span v-if="!runtime">Node.js 24 已就绪 · {{bun?'可安装运行依赖':'仅支持无依赖包'}}</span></div>
     <article class="magpie-row" v-for="row in rows" :key="row.package">
       <PluginLogo :item="row"/>
       <div class="magpie-copy">
@@ -4589,8 +4687,10 @@
       <div>npm 官方源 · {{preview.previous_version?'原版本 '+preview.previous_version+' → ':''}}v{{preview.version}}</div>
       <details><summary>查看 SHA-512 和 {{preview.dependencies.length}} 个直接依赖</summary>
         <code>{{preview.integrity}}</code><p v-if="preview.dependencies.length">{{preview.dependencies.join('、')}}</p></details>
-      <n-alert type="warning" :bordered="false">兼容检查会运行第三方代码。插件可以访问网络，使用时可读取该渠道的 Key 和请求内容。请核对发布者并仅安装可信插件。</n-alert>
-      <small>安装后默认停用。更新前请先停用同一包的全部供应商。安装失败将保留原有版本。</small>
+      <n-alert v-if="preview.kind==='page'" type="warning" :bordered="false">启用后将在服务器运行第三方页面服务。插件可联网，单独保存检测记录和手动添加的密钥。发起检测可能产生调用费用。</n-alert>
+      <n-alert v-else type="warning" :bordered="false">兼容检查会运行第三方代码。插件可以访问网络，使用时可读取该渠道的 Key 和请求内容。请核对发布者并仅安装可信插件。</n-alert>
+      <small v-if="preview.kind==='page'">安装后默认停用，不会自动导入平台渠道密钥。</small>
+      <small v-else>安装后默认停用。更新前请先停用同一包的全部供应商。安装失败将保留原有版本。</small>
       <n-checkbox v-model:checked="trusted" :disabled="saving">我信任这个版本及其依赖，允许加载并检查</n-checkbox>
     </template>
     <n-alert v-if="failure" type="error" :bordered="false" role="alert">{{failure}}</n-alert>
@@ -4603,13 +4703,14 @@
   };
 
   const PluginMarket = {
-    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket,PluginLogo},
+    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket,PluginLogo,FingerprintPage},
     setup() {
       const catalog = {
         "shared-key":["共享 Key","key","共享资源","接收用户共享的 Key，为指定渠道设置余额奖励。"],
         alert_webhook:["Webhook 告警","bell","通知","将平台异常与消费告警发送到部署时配置的通知地址。"],
       };
       const shared = ref(null), deployed = ref([]), providers = ref([]);
+      const pages=ref([]), viewer=ref(false);
       const q = ref(""), scope = ref("all"), category = ref(null);
       const market=ref(false), initialPackage=ref("");
       const selected = ref(""), show = ref(false), busy = ref(""), form = ref({});
@@ -4624,6 +4725,7 @@
       };
       const sync = data => {
         providers.value = data.providers || [];
+        pages.value = data.pages || [];
         deployed.value = data.deployed.filter(p=>!["affiliate_fixed","affiliate_percent","affiliate_revshare"].includes(p.id));
         shared.value = data.shared;
         channels.value = (data.reward_channels || []).map(name=>({label:name,value:name}));
@@ -4634,7 +4736,11 @@
         const linked = providers.value.find(p=>p.id===requested);
         if (linked) { requested=null; open(linked); }
       });
-      const items = computed(()=> (shared.value ? [...providers.value,shared.value,...deployed.value] : []).map(p=>{
+      const items = computed(()=> (shared.value ? [...pages.value,...providers.value,shared.value,...deployed.value] : []).map(p=>{
+        if (pages.value.includes(p)) {
+          return {...p,page:true,category:"页面插件",active:p.enabled && p.running,
+            status:p.missing?"文件缺失":!p.enabled?"已停用":p.running?"运行中":"启动失败"};
+        }
         if (providers.value.includes(p)) {
           return {...p,provider:true,icon:"network",category:"反代插件",active:p.enabled,
             online:p.channels.filter(c=>!c.offline).length,
@@ -4664,9 +4770,31 @@
       };
       const manage = p=>{ market.value=false; open(p); };
       const installed = rows=>{
-        providers.value=[...rows,...providers.value.filter(p=>p.package!==rows[0].package)];
+        if (rows[0].kind==="page") pages.value=rows;
+        else providers.value=[...rows,...providers.value.filter(p=>p.package!==rows[0].package)];
         clear(); scope.value="installed"; manage(rows[0]);
       };
+      function openPage() {
+        show.value=false;
+        viewer.value=true;
+      }
+      function pageAction(item,action) {
+        if (busy.value) return;
+        if (action==="enable" && item.missing && !item.enabled) return showMagpie(item.package+"@"+item.version);
+        const execute=async()=>{
+          busy.value=item.id+"/"+action;
+          try {
+            const result=await api("POST",pageBase+"/state",{action,integrity:item.integrity});
+            pages.value=result.page?[result.page]:[];
+            if (!result.page) show.value=false;
+            msg.success({enable:"已启用",disable:"已停用",uninstall:"已卸载"}[action]+item.name);
+          } catch(e) { msg.error(e.message); return false; }
+          finally { busy.value=""; }
+        };
+        if (action!=="uninstall") return execute();
+        dlg.warning({title:"卸载"+item.name,content:"卸载后保留插件配置、已保存的密钥和检测记录。",
+          positiveText:"确认卸载",negativeText:"取消",onPositiveClick:execute});
+      }
       const providerAction = (item,action) => {
         if (item.package && (action==="install" || action==="upgrade")) {
           return showMagpie(item.missing ? item.package+"@"+item.version : item.package);
@@ -4775,18 +4903,18 @@
           onPositiveClick:()=>change(action,policy)});
       };
       return {...state,items,tabs,q,scope,category,categories,list,current,pane,show,busy,form,contributions,
-        historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,providers,showMagpie,installed,manage,
+        historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,providers,pages,viewer,pageAction,openPage,showMagpie,installed,manage,
         channels,dirty,invalid,open,confirm,change,resetForm,absTime,providerAction,providerLink};
     },
     template:`
-<AdminIntro title="插件商城" note="安装反代插件来接入上游，管理共享 Key 和部署扩展。">
+<AdminIntro title="插件商城" note="管理反代插件、页面插件和共享 Key。">
   <n-button v-if="market" secondary @click="market=false">返回我的插件</n-button>
   <template v-else>
     <n-button secondary :loading="loading" :disabled="!!busy" @click="reload">刷新状态</n-button>
     <n-button type="primary" :disabled="!!busy||loading||!!error" @click="showMagpie()">安装插件</n-button>
   </template>
 </AdminIntro>
-<MagpieMarket v-if="market" :initial="initialPackage" :search="q" :providers="providers" @installed="installed" @manage="manage"/>
+<MagpieMarket v-if="market" :initial="initialPackage" :search="q" :providers="[...providers,...pages]" @installed="installed" @manage="manage"/>
 <Load v-else :loading="loading" :error="error" :on-retry="reload">
   <div class="plugin-bar">
     <nav class="plugin-tabs" aria-label="插件列表">
@@ -4800,7 +4928,7 @@
     </div>
   </div>
   <div class="plugin-grid" v-if="list.length">
-    <article v-for="p in list" :key="p.id" class="plugin-card" :class="{'is-managed':p.managed||p.provider}">
+    <article v-for="p in list" :key="p.id" class="plugin-card" :class="{'is-managed':p.managed||p.provider||p.page}">
       <div class="plugin-name">
         <PluginLogo :item="p"/>
         <div><b>{{p.name}}</b><small>{{p.category}}</small></div>
@@ -4817,8 +4945,14 @@
       </div>
       <div v-else class="admin-plugin-state"><code>{{p.id}}</code></div>
       <footer>
-        <span>{{p.provider?(p.package?'npm v':'内置 v')+(p.installed_version||p.version):p.managed?'内置插件':'部署时配置'}}</span>
-        <template v-if="p.provider">
+        <span>{{p.provider||p.page?(p.package?'npm v':'内置 v')+(p.installed_version||p.version):p.managed?'内置插件':'部署时配置'}}</span>
+        <template v-if="p.page">
+          <n-button size="small" :disabled="!!busy" @click="open(p)">管理</n-button>
+          <n-button v-if="p.active" size="small" type="primary" @click="openPage">打开页面</n-button>
+          <n-button v-else size="small" type="primary" :loading="busy.startsWith(p.id+'/')" :disabled="!!busy"
+            @click="p.enabled&&p.missing?open(p):pageAction(p,'enable')">{{p.enabled&&p.missing?'查看详情':p.missing?'重新安装':p.enabled?'重新启动':'启用'}}</n-button>
+        </template>
+        <template v-else-if="p.provider">
           <n-button size="small" :disabled="!!busy" @click="open(p)">{{p.installed?'管理':'详情'}}</n-button>
           <n-button v-if="p.active" size="small" type="primary" tag="a" :href="providerLink(p)">新建渠道</n-button>
           <n-button v-else size="small" type="primary" :disabled="!!busy" :loading="busy.startsWith(p.id+'/')"
@@ -4843,6 +4977,10 @@
     </template>
   </n-empty>
 </Load>
+<n-modal v-model:show="viewer" preset="card" title="模型指纹检测" style="width:96vw" :mask-closable="false"
+  :content-style="{padding:'0',overflow:'hidden'}">
+  <FingerprintPage v-if="viewer"/>
+</n-modal>
 <n-drawer :show="show" @update:show="v=>{if(!v)close()}" width="min(510px,100vw)" :mask-closable="!busy" :close-on-esc="!busy">
   <n-drawer-content v-if="current" :title="current.name" closable>
     <div class="plugin-info">
@@ -4852,7 +4990,23 @@
         <n-tag size="small" :bordered="false" :type="current.active?'success':'default'">{{current.status}}</n-tag>
       </div>
       <p>{{current.summary}}</p>
-      <template v-if="current.provider">
+      <template v-if="current.page">
+        <div class="provider-summary">
+          <div><small>安装版本</small><b>v{{current.version}}</b></div>
+          <div><small>页面服务</small><b>{{current.status}}</b></div>
+        </div>
+        <n-alert v-if="current.missing" type="warning">插件文件缺失，请停用后重新安装。</n-alert>
+        <p v-else>首次使用请在插件内配置检测目标。不会自动导入平台渠道密钥。</p>
+        <div class="provider-actions">
+          <n-button v-if="current.active" type="primary" :disabled="!!busy" @click="openPage">打开页面</n-button>
+          <n-button v-else-if="!current.enabled||!current.missing" type="primary" :loading="busy.endsWith('/enable')" :disabled="!!busy"
+            @click="pageAction(current,'enable')">{{current.missing?'重新安装':current.enabled?'重新启动':'启用插件'}}</n-button>
+          <n-button v-if="current.enabled" :loading="busy.endsWith('/disable')" :disabled="!!busy" @click="pageAction(current,'disable')">停用插件</n-button>
+          <n-button v-else type="error" secondary :disabled="!!busy" @click="pageAction(current,'uninstall')">卸载插件</n-button>
+          <n-button v-if="!current.enabled&&!current.missing" text :disabled="!!busy" @click="showMagpie(current.package+'@'+current.version)">重新安装</n-button>
+        </div>
+      </template>
+      <template v-else-if="current.provider">
         <n-alert v-if="current.missing" type="warning">本地插件文件缺失，请重新安装。</n-alert>
         <div class="provider-summary">
           <div><small>部署版本</small><b>v{{current.version}}</b></div>

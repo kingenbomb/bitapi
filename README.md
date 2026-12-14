@@ -376,7 +376,7 @@ python -m pytest tests/test_organizations.py tests/test_cases.py tests/test_comm
 python -m pytest tests/test_gateway_charge.py tests/test_stream_billing.py tests/test_routing.py tests/test_admin_ops.py tests/test_admin_maas.py -q
 python -m pytest tests/test_channels.py tests/test_pricing.py tests/test_model_status.py tests/test_share_keys.py tests/test_admin_nav_routing.py -q
 python -m pytest tests/test_provider_plugins.py -q  # 临时库和回环模拟上游，验证独立插件进程、流式转发、结算及停用
-python -m pytest tests/test_magpie.py -q  # 需要 Node.js 24，离线模拟 npm 源，测试安装、升级、重装和流式计量
+python -m pytest tests/test_magpie.py -q  # 需要 Node.js 24，离线模拟 npm 源，测试供应商安装、升级、流式计量及模型指纹检测页面的启停和访问控制
 python -m pytest tests/test_console_settings.py -q  # 临时库和模拟服务，检查后台配置、用户注册、权限、功能开关和备份
 python -m pytest tests/test_audit_security.py tests/test_registration.py tests/test_community_auth.py tests/test_virtual_tools.py -q
 node --check portal-app.js

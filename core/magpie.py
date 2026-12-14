@@ -9,7 +9,7 @@ import threading
 from uuid import uuid4
 
 from adapters.openai_compat import UpstreamError
-from core import magpie_packages as packages, model_catalog, provider_plugins as plugins
+from core import magpie_packages as packages, magpie_pages, model_catalog, provider_plugins as plugins
 from core.magpie_packages import PackageError
 from core.provider_host import ProviderHost
 
@@ -145,10 +145,13 @@ def mounted(db, existing, restart):
 def preview(db, package, version=None):
     packages.node()
     release = packages.release(package, version)
-    prior = (db.get_setting(_MANIFEST) or {}).get(package, {})
+    prior = magpie_pages.record(db) if release.page else (db.get_setting(_MANIFEST) or {}).get(package, {})
+    if release.page and prior.get("enabled"):
+        raise PackageError("请先停用模型指纹检测，再重新安装")
     if release.dependencies and not packages.bun():
         raise PackageError("该插件有运行依赖，需要在服务端安装 Bun")
     return {"package": package, "version": release.version, "integrity": release.integrity,
+            "kind": "page" if release.page else "provider",
             "dependencies": [f"{name}@{spec}" for name, spec in release.dependencies],
             "previous": prior.get("integrity"),
             "previous_version": prior.get("version")}
@@ -202,8 +205,9 @@ def install(db, package, version, integrity, previous):
     if not _INSTALLING.acquire(blocking=False):
         raise PackageError("已有插件正在安装，请稍后再试")
     try:
-        with model_catalog.write_lock:
-            _check_previous(db, db.get_setting(_MANIFEST) or {}, package, previous)
+        if package != packages.FINGERPRINT:
+            with model_catalog.write_lock:
+                _check_previous(db, db.get_setting(_MANIFEST) or {}, package, previous)
         packages.node()
         release = packages.release(package, version)
         if integrity != release.integrity:
@@ -216,6 +220,8 @@ def install(db, package, version, integrity, previous):
             root = Path(temp) / "runtime"
             root.mkdir()
             packages.prepare(release, root)
+            if release.page:
+                return [magpie_pages.publish(db, release, previous, root)]
             providers = _metadata(package, _inspect(root))
             return _publish(db, release, previous, providers, root)
     except OSError as exc:

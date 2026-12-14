@@ -122,7 +122,9 @@ def install(c):
 def test_lookup_separates_search_and_installation(market, monkeypatch):
     catalog = market.get(BASE, headers=market.admin).json()
     assert [r["package"] for r in catalog["entries"]] == [PACKAGE]
-    assert [(r["package"], r["kind"]) for r in catalog["extensions"]] == [("example", "middleware")]
+    assert [(r["package"], r["kind"]) for r in catalog["extensions"]] == [
+        ("example", "middleware"), ("magpie-fingerprint-lab", "page")]
+    assert catalog["extensions"][1]["page_supported"] and catalog["extensions"][1]["version"] == "0.1.4"
     path = BASE + "/lookup"
     name = "magpie-fingerprint-lab"
     info = {"name":name, "version":VERSION, "magpie":{
@@ -191,6 +193,86 @@ def test_page_metadata_cannot_start_provider_worker(market, monkeypatch):
     res = market.post(BASE+"/preview",headers=market.admin,json={"package":PACKAGE})
     assert res.status_code == 400 and "运行环境" in res.json()["detail"]
     assert not magpie._store(market.db).exists()
+
+
+def test_fingerprint_page_lifecycle_and_admin_bridge(market, monkeypatch):
+    import httpx
+    from core import magpie_pages as pages
+
+    c = market
+    name, version = packages.FINGERPRINT, packages.FINGERPRINT_VERSION
+    meta = {"name": name, "version": version, "magpie": {
+        "page": {"file": "page/index.html", "service": {"port": 3497}}}}
+    server = """
+import { createServer } from "node:http";
+export async function startService() {
+  const server=createServer((req,res)=>{
+    if (req.headers["x-fplab-key"] !== "private-test" || req.headers.authorization ||
+        req.headers.cookie || req.headers["x-csrf-token"] || process.env.BITAPI_JWT_SECRET)
+      return res.writeHead(403).end();
+    if (req.url === "/api/events")
+      return res.writeHead(200,{"content-type":"text/event-stream"}).end("data: ok\\n\\n");
+    res.writeHead(200,{"content-type":"application/json"});
+    res.end(JSON.stringify({path:req.url,method:req.method,token:"must-not-replace-session"}));
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  return {port:server.address().port, role:"primary", key:"private-test", close:()=>server.close()};
+}
+"""
+    data = io.BytesIO()
+    files = {"package.json": json.dumps(meta), "lib/server.mjs": server, "lib/engine/index.mjs": "",
+             "ui/index.html": "", "ui/style.css": "", "page/index.html": "",
+             "ui/app.js": 'import { api } from "./api.js"', "ui/api.js": "export const api = 1"}
+    with tarfile.open(fileobj=data, mode="w:gz") as tar:
+        for file, content in files.items():
+            member = tarfile.TarInfo(name + "/" + file)
+            member.size = len(content.encode())
+            tar.addfile(member, io.BytesIO(content.encode()))
+    digest = "sha512-" + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
+    tarball = f"{packages.NPM}{name}/-/{name}-{version}.tgz"
+    meta["dist"] = {"integrity": digest, "tarball": tarball}
+    source = {packages.NPM + name + "/latest": json.dumps(meta).encode(),
+              packages.NPM + name: json.dumps({"versions": {version: meta}}).encode(), tarball: data.getvalue()}
+    monkeypatch.setattr(packages, "_download", lambda url, limit: source[url])
+    url = BASE + "/fingerprint"
+    headers = {**c.admin, "X-Bitapi-Session": "cookie"}
+    opts = {"package": name, "version": version}
+    state = {"action": "enable", "integrity": digest}
+    for path in ("/ui", "/api/bootstrap"):
+        assert c.get(url + path, headers=c.member).status_code == 403
+        assert c.get(url + path, headers=headers).status_code == 503
+    assert c.post(url + "/state", headers=c.member, json=state).status_code == 403
+    assert c.post(BASE + "/preview", json=opts, headers=headers).status_code == 400  # digest not pinned
+    monkeypatch.setattr(packages, "FINGERPRINT_INTEGRITY", digest)
+    row = c.get(BASE + "/lookup", params={"package": name}, headers=headers).json()
+    assert row["page_supported"] and not row.get("blocked")
+    preview = c.post(BASE + "/preview", json=opts, headers=headers).json()
+    assert preview["kind"] == "page" and preview["integrity"] == digest
+    payload = {**opts, "integrity": digest, "trusted": False}
+    assert c.post(BASE + "/install", json=payload, headers=headers).status_code == 400
+    payload["trusted"] = True
+    installed = c.post(BASE + "/install", json=payload, headers=headers).json()
+    assert not installed["page"]["enabled"] and not installed["providers"]
+    assert c.get("/api/admin/plugins", headers=headers).json()["pages"] == [installed["page"]]
+    assert c.post(BASE + "/install", json=payload, headers=headers).status_code == 409
+    assert c.post(url + "/state", headers=headers, json=state).json()["page"]["running"]
+    svc = pages.service(c.db)
+    assert httpx.get(svc.base + "ping", trust_env=False).status_code == 403
+    assert c.get(url + "/api/bootstrap", headers=c.member).status_code == 403
+    assert 'from "fp/api.js"' in c.get(url + "/ui", headers=headers).json()["modules"]["fp/app.js"]
+    result = c.patch(url + "/api/settings?group=a", json={}, headers=headers)
+    assert result.json() == {"path": "/api/settings?group=a", "method": "PATCH", "token": "must-not-replace-session"}
+    assert not result.cookies
+    assert c.get(url + "/api/events", headers=headers).text == "data: ok\n\n"
+    assert c.post(url + "/state", headers=headers, json={**state, "action": "uninstall"}).status_code == 409
+    pages.restore(c.db)
+    assert svc.process.poll() is not None and pages.describe(c.db)["running"]
+    assert not c.post(url + "/state", headers=headers, json={**state, "action": "disable"}).json()["page"]["enabled"]
+    assert c.get(url + "/api/bootstrap", headers=headers).status_code == 503
+    (svc.root / "lib/server.mjs").write_text("// changed", encoding="utf-8")
+    assert c.post(url + "/state", headers=headers, json=state).status_code == 409
+    assert c.post(url + "/state", headers=headers, json={**state, "action": "uninstall"}).json() == {"page": None}
+    assert not c.get("/api/admin/plugins", headers=headers).json()["pages"]
 
 
 def test_market_install_and_lifecycle(market):
