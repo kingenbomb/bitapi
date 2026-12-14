@@ -30,7 +30,10 @@ _DB = None
 
 # 管理台可配的键 → 环境变量兜底值的来源(config 属性名)
 ENV_SOURCE = {
-    "community_min_level": "COMMUNITY_MIN_LEVEL",
+    "mail_enabled": "MAIL_ENABLED",
+    "signup_bonus": "SIGNUP_BONUS",
+    "backup_interval": "BACKUP_INTERVAL",
+    "backup_keep": "BACKUP_KEEP",
     "payment_providers": "PAYMENT_PROVIDERS",
     "min_topup": "MIN_TOPUP",
     "site_url": "SITE_URL",
@@ -38,9 +41,6 @@ ENV_SOURCE = {
     "epay_pid": "EPAY_PID",
     "epay_key": "EPAY_KEY",
     "epay_usd_rate": "EPAY_USD_RATE",
-    "baipiao_pid": "BAIPIAO_PID",
-    "baipiao_key": "BAIPIAO_KEY",
-    "mao_per_usd": "MAO_PER_USD",
     "disabled_channels": "DISABLED_CHANNELS",
     "channel_routing": "CHANNEL_ROUTING",
     "checkin_min": "CHECKIN_MIN",
@@ -135,16 +135,12 @@ def names(key):
 
 # ---- 具体项(调用方只用这些,不直接碰 config) ----
 
-def community_min_level(*, stored=_MISSING):
-    """注册门槛。建号事务可传入同一连接读到的值，避免另开读库或提交事务。"""
-    value = _raw("community_min_level") if stored is _MISSING else stored
-    if value is _MISSING:
-        value = config.COMMUNITY_MIN_LEVEL
-    return validate("community_min_level", value)
-
-
 def payment_providers():
-    return names("payment_providers")
+    return [n for n in names("payment_providers") if n != "baipiao"]
+
+
+def payment_enabled():
+    return _raw("payment_enabled") is not False
 
 
 def min_topup():
@@ -171,18 +167,6 @@ def epay_usd_rate():
     return number("epay_usd_rate")
 
 
-def baipiao_pid():
-    return text("baipiao_pid")
-
-
-def baipiao_key():
-    return text("baipiao_key")
-
-
-def mao_per_usd():
-    return number("mao_per_usd")
-
-
 def disabled_channels():
     """下线的渠道名。真正生效的地方是 core/adapter 的注册表 ——
     portal_state.apply_channel_switches() 把这份值推进去。"""
@@ -207,9 +191,9 @@ def checkin_max():
 
 
 def invite_reward_defaults():
-    """未配置时关闭；已启用固定邀请插件的部署保留原规则。"""
-    if "affiliate_fixed" in config.PLUGINS:
-        from plugins.affiliate_fixed import CONFIG
+    """未配置时关闭；沿用原部署的固定邀请奖励。"""
+    from core.referrals import REGISTRATION as CONFIG, enabled_rewards
+    if "registration" in enabled_rewards():
         return {"enabled": CONFIG["inviter_bonus"] > 0, "amount": CONFIG["inviter_bonus"],
                 "max_invitees": CONFIG["max_invitees"]}
     return {"enabled": False, "amount": 0.0, "max_invitees": 0}
@@ -235,7 +219,14 @@ def share_rewards(*, stored=_MISSING):
     value = _raw("share_rewards") if stored is _MISSING else stored
     if value is _MISSING:
         value = share_reward_defaults()
-    return validate("share_rewards", value)
+    policy = validate("share_rewards", value)
+    if stored is _MISSING and policy["enabled"] and _raw("plugin_shared_key") is False:
+        policy["enabled"] = False
+    return policy
+
+
+def mail_enabled():
+    return bool(number("mail_enabled"))
 
 
 def smtp_host():
@@ -292,9 +283,38 @@ def _check_url(label, value, allow_loopback):
 
 def validate(key, value, known_providers=(), known_channels=()):
     """返回规范化后的值;不合法抛 SettingError。写库之前必须过这里。"""
-    if key == "community_min_level":
-        if type(value) is not int or not 0 <= value <= 6:
-            raise SettingError("社区最低注册等级需是 0~6 的整数")
+    if key == "mail_enabled":
+        if type(value) is not bool:
+            raise SettingError("发信开关必须是布尔值")
+        return value
+
+    if key in ("signup_rpm", "signup_concurrency"):
+        if type(value) is not int or value < 0:
+            raise SettingError("新用户请求限制应为非负整数")
+        return value
+
+    if key == "email_domains":
+        import re
+        domains = list(dict.fromkeys(v.lower().strip() for v in value))
+        if any(len(v) > 253 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", v)
+               for v in domains):
+            raise SettingError("请输入有效的邮箱域名，如 example.com")
+        return domains
+
+    if key == "signup_bonus":
+        amount = _as_finite(value, "注册赠额")
+        if not 0 <= amount <= 1000 or round(amount, 4) != amount:
+            raise SettingError("注册赠额需在 0~1000 美元之间，最多四位小数")
+        return amount
+
+    if key == "backup_interval":
+        if type(value) is not int or (value != 0 and not 600 <= value <= 31536000):
+            raise SettingError("自动备份间隔为 0（关闭）或 600~31536000 秒")
+        return value
+
+    if key == "backup_keep":
+        if type(value) is not int or not 0 <= value <= 365:
+            raise SettingError("保留份数需在 0~365 之间，0 表示不清理")
         return value
 
     if key == "payment_providers":
@@ -306,7 +326,7 @@ def validate(key, value, known_providers=(), known_channels=()):
                 raise SettingError(
                     "mock 把「打开链接」当成付款成功,不能从管理台启用 —— "
                     "本地开发用 BITAPI_PAYMENT_PROVIDERS=mock")
-            if known_providers and v not in known_providers:
+            if v == "baipiao" or (known_providers and v not in known_providers):
                 raise SettingError(f"未知支付渠道: {v}")
         return vals
 
@@ -399,12 +419,6 @@ def validate(key, value, known_providers=(), known_channels=()):
                 f"{label}需在 {CHECKIN_MIN_ALLOWED:g}~{CHECKIN_MAX_ALLOWED:g} 美元之间")
         return round(f, 4)
 
-    if key == "mao_per_usd":
-        f = _as_finite(value, "每美元所需毛数")
-        if not (0.01 <= f <= 10000) or round(f, 4) != f:
-            raise SettingError("每美元所需毛数须在 0.01~10000 之间，最多四位小数")
-        return f
-
     if key == "epay_usd_rate":
         f = _as_finite(value, "汇率")
         if not (RATE_MIN <= f <= RATE_MAX):
@@ -424,7 +438,7 @@ def validate(key, value, known_providers=(), known_channels=()):
         _check_url(label, s, allow_loopback=(key == "site_url"))
         return s
 
-    if key in ("epay_pid", "epay_key", "baipiao_pid", "baipiao_key"):
+    if key in ("epay_pid", "epay_key"):
         return str(value or "").strip()
 
     if key == "smtp_port":

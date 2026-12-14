@@ -12,19 +12,16 @@
 文件按 TTL(默认 30 分钟)过期,由主服务的 housekeeping 循环调 sweep() 清理 ——
 生成结果是一次性的,拿走就没用了,不留长期存储。
 
-单 worker 进程,磁盘目录 + 内存无状态:token 即文件名,重启后靠 sweep 按 mtime
-兜底清理,不依赖任何内存索引。
+个人托管文件另有独立授权索引，读取前核验是否已撤销。旧链接继续按 TTL 到期。
 """
 import os
-import http.client
-import ipaddress
 import secrets
-import socket
 import time
 import urllib.request
 from urllib.parse import urlsplit
 
 import config
+from core.public_http import opener as _OPENER
 
 # 上游允许的图片/视频类型 → 落盘扩展名。白名单也是安全边界:不把上游随便给的
 # Content-Type 当扩展名写盘,避免落一个 .html/.svg 之类可被当页面加载的东西。
@@ -41,58 +38,6 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
 
 _MAX_BYTES = 64 * 1024 * 1024   # 单文件上限:挡住上游异常返回一个超大响应打爆磁盘
-
-
-def _public_socket(host, port, timeout):
-    """解析一次并连接到已校验的数值地址，避免二次 DNS 查询产生重绑定。"""
-    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    for _family, _kind, _proto, _canon, sockaddr in addresses:
-        ip = ipaddress.ip_address(sockaddr[0])
-        ip = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError("media URL must resolve to public addresses")
-    error = None
-    for _family, _kind, _proto, _canon, sockaddr in addresses:
-        try:
-            return socket.create_connection((sockaddr[0], port), timeout)
-        except OSError as exc:
-            error = exc
-    raise error or ValueError("media host has no address")
-
-
-class _PublicHTTPConnection(http.client.HTTPConnection):
-    def connect(self):
-        self.sock = _public_socket(self.host, self.port, self.timeout)
-
-
-class _PublicHTTPSConnection(http.client.HTTPSConnection):
-    def connect(self):
-        sock = _public_socket(self.host, self.port, self.timeout)
-        try:
-            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
-        except BaseException:
-            sock.close()
-            raise
-
-
-class _PublicHTTPHandler(urllib.request.HTTPHandler):
-    def http_open(self, req):
-        return self.do_open(_PublicHTTPConnection, req)
-
-
-class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
-    def https_open(self, req):
-        return self.do_open(_PublicHTTPSConnection, req)
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, _fp, code, msg, headers, _newurl):
-        # 签名由 urllib 的基类定死(它按位置调),用不到的参数加下划线标明是刻意不用
-        raise ValueError("media redirects are not allowed")
-
-
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-    _PublicHTTPHandler(), _PublicHTTPSHandler(), _NoRedirect())
 
 
 def resolve_dir():
@@ -113,8 +58,8 @@ def _ext_from(url, content_type):
     return "png"
 
 
-def fetch_and_store(url, referer=None, timeout=60):
-    """下载 url 的字节,落盘,返回 (token_filename, abs_path, mime)。失败抛异常。
+def fetch_bytes(url, referer=None, timeout=60):
+    """读取受限的上游媒体，返回字节和扩展名。
 
     referer:上游若做 referer 防盗链(clipfly),传对应站点根;None 则不带。
     """
@@ -133,6 +78,20 @@ def fetch_and_store(url, referer=None, timeout=60):
     if not data:
         raise RuntimeError("media empty from upstream")
     ext = _ext_from(url, ct)
+    return data,ext
+
+
+def fetch_and_store(url, referer=None, timeout=60):
+    from core import portal_state, privacy
+
+    data, ext = fetch_bytes(url, referer, timeout)
+    db = portal_state.USER_DB
+    owner = privacy.cache_owner(db)
+    if owner is not None:
+        name = privacy.managed_file(db, owner, data, ext) if owner else None
+        if not name:
+            raise ValueError("media retention disabled")
+        return name, os.path.join(resolve_dir(), name), _MIME_BY_EXT.get(ext, "application/octet-stream")
     name = secrets.token_urlsafe(16) + "." + ext
     dest = resolve_dir()
     os.makedirs(dest, exist_ok=True)

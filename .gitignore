@@ -9,6 +9,9 @@ poolgate.db
 poolgate.db-*
 pool.db
 pool.db-*
+# 本地隐私偏好、媒体授权及短期资料包
+*.privacy.sqlite3
+*.privacy.sqlite3-*
 
 # 凭据(样板 .env.example 例外,它不含真值)
 .env
@@ -19,6 +22,7 @@ pool.db-*
 
 # 运行时产物(启动时会自己重新拉/重建)
 .pytest_cache/
+*.magpie/
 .playwright-mcp/
 data/litellm_pricing.json
 

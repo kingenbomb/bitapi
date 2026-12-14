@@ -6,12 +6,11 @@ completed turns are retained, for one hour, to replay store=false conversations.
 import copy
 import hashlib
 import json
-import queue
-import threading
 import time
 
 from fastapi import HTTPException
 from core import account_runtime as R, codex, gpt_runtime as G, sse
+from core.stream_forwarding import forward
 import config
 from adapters.openai_compat import UpstreamError
 
@@ -318,7 +317,7 @@ def routed_events(gateway, adapter, row, body, holder, *, compact=False, socket_
 
 def select(gateway, body, request, authorization):
     model = gateway._canonical_model(body.get("model", ""))
-    user, group = gateway._authorize_gateway(authorization, model, request=request)
+    user, group = gateway._authorize_gateway(authorization, model, request=request, body=body)
     R.bind_group(group)
     adapter = gateway.get_adapter("gpt")
     if not adapter or "gpt" not in gateway.model_routes(model):
@@ -348,29 +347,24 @@ def respond(gateway, body, request, authorization, compact=False, expect_image=F
     user, group, adapter, row, expanded = select(gateway, body, request, authorization)
     # Validate before starting SSE so policy errors retain their HTTP status.
     payload_for(adapter, row, expanded, compact)
-    holder, rid, started = {"expect_image": expect_image}, gateway._request_id(), time.time()
+    holder, rid, started = {"expect_image": expect_image}, gateway._request_id(request), time.time()
     settle = settlement(gateway, user, group, adapter, body, holder, started, rid, request)
     def stream():
-        pending = queue.Queue(maxsize=64)
-        def produce():
+        def produce(send):
             try:
                 for event in routed_events(gateway, adapter, row, expanded, holder, compact=compact):
-                    pending.put("event: " + event["type"] + "\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n")
+                    send("event: " + event["type"] + "\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n")
             except Exception as exc:
                 holder["failed_reason"] = "idle_timeout" if isinstance(exc, sse.StreamIdleTimeout) else "scanner_error"
                 from core.account_management import safe_error
                 current = gateway.DB.get_account(holder.get("account_id", row["id"])) or row
                 status = getattr(exc, "status_code", None) or getattr(exc, "code", None) or 502
-                pending.put("event: error\ndata: " + json.dumps({"type": "error", "error": {
+                send("event: error\ndata: " + json.dumps({"type": "error", "error": {
                     "message": safe_error(exc, current), "status_code": status}}) + "\n\n")
-            finally:
-                pending.put(None)
-        threading.Thread(target=R.worker_target(produce), daemon=True, name="gpt-response").start()
-        while True:
-            event = pending.get()
-            if event is None:
-                return
-            yield event
+
+        with forward(produce) as frames:
+            while items := frames.take(batch=True):
+                yield "".join(items)
     if body.get("stream") and not compact:
         return gateway._BilledStreamingResponse(gateway._billed_stream(stream(), holder, settle), media_type="text/event-stream", headers={"X-Request-Id": rid})
     try:
@@ -417,9 +411,13 @@ def manifest(gateway, request, authorization, x_api_key=None):
         user, group = resolved
         key = user.get("_api_key")
     adapter = gateway.enabled_adapters().get("gpt")
-    models = adapter.public_models((group or {}).get("id")) if adapter else []
+    from core.adapter import route_enabled
+    gid = (group or {}).get("id")
+    models = adapter.public_models(gid) if adapter else []
+    models = [m for m in models if route_enabled("gpt", m["slug"])]
     if group is not None:
-        models = [m for m in models if gateway.BILLING.check_model_allowed(group, m["slug"], key)]
+        models = [m for m in models if gateway.BILLING.check_model_allowed(group, m["slug"], key)
+                  and (not gateway.BILLING.pricing or gateway.BILLING.pricing.configured(m["slug"], gid))]
     data = {"models": models}
     etag = '"' + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() + '"'
     headers = {"ETag": etag, "Cache-Control": "private, max-age=60", "Vary": "Authorization, x-api-key"}
@@ -432,7 +430,7 @@ async def websocket_session(gateway, socket):
     import asyncio
     from starlette.websockets import WebSocketDisconnect
     token = (socket.headers.get("authorization") or socket.headers.get("x-api-key") or "").removeprefix("Bearer ").strip()
-    if not gateway.secret_equal(token, gateway.config.API_KEY) and not gateway.BILLING.resolve_user_by_key(token):
+    if not gateway.secret_equal(token, gateway.config.API_KEY) and not await asyncio.to_thread(gateway.BILLING.resolve_user_by_key, token):
         await socket.close(code=1008)
         return
     await socket.accept()
@@ -456,7 +454,7 @@ async def websocket_session(gateway, socket):
                 holder, settle, row = {}, None, None
                 try:
                     user, group, adapter, row, expanded = select(gateway, body, socket, socket.headers.get("authorization") or socket.headers.get("x-api-key"))
-                    settle = settlement(gateway, user, group, adapter, body, holder, time.time(), gateway._request_id(), socket)
+                    settle = settlement(gateway, user, group, adapter, body, holder, time.time(), gateway._request_id(socket), socket)
                     for event in routed_events(gateway, adapter, row, expanded, holder, socket_state=state):
                         put(event)
                 except Exception as exc:

@@ -18,11 +18,12 @@
   <header class="site-header">
     <div class="shell header-inner">
       <a class="brand" href="/" aria-label="bit-api 首页"><img src="/static/bit-api-icon-180.png" width="36" height="36" alt=""><span>bit-api<span class="brand-dot">.</span></span></a>
-      <nav aria-label="主导航"><a href="#models">探索模型</a><a href="#why">为什么选择我们</a><a href="#hookup">快速接入 <span aria-hidden="true">↗</span></a><a href="/portal#/plaza">模型广场 <span aria-hidden="true">↗</span></a></nav>
+      <nav aria-label="主导航"><a href="#models">探索模型</a><a href="#why">为什么选择我们</a><a hidden href="#company">关于与联系</a><a hidden href="#ranking">用量排行</a><a href="#hookup">快速接入 <span aria-hidden="true">↗</span></a><a href="/portal#/plaza">模型广场 <span aria-hidden="true">↗</span></a></nav>
       <div class="header-actions"><button id="themebtn" class="theme-button" type="button" aria-label="切换深色模式" aria-pressed="false">◐</button><a class="button button-dark button-small" href="/portal">控制台 <span aria-hidden="true">↗</span></a></div>
     </div>
   </header>
   <main id="main">
+    <aside id="bulletins" class="shell" aria-label="站点公告" hidden></aside>
     <section class="hero shell" aria-labelledby="hero-title">
       <div class="hero-copy">
         <p class="eyebrow"><span class="spark" aria-hidden="true">✳</span> LESS FRICTION. MORE CREATION.</p>
@@ -35,7 +36,7 @@
         <div class="art-caption"><span>THE POWER OF CONNECTION</span><span>001 — ∞</span></div>
         <img class="orbit" src="/static/landing-orbit.png" width="1254" height="1254" fetchpriority="high" alt="两条橙色立体圆环相互连接，象征多个模型汇聚到一个入口">
         <div class="orbit-sticker" aria-hidden="true">ONE<br>FOR ALL.<span>↗</span></div>
-        <div class="endpoint-card"><div><span class="endpoint-label">YOUR NEXT STARTING POINT</span><code>https://ai.baipiao.co/v1</code></div><button id="endpoint-copy" type="button" aria-label="复制 API 端点"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/></svg></button></div>
+        <div class="endpoint-card"><div><span class="endpoint-label">YOUR NEXT STARTING POINT</span><code id="api-endpoint">/v1</code></div><button id="endpoint-copy" type="button" aria-label="复制 API 端点"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/></svg></button></div>
       </div>
       <div class="hero-bottom"><span>BUILT FOR CURIOUS MINDS.</span><a href="#models">向下探索 <span aria-hidden="true">↓</span></a></div>
     </section>
@@ -54,19 +55,50 @@
       <div class="section-kicker"><p class="eyebrow">02 / MAKE ROOM FOR IDEAS</p><span class="big-spark" aria-hidden="true">✳</span></div>
       <div class="section-heading"><h2 id="why-title">复杂的，交给我们。<br><span>创造的，留给你。</span></h2><p>少一点适配，多一点专注。<br>让连接更简单，让想法更快发生。</p></div>
       <div class="connection" aria-label="你的应用通过 bit-api 接入多个模型"><span>你的应用<span class="connection-sub">YOUR APPLICATION</span></span><span class="connection-arrow" aria-hidden="true">⟶</span><span class="connection-hub">bit-api<span class="connection-sub">ONE ENDPOINT</span></span><span class="connection-arrow" aria-hidden="true">⟶</span><span>多种模型<span class="connection-sub">MORE POSSIBILITIES</span></span></div>
-      <div class="features"><article><span class="feature-number">/ 01</span><h3>熟悉的协议。<br>全新的可能。</h3><p>兼容 OpenAI 与 Anthropic API，修改接入地址，就能沿用熟悉的 SDK 和工作流。</p><span class="feature-tag">ONE ENDPOINT</span></article><article><span class="feature-number">/ 02</span><h3>少一些切换。<br>多一些流畅。</h3><p>由网关管理上游账号与请求路由，处理限流和失败切换，把精力留给应用本身。</p><span class="feature-tag">SMART ROUTING</span></article><article><span class="feature-number">/ 03</span><h3>每一次调用。<br>都心中有数。</h3><p>模型价格公开，用量记录可查。从输入输出到实际消耗，让每一次调用清清楚楚。</p><span class="feature-tag">CLEAR USAGE</span></article></div>
+      <div class="features"><article><span class="feature-number">/ 01</span><h3>熟悉的协议。<br>全新的可能。</h3><p>兼容 OpenAI 与 Anthropic API，修改接入地址，就能沿用熟悉的 SDK 和工作流。</p><span class="feature-tag">ONE ENDPOINT</span></article><article><span class="feature-number">/ 02</span><h3>少一些切换。<br>多一些流畅。</h3><p>由网关管理上游账号与请求路由，处理限流和失败切换，把精力留给应用本身。</p><span class="feature-tag">SMART ROUTING</span></article><article><span class="feature-number">/ 03</span><h3>每一次调用。<br>都心中有数。</h3><p>按规则计费，用量记录可查。从输入输出到实际消耗，让每一次调用清清楚楚。</p><span class="feature-tag">CLEAR USAGE</span></article></div>
     </div></section>
 
     <section id="hookup" class="hookup-section shell" aria-labelledby="hookup-title">
-      <div class="hookup-copy"><p class="eyebrow">03 / FROM IDEA TO FIRST CALL</p><h2 id="hookup-title">你的下一行代码，<br>从这里开始<span class="orange-text">.</span></h2><p class="section-description">不必重写你的项目。<br>换一个入口，继续向前。</p><ol class="steps"><li><span>01</span><div><a href="/portal#/register">创建账户 <span aria-hidden="true">↗</span></a><p>准备好邀请码，开启你的创造之旅。</p></div></li><li><span>02</span><div><a href="/portal#/keys">获取 API 密钥 <span aria-hidden="true">↗</span></a><p>在控制台创建密钥，设置调用权限。</p></div></li><li><span>03</span><div><a href="/portal#/plaza">选个模型，发起调用 <span aria-hidden="true">↗</span></a><p>填入密钥与模型，运行右侧示例。</p></div></li></ol></div>
-      <div class="code-panel"><div class="code-toolbar"><div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div><span>hello, possibilities.</span><button id="copybtn" type="button">复制代码</button></div><div class="code-tabs" role="tablist" aria-label="选择接入语言"><button class="tab" id="tab-curl" type="button" data-tab="curl" role="tab" aria-selected="true" aria-controls="code">cURL</button><button class="tab" id="tab-openai" type="button" data-tab="openai" role="tab" aria-selected="false" aria-controls="code" tabindex="-1">Python · OpenAI</button><button class="tab" id="tab-claude" type="button" data-tab="claude" role="tab" aria-selected="false" aria-controls="code" tabindex="-1">Python · Anthropic</button></div><pre id="code" role="tabpanel" aria-labelledby="tab-curl" tabindex="0">正在准备接入示例…</pre><p class="code-note"><span aria-hidden="true"></span>示例模型取自当前模型目录</p></div>
+      <div class="hookup-copy">
+        <p class="eyebrow">03 / FROM IDEA TO FIRST CALL</p>
+        <h2 id="hookup-title">从选模型，<br>到第一次调用<span class="orange-text">.</span></h2>
+        <label class="guide-model" for="guide-model">对话模型
+          <select id="guide-model" disabled><option value="">正在读取模型目录…</option></select>
+        </label>
+        <ol class="steps">
+          <li><span>01</span><div><a id="guide-try" href="/portal#/plaza">在线试调 <span aria-hidden="true">↗</span></a>
+            <p id="guide-note">登录后可直接试调，也可以选择密钥或订阅套餐。</p></div></li>
+          <li><span>02</span><div><a id="guide-key" href="/portal#/keys">获取 API 密钥 <span aria-hidden="true">↗</span></a>
+            <p>将密钥保存在本地环境变量 BITAPI_KEY 中，选择协议并运行示例。</p></div></li>
+          <li><span>03</span><div><a href="/portal#/usage">核对用量和费用 <span aria-hidden="true">↗</span></a>
+            <p>复制响应头 X-Request-Id 的值，在使用记录里查找对应的账单。</p></div></li>
+        </ol>
+        <details class="guide-help"><summary>其他接口和常见错误</summary>
+          <p>使用 GET /v1/models 查询密钥可见的型号。图片与视频分别通过 POST /v1/images/generations 和 /v1/videos/generations 发送 model 和 prompt，语音和向量接口见项目 README。<a href="/mcp-guide">查看 MCP 接入指南 ↗</a></p>
+          <p>401 请检查登录或密钥，402 请查看余额和密钥额度，403 请检查模型和 IP 权限。404 请确认模型仍在目录中，429 请稍后重试或检查分组限额。</p>
+        </details>
+      </div>
+      <div class="code-panel"><div class="code-toolbar"><div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div><span>hello, possibilities.</span><button id="copybtn" type="button">复制代码</button></div><div class="code-tabs" role="tablist" aria-label="选择接入语言"><button class="tab" id="tab-curl" type="button" data-tab="curl" role="tab" aria-selected="true" aria-controls="code">Chat · cURL</button><button class="tab" id="tab-responses" type="button" data-tab="responses" role="tab" aria-controls="code" aria-selected="false" tabindex="-1">Responses</button><button class="tab" id="tab-openai" type="button" data-tab="openai" role="tab" aria-selected="false" aria-controls="code" tabindex="-1">Python · OpenAI</button><button class="tab" id="tab-claude" type="button" data-tab="claude" role="tab" aria-selected="false" aria-controls="code" tabindex="-1">Messages · Python</button></div><pre id="code" role="tabpanel" aria-labelledby="tab-curl" tabindex="0">正在准备接入示例…</pre><p class="code-note"><span aria-hidden="true"></span>示例模型取自当前模型目录</p></div>
     </section>
 
+    <section id="ranking" class="shell site-section" hidden aria-labelledby="ranking-title">
+      <div class="site-bar"><h2 id="ranking-title">用量排行</h2>
+        <select id="rank-metric" aria-label="排序指标"><option value="total_tokens">总 Token</option><option value="requests">请求数</option><option value="input_tokens">输入 Token</option><option value="output_tokens">输出 Token</option></select>
+        <select id="rank-period" aria-label="统计区间"><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="all">累计</option></select>
+      </div>
+      <p>每行代表一位启用用户。相同用量并列，所选指标为零时不排名。总 Token 按输入与输出相加，不重复计算缓存。</p>
+      <div id="rank-list"></div>
+      <div class="site-bar"><span id="rank-total" role="status"></span><button id="rank-prev" disabled>上一页</button><button id="rank-next" disabled>下一页</button></div>
+    </section>
+    <section class="shell site-section" hidden id="company" aria-labelledby="company-title">
+      <h2 id="company-title">关于与联系</h2>
+      <h3 id="company-name"></h3><p id="company-contact"></p>
+    </section>
     <section class="faq-section shell" aria-labelledby="faq-title"><div><p class="eyebrow">A FEW GOOD QUESTIONS</p><h2 id="faq-title">开始之前。</h2></div><div class="faq-list"><details><summary>可以继续使用现有的 SDK 吗？<span aria-hidden="true">+</span></summary><p>可以。使用 OpenAI 或 Anthropic SDK 时，替换 base_url、API 密钥和模型名称即可。具体功能支持以模型广场展示的能力为准。</p></details><details><summary>需要登录才能看模型和价格吗？<span aria-hidden="true">+</span></summary><p>不需要。访客可以直接进入模型广场，查看默认分组的模型与价格。登录后会展示你所在分组的实际可用范围和定价。</p></details><details><summary>调用费用如何查看？<span aria-hidden="true">+</span></summary><p>按 Token 计费的模型以美元 / 1M token 展示，部分渠道按次计费。实际消费取决于模型、分组倍率与计费策略，可在控制台的使用记录中查看。</p></details></div></section>
 
     <section class="final-cta"><div class="shell cta-inner"><div><p class="eyebrow">LESS SETUP. MORE WHAT'S NEXT.</p><h2>好想法，<br>现在就接通。</h2></div><a href="/portal#/register" class="cta-link"><span class="cta-circle" aria-hidden="true">↗</span><span>开始你的下一次创造</span></a></div></section>
   </main>
-  <footer class="site-footer shell"><div class="footer-top"><a class="brand" href="/" aria-label="bit-api 首页"><img src="/static/bit-api-icon-180.png" width="32" height="32" alt=""><span>bit-api<span class="brand-dot">.</span></span></a><p>一个入口，让创造自由发生。</p><nav aria-label="页脚导航"><a href="/portal#/plaza">模型广场 ↗</a><a href="#hookup">接入指南 ↗</a><a href="/portal">控制台 ↗</a></nav></div><div class="footer-bottom"><span>© <span id="year">2026</span> bit-api</span><span>BUILT FOR WHAT'S NEXT.</span><span>轻量 LLM API 网关 · MIT</span></div></footer>
+  <footer class="site-footer shell"><div class="footer-top"><a class="brand" href="/" aria-label="bit-api 首页"><img src="/static/bit-api-icon-180.png" width="32" height="32" alt=""><span>bit-api<span class="brand-dot">.</span></span></a><p>一个入口，让创造自由发生。</p><nav aria-label="页脚导航"><a hidden href="#company">关于与联系</a><a hidden href="#ranking">用量排行</a><a href="/portal#/plaza">模型广场 ↗</a><a href="#hookup">接入指南 ↗</a><a href="/portal">控制台 ↗</a></nav></div><div class="footer-bottom"><span>© <span id="year">2026</span> bit-api</span><span>BUILT FOR WHAT'S NEXT.</span><span>轻量 LLM API 网关 · MIT</span></div></footer>
   <div id="copy-status" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

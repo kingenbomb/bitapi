@@ -3,10 +3,10 @@
 """
 插件包 —— 策略层。core 发事实(事件),插件定策略。
 
-启用方式:环境变量 BITAPI_PLUGINS=affiliate_percent,my_plugin
-不想要某个内置插件,从该列表移除即可(或直接删文件)。
+启用方式:环境变量 BITAPI_PLUGINS=alert_webhook,my_plugin
+邀请返利由 core.referrals 管理。历史 affiliate_* 路径仅兼容旧代码导入。
 
-写一个自己的返佣插件:
+自定义活动示例
 
     from core.hooks import on
     from core.credit import credit

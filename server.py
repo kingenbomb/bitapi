@@ -29,22 +29,25 @@ from contextlib import asynccontextmanager
 from anyio import CancelScope
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 
 import config
 from core import auth
 from core import db as dbmod
-from core import metering
+from core import metering, subscriptions, wallet
 from core import scrub as scrubmod
 from core import throttle
 from core.adapter import (GenerationSubmittedError, all_adapters,
                           enabled_adapters, get_adapter, model_routes,
-                          model_to_channel)
+                          model_to_channel, listed_models)
 from core.pool_state import DB, POOL, import_keys, parse_keys
 from core.scheduler import scan_once, scanner_loop
 from core import model_status
 from core import sse
+from core.stream_forwarding import (
+    BilledStreamingResponse as _BilledStreamingResponse, billed_stream as _billed_stream,
+    forward, relay_frame, sniff_usage as _sniff_usage)
 from core import portal_state
 # 协议翻译挪到 core/protocol/(纯函数,不依赖 FastAPI)。这里保留同名别名,
 # 本文件里的调用点不用跟着改;新代码建议直接 from core.protocol import ...
@@ -61,8 +64,9 @@ from core.portal_state import (BILLING, PRICING, apply_channel_switches,
                                load_payment_providers, load_plugins,
                                refresh_pricing_catalog)
 from core.billing import InsufficientBalanceError, KeyQuotaError, RateLimitError
-from routers.portal import (community_oauth_callback as portal_community_callback,
-                            current_user as portal_current_user,
+from routers.web_assets import router as web_router
+from routers.portal_shared import optional_user as portal_optional_user
+from routers.portal import (current_user as portal_current_user,
                             router as portal_router)
 
 # 触发 adapter 注册(import 即注册)
@@ -77,6 +81,9 @@ async def lifespan(app):
     ok, problems = preflight.check()
     if not ok:
         raise RuntimeError("拒绝启动:" + " ".join(problems))
+    from core import privacy
+    await asyncio.to_thread(wallet.startup, portal_state.USER_DB)
+    await asyncio.to_thread(privacy.maintain, portal_state.USER_DB, True)
     # 确保默认套餐组存在(新用户注册分配)
     try:
         g = ensure_default_group()
@@ -105,7 +112,8 @@ async def lifespan(app):
             print(f"[bitapi] 已下线渠道: {', '.join(off)}", flush=True)
     except Exception as e:
         print(f"[bitapi] 渠道开关加载失败: {e}", flush=True)
-    # 插件(返佣等策略层),import 即注册 hooks
+    from core import referrals
+    referrals.register_rewards()
     loaded = load_plugins()
     if loaded:
         print(f"[bitapi] 插件已加载: {', '.join(loaded)}", flush=True)
@@ -124,11 +132,17 @@ async def lifespan(app):
     housekeeping = asyncio.create_task(_housekeeping_loop())
     from core.account_management import scheduled_tests_loop
     pool_tests = asyncio.create_task(scheduled_tests_loop())
+    from core import prompt_audit
+    guard = asyncio.create_task(prompt_audit.worker_loop())
     yield
+    guard.cancel()
+    await asyncio.gather(guard, return_exceptions=True)
     task.cancel()
     status_task.cancel()
     housekeeping.cancel()
     pool_tests.cancel()
+    from core import provider_plugins
+    await asyncio.to_thread(provider_plugins.shutdown)
 
 
 async def _housekeeping_loop():
@@ -146,6 +160,11 @@ async def _housekeeping_loop():
                 print(f"[bitapi] 过期订单 {expired} 笔", flush=True)
         except Exception as e:
             print(f"[bitapi] 订单对账失败: {e}", flush=True)
+        try:
+            await asyncio.to_thread(wallet.expire, portal_state.USER_DB)
+            await asyncio.to_thread(subscriptions.renew_due, portal_state.USER_DB)
+        except Exception as e:
+            print(f"[bitapi] 赠款到期或订阅续费处理失败: {e}", flush=True)
         interval = config.PRICING_REFRESH_INTERVAL
         if interval > 0 and int(time.time()) % max(interval, 1) < 600:
             try:
@@ -155,6 +174,8 @@ async def _housekeeping_loop():
         try:
             from core import media_cache
             swept = await asyncio.to_thread(media_cache.sweep)
+            from core import privacy
+            await asyncio.to_thread(privacy.maintain,portal_state.USER_DB)
             if swept:
                 print(f"[bitapi] 生成媒体清理: {swept} 个过期文件", flush=True)
         except Exception as e:
@@ -180,27 +201,26 @@ class _ConcurrencyMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
+        async def send_response(message):
+            if message["type"] == "http.response.start":
+                rid = scope.get("state", {}).get("billing_request_id")
+                if rid:
+                    from starlette.datastructures import MutableHeaders
+                    MutableHeaders(scope=message)["X-Request-Id"] = rid
+            await send(message)
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, send_response)
         finally:
-            release = scope.get("state", {}).get("billing_release")
+            state = scope.get("state", {})
+            release = state.pop("billing_release", None)
             if release:
-                release()
-
-
-class _BilledStreamingResponse(StreamingResponse):
-    """断连时显式关闭同步计费迭代器,排空并结算后才结束请求。"""
-
-    def __init__(self, content, **kwargs):
-        self._billing_iterator = content
-        super().__init__(content, **kwargs)
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            with CancelScope(shield=True):
-                await run_in_threadpool(self._billing_iterator.close)
+                if state.get("wallet_request_id"):
+                    # 失败释放可能需要等写锁，不能在 ASGI 事件循环里操作 SQLite。
+                    with CancelScope(shield=True):
+                        await run_in_threadpool(release)
+                else:
+                    release()
 
 
 app = FastAPI(title="bit-api", lifespan=lifespan,
@@ -216,6 +236,7 @@ app.add_middleware(AdminAuditMiddleware)
 app.add_middleware(SessionMiddleware)
 app.add_middleware(RequestLimitsMiddleware)
 app.include_router(portal_router)
+app.include_router(web_router)
 from routers.admin_pool import router as admin_pool_router  # noqa: E402
 app.include_router(admin_pool_router)
 from routers.mcp import router as mcp_router, snapshot as mcp_snapshot  # noqa: E402
@@ -230,15 +251,6 @@ async def invalid_request(request, exc):
         {key: error[key] for key in ("type", "loc", "msg") if key in error}
         for error in exc.errors()]})
 
-
-@app.get("/oauth/baipiao-community", include_in_schema=False)
-def community_oauth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
-    return portal_community_callback(request, code=code, state=state, error=error)
-
-_STREAM_END = object()
-
-
-# ---- 鉴权 ----
 
 def _admin_authorization(authorization: str = Header(None),
                          x_bitapi_admin_key: str = Header(None)):
@@ -256,7 +268,8 @@ def _check(authorization, expected):
     payload = auth.decode_session_token(tok) if tok else None
     if payload and payload.get("role") == "admin":
         from core.portal_state import USER_DB
-        user = USER_DB.get_user(int(payload.get("sub") or 0))
+        from core.workforce import valid_session
+        user = USER_DB.get_user(int(payload.get("sub") or 0)) if valid_session(USER_DB, payload) else None
         if (user and user.get("status") == "active" and user.get("role") == "admin"
                 and int(payload.get("iat") or 0) >= int(user.get("password_changed_at") or 0)):
             return
@@ -269,7 +282,7 @@ def _client_ip(request):
     return throttle.client_ip(request)
 
 
-def _authorize_gateway(authorization, model, x_api_key=None, *, request):
+def _authorize_gateway(authorization, model, x_api_key=None, *, request, body=None, units=1):
     """网关热路径鉴权 + 计费预检。返回 (user, group) 或 (None, None)(master key 兜底)。
 
     - master key(config.API_KEY): 内部/兜底,跳过用户体系与限流。
@@ -278,6 +291,14 @@ def _authorize_gateway(authorization, model, x_api_key=None, *, request):
     超限抛 429,余额/密钥额度不足抛 402,无权限抛 403,未知 key 抛 401。
     """
     model = _canonical_model(model)
+    session = getattr(getattr(request, "state", None), "portal_media_user", None)
+    if isinstance(session, dict):
+        from core import portal_state
+        user = dict(session)
+        group = portal_state.USER_DB.effective_group(user)
+        _check_model_access(group, model, None, request)
+        _enforce_limits(user, group, model, request=request, body=body, units=units)
+        return user, group
     tok = (authorization or x_api_key or "").replace("Bearer ", "").strip()
     if secret_equal(tok, config.API_KEY):
         return None, None  # master key 兜底,不计费不限流
@@ -285,30 +306,73 @@ def _authorize_gateway(authorization, model, x_api_key=None, *, request):
     if not resolved:
         raise HTTPException(status_code=401, detail="Unauthorized")
     user, group = resolved
-    _enforce_limits(user, group, model, api_key=user.get("_api_key"),
-                    request=request)
+    user = dict(user)  # 单次请求的报价不能写回密钥缓存。
+    _check_model_access(group, model, user.get("_api_key"), request)
+    _enforce_limits(user, group, model, request=request, body=body, units=units)
     return user, group
 
 
-def _enforce_limits(user, group, model, *, request, api_key=None):
-    """IP 白名单 → 模型白名单 → 计费预检。网关与在线体验共用同一套判定。
-
-    体验页走 JWT、没有 sk- key,api_key 传 None:IP 与密钥额度这两项本就是
-    密钥级收紧项,没有密钥就没有额外收紧;分组白名单、并发、余额/额度照旧生效。
-    抽出来是为了别让两条入口各写一套 —— 一旦分叉,「广场能点、体验能发、
-    网关却 403」这类不一致就会长出来,而且只有用户会先撞上。
-    """
+def _check_model_access(group, model, api_key, request):
+    """网关与在线体验共用分组和密钥限制，先验权再选择可用渠道。"""
     if not BILLING.check_key_ip(api_key, _client_ip(request)):
         raise HTTPException(status_code=403,
                             detail="client IP not allowed for this key")
     if not BILLING.check_model_allowed(group, model, api_key):
         raise HTTPException(status_code=403,
                             detail=f"model not allowed for your plan: {model}")
+
+
+def _enforce_limits(user, group, model, *, request, body=None, units=1):
     try:
+        rid = _request_id(request) if body is not None else None
+        if body:
+            from core import prompt_audit
+            prompt_audit.check(BILLING.db, user, group, model, rid, body,
+                               getattr(getattr(request, "url", None), "path", ""))
         if model and BILLING.pricing and model in model_to_channel():
-            BILLING.pricing.resolve(_canonical_model(model), (group or {}).get("id"))
+            # 调用方已按同一模型名完成权限检查，无须重新遍历渠道目录。
+            name = model
+            gid = (group or {}).get("id")
+            sid = subscriptions.selection(BILLING.db._conn(), user)
+            if sid:
+                subscriptions.renew_due(BILLING.db, user["id"])
+                user["_selected_subscription"] = sid
+            try:
+                rate = BILLING.pricing.resolve_listed(name, gid)
+            except ValueError:
+                if not sid:
+                    raise
+                rate = None
+            user["_entry_path"] = getattr(getattr(request, "url", None), "path", "")
+            user["_price_quote"] = (name, gid, rate)
+        if user.get("_team") and (body is None or not user.get("_price_quote")):
+            raise HTTPException(403, "团队密钥仅可使用已配置价格的模型")
         BILLING.precheck(user, group)
-        request.state.billing_release = BILLING.acquire_concurrency(user, group)
+        free_slot = BILLING.acquire_concurrency(user, group)
+        try:
+            ident = None
+            if body is not None and user.get("_price_quote"):
+                ident = wallet.reserve(BILLING.db, user, group, rid, body, units)
+                request.state.wallet_request_id = rid
+                from core import privacy
+                try:
+                    privacy.inspect_request(BILLING.db,user,group,model,rid,body)
+                except Exception:
+                    wallet.release(BILLING.db,ident)
+                    raise
+        except Exception:
+            free_slot()
+            raise
+
+        def release():
+            try:
+                if ident is not None:
+                    request.state.wallet_request_id = None
+                    wallet.release(BILLING.db, ident)
+            finally:
+                free_slot()
+
+        request.state.billing_release = release
     except RateLimitError as e:
         raise HTTPException(status_code=429,
                             detail={"code": e.code, "message": e.detail}) from e
@@ -376,6 +440,8 @@ def _is_virtual_tool_channel(channel, adapter=None):
     优先认 adapter 自己声明的能力,名字只作为兼容兜底 —— 这样线上把渠道
     改名都不会把桥接关掉。
     """
+    if getattr(adapter, "native_tools", False):
+        return False
     if adapter is not None and getattr(adapter, "virtual_tools", False):
         return True
     return (channel or "").strip().lower() in _virtual_tool_channels()
@@ -575,8 +641,7 @@ def _parse_virtual_tool_calls(content, virtual):
     return prefix, calls
 
 
-def _resolve_routes(body):
-    account_runtime.bind_request(body)
+def _resolve_routes(body, *, chat=False):
     """一次请求的候选渠道序列:(requested, effective, routed_body, [(channel, adapter), ...])。
 
     序列由 core/adapter.model_routes 按 priority / weight 排好;调用方从头试,
@@ -586,6 +651,11 @@ def _resolve_routes(body):
     account_runtime.bind_request({**body, "model": effective})
     routes = [(name, get_adapter(name)) for name in model_routes(effective)]
     routes = [(n, ad) for n, ad in routes if ad is not None]
+    if chat:
+        compatible = [(n, ad) for n, ad in routes if ad.supports_chat(effective)]
+        # 无声明式对话能力时，保留生成转对话与虚拟工具等旧协议。媒体专用路由不能接收聊天体。
+        routes = compatible or [(n, ad) for n, ad in routes
+                                if getattr(ad, "kind", None) not in ("image", "video", "speech")]
     if not routes:
         raise HTTPException(status_code=404, detail=f"unknown model: {requested}")
     routed = dict(body)
@@ -619,15 +689,16 @@ def list_models(authorization: str = Header(None), x_api_key: str = Header(None,
     # 同一模型挂多个渠道时只列一次,owned_by 是首选渠道 —— 清单是给客户端选模型的,
     # 不是渠道表。
     seen = set()
-    primary = model_to_channel()
-    for name, ad in enabled_adapters().items():
-        models = [entry["slug"] for entry in ad.public_models((group or {}).get("id"))] if name == "gpt" else ad.models
-        for m in models:
+    gid = (group or {}).get("id")
+    for ad in enabled_adapters().values():
+        for m in listed_models(ad, gid, discovered_only=True):
             if m in seen:
                 continue
             # 用户 key:分组白名单 ∩ 密钥白名单;master key:全部。
             # 这里必须和网关一致,否则客户端拉到的模型调用时会 403。
-            if group is not None and not BILLING.check_model_allowed(group, m, api_key):
+            if api_key is not None and not BILLING.check_model_allowed(group, m, api_key):
+                continue
+            if group is not None and BILLING.pricing and not BILLING.pricing.configured(m, gid):
                 continue
             seen.add(m)
             # owned_by 过去直接回渠道名(galaxy/...)=把内部渠道摊给客户端看。
@@ -701,7 +772,7 @@ def _openai_nonstream(body, served=None):
     """非流式:沿候选渠道序列依次试,第一个成功的作答。served 传个 dict 进来会被写上
     实际作答的 channel(计费要记真正花了钱的那个渠道,不是请求开始时猜的首选)与
     upstream_usage(上游真实 usage,没有就是 None —— 响应里的可能是估算值)。"""
-    _, _, routed, routes = _resolve_routes(body)
+    _, _, routed, routes = _resolve_routes(body, chat=True)
     _reject_prediction_chat(routed, routes)
     first_channel, first_adapter = routes[0]
     if getattr(first_adapter, "kind", None) == "generation":
@@ -787,7 +858,7 @@ def _openai_stream(body, usage_holder=None):
       _stream_sse  透传型,上游的帧原样过来,role 帧在上游第一帧里
       _proxy_stream 转发型,不经号池,不判失败,永远算作答
     usage_holder["channel"] 记下实际作答的渠道,结算按它记账。"""
-    _, _, routed, routes = _resolve_routes(body)
+    _, _, routed, routes = _resolve_routes(body, chat=True)
     _reject_prediction_chat(routed, routes)
     first_channel, first_adapter = routes[0]
     if getattr(first_adapter, "kind", None) == "generation":
@@ -861,59 +932,11 @@ def _openai_stream(body, usage_holder=None):
     yield "data: [DONE]\n\n"
 
 
-def _billed_stream(inner, usage_holder, settle):
-    """流式计费生命周期包装器(不做额度预占,结算允许透支)。
-
-    职责:
-      - 记录首字延迟 _t0(由 _sniff_usage 填 frt_ms)
-      - 判定 end_reason: done(见终止事件) / eof(上游断流未见终止事件)
-        / client_gone(客户端断连) / scanner_error(上游异常)
-      - **客户端断连后不 break**,继续排空上游把 usage 合并完
-        (否则上游照常计费而平台漏记)
-      - 无论何种结局都在最后调 settle(结算幂等由 request_id 保证)
-    """
-    usage_holder["_t0"] = time.time()
-    end_reason = "eof"
-    try:
-        for chunk in inner:
-            try:
-                yield chunk
-            except GeneratorExit:
-                # 客户端断连:继续排空上游以完成计费,但不再向下游写
-                end_reason = "client_gone"
-                try:
-                    for _rest in inner:
-                        pass
-                except Exception:
-                    usage_holder["failed_reason"] = "scanner_error"
-                raise
-        if usage_holder.get("terminal"):
-            end_reason = "done"
-    except GeneratorExit:
-        raise
-    except Exception as e:
-        end_reason = "scanner_error"
-        usage_holder["error"] = str(e)
-        raise
-    finally:
-        usage_holder.pop("_t0", None)
-        # 错误之后的 [DONE] 只是协议收尾，不能把失败改判为成功。
-        # 断连后仍排空上游；若上游也失败或未正常结束，按上游失败免单。
-        if usage_holder.get("failed_reason"):
-            end_reason = usage_holder["failed_reason"]
-        elif end_reason == "client_gone" and not usage_holder.get("terminal"):
-            end_reason = "eof"
-        try:
-            settle(end_reason)
-        except Exception as e:
-            print(f"[billing] 结算失败: {e}", flush=True)
-
-
 @app.post("/v1/chat/completions")
 def chat_completions(body: dict, request: Request, authorization: str = Header(None)):
     model = body.get("model", "")
-    user, group = _authorize_gateway(authorization, _canonical_model(model),
-                                     request=request)
+    user, group = _authorize_gateway(authorization, model,
+                                     request=request, body=body)
     messages = body.get("messages") or []
     stream = bool(body.get("stream", False))
     if not messages:
@@ -925,7 +948,7 @@ def chat_completions(body: dict, request: Request, authorization: str = Header(N
         raise HTTPException(status_code=404, detail=f"unknown model: {model}")
     _reject_prediction_chat(dict(body, model=cmodel), [(channel, adapter)])
     started = time.time()
-    request_id = _request_id()
+    request_id = _request_id(request)
 
     if stream:
         return _stream_chat_billed(body, user, group, channel, adapter,
@@ -953,8 +976,15 @@ def chat_completions(body: dict, request: Request, authorization: str = Header(N
     return resp
 
 
-def _request_id():
-    return "req_" + secrets.token_hex(12)
+def _request_id(request=None):
+    # 每次 HTTP 调用或 WebSocket 消息独立生成，不信任客户端提交的结算号。
+    reserved = getattr(getattr(request, "state", None), "wallet_request_id", None)
+    if isinstance(reserved, str):
+        return reserved
+    rid = "req_" + secrets.token_hex(12)
+    if request is not None:
+        request.state.billing_request_id = rid
+    return rid
 
 
 def _stream_chat_billed(body, user, group, channel, adapter, messages, model,
@@ -965,7 +995,8 @@ def _stream_chat_billed(body, user, group, channel, adapter, messages, model,
     代码:体验页的消费要和网关的落在同一张 usage_logs 上,用户在「使用记录」里
     看到的才是全部账,而不是「体验的那些不知道去哪了」。
     """
-    usage_holder = {}
+    # 只有直接输出 OpenAI SSE 才能合并已就绪的帧。协议转换器必须逐事件解析。
+    usage_holder = {"_direct_sse": True}
 
     def settle(end_reason):
         if user is None:
@@ -1008,25 +1039,56 @@ def playground_chat(body: dict, request: Request,
     恒定流式:页面要逐字出,非流式那条路没有消费者。
     """
     from core.portal_state import USER_DB
+    from core.user_db import personal_project
+    from core import site_release
 
+    site_release.gate(USER_DB, "playground")
     messages = body.get("messages") or []
     if not messages:
         raise HTTPException(status_code=400, detail="messages required")
     model = _canonical_model(body.get("model", ""))
-    channel = model_to_channel().get(model)
-    adapter = get_adapter(channel) if channel else None
-    if adapter is None:
-        raise HTTPException(status_code=404, detail=f"unknown model: {model}")
-    if not adapter.supports_chat(model):
-        raise HTTPException(
-            status_code=400,
-            detail=f"{model} 不是对话模型,不能在线体验(渠道 {channel})")
-
+    project_id = personal_project(user["id"])["id"]
+    if body.get("project_id", project_id) != project_id:
+        raise HTTPException(403, "无权使用此项目")
+    kid = body.get("api_key_id")
+    sid = body.get("subscription_id")
+    if sid is not None:
+        if kid is not None or type(sid) is not int or not 0 < sid < 2**63:
+            raise HTTPException(400, "请选择一份订阅或一把密钥")
+        user = dict(user, _subscription_id=sid)
+    key = None
+    if kid is not None:
+        if type(kid) is not int or not 0 < kid < 2**63:
+            raise HTTPException(400, "密钥编号无效")
+        key = USER_DB.get_api_key_by_id(kid, user_id=user["id"])
+        if not key or key["status"] != "active" or (key["expires_at"] and key["expires_at"] <= time.time()):
+            raise HTTPException(403, "密钥不可用，请重新选择")
+        from core import teams
+        if key["key"].startswith(teams.KEY_PREFIX):
+            resolved = teams.resolve(USER_DB, key["key"])
+            if not resolved:
+                raise HTTPException(403, "团队密钥已失效")
+            user = resolved[0]
+        else:
+            user = dict(user, _api_key_id=kid, _api_key=key)
     group = USER_DB.effective_group(user)
-    _enforce_limits(user, group, model, api_key=None, request=request)
-    routed = dict(body, model=model, stream=True)
+    _check_model_access(group, model, key, request)
+    # 先校验调用权限，再从该型号的所有候选中选择支持对话的渠道。
+    candidates = model_routes(model)
+    if not candidates:
+        raise HTTPException(404, f"unknown model: {model}")
+    for channel in candidates:
+        adapter = get_adapter(channel)
+        if adapter and adapter.supports_chat(model):
+            break
+    else:
+        raise HTTPException(400, f"{model} 不是对话模型，不能在线体验")
+
+    _enforce_limits(user, group, model, request=request, body=body)
+    routed = {k: v for k, v in body.items() if k not in ("api_key_id", "project_id", "request_id", "subscription_id")}
+    routed.update(model=model, stream=True)
     return _stream_chat_billed(routed, user, group, channel, adapter,
-                               messages, model, time.time(), _request_id(),
+                               messages, model, time.time(), _request_id(request),
                                client_ip=_client_ip(request))
 
 
@@ -1056,8 +1118,8 @@ def messages_count_tokens(body: dict, request: Request, authorization: str = Hea
 @app.post("/v1/messages")
 def messages_api(body: dict, request: Request, authorization: str = Header(None), x_api_key: str = Header(None, alias="x-api-key")):
     model = body.get("model", "")
-    user, group = _authorize_gateway(authorization, _canonical_model(model),
-                                     x_api_key, request=request)
+    user, group = _authorize_gateway(authorization, model,
+                                     x_api_key, request=request, body=body)
     if not body.get("messages"):
         raise HTTPException(status_code=400, detail="messages required")
     openai_body = _anthropic_to_openai(body)
@@ -1067,7 +1129,7 @@ def messages_api(body: dict, request: Request, authorization: str = Header(None)
     _reject_prediction_chat(openai_body, [(channel, adapter)])
     req_messages = openai_body.get("messages") or []
     started = time.time()
-    request_id = _request_id()
+    request_id = _request_id(request)
     if openai_body["stream"]:
         usage_holder = {}
 
@@ -1155,6 +1217,8 @@ def _sync(adapter, channel, messages, model, body=None, max_switch=None):
             last_kind = POOL.mark_failure(
                 acct["id"], e, dead=getattr(adapter, "exhausted_is_dead", False),
                 adapter=adapter)
+            if getattr(adapter, "provider_id", None) and _is_deterministic_client_error(e):
+                break
             if channel == "gpt":
                 from core.gpt_request_policy import can_switch
                 if isinstance(e, sse.FirstOutputTimeout):
@@ -1177,48 +1241,6 @@ def _sync(adapter, channel, messages, model, body=None, max_switch=None):
     raise exc
 
 
-def _sniff_usage(line, usage_holder):
-    """从一条 OpenAI SSE 行里嗅探计费所需信息(边转发边嗅,不缓存整流)。
-
-      usage_holder["usage"]     : 上游真实 usage。**重复发送时取最近一次**,不累加
-      usage_holder["text"]      : 累积的 delta.content 文本(估算 output 用)
-      usage_holder["terminal"]  : 是否见到终止事件([DONE] 或 finish_reason)
-      usage_holder["frt_ms"]    : 首个内容 token 的延迟(ms)
-    """
-    if not isinstance(line, str) or not line.startswith("data:"):
-        return
-    payload = line[5:].strip()
-    if not payload:
-        return
-    if payload == "[DONE]":
-        usage_holder["terminal"] = True
-        return
-    try:
-        o = json.loads(payload)
-    except Exception:
-        usage_holder["failed_reason"] = "scanner_error"
-        return
-    if not isinstance(o, dict):
-        usage_holder["failed_reason"] = "scanner_error"
-        return
-    if o.get("error"):
-        usage_holder["failed_reason"] = "error"
-    if o.get("usage"):
-        usage_holder["usage"] = o["usage"]   # 覆盖式:取最近一次
-    for ch in o.get("choices") or []:
-        if ch.get("finish_reason") in ("error", "failed"):
-            usage_holder["failed_reason"] = "error"
-        if ch.get("finish_reason"):
-            usage_holder["terminal"] = True
-        delta = ch.get("delta") or {}
-        c = delta.get("content")
-        if isinstance(c, str) and c:
-            if "frt_ms" not in usage_holder and usage_holder.get("_t0"):
-                usage_holder["frt_ms"] = int(
-                    (time.time() - usage_holder["_t0"]) * 1000)
-            usage_holder["text"] = usage_holder.get("text", "") + c
-
-
 def _strip_vendor(payload):
     """删掉上游塞进响应体的非标准字段(计费/渠道信息),这些字段会暴露上游。"""
     if not isinstance(payload, dict):
@@ -1226,37 +1248,6 @@ def _strip_vendor(payload):
     for k in ("spoe", "venice", "provider", "upstream", "channel"):
         payload.pop(k, None)
     return payload
-
-
-def _scrub_sse(line, public_model=None):
-    """洗一条 OpenAI SSE 行:delta.content / reasoning_content,并把 model 换回对外名。"""
-    if not isinstance(line, str) or not line.startswith("data:"):
-        return line
-    payload = line[5:].strip()
-    if not payload or payload == "[DONE]":
-        return line
-    try:
-        o = json.loads(payload)
-    except Exception:
-        return line
-    if not isinstance(o, dict):
-        return line
-    changed = False
-    for k in ("spoe", "venice", "provider", "upstream", "channel"):
-        if k in o:
-            o.pop(k, None)
-            changed = True
-    if public_model and o.get("model") != public_model:
-        o["model"] = public_model
-        changed = True
-    if scrubmod._ON:
-        for ch in o.get("choices") or []:
-            d = ch.get("delta") or {}
-            for k in ("content", "reasoning_content"):
-                if isinstance(d.get(k), str):
-                    d[k] = scrubmod.scrub(d[k], tidy=False)
-                    changed = True
-    return ("data: %s\n\n" % json.dumps(o, ensure_ascii=False)) if changed else line
 
 
 def _upstream_error_text(e):
@@ -1302,7 +1293,7 @@ def _stream_sse(adapter, channel, model, body, max_switch=None, usage_holder=Non
     max_switch = max_switch if max_switch is not None else (config.GPT_MAX_ACCOUNT_SWITCHES + 1 if channel == "gpt" else 6)
     first_tt = getattr(config, "FIRST_TOKEN_TIMEOUT", 60)
     total_tt = getattr(config, "STREAM_TOTAL_TIMEOUT", 90)
-    t_start = time.time()
+    t_start = time.monotonic()
     excluded = []
     first_timeout_count = 0
     for _ in range(max_switch):
@@ -1311,60 +1302,42 @@ def _stream_sse(adapter, channel, model, body, max_switch=None, usage_holder=Non
             return False
         if channel == "gpt":
             excluded.append(acct["id"])
-        q = queue.Queue()
         err = {}
 
-        def worker(acct=acct, q=q, err=err):
+        def worker(send, acct=acct, err=err):
             try:
-                account_runtime.call(DB, adapter, "stream_chat", acct, model, body,
-                                     on_sse=lambda l: q.put(l))
+                account_runtime.call(DB, adapter, "stream_chat", acct, model, body, on_sse=send)
             except Exception as e:
                 err["e"] = e
-            finally:
-                q.put(_STREAM_END)
 
-        th = threading.Thread(target=account_runtime.worker_target(worker), daemon=True)
-        th.start()
-        got = False
-        timed_out = False
-        idle_timeout = False
+        got = timed_out = idle_timeout = False
         last_output = time.monotonic()
-        # 首帧必须在 first_tt 内出现;整次请求(含换号重试)共享 total_tt 预算。
-        # 首帧后只限制有效输出间隔，正常长回答可以一直继续。
-        while True:
-            if channel == "gpt":
-                # The GPT reader owns header/first-output/idle deadlines and
-                # cancels actual I/O. Do not abandon its worker at generic 60/90s.
-                item = q.get()
-            elif got:
-                left = config.STREAM_IDLE_TIMEOUT - (time.monotonic() - last_output)
-                if left <= 0:
-                    idle_timeout = True
-                    break
+        batch = bool(usage_holder and usage_holder.get("_direct_sse"))
+        with forward(worker) as frames:
+            while True:
+                # GPT 自管首字和空闲期限。其余渠道共享换号预算，心跳不能刷新空闲计时。
+                timeout = None
+                if channel != "gpt":
+                    now = time.monotonic()
+                    timeout = (config.STREAM_IDLE_TIMEOUT - (now - last_output)
+                               if got else min(first_tt, t_start + total_tt - now))
                 try:
-                    item = q.get(timeout=left)
+                    if timeout is not None and timeout <= 0:
+                        raise queue.Empty
+                    items = frames.take(timeout, batch=batch)
                 except queue.Empty:
-                    idle_timeout = True
+                    idle_timeout, timed_out = got, not got
                     break
-            else:
-                left = min(first_tt, t_start + total_tt - time.time())
-                if left <= 0:
-                    timed_out = True
+                if not items:
                     break
-                try:
-                    item = q.get(timeout=left)
-                except queue.Empty:
-                    timed_out = True
-                    break
-            if item is _STREAM_END:
-                break
-            got = True
-            if sse.is_output(item):
-                last_output = time.monotonic()
-            if usage_holder is not None:
-                _sniff_usage(item, usage_holder)
-            yield _scrub_sse(item, model)
-        th.join(timeout=1)
+                got = True
+                lines = []
+                for item in items:
+                    line, progress = relay_frame(item, usage_holder, model)
+                    if progress:
+                        last_output = time.monotonic()
+                    lines.append(line)
+                yield "".join(lines)
         if got:
             if idle_timeout and usage_holder is not None:
                 usage_holder["failed_reason"] = "idle_timeout"
@@ -1379,7 +1352,7 @@ def _stream_sse(adapter, channel, model, body, max_switch=None, usage_holder=Non
             last_err = e
             if err_holder is not None:
                 err_holder["last"] = last_err
-            if t_start + total_tt - time.time() <= 5:
+            if t_start + total_tt - time.monotonic() <= 5:
                 break                      # 预算用完,不再换号
             continue
         # 一个 SSE 都没吐:上游异常时按异常性质落状态(超时/5xx 只冷却),
@@ -1450,14 +1423,13 @@ def _stream(adapter, channel, messages, model, body=None, max_switch=6, usage_ho
         acct = POOL.get_valid_account(channel, adapter)
         if not acct:
             return False
-        q = queue.Queue()
         result = {"raw": None, "content": None, "reasoning": None,
                   "usage": None, "err": None}
 
-        def worker(acct=acct, q=q, result=result):
+        def worker(send, acct=acct, result=result):
             try:
                 r = account_runtime.call(DB, adapter, "chat", acct, messages, stream=True, model=model, body=body,
-                                 on_token=lambda t, k="content": q.put((k, t)))
+                                 on_token=lambda t, k="content": send((k, t)))
                 if isinstance(r, dict):
                     result["raw"] = r.get("raw")
                     result["content"] = r.get("content")
@@ -1465,27 +1437,19 @@ def _stream(adapter, channel, messages, model, body=None, max_switch=6, usage_ho
                     result["usage"] = r.get("usage")
             except Exception as e:
                 result["err"] = e
-            finally:
-                q.put(_STREAM_END)
 
-        th = threading.Thread(target=account_runtime.worker_target(worker), daemon=True)
-        th.start()
         got = False
         emitted = {"content": False, "reasoning": False}
-        # 流式洗词:content/reasoning 各一个 Scrubber(末尾留缓冲防品牌词跨 chunk 被切)
         scr = {"content": scrubmod.Scrubber(), "reasoning": scrubmod.Scrubber()}
-        while True:
-            item = q.get()
-            if item is _STREAM_END:
-                break
-            kind, tok = item
-            got = True
-            if kind in emitted:
-                emitted[kind] = True
-            out = scr.get(kind, scr["content"]).feed(tok)
-            if out:
-                yield say({"reasoning_content" if kind == "reasoning" else "content": out})
-        th.join(timeout=1)
+        with forward(worker) as frames:
+            while items := frames.take():
+                kind, tok = items[0]
+                got = True
+                if kind in emitted:
+                    emitted[kind] = True
+                out = scr.get(kind, scr["content"]).feed(tok)
+                if out:
+                    yield say({"reasoning_content" if kind == "reasoning" else "content": out})
         # flush 各 Scrubber 尾部缓冲
         for kind, sc in scr.items():
             rest = sc.flush()
@@ -1547,24 +1511,19 @@ def _stream(adapter, channel, messages, model, body=None, max_switch=6, usage_ho
 
 def _proxy_stream(adapter, body, usage_holder=None):
     """转发型流式:把上游引擎的 SSE 原样透传(不改写,保留 tool_calls)。"""
-    q = queue.Queue()
-
-    def worker():
+    def worker(send):
         try:
-            adapter.proxy_chat(body, stream=True, on_sse=lambda line: q.put(line))
+            adapter.proxy_chat(body, stream=True, on_sse=send)
         except Exception as e:
-            q.put(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n")
-        finally:
-            q.put(_STREAM_END)
+            send(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n")
 
-    threading.Thread(target=worker, daemon=True).start()
-    while True:
-        item = q.get()
-        if item is _STREAM_END:
-            break
-        if usage_holder is not None:
-            _sniff_usage(item, usage_holder)
-        yield item
+    batch = bool(usage_holder and usage_holder.get("_direct_sse"))
+    with forward(worker) as frames:
+        while items := frames.take(batch=batch):
+            if usage_holder is not None:
+                for item in items:
+                    _sniff_usage(item, usage_holder)
+            yield "".join(items)
 
 
 # ---- OpenAI Responses API 适配 ----
@@ -1578,20 +1537,20 @@ def _proxy_stream(adapter, body, usage_holder=None):
 @app.post("/backend-api/codex/responses")
 def responses_api(body: dict, request: Request, authorization: str = Header(None)):
     model = body.get("model", "")
-    if model_to_channel().get(_canonical_model(model)) == "gpt":
+    cmodel = _canonical_model(model)
+    channel = model_to_channel().get(cmodel)
+    if channel == "gpt":
         from core.gpt_native import respond
         return respond(sys.modules[__name__], body, request, authorization)
-    user, group = _authorize_gateway(authorization, _canonical_model(model), request=request)
+    user, group = _authorize_gateway(authorization, model, request=request, body=body)
     openai_body = _responses_to_openai(body)
     if not openai_body["messages"]:
         raise HTTPException(status_code=400, detail="input required")
-    cmodel = _canonical_model(model)
-    channel = model_to_channel().get(cmodel)
     adapter = get_adapter(channel) if channel else None
     _reject_prediction_chat(openai_body, [(channel, adapter)])
     req_messages = openai_body["messages"]
     started = time.time()
-    request_id = _request_id()
+    request_id = _request_id(request)
     if openai_body["stream"]:
         usage_holder = {}
 
@@ -1688,10 +1647,13 @@ def embeddings_api(body: dict, request: Request, authorization: str = Header(Non
     """OpenAI 兼容 embeddings。按模型名路由到声明了它的渠道(只有 OpenAI 兼容型
     渠道实现了 embeddings),失败换渠道,计费走上游 usage(只有输入 token)。"""
     model = body.get("model", "")
-    user, group = _authorize_gateway(authorization, _canonical_model(model), request=request)
+    user, group = _authorize_gateway(authorization, model, request=request, body=body)
     if body.get("input") in (None, "", []):
         raise HTTPException(status_code=400, detail="input required")
     _, _, routed, routes = _resolve_routes(body)
+    routes = [(n, ad) for n, ad in routes if getattr(ad, "kind", None) not in ("image", "video", "speech")]
+    if not routes:
+        raise HTTPException(400, "媒体生成模型不支持向量接口")
     _reject_prediction_chat(routed, routes)
     started = time.time()
     last_exc = None
@@ -1711,7 +1673,7 @@ def embeddings_api(body: dict, request: Request, authorization: str = Header(Non
                                    "content": _embedding_input_text(body.get("input"))}],
                 output_text="", stream=False,
                 duration_ms=int((time.time() - started) * 1000),
-                request_id=_request_id(), end_reason="done", client_ip=_client_ip(request))
+                request_id=_request_id(request), end_reason="done", client_ip=_client_ip(request))
         return resp
     raise last_exc
 
@@ -1720,6 +1682,9 @@ def embeddings_api(body: dict, request: Request, authorization: str = Header(Non
 
 def _reject_prediction_chat(body, routes):
     from core.gpt_web import MODEL as WEB_IMAGE_MODEL
+    if routes and all(getattr(ad, "kind", None) in ("image", "video", "speech") for _, ad in routes):
+        if not any(get_adapter(c).supports_chat(body["model"]) for c in model_routes(body["model"])):
+            raise HTTPException(400, "请使用该模型对应的媒体生成接口")
     if body["model"] == WEB_IMAGE_MODEL and any(channel == "gpt" for channel, _ in routes):
         raise HTTPException(status_code=400, detail="Web 生图模型请使用 /v1/images/generations")
 
@@ -2038,22 +2003,30 @@ def _rehost(urls, adapter, want_b64):
 
     抓取失败**不静默**:图已经出了、钱也扣了,回原始 URL 至少让调用方还有一线可取,
     而不是丢一个空 data。"""
-    from core import media_cache
+    from core import media_cache, privacy, portal_state
     referer = getattr(adapter, "media_referer", None)
+    db=portal_state.USER_DB
+    owner=privacy.cache_owner(db)
     out = []
     for u in urls:
         try:
-            name, path, _mime = media_cache.fetch_and_store(u, referer=referer)
-        except Exception as e:
-            print(f"[bitapi] media 抓取失败,回退原始 URL: {u} ({e})", flush=True)
-            out.append({"url": u})
-            continue
-        if want_b64:
+            if owner=="" and not want_b64:
+                out.append({"url":u})
+                continue
+            if owner == "":
+                raw, _ = media_cache.fetch_bytes(u, referer=referer)
+            else:
+                name,path,_mime=media_cache.fetch_and_store(u,referer=referer)
+                if not want_b64:
+                    out.append({"url":media_cache.public_url(name)})
+                    continue
+                with open(path,"rb") as f:
+                    raw=f.read()
             import base64
-            with open(path, "rb") as f:
-                out.append({"b64_json": base64.b64encode(f.read()).decode("ascii")})
-        else:
-            out.append({"url": media_cache.public_url(name)})
+            out.append({"b64_json":base64.b64encode(raw).decode("ascii")})
+        except Exception:
+            # 临时签名链接不写日志。
+            out.append({"url":u})
     return out
 
 
@@ -2237,43 +2210,102 @@ def _gen_chat_stream(adapter, body, usage_holder=None):
 
 @app.post("/v1/images/generations")
 async def images_generations(request: Request, authorization: str = Header(None)):
-    body = await request.json()
+    return await _images_response(await request.json(), request, authorization)
+
+
+async def _images_response(body, request, authorization):
+    return await run_in_threadpool(_images_billed, body, request, authorization)
+
+
+def _images_billed(body, request, authorization):
     model = body.get("model", "")
     if model_to_channel().get(_canonical_model(model)) == "gpt":
         from core.gpt_native import images
-        return await asyncio.to_thread(images, sys.modules[__name__], body, request, authorization)
-    user, group = _authorize_gateway(authorization, model, request=request)
+        return images(sys.modules[__name__], body, request, authorization)
+    user, group = _authorize_gateway(authorization, model, request=request, body=body, units=_gen_count(body))
     from core import openai_images
     if any(openai_images.supports(get_adapter(channel), _canonical_model(model)) for channel in model_routes(_canonical_model(model))):
         served = {}
-        result = await asyncio.to_thread(openai_images.generate, sys.modules[__name__], body, served)
+        result = openai_images.generate(sys.modules[__name__], body, served)
         if user is not None:
             BILLING.record_usage(user, group, served["channel"], _canonical_model(model), adapter=served["adapter"],
                                  upstream_usage=served["usage"], units=served["units"], stream=False,
-                                 duration_ms=served["duration_ms"], client_ip=_client_ip(request))
+                                 duration_ms=served["duration_ms"], client_ip=_client_ip(request),
+                                 request_id=_request_id(request), end_reason="done")
         return result
-    # 生成是同步阻塞的(提交 + 轮询,几十秒到几分钟)。留在事件循环里跑会把整个
-    # 单 worker 的网关挂住 —— 别的请求连健康检查都排不上。
-    resp = await asyncio.to_thread(_generate, body, "image")
+    resp = _generate(body, "image")
     if user is not None:
         channel = model_to_channel().get(model)
         BILLING.record_usage(user, group, channel, model,
                              adapter=get_adapter(channel) if channel else None,
-                             stream=False, units=_gen_count(body), client_ip=_client_ip(request))
+                             stream=False, units=_gen_count(body), client_ip=_client_ip(request),
+                             request_id=_request_id(request), end_reason="done")
     return resp
+
+
+def _sync_media(kind, body, request, user, group):
+    """只在提交之前换空号池。已提交的生成即使返回超时，也不能自动重发。"""
+    from fastapi.responses import Response
+    _, model, payload, routes = _resolve_routes(body)
+    field = "input" if kind == "speech" else "prompt"
+    if not isinstance(body.get(field), str) or not body[field].strip() or body.get("stream"):
+        raise HTTPException(400, f"请提供 {field} 并关闭流式响应")
+    if kind == "video":
+        payload["n"] = _gen_count(body)
+    if user and user.get("_price_quote") and user["_price_quote"][2]["billing_mode"] == "token":
+        raise HTTPException(400, "同步视频及语音渠道需要配置按次或免费价格")
+    for channel, ad in routes:
+        if getattr(ad, "kind", None) != kind:
+            continue
+        if kind == "video" and body.get("size") and body.get("seconds"):
+            spec = f'{body["size"]}@{body["seconds"]}'
+            if (getattr(ad, "video_specs", []) or hasattr(request.state, "portal_media_user")) and spec not in getattr(ad, "video_specs", []):
+                continue
+        _gen_rate_limit(channel, ad)
+        acct = POOL.get_valid_account(channel, ad)
+        if acct is None:
+            continue
+        start = time.monotonic()
+        try:
+            result = account_runtime.call(DB, ad, kind, acct, payload)
+        except Exception as exc:
+            code = getattr(exc, "code", 502)
+            if code not in (400, 404, 422):
+                POOL.mark_failure(acct["id"], exc, adapter=ad)
+            raise HTTPException(code if code in (400, 422, 429) else 502,
+                                "未收到有效的生成结果，请先核对任务状态，勿重复提交") from exc
+        if user is not None:
+            BILLING.record_usage(user, group, channel, model, adapter=ad, stream=False,
+                                 units=1 if kind == "speech" else len(result["data"]),
+                                 duration_ms=int((time.monotonic() - start) * 1000),
+                                 client_ip=_client_ip(request), request_id=_request_id(request), end_reason="done")
+        if kind == "speech":
+            return Response(content=result[0], media_type=result[1])
+        return result
+    raise HTTPException(503, "暂无可用的媒体渠道账号")
 
 
 @app.post("/v1/videos/generations")
 async def videos_generations(request: Request, authorization: str = Header(None)):
-    body = await request.json()
+    return await _videos_response(await request.json(), request, authorization)
+
+
+async def _videos_response(body, request, authorization):
+    return await run_in_threadpool(_videos_billed, body, request, authorization)
+
+
+def _videos_billed(body, request, authorization):
     model = body.get("model", "")
-    user, group = _authorize_gateway(authorization, model, request=request)
-    resp = await asyncio.to_thread(_generate, body, "video")
+    user, group = _authorize_gateway(authorization, model, request=request, body=body, units=_gen_count(body))
+    if any(getattr(get_adapter(c), "kind", None) == "video" for c in model_routes(_canonical_model(model))):
+        return _sync_media("video", body, request, user, group)
+    resp = _generate(body, "video")
     if user is not None:
         channel = model_to_channel().get(model)
         BILLING.record_usage(user, group, channel, model,
                              adapter=get_adapter(channel) if channel else None,
-                             stream=False, units=_gen_count(body), client_ip=_client_ip(request))
+                             stream=False, units=_gen_count(body), client_ip=_client_ip(request),
+                             request_id=_request_id(request), end_reason="done")
     return resp
 
 
@@ -2326,15 +2358,25 @@ def _audio_transcribe(model, filename, content_type, data):
 
 @app.post("/v1/audio/speech")
 async def audio_speech(request: Request, authorization: str = Header(None)):
-    body = await request.json()
+    return await _speech_response(await request.json(), request, authorization)
+
+
+async def _speech_response(body, request, authorization):
+    return await run_in_threadpool(_speech_billed, body, request, authorization)
+
+
+def _speech_billed(body, request, authorization):
     model = body.get("model", "")
-    user, group = _authorize_gateway(authorization, model, request=request)
-    data, mime = await asyncio.to_thread(_audio_speech, body)
+    user, group = _authorize_gateway(authorization, model, request=request, body=body)
+    if any(getattr(get_adapter(c), "kind", None) == "speech" for c in model_routes(_canonical_model(model))):
+        return _sync_media("speech", body, request, user, group)
+    data, mime = _audio_speech(body)
     if user is not None:
         channel = model_to_channel().get(model)
         BILLING.record_usage(user, group, channel, model,
                              adapter=get_adapter(channel) if channel else None,
-                             stream=False, units=1, client_ip=_client_ip(request))
+                             stream=False, units=1, client_ip=_client_ip(request),
+                             request_id=_request_id(request), end_reason="done")
     from fastapi.responses import Response
     return Response(content=data, media_type=mime)
 
@@ -2359,13 +2401,18 @@ async def audio_transcriptions(request: Request, authorization: str = Header(Non
         raise HTTPException(413, "audio too large")
     filename = getattr(up, "filename", None) or "audio.bin"
     ctype = getattr(up, "content_type", None) or "application/octet-stream"
-    user, group = _authorize_gateway(authorization, model, request=request)
-    out = await asyncio.to_thread(_audio_transcribe, model, filename, ctype, data)
+    return await run_in_threadpool(_transcribe_billed, model, filename, ctype, data, request, authorization)
+
+
+def _transcribe_billed(model, filename, ctype, data, request, authorization):
+    user, group = _authorize_gateway(authorization, model, request=request, body={})
+    out = _audio_transcribe(model, filename, ctype, data)
     if user is not None:
         channel = model_to_channel().get(model)
         BILLING.record_usage(user, group, channel, model,
                              adapter=get_adapter(channel) if channel else None,
-                             stream=False, units=1, client_ip=_client_ip(request))
+                             stream=False, units=1, client_ip=_client_ip(request),
+                             request_id=_request_id(request), end_reason="done")
     from fastapi.responses import JSONResponse
     return JSONResponse(out)
 
@@ -2385,15 +2432,16 @@ async def pay_notify(provider: str, request: Request):
     from core import orders as orders_mod
     from core.portal_state import USER_DB
     raw = await request.body()
-    # 毛支付须保留重复参数，让渠道按公开协议拒绝歧义请求。
-    params = request.query_params if provider == "baipiao" else dict(request.query_params)
-    if provider != "baipiao" and not params and raw:
+    params = dict(request.query_params)
+    if provider not in ("wechat", "alipay") and not params and raw:
         params = {k: v[0] for k, v in
                   urllib.parse.parse_qs(raw.decode("utf-8", "replace")).items()}
     ok, msg = orders_mod.handle_notify(USER_DB, provider, dict(request.headers),
                                        raw, params=params)
     if not ok:
         print(f"[bitapi] 回调未受理 provider={provider} reason={msg}", flush=True)
+    if provider == "wechat":
+        return PlainTextResponse("", status_code=204) if ok else PlainTextResponse("FAIL", status_code=400)
     return PlainTextResponse("success" if ok else msg)
 
 
@@ -2422,57 +2470,22 @@ def pay_return(provider: str, out_trade_no: str = None):
             '<p><a href="/portal#/wallet">返回控制台</a></p></body>')
 
 
-@app.get("/", response_class=HTMLResponse)
-def home_ui():
-    """站点首页(公开落地页:定位、在册厂商、接入示例、计费口径)。
-
-    页面本身不带数据:读数与厂商清单由前端拉 /api/models,和模型广场同一个
-    免鉴权端点、同一份可见范围 —— 首页写的价与控制台里点开看到的价不会分叉。
-    """
-    import os
-    from fastapi.responses import HTMLResponse as _HTML
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "home.html")
-    with open(path, encoding="utf-8") as f:
-        return _HTML(content=f.read(), headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/portal", response_class=HTMLResponse)
-@app.get("/portal/", response_class=HTMLResponse)
-def portal_ui():
-    """用户接入层前端(注册/登录/仪表盘/密钥/用量/计费/邀请)。"""
-    import os
-    from fastapi.responses import HTMLResponse as _HTML
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "portal.html")
-    with open(path, encoding="utf-8") as f:
-        return _HTML(content=f.read(), headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/mcp-guide", response_class=HTMLResponse)
-def mcp_guide():
-    """MCP 接入指引页（各客户端配置片段）。"""
-    import os
-    from fastapi.responses import HTMLResponse as _HTML
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp.html")
-    with open(path, encoding="utf-8") as f:
-        return _HTML(content=f.read(), headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/portal-app.js")
-def portal_app_js():
-    """前端脚本(portal.html 引用)。"""
-    import os
-    from fastapi.responses import Response
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "portal-app.js")
-    with open(path, encoding="utf-8") as f:
-        # 与 /static/* 同一个理由:这几个文件没有版本号,浏览器一旦按启发式缓存
-        # 缓住其中一个,新旧两份脚本就会配到一起,缺函数直接把页面打白。
-        return Response(content=f.read(), media_type="application/javascript",
-                        headers={"Cache-Control": "no-cache"})
+@app.get("/invite")
+def invitation_link(ref: str = ""):
+    from urllib.parse import urlencode
+    from fastapi.responses import RedirectResponse
+    code = auth.normalize_aff_code(ref)
+    if not code or len(code)>64:
+        return RedirectResponse("/portal#/register?invalid_ref=1",status_code=303)
+    return RedirectResponse("/portal#/register?"+urlencode({"ref":code}),status_code=303)
 
 
 @app.get("/pricing-seed.json")
-def pricing_seed():
+def pricing_seed(user=Depends(portal_optional_user)):
     """内置阶梯定价种子(管理页一键导入用)。"""
+    from routers.portal import _plaza_prices
+    if (not user or user.get("role") != "admin") and _plaza_prices(user) != "visible":
+        raise HTTPException(403, "当前无法查看价格")
     import os
     from fastapi.responses import Response
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -2480,7 +2493,7 @@ def pricing_seed():
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="seed not found")
     with open(path, encoding="utf-8") as f:
-        return Response(content=f.read(), media_type="application/json")
+        return Response(content=f.read(), media_type="application/json", headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/media/gen/{name}")
@@ -2491,40 +2504,15 @@ def media_gen(name: str):
     这是短期分发,不是长期图床。"""
     from fastapi.responses import FileResponse
 
-    from core import media_cache
+    from core import media_cache, privacy, portal_state
+    if not privacy.media_visible(portal_state.USER_DB,name):
+        raise HTTPException(status_code=404,detail="not found")
     hit = media_cache.read(name)
     if not hit:
         raise HTTPException(status_code=404, detail="not found")
     path, mime = hit
-    # 内容不可变(token 唯一),可放心让客户端/CDN 缓存到 TTL 结束。
     return FileResponse(path, media_type=mime,
-                        headers={"Cache-Control": f"public, max-age={config.MEDIA_TTL}"})
-
-
-@app.get("/static/{name:path}")
-def static_asset(name: str):
-    """自托管前端资产(vue / naive-ui UMD、模型图标等),不走 CDN。
-
-    {name:path} 是为了让 model-icons/ 这种子目录也能取到;越权仍由下面的
-    root 前缀校验拦住(normpath 先把 ../ 折平)。
-    """
-    import os
-    from fastapi.responses import FileResponse
-    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-    path = os.path.normpath(os.path.join(root, name))
-    if not path.startswith(root + os.sep) or not os.path.isfile(path):
-        raise HTTPException(status_code=404, detail="not found")
-    mime = {".js": "application/javascript", ".css": "text/css",
-            ".html": "text/html; charset=utf-8", ".map": "application/json",
-            ".svg": "image/svg+xml", ".png": "image/png",
-            ".woff2": "font/woff2"}
-    ext = os.path.splitext(path)[1].lower()
-    # 必须每次回源校验(304 走 etag,开销只有一个空响应)。这些文件没有版本号,
-    # 而 portal.html 与 /portal-app.js 不带 Last-Modified、浏览器每次都重取 ——
-    # 少了这个头,启发式缓存会让新的 portal-app.js 配上旧的 portal-shared.js,
-    # 缺函数直接抛异常把整个应用打白。
-    return FileResponse(path, media_type=mime.get(ext, "application/octet-stream"),
-                        headers={"Cache-Control": "no-cache"})
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/health")

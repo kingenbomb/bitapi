@@ -16,7 +16,7 @@ import math
 import string
 import time
 
-from core.credit import REASON_REDEEM, credit
+from core.credit import REASON_REDEEM, credit, publish_balance_change
 from core.hooks import emit
 
 _ALPHABET = string.ascii_uppercase + string.digits
@@ -64,22 +64,30 @@ def generate_codes(db, count, value, expires_at=0, notes=None, type="balance"):
 
 
 def redeem(db, code, user, reason=REASON_REDEEM, idem_key=None, meta=None,
-           notify=True):
-    """兑付一张码给用户。原子占用成功后走 credit 入账,再 emit code.redeemed。
-
-    返回 (ledger_row, code_row)。失败抛 RedeemError。
-    idem_key 默认 `redeem:<code>` —— 同一张码只可能入账一次(占用已保证),
-    这里再加一道幂等是为了应对"占用成功但入账时进程崩溃"后的重试。
-
-    notify=False 用于内部到账(支付订单的 recharge_code):此时对外的事实是
-    "order.paid" 而非用户兑了一张码,发 code.redeemed 会让返佣插件重复发放。
-    """
+           notify=True, *, transaction=None):
+    """借用事务时由持有者提交及发布事实。公开兑换独占写锁，余额和码一起提交。"""
+    if transaction is None:
+        with db._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ledger, rec = redeem(db, code, user, reason, idem_key, meta, notify, transaction=conn)
+        if ledger["amount"]:
+            publish_balance_change(ledger)
+        if notify:
+            emit("code.redeemed", code=rec, user=user, inviter=_inviter_of(db, user), ledger=ledger)
+        return ledger, rec
+    if reason == REASON_REDEEM:
+        from core import site_release
+        if not site_release.enabled(transaction, "redeem"):
+            raise RedeemError("REDEEM_DISABLED", "站点已暂停兑换")
     code = (code or "").strip().upper()
     if not code:
         raise RedeemError("CODE_REQUIRED", "code is required")
-    rec = db.get_code(code)
+    rec = db.get_code(code, transaction=transaction)
     if rec is None:
         raise RedeemError("CODE_NOT_FOUND", "invalid code")
+    if reason != "recharge" and transaction.execute(
+            "SELECT 1 FROM orders WHERE recharge_code=?", (code,)).fetchone():
+        raise RedeemError("CODE_NOT_REDEEMABLE", "internal recharge code")
     if rec["type"] == TYPE_INVITATION:
         # 邀请码只在注册时消耗。放它进兑换口,任何登录用户都能把待发的邀请码逐张
         # 换成 0 元:码没了、账上一分没多,两边都不报错,站长只会看到码莫名其妙用光。
@@ -92,17 +100,16 @@ def redeem(db, code, user, reason=REASON_REDEEM, idem_key=None, meta=None,
     if rec.get("expires_at") and rec["expires_at"] < int(time.time()):
         raise RedeemError("CODE_EXPIRED", "code expired")
 
-    if not db.claim_code(code, user["id"]):
+    if not db.claim_code(code, user["id"], transaction=transaction):
         # 并发下被别人抢走(或刚好过期被禁用)
         raise RedeemError("CODE_USED", "code already used")
 
-    rec = db.get_code(code)
+    rec = db.get_code(code, transaction=transaction)
     ledger, _created = credit(
         user["id"], rec["value"], reason, idem_key or f"redeem:{code}",
-        meta=dict(meta or {}, code=code))
-    if notify:
-        emit("code.redeemed", code=rec, user=user,
-             inviter=_inviter_of(db, user), ledger=ledger)
+        meta=dict(meta or {}, code=code), transaction=transaction)
+    if not _created:
+        raise RedeemError("CODE_USED", "code already credited")
     return ledger, rec
 
 

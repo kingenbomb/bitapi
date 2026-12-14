@@ -83,7 +83,7 @@ def images(gateway, body, request, authorization):
             raise HTTPException(400, "Web 生图暂不支持参数：" + name)
     if body.get("size") not in (None, "auto", "1024x1024", "1024x1536", "1536x1024"):
         raise HTTPException(400, "Web 生图 size 支持 auto、1024x1024、1024x1536、1536x1024；尺寸作为提示发送，上游不保证精确像素")
-    user, group = gateway._authorize_gateway(authorization, model, request=request)
+    user, group = gateway._authorize_gateway(authorization, model, request=request, body=body)
     R.bind_group(group)
     R.bind_request({"model": model})
     adapter = gateway.get_adapter("gpt")
@@ -92,7 +92,7 @@ def images(gateway, body, request, authorization):
     row = gateway.POOL.get_valid_account("gpt", adapter)
     if not row:
         raise HTTPException(503, "GPT 账号池暂无符合 Web 生图、分组与额度条件的账号")
-    started, rid = time.time(), gateway._request_id()
+    started, rid = time.time(), gateway._request_id(request)
     reason = "error"
     estimated = None
     try:

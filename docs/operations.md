@@ -4,20 +4,72 @@
 
 ## 每天开一次的两个页面
 
-管理控制台 → **看板**：今日 / 7 天 / 30 天三个窗口的经营读数，数据全部来自已有的四张表（`usage_logs` / `credit_ledger` / `orders` / `users`），没有新的写路径，所以看板上的每个数都能对回原始记录。
+管理后台的**管理仪表盘**提供今日、近 7 天、近 30 天及累计调用数据。经营读数来自已有的四张表（`usage_logs` / `credit_ledger` / `orders` / `users`），没有新的写路径，所以看板上的每个数都能对回原始记录。
 
 | 读数 | 口径 |
 |---|---|
 | 请求 / 实扣 / 原价 / 失败率 / 平均响应 | `usage_logs`，失败 = `pricing_snapshot.end_reason` 不是 `done` |
-| 充值 | `orders.status='completed'` 的笔数、美元额度、人民币实收（`pay_amount_cny`） |
+| 充值 | 已完成充值订单的笔数（排除订阅开通和升级）、美元额度、按原单位分列有凭据的实收（`pay_amount`），报价单独保留 |
 | 余额负债 | 所有用户 `balance` 之和 —— 这是你对用户的负债，不是收入 |
 | 钱的去向 | `credit_ledger` 按 `reason` 求和：`recharge` 充值、`redeem` 兑码、`plan` 套餐（购买是负数，取反）、`usage` 消费（取反）、赠出 = `checkin + signup + affiliate + admin(正数)` |
 | 活跃 / 新增用户 | 有用量记录的去重用户数 / `users.created_at` |
 | 全站总 Token 数 | 所有历史 `usage_logs` 的输入 + 输出 + 缓存（沿用用量明细 `total_ctx` 口径），不受趋势图时间范围影响 |
 
-管理控制台 → **日志**：全站用量明细，按邮箱（精确）、模型（支持 `kg-*`）、渠道、时间区间、只看异常检索，点用户名可只看该用户，可导出 CSV（单次上限 10000 行，CSV 里把快照的首字延迟 / 结束原因 / 档位平铺成列）。
+管理控制台 → **调用记录**：全站用量明细，按请求 ID（精确）、邮箱（精确）、模型（支持 `kg-*`）、渠道、时间区间、只看异常检索，点用户名可只看该用户，可导出 CSV（单次上限 10000 行，CSV 里把快照的首字延迟 / 结束原因 / 档位平铺成列）。
+
+客户提供请求号时，可在「管理仪表盘」查看最近调用，或到「调用记录」输入完整编号。若同号出现多个用户，按用户编号或邮箱进一步筛选。先核对项目、密钥和实际渠道，再比对计量来源、价目来源与结束原因。以消费流水确认是否实际扣款，记录的计量费用可与余额变动不同。查询和导出的参数见 [按请求核对费用](../README.md#按请求核对费用)。
 
 对应端点：`GET /api/admin/stats?days=14`、`GET /api/admin/usage`、`GET /api/admin/usage/export.csv`、`GET /api/admin/users?q=`。
+
+### 管理后台常用路径
+
+在电脑上按 `Ctrl+K` 或 `⌘K`，手机上点顶部搜索。输入功能名称后，用 ↑ ↓ 选择、Enter 打开、Esc 关闭。同名页面按当前工作区优先排列。管理员输入 `#123` 可直达用户 123 的资料、调用记录、订单、余额流水或兑换记录。打开资料后关闭详情，仍保留精确筛选。普通文本继续按邮箱、昵称或邀请码等信息查找。
+
+`GET /api/admin/users?user_id=123&include_context=true` 精确匹配编号。`context.groups` 只返回各组的 `id` 和 `name`，`context.active_admins` 是全站已启用管理员人数，筛选和分页不影响它。未请求 `include_context` 时沿用原响应格式。
+
+- 在「用户管理」用 `GET /api/admin/users` 组合 `q`、`group_id`（默认分组）、`role`、`status`、`verified` 和 `totp` 筛选。`include_activity=true` 仅为当页用户附上 `activity`，包含生效分组、个人密钥数量、最近调用及选定天数内的请求、输入输出与计量费用。团队调用按结算账户统计，团队页另按成员资格归集。无调用用户保留，最近调用为空。账号的累计消费和余额仍沿用账务数据。用 `days`、`scope`、`sort` 设置统计周期、用户范围及排序。
+- 在「后台设置 → API 端点」以 `PUT /api/admin/settings/endpoints` 保存 `api_endpoints`。每项包含名称与完整 HTTP(S) 地址，首项为默认值，清空后回落到当前站点。`GET /api/site` 向客户端公开地址。这里的地址供用户选择与复制，不改变内部上游路由。
+- 「使用记录」和「调用记录」的筛选汇总、总数与当页明细取自同一读快照。查询时新产生的调用在下一次刷新时显示。
+- 「调用记录」和 CSV 支持 `api_key_id`、`slow_ms` 和 `first_ms`。时间阈值单位为毫秒，严格大于阈值才命中。前者看总耗时，后者只看快照记录的首字延迟。`duration_samples` 和 `frt_samples` 分别为耗时、首字均值的样本数。非流式历史记录的完整响应时间仅供详情参考，不计入首字样本。文本条件修改后先查询再导出。
+- 「后台设置」支持 `/portal#/admin?tab=settings&section=mail` 等分区链接。草稿仅在当前页面内存中保留。提交前从 `GET /api/admin/settings` 重新比对可见值，`PATCH` 仅提交修改字段。比对无法排除读取后同时写入或只写密钥同时轮换的情况。恢复默认调用 `DELETE /api/admin/settings/{key}`，仅替换该项。邮件测试使用已保存的配置。
+- 「渠道与资源」选择优先级或权重，核对同名模型的路由后点击「保存路由」。账号池与 Key 池按渠道支持类型分别显示。号池的正常状态指上游账号状态，可调度数量另计，未加载渠道、暂停等因素会阻止调度。
+
+### 消费分成
+
+管理员在「邀请返利」维护全站默认规则和用户专属规则。消费分成按调用结算时的全站开关和邀请人有效比例计算，关闭时可保留比例。详见[消费分成接口与结算口径](plugins.md#consumption-消费分成)。
+
+### 记录查询和对账
+
+- 管理员打开「兑换码管理」或「注册邀请码」。`GET /api/admin/codes` 按 `type` 区分余额码和注册凭证。`source=manual|order` 区分手工发放和订单内部码。原 `status` 仍查存储状态，`state` 区分可用、已用、已作废、已过期和订单占用。支持 `q`、`code_id`、`user_id`、`since`、`until`、`limit` 和 `offset`。汇总针对整个筛选结果。注册资格另受站点注册策略限制。
+- 管理员打开「余额流水」或从用户详情、订单、调用和兑换记录进入。`GET /api/admin/ledger/records` 支持账户 `user_id`、流水 `entry_id`、`reason`、`direction=in|out|zero`、`q`、时间和分页参数。旧账保留历史主体编号。金额以美元记录，支出汇总用正数表示。净变动与逐笔变动后余额分开显示。缺少历史依据时不反推余额。个人 `GET /api/ledger` 按本人和来源返回 `total`。
+- 管理员打开「操作审计」。`GET /api/ops/audit` 按 `q`、完整 `actor`、`email`、`ip`、`event`、`auth_type`、`method`、`result=success|failed|pending`、时间及 `offset` 查询。列表展示操作者、认证方式、动作、结果、耗时和客户端 IP。详情可核对请求编号及允许记录的字段。响应状态为 0 表示结果未记录。接口成功只表示请求得到成功响应，资金结果仍按订单和账本核对。作废码路径在展示时隐藏原码，新操作记录码编号。团队权限和用户安全状态仅展示允许查看的字段。工单访问审计继续由案件接口按权限返回，并提供筛选总数。
+- 日期区间按浏览器本地日历换算为秒，包含起始日，截止至结束日的次日零点之前。订单和兑换码查创建时间，流水查入账时间，审计查操作时间。
+
+## 站点运营与个人数据
+
+### 发布与可见范围
+
+「后台设置 → 通用设置」维护站点资料。「功能开关」控制各入口。「签到奖励」可同时保存开关和每日上下限，`PATCH /api/admin/settings` 中的 `checkin_enabled` 对应 `site.features.checkin`。`GET /api/admin/site` 返回当前设置、版本号和可选分组。`PUT /api/admin/site` 提交的 `revision` 过期会返回 409。内部版本记录保留，管理界面不再提供历史回载。
+
+| 入口 | 访问范围与行为 |
+| --- | --- |
+| `GET /api/site` | 公开站点名、介绍、展示方式、开关及有效的公开公告。关于与联系需单独开启。官网关闭时根地址转入登录流程。 |
+| `GET /api/site/ranking` | 默认关闭。需同时开启官网与官网用量榜。匿名返回位置、名次、请求数与 Token 数，不提供姓名、邮箱或用户编号。`days` 可选 `7`、`30`、`all`，每页 20 人。 |
+| `GET /api/leaderboard` | 单独控制的登录榜。控制台默认近 30 天，按总 Token 降序，每页 10 条。保留本人名次和脱敏昵称。两个榜单的 `metric` 均支持 `requests`、`input_tokens`、`output_tokens`、`total_tokens`。总量为输入加输出。相同用量并列，零用量保留但不排名。 |
+| `/api/admin/announcements` | 管理员设置 `audience` 为 `members`、`group` 或 `public`。指定分组按生效分组判断。置顶后按优先级和发布时间降序。详情只接受站内路径或 HTTPS 地址。编辑后重新计算未读，删除时清除当前已读关系，管理员可在 `GET /api/admin/site/notices?id=…` 回看版本。 |
+| 控制台开关 | `playground` 和 `media` 分别控制在线对话和多媒体生成，不影响直接使用个人密钥调用模型。`teams` 暂停团队管理、团队密钥调用和新席位交易，保留成员、历史和已有订阅。`checkin` 暂停签到领款。以上四项在老版本未配置时默认开启。 |
+| 官网与服务开关 | 访客模型目录与试算、公开状态、站内公告、两种排行和巡检分别控制。暂停巡检阻止新一轮检查。交易开关见 [个人收银和订单核对](payments.md#个人收银和订单核对)。 |
+
+### 留存、清理和审批
+
+- 个人数据接口供已登录调用方继续使用，控制台已移除独立页面。历史下载邮件会打开个人资料中的临时下载区。`GET /api/data` 只返回本人的偏好、短期文件计数和最近 50 个处理任务。`PUT /api/data/retention` 提交 `{"zero":true}` 后，后续个人请求跳过提示词检测、限时诊断和新生成媒体的本站托管。已有资料包与媒体须单独清理。零留存时链接可能来自上游，内联模式直接返回字节。上游服务留存、浏览器本地文件以及内部主密钥流量不在个人开关范围内。
+- 本版没有持久化完整回答缓存。用量表中的上游缓存 Token 属于计量。调用原文和回答不加入个人包。用户主动写进工单的内容、附件、付款凭据、账务流水、用量和安全审计按业务用途保留。
+- 「后台设置 → 提示词审计」默认关闭。管理员用 `GET/PUT /api/admin/site/prompt-audit` 配置 Qwen3Guard 节点、适用分组、风险策略和保留期，`POST /probe` 仅发送固定测试文本。开启后会将范围内的请求内容发送至所配节点，请事先核实数据处理授权和节点可信度。零留存的个人请求和团队密钥跳过检测。同步拦截在费用预占前执行，节点全部不可用时返回 503。异步模式不阻断调用。
+- 同一接口前缀下的 `GET /events` 用于筛选事件，`GET /events/{id}` 查看明细，`POST /delete` 先按范围预览、再凭令牌确认。队列和原文使用加密的短期存储。保存新策略时关闭旧本地检测策略。
+- `POST /api/data/export` 可选 `notify`，需已验证的邮箱和可用 SMTP 才能选择通知。后台生成 ZIP，含清单、按类别划分的 JSONL 和允许导出的短期媒体。排除凭据、其他账号、内部备注和附件。`GET /api/data/files/{id}` 在下载时复核本人身份、账号状态、改密与邮箱变化。
+- 审计归档创建与下载接口已移除。个人资料包最多保留三份有效文件，内容上限 64 MiB，24 小时有效。储存时按任务派生密钥并用 AES-GCM 加密。下载后的 ZIP 是普通文件，需妥善保管。
+- 个人清理对 `/api/data`、检测记录清理对 `/api/admin/site/inspection` 先 `POST /preview`。前者明确勾选 `media` 或 `packages`，选媒体会连带撤销个人资料包。后者填写分组范围、截止时间 `through` 和原因。检查数量与对象范围后，向同一前缀 `POST /cleanup`，传入 `preview_id` 和 `phrase` 值“确认清理”。预览限本人、单次、10 分钟有效，范围变化须重新预览。提交时先撤销读取资格，文件清理失败标为部分完成，定期维护和启动时重试。
+- 生成中断会标记失败，可重新申请。每十分钟维护过期项目。保留任务状态、统计及操作记录，不通过下载接口返回过期文件。短期媒体 `/media/gen/{name}` 仍凭随机链接访问，无需登录，禁止分享给无关人员。
 
 ## 备份与恢复
 
@@ -35,17 +87,20 @@ BITAPI_BACKUP_KEEP=7
 BITAPI_BACKUP_DIR=             # 留空 = <库所在目录>/backups;异地就指到挂载的对象存储
 ```
 
-管理台「站点设置 → 运行状态」显示上次备份时间、份数、总大小，超过 1.5 个周期没备份会亮红；「立即备份」给「要动数据库之前先备一份」。端点：`GET/POST /api/admin/backup`。
+在「后台设置 → 系统与备份」修改间隔和份数，存库后覆盖环境默认值。间隔可选 600 至 31536000 秒，填 0 关闭自动备份。每 10 分钟检查一次。保留 1 至 365 份，填 0 不清理。手动和自动备份共用保留份数，成功后才清理旧文件。目录由部署环境指定。`GET /api/admin/backup` 显示最近备份、下次到期时间和总占用，`POST /api/admin/backup` 执行一次手动备份。
 
 **恢复**：停服务 → 把 `backups/bitapi-YYYYmmdd-HHMMSS.db` 复制成库文件的路径（先把现有的挪走，连同 `-wal` / `-shm`）→ 启动。备份是普通 SQLite 文件，`sqlite3 backups/xxx.db "select count(*) from users"` 就能验。
+
+个人偏好、检测记录、媒体授权、导出包和清理状态保存在业务库同路径追加 `.privacy.sqlite3` 的独立库中，常规业务备份不含这份文件。恢复业务库须保留当前隐私库，不能用旧隐私库覆盖。媒体目录不要配置成静态服务。新托管链接依赖有效授权记录，单独恢复业务库和文件不能再次开放已撤销的链接。旧版无归属媒体仍按原 TTL 处理。隐私库遗失时历史授权及个人偏好均无法从业务库恢复，应先核对个人零留存选择再开放服务。
 
 备份失败会 emit `backup.failed`，接了 `alert_webhook` 会收到通知。
 
 ## 邮件（SMTP）
 
-标准库 `smtplib`（`core/mailer.py`），参数在管理台「站点设置 → 邮件设置」改，存库即生效，密码只写不读。环境变量只是默认值：
+标准库 `smtplib`（`core/mailer.py`），参数在管理台「后台设置 → 邮件与通知」改，存库即生效，密码只写不读。环境变量只是默认值：
 
 ```bash
+BITAPI_MAIL_ENABLED=1          # 关闭后暂停 SMTP 发信，保留发件参数
 BITAPI_SMTP_HOST=smtp.example.com
 BITAPI_SMTP_PORT=465
 BITAPI_SMTP_SECURITY=ssl        # ssl(465) | starttls(587) | none(25)
@@ -53,7 +108,7 @@ BITAPI_SMTP_USER=no-reply@example.com
 BITAPI_SMTP_PASS=授权码          # QQ / 163 这类填「授权码」不是登录密码
 BITAPI_SMTP_FROM=no-reply@example.com
 BITAPI_SMTP_FROM_NAME=          # 可空
-BITAPI_SITE_NAME=bit-api        # 邮件标题里的站名
+BITAPI_SITE_NAME=bit-api        # 官网、控制台与邮件中的站名
 BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 ```
 
@@ -62,11 +117,33 @@ BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 依赖邮件服务的流程：
 
 - **找回密码**：登录页「忘记密码」→ `POST /api/password/forgot` → 邮件里的链接 `/portal#/reset?token=…` → `POST /api/password/reset`。令牌只存 SHA-256、30 分钟有效、一次性、重发即作废旧的；邮箱不存在也回 ok（不可枚举）；SMTP 没配回 503 明说。
-- **邮箱验证**：个人资料页发 6 位验证码；没配 SMTP 时退回「写服务端日志」并如实返回 `sent: false`。
-- **注册验证码**：注册页 → `POST /api/register/code` → 填写邮件中的 6 位验证码 → `POST /api/register`。仅支持数字 QQ 邮箱及无点号、无加号的 Gmail 主地址；SMTP 必须真实发出，15 分钟有效、错误 5 次即失效，重发间隔 60 秒。验证码只存加盐哈希，建号成功后删除，不写验证码日志。
+- **邮箱验证**在个人资料页申请 6 位验证码。关闭邮件服务或未配置 SMTP 时返回 503，不向日志写验证码。
+- **注册验证码**：注册页 → `POST /api/register/code` → 填写邮件中的 6 位验证码 → `POST /api/register`。默认接受数字 QQ 邮箱及无点号、无加号的 Gmail 主地址，注册域名可在注册登录设置调整；须成功发出邮件。默认 15 分钟有效、错误 5 次即失效，重发间隔 60 秒。验证码只存加盐哈希，建号成功后删除，不写验证码日志。
 - **改密作废旧会话**：自助改密、找回、管理员重置都走 `UserDB.set_password`，推进 `users.password_changed_at`；JWT 的 `iat` 早于它的一律 401。自助改密的响应带新 token，前端换上，不掉线。
 
 发信失败 emit `mail.failed`。同步发送、10 秒超时：找回密码这条路上「发不出去」必须立刻告诉用户，而不是让人守着收件箱等一封永远不来的信。
+
+从「后台设置 → 邮件与通知」配置 SMTP、通知范围和收件人。注册验证、密码找回、模型告警、登录、工单、导出与测试邮件可分别编辑主题与正文，须保留相应场景的必要变量。预览不会投递。`POST /api/admin/mail/test` 使用已保存的 SMTP 与模板，可传入测试邮件标题和正文。`GET/PUT /api/admin/site/mail` 用于读取和更新设置，历史按 20 条分页，收件人显示为地址摘要。`POST /api/admin/site/mail/{id}/retry` 仅重试明确失败的工单或模型告警，重新检查收件范围并按原业务事件去重。发送中、已成功、验证与找回邮件均不能手工重放。
+
+## 人机验证与注册短信
+
+在「后台设置 → 验证码与人机验证」配置 Turnstile 的 Site Key 与 Secret Key。四个场景默认独立关闭，分别用于登录、邮箱注册、发注册邮件或短信、找回密码。开启登录验证或更换登录验证密钥时，后台先调用 `POST /api/admin/settings/test/turnstile` 验证当前域名。先在 Cloudflare 添加该域名，确保反向代理保留原始 Host，并允许浏览器加载 `challenges.cloudflare.com` 的脚本和内嵌页面。
+
+涉及的接口在未给令牌时返回 403 和 `detail.code=turnstile_required`。客户端用返回的 `site_key` 和 `action` 显示组件，用 `X-Bitapi-Turnstile` 请求头携带本次令牌重发一次。服务端调用 [Siteverify](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/) 核对成功状态、场景和域名。未通过或验证服务超时，原业务操作不会执行。
+
+在「后台设置 → 短信服务」选择服务商并填入参数。点击「模拟发送」调用管理员接口 `POST /api/admin/settings/test/sms`，只组装本地请求，不保存草稿、不发送消息，也不能据此确认云端签名审核或送达情况。打开注册短信验证并保存后，实际发码会调用所选服务商，可能产生费用。
+
+| 服务商 | 需要填写的内容 |
+| --- | --- |
+| 阿里云短信、阿里云号码认证 | AccessKey ID、AccessKey Secret、签名和模板编号。模板变量使用 `code`，可选 `min`。 |
+| 腾讯云短信 | SecretId、SecretKey、应用 ID、签名和模板编号。按顺序传验证码、可选有效分钟数。 |
+| Twilio | Account SID、Auth Token、发件号码或标识。正文含 `{code}`，可加 `{minutes}`。 |
+| 通用 HTTPS 网关 | 公网地址和 Bearer Token。POST JSON 包含 `phone`、`code`、`expires_in`（秒）、`sign` 和 `template`，成功应返回 `{"success":true}`。不跟随重定向。 |
+
+- `GET /api/registration-policy` 返回 `sms_required=true` 时，注册前还需请求公开的 `POST /api/register/sms-code`。邮箱注册提交 `email` 和 `phone`。手机号接受大陆 11 位号码或带国际区号的号码。关闭注册或未开启短信时拒绝发码。
+- 提交 `POST /api/register` 时附加 `phone`、`sms_code`。已有账号登录不触发注册短信。短信验证码默认 5 分钟有效，可调 1 至 15 分钟。注册邮件有效期可调 1 至 60 分钟。两者共用 30 至 600 秒重发间隔和 1 至 10 次错误限制。新账号注册赠额、分组、并发与 RPM 可在「默认配置」设置，个人历史余额与已建账号不变。
+- 设置仅管理员可改。短信和人机验证私密密钥加密存储，读取时只返回是否配置。更换服务商、网关地址、账号标识或站点密钥后需重新填对应秘密。轮换 `BITAPI_JWT_SECRET` 前先关闭短信和人机验证，轮换后重新录入密钥并测试，再启用验证。
+- 可用 `python -m pytest tests/test_console_settings.py -q` 在隔离库验证上述规则。测试模拟外部服务并检查后台权限、验证码失败计数和一次性消费、错误域名、备份保留策略与开关生效。
 
 ## 登录 / 注册限速
 
@@ -76,7 +153,8 @@ BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 |---|---|---|
 | 登录 | 只记**失败**，IP 与邮箱各一道 | IP 20 次 / 10 分钟，邮箱 8 次 / 10 分钟 |
 | 注册 | 按 IP 计**成功**次数（被邀请码挡回的不计） | 5 个 / 小时 |
-| 注册验证码邮件 | 按 IP 与邮箱计发送请求；另有每邮箱 60 秒重发间隔 | IP 10 次 / 小时，邮箱 3 次 / 小时 |
+| 注册验证码邮件 | 按 IP 与邮箱计发送请求，默认每邮箱 60 秒重发间隔 | IP 10 次 / 小时，邮箱 3 次 / 小时 |
+| 注册短信 | 按 IP 与规范化手机号计发送请求，另有可调重发间隔 | IP 15 次 / 小时，手机号 5 次 / 小时 |
 | 找回密码 | 邮箱与 IP 各一道 | 邮箱 3 次 / 小时，IP 10 次 / 小时 |
 
 两道缺一不可：邮箱那道防「定向撞一个账号」，IP 那道防「一个 IP 扫一批账号」。不存在的邮箱也记账，否则「不限速 = 邮箱不存在」能枚举出注册过的邮箱。成功登录清掉该邮箱的失败计数。超限回 429 + `Retry-After`，同时 emit `auth.throttled`。
@@ -86,7 +164,7 @@ BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 阈值：`BITAPI_AUTH_LOGIN_FAILS_PER_IP` / `AUTH_LOGIN_FAILS_PER_EMAIL` / `AUTH_LOGIN_WINDOW` / `AUTH_REGISTER_PER_IP` / `AUTH_REGISTER_WINDOW` / `AUTH_RESET_PER_EMAIL` / `AUTH_RESET_PER_IP` / `AUTH_RESET_WINDOW`，0 = 不限。
 
 注册发信阈值：`BITAPI_AUTH_REGISTER_MAIL_PER_IP` / `BITAPI_AUTH_REGISTER_MAIL_PER_EMAIL`。
-部署时启动自动新增 `registration_codes` 表；已有用户、邮箱验证记录与邀请码保留。
+部署时启动自动新增 `registration_codes` 和 `registration_sms` 表；已有用户、邮箱验证记录与邀请码保留。
 注册与累计 Token 回放由 CI 的 `python -m pytest tests/ -q` 执行，见 `tests/test_registration.py`。
 
 ## 二次验证(TOTP)
@@ -106,16 +184,98 @@ BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 - `/admin/*` 号池端点认管理密钥也认管理员 JWT(完整会话,不认 TOTP 受限票;改密后的旧会话同样拒)。管理台自己就能导 key、看号池,不再需要 nginx 层注入密钥
 - 部署方式见 [deploy.md](deploy.md)
 
+## 平台团队协作
+
+管理员从「管理后台 → 团队协作」进入 `/portal#/ops`。普通岗位账号从工作区切换到「团队协作」。工作区和快速搜索依据 `/api/me` 的岗位权限列出工具。用户创建的团队不授予平台岗位。
+
+「团队成员」默认按 `GET /api/ops/staff?team_only=true` 搜索和分页，显示管理员和已分配岗位的账号。选择「从全部账号添加」后查询所有账号，选中一名启用的普通用户，选择岗位，核对允许和明确拒绝的权限，填写原因后保存。多岗位权限合并后减去拒绝项，清空岗位可撤权。仅分配员工岗位不会改变现有套餐和用户角色。原管理员继续使用原管理后台。普通员工只能访问被授予的 `/api/ops/*` 功能，每次请求都会校验本人会话及实时授权。
+
+| 岗位 | 可用操作 |
+| --- | --- |
+| 客服 | 查脱敏客户、密钥状态和调用记录，发起冻结、恢复及首把密钥申请，受理和转派普通客服工单 |
+| 售后经办 | 核实退款、拟稿与提交复核，处理补件，代录个人开票，登记投诉、拒付和对账差异 |
+| 售后复核 | 审核退款和票据，裁决计费争议与拒付，登记整票红冲 |
+| 售后执行 | 执行或查证模拟退款，开具已批准的测试票据 |
+| 运营 | 按既有授权访问服务记录，历史状态公告保留 |
+| 运维 | 在代理池核对已有绑定和导出脱敏清单 |
+| 财务 | 按时间核对订单和费用。订单列表按创建时间，完成汇总按完成时间 |
+| 资金经办 | 核对订单，查个人钱包、预占与结算，申请调账、冻结、解冻、赠款及补偿 |
+
+### 工单与售后工作台
+
+- 客户入口 `/portal#/support` 只显示本人申请。员工入口 `/portal#/ops?tab=desk` 按授权区分客服工单和售后财务。拥有员工身份的客户仍须使用个人入口查看自己的案件。详情、文件、写操作分别校验实时授权。个人工单不支持跨账户分享。
+- `GET /api/service/cases` 支持 `kind`、`state`、`category`、`pending`、`q` 和 `offset`，每页 20 条。员工视角需 `staff=true`，另支持 `owner=mine|unassigned`、`uid` 和 `batch`。详情 `GET /api/service/cases/{id}` 标为已读，返回当前可执行的 `actions`。文件路径为 `/{id}/files/{event}`，票据为 `/{id}/invoice`，红冲文件加 `red=true`，均沿用 `/api/service/cases` 前缀。
+- 客户向 `POST /api/service/cases` 提交 `kind` 和唯一 `submission`。普通工单 `ticket` 可关联本人 `order_no` 或 `request_id`，`dispute` 需唯一请求，`refund` 需 `expected` 和原充值单或 `balance=true`，`invoice` 需 `orders` 和个人抬头 `buyer`。原始说明 `note` 和主题 `title` 保留不改。站点配置邮箱与门户地址且本人邮箱已验证时，工单可选 `notify=true`。新回复、补件要求、已解决提醒在消息提交后发送，仅含查看链接。邮箱变更后原授权失效。邮件失败不影响站内记录。补件或关闭通过 `POST /api/service/cases/{id}/actions`。附件使用 `file.name` 和 Base64 格式的 `file.content`，限 UTF-8 文本、PNG、JPEG、PDF。
+- 员工从 `POST /api/ops/desk/cases` 代录开票、登记外部投诉、拒付或对账差异。经办可用 `GET /api/ops/desk/basis?uid=用户编号` 查开票依据。退款工单可用 `classify` 和 `topic` 校正处理类别，员工队列按核实类别筛选，客户提交类别保持原样。处理使用 `POST /api/ops/desk/cases/{id}/actions`，传 `action`、当前 `revision` 与说明。认领后可公开回复或要求补件。内部备注、分派依据、优先级和草稿仅员工可见。处理人标记已解决后，客户补件会重新进入处理中。已关闭不可追加。
+- `GET /api/ops/desk/sources` 汇总本人获准查看的开放事项。用 `q` 按完整编号查关联记录，包括已经结束的记录。未授权来源不返回，读取失败的来源单列。管理员在详情展开访问与处理审计，`GET /api/ops/desk/audit/{id}` 分页返回访问者、动作、结果和时间。金额及回执按[支付说明](payments.md)核对。
+
+### 钱包与结算
+
+个人从 `/portal#/wallet` 查看资金构成、近七天变化、充值与调用。`GET /api/wallet` 按当前登录人限定可见范围，`view` 支持 `holds`、`ledger`、`orders`、`grants`、`changes` 和 `pending`。`query` 可精确查请求号、订单号或对应批次和申请编号。`offset` 从 0 开始，每页 20 条。`PUT /api/wallet/warning` 保存 `warning` 美元阈值，在钱包内提示，0 表示关闭。历史用量无预占时可用完整请求号查原记录。
+
+资金经办在 `/portal#/ops?tab=funds` 搜索账户或完整请求号，可筛选待复核、待补结算的账户。`GET /api/ops/funds` 包含还没有流水的用户，`GET /api/ops/funds/{uid}` 返回明细和资金版本。查看需同时有 `finance`、`amounts` 和 `funds`，申请另需 `fund_request`。原财务岗位不自动获得新权限。
+
+- 在目标钱包发起 `POST /api/ops/funds/changes`，提交 `target_id`、`action`、`amount`、`reason` 和详情中的 `version`。`adjust` 可正可负，`freeze`、`unfreeze`、`compensate`、`grant` 使用正数。冻结只限制可用额。赠款附未来到期秒数 `expires_at` 和可选的完整模型 ID `model`，不参与购买套餐。原有签到、兑换和奖励余额不追溯改为限期赠款。
+- 其他管理员在「资金变动」核对对象、金额、理由与使用范围，通过 `POST /api/ops/funds/changes/{id}/decision` 提交 `approve` 和 `note`。禁止给自己申请，申请人和目标账户持有人不能复核。审批时重新核对授权版本与资金状态，失效申请可驳回。调整追加流水，历史结算保持原样。旧管理员直调接口 `POST /api/admin/users/{id}/balance` 仍面向管理员脚本保留，直接生效，无此双人复核。
+- 管理员从「待补结算」展开请求，核对原报价并选择「恢复结算」。`POST /api/ops/funds/retry/{id}` 只重放已保存的计量，不接受自填金额。恢复成功后显示恢复人和用量编号。账面与流水不符时先查历史凭据，避免直接用差额覆盖。
+- 个人美元余额、人民币收据和旧渠道实收按原币种分别展示。未启用人民币钱包或 Sandbox units。赠款到期按未占用金额收回，预占中的部分待结算或释放后再处理，到期收回不计为调用消费。
+
+### 订阅赠送与收款核对
+
+在目标钱包新建资金申请，选择「赠送订阅」。提交 `action=gift_plan`、`amount=0` 和 `version_id`。`starts_at` 是可选的未来 Unix 秒数，留空时由另一名管理员复核通过后生效。届时复查销售版本及同系列权益是否重叠。赠送不写现金流水，订阅开通记录以 `gift:申请编号` 标识。
+
+在 `/portal#/admin?tab=trade` 分别核对原订单、实收、充值流水或开通凭据。财务岗同时拥有 `finance` 和 `amounts` 时，可从「订单核对」只读查看。所选时段订单总额含余额购买，管理仪表盘的充值指标只计充值。已确认付款但未能开通权益时，先查同系列订阅是否已变更，再核对异常回款和重试结果。仅记录核对结论不会发放权益。每 600 秒执行订单对账和到期续费，绑定订阅调用前也会检查到期授权。
+
+### 客户与密钥
+
+客服从「客户与密钥」提交原因，管理员在「操作复核」查看申请人、动作和对象。本人不能审批自己的申请。通过时重新核对申请人的岗位版本、目标身份和密钥状态。首次签发只适用于无密钥的普通账号，明文由持有人在控制台查看。冻结会撤销该账号受跟踪的会话。管理写操作、授权前后状态与注册设置变化可从「操作审计」按接口或操作人检索。
+
+### 模型广场监测
+
+管理员在 `/portal#/admin?tab=monitor` 设置是否启用监测、是否展示、是否允许访客查看，以及间隔、对话提示词、输出上限、模型和统计周期。通过 `GET/PUT /api/admin/model-status/settings` 读取或保存。设置立即生效，下一轮使用新配置。关闭监测会暂停后续自动和手动检测，正在运行的请求可能完成。关闭展示后广场对所有人隐藏监测数据。仅关闭访客查看时，登录后仍可查看。
+
+默认按渠道原有范围检测。GPT 渠道默认沿用单个代表型号，需要对广场其他型号逐一检测时使用「指定模型」。向量检测使用固定短文本，跳过图片、视频和语音生成。确认「立即检测」会调用 `POST /api/admin/model-status/run`，可能产生上游费用。
+
+后台「查看广场监测」直达 `/portal#/plaza?view=health`。关闭展示时该链接自动显示卡片。广场的卡片、表格和监测视图共用 `GET /api/models` 的检测摘要。近 90 天为默认周期。北京时间每天一格，悬停、点选或用左右键看明细。同一分钟同名模型的多个渠道取最好结果，成功含偏慢。可用率为成功样本占全部有记录样本的比例。没有可用账号按不可用计，未检测的分钟不参与计算。正常为绿，偏慢为黄，部分失败为橙，全部不可用为红，无记录为灰。已有记录仅覆盖实际留存期。
+
+### 代理与调用记录
+
+「代理池」位于 `/portal#/ops?tab=proxies`。管理员通过 `GET/POST /api/admin/proxy-pool` 查询、批量新增或编辑，通过 `POST /api/admin/proxy-pool/batch` 批量管理，使用 `POST /api/admin/proxy-pool/{id}/check` 检查连通性。地区和出口 IP 手动维护。账号编辑器也支持添加和测试代理。岗位成员继续按原授权查看脱敏绑定，导出前核对授权与引用版本。
+
+管理员通过「调用记录」查询实际落库的请求与费用。未落库的前置拒绝不计入请求统计，历史缺失的首字、切换过程和缓存数据不补造。原模型服务、推理追踪及告警与事件页面已移除。历史记录、通知和受权限控制的兼容接口保留。
+
+## 用户团队
+
+在控制台侧栏打开「团队」或 `/portal#/orgs`。一个账号可以加入多个团队。平台岗位与用户团队互相独立。所有团队接口使用当前登录会话，浏览器写请求需携带 CSRF 凭据。
+
+1. 用 `GET /api/teams` 查看团队，`POST /api/teams` 创建。负责人可在 `PUT /api/teams/{id}/name` 修改名称，长度 1 到 64 个字符。
+2. 负责人调用 `POST /api/teams/{id}/invites` 创建一次性邀请，有效期 1 至 30 天。返回的 `invite_token` 仅显示一次。已有用户按邮箱或唯一显示名匹配，注册链接限发出后新建的账号，仍遵守站点注册条件。受邀者登录后使用 `POST /api/teams/invitation` 查看，确认后由 `POST /api/teams/join` 消耗邀请，两步均提交 `token`。待用邀请可在邀请表撤销。
+3. 新成员默认零额度。负责人可在成员行设置累计额度，也可在「团队负责人钱包」选择成员及订阅套餐，核对价格后购买记名席位。本人通过 `POST /api/teams/{id}/keys` 创建团队密钥，团队和「API 密钥」共用创建及编辑界面。`GET /api/keys?team_id={id}` 仅返回本人在该团队的密钥和授权范围。个人密钥独立计费。详见[团队扣费和席位](payments.md#团队扣费和席位)。
+4. `GET /api/teams/{id}/usage` 默认统计含今天的最近 7 个北京时间自然日，可选 1、7、30 或 90 天。负责人可以排除本人，查看按日、按模型及按当前成员分组的用量。合计包含已退出成员在任时的已结算记录，保留日志缺失时无法还原。普通成员只能查看自己在该团队的统计。
+5. 移除成员会停用其团队密钥。解散需输入完整团队名，再验证密码和已启用的动态验证码。解散撤销待用邀请、结束成员资格并停用团队密钥，已预占请求按原快照结算。个人密钥、余额和已购套餐保留。
+
+## 生图游乐场
+
+从顶部「生图游乐场」进入 `/portal#/media`。按当前分组或生效订阅选择可用模型。`GET /api/media/models` 返回可用格式和数量上限。`POST /api/playground/media` 用 `size` 传递宽高，自动模式省略尺寸。1K、2K、4K 分别按短边 1024、2048、4096 像素换算，例如 2K 纵向 2:3 提交 `2048x3072`。仅在渠道支持时传 `output_format`，取值为 `png`、`jpeg`、`webp`。最终支持的尺寸由上游模型决定。
+
+## 会话和协议
+
+`/portal#/security` 可单独退出其他设备，按时间看本人安全记录。旧版本签发的会话在原有效期内兼容，无法逐台撤销，改密会使旧会话失效。登录邮件提醒需要已验证的邮箱且站点已配置邮件服务。
+
+管理员在「注册协议」发布或停用版本，所有已发布版本的标题、正文、文种和时间均可公开查阅。新账号在注册事务内核对 `terms_id` 并保存同意记录及开户时的分组和限额。旧用户登录、绑定和历史签署记录不受换版影响。「后台设置 → 注册登录设置」管理新用户注册、邮箱域名和邀请码要求。
+
 ## 告警
 
 core 只发事实（见 [plugins.md](plugins.md) 的「运维事实」表），通知策略在 `plugins/alert_webhook.py`：按 `(事件, 键)` 去重、后台投递、Telegram / Bark / 通用 webhook 三种形状。
 
 ```bash
-BITAPI_PLUGINS=affiliate_percent,alert_webhook
+BITAPI_PLUGINS=alert_webhook
 BITAPI_ALERT_WEBHOOK_URL='https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>'
 ```
 
 会收到什么：某渠道号池打空（用户此刻全在吃 503）、某渠道换遍号仍失败、已付订单卡住没到账、备份失败、SMTP 坏了、有人在撞库。想报单次大额消费，把插件里 `expensive_request` 设成阈值。
+
+模型事件按数据库中的状态变化触发投递。未启用 webhook 时仍保留事件。已配置时，时间线显示发送中、已送达或失败。可从该事件中重试失败通知，重试会复用原通知编号，不新建故障。
 
 ## 订单卡单自愈
 

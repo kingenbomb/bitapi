@@ -1126,6 +1126,31 @@ class PortalAssetCacheTest(unittest.TestCase):
                 self.assertEqual(r.status_code, 200, path)
                 self.assertEqual(r.headers.get("cache-control"), "no-cache", path)
 
+    def test_public_ui_negotiates_gzip_and_revalidates_per_representation(self):
+        for path in ("/", "/portal", "/mcp-guide", "/portal-app.js", "/static/portal-pages.js",
+                     "/static/portal-console.css", "/static/naive-ui.prod.js"):
+            with self.subTest(path=path):
+                gzip = self.client.get(path, headers={"Accept-Encoding": "br, gzip"})
+                plain = self.client.get(path, headers={"Accept-Encoding": "gzip;q=0, *;q=1",
+                                                       "If-None-Match": gzip.headers["etag"]})
+                self.assertEqual(plain.status_code, 200)
+                self.assertNotIn("content-encoding", plain.headers)
+                self.assertNotEqual(gzip.headers["etag"], plain.headers["etag"])
+                self.assertEqual(gzip.headers["content-encoding"], "gzip")
+                self.assertEqual(gzip.headers["vary"], "Accept-Encoding")
+                self.assertLess(int(gzip.headers["content-length"]), len(plain.content))
+                self.assertEqual(gzip.content, plain.content)
+                cached = self.client.get(path, headers={"Accept-Encoding": "gzip",
+                                                        "If-None-Match": "W/" + gzip.headers["etag"]})
+                self.assertEqual((cached.status_code, cached.content), (304, b""))
+                self.assertEqual(cached.headers["cache-control"], "no-cache")
+                self.assertEqual(cached.headers["vary"], "Accept-Encoding")
+        partial = self.client.get("/static/portal-pages.js", headers={"Range": "bytes=0-7"})
+        self.assertEqual((partial.status_code, len(partial.content)), (206, 8))
+        self.assertNotIn("content-encoding", partial.headers)
+        self.assertNotIn("content-encoding", self.client.get("/static/bit-api-icon-180.png").headers)
+        self.assertEqual(self.client.get("/static/%2e%2e/portal.html").status_code, 404)
+
     def test_console_styles_and_admin_workspace_are_wired(self):
         page = self.client.get("/portal").text
         self.assertRegex(page, r'href="/static/portal-console\.css(\?v=[^"]*)?"')
@@ -1165,7 +1190,13 @@ class PortalAssetCacheTest(unittest.TestCase):
         self.assertIn('media.removeEventListener("change", onMotion)', shared)
         self.assertIn('<PageTitle :text="meta.title"', app)
         self.assertIn('h(P.PageTitle, { text: props.title })', admin)
-        self.assertIn(':animate="cards[0].animate"', admin)
+        # 两个仪表盘共用指标组件，逐项传递动画开关。
+        self.assertIn('<OverviewMetrics :items="cards"', admin)
+        self.assertIn('<OverviewMetrics :items="metrics"', pages)
+        self.assertIn('v-for="m in items"', shared)
+        self.assertIn('<MetricValue :value="m.value" :animate="m.animate"/>', shared)
+        for dashboard in (admin, pages):
+            self.assertRegex(dashboard, r'label:\s*"今日请求"[^\n]*animate:\s*true')
         self.assertIn("total + ' 项模型'\" animate", pages)
         # 钱包与调用明细不接受数量动画，余额始终直接呈现后端口径。
         self.assertIn('<MetricValue :value="\'$\' + fmt(bal.balance, 2)"/>', pages)
@@ -1390,8 +1421,18 @@ class PortalPlazaTest(unittest.TestCase):
         root = os.path.dirname(os.path.abspath(server.__file__))
         pages = open(os.path.join(root, "static", "portal-pages.js"),
                      encoding="utf-8").read()
-        self.assertIn('const API_ENDPOINT = "https://ai.baipiao.co/";', pages)
-        self.assertIn('copy(API_ENDPOINT, "已复制 API 端点")', pages)
+        # 原站点仍复制 https://ai.baipiao.co/，自部署时随访问来源切换。
+        shared = open(os.path.join(root, "static", "portal-shared.js"), encoding="utf-8").read()
+        self.assertIn('const endpoint=computed(()=>ccServerAddress()+"/");', pages)
+        self.assertIn('v-model:value="endpointChoice"', pages)
+        self.assertIn('P.selectedEndpoint.value=value', pages)
+        self.assertIn('find(e=>e.value===selectedEndpoint.value)', shared)
+        self.assertIn('endpointOptions.value[0]?.value || (location.origin + BASE)', shared)
+        for name in ("home.html", "mcp.html", "portal-app.js", "static/portal-pages.js",
+                     "static/landing.js", "static/mcp-guide.js"):
+            with self.subTest(asset=name), open(os.path.join(root, name), encoding="utf-8") as f:
+                self.assertNotIn("https://ai.baipiao.co/", f.read())
+        self.assertIn('copy(endpoint.value, "已复制 API 端点")', pages)
         self.assertIn('aria-label="复制 API 端点"', pages)
         self.assertNotIn("分组可用模型 {{ grp.models.length }} 项", pages)
 
@@ -1936,9 +1977,10 @@ class AppSchemaTest(unittest.TestCase):
 
         portal_app = open(os.path.join(root, "portal-app.js"),
                           encoding="utf-8").read()
-        # 四处:登录/注册卡、找回密码卡、社区回调卡、侧栏品牌位
+        # 登录/注册卡、找回密码卡、侧栏品牌位
         self.assertEqual(portal_app.count(
-            'class="brandmark" src="/static/bit-api-icon-180.png"'), 4)
+            'class="brandmark" src="/static/bit-api-icon-180.png"'), 3)
+        self.assertNotIn("CommunityCallback", portal_app)
         self.assertNotIn('<span class="brandmark">b</span>', portal_app)
 
     def test_master_icon_is_never_shipped_to_browsers(self):

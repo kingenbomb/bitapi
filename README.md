@@ -31,13 +31,13 @@ bit-api 将多个上游模型服务统一为兼容 OpenAI 与 Anthropic 常用�
 | 多渠道接入 | 在管理台配置 OpenAI 兼容上游、模型映射、请求头与 Key 池；特殊上游可通过 Python Adapter 接入。 |
 | 路由与调度 | 同一模型可关联多个渠道，支持优先级、同级权重、账号轮换、限流后的切换及渠道上下线。 |
 | 协议转换 | 提供 Chat Completions、Responses、Anthropic Messages 与 Embeddings 接口；兼容范围见下方说明。 |
-| 用户与密钥 | 邮箱注册、邀请码、API 密钥配额与模型限制、TOTP、找回密码，以及可选社区登录与账号绑定。 |
-| 模型与体验 | 公开模型广场、价格筛选、对话 Playground、可复制端点和接入示例；Playground 与 API 共用计费路径。 |
-| 定价与账务 | 按分组选择余额、配额或免费策略；支持模型通配、分组专属价、长上下文阶梯价、用量记录和余额流水。 |
-| 运营工具 | 每日签到与可配置赠额区间、站内公告、订阅时长卡、兑换码、易支付充值、返佣插件及日志导出。 |
+| 用户与密钥 | 邮箱注册、邀请码、API 密钥配额与模型限制、TOTP、找回密码、可选注册短信验证。 |
+| 模型与体验 | 管理模型资料、上下架、推荐顺序与渠道绑定。模型广场可筛选、对比费用，再用选中的型号试调或复制接入代码。 |
+| 定价与账务 | 按分组选择余额、配额或免费策略。支持通配、分组价、长上下文阶梯、改价预览、变更记录、用量记录和余额流水。 |
+| 运营工具 | 每日签到与可配置赠额区间、站内公告、时长卡、版本化订阅、兑换码、收银核对、邀请返利及日志导出。 |
 | 账号池 | 号池面板按渠道、状态、分组与调度筛选；支持批量编辑、导入导出、并发与优先级、单号与定时测试、到期暂停。 |
-| Token 消耗榜 | 登录后查看累计、近 7 天或近 30 天的输入与输出 Token 排名；用户名脱敏，可查看自己的排名。 |
-| 邀请奖励 | 后台设置有效注册奖励金额、开关和每位邀请人的奖励人数上限；注册与发奖同一事务，重复注册或回调不重复发奖。 |
+| 用量排行 | 按请求数、输入、输出或总 Token 排序。登录榜可查看自己的名次，官网匿名榜默认关闭。 |
+| 邀请返利 | 平台内置固定奖励、充值返利和消费分成。固定奖励可按有效注册或首次成功调用发放。 |
 | 日常维护 | 模型状态探测、SQLite 在线备份、SMTP 邮件、Webhook 告警、用户及全站运营看板。 |
 
 模型广场展示的是配置允许的模型与价格，不是上游可用性承诺；实际调用还取决于账号状态、密钥权限、余额、额度和上游服务。
@@ -72,7 +72,7 @@ $env:BITAPI_HOST = "127.0.0.1"
 .\.venv\Scripts\python.exe main.py
 ```
 
-打开 [本地控制台](http://127.0.0.1:8080/portal)。浏览公开页面和模型广场不需要配置支付或社区登录；**邮箱注册（包括首个管理员）需要先配置 SMTP**，示例见下方。
+打开 [本地控制台](http://127.0.0.1:8080/portal)。浏览公开页面和模型广场不需要配置支付；**邮箱注册（包括首个管理员）需要先配置 SMTP**，示例见下方。
 
 > 本地示例明确绑定回环地址，仅用于开发体验。`python main.py` **不会自动读取 `.env`**；直接运行时请通过当前进程的环境变量配置。Docker Compose 和 systemd 分别通过 `env_file`、`EnvironmentFile` 加载配置文件。
 
@@ -91,25 +91,57 @@ export BITAPI_SMTP_FROM='no-reply@example.com'
 
 Docker Compose 或 systemd 部署可在 `.env` 填写；直接运行 `main.py` 时必须设置进程环境变量，不能只编辑 `.env`。未配置 SMTP 时，发送注册验证码返回 `503`，不会建立未验证账号。
 
-1. **注册管理员。** 打开 `/portal#/register`，发送并填写邮件中的 6 位验证码；第一个验证成功的用户免邀请码并成为管理员。验证码 15 分钟有效、60 秒后可重发、最多允许 5 次错误。请在向公网开放前完成这一步。
-2. **接入上游。** 进入「管理控制台 → 渠道」，添加 OpenAI 兼容渠道，填写上游地址、模型清单和必要映射，导入自己的 API Key，再执行渠道测试。渠道凭据格式见 [渠道开发文档](docs/adapters.md)。
+1. **注册管理员。** 打开 `/portal#/register`，发送并填写邮件中的 6 位验证码；第一个验证成功的用户免邀请码并成为管理员。注册邮件验证码默认 15 分钟有效、60 秒后可重发、最多允许 5 次错误。请在向公网开放前完成这一步。
+2. **接入上游。** 从控制台侧栏进入「管理后台 → 渠道与资源」，添加 OpenAI 兼容渠道，填写上游地址、模型清单和必要映射，导入自己的 API Key，再执行渠道测试。渠道凭据格式见 [渠道开发文档](docs/adapters.md)。
 3. **确认分组与价格。** 检查默认分组允许哪些模型、采用哪种计费策略，并配置模型价格。首次初始化的默认分组采用 **免费策略**；仅填写价格并不会自动开启余额扣费。
 4. **创建用户密钥。** 在「API 密钥」创建调用密钥，按需设置有效期、额度和模型范围。面向应用分发用户密钥，不分发内部主密钥或管理密钥。
 5. **发起一次请求。** 从「模型广场」复制准确模型名，按下一节调用，再到「使用记录」核对结果与用量。
 
 后续邮箱注册默认需要一次性邀请码，管理员可以调整注册策略。个人返佣码用于记录邀请关系，不能代替强制邀请制下的注册邀请码。
 
-邀请奖励默认关闭。管理员在「站点设置 → 邀请奖励」填写每人美元金额和每位邀请人的奖励人数上限（`0` 表示不限），通过预览确认后保存。规则只适用于后续有效注册，不补发历史邀请；达到上限后仍绑定邀请关系，但不再发奖。
+管理员从「后台设置」进入通用设置、功能开关、注册登录设置、默认配置、签到奖励、支付设置、邮件与通知等分区。验证码与人机验证按场景启用，短信可作为邮箱注册的附加验证，默认关闭。详见[验证设置与模拟测试](docs/operations.md#人机验证与注册短信)。
+
+管理员在「邀请返利」设置固定奖励、充值返利和消费分成。用户专属规则逐项覆盖全站默认值，全站关闭该项时暂停新奖励。设置专属码后，用户复制的邀请链接默认使用专属码，原有推广码仍有效。已绑定的固定奖励任务和历史入账保留原约定。
 
 ### 常用入口
 
 | 路径 | 用途 | 访问说明 |
 | --- | --- | --- |
-| `/` | 公开落地页、端点与接入示例 | 无需登录；顶部可直达模型广场。 |
-| `/portal#/plaza` | 模型广场 | 访客按默认分组查看目录与价格。 |
+| `/` | 公开落地页、端点与接入示例 | 按站点设置展示介绍、联系方式、公告和用量榜。关闭官网后转入登录流程。 |
+| `/portal#/plaza` | 模型广场 | 按供应商、类型、计费方式和服务状态筛选，在卡片、表格或监测视图中查看单价与每日可用率。价格默认公开。访客使用默认分组，登录后使用有效分组。 |
+| `/portal#/media` | 生图游乐场 | 按分组搜索可用模型，选比例、分辨率、数量和输出格式。也可切换视频或语音。提交会产生正式调用。 |
+| `/portal#/orgs` | 团队 | 邀请成员、创建团队密钥、分配额度、为成员购买席位和核对用量。 |
+| `/portal#/playground` | 在线体验 | 选择模型、计费方式和生成参数，多轮对话后可按请求核对用量。 |
+| `/portal#/admin?tab=governance` | 通用设置 | 维护站点资料。提示词审计由独立二级菜单进入。 |
+| `/portal#/admin?tab=announcements` | 站点公告 | 发布给官网、全部登录用户或指定分组，支持定时、置顶、优先级和详情链接。 |
+| `/portal#/security` | 会话与安全 | 管理本人的设备会话、登录提醒、操作记录与协议记录。 |
+| `/portal#/admin?tab=settings` | 后台设置 | 查看配置状态，按关键词定位设置，核对变更并按分区保存。 |
+| `/portal#/admin?tab=users` | 用户管理 | 筛选角色、状态、默认分组和安全验证，查看账户、个人调用与余额流水。 |
+| `/portal#/admin?tab=stats` | 管理仪表盘 | 查看全站调用、余额实扣、活跃用户、渠道和待处理事项。 |
+| `/portal#/admin?tab=monitor` | 模型监测 | 选择检测模型、间隔、提示词和广场展示范围。 |
+| `/portal#/admin?tab=settings&section=endpoints` | API 端点 | 配置多个客户端接入地址，首项为默认端点。 |
+| `/portal#/ops?tab=proxies` | 代理池 | 批量维护代理，查看绑定账号及连通性。 |
+| `/portal#/admin?tab=logs` | 调用记录 | 按用户、密钥、总耗时或首字延迟定位请求并导出。 |
+| `/portal#/admin?tab=plugins` | 插件商城 | [安装对话供应商插件](docs/plugins.md#对话供应商插件)，管理 Anthropic Messages 反代、共享 Key、关联渠道和部署插件。 |
+| `/portal#/ops` | 团队协作 | 平台团队按岗位处理工单、客户与财务事务，低频操作归入「更多工具」。 |
+| `/portal#/wallet` | 个人钱包 | 查看美元可用额、预占、赠款、冻结与欠费，按请求号查调用结算，按订单号查实付。 |
+| `/portal#/subscriptions` | 订阅套餐 | 选购套餐，逐把绑定密钥，查看三项额度、开通历史及扣费授权。 |
+| `/portal#/admin?tab=catalog` | 商品与收银 | 先发布服务权益，再选择模型、费率适用范围、额度与周期。可设置收款渠道和订单有效期。 |
+| `/portal#/admin?tab=trade` | 订单与订阅 | 核对回款、查找已付款未履约订单、查看客户订阅。 |
+| `/portal#/admin?tab=referrals` | 邀请返利 | 维护全站与用户专属返利、推广码，核对任务和结转。 |
+| `/portal#/admin?tab=codes` | 兑换码管理 | 区分手工发放和订单内部码，核对使用人、时间、面额与流水。 |
+| `/portal#/admin?tab=ledger` | 余额流水 | 按账户、方向、来源或编号查变动，追溯订单、请求与兑换。 |
+| `/portal#/ops?tab=audit` | 操作审计 | 管理员按操作人、接口、时间、结果查操作和变更。 |
+| `/portal#/support` | 工单与售后 | 从调用、流水或充值单提问，核对实付本金，提交退款工单、计费争议和个人开票申请。 |
+| `/portal#/ops?tab=desk` | 平台工单与售后 | 按权限查待办和关联记录，分派工单，办理退款、开票、对账差异、支付投诉和拒付。 |
+| `/portal#/ops?tab=funds` | 钱包与结算 | 资金经办按用户或请求查账并提交申请。管理员复核申请和恢复待结算用量。 |
+| `/portal#/ops?tab=staff` | 团队成员 | 管理员向普通账号授予岗位或撤权，详见[操作说明](docs/operations.md)。 |
+| `/portal#/admin?tab=models` | 模型管理 | 查看分组可用性、编辑展示资料、发布或暂停模型路由。 |
+| `/portal#/admin?tab=channels` | 渠道与资源 | 绑定型号、维护上游、导入凭据、测试与调整路由。 |
+| `/portal#/admin?tab=pricing` | 模型定价 | 预览改价和删除的影响，查看变更记录，导入或导出自定义规则。 |
 | `/portal` | 用户控制台与管理控制台 | 页面公开，用户及管理数据按身份鉴权。 |
-| `/portal#/leaderboard` | Token 消耗榜 | 需要登录；所有启用账号参与，无调用账号位于末尾。 |
-| `/portal#/invite` | 邀请链接、当前奖励规则与入账 | 需要登录；不公开被邀请人的邮箱和名单。 |
+| `/portal#/leaderboard` | 用量排行 | 登录后默认查看近 30 天前十名，可切换范围和排序。所有启用账号参与，无调用账号位于末尾。 |
+| `/portal#/invite` | 邀请返利 | 需要登录；不公开被邀请人的邮箱和名单。 |
 | `/portal#/admin?tab=pool` | 上游账号池面板 | 页面外壳公开，管理操作需要授权。 |
 | `/v1/*` | 模型调用接口 | 使用用户 API Key 或内部网关主密钥。 |
 | `/health` | 服务健康检查 | 无需鉴权；不执行上游模型探测。 |
@@ -129,6 +161,11 @@ Docker Compose 或 systemd 部署可在 `.env` 填写；直接运行 `main.py` �
 
 ### 第一次调用
 
+1. 打开本站 `/#hookup` 选择对话模型，或在 `/portal#/plaza` 点击「试调」。登录后会回到所选型号。当前分组不能调用该型号时，需要重新选择。
+2. 在 `/portal#/playground` 可直接用当前账号试调，也可以选择密钥或订阅套餐。选密钥后，分组和密钥的模型限制同时生效，服务端还会检查 IP、到期时间和额度。团队密钥按团队规则计费，个人密钥按绑定的订阅或原分组计费。编辑问题或重新生成会先回填输入框，再次发送时才产生新请求。
+3. 接入应用时，到 `/portal#/keys` 建密钥。密钥页复制的是服务根地址，OpenAI 兼容客户端要追加 `/v1`。首页提供带 `/v1` 的地址和当前型号的示例，示例从环境变量 `BITAPI_KEY` 读取用户密钥。
+4. 发送后点「核对用量和费用」，或把 HTTP 响应头 `X-Request-Id` 的值粘贴到 `/portal#/usage`。生成中途停止后，网关仍会尝试读完上游，若暂时查不到可稍后刷新。余额变动查 `/portal#/wallet`，原分组与时长卡查 `/portal#/billing`。指定密钥可在 `/portal#/subscriptions` 绑定套餐，在线体验也可直接选一份订阅。未绑定的密钥保持原计费。
+
 以下为 Bash 示例。把占位值替换为自己的**用户密钥**与模型名；真实密钥不要提交到仓库。
 
 ```bash
@@ -140,7 +177,7 @@ curl --fail-with-body "$BITAPI_BASE_URL/v1/models" \
   -H "Authorization: Bearer $BITAPI_USER_KEY"
 
 # 流式对话；将 <MODEL_ID> 替换为模型清单中的 id
-curl --fail-with-body --no-buffer "$BITAPI_BASE_URL/v1/chat/completions" \
+curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completions" \
   -H "Authorization: Bearer $BITAPI_USER_KEY" \
   -H 'Content-Type: application/json' \
   -d '{
@@ -149,6 +186,18 @@ curl --fail-with-body --no-buffer "$BITAPI_BASE_URL/v1/chat/completions" \
     "messages": [{"role": "user", "content": "你好，请简单介绍自己。"}]
   }'
 ```
+
+### 按请求核对费用
+
+登录后在 `/portal#/dashboard` 查看个人用量。顶部可以在概览、模型广场、订阅套餐、在线体验、生图游乐场和用量排行之间切换。团队、密钥和钱包在侧栏，手机从左上角展开。桌面可用 Ctrl / ⌘ + K 搜索页面。
+
+- 「调用趋势」用 `GET /api/overview` 返回的北京时间自然日数据切换近 7 天与 14 天。可点击曲线或用左右方向键逐日查看。今日 Token 包含可计算的缓存，模型分布中的 Token 只统计输入和输出。
+- 「最近调用」用 `GET /api/usage?range=day&limit=5` 显示今天最近五笔。点击有请求号的记录可定位对应账单，旧记录缺少请求号时打开使用记录列表。计量费用和钱包累计支出分别取自调用记录和资金流水。
+
+- 会话接口 `GET /api/me` 返回 `project`。`POST /api/playground/chat` 可传 `project_id` 和数字 `api_key_id`，仅允许本人的默认项目和密钥。省略密钥继续按会话试调。接口不需要提交明文密钥。
+- `GET /api/usage?request_id=REQ` 精确查询本人记录，管理端使用 `GET /api/admin/usage?request_id=REQ`，可再传 `user_id`。列表、合计 `totals` 和各自的 `/export.csv` 使用相同筛选。按请求号查询默认不限时间，显式 `since` 和 `until` 仍然生效。个人页 `summary` 保留原来的时间窗口。
+- 通过 `pricing_snapshot.project_id`、`api_key_id`、`token_source`、`pricing_snapshot.end_reason` 及 `actual_cost` 核对归属和计量。`ledger_id` 和 `ledger_amount` 来自本人的实际消费流水，扣款金额为负。免费或配额策略的计量费用不会扣减余额。没有项目记录的历史调用保留原样。
+- 同一用户的同一非空请求号只结算一次。网关为每次新 HTTP 推理独立生成请求号，重新发送 HTTP 请求会产生新的调用。不要把客户端提供的请求号当作重发保障。
 
 ### 协议兼容范围
 
@@ -162,8 +211,11 @@ curl --fail-with-body --no-buffer "$BITAPI_BASE_URL/v1/chat/completions" \
 | `POST /v1/messages` | Anthropic Messages 风格调用 | 支持文本、图片与工具块的转换；不是所有原生能力的等价实现。 |
 | `POST /v1/messages/count_tokens` | 请求 token 估算 | 使用本地估算，不是 Anthropic 官方计数服务。 |
 | `POST /v1/embeddings` | 文本向量化 | 需要配置具备向量能力的 OpenAI 兼容上游及模型。 |
+| `POST /v1/images/generations` | 图片生成 | 支持图片渠道、已有兼容模型和 GPT 图片路径。 |
+| `POST /v1/videos/generations` | 视频生成 | 同步视频渠道需直接返回媒体结果。 |
+| `POST /v1/audio/speech` | 语音合成 | 同步语音渠道返回音频流。 |
 
-当前公开版本附带两个 Adapter：GPT 账号池（`gpt`）与通用 OpenAI 兼容渠道（`openai_compat`）。前者支持 OAuth / accessToken 账号导入与续期，后者在管理台填表即注册。媒体生成路由是扩展入口，仓库并未附带可直接使用的图片或视频生成 Adapter。
+GPT 账号池（`gpt`）支持 OAuth / accessToken 账号导入与续期。通用 OpenAI 兼容渠道和[同步媒体渠道](docs/adapters.md)可从管理台创建。需自行提供有相应能力的上游和凭据，价格和分组策略仍由本站配置。
 
 ## 架构与请求流程
 
@@ -179,21 +231,32 @@ curl --fail-with-body --no-buffer "$BITAPI_BASE_URL/v1/chat/completions" \
 
 图 2 · `VIEW-README-002`：使用**用户 API Key**的对话主路径，省略内部主密钥旁路及各协议转换细节。依据：[请求与流式处理](server.py)、[号池](core/pool.py)、[计量](core/metering.py)、[计费](core/billing.py)、[余额流水](core/credit.py)。[打开可编辑 SVG](docs/images/request-flow.svg)。
 
+### 控制台与报表维护入口
+
+| 修改目标 | 负责位置 | 约定 |
+| --- | --- | --- |
+| 页面、菜单和登录回跳 | [portal-app.js](portal-app.js) 的 `NAV`、[portal-shared.js](static/portal-shared.js) 的管理菜单和团队菜单 | 个人页在同一条定义中声明分组、入口和可回传参数。搜索按当前身份列出功能，接口仍须独立鉴权。 |
+| 加载、刷新与重试 | [portal.html](portal.html) 的 `portal-modules` 和 [portal-shared.js](static/portal-shared.js) 的 `useFetch` | 登录页只加载外壳。脚本依赖写在模板中。可连续筛选的页面让 `loader` 返回数据，在 `apply` 更新视图，防止旧响应覆盖新选择。 |
+| 明细、导出与汇总 | [usage_reports.py](core/usage_reports.py) 和 [user_db.py](core/user_db.py) | 复用筛选条件。列表按同一读快照取统计及当页明细，导出只取限额内的记录。 |
+| 运营概览 | [operations_report.py](core/operations_report.py) | 由当前请求传入数据连接所属的用户库和统计时点。调用归调用日志，收付归订单和流水，多个时间窗分别去重。 |
+| 公开页面与资源 | [web_assets.py](routers/web_assets.py) | 压缩缓存限于公开文本资源，页面每次回源校验。会话接口、私有媒体与流式回答走各自的处理路径。 |
+
 ### 关键设计边界
 
 | 设计 | 行为与取舍 |
 | --- | --- |
 | 流式切换 | 仅在尚未产生上游输出时尝试切换账号或渠道；开始输出后不把另一条上游响应拼接进原流。 |
 | 用量归一 | 优先使用上游 usage；未提供时进行本地估算，并记录来源。估算值不保证与供应商账单完全一致。 |
-| 结束后结算 | 不预占余额；余额策略在请求结束后按计量结果结算，因此并发在途请求可能使余额为负，后续请求由预检拦截。 |
+| 准入预占 | 按次锁定份数费用，Token 模型按输入估算与已声明的输出上限预占。按原报价结算并释放差额，余额不足覆盖实耗时记录欠费。详见[计费策略](docs/pricing.md)。 |
 | 断连处理 | 客户端断连后尝试排空上游以收集用量；异常结束与估算情况写入使用记录，不承诺任何故障下都能取得完整 usage。 |
 | 价格快照 | 使用记录保存当次解析的价格、档位与倍率，便于检查历史计费口径。 |
+| 调用结算 | 在 SQLite 同一写事务内按用户及请求号查重，记录用量、通过 `credit()` 扣余额并更新密钥额度。事务提交后再通知订阅者。 |
 | 幂等流水 | `credit()` 用稳定 `idem_key` 避免同一笔余额变动重复入账，并在同一事务写流水与更新余额；不等于整个请求跨表、跨插件全局原子。 |
 | 策略扩展 | 插件订阅注册、充值、兑码、用量等事件；异常会被捕获，但处理器同步执行，耗时任务仍会影响响应时间。 |
 
-核心负责鉴权、路由、计量与账务约束；Adapter 负责上游差异；插件负责返佣、活动和通知等策略。扩展时应通过 `credit()` 修改余额，而不是直接修改 `users.balance`。插件事件不是持久消息队列，也不提供自动重试承诺。示例与事件载荷见 [插件文档](docs/plugins.md)。
+平台负责鉴权、路由、计量、账务和邀请返利。Adapter 处理上游差异，事件插件可扩展通知与自定义活动。扩展时应通过 `credit()` 修改余额，而不是直接修改 `users.balance`。插件事件不是持久消息队列，也不提供自动重试承诺。示例与事件载荷见 [插件文档](docs/plugins.md)。
 
-注册验证码只在 `registration_codes` 保存加盐哈希。验证、占用邀请码、创建用户与注册邀请奖励在同一 SQLite 写事务提交；提交后再通知余额事件和注册插件。社区授权流程在 `community_auth_flows.referral_code` 保存邀请来源，保留现有注册资格要求；已有账号登录或绑定不会重新归因。
+注册邮件验证码在 `registration_codes` 保存加盐哈希，可选的短信验证在 `registration_sms` 保存手机号和验证码的带密钥摘要。验证、占用邀请码、创建用户与邀请任务在同一 SQLite 写事务提交。固定奖励按规则随注册或首次成功调用结算；提交后再通知余额事件和注册插件。个人推广码仅记录邀请关系，邀请制注册仍要求一次性注册邀请码。
 
 ### 改 `routers/` 时的三条硬规矩
 
@@ -218,12 +281,14 @@ curl --fail-with-body --no-buffer "$BITAPI_BASE_URL/v1/chat/completions" \
 | `BITAPI_REQUIRE_INVITE` | 邮箱注册是否强制邀请码 | 默认开启；可在管理台调整。 |
 | `BITAPI_DEFAULT_GROUP` | 新用户默认分组名称 | 同时检查该组的模型范围与计费策略。 |
 | `BITAPI_GPT_MODELS` | GPT 渠道的模型清单 | 号池无账号时决定广场展示什么；有账号时以上游目录为准。 |
-| `BITAPI_CHECKIN_MIN` / `BITAPI_CHECKIN_MAX` | 每日签到赠额区间，美元 | 默认 `0.01`–`0.10`，管理台「站点设置」可覆盖。 |
+| `BITAPI_CHECKIN_MIN` / `BITAPI_CHECKIN_MAX` | 每日签到赠额区间，美元 | 默认 `0.01`–`0.10`，管理台「后台设置 → 签到奖励」可覆盖。 |
 | `BITAPI_TRUST_PROXY_HEADERS` | 是否信任代理传入的客户端地址 | 仅在受信任反代后使用；直接暴露应用时设为 `0`。 |
 | `BITAPI_PAYMENT_PROVIDERS` | 支付渠道 | 默认空；生产不要启用 `mock`。 |
-| `BITAPI_PLUGINS` | 启用的插件模块列表 | 逗号分隔；留空不启用插件。 |
-| `BITAPI_BACKUP_INTERVAL` / `BITAPI_BACKUP_KEEP` | 备份间隔秒数与保留份数 | 默认每天一次、保留 7 份，另做异机备份。 |
-| `BITAPI_MODEL_STATUS_INTERVAL` | 模型状态探测周期，秒 | 默认 `3600`；设为 `0` 关闭。 |
+| `BITAPI_REFERRAL_REWARDS` | 平台邀请奖励的部署默认值 | 留空关闭部署默认规则。沿用旧环境变量的站点请核对[邀请返利](docs/plugins.md#后台奖励与返利)。 |
+| `BITAPI_PLUGINS` | 部署时启用的事件插件 | 逗号分隔，留空不加载事件插件。共享 Key 和反代插件由后台插件商城单独管理。 |
+| `BITAPI_MAGPIE_PACKAGES` | 额外允许安装的喜鹊供应商 npm 包名 | 逗号分隔，默认留空。仅配置受信任的代码。 |
+| `BITAPI_BACKUP_INTERVAL` / `BITAPI_BACKUP_KEEP` | 备份间隔秒数与保留份数 | 默认每天一次、保留 7 份，可在「系统与备份」中覆盖。另做异机备份。 |
+| `BITAPI_MODEL_STATUS_INTERVAL` | 模型状态探测周期，秒 | 默认 `3600`，最短 `300`。在后台「模型监测」关闭或单独配置。 |
 
 三类密钥请分别生成，不要复用。例如运行下列命令三次，再将结果写入配置；**不要直接沿用样板中的占位文字**。
 
@@ -234,11 +299,11 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 启动预检会拒绝“非回环监听 + 代码默认密钥”的组合，但它不是密钥强度校验器，也不会替你识别所有弱密码或样板占位值。
 
 <details>
-<summary>可选服务：社区登录、邮件、支付与告警</summary>
+<summary>可选服务包括邮件、支付与告警</summary>
 
-- **社区登录：**需自行部署支持 `community-connect` 的 Flarum 社区，设置 `BITAPI_COMMUNITY_BASE_URL`、`BITAPI_COMMUNITY_CLIENT_ID`、`BITAPI_COMMUNITY_CLIENT_SECRET` 和完全匹配的 `BITAPI_COMMUNITY_REDIRECT_URI`。并非任意 Flarum 站点都能直接接入。社区注册默认要求等级 Lv3 及以上，可在管理台调整；已有用户在「个人资料 → 登录方式绑定」操作，不按同邮箱自动合并。
-- **邮件：**SMTP 用于注册验证码、密码找回与邮箱验证。首个管理员注册前先按 [`.env.example`](.env.example) 配置进程环境变量；之后可在管理台「邮件设置」修改并发送测试邮件。未配置时相关发信功能不可用。
-- **支付：**配置易支付商户信息、站点回调地址与启用渠道；`mock` 会将打开支付链接视为付款成功，只允许用于隔离测试环境。详见 [支付接入](docs/payments.md)。
+内置登录注册使用邮箱账号。第三方社区身份接入由扩展自行实现。
+- **邮件：**SMTP 用于注册验证码、密码找回与邮箱验证。首个管理员注册前先按 [`.env.example`](.env.example) 配置进程环境变量；之后可在后台「邮件与通知」修改、编辑模板并测试发信。未配置时相关发信功能不可用。
+- **支付：**配置支付宝、微信支付或易支付的商户信息与站点回调地址，打开支付开关和对应渠道；`mock` 会将打开支付链接视为付款成功，只允许用于隔离测试环境。详见 [支付接入](docs/payments.md)。
 - **告警：**启用 `BITAPI_PLUGINS=alert_webhook` 并设置 `BITAPI_ALERT_WEBHOOK_URL`，可对接 Telegram、Bark 或普通 Webhook。详见 [运维手册](docs/operations.md)。
 
 </details>
@@ -271,7 +336,8 @@ docker compose logs -f bit-api
 - [ ] 已初始化管理员，并替换三个默认密钥及样板占位值。
 - [ ] 已启用 HTTPS，确认反代可信范围，不允许绕过反代直连应用端口。
 - [ ] 已检查默认分组、模型范围、价格与计费策略，并完成一次真实上游调用。
-- [ ] 未启用模拟支付；需要支付、邮件或社区登录时已完成各自联调。
+- [ ] 反代保留 `X-Request-Id`，首页与控制台静态资源同后端一起更新。首次启动会为历史快照创建请求号索引，日志量大的站点需预留建索引时间与磁盘空间。
+- [ ] 未启用模拟支付；需要支付或邮件时已完成各自联调。
 - [ ] 已生成并验证数据库备份，同时单独备份 `.env`、自定义插件和反代配置。
 - [ ] 已保护数据库、导出文件与备份的访问权限；它们可能包含用户数据和上游凭据。
 - [ ] 已确认公开信息的范围：模型目录与默认分组价格、健康状态、页面外壳无需登录。
@@ -293,16 +359,42 @@ python -m pytest tests/e2e -q
 
 # 死代码检查
 python scripts/check_dead_code.py
+
+# 网关临时库并发对照。两种响应模式各预热一轮再采样。
+python -m scripts.benchmark_gateway --concurrency 32 --requests 128 --rounds 3
+python -m scripts.benchmark_gateway --concurrency 64 --requests 256 --rounds 3 --account-limit 1
 ```
 
-首页改动的定向检查：
+压测脚本仅通过进程内 ASGI 调用 `/v1/chat/completions`。它使用临时 SQLite、模拟余额和 16 个模拟渠道，其中 4 个渠道各有 128 个可用账号。模拟上游等待 10 毫秒，流式返回 32 个内容事件。每轮输出吞吐和 P50、P95、P99 全响应耗时，检查请求号、实际账号、用量、余额流水、密钥额度与名额释放。此处不包含真实网络、TLS、上游排队或公网反向代理。并发回归见 [tests/test_gateway_hot_path.py](tests/test_gateway_hot_path.py)。
+
+首页、个人试调、请求查账、模型发布和调价可分别执行以下定向检查。
 
 ```bash
 python -m pytest tests/test_portal.py::PortalAssetCacheTest tests/test_portal.py::PortalPlazaTest::test_guest_sees_default_group_view -q
+python -m pytest tests/test_governance.py tests/test_generation_chat.py -q
+python -m pytest tests/test_organizations.py tests/test_cases.py tests/test_commerce.py tests/test_invite_rewards.py tests/test_wallet.py tests/test_credit.py tests/test_orders.py tests/test_epay_sign.py tests/test_baipiao_payment.py tests/test_portal_policy.py -q
+python -m pytest tests/test_gateway_charge.py tests/test_stream_billing.py tests/test_routing.py tests/test_admin_ops.py -q
+python -m pytest tests/test_channels.py tests/test_pricing.py tests/test_model_status.py tests/test_share_keys.py tests/test_admin_nav_routing.py -q
+python -m pytest tests/test_provider_plugins.py -q  # 临时库和回环模拟上游，验证独立插件进程、流式转发、结算及停用
+python -m pytest tests/test_magpie.py -q  # 需要 Node.js 24，离线模拟 npm 源，测试安装、升级、重装和流式计量
+python -m pytest tests/test_console_settings.py -q  # 临时库和模拟服务，检查后台配置、用户注册、权限、功能开关和备份
+python -m pytest tests/test_audit_security.py tests/test_registration.py tests/test_community_auth.py tests/test_virtual_tools.py -q
+node --check portal-app.js
 node --check static/landing.js
+node --check static/portal-admin.js
+node --check static/portal-shared.js
+node --check static/portal-pages.js
 ```
 
-Node.js 仅用于上述开发校验，不是服务运行依赖。依赖文件固定了直接依赖版本，但不是完整的传递依赖锁文件；升级依赖时请单独验证并提交。
+回放控制台时使用临时库、新账号和有模拟调用的账号。用浏览器网络面板确认登录时未请求业务模块，首次进入管理后台和号池时才加载对应脚本。模拟一次脚本加载失败后在原页重试。管理员通过 `Ctrl+K` 输入 `#用户编号` 核对五个入口和无记录用户，普通账号看不到这些快捷入口。分别检查空状态、主题切换、手机导航及各角色可见入口。从「API 密钥」创建临时密钥，进入试调并核对本次请求号，再从「概览」打开同一条使用记录。
+
+基础网关和前端无需 Node.js。喜鹊供应商插件和完整测试套件需要 Node.js 24，安装有运行依赖的插件还需 Bun。依赖文件固定了直接依赖版本，但不是完整的传递依赖锁文件；升级依赖时请单独验证并提交。
+
+[用户团队](docs/operations.md#用户团队)与[团队扣费和席位](docs/payments.md#团队扣费和席位)用临时库、两个测试账号和模拟余额验证。核对邀请单次使用、零额度拒绝、并发预占、席位归属和解散后旧密钥失效。个人密钥及原有订阅保持独立。
+
+后台记录的回归入口为 `tests/test_audit_security.py`、`tests/test_commerce.py`、`tests/test_cases.py` 和 `tests/test_admin_nav_routing.py`。用临时数据库和模拟支付核对过期订单、未使用与已过期的码、筛选汇总及翻页、订单和兑换的流水链接、审计字段脱敏。邀请返利应能在商城没有奖励项的情况下查询和配置。核对个人规则优先级、历史冲正、消费分成开关与改价前后的实际入账。
+
+验证站点运营时仅用临时数据库、隔离媒体目录、模拟 SMTP 和模拟支付。浏览器按“发布开关 → 访客核对官网与直达链接 → 用户申请和下载 → 预览并确认清理 → 再查进度”复测。用不同账号复核下载隔离，恢复模拟业务备份后再查已撤销的媒体链接。详情见 [站点运营与个人数据](docs/operations.md#站点运营与个人数据)。
 
 提交 Issue 或变更时，请提供复现步骤、预期行为、实际结果与相关测试；删除日志中的 API Key、Cookie、JWT 和个人信息，不上传真实 `.env` 或数据库。新增渠道、支付或插件请先阅读对应扩展文档。
 
@@ -313,7 +405,7 @@ Node.js 仅用于上述开发校验，不是服务运行依赖。依赖文件固
 | [渠道与 Adapter](docs/adapters.md) | 数据配置渠道、自定义上游、凭据与能力声明。 |
 | [定价](docs/pricing.md) | 价格解析、分组价、长上下文阶梯与种子数据。 |
 | [插件](docs/plugins.md) | 事件载荷、返佣与活动策略、幂等入账。 |
-| [支付](docs/payments.md) | 易支付、回调、订单及模拟支付的使用边界。 |
+| [支付](docs/payments.md) | 收银报价、订单履约、订阅开通、可退本金及模拟退款与测试票据边界。 |
 | [部署](docs/deploy.md) | Docker、systemd、反代与恢复操作。 |
 | [运维](docs/operations.md) | 备份、SMTP、告警、限速与运营指标。 |
 | [事故账](docs/incidents/) | 出过什么问题、哪个门禁守着它。 |
@@ -324,7 +416,7 @@ Node.js 仅用于上述开发校验，不是服务运行依赖。依赖文件固
 bitapi/
 ├── adapters/          # 上游适配器：GPT 账号池、通用 OpenAI 兼容渠道
 ├── core/              # 路由调度、计量计费、账务、安全与存储
-├── routers/           # 用户与管理 REST API
+├── routers/           # 用户与管理 REST API、公开页面及静态资源
 ├── payments/          # 支付 Provider
 ├── plugins/           # 返佣、活动、告警等事件插件
 ├── static/            # 自托管前端资源与模型图标
@@ -333,7 +425,8 @@ bitapi/
 ├── docs/              # 专题文档与 README 图表
 ├── tests/             # 单元、集成与独立 e2e 测试
 ├── home.html          # 公开落地页
-├── portal.html        # 用户 / 管理控制台
+├── portal.html        # 控制台外壳与按需加载的脚本清单
+├── portal-app.js      # 会话、路由、菜单与快捷搜索
 ├── server.py          # FastAPI 应用与网关入口
 ├── config.py          # 环境配置
 └── main.py            # 安全预检与单 worker 启动入口

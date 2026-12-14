@@ -26,7 +26,7 @@ import urllib.request
 
 import config
 from core import sse
-from core.adapter import BILL_UPSTREAM, CAP_CHAT, Adapter
+from core.adapter import BILL_ESTIMATE, BILL_UPSTREAM, CAP_CHAT, Adapter
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
@@ -84,7 +84,8 @@ class KeyConcurrencyGate:
             pass
 
 
-class OpenAICompatAdapter(Adapter):
+class KeyPoolAdapter(Adapter):
+    """Key 池渠道共用身份、并发、模型映射和后台描述，协议能力由具体渠道声明。"""
     capabilities = [CAP_CHAT]
     billing_mode = BILL_UPSTREAM
     # key 长期有效、无 token / 余额 / 配额 —— 没有本地状态可判,上游抖动只轮换不罚号
@@ -102,6 +103,7 @@ class OpenAICompatAdapter(Adapter):
     default_models = []
     key_prefix = None                # identity 前缀,默认用 name
     source = "code"                  # code | data(管理台建的)
+    shared_key = False
 
     def __init__(self, name=None, base_url=None, models=None, model_map=None,
                  headers=None, timeout=None, key_prefix=None, chat_path=None,
@@ -158,6 +160,14 @@ class OpenAICompatAdapter(Adapter):
     def upstream_model(self, model):
         return self.model_map.get(model, model)
 
+    def describe(self):
+        return {"base_url": self.api_base, "chat_path": self.chat_path,
+                "model_map": dict(self.model_map), "headers": dict(self.extra_headers),
+                "timeout": self.timeout, "key_concurrency": self.key_concurrency,
+                "notes": self.notes, "source": self.source}
+
+
+class OpenAICompatAdapter(KeyPoolAdapter):
     def supports_images(self, model):
         return model in self.models and self.upstream_model(model) in IMAGE_MODELS
 
@@ -166,7 +176,6 @@ class OpenAICompatAdapter(Adapter):
 
     def images(self, acct, body):
         """OpenAI Image API on a mixed chat/image key-pool channel."""
-        from core.account_runtime import urlopen
         slot = self._acquire_slot(acct)
         try:
             payload = {**body, "model": self.upstream_model(body["model"])}
@@ -174,7 +183,7 @@ class OpenAICompatAdapter(Adapter):
             url = self.api_base + "/images/generations"
             request = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
             try:
-                response = urlopen(request, timeout=self._timeout())
+                response = self._open(request, self._timeout())
             except urllib.error.HTTPError as exc:
                 try:
                     message = exc.read(ERROR_BODY_LIMIT).decode("utf-8", "replace")
@@ -206,13 +215,16 @@ class OpenAICompatAdapter(Adapter):
     def _timeout(self):
         return self.timeout or config.SEND_TIMEOUT
 
+    def _open(self, request, timeout):
+        from core.account_runtime import urlopen
+        return urlopen(request, timeout=timeout)
+
     def _post(self, body, api_key, timeout):
         req = urllib.request.Request(
             self._url(), data=json.dumps(body).encode(), method="POST",
             headers=self._headers(api_key))
         try:
-            from core.account_runtime import urlopen
-            return urlopen(req, timeout=timeout)
+            return self._open(req, timeout)
         except urllib.error.HTTPError as e:
             try:
                 text = e.read(ERROR_BODY_LIMIT).decode("utf-8", "replace")
@@ -337,8 +349,7 @@ class OpenAICompatAdapter(Adapter):
                 self.api_base + self.embeddings_path, data=json.dumps(payload).encode(),
                 method="POST", headers=self._headers(api_key))
             try:
-                from core.account_runtime import urlopen
-                upstream = urlopen(req, timeout=self._timeout())
+                upstream = self._open(req, self._timeout())
             except urllib.error.HTTPError as e:
                 try:
                     text = e.read(ERROR_BODY_LIMIT).decode("utf-8", "replace")
@@ -358,13 +369,41 @@ class OpenAICompatAdapter(Adapter):
         finally:
             self._release_slot(slot)
 
-    # ---- 管理台 ----
 
-    def describe(self):
-        return {"base_url": self.api_base, "chat_path": self.chat_path,
-                "model_map": dict(self.model_map), "headers": dict(self.extra_headers),
-                "timeout": self.timeout, "key_concurrency": self.key_concurrency,
-                "notes": self.notes, "source": self.source}
+class SharedKeyAdapter(OpenAICompatAdapter):
+    shared_key = True
+    billing_mode = BILL_ESTIMATE
+
+    def verify_key(self, key, model):
+        payload = self._payload([{"role": "user", "content": "ping"}], model, {"max_tokens": 1}, False)
+        response = self._post(payload, key, min(self._timeout(), 15))
+        try:
+            raw = response.read(65537)
+        finally:
+            response.close()
+        if len(raw) > 65536:
+            raise ValueError("验活响应过长")
+        data = json.loads(raw)
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not (isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                and isinstance(choices[0].get("message"), dict)):
+            raise ValueError("上游未返回对话结果")
+
+    def _open(self, request, timeout):
+        from core.account_runtime import bounded_timeout
+        from core.public_http import opener
+        if request.type != "https":
+            raise ValueError("共享端点需要 HTTPS")
+        try:
+            return opener.open(request, timeout=bounded_timeout(timeout))
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise UpstreamError(exc.code, "共享端点拒绝了请求") from None
+
+    def upstream_model(self, model):
+        if model == self.name and self.models:
+            model = self.models[0]
+        return super().upstream_model(model)
 
 
 def _normalize_embedding_usage(raw):

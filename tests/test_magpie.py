@@ -1,0 +1,250 @@
+"""Offline npm fixtures. Real Node worker, isolated site, no third-party credentials."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+
+import pytest
+
+from adapters.openai_compat import UpstreamError
+from core import adapter, channels, magpie, magpie_packages as packages, portal_state, provider_plugins
+from tests.test_provider_plugins import gateway, MODEL, API_KEY, CHAT  # noqa: F401
+
+BASE = "/api/admin/plugins/magpie"
+PACKAGE = "@magpie-community/opencode-fixture-auth"
+VERSION = "1.2.3"
+SCRIPT = r"""
+import { vendor } from "./vendor.js";
+export const DemoPlugin = async ({client}) => ({
+  config(cfg) {
+    if (process.env.BITAPI_JWT_SECRET || process.permission.has("child") ||
+        process.permission.has("fs.write") || process.permission.has("fs.read", "/private/test.db"))
+      throw Error("excess permissions");
+    cfg.provider.demo = {name:"Test API", api:"BASE_URL", npm:"@ai-sdk/openai-compatible",
+      models:{public:{id:"vendor-model"},hidden:{disabled:true}}};
+  },
+  provider:{id:vendor, async models(provider,{auth}) {
+    if (auth.type !== "api") throw Error("missing account");
+    const r=await fetch("BASE_URL/models?limit=1",{headers:{"x-api-key":auth.key}});
+    if(!r.ok) throw Error("untrusted "+auth.key);
+    return {...provider.models,[(await r.json()).data[0].id]:{}};
+  }},
+  "chat.headers"({model}, output) { output.headers["X-Model"]=model.id; },
+  auth: {provider:vendor, methods:[{type:"api",label:"Key"}], async loader(getAuth) {
+    const account = await getAuth();
+    return {headers:{"X-Model":"overridden"},async fetch(input,init) {
+      const headers = new Headers(init.headers);
+      if (headers.get("x-model")!=="public" || headers.get("authorization")!=="Bearer "+account.key)
+        throw Error("account header mismatch");
+      const body=JSON.parse(init.body);
+      const text=body.messages[0].content;
+      if(input!=="BASE_URL/chat/completions" || body.model!=="vendor-model") return new Response("bad path",{status:400});
+      if (text==="invalid") return new Response("untrusted "+account.key,{status:401});
+      if (text.startsWith("parallel")) {
+        await new Promise(r=>setTimeout(r,12));
+        if ((await getAuth()).key!==text) throw Error("mixed keys");
+      }
+      const usage={prompt_tokens:6,completion_tokens:3,total_tokens:9};
+      if(!body.stream) return Response.json({model:"vendor",usage,id:"m",choices:[{
+        message:{role:"assistant",content:"handled "+text},finish_reason:"stop",index:0}]});
+      if (!body.stream_options?.include_usage) throw Error("missing usage hint");
+      const event=(choices,extra)=>"data: "+JSON.stringify({id:"c",model:"vendor",choices,...extra})+"\n\n";
+      const data=event([{delta:{content:"fixture"},index:0}])+
+        event([{delta:{tool_calls:[{index:0,id:"id",type:"function",function:{name:"demo",arguments:"{}"}}]},index:0}])+
+        event([{delta:{},finish_reason:"tool_calls",index:0}])+event([],{usage});
+      return new Response(data+(text==="truncate"?"":"data: [DONE]\n\n"),{headers:{"Content-Type":"text/event-stream"}});
+    }};
+  }}
+});
+"""
+
+
+def archive(js, *, version=VERSION, path=None, link=False):
+    data = io.BytesIO()
+    manifest = {"name": PACKAGE, "version": version, "type": "module",
+                "exports": {"./server": {"import": "./src/index.ts"}}, "magpie": {"maxConcurrency": 3},
+                "scripts": {"postinstall": "exit 1"}}
+    with tarfile.open(fileobj=data, mode="w:gz") as out:
+        for name, content in [("package/package.json", json.dumps(manifest)),
+                              ("package/src/vendor.ts", 'export const vendor: string = "demo";'),
+                              (path or "package/src/index.ts", js)]:
+            member = tarfile.TarInfo(name)
+            if link and name == path:
+                member.type = tarfile.SYMTYPE
+                member.linkname = "../../outside"
+            member.size = len(content.encode())
+            out.addfile(member, io.BytesIO(content.encode()))
+    return data.getvalue()
+
+
+def fixture_source(base_url):
+    data = archive(SCRIPT.replace("BASE_URL", base_url))
+    url = packages.NPM + PACKAGE + "/-/" + PACKAGE.split("/")[-1] + "-" + VERSION + ".tgz"
+    release = {"name": PACKAGE, "version": VERSION, "dist": {"tarball": url, "integrity":
+               "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()}}
+    return {packages.REGISTRY: json.dumps({"plugins": [
+        {"name": "Test API", "providers": ["demo"], "package": PACKAGE, "summary": {"zh": "测试供应商"}},
+        {"name": "Middleware", "kind": "middleware", "package": "example"}]}).encode(),
+        packages.NPM + PACKAGE.replace("/", "%2f"): json.dumps({"dist-tags": {"latest": VERSION},
+        "versions": {VERSION: release}}).encode(), url: data}
+
+
+@pytest.fixture
+def market(gateway, monkeypatch):
+    source = fixture_source(gateway.base)
+    monkeypatch.setattr(packages, "_cache", (0, []))
+    monkeypatch.setattr(packages, "_download", lambda url, _limit: source[url])
+    monkeypatch.setenv("BITAPI_JWT_SECRET", "fixture-not-for-the-plugin")
+    return gateway
+
+
+def review(c):
+    response = c.post(BASE + "/preview", headers=c.admin, json={"package": PACKAGE})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    return {k: data[k] for k in ("package", "integrity", "previous", "version")} | {"trusted": True}
+
+
+def install(c):
+    response = c.post(BASE + "/install", headers=c.admin, json=review(c))
+    assert response.status_code == 200, response.text
+    item = response.json()["providers"][0]
+    assert item["installed"] and not item["enabled"] and item["package"] == PACKAGE
+    assert item["models"] == ["public"] and item["concurrency"] == 3
+    api = "/api/admin/plugins/providers/" + item["id"]
+    assert c.post(api, json={"action": "enable"}, headers=c.admin).json()["enabled"]
+    return item, api
+
+
+def test_market_install_and_lifecycle(market):
+    c = market
+    for path in ("", "/preview", "/install"):
+        method = "GET" if not path else "POST"
+        assert c.request(method, BASE + path, headers=c.member, json={}).status_code == 403
+    assert len(c.get(BASE, headers=c.admin).json()["entries"]) == 1
+    for name in ("..", "file:thing", "https://x", "@magpie-community/../../bad", "not-listed"):
+        assert c.post(BASE + "/preview", headers=c.admin, json={"package": name}).status_code == 400
+    requested = review(c)
+    for invalid in ({"trusted": False}, {"integrity": "a"*95}):
+        assert c.post(BASE + "/install", headers=c.admin, json=requested | invalid).status_code in (400, 409)
+    assert not magpie._store(c.db).exists()
+    item, api = install(c)
+    active = c.post(BASE + "/install", headers=c.admin, json=review(c))
+    assert active.status_code == 409 and "停用" in active.text
+    stale = c.post(BASE + "/install", headers=c.admin, json=requested)
+    assert stale.status_code == 409
+    assert provider_plugins.PROVIDERS[item["id"]].host.enabled
+    models = c.post(api + "/models", json={"base_url": c.base, "api_key": API_KEY}, headers=c.admin)
+    assert models.json() == {"models": ["public", "private"]}, models.text
+    assert c.post(api + "/models", json={"base_url": c.base + "/wrong", "api_key": API_KEY},
+                  headers=c.admin).status_code == 400
+    channel = {"name": "mp-test", "models": [MODEL], "type": item["id"],
+               "base_url": c.base, "model_map": {MODEL: "public"}}
+    result = c.post("/api/admin/channels", json=channel, headers=c.admin)
+    assert result.json()["channel"]["key_concurrency"] == 3, result.text
+    assert not adapter.model_routes(MODEL)
+    path = "/api/admin/channels/mp-test"
+    assert c.post(path + "/keys", json={"key": API_KEY}, headers=c.admin).json()["imported"] == 1
+    assert c.post(path + "/test", json={"stream": True}, headers=c.admin).json()["ok"]
+    assert c.patch(path + "/switch", json={"disabled": False}, headers=c.admin).is_success
+    provider_plugins.shutdown()
+    portal_state.rebind(c.db)
+    channels.reload(c.db)
+    assert adapter.model_routes(MODEL) == ["mp-test"]
+    reply = c.post("/v1/chat/completions", headers=c.api, json=CHAT)
+    assert reply.status_code == 200 and reply.json()["model"] == MODEL
+    assert reply.json()["choices"][0]["message"]["content"] == "handled hello"
+    reply = c.post("/v1/chat/completions", headers=c.api, json=dict(CHAT, stream=True))
+    assert "[DONE]" in reply.text and "tool_calls" in reply.text and "vendor" not in reply.text
+    logs = c.db.recent_usage(c.uid)
+    assert len(logs) == 2
+    assert all((log["channel"], log["input_tokens"], log["output_tokens"], log["token_source"]) ==
+               ("mp-test", 6, 3, "upstream") and log["actual_cost"] > 0 for log in logs)
+    balance = c.db.get_user(c.uid)["balance"]
+    truncated = c.post("/v1/chat/completions", headers=c.api, json={**CHAT, "stream": True,
+                       "messages": [{"role": "user", "content": "truncate"}]})
+    assert "[DONE]" not in truncated.text and '"finish_reason":"tool_calls"' not in truncated.text
+    assert c.db.get_user(c.uid)["balance"] == balance
+    assert c.post(api, json={"action": "uninstall"}, headers=c.admin).is_success
+    assert not adapter.model_routes(MODEL)
+    assert len(c.db.recent_usage(c.uid)) == 3
+    assert API_KEY not in str(c.db.list_admin_audit())
+    assert PACKAGE in str(c.db.list_admin_audit())
+    again, _ = install(c)
+    assert again["id"] == item["id"] and adapter.model_routes(MODEL) == ["mp-test"]
+
+
+def test_worker_account_scope_and_safe_errors(market):
+    item, _ = install(market)
+    ad = provider_plugins.ProviderAdapter(provider_id=item["id"], name="demo", models=["public"],
+                                          base_url=market.base)
+    def call(n):
+        text = "parallel-" + str(n)
+        result = ad.chat({"id": n, "secret": {"api_key": text}}, [{"role": "user", "content": text}])
+        return result["raw"]["choices"][0]["message"]["content"]
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        assert list(executor.map(call, range(16))) == ["handled parallel-" + str(i) for i in range(16)]
+    with pytest.raises(UpstreamError) as exc:
+        ad.chat({"id": 40, "secret": {"api_key": API_KEY}}, [{"role": "user", "content": "invalid"}])
+    assert exc.value.code == 401 and API_KEY not in str(exc.value)
+    assert API_KEY not in ad.host.stats()["last_error"]
+
+
+def test_repair_and_custom_endpoint(market, monkeypatch):
+    item, api = install(market)
+    assert market.post(api, json={"action":"disable"}, headers=market.admin).is_success
+    original = provider_plugins.PROVIDERS[item["id"]]
+    original.host.script.unlink()  # The temporary test site lost its installed manifest.
+    portal_state.rebind(market.db)
+    assert provider_plugins.PROVIDERS[item["id"]].state(market.db)["missing"]
+    repaired, _ = install(market)
+    assert item["id"] == repaired["id"] and not repaired["missing"]
+    # File loss can also happen while the host is still enabled, without a restart.
+    active = provider_plugins.PROVIDERS[item["id"]]
+    active.host.script.unlink()
+    assert active.state(market.db)["missing"]
+    recovered, _ = install(market)
+    assert recovered["id"] == item["id"] and not active.host.enabled
+    assert market.post(api, json={"action":"disable"}, headers=market.admin).is_success
+    js = SCRIPT.replace("BASE_URL", market.base).replace('label:"Key"', '''
+        label:"Key",prompts:[{type:"text",key:"baseURL",validate:s=>!s.endsWith("/custom")}]
+    ''').replace('auth.type !== "api"', '!auth.metadata.baseURL.endsWith("/custom")')
+    data = archive(js, version="1.2.4")
+    integrity = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+    release = packages.Release(PACKAGE, "1.2.4", integrity, "fixture", ())
+    monkeypatch.setattr(packages, "release", lambda *_: release)
+    monkeypatch.setattr(packages, "_download", lambda *_: data)
+    updated, _ = install(market)
+    assert updated["version"] == "1.2.4" and updated["id"] == item["id"]
+    for suffix, status in [("/custom", 200), ("/wrong", 400)]:
+        result = market.post(api+"/models", headers=market.admin,
+                             json={"base_url": market.base+suffix, "api_key": API_KEY})
+        assert result.status_code == status, result.text
+
+
+@pytest.mark.parametrize("path,link", [("package/../../escape", False), ("package/src/link", True),
+                                         ("package/../file", False), ("package/C:\\outside", False)])
+def test_bad_tar_entries(tmp_path, path, link):
+    with pytest.raises(packages.PackageError):
+        packages._extract(archive("bad", path=path, link=link), Path(tmp_path))
+
+
+def test_incompatible_or_corrupted_release_keeps_previous(market, monkeypatch):
+    item, api = install(market)
+    assert market.post(api, json={"action": "disable"}, headers=market.admin).is_success
+    for data, expected in [(archive(SCRIPT.replace('type:"api",label', 'type:"oauth",label')), "OAuth"),
+                           (archive("export default async()=>({})"), "供应商入口"),
+                           (b"wrong integrity", "校验失败")]:
+        integrity = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+        if data == b"wrong integrity":
+            integrity = "sha512-" + "0"*86 + "=="
+        release = packages.Release(PACKAGE, VERSION, integrity, "fixture", ())
+        monkeypatch.setattr(packages, "release", lambda *_: release)
+        monkeypatch.setattr(packages, "_download", lambda *_: data)
+        response = market.post(BASE + "/install", headers=market.admin, json=review(market))
+        assert response.status_code == 409 and expected in response.text, response.text
+        assert provider_plugins.PROVIDERS[item["id"]].integrity == item["integrity"]
+    assert market.post(api, json={"action": "enable"}, headers=market.admin).json()["enabled"]

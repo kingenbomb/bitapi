@@ -151,16 +151,38 @@ def on_usage_recorded(user, model, channel, actual_cost, request_id, **_):
             "actual_cost": actual_cost, "request_id": request_id})
 
 
-@on("model.failed")
-def on_model_failed(channel, model, error, **_):
-    notify("model.failed", f"{channel}:{model}", f"模型失效 {model}",
-           f"小时级巡检发现 {channel} 渠道的 {model} 检测失败:"
-           f"{str(error)[:200]}。用户此刻调用该模型会报错,去管理台「模型状态」看详情。",
-           {"channel": channel, "model": model, "error": str(error)[:500]})
+@on("incident.changed")
+def deliver_incident(db, event_id, retry=False, actor=None):
+    """同一状态只建立一次事件。手动重试只能认领失败的投递。"""
+    url = CONFIG["url"]
+    if not url:
+        return False
+    with db._conn() as c:
+        if not c.execute("""UPDATE incident_events SET delivery='sending'
+                WHERE id=? AND delivery IS ? AND action IN ('failed','empty','slow','ok')""",
+                (event_id, "failed" if retry else None)).rowcount:
+            return False
+        row = c.execute("""SELECT e.action, i.model, i.channel, i.id FROM incident_events e
+              JOIN service_incidents i ON e.incident_id=i.id WHERE e.id=?""", (event_id,)).fetchone()
+        if retry:
+            from core import incidents
+            attempt = incidents.append(c, row["id"], "retry", int(time.time()), actor,
+                                       f"通知 #{event_id}", "sending")
+    name, status = {"failed": ("model.failed", "检测失败"), "empty": ("model.failed", "账号不可用"),
+                    "slow": ("model.slow", "响应缓慢"), "ok": ("model.recovered", "检测恢复，等待复核")}[row["action"]]
+    title = f"[{CONFIG['site']}] {row['model']} · {status}"
+    body = _payload(url, title, f"事件 #{row['id']} · {row['channel']} · {status}", name, dict(row))
 
+    def run():
+        try:
+            _post(url, body)
+            delivery = "sent"
+        except Exception:
+            delivery = "failed"
+        with db._conn() as c:
+            c.execute("UPDATE incident_events SET delivery=? WHERE id=?", (delivery, event_id))
+            if retry:
+                c.execute("UPDATE incident_events SET delivery=? WHERE id=?", (delivery, attempt))
 
-@on("model.recovered")
-def on_model_recovered(channel, model, **_):
-    notify("model.recovered", f"{channel}:{model}", f"模型恢复 {model}",
-           f"{channel} 渠道的 {model} 在小时级巡检里重新通过检测。",
-           {"channel": channel, "model": model})
+    threading.Thread(target=run, daemon=True, name="incident-webhook").start()
+    return True

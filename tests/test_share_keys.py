@@ -11,10 +11,13 @@
 上游用 class 级 mock 顶掉 OpenAICompatAdapter._post,不出网。
 """
 import json
+import io
 import os
 import tempfile
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest import mock
 
 _TMP = tempfile.mkdtemp()
@@ -26,7 +29,7 @@ import server  # noqa: E402
 import core.portal_state as portal_state  # noqa: E402
 import routers.portal as portal_routes  # noqa: E402
 from adapters.openai_compat import OpenAICompatAdapter, UpstreamError  # noqa: E402
-from core import pool_state  # noqa: E402
+from core import channels, pool_state, public_http  # noqa: E402
 from core.adapter import register_adapter  # noqa: E402
 from core.billing import Billing  # noqa: E402
 from core.user_db import UserDB  # noqa: E402
@@ -50,8 +53,8 @@ class _Json:
     def __init__(self, payload):
         self.payload = payload
 
-    def read(self):
-        return json.dumps(self.payload).encode()
+    def read(self, size=None):
+        return json.dumps(self.payload).encode()[:size]
 
     def close(self):
         pass
@@ -79,6 +82,10 @@ class ShareKeysTest(unittest.TestCase):
         db_path = os.path.join(_TMP, "share-ep.db")
         config.DB_PATH = db_path
         fresh = UserDB(db_path)
+        # Match production: pool accounts and wallet transactions share one SQLite file.
+        from core.db import DB
+        cls.pool_patch = mock.patch.object(pool_state, "DB", DB(db_path))
+        cls.pool_patch.start()
         billing = Billing(fresh, pricing=portal_state.PRICING)
         for mod in (portal_state, server, portal_routes):
             mod.USER_DB = fresh
@@ -96,6 +103,7 @@ class ShareKeysTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls._patch.stop()
+        cls.pool_patch.stop()
 
     def _new_user(self, tag):
         """每个用例一对全新用户:余额与流水从零起算,不被上个用例的奖励污染。
@@ -132,6 +140,105 @@ class ShareKeysTest(unittest.TestCase):
 
     def _balance(self, uid=None):
         return portal_routes.USER_DB.get_user(uid or self.uid)["balance"]
+
+    def _custom(self, name, key, endpoint="https://community.example/v1", model="share-model"):
+        return self.client.post("/api/share/keys", headers=self.user_h,
+                                json={"channel": name, "key": key, "endpoint": endpoint, "model": model})
+
+    def _clean_custom(self, name):
+        pool_state.DB.delete_channel(name)
+        portal_routes.USER_DB.delete_channel_config(name)
+        channels.reload(portal_routes.USER_DB)
+
+    def test_custom_channel_is_persistent_tagged_and_routes_both_keys(self):
+        self._enable()
+        name = "community-pool"
+        self.addCleanup(self._clean_custom, name)
+        discovery = io.BytesIO(b'{"data":[{"id":"share-model"}]}')
+        with mock.patch.object(public_http.opener, "open", return_value=discovery) as opened:
+            first = self._custom(name, self.key_a, endpoint="https://community.example/v1/chat/completions", model="")
+        self.assertEqual(first.status_code, 200, first.text)
+        reward_channels = self.client.get("/api/admin/plugins", headers=self.admin_h).json()["reward_channels"]
+        self.assertIn(SHARE_CHANNEL, reward_channels)
+        self.assertNotIn(name, reward_channels)
+        self.assertNotIn("gpt", reward_channels)
+        self.assertEqual(opened.call_args.args[0].full_url, "https://community.example/v1/models")
+        self.assertEqual(opened.call_args.args[0].get_header("Authorization"), "Bearer " + self.key_a)
+        self.assertEqual(self._custom(name, self.key_b).status_code, 200)
+        self.assertEqual(self._custom(name, self.key_a).status_code, 400)
+        self.assertEqual(self._balance(), 0)
+        self.assertEqual(pool_state.DB.count_accounts(channel=name), 2)
+        channels.reload(portal_routes.USER_DB)
+        admin = self.client.get("/api/admin/channels", headers=self.admin_h).json()["channels"]
+        self.assertTrue(next(row for row in admin if row["name"] == name)["shared_key"])
+        summary = self.client.get("/api/share/keys", headers=self.user_h).json()
+        self.assertEqual(summary["shared_endpoints"][name], "https://community.example/v1")
+        self.assertEqual(len(summary["items"]), 2)
+        self.assertNotIn(self.key_a, str(summary))
+        alias = f"shared/{name}/share-model"
+        portal_routes.USER_DB.upsert_pricing("share-model", billing_mode="token", input_price=2, output_price=3)
+        plaza = self.client.get("/api/models", headers=self.user_h).json()["data"]
+        self.assertTrue(next(row for row in plaza if row["model"] == alias)["shared_key"])
+        from core.adapter import model_routes
+        self.assertNotIn(name, model_routes("share-model"))
+        sk = self.client.post("/api/keys", json={"name": "share test"}, headers=self.user_h).json()["key"]
+        with mock.patch.object(server.POOL, "db", pool_state.DB), mock.patch.object(server, "DB", pool_state.DB):
+            for expected_key in (self.key_a, self.key_b):
+                for row in pool_state.DB.list_accounts(channel=name):
+                    state = "active" if row["secret"]["api_key"] == expected_key else "dead"
+                    pool_state.DB.set_status(row["id"], state)
+                response = self.client.post("/v1/chat/completions", headers={"Authorization": "Bearer " + sk},
+                                            json={"model": alias, "messages": [{"role": "user", "content": "hello"}]})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["model"], alias)
+                self.assertEqual(PROBED[-1], {"url": "https://community.example/v1/chat/completions",
+                                              "key": expected_key, "model": "share-model"})
+                self.assertEqual(portal_routes.USER_DB.recent_usage(self.uid, limit=1)[0]["token_source"], "estimate")
+
+    def test_unverified_endpoints_and_name_conflicts_leave_no_pool(self):
+        self._enable()
+        name = "unverified"
+        wrong = self._custom(SHARE_CHANNEL, self.key_a, model="")
+        self.assertEqual(wrong.status_code, 400)
+        self.assertEqual(self._custom("share-model", self.key_a).status_code, 400)
+        self.assertEqual(self._custom(name, self.key_a, endpoint="http://community.example/v1").status_code, 400)
+        self.assertEqual(PROBED, [])
+        with mock.patch.object(OpenAICompatAdapter, "_post", return_value=_Json({"error": self.key_a})):
+            rejected = self._custom(name, self.key_a)
+        self.assertEqual(rejected.status_code, 400)
+        self.assertNotIn(self.key_a, rejected.text)
+        self.assertIsNone(portal_routes.USER_DB.get_channel(name))
+        self.assertEqual(pool_state.DB.count_accounts(channel=name), 0)
+
+    def test_shared_endpoint_cannot_be_replaced_or_omitted(self):
+        self._enable()
+        name = "fixed-endpoint"
+        self.addCleanup(self._clean_custom, name)
+        self.assertEqual(self._custom(name, self.key_a).status_code, 200)
+        PROBED.clear()
+        for endpoint in ("", "https://different.example/v1"):
+            self.assertEqual(self._custom(name, self.key_b, endpoint=endpoint).status_code, 400)
+        self.assertEqual(PROBED, [])
+        rows = pool_state.DB.list_accounts(channel=name)
+        self.assertEqual([r["secret"]["api_key"] for r in rows], [self.key_a])
+
+    def test_concurrent_first_keys_create_one_channel(self):
+        self._enable()
+        name = "concurrent-share"
+        self.addCleanup(self._clean_custom, name)
+        barrier = Barrier(2, timeout=5)
+
+        def probe_together(adapter, body, key, timeout):
+            barrier.wait()
+            return fake_post(adapter, body, key, timeout)
+
+        with mock.patch.object(OpenAICompatAdapter, "_post", probe_together), ThreadPoolExecutor(2) as executor:
+            submissions = [executor.submit(self._custom, name, key) for key in (self.key_a, self.key_b)]
+            for submission in submissions:
+                response = submission.result()
+                self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(pool_state.DB.count_accounts(channel=name), 2)
+        self.assertEqual(self._balance(), 0)
 
     # ---- 开关 ----
 
@@ -296,6 +403,48 @@ class ShareKeysTest(unittest.TestCase):
         self.assertEqual(rows[0]["channel"], SHARE_CHANNEL)
         self.assertEqual(rows[0]["shared_by"], self.uid)
         self.assertNotIn(self.key_a, json.dumps(rows))       # 不回明文 key
+
+    def test_shared_plugin_lifecycle_and_legacy_policy(self):
+        db = portal_state.USER_DB
+        self.addCleanup(db.delete_setting, "plugin_shared_key")
+        path = "/api/admin/plugins"
+        def read():
+            return self.client.get(path, headers=self.admin_h).json()["shared"]
+
+        def update(action, **body):
+            return self.client.post(path + "/shared-key", headers=self.admin_h,
+                                    json={"action": action, **body})
+
+        self.assertEqual(self.client.get(path, headers=self.user_h).status_code, 403)
+        self.assertEqual(self.client.post(path + "/shared-key", headers=self.user_h,
+                                          json={"action": "install"}).status_code, 403)
+        self.assertFalse(read()["installed"])
+        self._enable()
+        self.assertTrue(read()["installed"])
+        self.assertEqual(self._submit().status_code, 200)
+        self.assertFalse(update("uninstall").json()["installed"])
+        self.assertEqual(self._submit(self.key_b).status_code, 400)
+        self.assertEqual(self._enable().status_code, 409)
+        self.assertFalse(self.client.get("/api/me", headers=self.user_h).json()["share_enabled"])
+        self.assertEqual(self._balance(), 2)
+        history = self.client.get("/api/admin/share/contributions", headers=self.admin_h).json()
+        self.assertEqual(len(history["contributions"]), 1)
+        rules = update("install").json()["policy"]
+        self.assertFalse(rules["enabled"])
+        self.assertEqual(rules["amount"], 2)
+        self.assertEqual(update("configure", policy=dict(rules, amount=-1)).status_code, 400)
+        self.assertEqual(update("configure", policy=dict(rules, amount=3)).status_code, 200)
+        self.assertEqual(update("enable", policy=rules).status_code, 409)
+        self.assertTrue(update("enable", policy=read()["policy"]).json()["policy"]["enabled"])
+        self.assertTrue(self.client.get("/api/me", headers=self.user_h).json()["share_enabled"])
+        # 验活交错停用时，写锁内再核实插件状态，避免落库或发奖。
+        def turn_off(*args):
+            self.assertEqual(update("disable").status_code, 200)
+            return "share-model"
+        with mock.patch("core.share.probe", side_effect=turn_off):
+            self.assertEqual(self._submit(self.key_b).status_code, 400)
+        self.assertEqual(self._balance(), 2)
+        self.assertEqual(pool_state.DB.count_accounts(channel=SHARE_CHANNEL), 1)
 
     def test_admin_settings_expose_share_rewards(self):
         self._enable(amount=2.5)

@@ -233,6 +233,22 @@ class RehostTest(unittest.TestCase):
         self.assertNotIn("url", d)
         self.assertEqual(base64.b64decode(d["b64_json"]), b"\x89PNG-bytes")
 
+    def test_media_owner_zero_retention_and_inline(self):
+        from core import media_cache, privacy
+        user = _DB.get_user(_UID)
+        with mock.patch.object(config, "MEDIA_DIR", os.path.join(_TMP, "owned")), \
+                mock.patch.object(media_cache, "fetch_bytes", return_value=(b"stub", "png")) as fetch:
+            url = self._gen().json()["data"][0]["url"]
+            self.assertIn("/media/gen/g7_", url)
+            self.assertEqual(privacy.summary(_DB, user)["media_count"], 1)
+            privacy.set_zero(_DB, user, True)
+            self.addCleanup(privacy.set_zero, _DB, user, False)
+            self.assertEqual(self._gen().json()["data"][0]["url"], "https://cdn.example/cat.png")
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(self._gen(response_format="b64_json").json()["data"][0]["b64_json"], "c3R1Yg==")
+            self.assertEqual(privacy.summary(_DB, user)["media_count"], 1)
+            self.assertEqual(os.listdir(os.path.join(_TMP, "owned")), [url.split("/")[-1]])
+
     def test_fetch_failure_falls_back_to_original_url(self):
         from core import media_cache
         with mock.patch.object(media_cache, "fetch_and_store",

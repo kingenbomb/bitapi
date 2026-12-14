@@ -45,12 +45,14 @@ def verify_password(password, stored):
 
 # ---- JWT ----
 
-def issue_token(user_id, role="user", ttl=None, scope=None):
+def issue_token(user_id, role="user", ttl=None, scope=None, *, sid=None):
     """会话 token。scope 非空时是一张受限票(如 TOTP 第二步的 5 分钟票),
     decode_session_token 会拒绝它 —— 票不是会话,不能拿去调 /api/me。"""
     ttl = ttl if ttl is not None else config.JWT_TTL
     now = int(time.time())
     payload = {"sub": str(user_id), "role": role, "iat": now, "exp": now + ttl}
+    if sid:
+        payload["sid"] = sid
     if scope:
         payload["scope"] = scope
     return jwt.encode(payload, config.JWT_SECRET, algorithm="HS256")

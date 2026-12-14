@@ -114,6 +114,8 @@ def _authorize(request: Request):
             status_code=401,
             detail="Unauthorized: pass your site key as `Authorization: Bearer <key>` or `?key=<key>`")
     user, _group = resolved
+    if user.get("_team"):
+        raise HTTPException(status_code=403, detail="团队密钥仅授权模型调用")
     return user, user.get("_api_key")
 
 

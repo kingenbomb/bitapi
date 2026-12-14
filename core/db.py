@@ -11,6 +11,8 @@ import sqlite3
 import threading
 import time
 
+from core.gateway_writes import writer_for
+
 # 账号状态
 ST_ACTIVE = "active"        # 可用
 ST_COOLDOWN = "cooldown"    # 临时冷却(权限/上游/限流,稍后自动恢复)
@@ -74,6 +76,7 @@ class ThreadConns:
 
     def __init__(self, path, pragmas=()):
         self.path = path
+        self._writer = writer_for(path)
         self._pragmas = tuple(pragmas)
         self._local = threading.local()
         self._live = {}                 # Thread -> Connection
@@ -98,6 +101,12 @@ class ThreadConns:
                 except Exception:
                     pass        # 关不掉就丢掉引用,不能让清扫本身把调用打断
         return conn
+
+    def gateway_write(self, action, *args):
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and conn.in_transaction:
+            raise RuntimeError("gateway write requires its own transaction")
+        return self._writer.execute(self, action, *args)
 
     def close_current(self):
         """关掉本线程的连接并忘掉它,下次 get() 重开。
@@ -143,9 +152,16 @@ class DB:
                 if name not in existing:
                     c.execute(f"ALTER TABLE accounts ADD COLUMN {name} {ddl}")
             c.executescript("""
+                CREATE INDEX IF NOT EXISTS idx_dispatch_order ON accounts(
+                    channel,status,priority,(balance IS NULL),balance DESC,last_check);
                 CREATE TABLE IF NOT EXISTS pool_proxies (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
                     url TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS pool_proxy_info (
+                    proxy_id INTEGER PRIMARY KEY, region TEXT, exit_ip TEXT, expires_at INTEGER,
+                    created_at INTEGER, checked_at INTEGER, latency_ms INTEGER, http_status INTEGER,
+                    ok INTEGER, message TEXT
                 );
                 CREATE TABLE IF NOT EXISTS pool_test_plans (
                     account_id INTEGER PRIMARY KEY, model TEXT NOT NULL,
@@ -198,13 +214,15 @@ class DB:
                  status, now, now))
             return cur.lastrowid
 
-    def insert_account(self, channel, identity, secret, meta, status=ST_UNCHECKED):
+    def insert_account(self, channel, identity, secret, meta, status=ST_UNCHECKED, *, transaction=None):
         """Create only; a concurrent create must never overwrite credentials."""
         now = int(time.time())
+        sql = "INSERT INTO accounts(channel,identity,secret,meta,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)"
+        args = (channel, identity, json.dumps(secret), json.dumps(meta), status, now, now)
+        if transaction is not None:
+            return transaction.execute(sql, args).lastrowid
         with self._conn() as c:
-            return c.execute(
-                "INSERT INTO accounts(channel,identity,secret,meta,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                (channel, identity, json.dumps(secret), json.dumps(meta), status, now, now)).lastrowid
+            return c.execute(sql, args).lastrowid
 
     def upsert_accounts_bulk(self, channel, items):
         """批量 upsert(一个事务)。items=[(identity, secret, meta, status, token_exp)]。
@@ -294,8 +312,8 @@ class DB:
             cols.append(f"{k}=?")
             vals.append(v)
         vals.append(acct_id)
-        with self._conn() as c:
-            c.execute(f"UPDATE accounts SET {','.join(cols)} WHERE id=?", vals)
+        sql = f"UPDATE accounts SET {','.join(cols)} WHERE id=?"
+        self._conns.gateway_write(lambda c: c.execute(sql, vals).rowcount)
 
     def set_status(self, acct_id, status):
         self.update_account(acct_id, status=status, last_check=int(time.time()))
@@ -417,7 +435,12 @@ class DB:
             return out
 
     def pick_active(self, channel, prefer=None, group_id=None, exclude=None, preferred_id=None, web_image=False):
-        """取一个可用账号(active,按余额降序),供轮换取号。
+        rows = self.active_candidates(channel, prefer, group_id, exclude, preferred_id, web_image, limit=1)
+        return rows[0] if rows else None
+
+    def active_candidates(self, channel, prefer=None, group_id=None, exclude=None, preferred_id=None,
+                          web_image=False, *, limit=16):
+        """取一小批候选。号池会再验证每个账号的实时负载和额度。
 
         prefer: 可选的 SQL **布尔表达式**。adapter 用它把「更该先用」的号排到最前
         —— 例如会员期内的号不消耗额度(余额恒 0),必须先吃流量,否则会被
@@ -433,26 +456,36 @@ class DB:
         if group_id is not None:
             where += " AND (json_array_length(group_ids)=0 OR ? IN (SELECT value FROM json_each(group_ids)))"
             args.append(group_id)
-        if exclude:
+        if exclude and len(exclude) > 16:
+            where += " AND id NOT IN (SELECT value FROM json_each(?))"
+            args.append(json.dumps(list(exclude)))
+        elif exclude:
             where += " AND id NOT IN (" + ",".join("?" for _ in exclude) + ")"
             args.extend(exclude)
-        with self._conn() as c:
-            r = c.execute(
+        if preferred_id:
+            args.append(int(preferred_id))
+        args.append(limit)
+        rows = self._conn().execute(
                 "SELECT * FROM accounts WHERE channel=? AND " + status_filter + " "
                 # 管理台显式停用的号（meta.admin_paused）不参与取号：
                 # 只靠 status 翻不动它，因为巡检器会把"能用"的号放回 active。
                 "AND COALESCE(json_extract(meta,'$.admin_paused'),0)=0 "
                 "AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?) "
                 "AND temp_until<=? " + ("" if web_image else "AND upstream_until<=strftime('%s','now') ") + where +
-                " ORDER BY " + ("CASE WHEN id=" + str(int(preferred_id)) + " THEN 0 ELSE 1 END," if preferred_id else "") + "priority ASC, " + order +
-                "(balance IS NULL) ASC, balance DESC, last_check ASC LIMIT 1",
-                args).fetchone()
-            return self._row(r)
+                " ORDER BY " + ("CASE WHEN id=? THEN 0 ELSE 1 END," if preferred_id else "") + "priority ASC, " + order +
+                "(balance IS NULL) ASC, balance DESC, last_check ASC, id ASC LIMIT ?",
+                args).fetchall()
+        return [self._row(row) for row in rows]
 
     def get_pool_proxy(self, proxy_id):
         with self._conn() as c:
-            r = c.execute("SELECT * FROM pool_proxies WHERE id=?", (proxy_id,)).fetchone()
-            return dict(r) if r else None
+            r = c.execute("""SELECT p.*, i.expires_at FROM pool_proxies p
+                LEFT JOIN pool_proxy_info i ON i.proxy_id=p.id WHERE p.id=?""", (proxy_id,)).fetchone()
+            if not r:
+                return None
+            if r["expires_at"] and r["expires_at"] <= time.time():
+                return dict(r, enabled=0)
+            return dict(r)
 
     def stats(self, channel=None):
         """各渠道统计:总数/各状态数/余额合计。"""

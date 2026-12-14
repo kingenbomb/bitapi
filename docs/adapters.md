@@ -1,6 +1,8 @@
 # 如何加一个渠道（adapter）
 
-一个 adapter 把某个上游包装成 bit-api 认识的样子。两条路：
+一个 adapter 把某个上游包装成 bit-api 认识的样子。
+
+- **Anthropic Messages 反代**。在[插件商城](plugins.md)安装并启用，选择「新建反代渠道」，拉取或填写型号，导入 Key 并测试。新渠道先下线保存，配好价格后手动上线。停用插件时保留每个渠道各自的上线设置。
 
 - **OpenAI 兼容的上游（八成情况）**：不写代码。管理台「渠道」页点「新建 OpenAI 兼容渠道」，填 base_url、模型清单、模型映射（可选）、额外请求头（可选），存库即注册；再「导入 key」「测试」，最后去「模型定价」配价。见下一节。
 - **别的形状（逆向、非 OpenAI 协议、图片视频）**：写一个 adapter 文件、`register_adapter()`、在 `server.py` 里 import 一行。**不需要改核心代码**。
@@ -29,6 +31,16 @@ OpenAI 兼容 Key 池也支持在同一渠道上混合发布对话模型及 `gpt
 
 实现入口：`routers/admin_pool.py`，规则及操作在 `core/account_management.py`，请求归属/并发/RPM 在 `core/account_runtime.py`，备份互导在 `core/account_transfer.py`，GPT 授权在 `core/gpt_oauth.py`，GPT 资料与窗口映射在 `core/gpt_profile.py`。数据库字段由 `core/db.py`、`core/user_db.py` 启动迁移，保留已有账号、凭据和日志。需要重启服务才能启用新版后端。
 
+## 从型号管理渠道
+
+「模型管理」以 API 调用名为准。同一个型号可以由多个渠道提供，修改展示名、介绍、推荐与顺序不会更改调用名或旧账单。既可以先建立下架的型号，再从「接入渠道」绑定，也可以直接创建渠道并自动收录其对外型号。为已有渠道新增绑定会把对外型号填入清单，保存前须核对上游映射。
+
+- `GET /api/admin/models?group_id=…` 以所选分组检查上架、白名单、渠道与定价。未指定分组时使用默认组。展示状态不保证即时库存或请求成功。
+- `PUT /api/admin/models` 提交完整模型配置与 `revision`，自动收录或新建型号用 0。旧版本写入返回 409，刷新后重试。`disabled_channels` 暂停该型号在指定渠道的路由，其他型号不受影响。可用 `GET /api/admin/catalog/history?kind=model&target=…` 查询变更。
+- `PATCH /api/admin/channels/{name}/switch` 接收 `{"disabled":true}` 或 `{"disabled":false}`。全渠道下线保留账号、定价与单型号开关。`GET /api/admin/channels` 的 `last_route` 列出失去最后一条已启用路由的型号，`paused_models` 包含已下架或逐渠道暂停的型号。
+- 下架后可指定已绑定的上架型号作为替代建议。携带原型号打开在线体验时，用户须自行选择可用的新型号。旧 ID 不会自动指向新型号。前台仍按分组和密钥限制筛选，管理接口需要管理员会话。
+- GPT 空号池下，控制台保留预置型号供配置。客户端 `/v1/models` 的 GPT 清单只返回账号发现的型号。服务状态页的固定健康探针独立于可售清单，遵守上架和分组限制。
+
 ## 数据渠道（管理台建的 OpenAI 兼容上游）
 
 实现是 `adapters/openai_compat.py` 的 `OpenAICompatAdapter`，`core/channels.py` 把 `channels` 表里每一行实例化并注册；代码渠道也只是它的子类（填了上游地址与默认模型）。向量渠道不声明 `CAP_CHAT`，只走 `/v1/embeddings`，模型名用上游短名。渠道形状：
@@ -42,7 +54,27 @@ OpenAI 兼容 Key 池也支持在同一渠道上混合发布对话模型及 `gpt
 
 校验（`core/channels.validate`）：渠道名 `[a-z0-9_-]{2,32}` 且不能撞代码渠道；模型名可以与别的渠道重名（见下一节的路由），但不能撞任何渠道名（渠道名本身也可作为 model 路由）；`Authorization` / `Content-Type` 不能出现在额外请求头里。渠道名建后不可改：号池挂在名字上。删渠道连号池一起删；临时停用请用「下线」。
 
+## 同步媒体渠道
+
+在「渠道与资源 → 新建兼容渠道 → 上游接口」选择类型。基础地址包括版本前缀，接口路径由类型决定。先配置模型、映射和凭据，再给型号配置价格并核实分组权限。共享 Key 渠道保留原有对话协议。
+
+| 类型 | 追加到基础地址的路径 | 接收结果 |
+| --- | --- | --- |
+| `image` | `/images/generations` | JSON 中的 `data` 数组，每项提供 `url` 或 `b64_json`。支持上游返回真实 usage。 |
+| `video` | `/videos/generations` | 同样的同步 JSON 形状。仅返回任务 ID 的异步上游需要独立适配。 |
+| `speech` | `/audio/speech` | 非空 `audio/*` 响应。请求中的 `input` 是合成文本，`voice` 指定音色。 |
+
+视频的 `video_specs` 接收形如 `["1280x720@5","1920x1080@10"]` 的组合，每个组合在该渠道全部视频模型上生效。体验页选择组合后分别传入 `size` 和整数 `seconds`。留空沿用上游默认。视频、语音配置 `per_request` 或显式 `free`。图片未提供 token 用量时建议按份计价，按成功返回的图片或视频数量结算，语音每次一份。
+
+登录后 `GET /api/media/models` 获取允许使用的型号和价格。`POST /api/playground/media` 接收 `kind`、`model`、`prompt`，以及可选的 `n`、`size`、`video_spec` 或 `voice`。与正式接口共用分组准入、并发、报价及用量结算。返回的 `request_id` 可在使用记录检索。浏览器只保留当前页的结果，离开前请保存文件。同步渠道提交后超时不会自动换号重发，请先核对上游任务及调用记录。媒体专用渠道跳过自动生成巡检。
+
 ## 一模型多渠道：优先级、权重、失败换渠道
+
+渠道注册、上下线、权重和模型发布规则由 `core/adapter.py` 维护。`core/routing.py` 复用已编译的模型候选和优先级分组，账号发现导致型号变化时重新编译。每次调用单独抽签，执行前仍由转发层检查请求能力。确定性的目录归属仅用于展示。
+
+普通号池先取首个候选，遇到满载或不匹配时再分批检查。启用并发或 RPM 限额的账号在选中到派发之间临时占位，只有实际派发才计入 RPM。GPT 父子账号共用并发名额，排队唤醒后的数据库复查在调度锁外完成。
+
+`core/stream_forwarding.py` 负责流式交接和断连排空。每条流的回调缓冲上限为 64 条，写满时等待消费。直接转发 SSE 时只合并已到达的事件，协议转换仍逐事件读取。客户端应按 SSE 事件边界解析，一次 HTTP 读取可以包含多条事件。同步取帧与常规接口分开限制线程并发，慢上游仍会占用本次用户和账号名额。
 
 同一个模型名可以挂在多个渠道上（代码的、数据的都算）。`core/adapter.model_routes(model)` 给出一次请求该依次尝试的渠道序列：
 

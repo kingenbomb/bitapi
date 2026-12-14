@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote, urlsplit
 from core import account_runtime, adapter as adapters, pool_state, portal_state
 from core import db as dbmod
 from core.pool import apply_refresh
+from core.user_db import USAGE_SNAPSHOT_SQL
 
 STATUS_LABELS = {"active": "可用", "cooldown": "冷却", "exhausted": "耗尽",
                  "dead": "失效", "unchecked": "待检"}
@@ -38,8 +39,8 @@ AVAILABLE_SQL = ("status='active' AND " + PAUSED_SQL + "=0 AND temp_until<=strft
                  "AND (json_extract(meta,'$.parent_account_id') IS NULL OR EXISTS (SELECT 1 FROM accounts p WHERE p.id=json_extract(accounts.meta,'$.parent_account_id') AND p.channel='gpt' AND p.status='active' AND COALESCE(json_extract(p.meta,'$.admin_paused'),0)=0 AND p.temp_until<=strftime('%s','now') AND (p.auto_pause_on_expired=0 OR p.account_expires_at=0 OR p.account_expires_at>strftime('%s','now'))))")
 ZERO = {"requests": 0, "tokens": 0, "cost": 0.0, "user_cost": 0.0, "standard_cost": 0.0,
         "costed": 0}
-TOKEN_SQL = ("input_tokens+output_tokens+COALESCE(json_extract(pricing_snapshot,'$.cache_read_tokens'),0)"
-             "+COALESCE(json_extract(pricing_snapshot,'$.cache_write_tokens'),0)")
+TOKEN_SQL = (f"input_tokens+output_tokens+COALESCE(json_extract({USAGE_SNAPSHOT_SQL},'$.cache_read_tokens'),0)"
+             f"+COALESCE(json_extract({USAGE_SNAPSHOT_SQL},'$.cache_write_tokens'),0)")
 # costed = 有上游账号归属、因而算得出成本的行数。billing 只在 upstream_account_id 非空时
 # 写 account_cost(否则 NULL),所以 SUM(account_cost) 只覆盖这部分。前端靠它区分
 # 「真的零成本」和「压根没记成本」—— 后者直接显示 $0 会让人误判这条路不要钱。
@@ -668,6 +669,8 @@ def scan_account_models(aid):
 
 def test_model(row, model=None):
     adapter = adapter_of(row)
+    if not getattr(adapter, "plugin_enabled", True):
+        raise ValueError("请先在插件商城启用该渠道的反代插件")
     models = list(getattr(adapter, "models", []))
     if not adapter.has(adapters.CAP_CHAT):
         raise ValueError("该渠道不支持对话测试")
@@ -796,14 +799,15 @@ def operate(row, action, changes=None, model=None):
 
 
 def quota_exceeded(row):
+    from core.usage_reports import window_sums
     now = int(time.time())
-    for key, since in (("quota_limit", 0), ("quota_daily_limit", today_start()),
-                       ("quota_weekly_limit", now - 7 * 86400), ("window_cost_limit", now - 5 * 3600)):
-        if row.get(key):
-            usage = usage_map([row["id"]], since, after_id=row.get("quota_reset_log_id") or 0)
-            if usage.get(row["id"], ZERO)["cost"] >= row[key]:
-                return True
-    return False
+    windows = (("quota_limit", 0), ("quota_daily_limit", today_start()),
+               ("quota_weekly_limit", now - 7 * 86400), ("window_cost_limit", now - 5 * 3600))
+    limits = [(since, row[key]) for key, since in windows if row.get(key)]
+    costs = window_sums(portal_state.USER_DB._conn(), [start for start, _ in limits],
+                        "account_cost", "upstream_account_id=? AND id>?",
+                        (row["id"], row.get("quota_reset_log_id") or 0))
+    return any(cost >= limit for cost, (_, limit) in zip(costs, limits))
 
 
 async def scheduled_tests_loop():

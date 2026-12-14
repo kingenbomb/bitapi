@@ -19,6 +19,7 @@ import sqlite3
 import time
 
 import config
+from core import site_settings as S
 
 PREFIX = "bitapi-"
 SUFFIX = ".db"
@@ -42,13 +43,13 @@ def run_if_due(now=None):
     「到期」看备份目录里最新一份的年龄,不是进程启动以来的计时 ——
     服务重启不会把周期归零,停了几天再起来第一跳就补上。"""
     dest = resolve_dir()
-    if not due(dest, config.BACKUP_INTERVAL, now=now):
+    if not due(dest, int(S.number("backup_interval")), now=now):
         return None
-    return backup_once(config.DB_PATH, dest, keep=config.BACKUP_KEEP, now=now)
+    return backup_once(config.DB_PATH, dest, keep=int(S.number("backup_keep")), now=now)
 
 
 def current_status():
-    return status(resolve_dir(), config.BACKUP_INTERVAL, config.BACKUP_KEEP)
+    return status(resolve_dir(), int(S.number("backup_interval")), int(S.number("backup_keep")))
 
 
 def list_backups(dest_dir):

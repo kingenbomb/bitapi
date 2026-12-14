@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-模型状态巡检 —— 每小时把在营渠道的模型各实测一遍,追加式落 model_status 历史。
+模型监测按后台配置的周期和范围运行，追加写入 model_status。
 
 口径(与网关/管理台测试同一套,不另发明):
   - 对话模型:优先流式探测拿 TTFT(首字延迟);流式失败原地回退非流式 —— 能答
@@ -36,17 +36,25 @@ from core.account_runtime import network
 OK, FAIL, SKIP = 1, 0, -1
 # 状态条颜色档(grade):1=绿 0=红 2=黄;None=没测(灰)
 BAR_GREEN, BAR_RED, BAR_YELLOW = 1, 0, 2
-RETENTION = 7 * 86400
+RETENTION = 90 * 86400
+RECENT = 7 * 86400
 _CONCURRENCY = 4
 
 
-def monitored_models(adapter):
+def monitored_models(adapter, selected=None):
     # One GPT account shares its capacity across model names; use Terra as the
     # requested monitoring target instead of probing every callable GPT model.
-    if adapter.name == "gpt":
-        return ["gpt-6.1-terra"]
+    if getattr(adapter, "kind", "") in ("speech", "video", "image", "generation"):
+        return []
+    defaults = ["gpt-6.1-terra"] if adapter.name == "gpt" else adapter.models
     from core.openai_images import supports
-    return [model for model in adapter.models if not supports(adapter, model)]
+    if selected is None:
+        return [model for model in defaults if not supports(adapter, model)]
+    names = set(selected).intersection(set(adapter.models) | set(defaults))
+    predictions = getattr(adapter, "prediction_models", None) or ()
+    return sorted(name for name in names if name not in predictions and not supports(adapter, name)
+                  and (hasattr(adapter, "embeddings") or getattr(adapter, "proxy", False)
+                       or adapter.supports_chat(name)))
 
 # 给普通用户看的失败原因:抹掉凭证与上游地址,只留可读短句
 _SENSITIVE = (
@@ -80,16 +88,55 @@ def public_error(text, limit=90):
 PROMPT = "Reply with the single word: pong"
 
 
-def _probe_body():
-    return {"max_tokens": 32, "temperature": 0,
-            "messages": [{"role": "user", "content": PROMPT}]}
+SETTINGS_KEY = "plaza_monitor"
+_wakeup = None
+
+
+def settings(db):
+    from core import site_release
+
+    c = db._conn()
+    return {
+        "interval": config.MODEL_STATUS_INTERVAL, "prompt": PROMPT, "max_tokens": 32,
+        "models": None, "days": 90, "visible": True,
+        **site_release.setting(c, SETTINGS_KEY, {}),
+        "enabled": site_release.enabled(c, "probes"),
+        "public": site_release.enabled(c, "public_status"),
+    }
+
+
+def targets(adapters):
+    """明确选型时列出实际可检测的对话与向量模型。默认范围仍按渠道约定。"""
+    from core.adapter import route_enabled
+
+    choices = {}
+    for key, ad in adapters.items():
+        default = set(monitored_models(ad))
+        for model in monitored_models(ad, set(ad.models) | default):
+            if not route_enabled(key, model):
+                continue
+            item = choices.setdefault(model, {"model": model, "channels": [], "default": False})
+            item["channels"].append(key)
+            item["default"] |= model in default
+    return sorted(choices.values(), key=lambda x: x["model"])
+
+
+def notify_change():
+    if _wakeup is not None:
+        _wakeup.set()
+
+
+def _probe_body(options=None):
+    conf = options or {}
+    return {"max_tokens": conf.get("max_tokens", 32), "temperature": 0,
+            "messages": [{"role": "user", "content": conf.get("prompt", PROMPT)}]}
 
 
 def _streamable(ad):
     return bool(getattr(ad, "streaming", False) and hasattr(ad, "stream_chat"))
 
 
-def _chat_call(ad, acct, model, stream):
+def _chat_call(ad, acct, model, stream, options=None):
     """发一次探测对话。返回 (ttft_ms, total_ms);失败抛异常。
 
     ttft = 第一条 SSE 数据事件(任何 token,含 reasoning)距发起的毫秒数 ——
@@ -101,11 +148,11 @@ def _chat_call(ad, acct, model, stream):
             nonlocal ttft
             if ttft is None and line.startswith("data:") and "[DONE]" not in line:
                 ttft = int((time.time() - started) * 1000)
-        ad.stream_chat(acct, model, _probe_body(), on_sse)
+        ad.stream_chat(acct, model, _probe_body(options), on_sse)
         return (ttft if ttft is not None else None,
                 int((time.time() - started) * 1000))
-    reply = ad.chat(acct, _probe_body()["messages"], stream=False, model=model,
-                    body=_probe_body())
+    body = _probe_body(options)
+    reply = ad.chat(acct, body["messages"], stream=False, model=model, body=body)
     raw = (reply or {}).get("raw") if isinstance(reply, dict) else None
     if isinstance(reply, dict) and not raw and not (reply.get("content") or ""):
         # 自产响应的渠道(chat 返回 {content,...})没出字也算失败;
@@ -115,7 +162,7 @@ def _chat_call(ad, acct, model, stream):
     return None, int((time.time() - started) * 1000)
 
 
-def _probe_chat(ad, pool, model, pool_db=None):
+def _probe_chat(ad, pool, model, pool_db=None, options=None):
     """对话探测:流式优先(拿 TTFT),失败原地回退非流式;换号重试一次。
 
     返回 (ok, latency_ms, ttft_ms, error)。"""
@@ -134,7 +181,7 @@ def _probe_chat(ad, pool, model, pool_db=None):
         try:
             with network(pool_db, acct):
                 try:
-                    ttft, _ = _chat_call(ad, acct, model, stream)
+                    ttft, _ = _chat_call(ad, acct, model, stream, options)
                 except Exception as exc:
                     skip_fallback = not stream
                     if ad.name == "gpt":
@@ -144,7 +191,7 @@ def _probe_chat(ad, pool, model, pool_db=None):
                         raise
                     # The fallback is part of the same health check. A healthy
                     # nonstream response must not leave the account in cooldown.
-                    ttft, _ = _chat_call(ad, acct, model, stream=False)
+                    ttft, _ = _chat_call(ad, acct, model, stream=False, options=options)
             if ad.name == "gpt" and pool_db is not None:
                 pool_db.update_account(acct["id"], last_error="")
             return OK, int((time.time() - started) * 1000), ttft, None
@@ -184,7 +231,7 @@ def _probe_embed(ad, pool, model):
     return FAIL, latency, None, error or "unknown"
 
 
-def probe_one(ad, pool, pool_db, model):
+def probe_one(ad, pool, pool_db, model, options=None):
     """测一个模型。返回 (ok, latency_ms, ttft_ms, error) 或 None(不产生记录)。"""
     if model in (getattr(ad, "prediction_models", None) or []):
         return None    # 结构化预测不走对话协议,不实测
@@ -193,9 +240,9 @@ def probe_one(ad, pool, pool_db, model):
         if hasattr(ad, "proxy_chat"):
             started = time.time()
             try:
-                ad.proxy_chat({"model": model, "max_tokens": 32,
-                               "messages": [{"role": "user", "content": PROMPT}]},
-                              stream=False)
+                body = _probe_body(options)
+                ad.proxy_chat({"model": model, "max_tokens": body["max_tokens"],
+                               "messages": body["messages"]}, stream=False)
             except Exception as e:
                 return FAIL, int((time.time() - started) * 1000), None, str(e)[:500]
             return OK, int((time.time() - started) * 1000), None, None
@@ -205,7 +252,7 @@ def probe_one(ad, pool, pool_db, model):
     if ad.has("chat"):
         if not ad.supports_chat(model):
             return None
-        return _probe_chat(ad, pool, model, pool_db)
+        return _probe_chat(ad, pool, model, pool_db, options)
     if hasattr(ad, "embeddings"):
         return _probe_embed(ad, pool, model)
     return None
@@ -215,7 +262,11 @@ def _record(db, ad, model, result):
     """落历史 + 状态翻转时发事件。result=(ok, latency_ms, ttft_ms, error)。"""
     ok, ms, ttft, err = result
     prev = db.get_model_status(ad.name, model)
-    db.add_model_status(ad.name, model, ok, latency_ms=ms, ttft_ms=ttft, error=err)
+    event_id = db.add_model_status(ad.name, model, ok, latency_ms=ms, ttft_ms=ttft, error=err)
+    if event_id:
+        emit("incident.changed", db=db, event_id=event_id)
+        from core import delivery
+        delivery.alert(db,event_id)
     if prev is not None:
         was = int(prev.get("ok") or 0)
         if was == OK and ok != OK:
@@ -229,16 +280,21 @@ async def check_all(db, pool, pool_db, adapters, log=print):
     返回 {ok, fail, skip}。生成类渠道整体跳过。"""
     sem = asyncio.Semaphore(_CONCURRENCY)
     tally = {"ok": 0, "fail": 0, "skip": 0}
+    options = settings(db)
+    if not options["enabled"]:
+        return tally
     targets = []
     for name, ad in sorted(adapters.items()):
         if getattr(ad, "kind", "chat") == "generation":
             continue
-        for model in sorted(monitored_models(ad)):
-            targets.append((ad, model))
+        from core.adapter import route_enabled
+        for model in sorted(monitored_models(ad, options["models"])):
+            if route_enabled(name, model):
+                targets.append((ad, model))
 
     async def guarded(ad, model):
         async with sem:
-            result = await asyncio.to_thread(probe_one, ad, pool, pool_db, model)
+            result = await asyncio.to_thread(probe_one, ad, pool, pool_db, model, options)
             if result is None:
                 return
             await asyncio.to_thread(_record, db, ad, model, result)
@@ -331,7 +387,71 @@ def day_bars(rows, days=7, now=None, worst=True):
     return out
 
 
-def user_status_map(adapters, stored, hist_by_key, days=7, now=None, with_channels=False):
+def market_status(db, adapters, options, now):
+    """同一轮探测的聚合结果在目录请求间复用，按分钟或新数据刷新。"""
+    from core.adapter import route_enabled
+
+    selected = options["models"]
+    pairs = frozenset((channel, name) for channel, ad in adapters.items()
+                      for name in monitored_models(ad, selected) if route_enabled(channel, name))
+    with db._conn() as c:
+        revision = c.execute("SELECT MAX(id) FROM model_status").fetchone()[0]
+    stamp = (int(now // 60), revision, pairs, options["days"], config.MODEL_STATUS_SLOW_MS)
+    cached = getattr(db, "_market_status", None)
+    if cached and cached[0] == stamp:
+        return cached[1], cached[2]
+    stored = {(r["channel"], r["model"]): r for r in db.latest_model_status()}
+    history = {}
+    for row in db.history_model_status(now - RECENT):
+        history.setdefault((row["channel"], row["model"]), []).append(row)
+    result = user_status_map(adapters, stored, history, now=now, selected=selected)
+    daily = availability(db, pairs, revision, options["days"], now)
+    today = time.strftime("%Y-%m-%d", time.gmtime(now + 28800))
+    for name, item in result.items():
+        item.update(daily.get(name, {}), days=options["days"], through=today)
+    db._market_status = stamp, stored, result
+    return stored, result
+
+
+def availability(db, pairs, revision, days, now):
+    """按北京时间分钟合并同名渠道，任何一个可用则该样本可用。仅传有样本的日期。"""
+    day = int(now + 28800) // 86400
+    since = (day - days + 1) * 86400 - 28800
+    stamp = (since, pairs, config.MODEL_STATUS_SLOW_MS, revision)
+    previous = getattr(db, "_market_uptime", None)
+    if previous and previous[0] == stamp:
+        return previous[1]
+    # 同一分钟的记录按时间顺序一次归并，避免在内存里展开整个保留期的探测请求。
+    grouped = {}
+    with db._conn() as c:
+        for row in c.execute("""SELECT channel,model,checked_at,ok,ttft_ms,latency_ms
+                              FROM model_status WHERE checked_at >= ? ORDER BY checked_at""", (since,)):
+            if (row["channel"], row["model"]) not in pairs:
+                continue
+            minute = int(row["checked_at"]) // 60
+            date = (minute + 480) // 1440
+            grade = grade_of(row["ok"], row["ttft_ms"], row["latency_ms"])
+            # 0 故障，1 慢，2 正常。相同样本的新结果若更好，只替换原计数。
+            rank = {BAR_GREEN: 2, BAR_YELLOW: 1, BAR_RED: 0}[grade]
+            bucket = grouped.setdefault(row["model"], {}).setdefault(date, [0, 0, 0, -1, -1])
+            if bucket[3] == minute:
+                if rank <= bucket[4]:
+                    continue
+                bucket[bucket[4]] -= 1
+            bucket[rank] += 1
+            bucket[3], bucket[4] = minute, rank
+    result = {}
+    for model, records in grouped.items():
+        samples = sum(f + s + ok for f, s, ok, *_ in records.values())
+        failures = sum(v[0] for v in records.values())
+        result[model] = {"availability": round(100 * (samples - failures) / samples, 2),
+                         "daily": {time.strftime("%Y-%m-%d", time.gmtime(d * 86400)): counts[:3]
+                                   for d, counts in records.items()}}
+    db._market_uptime = stamp, result
+    return result
+
+
+def user_status_map(adapters, stored, hist_by_key, days=7, now=None, with_channels=False, selected=None):
     """用户视角的模型状态总表,给控制台状态页与模型广场共用。
 
     返回 {model: {ok, latency_ms, ttft_ms, checked_at, heartbeats}}:
@@ -343,13 +463,16 @@ def user_status_map(adapters, stored, hist_by_key, days=7, now=None, with_channe
     error 是**洗过**的失败原因(public_error 抹掉 key/token/URL/内网地址),
     只在该模型整体失败时有值,给状态页的「失败原因」列用。
     生成类(图/视频)不巡检,不在结果里。"""
+    from core.adapter import route_enabled
     per = {}
     serving = {}
     kinds = {}
     for name, ad in sorted(adapters.items()):
         if getattr(ad, "kind", "chat") == "generation":
             continue
-        for model in monitored_models(ad):
+        for model in monitored_models(ad, selected):
+            if not route_enabled(name, model):
+                continue
             serving.setdefault(model, []).append((name, model))
             kinds.setdefault(model, set()).add(getattr(ad, "kind", "chat"))
             r = stored.get((name, model))
@@ -464,13 +587,28 @@ async def run_checked(db, pool, pool_db, adapters_fn, log=print):
 
 
 async def loop(db, pool, pool_db, adapters_fn, interval, log=print, first_delay=90):
-    """后台常驻:启动先等 first_delay(避开冷启动争抢),之后每 interval 秒一轮。"""
-    await asyncio.sleep(first_delay)
-    while True:
-        try:
-            ran = await run_checked(db, pool, pool_db, adapters_fn, log=log)
-            if not ran:
-                log("[model-status] 上一轮(手动触发)仍在跑,本轮跳过")
-        except Exception as e:
-            log(f"[model-status] error: {e}")
-        await asyncio.sleep(interval)
+    """仅单 worker。设置变更唤醒定时器并重新计算下次时间，不在保存时发请求。"""
+    global _wakeup
+    wakeup = _wakeup = asyncio.Event()
+    delay = first_delay
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=delay)
+                wakeup.clear()
+                delay = settings(db)["interval"]
+                continue
+            except asyncio.TimeoutError:
+                pass
+            try:
+                current = settings(db)
+                delay = current["interval"]
+                if current["enabled"]:
+                    ran = await run_checked(db, pool, pool_db, adapters_fn, log=log)
+                    if not ran:
+                        log("[model-status] 已有检测任务，本轮跳过")
+            except Exception as e:
+                delay = interval
+                log(f"[model-status] error: {e}")
+    finally:
+        _wakeup = None

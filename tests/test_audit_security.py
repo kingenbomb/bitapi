@@ -15,7 +15,7 @@ from starlette.requests import Request
 
 import config
 import server
-from core import auth, credit, media_cache, pool_state, portal_state, preflight, scrub, throttle
+from core import auth, credit, media_cache, pool_state, portal_state, preflight, public_http, scrub, throttle
 from core.billing import Billing
 from core.clock import day_start
 from core.db import DB
@@ -264,16 +264,16 @@ def test_media_rejects_nonpublic_dns_and_non_http_schemes():
         info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 80))]
         with mock.patch.object(socket, "getaddrinfo", return_value=info), mock.patch.object(socket, "create_connection") as connect:
             with pytest.raises(ValueError):
-                media_cache._public_socket("upstream.test", 80, 1)
+                public_http._public_socket("upstream.test", 80, 1)
             connect.assert_not_called()
     with pytest.raises(ValueError, match="redirect"):
-        media_cache._NoRedirect().redirect_request(None, None, 302, "", {}, "http://127.0.0.1/")
+        public_http._NoRedirect().redirect_request(None, None, 302, "", {}, "http://127.0.0.1/")
 
 
 def test_media_dns_pins_checked_address():
     info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
     with mock.patch.object(socket, "getaddrinfo", return_value=info), mock.patch.object(socket, "create_connection") as connect:
-        media_cache._public_socket("upstream.test", 443, 1)
+        public_http._public_socket("upstream.test", 443, 1)
     connect.assert_called_once_with(("8.8.8.8", 443), 1)
 
 
@@ -378,3 +378,229 @@ def test_successful_settlement_writes_charge_and_log_together(tmp_path):
     assert again == log_id
     assert db.get_user(uid)["balance"] == pytest.approx(person["balance"] - charged)
     assert len(db.recent_usage(uid, limit=20)) == 1
+
+
+def test_staff_revocation_and_review_bind_target_and_actor(env):
+    c = env.client
+    target = env.db.create_user("zero@example.com", "unused", "AU030", group_id=env.gid)
+    path = f"/api/ops/staff/{env.uid}"
+
+    def grant(rev, profiles):
+        return c.put(path, headers=env.admin, json={"revision": rev, "reason": "轮班",
+                     "profiles": profiles, "denied": ["traces"]})
+
+    assert c.get("/api/ops/customers", headers=env.headers).status_code == 403
+    assert grant(0, ["support"]).status_code == 200
+    assert grant(0, []).status_code == 409
+    def roster(q):
+        return c.get("/api/ops/staff", headers=env.admin,
+                     params={"team_only": True, "q": q}).json()
+    assert roster("zero")["total"] == 0
+    assert env.uid in {r["id"] for r in roster("")["items"]}
+    assert c.get("/api/ops/staff?q=zero", headers=env.admin).json()["total"] == 1
+    for route in ("/api/ops/finance", "/api/ops/traces", "/api/admin/users", "/api/ops/staff"):
+        assert c.get(route, headers=env.headers).status_code == 403
+    assert c.post(f"/api/admin/users/{target}/balance", headers=env.headers, json={"amount": 1}).status_code == 403
+
+    def apply(headers):
+        page = c.get("/api/ops/customers?q=zero", headers=headers).json()
+        row, = page["items"]
+        assert page["total"] == 1 and row["keys"] == [] and row["eligible"]
+        return c.post("/api/ops/requests", headers=headers, json={"target_id": target, "version": row["version"],
+                      "note": "客户请求首把密钥", "action": "issue_key"}).json()["id"]
+
+    def approve(ident):
+        return c.post(f"/api/ops/requests/{ident}/decision", headers=env.admin,
+                      json={"approve": True, "note": "复核受理"})
+
+    assert approve(apply(env.admin)).status_code == 403
+    old = apply(env.headers)
+    assert grant(1, []).status_code == 200
+    assert env.uid not in {r["id"] for r in roster("")["items"]}
+    assert c.get("/api/ops/customers", headers=env.headers).status_code == 403
+    assert grant(2, ["support"]).status_code == 200
+    assert approve(old).status_code == 409
+    ident = apply(env.headers)
+    assert approve(ident).status_code == 200
+    assert approve(ident).status_code == 409
+    page = c.get("/api/ops/customers?q=zero", headers=env.headers)
+    assert len(page.json()["items"][0]["keys"]) == 1 and "sk-" not in page.text
+    assert env.db.get_user(target)["balance"] == 0
+
+
+def test_software_incident_dedup_recovery_publish_and_mask(env, monkeypatch):
+    from core import adapter
+    ad = SimpleNamespace(name="private-channel", models=["public-test"])
+    monkeypatch.setattr(adapter, "enabled_adapters", lambda: {ad.name: ad})
+    env.db.upsert_pricing("public-test", billing_mode="free")
+    url = "/api/ops/incidents"
+
+    def current():
+        page = env.client.get(url+"?view=all", headers=env.admin).json()
+        assert page["total"] == 1
+        return page["items"][0]
+
+    def act(row, action, **fields):
+        return env.client.post(url+f"/{row['id']}", headers=env.admin,
+                               json={"action": action, "revision": row["revision"], **fields})
+
+    env.db.add_model_status(ad.name, ad.models[0], 1, config.MODEL_STATUS_SLOW_MS+500)
+    slow = current()
+    assert slow["signal"] == "slow"
+    for _ in range(2):
+        env.db.add_model_status(ad.name, ad.models[0], 0, error="Bearer sk-private-token")
+    row = current()
+    assert row["occurrences"] == 3 and len(row["timeline"]) == 2
+    assert act(slow, "publish", expected="degraded").status_code == 409
+    assert act(row, "ack").status_code == 200
+    assert act(current(), "resolve", note="未恢复").status_code == 409
+    assert act(current(), "publish", expected="disruption").status_code == 200
+    page = env.client.get("/api/status")
+    assert "disruption" in page.text and "private" not in page.text
+    env.db.add_model_status(ad.name, ad.models[0], 1, 50)
+    assert current()["state"] == "verifying"
+    assert act(current(), "resolve").status_code == 409
+    assert act(current(), "resolve", note="已从用户端实测").status_code == 200
+    assert act(current(), "publish", expected="restored").status_code == 200
+    assert "restored" in env.client.get("/api/status").text
+    for route in ("services", "finance", "traces", "proxies"):
+        assert env.client.get("/api/ops/"+route, headers=env.admin).status_code == 200
+
+
+def test_tracked_sessions_isolated_and_terms_version_checked(env, monkeypatch):
+    from tests.registration_fixture import verified_registration_body
+    monkeypatch.setattr(config, "REQUIRE_INVITE", False)
+    throttle.reset_all()
+    c = env.client
+
+    def login():
+        result = c.post("/api/login", json={"email": "admin@example.com", "password": "password"})
+        return {"Authorization": "Bearer " + result.json()["token"]}
+
+    first, second = login(), login()
+    sessions = c.get("/api/me/security", headers=first).json()["sessions"]
+    assert len(sessions) == 2
+    sid = next(s["sid"] for s in sessions if not s["current"])
+    assert c.delete("/api/me/sessions/"+sid, headers=env.headers).status_code == 404
+    assert c.delete("/api/me/sessions/"+sid, headers=first).status_code == 200
+    assert c.get("/api/admin/users", headers=second).status_code == 401
+    terms = {"previous": 0, "active": True, "title": "条款", "content": "注册要求"}
+    assert c.post("/api/ops/terms", headers=first, json=terms).status_code == 200
+    version = c.get("/api/terms").json()["versions"][0]["id"]
+    payload = verified_registration_body(env.db, {"email": "testterms@gmail.com", "password": "secret123"})
+    assert c.post("/api/register", json=payload).status_code == 409
+    assert env.db.get_user_by_email(payload["email"]) is None
+    result = c.post("/api/register", json=dict(payload, terms_id=version))
+    assert result.status_code == 200
+    h = {"Authorization": "Bearer " + result.json()["token"]}
+    assert c.get("/api/me/security", headers=h).json()["terms"][0]["id"] == version
+
+
+def test_ops_alert_retry_claim_and_proxy_export_recheck(env, monkeypatch):
+    from plugins import alert_webhook as plugin
+    from core import hooks
+
+    ident = env.db.add_model_status("test", "model-a", 0, error="Bearer sk-no-export")
+    monkeypatch.setitem(plugin.CONFIG, "url", "https://invalid.test")
+    monkeypatch.setattr(hooks, "handlers", lambda event: [plugin.deliver_incident])
+    calls = []
+
+    def run(self):
+        self.run()
+
+    with mock.patch.object(plugin, "_post", side_effect=[OSError(), None]) as send, \
+            mock.patch.object(plugin.threading.Thread, "start", run):
+        assert plugin.deliver_incident(env.db, ident)
+        assert not plugin.deliver_incident(env.db, ident)
+        assert plugin.deliver_incident(env.db, ident, retry=True)
+        assert not plugin.deliver_incident(env.db, ident, retry=True)
+        calls.extend(send.call_args_list)
+    assert len(calls) == 2 and "sk-no-export" not in str(calls)
+    with env.pool._conn() as c:
+        c.execute("INSERT INTO pool_proxies(name,url) VALUES('foo','http://internal.test')")
+    endpoint = "/api/ops/proxies"
+    data = env.client.get(endpoint, headers=env.admin).json()
+    args = {"ids": [data["items"][0]["id"]], "version": data["version"]}
+    assert "internal.test" not in env.client.post(endpoint+"/export", headers=env.admin, json=args).text
+    assert env.client.post(endpoint+"/export", headers=env.headers, json=args).status_code == 403
+    with env.pool._conn() as c:
+        c.execute("UPDATE pool_proxies SET enabled=0")
+    assert env.client.post(endpoint+"/export", headers=env.admin, json=args).status_code == 409
+
+
+def test_runtime_registration_change_and_staff_audit(env):
+    c = env.client
+    assert c.patch("/api/admin/settings", headers=env.admin, json={"registration_closed": True}).status_code == 200
+    assert c.get("/api/registration-policy").json()["closed"] is True
+    assert c.post("/api/register/code", json={"email": "demo@gmail.com"}).status_code == 403
+    assert c.post("/api/register", json={"email": "demo@gmail.com", "password": "password",
+                                         "verification_code": "123456"}).status_code == 403
+    audit = c.get("/api/ops/audit?q=settings", headers=env.admin).json()
+    assert audit["items"][0]["policy"][0]["after"] is True
+
+
+def test_referral_defaults_separate_from_plugin_inventory(env, monkeypatch):
+    from core import hooks, referrals
+    monkeypatch.setattr(hooks, "_HANDLERS", {})
+    monkeypatch.setattr(config, "PLUGINS", ["affiliate_fixed", "affiliate_percent", "alert_webhook"])
+    monkeypatch.setattr(config, "REFERRAL_REWARDS", ["recharge", "consumption"])
+    referrals.register_rewards()
+    referrals.register_rewards()
+    assert hooks.handlers("order.paid") == [referrals.on_order_paid]
+    assert hooks.handlers("usage.recorded") == [referrals.on_usage]
+    assert hooks.handlers("user.registered") == [referrals.on_registered]
+    deployed = env.client.get("/api/admin/plugins", headers=env.admin).json()["deployed"]
+    assert [r["id"] for r in deployed] == ["alert_webhook"]
+    cfg = env.client.get("/api/admin/settings", headers=env.admin).json()
+    assert cfg["plugins"] == ["alert_webhook"]
+    assert cfg["referral_defaults"]["recharge"]["rate"] == referrals.RECHARGE["rate"]
+
+
+def test_admin_record_scopes_and_links(env):
+    db, uid = env.db, env.uid
+
+    def get(path, **params):
+        r = env.client.get("/api/" + path, params=params, headers=env.admin)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    for path in ("admin/ledger/records", "admin/codes", "ops/commerce", "ops/audit"):
+        assert env.client.get("/api/" + path, headers=env.headers).status_code == 403
+    db.create_code("EXPIRED", 5, expires_at=1)
+    db.create_code("INVITE", 0, type="invitation")
+    db.create_code("SECRET-A", 3)
+    db.create_code("SECRET-B", 7)
+    deleted_id = db.create_code("SECRET-C", 4)
+    db.create_code("PAY-T1", 6)
+    db.create_order(uid, "T1", 6, "mock", recharge_code="PAY-T1")
+    db.mark_order_paid("T1", "BANK-1", 6)
+    db.create_order(uid, "T2", 15, "mock", expires_at=1)
+    assert db.claim_code("SECRET-A", uid)
+    entry, _ = db.apply_credit(uid, 3, "redeem", "redeem:SECRET-A", {"code": "SECRET-A"})
+    db.apply_credit(uid, -0.00000021, "usage", "custom", {"request_id": "trace-8", "secret": "hidden"})
+    codes = get("admin/codes", type="balance", source="manual", limit=1, offset=1)
+    assert (codes["total"], codes["usable"], codes["used"], codes["expired"]) == (4, 2, 1, 1)
+    assert len(codes["codes"]) == 1
+    assert get("admin/codes", type="balance", state="usable")["total"] == 2
+    used = get("admin/codes", user_id=uid, q="user@example", state="used")["codes"][0]
+    assert used["ledger_id"] == entry["id"]
+    ledger = get("admin/ledger/records", entry_id=entry["id"], user_id=uid)
+    assert ledger["entries"][0]["reference"]["code_id"] == used["id"]
+    assert "SECRET-A" not in str(ledger)
+    expenses = get("admin/ledger/records", direction="out", q="trace-8")
+    assert expenses["total"] == 1 and expenses["expense"] == 0.00000021
+    assert "hidden" not in str(expenses)
+    assert get("admin/ledger/records", user_id=env.aid, entry_id=entry["id"])["total"] == 0
+    orders = get("ops/commerce", kind="recharge", provider="mock", trade_no="BANK-1")
+    assert (orders["total"], orders["unfulfilled"], orders["order_amount"]) == (1, 1, 6)
+    assert get("ops/commerce", status="expired")["items"][0]["out_trade_no"] == "T2"
+    assert get("ops/commerce", until=1)["total"] == 0
+    assert env.client.delete("/api/admin/codes/SECRET-C", headers=env.admin).status_code == 200
+    db.start_admin_audit("tester", "DELETE /api/admin/codes/SECRET-OLD", {}, None, "127.0.0.1")
+    audit = get("ops/audit", q="codes", method="DELETE")
+    assert (audit["total"], audit["pending"], audit["success"]) == (2, 1, 1)
+    assert "SECRET" not in str(audit) and "SECRET" not in str(get("admin/audit"))
+    assert get("ops/audit", actor="tester", result="success")["total"] == 0
+    assert get("ops/audit", result="success")["items"][0]["code_id"] == deleted_id
+    assert get("ops/finance")["items"][0]["status"] == "expired"
+    assert orders["items"][0]["code_id"] == db.get_code("PAY-T1")["id"]

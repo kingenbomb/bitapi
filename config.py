@@ -50,13 +50,9 @@ JWT_TTL = env_int("JWT_TTL", 7 * 24 * 3600)             # 会话有效期(秒)
 DEFAULT_GROUP = env("DEFAULT_GROUP", "free")            # 新用户默认套餐组名
 AUTH_CACHE_TTL = env_int("AUTH_CACHE_TTL", 10)          # key→user/group 缓存秒数
 REQUIRE_INVITE = env_bool("REQUIRE_INVITE", True)       # 强制邀请码注册
-# 总开关:关掉之后任何入口都不再建新号。它在 require_invite / community 之上 ——
+# 总开关:关掉之后任何入口都不再建新号。它在 require_invite 之上 ——
 # 那两个决定「谁能注册」,这个决定「还能不能注册」。
 REGISTRATION_CLOSED = env_bool("REGISTRATION_CLOSED", False)
-COMMUNITY_REGISTRATION_ONLY = env_bool("COMMUNITY_REGISTRATION_ONLY", False)
-COMMUNITY_MIN_LEVEL = env_int("COMMUNITY_MIN_LEVEL", 3)
-if not 0 <= COMMUNITY_MIN_LEVEL <= 6:
-    raise ValueError("BITAPI_COMMUNITY_MIN_LEVEL must be an integer from 0 to 6")
 # 默认取直连 IP；仅在源站只允许可信反代访问、且反代覆盖 XFF 时显式开启。
 TRUST_PROXY_HEADERS = env_bool("TRUST_PROXY_HEADERS", False)
 
@@ -212,6 +208,7 @@ MEDIA_DIR = env("MEDIA_DIR", "")           # 留空 = <库所在目录>/media
 
 # SMTP 发信(找回密码 / 邮箱验证 / 提醒)。这些是默认值,管理台「邮件设置」存库覆盖。
 # 全空 = 未配置:找回密码入口会明说「站点未配置邮件服务」,而不是假装发了。
+MAIL_ENABLED = env_bool("MAIL_ENABLED", True)
 SMTP_HOST = env("SMTP_HOST", "")
 SMTP_PORT = env_int("SMTP_PORT", 465)
 SMTP_USER = env("SMTP_USER", "")
@@ -223,15 +220,6 @@ SITE_NAME = env("SITE_NAME", "bit-api")     # 邮件标题里的站名
 # 找回密码链接有效期(秒)
 PASSWORD_RESET_TTL = env_int("PASSWORD_RESET_TTL", 1800)
 
-# 白嫖社区登录(Flarum community-connect)。client secret 只在服务端换 token,
-# 不进站点 settings / 管理端响应。redirect_uri 必须与社区里登记的值逐字一致。
-COMMUNITY_BASE_URL = env("COMMUNITY_BASE_URL", "https://baipiao.org/bbs")
-COMMUNITY_CLIENT_ID = env("COMMUNITY_CLIENT_ID", "")
-COMMUNITY_CLIENT_SECRET = env("COMMUNITY_CLIENT_SECRET", "")
-COMMUNITY_REDIRECT_URI = env(
-    "COMMUNITY_REDIRECT_URI",
-    SITE_URL.rstrip("/") + "/oauth/baipiao-community")
-COMMUNITY_HTTP_TIMEOUT = max(1, env_int("COMMUNITY_HTTP_TIMEOUT", 10))
 
 # 易支付(彩虹易支付协议)
 EPAY_API_URL = env("EPAY_URL", "")      # 如 https://pay.example.com
@@ -241,10 +229,6 @@ EPAY_KEY = env("EPAY_KEY", "")
 # 回调金额比对直接在人民币域做。改这个值不影响在途订单(它们按下单时冻的数执行)。
 EPAY_USD_RATE = env_float("EPAY_USD_RATE", 7.2)
 
-# 白嫖毛支付独立于人民币易支付；社区商户的扣毛比例须设为 1:1。
-BAIPIAO_PID = env("BAIPIAO_PID", "")
-BAIPIAO_KEY = env("BAIPIAO_KEY", "")
-MAO_PER_USD = env_float("MAO_PER_USD", 1.0)
 
 # ---- 共享 Key(用户上传上游 key 换余额奖励)----
 # 用户把自己在某条渠道上的 key 交上来,验活通过、入库当号用,并按把给一次奖励。
@@ -262,7 +246,8 @@ SHARE_REWARD_MAX_PER_USER = env_int("SHARE_REWARD_MAX_PER_USER", 0)
 
 # ---- 插件 ----
 # 逗号分隔的插件模块名(plugins 包下)。留空=不启用任何插件。
-# 内置示例:affiliate_percent / affiliate_fixed / affiliate_revshare
+# 平台邀请返利的默认规则，兼容原 BITAPI_PLUGINS 配置。
+REFERRAL_REWARDS = env_list("REFERRAL_REWARDS", "")
 PLUGINS = env_list("PLUGINS", "")
 
 # 输出洗词 —— 反代出去时抹掉上游品牌名,不暴露上游(content/reasoning/流式 token 三路)

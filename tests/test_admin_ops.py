@@ -124,6 +124,47 @@ class AdminOpsTest(unittest.TestCase):
 
     # ---- 全站用量日志 ----
 
+    def test_user_activity_is_per_page_and_keeps_users_without_usage(self):
+        url = "/api/admin/users"
+        params = {"include_activity": True, "totp": False, "limit": 3}
+        data = self.client.get(url, headers=self.admin_h, params=params).json()
+        self.assertEqual(data["total"], 3)
+        rows = {row["id"]: row for row in data["users"]}
+        self.assertNotIn("totp_secret", rows[self.alice_id])
+        self.assertEqual(rows[self.alice_id]["activity"]["requests"], 3)
+        self.assertAlmostEqual(rows[self.alice_id]["activity"]["cost"], 2.25)
+        self.assertEqual(rows[self.bob_id]["activity"]["input"], 100)
+        self.assertEqual(rows[self.admin_id]["activity"]["requests"], 0)
+        self.assertIsNone(rows[self.admin_id]["activity"]["last_call"])
+        params.update(totp=True)
+        self.assertEqual(self.client.get(url, headers=self.admin_h, params=params).json()["total"], 0)
+        self.assertEqual(self.client.get(url, headers=self.alice_h, params=params).status_code, 403)
+
+    def test_user_directory_exact_id_and_global_context(self):
+        url = "/api/admin/users"
+        params = {"user_id": self.alice_id, "include_context": True, "include_activity": True}
+        result = self.client.get(url, params=params, headers=self.admin_h).json()
+        self.assertEqual([row["id"] for row in result["users"]], [self.alice_id])
+        self.assertEqual(result["context"]["active_admins"], 1)
+        self.assertEqual(set(result["context"]["groups"][0]), {"id", "name"})
+        empty = self.client.get(url, params={**params, "role": "admin"}, headers=self.admin_h).json()
+        self.assertEqual((empty["total"], empty["users"]), (0, []))
+        self.assertEqual(empty["context"], result["context"])
+        self.assertNotIn("context", self.client.get(url, headers=self.admin_h).json())
+        self.assertEqual(self.client.get(url, params=params, headers=self.alice_h).status_code, 403)
+
+    def test_admin_latency_filters_match_totals_and_export(self):
+        for slow, first, expected in ((799,119,3),(800,119,0),(799,120,0)):
+            params = dict(slow_ms=slow, first_ms=first, user_id=self.alice_id)
+            url = "/api/admin/usage"
+            data = self.client.get(url, headers=self.admin_h, params={**params, "limit":1}).json()
+            self.assertEqual(data["total"], expected)
+            self.assertEqual(data["totals"]["requests"], expected)
+            self.assertEqual(data["totals"]["frt_samples"], expected)
+            self.assertEqual(data["totals"]["duration_samples"], expected)
+            csv = self.client.get(url + "/export.csv", headers=self.admin_h, params=params)
+            self.assertEqual(len(csv.text.strip().splitlines()), 1 + expected)
+
     def test_admin_usage_lists_all_with_email(self):
         r = self.client.get("/api/admin/usage", headers=self.admin_h).json()
         self.assertEqual(r["total"], 4)
@@ -505,6 +546,59 @@ class AdminOpsTest(unittest.TestCase):
         self.assertAlmostEqual(chans["kogo"]["actual_cost"], 2.75)
         self.assertEqual(s["top_users"][0]["email"], "alice@gmail.com")
         self.assertAlmostEqual(s["top_users"][0]["actual_cost"], 2.25)
+
+    def test_usage_windows_share_one_source_and_preserve_unknown_history(self):
+        db = _db()
+        c = db._conn()
+        c.execute("BEGIN")
+        try:
+            c.executemany("""INSERT INTO usage_logs(user_id,created_at,input_tokens,output_tokens,
+                          actual_cost,pricing_snapshot) VALUES(?,?,10,4,0.5,?)""", [
+                (self.bob_id, None, "not-json"),
+                (self.alice_id, self.now + 1, '{"total_ctx":42,"frt_ms":false}'),
+                (self.alice_id, self.now + 2, '{"frt_ms":12,"end_reason":"custom_error"}'),
+            ])
+            windows = db.usage_windows({"all": None, "recent": self.now + 1, "empty": self.now + 3})
+            self.assertEqual(windows["all"]["requests"], 7)
+            self.assertEqual(windows["all"]["actual_cost"], 4.5)
+            recent = windows["recent"]
+            self.assertEqual((recent["users"], recent["requests"], recent["tokens"]), (1, 2, 60))
+            self.assertEqual((recent["frt_ms"], recent["frt_samples"]), (12, 1))
+            self.assertEqual(recent["end_reasons"], {"custom_error": 1, "done": 1})
+            self.assertEqual(windows["empty"]["requests"], 0)
+            self.assertEqual(windows["empty"]["end_reasons"], {})
+            rows, totals = db.usage_page(since=self.now + 1, user_id=self.alice_id, offset=2)
+            self.assertEqual((rows, totals), ([], recent))
+            self.assertTrue(c.in_transaction)
+        finally:
+            c.rollback()
+
+    def test_usage_page_keeps_one_snapshot_during_another_commit(self):
+        import sqlite3
+        from core import usage_reports
+
+        original = usage_reports.rows
+        with tempfile.TemporaryDirectory() as root:
+            local = UserDB(os.path.join(root, "page.db"))
+            try:
+                local.add_usage(user_id=self.alice_id, model="before")
+
+                def insert_then_read(*args, **kwargs):
+                    other = sqlite3.connect(local.path)
+                    try:
+                        other.execute("INSERT INTO usage_logs(user_id,model) VALUES(?,?)",
+                                      (self.alice_id, "after"))
+                        other.commit()
+                    finally:
+                        other.close()
+                    return original(*args, **kwargs)
+
+                with mock.patch.object(usage_reports, "rows", insert_then_read):
+                    rows, totals = local.usage_page(user_id=self.alice_id)
+                self.assertEqual(([r["model"] for r in rows], totals["requests"]), (["before"], 1))
+                self.assertEqual(local.usage_page(user_id=self.alice_id)[1]["requests"], 2)
+            finally:
+                local._conns.close_all()
 
     def test_stats_days_is_clamped(self):
         s = self.client.get("/api/admin/stats", params={"days": 500}, headers=self.admin_h).json()

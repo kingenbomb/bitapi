@@ -14,6 +14,8 @@
 tiktoken 估算用 cl100k_base 通用编码器(对非 OpenAI 模型是合理近似);
 首次需要 vocab,离线不可用时退化为字符数/4 粗估,保证永不因计量失败影响对话。
 """
+import threading
+
 from core.adapter import BILL_PER_REQUEST
 
 # token 来源标记(写入 usage_logs.token_source,便于区分真实/估算)
@@ -23,18 +25,22 @@ SRC_PER_REQUEST = "per_request"  # 生成类,按次(tokens=0)
 
 _ENC = None
 _ENC_TRIED = False
+_ENC_LOCK = threading.Lock()
 
 
 def _encoder():
     global _ENC, _ENC_TRIED
     if _ENC_TRIED:
         return _ENC
-    _ENC_TRIED = True
-    try:
-        import tiktoken
-        _ENC = tiktoken.get_encoding("cl100k_base")
-    except Exception:
-        _ENC = None  # 离线/无 vocab:退化字符估算
+    # 首次加载完成后再发布结果，避免同批请求在初始化期间混用两种计量口径。
+    with _ENC_LOCK:
+        if not _ENC_TRIED:
+            try:
+                import tiktoken
+                _ENC = tiktoken.get_encoding("cl100k_base")
+            except Exception:
+                _ENC = None  # 离线/无 vocab:退化字符估算
+            _ENC_TRIED = True
     return _ENC
 
 
@@ -66,6 +72,32 @@ def _messages_text(messages):
                 if isinstance(blk, dict) and isinstance(blk.get("text"), str):
                     parts.append(blk["text"])
     return "\n".join(parts)
+
+
+def estimate_input(body):
+    """仅用于准入报价。缺省输出上限不虚构数值，工具定义与多轮文本计入输入。"""
+    import json
+    parts = []
+    ids = 0
+    for field in ("messages", "input", "instructions", "system", "tools", "prompt"):
+        value = body.get(field)
+        if not value:
+            continue
+        if isinstance(value, str):
+            parts.append(value)
+        elif field == "messages" and isinstance(value, list):
+            parts.append(_messages_text(value))
+            for item in value:
+                if isinstance(item, dict) and item.get("tool_calls"):
+                    parts.append(json.dumps(item["tool_calls"], ensure_ascii=False))
+        elif field == "input" and isinstance(value, list) and all(isinstance(i, int) for i in value):
+            ids += len(value)
+        elif field == "input" and isinstance(value, list) and all(isinstance(row, list)
+                and all(isinstance(i, int) for i in row) for row in value):
+            ids += sum(len(row) for row in value)
+        else:
+            parts.append(json.dumps(value, ensure_ascii=False))
+    return ids + count_tokens("\n".join(parts))
 
 
 def _valid_upstream_usage(usage):

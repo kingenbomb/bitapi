@@ -73,7 +73,7 @@ class EpayProvider(PaymentProvider):
             "return_url": f"{site}/pay/return/epay",
             # 不含空格与浮点小数:name 要经 urlencode 往返再参与验签,
             # 空格会被编成 + ,"10.0" 这种 sqlite REAL 内插也会让两边对不上。
-            "name": f"topup-{order['out_trade_no']}",
+            "name": order.get("payment_title") or f"topup-{order['out_trade_no']}",
             "money": f"{cny:.2f}",
         }
         params["sign"] = _sign(params, S.epay_key())
@@ -81,7 +81,7 @@ class EpayProvider(PaymentProvider):
         url = (S.epay_api_url().rstrip("/") + "/submit.php?"
                + urllib.parse.urlencode(params))
         # amount_cny 由 core 冻进订单行,作为回调金额比对的基准
-        return {"pay_url": url, "amount_cny": cny}
+        return {"pay_url": url, "amount_cny": cny, "merchant_id": params["pid"]}
 
     def verify_notify(self, headers, raw_body, params=None):
         """三态返回:
@@ -118,14 +118,17 @@ class EpayProvider(PaymentProvider):
         if (data.get("trade_status") or "").upper() not in ("TRADE_SUCCESS", "SUCCESS"):
             # 签名是真的,只是这笔没成功(用户取消、超时关闭)。要 ack,不要让渠道重试。
             return NOT_PAID
-        try:
-            paid_cny = float(data.get("money"))
-        except (TypeError, ValueError):
-            paid_cny = None
-        return {"out_trade_no": out_trade_no,
-                "trade_no": data.get("trade_no") or "",
-                "amount_cny": paid_cny,
-                "pid": data.get("pid") or ""}
+        return self._receipt(data)
+
+    @staticmethod
+    def _receipt(data):
+        # 只取渠道回传的同一组字段。不能用查单参数替补缺失的商户或商户单号。
+        import re
+        money = str(data.get("money") or "")
+        amount = float(money) if re.fullmatch(r"[0-9]{1,14}(?:\.[0-9]{1,2})?", money) else None
+        return {"out_trade_no": data.get("out_trade_no"), "trade_no": data.get("trade_no"),
+                "amount_cny": amount, "type": data.get("type"),
+                "pid": str(data.get("pid") or "")}
 
     def query_order(self, out_trade_no):
         if not self._ready():
@@ -152,7 +155,10 @@ class EpayProvider(PaymentProvider):
             print(f"[bitapi] epay 查单失败 {out_trade_no}: {type(e).__name__}: {e}",
                   flush=True)
             return None
-        return {"status": map_query_status(data), "raw": data}
+        if not isinstance(data, dict):
+            return None
+        source = data["data"] if isinstance(data.get("data"), dict) else data
+        return {"status": map_query_status(data), "raw": data, **self._receipt(source)}
 
 
 register_provider(EpayProvider())

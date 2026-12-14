@@ -85,12 +85,19 @@
     setup() {
       const rows = ref([]), total = ref(0), summary = ref({ totals: {}, channels: [] });
       const options = ref({ channels: [], groups: [], proxies: [] });
-      const filters = reactive(Object.assign({ q: "", pool_kind: "account", channel: "gpt", account_type: null, status: null, group_id: null, schedulable: null, privacy_mode: null }, readPreference("filters-v2", {})));
+      const filters = reactive(Object.assign({ q: "", pool_kind: "account", channel: null, account_type: null, status: null, group_id: null, schedulable: null, privacy_mode: null }, readPreference("filters-v2", {})));
       const page = ref(1), pageSize = ref(20), sort = reactive({ key: "id", order: "desc" });
       const selected = ref([]), allResults = ref(false), loading = ref(true), error = ref(""), updatedAt = ref(0);
       const busy = ref(""), autoSecs = ref(readPreference("auto", 0)), countdown = ref(autoSecs.value);
-      const defaultHidden = ["id", "week", "groups", "proxy", "rate", "created", "note"];
-      const hidden = ref(readPreference("hidden-v2-" + filters.pool_kind, defaultHidden));
+      const defaultHidden = kind => ["id","week","groups","proxy","rate","created","note","last_used_at","priority","concurrency",
+        ...(kind==="key"?["account_expires_at","usage"]:[])];
+      const layout = ref(readPreference("layout",window.innerWidth <= 760 ? "cards" : "list"));
+      watch(layout,v=>writePreference("layout",v));
+      const hasFilters = computed(()=>Object.keys(filters).some(k=>k!=="pool_kind" && !!filters[k]));
+      const expanded = ref(!!(filters.privacy_mode || filters.group_id || filters.account_type || filters.schedulable));
+      const saved = readPreference("filters-v2",null);
+      let preferInventory = !saved || (saved.channel === "gpt" && !saved.q && !saved.status);
+      const hidden = ref(readPreference("hidden-v2-" + filters.pool_kind, defaultHidden(filters.pool_kind)));
       const syncing = reactive({}), syncErrors = reactive({}), now = ref(Math.floor(Date.now() / 1000));
       const syncQueue = [], syncPending = new Map();
       let syncActive = 0;
@@ -140,20 +147,50 @@
         proxy_id: false, account_expires_at: false, auto_pause_on_expired: false, quota_daily_limit: false, note: false });
       const batchForm = reactive(blankForm());
       const transfer = reactive({ show: false, content: "", contents: [], filenames: [], channel: null, update_existing: false, result: null, running: false, error: "" });
+      const pausing = reactive({ show: false, row: null, minutes: 60, reason: "" });
       const proxy = reactive({ show: false, name: "", url: "", running: false, error: "" });
       const proxyTests = reactive({});
-      const pausing = reactive({ show: false, row: null, minutes: 60, reason: "" });
       const oauth = reactive({ show: false, row: null, proxy_id: null, session_id: "", auth_url: "", callback_url: "", running: false, error: "" });
       let requestSeq = 0, batchRequestSeq = 0, detailRequestSeq = 0, reloadTimer, autoTimer, destroyed = false;
       const params = () => Object.assign({}, filters, { sort: sort.key, order: sort.order,
         limit: pageSize.value, offset: (page.value - 1) * pageSize.value });
       const loadOptions = async () => { options.value = await api("GET", root + "/options"); };
+      let initialized = false;
+      const initPool = async () => {
+        await loadOptions();
+        const requested = typeof location === "undefined" ? null :
+          new URLSearchParams(location.hash.split("?")[1] || "").get("channel");
+        const channels = options.value.channels;
+        const target = channels.find(c => c.name === (requested || filters.channel));
+        if (requested) { preferInventory = false; resetFilters(); }
+        if (filters.channel && !target) {
+          filters.account_type = null;
+          filters.privacy_mode = null;
+        }
+        if (target?.pool_kinds?.length && !target.pool_kinds.includes(filters.pool_kind))
+          switchPool(target.pool_kinds[0]);
+        else if (!channelOptions.value.length && channels.some(c => c.pool_kinds?.length))
+          switchPool(channels.find(c => c.pool_kinds?.length).pool_kinds[0]);
+        filters.channel = channelOptions.value.some(c => c.value === target?.name) ? target.name : null;
+        if (requested && !filters.channel) msg.warning("此渠道不在号池中，已显示全部渠道");
+        await Vue.nextTick();
+        clearTimeout(reloadTimer);
+        initialized = true;
+      };
       const reload = async (forceSync = false) => {
         const seq = ++requestSeq;
         loading.value = true; error.value = "";
         try {
-          const [list, counts] = await Promise.all([api("GET", root + qs(params())), api("GET", root + "/summary" + qs(filters))]);
+          if (!initialized) await initPool();
           if (seq !== requestSeq || destroyed) return;
+          const [list, counts] = await Promise.all([api("GET", root + qs(params())), api("GET", root + "/summary" + qs({...filters,status:null}))]);
+          if (seq !== requestSeq || destroyed) return;
+          if (preferInventory && !hasFilters.value && !list.total && counts.categories?.key && filters.pool_kind==="account") {
+            preferInventory=false;
+            switchPool("key");
+            return;
+          }
+          preferInventory=false;
           const maxPage = Math.max(1, Math.ceil(list.total / pageSize.value));
           if (page.value > maxPage) { page.value = maxPage; return; }
           rows.value = list.accounts; total.value = list.total; summary.value = counts;
@@ -174,7 +211,8 @@
       const modalOpen = computed(() => editor.show || detail.show || test.show || batch.show || transfer.show || proxy.show || pausing.show || oauth.show);
       watch(() => detail.tab, (tab) => { if (tab === "tests" && detail.show) loadTestModels(detail.row); });
       onMounted(async () => {
-        await Promise.all([reload(), loadOptions().catch((e) => { error.value = e.message; })]);
+        await reload();
+        if (destroyed) return;
         autoTimer = setInterval(() => {
           const currentTime = Math.floor(Date.now() / 1000);
           if (currentTime - now.value >= 60) now.value = currentTime;
@@ -200,9 +238,11 @@
       const resetFilters = () => Object.keys(filters).forEach((k) => { if (k !== "pool_kind") filters[k] = k === "q" ? "" : null; });
       const switchPool = (kind) => {
         if (filters.pool_kind === kind) return;
-        requestSeq++; rows.value = []; total.value = 0;
-        resetFilters(); filters.pool_kind = kind; filters.channel = kind === "account" ? "gpt" : null;
-        hidden.value = readPreference("hidden-v2-" + kind, defaultHidden);
+        if (initialized) requestSeq++;
+        rows.value = []; total.value = 0;
+        summary.value = {totals:{},categories:summary.value.categories,channels:[]};
+        resetFilters(); filters.pool_kind = kind;
+        hidden.value = readPreference("hidden-v2-" + kind, defaultHidden(kind));
         clearSelection(); page.value = 1;
       };
       const drainSync = () => {
@@ -349,7 +389,10 @@
         editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
         editor.form = Object.assign(blankForm(), row || {}, { credentials: "" });
         editor.form.gpt_settings = JSON.parse(JSON.stringify(row?.gpt_settings || {})); editKey.value++;
-        if (!row) { editor.form.channel = filters.pool_kind === "account" ? "gpt" : filters.channel || ""; editor.form.account_type = filters.pool_kind === "account" ? "oauth" : "apikey"; }
+        if (!row) {
+          editor.form.channel = filters.channel || channelOptions.value[0]?.value || "";
+          editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editor.form.channel === "gpt" ? "oauth" : "token";
+        }
         editor.show = true;
       };
       const saveEditor = async () => {
@@ -543,6 +586,7 @@
           setTimeout(() => URL.revokeObjectURL(url), 1000); msg.success("已导出 " + data.accounts.length + " 个账号");
         } catch (e) { msg.error(e.message); } finally { busy.value = ""; }
       };
+      const canTest = (r) => r.capabilities.includes("chat") && (r.channel === "gpt" || r.models.length > 0);
       const saveProxy = async () => {
         proxy.running = true; proxy.error = "";
         try { await api("POST", root + "/proxies", { name: proxy.name.trim(), url: proxy.url }); proxy.name = ""; proxy.url = ""; await loadOptions(); }
@@ -555,11 +599,6 @@
         catch (e) { proxyTests[id] = { running: false, ok: false,
           message: e.message.includes("测试请求等待超时") ? "代理测试请求超时，请稍后重试" : e.message }; }
       };
-      const removeProxy = async (id) => {
-        try { await api("DELETE", root + "/proxies/" + id); await loadOptions(); }
-        catch (e) { proxy.error = e.message; }
-      };
-      const canTest = (r) => r.capabilities.includes("chat") && (r.channel === "gpt" || r.models.length > 0);
       const openOAuth = (row = null) => {
         Object.assign(oauth, { show: true, row, proxy_id: row ? row.proxy_id : null, session_id: "", auth_url: "", callback_url: "", error: "" });
       };
@@ -591,23 +630,25 @@
         { key: "pause_temp", label: "临时暂停调度" }, { key: "reset_quota", label: "重置本站额度" },
         { type: "divider", key: "divider" }, { key: "delete", label: "删除账号" },
       ];
+      const stateLabel = r => r.channel_loaded === false ? "渠道未加载" :
+        !r.schedulable && r.status_label === "可用" ? "不可调度" : r.status_label;
       const allColumns = computed(() => [
         { type: "selection", key: "select", width: 38, fixed: "left" },
-        { title: "账号名称", key: "name", width: 220, fixed: "left", sorter: true, render: (r) =>
+        { title: filters.pool_kind==="key"?"Key 名称":"账号名称", key: "name", width: 220, fixed: "left", sorter: true, render: (r) =>
           h("button", { class: "pool-account-name", onClick: () => openDetails(r), title: r.identity }, [
             h("strong", r.name), r.email && r.email !== r.name ? h("span", r.email) : null,
             h("span", "#" + r.id)]) },
         { title: "ID", key: "id", width: 70, sorter: true },
-        { title: "账号类型", key: "platform", width: 150, render: (r) => h("div", { class: "pool-platform-cell" }, [
+        { title: "渠道 / 类型", key: "platform", width: 150, render: (r) => h("div", { class: "pool-platform-cell" }, [
           h("div", { class: "pool-platform-badges" }, [h("strong", r.channel === "gpt" ? "OpenAI" : r.channel),
             h("span", { class: "pool-auth-badge" }, r.parent_account_id ? "Spark" : r.auth_mode==='personal_access_token'?'PAT':r.auth_mode==='agentIdentity'?'Agent':TYPE[r.account_type] || r.account_type)]),
           r.channel === "gpt" ? h("span", { class: "pool-plan-badge", title: "订阅到期：" + clock(r.subscription_expires_at) }, planLabel(r.plan_type)) : null,
           r.privacy_mode === "training_off" ? h("span", { class: "pool-privacy-badge" }, "Privacy") : null]) },
         { title: "容量", key: "concurrency", width: 115, sorter: true, render: (r) => stack(h("span", { style: MONO }, "并发 " + r.inflight + " / " + (r.concurrency || "∞")), "RPM " + (r.current_rpm || 0) + " / " + (r.base_rpm || "∞")) },
         { title: "状态", key: "status", width: 114, sorter: true, render: (r) => h("div", { title: r.last_error || r.temp_reason || r.status_label }, [
-          tag(r.paused ? "info" : r.expired || r.status === "dead" ? "error" : r.upstream_until > Date.now()/1000 || r.temp_until > Date.now() / 1000 ? "warning" : (POOL_STATUS[r.status] || {}).type || "default", r.status_label),
+          tag(r.channel_loaded === false ? "warning" : r.paused ? "info" : r.expired || r.status === "dead" ? "error" : r.upstream_until > Date.now()/1000 || r.temp_until > Date.now() / 1000 ? "warning" : (POOL_STATUS[r.status] || {}).type || "default", stateLabel(r)),
           r.last_error ? h("div", { class: ["pool-error-snippet", { "is-capacity": r.last_error_kind === "capacity" }] }, r.last_error_kind === "capacity" ? "上游繁忙" : r.last_error) : null]) },
-        { title: "调度", key: "schedulable", width: 76, render: (r) => h(naive.NSwitch, { size: "small", value: !r.paused,
+        { title: "调度开关", key: "schedulable", width: 92, render: (r) => h(naive.NSwitch, { size: "small", value: !r.paused,
           loading: busy.value === "row" + r.id, onUpdateValue: (v) => setPaused(r, !v), "aria-label": r.name + "的调度开关" }) },
         { title: "累计用量", key: "total_usage", width: 190, render: (r) => r.channel === "gpt" ? gptTotal(r) : h("div", { class: "pool-usage-cell" }, [
           h("span", [h("small", "请求"), h("b", nf(r.total_usage.requests))]), h("span", [h("small", "Token"), h("b", compact(r.total_usage.tokens))]),
@@ -674,29 +715,31 @@
       const expiryMillis = computed({ get: () => editor.form.account_expires_at ? editor.form.account_expires_at * 1000 : null,
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
-        patShow, editKey, resetRow,
+        patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
         autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, transfer, proxy, pausing,
+        showGpt: computed(() => filters.pool_kind === "account" && (!filters.channel || filters.channel === "gpt") &&
+          channelOptions.value.some(c => c.value === "gpt")),
         channelOptions, typeOptions, groupOptions, proxyOptions, selectedChannel, counts, columns, columnOptions, scrollWidth, chartItems,
         failedResults, expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
         reload, clearSelection, selectAllResults, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
         openBatch, runBatch, openDetails, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, saveTemporary, previewImport, readFiles, exportAccounts,
-        saveProxy, removeProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
+        saveProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
     template: `
 <div class="pool-manager">
-  <AdminIntro :title="filters.pool_kind==='account' ? '账号池' : 'Key 池'" :note="filters.pool_kind==='account' ? '一号一条记录，GPT 账号资料与用量直接从上游同步。' : '管理 API Key 库存、状态与调度。统计只归属实际调用的 Key。'">
+  <AdminIntro title="号池管理" :note="filters.pool_kind==='account' ? '管理账号、调度与上游用量。点击名称可查看账号资料。' : '管理 API Key 的库存与调度。点击名称可查看用量和调用详情。'">
     <n-button secondary :loading="loading" @click="reload(true)">刷新</n-button>
-    <n-button v-if="filters.pool_kind==='account'" secondary @click="queueVisibleSync(rows,true)">同步当前页 GPT 账号</n-button>
-    <n-button secondary @click="transfer.show=true">导入账号</n-button>
+    <n-button v-if="showGpt" secondary @click="queueVisibleSync(rows,true)">同步当前页 GPT 账号</n-button>
+    <n-button secondary @click="transfer.show=true">{{filters.pool_kind==='key'?'导入 Key':'导入账号'}}</n-button>
     <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :loading="busy==='export'">导出</n-button></template>
       导出{{ selected.length ? '选中的 '+selected.length+' 个账号' : '当前筛选的全部账号' }}，文件包含访问凭据，请妥善保管。
     </n-popconfirm>
-    <n-button secondary @click="proxy.show=true">代理</n-button>
-    <n-button v-if="filters.pool_kind==='account'" secondary @click="openOAuth()">GPT OAuth 授权</n-button>
-    <n-button v-if="filters.pool_kind==='account'" secondary @click="patShow=true">Codex PAT</n-button>
-    <n-button type="primary" @click="openEditor(null)">新建账号</n-button>
+    <n-button secondary tag="a" href="#/ops?tab=proxies">代理池</n-button>
+    <n-button v-if="showGpt" secondary @click="openOAuth()">GPT OAuth 授权</n-button>
+    <n-button v-if="showGpt" secondary @click="patShow=true">Codex PAT</n-button>
+    <n-button type="primary" :disabled="!channelOptions.length" @click="openEditor(null)">{{filters.pool_kind==='key'?'新建 Key':'新建账号'}}</n-button>
   </AdminIntro>
   <div class="pool-category-tabs" role="tablist" aria-label="池分类">
     <button v-for="kind in ['account','key']" :key="kind" role="tab" :aria-selected="filters.pool_kind===kind" :class="{active:filters.pool_kind===kind}" @click="switchPool(kind)">
@@ -705,29 +748,33 @@
     </button>
   </div>
   <div class="pool-status-strip">
-    <button :class="{active:!filters.status}" @click="filters.status=null"><span>全部账号</span><strong>{{ nf(counts.total) }}</strong></button>
-    <button v-for="s in ['active','cooldown','exhausted','dead','paused']" :key="s" :class="{active:filters.status===s}" @click="setFilterStatus(s)"><span>{{ STATUS[s] }}</span><strong>{{ nf(counts[s]) }}</strong></button>
-    <div class="pool-sync"><span class="pool-live-dot"></span>{{ updatedAt ? '更新于 '+clock(updatedAt) : '正在读取' }}</div>
+    <button :class="{active:!filters.status}" @click="filters.status=null"><span>{{filters.pool_kind==='key'?'全部 Key':'全部账号'}}</span><strong>{{ nf(counts.total) }}</strong></button>
+    <button v-for="s in ['active','unchecked','cooldown','exhausted','dead','paused']" :key="s" :class="{active:filters.status===s}" @click="setFilterStatus(s)"><span>{{ s==='active'?'正常':STATUS[s] }}</span><strong>{{ nf(counts[s]) }}</strong></button>
+    <div class="pool-sync"><span class="pool-live-dot"></span>可调度 {{ nf(counts.schedulable) }} · {{ updatedAt ? '更新于 '+clock(updatedAt) : '正在读取' }}</div>
   </div>
   <n-alert v-if="error" type="error" :show-icon="false" style="margin-bottom:12px">{{ error }} <n-button text @click="reload">重试</n-button></n-alert>
   <div class="pool-table-surface">
     <div class="pool-filters">
       <n-input v-model:value="filters.q" clearable placeholder="搜索名称、账号、ID 或备注" aria-label="搜索账号"/>
-      <n-select v-model:value="filters.channel" clearable placeholder="全部渠道" :options="channelOptions"/>
-      <n-select v-model:value="filters.account_type" clearable placeholder="全部类型" :options="typeOptions"/>
-      <n-select v-model:value="filters.status" clearable placeholder="全部状态" :options="Object.keys(STATUS).map(k=>({label:STATUS[k],value:k}))"/>
+      <n-select v-model:value="filters.channel" clearable filterable placeholder="全部渠道" :options="channelOptions"/>
+      <n-button secondary :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起筛选':'更多筛选'}}</n-button>
+      <n-button quaternary :disabled="!hasFilters" @click="resetFilters">重置</n-button>
+      <template v-if="expanded">
+      <n-select v-if="filters.pool_kind==='account'" v-model:value="filters.account_type" clearable placeholder="全部类型" :options="typeOptions"/>
+      <n-select v-model:value="filters.status" clearable placeholder="全部状态" :options="Object.keys(STATUS).map(k=>({label:k==='active'?'正常':STATUS[k],value:k}))"/>
       <n-select v-model:value="filters.group_id" clearable placeholder="全部分组" :options="[{label:'未限定分组',value:'ungrouped'},...groupOptions]"/>
       <n-select v-model:value="filters.schedulable" clearable placeholder="全部调度状态" :options="[{label:'可调度',value:'true'},{label:'不可调度',value:'false'}]"/>
-      <n-select v-model:value="filters.privacy_mode" clearable placeholder="全部隐私状态" :options="[{label:'已关闭模型训练',value:'training_off'},{label:'尚未设置',value:'__unset__'}]"/>
-      <n-button quaternary @click="resetFilters">重置</n-button>
+      <n-select v-if="showGpt || filters.privacy_mode" v-model:value="filters.privacy_mode" clearable placeholder="全部隐私状态" :options="[{label:'已关闭模型训练',value:'training_off'},{label:'尚未设置',value:'__unset__'}]"/>
+      </template>
     </div>
-    <SiteUsage scope="site" class="pool-live-metrics"/>
+
     <div class="pool-table-toolbar">
-      <n-text depth="3">共 {{ nf(total) }} 个账号 <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
+      <n-text depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
       <n-space :size="8" align="center">
         <n-select v-model:value="autoSecs" size="small" style="width:142px" :options="[{label:'不自动刷新',value:0},...[5,10,15,30,60].map(n=>({label:n+' 秒自动刷新',value:n}))]"/>
         <n-text v-if="autoSecs" depth="3" style="font-size:11px">{{ countdown }}s</n-text>
-        <n-popover trigger="click" placement="bottom-end"><template #trigger><n-button size="small" secondary>显示列</n-button></template>
+        <div class="admin-segments"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button><button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
+        <n-popover v-if="layout==='list'" trigger="click" placement="bottom-end"><template #trigger><n-button size="small" secondary>显示列</n-button></template>
           <div class="pool-column-picker"><n-checkbox v-for="col in columnOptions" :key="col.key" :checked="!hidden.includes(col.key)" @update:checked="v=>changeColumn(col.key,v)">{{ col.title }}</n-checkbox></div>
         </n-popover>
       </n-space>
@@ -739,10 +786,35 @@
       <n-space :size="6"><n-button size="small" @click="openBatch('resume')">启用</n-button><n-button size="small" @click="openBatch('pause')">停用</n-button>
         <n-button size="small" @click="openBatch('refresh')">刷新凭据</n-button><n-button size="small" @click="openBatch('recover')">恢复状态</n-button>
         <n-button size="small" @click="openBatch('test')">测试</n-button><n-button size="small" type="primary" secondary @click="openBatch('edit')">批量编辑</n-button>
-        <n-button v-if="filters.pool_kind==='account'" size="small" @click="openBatch('sync')">同步 GPT 账号</n-button>
+        <n-button v-if="showGpt" size="small" @click="openBatch('sync')">同步 GPT 账号</n-button>
         <n-button size="small" type="error" secondary @click="openBatch('delete')">删除</n-button></n-space>
     </div>
-    <n-data-table remote :columns="columns" :data="rows" :loading="loading" :bordered="false" size="small" :row-key="r=>r.id"
+    <n-empty v-if="!rows.length && !loading && !error" style="padding:44px 0"
+      :description="hasFilters?'没有匹配的记录':filters.pool_kind==='key'?'还没有添加 Key':'还没有添加账号'">
+      <template #extra>
+        <n-button v-if="hasFilters" @click="resetFilters">清空筛选</n-button>
+        <n-button v-else-if="filters.pool_kind==='account' && summary.categories?.key" @click="switchPool('key')">查看 {{summary.categories.key}} 把 Key</n-button>
+        <n-button v-else-if="filters.pool_kind==='key' && summary.categories?.account" @click="switchPool('account')">查看 {{summary.categories.account}} 个账号</n-button>
+        <a v-else-if="!channelOptions.length" class="console-text-link" href="#/admin?tab=channels">先接入渠道 ↗</a>
+        <n-button v-else @click="transfer.show=true">批量导入</n-button>
+      </template>
+    </n-empty>
+    <div v-else-if="layout==='cards' && rows.length" class="admin-channel-cards pool-cards">
+      <article v-for="r in rows" :key="r.id">
+        <div class="admin-split">
+          <n-checkbox :checked="selected.includes(r.id)" :aria-label="'选择 '+r.name" @update:checked="v=>{selected=v?[...selected,r.id]:selected.filter(id=>id!==r.id);allResults=false}"/>
+          <button class="admin-identity" @click="openDetails(r)">{{r.name}}</button>
+          <n-dropdown trigger="click" :options="menuOptions(r)" @select="k=>rowAction(k,r)"><n-button text>更多 ▾</n-button></n-dropdown>
+        </div>
+        <p>#{{r.id}} · {{r.channel}} · {{TYPE[r.account_type] || r.account_type}}</p>
+        <div class="admin-split"><span>{{stateLabel(r)}}</span><b :class="r.schedulable?'':'admin-warning'">{{r.schedulable?'可调度':'不可调度'}}</b></div>
+        <div class="admin-split"><span>近 7 天</span><b>{{nf(r.week.requests)}} 次 · {{compact(r.week.tokens)}} Token</b></div>
+        <div class="admin-split"><span>最后使用</span><span>{{r.last_used_at?relTime(r.last_used_at):'暂无记录'}}</span></div>
+        <div class="admin-split"><n-button text type="primary" @click="openDetails(r)">详情</n-button>
+          <n-space><n-button text @click="openEditor(r)">编辑</n-button><n-button v-if="canTest(r)" text @click="openTest(r)">测试</n-button></n-space></div>
+      </article>
+    </div>
+    <n-data-table v-else remote :columns="columns" :data="rows" :loading="loading" :bordered="false" size="small" :row-key="r=>r.id"
       :scroll-x="scrollWidth" :checked-row-keys="selected" @update:checked-row-keys="v=>{selected=v;allResults=false}" @update:sorter="updateSort"/>
     <div class="pool-table-footer"><n-text depth="3">账号倍率用于账号成本统计，用户扣费沿用用户分组规则。</n-text>
       <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="total" :page-slot="5" show-size-picker :page-sizes="[20,50,100,200]"/>
@@ -750,7 +822,7 @@
   </div>
   <p class="pool-stat-note">逐号用量从 {{ clock(summary.tracking_since) }} 开始记录。今日全站另有 {{ nf(summary.unassigned_today) }} 条未归属账号的日志，不计入任何账号。最后使用与巡检时间分别记录。</p>
 
-  <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : '新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
+  <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : filters.pool_kind==='key'?'新建 Key':'新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
     <n-alert v-if="editor.error" type="error" :show-icon="false" style="margin-bottom:16px">{{ editor.error }}</n-alert>
     <n-form label-placement="top" :show-feedback="false" class="pool-form-grid">
       <n-form-item label="渠道"><n-select v-model:value="editor.form.channel" :options="channelOptions" :disabled="!!editor.id || !!editor.sourceId" placeholder="选择已有渠道"/></n-form-item>
@@ -768,7 +840,7 @@
       <n-form-item label="近 7 天成本额度"><n-input-number v-model:value="editor.form.quota_weekly_limit" :min="0"/></n-form-item>
       <n-form-item label="近 5 小时成本额度"><n-input-number v-model:value="editor.form.window_cost_limit" :min="0"/></n-form-item>
       <n-form-item label="每分钟请求上限（0 为不限）"><n-input-number v-model:value="editor.form.base_rpm" :min="0" :precision="0"/></n-form-item>
-      <n-form-item label="代理"><n-select v-model:value="editor.form.proxy_id" clearable :disabled="!selectedChannel || !selectedChannel.can_proxy" :options="proxyOptions" placeholder="直连"/></n-form-item>
+      <n-form-item label="代理"><n-select v-model:value="editor.form.proxy_id" clearable :disabled="!selectedChannel || !selectedChannel.can_proxy" :options="proxyOptions" placeholder="直连"/><n-button v-if="selectedChannel?.can_proxy" secondary style="margin-left:8px" @click="proxy.show=true">添加或测试</n-button></n-form-item>
       <n-form-item label="调度开关"><n-checkbox v-model:checked="editor.form.paused">管理员停用调度</n-checkbox></n-form-item>
       <n-form-item label="备注" class="pool-span-2"><n-input v-model:value="editor.form.note" type="textarea" :autosize="{minRows:2,maxRows:4}" maxlength="2000"/></n-form-item>
       <n-form-item v-if="!editor.form.parent_account_id" :label="editor.id ? '更新凭据（留空保留现有凭据）' : editor.sourceId ? '访问凭据（留空复制来源账号的静态凭据）' : '访问凭据'" class="pool-span-2"><n-input v-model:value="editor.form.credentials" type="textarea" :autosize="{minRows:4,maxRows:9}" placeholder='粘贴 API Key、access_token，或完整 JSON 凭据对象；支持 Agent Identity' :input-props="{spellcheck:false,autocomplete:'off'}"/></n-form-item>
@@ -824,7 +896,7 @@
     <n-alert v-if="detail.error" type="error" :show-icon="false">{{ detail.error }}</n-alert>
     <div v-if="detail.row" class="pool-detail-identity">
       <div class="pool-identity-mark"><Ic name="user" :size="23"/></div>
-      <div class="pool-identity-copy"><h2>{{ detail.row.name }}</h2><div><span>#{{ detail.row.id }}</span><span>{{ detail.row.channel==='gpt' ? 'OpenAI' : detail.row.channel }} · {{ TYPE[detail.row.account_type] }}</span><n-tag size="small" :type="detail.row.schedulable ? 'success' : 'warning'" :bordered="false">{{ detail.row.status_label }}</n-tag></div></div>
+      <div class="pool-identity-copy"><h2>{{ detail.row.name }}</h2><div><span>#{{ detail.row.id }}</span><span>{{ detail.row.channel==='gpt' ? 'OpenAI' : detail.row.channel }} · {{ TYPE[detail.row.account_type] }}</span><n-tag size="small" :type="detail.row.schedulable ? 'success' : 'warning'" :bordered="false">{{ stateLabel(detail.row) }}</n-tag></div></div>
       <n-button secondary size="small" @click="openEditor(detail.row)"><template #icon><Ic name="pencil" :size="14"/></template>编辑</n-button>
     </div>
     <n-spin :show="detail.loading"><n-tabs v-model:value="detail.tab" type="line" animated>
@@ -884,22 +956,7 @@
     </n-tabs></n-spin>
   </n-drawer-content></n-drawer>
 
-  <GPTPAT v-model:show="patShow" :proxies="proxyOptions" @saved="reload()"/>
-  <n-modal v-model:show="transfer.show" preset="card" title="导入账号" class="pool-editor-modal" :mask-closable="!transfer.running" :close-on-esc="!transfer.running" :closable="!transfer.running">
-    <p class="pool-stat-note">接受 bit-api / sub2api 账号导出、Codex auth.json、JSON 数组或逐行 Key。GPT 另支持「邮箱----密码----二步验证密钥----access_token」，仅保存邮箱与 Token。原始凭据仅发送到本站。</p>
-    <n-space vertical :size="14"><n-select v-model:value="transfer.channel" :disabled="transfer.running" clearable :options="channelOptions" placeholder="自动识别渠道；裸 Key 需选择目标渠道"/>
-      <input type="file" accept=".json,.jsonl,.txt" multiple :disabled="transfer.running" @change="readFiles" aria-label="选择账号导入文件"/>
-      <n-space v-if="transfer.filenames.length"><n-tag v-for="(name,index) in transfer.filenames" :key="index" :closable="!transfer.running" @close="()=>{transfer.filenames.splice(index,1);transfer.contents=transfer.contents.filter((_,i)=>i!==index)}">{{ name }}</n-tag></n-space>
-      <n-input v-model:value="transfer.content" type="textarea" :disabled="transfer.running" :autosize="{minRows:8,maxRows:14}" placeholder="粘贴导出内容或凭据文本" :input-props="{spellcheck:false,autocomplete:'off'}"/>
-      <n-checkbox v-model:checked="transfer.update_existing" :disabled="transfer.running">更新已有账号的凭据与设置（默认跳过）</n-checkbox>
-      <n-alert v-if="transfer.error" type="error" :show-icon="false">{{ transfer.error }}</n-alert>
-      <template v-if="transfer.result"><n-alert :type="transfer.result.failed ? 'warning' : 'success'" :show-icon="false">{{ transfer.result.applied ? '导入结果' : '预览结果' }}：新增 {{ transfer.result.imported }} · 更新 {{ transfer.result.updated }} · 跳过 {{ transfer.result.skipped }} · 失败 {{ transfer.result.failed }}</n-alert>
-        <div class="pool-operation-results"><div v-for="r in transfer.result.items" :key="r.index">#{{ r.index }} {{ r.name || '' }} · {{ {imported:'新增',updated:'更新',skipped:'跳过',failed:'失败'}[r.action] }} {{ r.message }}</div></div>
-      </template>
-    </n-space>
-    <template #footer><n-space justify="end"><n-button :loading="transfer.running" :disabled="!transfer.content.trim() && !transfer.contents.length" @click="previewImport(false)">预览导入</n-button><n-button type="primary" :loading="transfer.running" :disabled="!transfer.result || transfer.result.applied || !transfer.result.imported && !transfer.result.updated" @click="previewImport(true)">确认导入</n-button></n-space></template>
-  </n-modal>
-  <n-modal v-model:show="proxy.show" preset="card" title="账号代理" class="pool-editor-modal">
+  <n-modal v-model:show="proxy.show" preset="card" title="添加或测试代理" class="pool-editor-modal">
     <p class="pool-stat-note">名称可选填，地址自动识别格式；未带协议时使用 HTTP。</p>
     <n-alert v-if="proxy.error" type="error" :show-icon="false">{{ proxy.error }}</n-alert>
     <div class="pool-form-grid">
@@ -914,9 +971,24 @@
           <n-tooltip v-if="proxyTests[p.id].ok"><template #trigger><n-tag type="success" size="small" :bordered="false">已连通 · {{ nf(proxyTests[p.id].latency_ms) }} ms</n-tag></template>{{ proxyTests[p.id].message }}</n-tooltip>
           <template v-else><n-tag type="error" size="small" :bordered="false">连接失败</n-tag><p class="pool-stat-note" style="max-width:220px;margin:6px 0 0">{{ proxyTests[p.id].message }}</p></template>
         </template><n-text v-else depth="3">{{ proxyTests[p.id] ? '连接中…' : '未测试' }}</n-text></td>
-        <td><n-space :size="12"><n-button text type="primary" :loading="!!(proxyTests[p.id] && proxyTests[p.id].running)" @click="testProxy(p.id)">测试 GPT</n-button><n-popconfirm @positive-click="removeProxy(p.id)"><template #trigger><n-button text type="error" :disabled="p.accounts>0">删除</n-button></template>删除此代理配置？</n-popconfirm></n-space></td>
+        <td><n-space :size="12"><n-button text type="primary" :loading="!!(proxyTests[p.id] && proxyTests[p.id].running)" @click="testProxy(p.id)">测试 GPT</n-button></n-space></td>
       </tr></tbody>
     </n-table>
+  </n-modal>
+  <GPTPAT v-model:show="patShow" :proxies="proxyOptions" @saved="reload()"/>
+  <n-modal v-model:show="transfer.show" preset="card" :title="filters.pool_kind==='key'?'导入 Key':'导入账号'" class="pool-editor-modal" :mask-closable="!transfer.running" :close-on-esc="!transfer.running" :closable="!transfer.running">
+    <p class="pool-stat-note">接受 bit-api / sub2api 账号导出、Codex auth.json、JSON 数组或逐行 Key。GPT 另支持「邮箱----密码----二步验证密钥----access_token」，仅保存邮箱与 Token。原始凭据仅发送到本站。</p>
+    <n-space vertical :size="14"><n-select v-model:value="transfer.channel" :disabled="transfer.running" clearable :options="channelOptions" placeholder="自动识别渠道；裸 Key 需选择目标渠道"/>
+      <input type="file" accept=".json,.jsonl,.txt" multiple :disabled="transfer.running" @change="readFiles" aria-label="选择账号导入文件"/>
+      <n-space v-if="transfer.filenames.length"><n-tag v-for="(name,index) in transfer.filenames" :key="index" :closable="!transfer.running" @close="()=>{transfer.filenames.splice(index,1);transfer.contents=transfer.contents.filter((_,i)=>i!==index)}">{{ name }}</n-tag></n-space>
+      <n-input v-model:value="transfer.content" type="textarea" :disabled="transfer.running" :autosize="{minRows:8,maxRows:14}" placeholder="粘贴导出内容或凭据文本" :input-props="{spellcheck:false,autocomplete:'off'}"/>
+      <n-checkbox v-model:checked="transfer.update_existing" :disabled="transfer.running">更新已有账号的凭据与设置（默认跳过）</n-checkbox>
+      <n-alert v-if="transfer.error" type="error" :show-icon="false">{{ transfer.error }}</n-alert>
+      <template v-if="transfer.result"><n-alert :type="transfer.result.failed ? 'warning' : 'success'" :show-icon="false">{{ transfer.result.applied ? '导入结果' : '预览结果' }}：新增 {{ transfer.result.imported }} · 更新 {{ transfer.result.updated }} · 跳过 {{ transfer.result.skipped }} · 失败 {{ transfer.result.failed }}</n-alert>
+        <div class="pool-operation-results"><div v-for="r in transfer.result.items" :key="r.index">#{{ r.index }} {{ r.name || '' }} · {{ {imported:'新增',updated:'更新',skipped:'跳过',failed:'失败'}[r.action] }} {{ r.message }}</div></div>
+      </template>
+    </n-space>
+    <template #footer><n-space justify="end"><n-button :loading="transfer.running" :disabled="!transfer.content.trim() && !transfer.contents.length" @click="previewImport(false)">预览导入</n-button><n-button type="primary" :loading="transfer.running" :disabled="!transfer.result || transfer.result.applied || !transfer.result.imported && !transfer.result.updated" @click="previewImport(true)">确认导入</n-button></n-space></template>
   </n-modal>
   <n-modal v-model:show="pausing.show" preset="card" title="临时暂停调度" class="pool-editor-modal"><n-space vertical :size="16"><n-input-number v-model:value="pausing.minutes" :min="1" :max="43200"><template #suffix>分钟</template></n-input-number><n-input v-model:value="pausing.reason" placeholder="暂停原因" maxlength="500"/><n-button type="primary" :loading="busy==='temporary'" @click="saveTemporary">确认暂停</n-button></n-space></n-modal>
   <n-modal v-model:show="oauth.show" preset="card" :title="oauth.row ? '重新授权 · '+oauth.row.name : '添加 GPT OAuth 账号'" class="pool-editor-modal" :mask-closable="!oauth.running" :close-on-esc="!oauth.running" :closable="!oauth.running">

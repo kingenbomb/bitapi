@@ -1,220 +1,169 @@
-"""社区公开支付契约回放：隔离 SQLite，模拟社区通知/查单，不操作真实毛。"""
-import hashlib
-import os
-import tempfile
+"""模拟官方扫码支付、签名回执、并发重放和旧收款记录的兼容性。"""
+import base64
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import parse_qs, urlencode, urlsplit
+import json
+import time
+from urllib.parse import urlencode
 
+import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
-_BOOT = tempfile.mkdtemp(prefix="bitapi-mao-tests-")
-os.environ.setdefault("BITAPI_DB", os.path.join(_BOOT, "bootstrap.db"))
-
-import server  # noqa: E402
-import core.portal_state as state  # noqa: E402
-import routers.portal as routes  # noqa: E402
-from core import credit, orders, site_settings as S  # noqa: E402
-from core.auth import issue_token  # noqa: E402
-from core.billing import Billing  # noqa: E402
-from core.user_db import UserDB  # noqa: E402
-import payments.baipiao  # noqa: E402,F401 (注册渠道)
-from tests.registration_fixture import TestClient  # noqa: E402
-
-KEY = "isolated-community-payment-test-key"
-
-
-def signed_notify(order, **changes):
-    data = {"pid": "27", "trade_no": "community-trade-1", "type": "mao",
-            "out_trade_no": order["out_trade_no"], "money": f'{order["pay_amount_mao"]}.00',
-            "name": "公益站额度", "param": "0", "trade_status": "TRADE_SUCCESS"}
-    data.update(changes)
-    # 按公开文档独立构造签名，不使用被测 provider 的签名函数。
-    raw = "&".join(f"{k}={v}" for k, v in sorted(data.items()) if v != "") + KEY
-    data["sign"] = hashlib.md5(raw.encode()).hexdigest()
-    data["sign_type"] = "MD5"
-    return data
+from core import orders
+from core.user_db import UserDB
+from payments import native
+from tests.test_commerce import env, shop, call, confirm, quote  # noqa: F401
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    db = UserDB(str(tmp_path / "orders.db"))
-    monkeypatch.setattr(S, "_DB", db)
-    monkeypatch.setattr(credit, "_DB", db)
-    for mod in (state, routes):
-        monkeypatch.setattr(mod, "USER_DB", db)
-        monkeypatch.setattr(mod, "BILLING", Billing(db))
-    for k, v in {"payment_providers": ["baipiao", "epay"], "min_topup": 0.5,
-                 "site_url": "https://ai.baipiao.co", "baipiao_pid": "27",
-                 "baipiao_key": KEY, "mao_per_usd": 1}.items():
-        db.set_setting(k, v)
-    gid = db.create_group("test", billing_policy="balance", supported_models=["*"])
-    uid = db.create_user("test@gmail.com", "unused", "MAOTEST", group_id=gid, role="admin")
-    # 与现有路由测试一致，不启动无关的渠道巡检/备份等 lifespan 后台任务。
-    client = TestClient(server.app)
-    try:
-        yield db, db.get_user(uid), client, {"Authorization": "Bearer " + issue_token(uid, "admin")}
-    finally:
-        client.close()
+def pay(shop, monkeypatch):
+    e = shop
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key = private.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+    pub = private.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+    fields = dict(payment_enabled=True, payment_providers=["alipay","wechat"], epay_usd_rate=7,
+                  site_url="https://pay.example.org", wechat_api_key="APIv3KEY"*4, wechat_serial="ABCDEF",
+                  wechat_app_id="wx101", wechat_merchant_id="203", wechat_key_id="PUB_KEY_ID_123",
+                  wechat_private_key=key, wechat_public_key=pub, alipay_app_id="101", alipay_seller_id="201",
+                  alipay_private_key=key, alipay_public_key=pub)
+    call(e,"admin/settings",fields,method="PATCH",status=403)
+    call(e,"admin/settings",fields,method="PATCH",admin=True)
+    view = call(e,"admin/settings",admin=True)
+    assert key not in str(view) and pub not in str(view) and fields["wechat_api_key"] not in str(view)
+    assert view["alipay_private_key_set"] and view["wechat_api_key_set"]
+    assert "PRIVATE" not in e.db.get_setting("alipay_private_key")
+    e.calls = []
+    e.fields = fields
+    e.receipt = {}
+    e.key = key
+
+    def fake_ali(url, data, **_):
+        sig = data.pop("sign")
+        native._verify(pub,native._canonical(data),sig)
+        biz = json.loads(data["biz_content"])
+        e.calls.append(biz)
+        value = json.dumps(dict(code="10000",out_trade_no=biz["out_trade_no"],
+                                qr_code="https://qr.example.org/demo") | e.receipt)
+        raw = '{"'+data["method"].replace(".","_")+'_response":'+value+',"sign":"'+native._sign(key,value.encode())+'"}'
+        return httpx.Response(200,text=raw,request=httpx.Request("POST",url))
+
+    def fake_wx(method,url,content,headers,**_):
+        e.calls.append(json.loads(content) if content else {})
+        raw = json.dumps(e.receipt or {"code_url":"weixin://wxpay/test"}).encode()
+        return httpx.Response(200,content=raw,headers=wxsig(e,raw),request=httpx.Request(method,url))
+
+    monkeypatch.setattr(httpx,"post",fake_ali)
+    monkeypatch.setattr(httpx,"request",fake_wx)
+    return e
 
 
-def new_order(env, amount=10):
-    db, user, _, _ = env
-    return orders.create_order(db, user, amount, "baipiao")
+def wxsig(e, raw):
+    ts = str(int(time.time()))
+    return {"Wechatpay-Timestamp":ts, "Wechatpay-Nonce":"demo","Wechatpay-Serial":"PUB_KEY_ID_123",
+            "Wechatpay-Signature":native._sign(e.key,(ts+"\ndemo\n").encode()+raw+b"\n")}
 
 
-def query_response(order, **changes):
-    data = {"code": 1, "pid": "27", "type": "mao", "trade_no": "community-trade-1",
-            "out_trade_no": order["out_trade_no"], "money": f'{order["pay_amount_mao"]}.00',
-            "wool": order["pay_amount_mao"], "status": 1, "order_status": "paid",
-            "trade_status": "TRADE_SUCCESS", "refunded": False}
-    data.update(changes)
-    return data
+def new(e, name):
+    before = len(e.calls)
+    q = quote(e,name,kind="recharge",version_id=None,amount=10)
+    assert q["pay"] == 70 and q["unit"] == "CNY" and len(e.calls) == before
+    row = confirm(e,q)
+    assert row["qr_code"] and row["qr_code"] == confirm(e,q)["qr_code"]
+    assert len(e.calls) == before+1
+    return row
 
 
-def mock_query(monkeypatch, payload):
-    import httpx
-    calls = []
-    def post(url, **kwargs):
-        calls.append((url, kwargs))
-        return httpx.Response(200, json=payload)
-    monkeypatch.setattr("payments.baipiao.httpx.post", post)
-    return calls
+def receipt(e,row,**changes):
+    if row["provider"] == "wechat":
+        return dict(appid="wx101",mchid="203",transaction_id="wx-"+str(row["id"]),trade_state="SUCCESS",
+                    trade_type="NATIVE",amount=dict(total=7000,currency="CNY"),out_trade_no=row["out_trade_no"])|changes
+    return dict(out_trade_no=row["out_trade_no"],trade_status="TRADE_SUCCESS",seller_id="201",
+                trade_no="ali-"+str(row["id"]),app_id="101",total_amount="70.00")|changes
 
 
-def test_quote_signed_with_frozen_mao_and_merchant(env):
-    db, _, client, auth = env
-    response = client.post("/api/orders", json={"amount": 10, "provider": "baipiao"}, headers=auth)
-    assert response.status_code == 200
-    order, payment = response.json()["order"], response.json()["payment"]
-    assert order["pay_amount_mao"] == 10 and order["pay_merchant_id"] == "27"
-    assert order["pay_amount_cny"] is None
-    url = urlsplit(payment["pay_url"])
-    assert url.scheme == "https" and url.netloc == "baipiao.org" and url.path == "/bbs/payment/submit.php"
-    params = {k: v[0] for k, v in parse_qs(url.query).items()}
-    assert params["money"] == "10.00" and params["type"] == "mao"
-    assert params["notify_url"] == "https://ai.baipiao.co/pay/notify/baipiao"
-    assert params["return_url"] == "https://ai.baipiao.co/pay/return/baipiao"
-    raw = "&".join(f"{k}={v}" for k, v in sorted(params.items()) if k not in ("sign", "sign_type")) + KEY
-    assert params["sign"] == hashlib.md5(raw.encode()).hexdigest()
-    assert KEY not in response.text
-    db.set_setting("mao_per_usd", 2.5)
-    next_order, _ = new_order(env, 1.01)
-    assert next_order["pay_amount_mao"] == 3
-    assert db.get_order(order["id"])["pay_amount_mao"] == 10
+def notice(e,row,**changes):
+    item = receipt(e,row,**changes)
+    if row["provider"] == "alipay":
+        sign=native._sign(e.key,native._canonical(item))
+        return {},urlencode(dict(item,sign_type="RSA2",sign=sign)).encode()
+    cipher=AESGCM(e.fields["wechat_api_key"].encode()).encrypt(b"123456781234",json.dumps(item).encode(),b"test")
+    raw=json.dumps(dict(event_type="TRANSACTION.SUCCESS",resource=dict(algorithm="AEAD_AES_256_GCM",
+        nonce="123456781234",associated_data="test",ciphertext=base64.b64encode(cipher).decode()))).encode()
+    return wxsig(e,raw),raw
 
 
-def test_notify_replay_and_browser_return_never_credit_twice(env):
-    db, user, client, _ = env
-    order, _ = new_order(env)
-    params = signed_notify(order)
-    assert client.get("/pay/return/baipiao", params=params).status_code == 200
-    assert not db.get_user(user["id"])["balance"]
-    db.set_setting("mao_per_usd", 9)
-    for _ in range(3):
-        result = client.get("/pay/notify/baipiao", params=params)
-        assert result.status_code == 200 and result.text == "success"
-    assert db.get_user(user["id"])["balance"] == 10
-    assert len(db.list_ledger(user["id"])) == 1
-    assert db.orders_completed()["mao"] == 10
-    assert db.orders_completed()["cny"] == 0
+@pytest.mark.parametrize("name",native.CHANNELS)
+def test_frozen_price_notify_replay_return_and_parallel_lookup(pay,name):
+    e=pay
+    row=new(e,name)
+    e.db.set_setting("epay_usd_rate",8)
+    assert e.db.get_order(row["id"])["pay_amount_cny"]==70
+    e.client.get("/pay/return/"+name,params={"out_trade_no":row["out_trade_no"]})
+    assert e.db.get_user(e.uid)["balance"]==100
+    headers,raw=notice(e,row)
+    assert not orders.handle_notify(e.db,name,headers,raw+b"&sign=bad")[0]
+    def send(_):
+        try:
+            return orders.handle_notify(e.db,name,headers,raw)[0]
+        finally:
+            e.db._conns.close_current()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert any(pool.map(send,range(3)))
+    assert e.client.post("/pay/notify/"+name,headers=headers,content=raw).status_code==(204 if name=="wechat" else 200)
+    assert e.db.get_user(e.uid)["balance"]==110
+    assert e.db.orders_completed()["received_cny"]==70
 
 
-@pytest.mark.parametrize("changes", [
-    {"money": "9.99"}, {"money": "11.00"}, {"money": "NaN"}, {"money": "1e1"},
-    {"pid": "28"}, {"type": "alipay"}, {"extra": "unlisted"}, {"money": "10.001"},
-])
-def test_signed_wrong_fields_do_not_credit(env, changes):
-    db, user, client, _ = env
-    order, _ = new_order(env)
-    assert client.get("/pay/notify/baipiao", params=signed_notify(order, **changes)).text != "success"
-    assert not db.get_user(user["id"])["balance"]
+@pytest.mark.parametrize("name,bad",[
+    ("alipay",dict(seller_id="202")), ("alipay",dict(total_amount="69.99")), ("alipay",dict(total_amount="71")),
+    ("alipay",dict(trade_no="")), ("alipay",dict(app_id="other")), ("alipay",dict(out_trade_no="different")),
+    ("wechat",dict(mchid="999")), ("wechat",dict(appid="")), ("wechat",dict(transaction_id="")),
+    ("wechat",dict(amount=dict(currency="USD",total=7000))), ("wechat",dict(amount=dict(currency="CNY",total=7050)))])
+def test_notify_and_query_must_both_match_frozen_order(pay,name,bad):
+    e=pay
+    row=new(e,name)
+    headers,raw=notice(e,row,**bad)
+    orders.handle_notify(e.db,name,headers,raw)
+    e.receipt=receipt(e,row,**bad)
+    call(e,f"checkout/orders/{row['id']}/query",{})
+    orders.poll_pending(e.db)
+    assert e.db.get_user(e.uid)["balance"]==100
+    assert e.db.get_order(row["id"])["status"]=="pending"
 
 
-def test_ambiguous_or_tampered_callback_rejected(env):
-    db, user, client, _ = env
-    order, _ = new_order(env)
-    params = signed_notify(order)
-    for raw in (urlencode(params) + "&money=10.00", urlencode(params) + "&money[]=10.00"):
-        assert client.get("/pay/notify/baipiao?" + raw).text != "success"
-        assert client.post("/pay/notify/baipiao", content=raw).text != "success"
-    assert client.post("/pay/notify/baipiao", params=params, content=urlencode(params)).text != "success"
-    params["money"] = "1.00"
-    assert client.get("/pay/notify/baipiao", params=params).text != "success"
-    assert not db.get_user(user["id"])["balance"]
+@pytest.mark.parametrize("name",native.CHANNELS)
+def test_queried_payment_requires_provider_identity_even_after_switch_off(pay,name):
+    e=pay
+    row=new(e,name)
+    e.receipt=receipt(e,row)
+    field="mchid" if name=="wechat" else "seller_id"
+    del e.receipt[field]
+    call(e,f"checkout/orders/{row['id']}/query",{})
+    assert e.db.get_user(e.uid)["balance"]==100
+    assert call(e,"wallet?view=orders")["items"][0]["resumable"]
+    call(e,"admin/settings",{"payment_enabled":False},method="PATCH",admin=True)
+    assert not call(e,"wallet?view=orders")["items"][0]["resumable"]
+    assert not call(e,"payment/providers")["recharge"]
+    call(e,f"checkout/orders/{row['id']}/resume",{},status=409)
+    call(e,"orders",dict(amount=5,provider=name),status=400)
+    e.receipt=receipt(e,row)
+    assert call(e,f"checkout/orders/{row['id']}/query",{})["status"]=="completed"
+    assert e.db.get_user(e.uid)["balance"]==110
 
 
-def test_post_callback_and_concurrent_replay(env):
-    db, user, client, _ = env
-    order, _ = new_order(env)
-    params = signed_notify(order)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda _: orders.handle_notify(db, "baipiao", {}, b"", params), range(8)))
-    assert all(result[0] for result in results)
-    assert client.post("/pay/notify/baipiao", content=urlencode(params)).text == "success"
-    assert db.get_user(user["id"])["balance"] == 10
-    assert len(db.list_ledger(user["id"])) == 1
-
-
-def test_query_posts_secret_and_recovers_missing_notify(env, monkeypatch):
-    db, user, client, auth = env
-    order, _ = new_order(env)
-    calls = mock_query(monkeypatch, query_response(order))
-    assert orders.poll_pending(db) == 1
-    assert db.get_user(user["id"])["balance"] == 10
-    url, kwargs = calls[0]
-    assert url == "https://baipiao.org/bbs/payment/api.php" and KEY not in url
-    assert kwargs["data"]["key"] == KEY and kwargs["follow_redirects"] is False
-    result = client.post(f'/api/admin/orders/{order["out_trade_no"]}/requery', headers=auth)
-    assert result.status_code == 200 and not result.json()["credited"]
-    assert len(db.list_ledger(user["id"])) == 1
-
-
-@pytest.mark.parametrize("changes", [
-    {"money": "9.00"}, {"pid": "28"}, {"out_trade_no": "another-order"},
-    {"type": "alipay"}, {"order_status": "refunded", "refunded": True},
-    {"order_status": "pending", "trade_status": "WAIT_BUYER_PAY"},
-])
-def test_query_guards_cover_automatic_and_admin_paths(env, monkeypatch, changes):
-    db, user, client, auth = env
-    order, _ = new_order(env)
-    mock_query(monkeypatch, query_response(order, **changes))
-    assert orders.poll_pending(db) == 0
-    result = client.post(f'/api/admin/orders/{order["out_trade_no"]}/requery', headers=auth)
-    assert result.status_code == 200 and not result.json()["credited"]
-    assert not db.get_user(user["id"])["balance"]
-
-
-def test_disabled_channel_and_replaced_merchant_cannot_settle(env, monkeypatch):
-    db, user, client, auth = env
-    order, _ = new_order(env)
-    mock_query(monkeypatch, query_response(order))
-    db.set_setting("payment_providers", [])
-    assert orders.poll_pending(db) == 0
-    assert not client.post(f'/api/admin/orders/{order["out_trade_no"]}/requery', headers=auth).json()["credited"]
-    assert client.get("/pay/notify/baipiao", params=signed_notify(order)).text != "success"
-    db.set_setting("payment_providers", ["baipiao"])
-    db.set_setting("baipiao_pid", "28")
-    assert client.get("/pay/notify/baipiao", params=signed_notify(order, pid="28")).text != "success"
-    assert not db.get_user(user["id"])["balance"]
-
-
-def test_settings_admin_only_key_write_only_and_rate_validation(env):
-    db, _, client, auth = env
-    body = {"baipiao_pid": "27", "baipiao_key": KEY, "mao_per_usd": 2}
-    uid = db.create_user("ordinary@gmail.com", "unused", "ORDINARY")
-    ordinary = {"Authorization": "Bearer " + issue_token(uid)}
-    assert client.patch("/api/admin/settings", json=body, headers=ordinary).status_code == 403
-    assert client.patch("/api/admin/settings", json=body, headers=auth).status_code == 200
-    result = client.get("/api/admin/settings", headers=auth)
-    assert KEY not in result.text and result.json()["baipiao_key_set"] is True
-    assert result.json()["mao_per_usd"] == 2
-    assert client.get("/api/payment/providers", headers=ordinary).json()["mao_per_usd"] == 2
-    for invalid in (0, -1, 10001, 0.12345, None):
-        result = client.patch("/api/admin/settings", json={"mao_per_usd": invalid}, headers=auth)
-        assert result.status_code == 400
-    db.set_setting("baipiao_key", "")
-    result = client.post("/api/orders", json={"amount": 10, "provider": "baipiao"}, headers=auth)
-    assert result.status_code == 400
+def test_retired_payment_and_credentials_are_not_available(pay):
+    e=pay
+    for patch in ({"payment_providers":["baipiao"]},{"epay_usd_rate":0},{"alipay_private_key":"bad"},
+                  {"wechat_api_key":"too-short"}):
+        call(e,"admin/settings",patch,method="PATCH",admin=True,status=400)
+    assert "baipiao" not in call(e,"admin/settings",admin=True)["registered_providers"]
+    row=new(e,"alipay")
+    headers,body=notice(e,row)
+    call(e,"admin/settings",{"payment_providers":["wechat"]},method="PATCH",admin=True)
+    assert not orders.handle_notify(e.db,"alipay",headers,body)[0]
+    assert e.db.get_user(e.uid)["balance"]==100
 
 
 def test_old_database_adds_nullable_quote_columns(tmp_path):

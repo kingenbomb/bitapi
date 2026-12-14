@@ -18,22 +18,32 @@
   paintTheme();
   document.getElementById("year").textContent = new Date().getFullYear();
 
-  var ORIGIN = /^https?:$/.test(location.protocol) ? location.origin : "https://ai.baipiao.co";
-  var MODEL = { chat: "YOUR_MODEL_ID", claude: "YOUR_MODEL_ID" };
+  var ORIGIN = location.origin;
+  var endpoint = ORIGIN + "/v1";
+  document.getElementById("api-endpoint").textContent = endpoint;
+  var MODEL = { chat: "YOUR_MODEL_ID" };
   // Model names are quoted separately so a catalog entry cannot break sample syntax.
   var SAMPLES = {
     curl: [
       "# 流式对话 · OpenAI 兼容",
-      "curl __ORIGIN__/v1/chat/completions \\",
+      "curl -i -N __ORIGIN__/v1/chat/completions \\",
       '  -H "Authorization: Bearer $BITAPI_KEY" \\',
       '  -H "Content-Type: application/json" \\',
       "  -d '__PAYLOAD__'"
     ].join("\n"),
+    responses: [
+      "# Responses · 非流式",
+      "curl -i __ORIGIN__/v1/responses \\",
+      '  -H "Authorization: Bearer $BITAPI_KEY" \\',
+      '  -H "Content-Type: application/json" \\',
+      "  -d '__RESPONSES__'"
+    ].join("\n"),
     openai: [
       "# pip install openai",
+      "import os",
       "from openai import OpenAI",
       "",
-      'client = OpenAI(api_key="sk-…",',
+      'client = OpenAI(api_key=os.environ["BITAPI_KEY"],',
       '                base_url="__ORIGIN__/v1")',
       "",
       "stream = client.chat.completions.create(",
@@ -46,13 +56,14 @@
     ].join("\n"),
     claude: [
       "# pip install anthropic",
+      "import os",
       "from anthropic import Anthropic",
       "",
-      'client = Anthropic(api_key="sk-…",',
+      'client = Anthropic(api_key=os.environ["BITAPI_KEY"],',
       '                   base_url="__ORIGIN__")',
       "",
       "msg = client.messages.create(",
-      "    model=__CLAUDE__,",
+      "    model=__CHAT__,",
       "    max_tokens=1024,",
       '    messages=[{"role": "user", "content": "你好"}])',
       "print(msg.content[0].text)"
@@ -65,8 +76,9 @@
     var payload = JSON.stringify({ model: MODEL.chat, stream: true,
       messages: [{ role: "user", content: "你好" }] }, null, 2);
     var replacements = { __ORIGIN__: ORIGIN, __CHAT__: JSON.stringify(MODEL.chat),
-      __CLAUDE__: JSON.stringify(MODEL.claude), __PAYLOAD__: payload.replace(/'/g, "'\\''") };
-    var text = SAMPLES[key].replace(/__ORIGIN__|__CHAT__|__CLAUDE__|__PAYLOAD__/g,
+      __RESPONSES__: JSON.stringify({ model: MODEL.chat, input: "你好" }, null, 2).replace(/'/g, "'\\''"),
+      __PAYLOAD__: payload.replace(/'/g, "'\\''") };
+    var text = SAMPLES[key].replace(/__ORIGIN__|__CHAT__|__RESPONSES__|__PAYLOAD__/g,
       function (placeholder) { return replacements[placeholder]; });
     pre.textContent = "";
     text.split("\n").forEach(function (line, i) {
@@ -135,10 +147,10 @@
     } catch (e) { notify("复制失败，请选中内容手动复制"); }
   }
   document.getElementById("copybtn").addEventListener("click", function () {
-    copy(pre.textContent, "代码已复制，填入你的密钥即可开始");
+    copy(pre.textContent, "代码已复制，请先设置 BITAPI_KEY 环境变量");
   });
   document.getElementById("endpoint-copy").addEventListener("click", function () {
-    copy("https://ai.baipiao.co/v1", "API 端点已复制");
+    copy(endpoint, "API 端点已复制");
   });
 
   // Keep provider identification aligned with static/portal-shared.js.
@@ -169,10 +181,20 @@
     var s = value >= 1 ? value.toFixed(2) : value.toFixed(4);
     return "$" + s.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
   }
-  function pick(rows, pattern) {
-    var row = rows.find(function (item) { return item.chat && pattern.test(String(item.model).toLowerCase()); });
-    return row ? row.model : null;
+  var canTry = false;
+  var picker = document.getElementById("guide-model");
+  function chooseModel() {
+    var name = picker.value;
+    MODEL.chat = name || "YOUR_MODEL_ID";
+    var suffix = name ? "?model=" + encodeURIComponent(name) : "";
+    document.getElementById("guide-try").href = name && canTry ? "/portal#/playground" + suffix : "/portal#/plaza";
+    document.getElementById("guide-key").href = "/portal#/keys" + suffix;
+    document.querySelector(".code-note").lastChild.textContent = name
+      ? "仅使用环境变量中的密钥。流式请求收到结束帧后可查询用量。"
+      : "请选择可用对话模型，或在本地替换 YOUR_MODEL_ID";
+    renderCode(active);
   }
+  picker.addEventListener("change", chooseModel);
   function set(id, value) { document.getElementById(id).textContent = value; }
   function renderModels(data) {
     if (!Array.isArray(data.data)) throw new Error("Invalid model catalog");
@@ -197,12 +219,32 @@
     if (data.policy === "free") note.push("该分组当前免费，不扣余额。");
     else if (data.policy === "quota") note.push("该分组当前为配额限额。");
     if (!rows.length) note.push("当前暂无可用模型，可稍后前往模型广场查看。");
+    if (data.price_access && data.price_access !== "visible") {
+      document.getElementById("n-price").closest(".stat").hidden = true;
+      note = [data.price_access === "login" ? "登录后可在模型广场查看价格。" : "当前展示可用模型。"];
+    }
     set("statnote", note.join(""));
-    MODEL.chat = pick(rows, /gpt|claude|fable|sonnet|deepseek|qwen|glm|kimi/) || pick(rows, /./) || "YOUR_MODEL_ID";
-    MODEL.claude = pick(rows, /claude|fable|opus|sonnet/) || MODEL.chat;
-    document.querySelector(".code-note").lastChild.textContent = MODEL.chat === "YOUR_MODEL_ID"
-      ? "请从模型广场选择可用对话模型，替换 YOUR_MODEL_ID" : "示例模型取自当前模型目录";
-    renderCode(active);
+    var names = new Map();
+    rows.forEach(function (row) {
+      if (!row.chat) return;
+      (row.variants && row.variants.length ? row.variants : [row]).forEach(function (item) {
+        if (item.chat !== false) names.set(item.model, item.title || "");
+      });
+    });
+    var requested = new URLSearchParams(location.search).get("model");
+    picker.replaceChildren();
+    if (!names.size || (requested && !names.has(requested))) {
+      picker.add(new Option(!names.size ? "暂无可用对话模型" : "原型号不可用，请重选", ""));
+    }
+    names.forEach(function (title, name) { picker.add(new Option(title ? title + " · " + name : name, name)); });
+    picker.disabled = !names.size;
+    if (requested && names.has(requested)) picker.value = requested;
+    if (!data.guest) {
+      if (canTry) set("guide-note", "可直接试调，也可以选择密钥或订阅套餐。");
+      document.querySelector(".hero-actions a").href = "/portal#/dashboard";
+      document.querySelector(".hero-actions a").firstChild.textContent = "进入控制台 ";
+    }
+    chooseModel();
     var box = document.getElementById("vendrow");
     box.textContent = "";
     Array.from(providers.values()).slice(0, 12).forEach(function (provider) {
@@ -221,14 +263,124 @@
       box.appendChild(cell);
     });
   }
-  fetch("/api/models", { headers: { accept: "application/json" } })
+  function loadModels() {
+    fetch("/api/models", { headers: { accept: "application/json" } })
     .then(function (response) {
       if (!response.ok) throw new Error("HTTP " + response.status);
       return response.json();
     })
     .then(renderModels)
     .catch(function () {
+      picker.replaceChildren(new Option("模型目录加载失败，请刷新重试", ""));
+      chooseModel();
       set("statnote", "模型目录暂时无法加载，请稍后重试或前往模型广场查看。");
       document.querySelector(".code-note").lastChild.textContent = "请从模型广场选择可用对话模型，替换 YOUR_MODEL_ID";
     });
+  }
+
+  function ranking() {
+    const el = id => document.getElementById(id);
+    let page = 1, revision = 0;
+    const prev = el("rank-prev"), next = el("rank-next"), list = el("rank-list");
+    const metric = el("rank-metric"), period = el("rank-period");
+    const number = n => n.toLocaleString("zh-CN");
+    async function load(target) {
+      const version = ++revision;
+      prev.disabled = next.disabled = true;
+      set("rank-total", "读取中…");
+      try {
+        const query = new URLSearchParams({page:target, metric:metric.value, days:period.value});
+        const res = await fetch("/api/site/ranking?" + query);
+        if (!res.ok) throw Error();
+        const data = await res.json();
+        if (version !== revision) return;
+        page = target;
+        list.replaceChildren();
+        data.rows.forEach(r => {
+          const row = document.createElement("div");
+          row.className = "public-rank";
+          const position = document.createElement("strong");
+          position.textContent = r.rank ? "#" + r.rank : "—";
+          if (r.rank && r.rank <= 3) position.className = "top-rank";
+          const amount = document.createElement("b");
+          amount.textContent = number(r[metric.value]) + (metric.value === "requests" ? " 次" : " Token");
+          const split = document.createElement("span");
+          split.textContent = "输入 " + number(r.input_tokens) + " · 输出 " + number(r.output_tokens)
+            + " · 总计 " + number(r.total_tokens) + " Token · " + number(r.requests) + " 次请求";
+          row.append(position, amount, split);
+          list.append(row);
+        });
+        set("rank-total", "共 " + number(data.total_users) + " 位 · 第 " + page + " 页");
+        prev.disabled = page <= 1;
+        next.disabled = page*20 >= data.total_users;
+      } catch (_) {
+        if (version !== revision) return;
+        list.replaceChildren();
+        set("rank-total", "榜单暂不可用，请稍后刷新。");
+      }
+    }
+    prev.onclick = () => load(page-1);
+    next.onclick = () => load(page+1);
+    metric.onchange = period.onchange = () => load(1);
+    load(1);
+  }
+  function publish(site) {
+    if (site.api_endpoints?.length) {
+      ORIGIN = site.api_endpoints[0].url;
+      endpoint = ORIGIN + "/v1";
+      document.getElementById("api-endpoint").textContent = endpoint;
+      renderCode(active);
+    }
+    const flags = site.features;
+    const hide = selector => document.querySelectorAll(selector).forEach(n => n.hidden=true);
+    const show = selector => document.querySelectorAll(selector).forEach(n => n.hidden=false);
+    document.title = site.name + " · 一个 API，连接多种模型";
+    document.querySelectorAll(".brand").forEach(a => {
+      a.setAttribute("aria-label",site.name+" 首页");
+      a.querySelector("span").firstChild.textContent=site.name;
+    });
+    document.getElementById("year").nextSibling.textContent = " " + site.name;
+    if (site.intro) document.querySelector(".hero-description").textContent = site.intro;
+    if (site.mode === "compact") hide('#why,a[href="#why"],.statement-strip,.faq-section,.final-cta');
+    if (flags.company) {
+      show('#company,a[href="#company"]');
+      set("company-name",site.company);
+      set("company-contact",site.contact);
+    }
+    if (flags.public_ranking) {
+      show('#ranking,a[href="#ranking"]');
+      ranking();
+    }
+    const aside=document.getElementById("bulletins");
+    for (const item of site.notices) {
+      const details=document.createElement("details");
+      const title=document.createElement("summary"), body=document.createElement("p");
+      title.textContent=item.title;
+      body.textContent=item.body;
+      details.append(title,body);
+      if (item.link) {
+        const a=document.createElement("a");
+        a.href=item.link;
+        a.textContent="查看详情 ↗";
+        a.rel="noopener noreferrer";
+        details.append(a);
+      }
+      aside.append(details);
+      aside.hidden=false;
+    }
+    canTry = flags.playground !== false;
+    if (!canTry) {
+      set("guide-try", "查看模型 ↗");
+      set("guide-note", "先确认可用模型与价格，再使用密钥接入。");
+    }
+    if (flags.public_models) loadModels();
+    else {
+      hide('#models,#hookup,a[href="#models"],a[href="#hookup"],a[href="/portal#/plaza"]');
+      document.querySelector(".faq-list details:nth-child(2) p").textContent="请先登录控制台，再查看所在分组的模型和价格。";
+    }
+    if (["#company","#ranking"].includes(location.hash)) document.querySelector(location.hash).scrollIntoView();
+  }
+  fetch("/api/site").then(r=>r.json()).then(publish).catch(()=>{
+    set("statnote","站点信息暂时无法加载，请刷新重试。");
+  });
 })();

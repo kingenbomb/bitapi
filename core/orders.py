@@ -26,14 +26,14 @@ import secrets
 import time
 from decimal import Decimal, InvalidOperation
 
-import config
 from core.hooks import emit
 from core.payments import NOT_PAID, get_provider
+from core import checkout, referrals, subscriptions
 from core import site_settings as S
+from core.wallet import Conflict
 from core.redeem import redeem
+from core.credit import publish_balance_change
 
-# 人民币金额比对容差(元)。两位小数的域里,0.01 就是一分钱。
-CNY_TOLERANCE = 0.01
 
 
 def _reject(reason, provider_name, otn=None, extra=""):
@@ -67,9 +67,11 @@ def create_order(db, user, amount, provider_name):
         raise OrderError("BELOW_MIN_TOPUP",
                          f"minimum topup is {min_topup:g} USD")
     provider = get_provider(provider_name)
-    if provider is None or provider_name not in S.payment_providers():
+    if not S.payment_enabled() or provider is None or provider_name not in S.payment_providers():
         raise OrderError("PROVIDER_UNAVAILABLE", f"unknown provider: {provider_name}")
 
+    if provider_name in ("wechat", "alipay"):
+        raise OrderError("QUOTE_REQUIRED", "扫码支付请通过收银台确认报价")
     now = int(time.time())
     for _ in range(5):  # out_trade_no 撞号重试
         otn = _out_trade_no()
@@ -80,59 +82,93 @@ def create_order(db, user, amount, provider_name):
 
     # 到账用的内部兑换码(与订单一一对应,幂等的物理载体)
     recharge_code = f"PAY-{otn}"
-    oid = db.create_order(user["id"], otn, amount, provider_name,
-                          expires_at=now + config.ORDER_TTL,
-                          recharge_code=recharge_code)
+    with db._conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        from core import site_release
+        if not site_release.enabled(c, "recharge"):
+            raise OrderError("PROVIDER_UNAVAILABLE", "站点已暂停充值")
+        rule = checkout.rules(c)
+        if rule["recharge_channels"] and provider_name not in rule["recharge_channels"]:
+            raise OrderError("PROVIDER_UNAVAILABLE", "channel not enabled for topup")
+        try:
+            checkout.check_pending(c,user["id"],now,rule)
+        except Conflict as exc:
+            raise OrderError("PENDING_LIMIT",str(exc)) from exc
+        oid = db.create_order(user["id"],otn,amount,provider_name,expires_at=now+rule["ttl"],
+                              recharge_code=recharge_code,transaction=c)
     order = db.get_order(oid)
     try:
-        pay_info = provider.create_payment(order)
+        pay_info = provider.create_payment(dict(order,payment_title=rule["title"]+"-"+otn) if rule["revision"] else order)
     except Exception as e:
         # 渠道没接上就别留一张无主 pending 单在列表里污染统计
         db.fail_order(otn)
         raise OrderError("PROVIDER_ERROR", str(e)) from e
     # 冻结应收人民币:此后回调金额比对以这个值为准,改汇率不影响在途单
     cny = pay_info.get("amount_cny")
+    if provider_name == "epay" and cny is None:
+        db.fail_order(otn)
+        raise OrderError("BAD_PAYABLE", "missing CNY quote")
     if cny is not None:
         # 与配置无关的下限:0 元应收不是合法订单,不该有能落库的路径。
         # 冻结值一旦是 0(汇率填 0)或负数,金额闸门的比大小就恒成立,
         # 用户零成本拿全额额度 —— 所以这里拒绝建单,而不是留给闸门去挡。
-        if not (float(cny) >= 0.01):
+        if not math.isfinite(float(cny)) or not (float(cny) >= 0.01):
             db.fail_order(otn)
             raise OrderError("BAD_PAYABLE",
                              f"payable amount {cny} is not chargeable"
                              f" (check the exchange rate setting)")
-        db.set_order_pay_amount_cny(otn, cny)
-        order = db.get_order(oid)
-    if provider_name == "baipiao":
-        mao = pay_info.get("amount_mao")
-        merchant_id = pay_info.get("merchant_id")
-        if not isinstance(mao, int) or mao <= 0 or not merchant_id:
+        if (provider_name == "epay" and not pay_info.get("merchant_id")) or not db.set_order_pay_amount_cny(
+                otn, cny, pay_info.get("merchant_id")):
             db.fail_order(otn)
-            raise OrderError("BAD_PAYABLE", "invalid Mao payment quote")
-        db.set_order_mao_quote(otn, mao, merchant_id)
+            raise OrderError("BAD_PAYABLE", "missing merchant or frozen quote")
         order = db.get_order(oid)
+    if pay_info.get("pay_url"):
+        with db._conn() as c:
+            c.execute("""INSERT INTO checkout_quotes(token,user_id,kind,terms,created_at,expires_at,order_id,pay_url)
+                VALUES(?,?,'recharge','{}',?,?,?,?)""", (secrets.token_urlsafe(24),user["id"],now,
+                order["expires_at"],oid,pay_info["pay_url"]))
     return order, pay_info
 
 
-def _mao_payment_matches(order, payment):
-    """回调、定时查单与人工查单共用同一笔冻结报价。"""
-    if order["provider"] != "baipiao":
+def _payment_matches(order, payment):
+    """人工查单、巡检与异步回调使用同一个冻结报价。"""
+    if not isinstance(payment, dict):
+        return False
+    if order["provider"] == "mock" and order.get("pay_merchant_id") == "mock":
+        return (payment.get("pid") == "mock" and str(payment.get("payer")) == str(order["user_id"])
+                and payment.get("out_trade_no") == order["out_trade_no"]
+                and payment.get("trade_no") == "MOCK-" + order["out_trade_no"]
+                and payment.get("amount") == order["amount"])
+    if order["provider"] in ("alipay", "wechat"):
+        if (not order.get("pay_merchant_id") or payment.get("pid") != order["pay_merchant_id"]
+                or payment.get("out_trade_no") != order["out_trade_no"]
+                or payment.get("type") != order["provider"] or not str(payment.get("trade_no") or "").strip()
+                or order.get("pay_amount_cny") is None):
+            return False
+    if order["provider"] == "epay":
+        if (not order.get("pay_merchant_id") or payment.get("pid") != order["pay_merchant_id"]
+                or payment.get("out_trade_no") != order["out_trade_no"]
+                or payment.get("type") != "alipay" or not str(payment.get("trade_no") or "").strip()
+                or order.get("pay_amount_cny") is None):
+            return False
+    want = order.get("pay_amount_cny")
+    if want is None:
         return True
     try:
-        amount = Decimal(str(payment.get("amount_mao")))
-        return (amount.is_finite() and order.get("pay_amount_mao") is not None
-                and amount == Decimal(str(order["pay_amount_mao"])) and amount > 0
-                and payment.get("pid") == order.get("pay_merchant_id")
-                and payment.get("out_trade_no") == order["out_trade_no"])
+        expected = Decimal(str(want))
+        got = Decimal(str(payment.get("amount_cny")))
+        return (got.is_finite() and expected.is_finite() and got >= expected >= Decimal("0.01")
+                and (order["provider"] not in ("alipay","wechat") or got == expected)
+                and got == got.quantize(Decimal("0.01")))
     except InvalidOperation:
         return False
 
 
 def settle_query(db, order, result):
-    if (order["provider"] not in S.payment_providers() or not result
-            or result.get("status") != "paid" or not _mao_payment_matches(order, result)):
+    order = db.get_order_by_trade_no(order["out_trade_no"])
+    if (not order or order["provider"] not in S.payment_providers() or not result
+            or result.get("status") != "paid" or not checkout.accept(db,order,result,"query")):
         return False
-    db.mark_order_paid(order["out_trade_no"], result.get("trade_no"), result.get("amount"))
     return fulfil(db, order["out_trade_no"])
 
 
@@ -166,43 +202,20 @@ def handle_notify(db, provider_name, headers, raw_body, params=None):
     otn = verified.get("out_trade_no")
     order = db.get_order_by_trade_no(otn)
     if order is None:
+        checkout.note(db,provider_name,verified,"未匹配到本站订单")
         _reject("unknown order", provider_name, otn)
         return True, "unknown order (ignored)"
     if order["provider"] != provider_name:
         # 用弱渠道建单、拿单号去打强渠道的 notify
+        checkout.note(db,provider_name,verified,"支付渠道不匹配")
         _reject("provider mismatch", provider_name, otn,
                 f"order.provider={order['provider']}")
         return False, "provider mismatch"
-    if not _mao_payment_matches(order, verified):
-        _reject("Mao quote mismatch", provider_name, otn)
+    if not checkout.accept(db,order,verified,"notify"):
+        _reject("amount mismatch", provider_name, otn)
         return False, "amount or merchant mismatch"
     if order["status"] == "completed":
         return True, "already completed"
-
-    # 金额闸门。只在两边都有人民币数时比对 —— 老库的在途单没有冻结值,
-    # 拿 NULL 当 0 比会把它们全判成少付。
-    want = order.get("pay_amount_cny")
-    got = verified.get("amount_cny")
-    if want is not None:
-        # 冻结值存在但不是个能收钱的数(汇率曾被填成 0 / 负数 / nan,
-        # 其中 nan 写进 REAL 列会被 SQLite 存成 NULL,所以这里也挡不住它 ——
-        # 真正挡 nan 的是写入侧校验与建单时的 >= 0.01)。
-        # 与「老库没冻结值」必须分开:那是历史兼容,这是数据写坏了,不能放行。
-        if not (float(want) >= 0.01):
-            _reject("bad payable", provider_name, otn, f"want={want}")
-            return False, "bad payable amount"
-        if got is None:
-            # 订单有应收基准,渠道却不报实付 —— 无从校验,不放行。
-            _reject("amount unverifiable", provider_name, otn,
-                    f"want={float(want):.2f}")
-            return False, "amount unverifiable"
-        if float(got) + CNY_TOLERANCE < float(want):
-            _reject("amount mismatch", provider_name, otn,
-                    f"want={float(want):.2f} got={float(got):.2f}")
-            return False, "amount mismatch"
-
-    # 第 5 层:条件更新。已是 paid/recharging 时 rowcount=0,继续往下走完成流程
-    db.mark_order_paid(otn, verified.get("trade_no"), verified.get("amount"))
     fulfil(db, otn)
     return True, "ok"
 
@@ -219,25 +232,64 @@ def fulfil(db, out_trade_no):
         return False
 
     order = db.get_order_by_trade_no(out_trade_no)
+    try:
+        return _fulfil_lease(db,order,lease)
+    except Conflict as exc:
+        # 用户已收到同系列赠送、原订阅已续费等情况，保留已收款事实，不能覆盖权益。
+        with db._conn() as c:
+            if c.execute("""UPDATE orders SET status='paid' WHERE id=? AND lease_version=?
+                    AND status='recharging'""",(order["id"],lease)).rowcount:
+                amount_key = "amount_cny" if order["pay_amount_cny"] is not None else "amount"
+                checkout.record(c,order["provider"],{"out_trade_no":out_trade_no,
+                    "trade_no":order["payment_trade_no"],amount_key:order["pay_amount"]},str(exc),"fulfil")
+        return False
+
+
+def _fulfil_lease(db, order, lease):
+    out_trade_no = order["out_trade_no"]
     user = db.get_user(order["user_id"])
     code = order.get("recharge_code") or f"PAY-{out_trade_no}"
 
-    # 造码(幂等:已存在则复用)后兑付。兑付本身有 claim + credit 双重幂等。
-    if db.get_code(code) is None:
-        db.create_code(code, order["amount"], type="balance",
-                       notes=f"order {out_trade_no}")
-    existing = db.get_code(code)
-    if existing["status"] == "unused":
-        # notify=False:对外的事实是 order.paid,不再发 code.redeemed,
-        # 否则返佣插件会对同一笔充值发放两次。
-        redeem(db, code, user, reason="recharge",
-               idem_key=f"recharge:{out_trade_no}",
-               meta={"order_id": order["id"], "out_trade_no": out_trade_no},
-               notify=False)
-
-    db.complete_order(out_trade_no, lease)
+    ledger = None
+    idem = f"recharge:{out_trade_no}"
+    with db._conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        # 先验证租约，后续任一步失败时完成状态也在同一事务内回滚。
+        if not db.complete_order(out_trade_no, lease, transaction=c):
+            return False
+        sale = c.execute("SELECT * FROM checkout_quotes WHERE order_id=? AND version_id IS NOT NULL",
+                         (order["id"],)).fetchone()
+        if sale:
+            subscriptions.activate(c,order["user_id"],sale["version_id"],out_trade_no,sale["kind"],
+                                   order["amount"],int(time.time()),target=sale["subscription_id"],
+                                   previous=sale["previous"])
+            return True
+        existing = db.get_code(code, transaction=c)
+        if not existing:
+            db.create_code(code, order["amount"], type="balance", notes=f"order {out_trade_no}", transaction=c)
+            existing = db.get_code(code, transaction=c)
+        if existing["type"] != "balance" or existing["value"] != order["amount"]:
+            raise OrderError("CODE_MISMATCH", "recharge code value mismatch")
+        if existing["status"] == "used":
+            # 兼容旧版已占用后中断的订单。禁止将他人的流水视为本单入账。
+            if existing["used_by"] != user["id"]:
+                raise OrderError("CODE_MISMATCH", "recharge code owner mismatch")
+            row, created = db.apply_credit(user["id"], order["amount"], "recharge", idem,
+                {"order_id": order["id"], "out_trade_no": out_trade_no, "code": code}, transaction=c)
+            if row["user_id"] != user["id"] or row["amount"] != order["amount"] or row["reason"] != "recharge":
+                raise OrderError("CREDIT_MISMATCH", "recharge ledger mismatch")
+            if created:
+                ledger = row
+        else:
+            ledger, _ = redeem(db, code, user, reason="recharge", idem_key=idem,
+                meta={"order_id": order["id"], "out_trade_no": out_trade_no}, notify=False, transaction=c)
+        managed_rebate = referrals.recharge(c,order,user)
+    if ledger:
+        publish_balance_change(ledger)
     order = db.get_order_by_trade_no(out_trade_no)
     inviter_id = (user or {}).get("inviter_id")
+    if managed_rebate:
+        order["managed_rebate"] = True
     emit("order.paid", order=order, user=user,
          inviter=db.get_user(inviter_id) if inviter_id else None)
     return True

@@ -7,7 +7,11 @@ Adapter 抽象基类 + 注册表。
 调度器和面板读 capabilities/columns 动态适配,加新网站零改动主程序。
 """
 import random
+import threading
 from abc import ABC
+from functools import lru_cache
+
+from core.routing import RouteIndex
 
 # 能力标记
 CAP_REFRESH = "refresh_token"   # token 会过期,需要刷新
@@ -43,6 +47,7 @@ class Adapter(ABC):
     refresh_interval = 0          # token 刷新周期(秒),0=不刷
     proxy = False                 # True=转发型(自带号池,请求原样透传给上游引擎)
     streaming = False             # True=取号后自产 OpenAI SSE(navos),实现 stream_chat
+    plugin_enabled = True         # 插件开关与管理员手动下线相互独立
     exhausted_is_dead = False     # 额度耗尽是否视为永久失效(由渠道声明)
     billing_mode = BILL_ESTIMATE  # 计量模式(见 BILL_* 常量);逆向渠道默认估算
     # True = 透传型 key 池:key 长期有效,没有 token/余额/配额这些我们能判的本地状态。
@@ -104,20 +109,92 @@ class Adapter(ABC):
 # ---- 注册表 ----
 
 _REGISTRY = {}
+_ROUTE_LOCK = threading.Lock()
 # 被下线的渠道名。注册表本身不读库 —— 值由 core/portal_state.apply_channel_switches()
 # 从 settings 推进来(启动一次 + 每次管理台改设置),免得把 settings/DB 那条链
 # 拉进这个纯模块。
 _DISABLED = set()
+_MODEL_POLICIES = {}
+
+
+def set_model_policies(policies):
+    global _MODEL_POLICIES
+    with _ROUTE_LOCK:
+        _MODEL_POLICIES = policies
+        _compile_routes.cache_clear()
+
+
+def configured_models():
+    return tuple(_MODEL_POLICIES)
+
+
+def model_policy(model):
+    return _MODEL_POLICIES.get(model, {})
+
+
+def route_enabled(channel, model):
+    """检查单模型开关。共享渠道名是首个模型的别名，也要受同样限制。"""
+    def allowed(name):
+        policy = model_policy(name)
+        return policy.get("published", True) and channel not in policy.get("disabled_channels", ())
+
+    if not allowed(model):
+        return False
+    ad = _REGISTRY.get(channel)
+    if model == channel and (getattr(ad, "shared_key", False) or getattr(ad, "provider_id", None)) and ad.models:
+        return allowed(ad.models[0])
+    return True
+
+
+def listed_models(ad, group_id, *, discovered_only=False):
+    names = ad.models
+    if hasattr(ad, "public_models"):
+        entries = ad.public_models(group_id)
+        # 空号池仍可在控制台配置预置型号。有发现结果时严格按账号分组过滤。
+        if entries or discovered_only or ad.public_models(None):
+            names = [entry["slug"] for entry in entries]
+    return [m for m in names if route_enabled(ad.name, m)]
+
+
+def media_kind(ad, name, price):
+    """广场和体验页共用能力判定，不能由展示渠道推测媒体能力。"""
+    from core import openai_images
+    kind = getattr(ad, "kind", "")
+    if ad.name == "gpt":
+        from core.gpt_web import MODEL
+        if name == MODEL:
+            return "image"
+    if openai_images.supports(ad, name):
+        return "image"
+    if kind == "generation":
+        kind = ad.model_kind(name)
+    elif callable(getattr(ad, "speech", None)):
+        kind = "speech"
+    if kind in ("video", "speech") and price.get("billing_mode") == "token":
+        return None
+    return kind if kind in ("image", "video", "speech") else None
 
 
 def register_adapter(adapter):
-    _REGISTRY[adapter.name] = adapter
+    with _ROUTE_LOCK:
+        _REGISTRY[adapter.name] = adapter
+        _compile_routes.cache_clear()
+
+
+def replace_data_adapters(previous, adapters):
+    """Publish a complete channel snapshot so unrelated routes never disappear on reload."""
+    global _REGISTRY
+    with _ROUTE_LOCK:
+        _REGISTRY = {n: ad for n, ad in _REGISTRY.items() if n not in previous} | adapters
+        _compile_routes.cache_clear()
 
 
 def unregister_adapter(name):
     """数据渠道被删或改名时摘掉。代码渠道不会走这里 —— 它们 import 即注册,
     进程活着就一直在。返回是否真的摘掉了什么。"""
-    return _REGISTRY.pop(name, None) is not None
+    with _ROUTE_LOCK:
+        _compile_routes.cache_clear()
+        return _REGISTRY.pop(name, None) is not None
 
 
 def get_adapter(name):
@@ -134,8 +211,10 @@ def set_disabled_channels(names):
     """设置下线渠道,返回规范化后的列表。名字的存在性由写入侧
     (site_settings.validate)校验;这里认不出的名字留着也只是没有效果。"""
     global _DISABLED
-    _DISABLED = {str(n).strip() for n in (names or []) if str(n).strip()}
-    return sorted(_DISABLED)
+    with _ROUTE_LOCK:
+        _DISABLED = {str(n).strip() for n in (names or []) if str(n).strip()}
+        _compile_routes.cache_clear()
+        return sorted(_DISABLED)
 
 
 def disabled_channels():
@@ -144,7 +223,8 @@ def disabled_channels():
 
 def enabled_adapters():
     """用户侧看得到、调得通的渠道。模型清单与模型广场用这个。"""
-    return {n: ad for n, ad in _REGISTRY.items() if n not in _DISABLED}
+    with _ROUTE_LOCK:
+        return {n: ad for n, ad in _REGISTRY.items() if n not in _DISABLED and getattr(ad, "plugin_enabled", True)}
 
 
 # ---- 路由:一个模型可以挂多个渠道 ----
@@ -173,8 +253,10 @@ def set_channel_routing(mapping):
         except (TypeError, ValueError):
             continue
         out[str(name).strip()] = {"priority": pr, "weight": max(0, wt)}
-    _ROUTING = out
-    return dict(_ROUTING)
+    with _ROUTE_LOCK:
+        _ROUTING = out
+        _compile_routes.cache_clear()
+        return channel_routing()
 
 
 def channel_routing():
@@ -188,72 +270,29 @@ def routing_of(name):
             int(cfg.get("weight", DEFAULT_WEIGHT)))
 
 
-def _candidates(model):
-    """声明了该模型(或名字就是该渠道)的已上线渠道,按注册顺序。"""
-    return [n for n, ad in enabled_adapters().items()
-            if model in ad.models or model == n]
+@lru_cache(maxsize=1)
+def _compile_routes(channels):
+    return RouteIndex(channels, route_enabled, routing_of)
 
 
-def _weighted_order(names, rng):
-    """按权重不放回地随机排序;权重 0 的按原顺序垫在最后。"""
-    weighted = [(n, routing_of(n)[1]) for n in names]
-    live = [(n, w) for n, w in weighted if w > 0]
-    zero = [n for n, w in weighted if w <= 0]
-    out = []
-    while live:
-        total = sum(w for _, w in live)
-        pick = rng.random() * total
-        for i, (n, w) in enumerate(live):
-            pick -= w
-            if pick < 0:
-                out.append(n)
-                live.pop(i)
-                break
-        else:
-            out.append(live.pop()[0])
-    return out + zero
+def _routes():
+    # GPT 发现和第三方适配器可直接替换或修改 models，不能只按渠道名缓存。
+    # 配置写入与编译互斥，发布后无需持锁抽签，也不缓存本次请求抽中的渠道。
+    with _ROUTE_LOCK:
+        return _compile_routes(tuple((n, tuple(ad.models)) for n, ad in _REGISTRY.items()
+                                     if n not in _DISABLED and getattr(ad, "plugin_enabled", True)))
 
 
 def model_routes(model, rng=None):
-    """一次请求该依次尝试的渠道名。空列表 = 未知模型。
-
-    先按 priority 从高到低分档,每档内按 weight 随机排,拼成一条候选序列。
-    调用方从头试,失败换下一个 —— 「A 渠道号池打空了,B 渠道上明明有同一个模型」
-    这种事原先只能吃 503。
-    """
-    names = _candidates(model)
-    if not names:
-        return []
-    rng = rng or _RNG
-    tiers = {}
-    for n in names:
-        tiers.setdefault(routing_of(n)[0], []).append(n)
-    out = []
-    for pr in sorted(tiers, reverse=True):
-        out.extend(_weighted_order(tiers[pr], rng))
-    return out
+    """按优先级降序，同档按权重不放回抽签，零权重渠道只兜底。"""
+    return _routes().order(model, rng or _RNG)
 
 
 def primary_channel(model):
-    """确定性的首选渠道(最高 priority,同档取 weight 最大,再同则注册顺序)。
-    给清单与广场标 owned_by 用,不掷随机数,否则同一页两次刷新归属会变。"""
-    names = _candidates(model)
-    if not names:
-        return None
-    return max(names, key=lambda n: (routing_of(n)[0], routing_of(n)[1], -names.index(n)))
+    """确定性目录归属，不能代替实际请求调度。"""
+    return _routes().primary.get(model)
 
 
 def model_to_channel():
-    """模型名 -> 首选 channel 的扁平映射。
-
-    下线的渠道不进这张表:它的模型在 /v1/* 上就是「未知模型」(404),与清单里
-    看不到它保持同一口径 —— 一边看不到另一边还调得通,是最难查的那种不一致。
-    同一模型挂了多个渠道时只给首选那个;要完整候选序列用 model_routes()。
-    """
-    m = {}
-    for name, ad in enabled_adapters().items():
-        for model in ad.models:
-            if model not in m:
-                m[model] = primary_channel(model)
-        m.setdefault(name, name)  # channel 名本身也可作为 model
-    return m
+    """保持原有独立字典契约，调用者改动不会污染调度索引。"""
+    return _routes().primary.copy()

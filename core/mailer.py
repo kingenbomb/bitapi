@@ -30,7 +30,7 @@ class MailError(RuntimeError):
 def configured():
     """host 与发件地址都有才算配了。少一个就是没配 —— 半配的状态下发信必失败,
     不如在入口处说清楚。"""
-    return bool(S.smtp_host() and S.smtp_from())
+    return bool(S.mail_enabled() and S.smtp_host() and S.smtp_from())
 
 
 def _connect():

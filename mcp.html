@@ -37,7 +37,7 @@
         <p class="intro-text">用一把 bit-api 密钥，把 TinyFish 的网页工具接到你正在使用的 AI 客户端。配置一次，之后直接用自然语言提问。</p>
         <div class="endpoint-box">
           <div class="endpoint-label"><span>MCP 服务地址</span><span class="protocol">Streamable HTTP</span></div>
-          <div class="endpoint-value"><code id="endpoint">https://ai.baipiao.co/mcp</code><button class="copy-button" type="button" data-copy="endpoint" aria-label="复制 MCP 服务地址" hidden>复制地址</button></div>
+          <div class="endpoint-value"><code id="endpoint">https://YOUR_BITAPI_HOST/mcp</code><button class="copy-button" type="button" data-copy="endpoint" aria-label="复制 MCP 服务地址" hidden>复制地址</button></div>
           <p>使用本站 API 密钥鉴权，无需另行注册 TinyFish。</p>
         </div>
       </div>
@@ -61,7 +61,7 @@
             <div class="client-content">
               <p>在用户目录下的 <code>~/.codex/config.toml</code> 加入以下内容。Windows 默认位置是 <code>%USERPROFILE%\.codex\config.toml</code>；如果设置过 <code>CODEX_HOME</code>，使用该目录中的配置文件。</p>
               <div class="code-block"><div class="code-heading"><span>config.toml</span><button class="copy-button" type="button" data-copy="codex-config" aria-label="复制 Codex 配置" hidden>复制配置</button></div><pre tabindex="0" aria-label="Codex 配置"><code id="codex-config">[mcp_servers.tinyfish]
-url = "https://ai.baipiao.co/mcp"
+url = "https://YOUR_BITAPI_HOST/mcp"
 http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
               <p>保存后重启 Codex，在 MCP 工具列表中检查 <code>tinyfish</code>；CLI 也可以运行 <code>codex mcp list</code> 查看是否已添加。</p>
               <p class="supporting">如果希望通过环境变量提供密钥，可将 <code>http_headers</code> 一行改为 <code>bearer_token_env_var = "BITAPI_MCP_KEY"</code>，并在启动 Codex 前设置此变量。桌面端需要完全退出并重新打开，才能读取新的环境变量。<a href="https://developers.openai.com/codex/mcp" target="_blank" rel="noopener noreferrer">Codex 官方说明 ↗</a></p>
@@ -71,7 +71,7 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
             <summary><span>Claude Code <small>终端命令</small></span></summary>
             <div class="client-content">
               <p>在终端执行下面这条完整命令。<code>--scope user</code> 让此配置在你的不同项目中都可使用。</p>
-              <div class="code-block"><div class="code-heading"><span>Terminal · 单行命令</span><button class="copy-button" type="button" data-copy="claude-config" aria-label="复制 Claude Code 命令" hidden>复制命令</button></div><pre tabindex="0" aria-label="Claude Code 命令"><code id="claude-config">claude mcp add --transport http --scope user tinyfish https://ai.baipiao.co/mcp --header "Authorization: Bearer YOUR_BITAPI_KEY"</code></pre></div>
+              <div class="code-block"><div class="code-heading"><span>Terminal · 单行命令</span><button class="copy-button" type="button" data-copy="claude-config" aria-label="复制 Claude Code 命令" hidden>复制命令</button></div><pre tabindex="0" aria-label="Claude Code 命令"><code id="claude-config">claude mcp add --transport http --scope user tinyfish https://YOUR_BITAPI_HOST/mcp --header "Authorization: Bearer YOUR_BITAPI_KEY"</code></pre></div>
               <p>重新打开 Claude Code，输入 <code>/mcp</code> 检查连接状态；也可以在终端运行 <code>claude mcp list</code>。看到 <code>tinyfish</code> 已连接后，再发送下方示例。</p>
               <p class="supporting">这是 Claude Code 的配置方式。<a href="https://code.claude.com/docs/en/mcp" target="_blank" rel="noopener noreferrer">Claude Code 官方说明 ↗</a></p>
             </div>
@@ -83,7 +83,7 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
               <div class="code-block"><div class="code-heading"><span>mcp.json</span><button class="copy-button" type="button" data-copy="cursor-config" aria-label="复制 Cursor 配置" hidden>复制配置</button></div><pre tabindex="0" aria-label="Cursor 配置"><code id="cursor-config">{
   "mcpServers": {
     "tinyfish": {
-      "url": "https://ai.baipiao.co/mcp",
+      "url": "https://YOUR_BITAPI_HOST/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_BITAPI_KEY"
       }
@@ -102,7 +102,7 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
   "mcp": {
     "tinyfish": {
       "type": "remote",
-      "url": "https://ai.baipiao.co/mcp",
+      "url": "https://YOUR_BITAPI_HOST/mcp",
       "enabled": true,
       "oauth": false,
       "headers": {
@@ -118,9 +118,9 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
           <details class="client">
             <summary><span>其他 MCP 客户端 <small>通用连接信息</small></span></summary>
             <div class="client-content">
-              <dl class="connection-fields"><dt>类型</dt><dd>远程 MCP / Streamable HTTP</dd><dt>地址</dt><dd><code>https://ai.baipiao.co/mcp</code></dd><dt>请求头</dt><dd><code>Authorization: Bearer YOUR_BITAPI_KEY</code></dd></dl>
+              <dl class="connection-fields"><dt>类型</dt><dd>远程 MCP / Streamable HTTP</dd><dt>地址</dt><dd><code>https://YOUR_BITAPI_HOST/mcp</code></dd><dt>请求头</dt><dd><code>Authorization: Bearer YOUR_BITAPI_KEY</code></dd></dl>
               <p>如果客户端只有 URL 输入框、不支持请求头，可使用下方兼容地址。替换密钥后再填入客户端。</p>
-              <div class="code-block"><div class="code-heading"><span>仅 URL 的兼容方式</span><button class="copy-button" type="button" data-copy="url-config" aria-label="复制兼容地址" hidden>复制地址</button></div><pre tabindex="0" aria-label="兼容地址"><code id="url-config">https://ai.baipiao.co/mcp?key=YOUR_BITAPI_KEY</code></pre></div>
+              <div class="code-block"><div class="code-heading"><span>仅 URL 的兼容方式</span><button class="copy-button" type="button" data-copy="url-config" aria-label="复制兼容地址" hidden>复制地址</button></div><pre tabindex="0" aria-label="兼容地址"><code id="url-config">https://YOUR_BITAPI_HOST/mcp?key=YOUR_BITAPI_KEY</code></pre></div>
               <p class="supporting">优先用请求头。兼容地址包含密钥，可能出现在历史记录或日志中，请勿公开分享。仅支持本地 stdio 的客户端需要自行配置支持 HTTP 的桥接工具。</p>
             </div>
           </details>

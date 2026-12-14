@@ -5,6 +5,8 @@
 #
 # 默认密钥不能上公网:容器里监听 0.0.0.0,不改 BITAPI_JWT_SECRET / API_KEY / ADMIN_KEY
 # 进程会拒绝启动(core/preflight.py)。把 .env.example 抄成 .env 填好再起。
+FROM node:24-bookworm-slim AS magpie-node
+FROM oven/bun:1.3.10 AS magpie-bun
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -25,6 +27,9 @@ RUN pip install -r requirements.txt
 # 估算 token 用的编码表在构建时拉好:线上容器往往不出网,拉不到会退化成「字符数/4」粗估
 RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 
+COPY --from=magpie-node /usr/local/bin/node /usr/local/bin/node
+COPY --from=magpie-bun /usr/local/bin/bun /usr/local/bin/bun
+RUN node --version && bun --version
 COPY . .
 
 # 不以 root 跑;/data 是唯一可写的地方

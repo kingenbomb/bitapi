@@ -1,6 +1,12 @@
 (function () {
   "use strict";
 
+  document.querySelectorAll("code").forEach((node) => {
+    if (node.textContent.includes("https://YOUR_BITAPI_HOST/")) {
+      node.textContent = node.textContent.replaceAll("https://YOUR_BITAPI_HOST/", location.origin + "/");
+    }
+  });
+
   const root = document.documentElement;
   const themeButton = document.getElementById("theme-toggle");
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");

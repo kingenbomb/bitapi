@@ -5,14 +5,17 @@
 
 与号池库(core/db.py 的 accounts 表)共用同一个 SQLite 文件,但表相互独立。
 分组套餐模式(subscription 型):用户属于某 group,group 决定可用模型白名单、
-倍率、日/周/月用量上限、每用户并发。不扣余额,usage_logs 仅记录用量供展示与限额聚合。
+倍率、日/周/月用量上限、每用户并发。余额策略按预占和实耗结算，配额与免费策略只计量。
 """
 import json
 import sqlite3
 import time
+from contextlib import nullcontext
 
-from core import auth
+from core import auth, cases, organizations, enterprise_trade, site_release, checkout, incidents, referrals, refundable, subscriptions, teams, wallet, workforce
+from core import usage_reports, verification
 from core.db import ThreadConns
+from core.usage_reports import USAGE_REQUEST_SQL, USAGE_SNAPSHOT_SQL
 
 # 用户状态
 US_ACTIVE = "active"
@@ -22,7 +25,14 @@ US_DISABLED = "disabled"
 KS_ACTIVE = "active"
 KS_DISABLED = "disabled"
 
-SCHEMA = """
+
+def personal_project(user_id):
+    """个人空间随账号存在。旧 Key 按持有人解析，旧日志不反推归属。"""
+    return {"id": f"personal-{user_id}", "name": "默认项目",
+            "workspace": "个人空间", "owner_id": user_id}
+
+
+SCHEMA = workforce.SCHEMA + incidents.SCHEMA + wallet.SCHEMA + subscriptions.SCHEMA + """
 CREATE TABLE IF NOT EXISTS groups (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     name              TEXT NOT NULL UNIQUE,
@@ -52,7 +62,7 @@ CREATE TABLE IF NOT EXISTS users (
     role              TEXT DEFAULT 'user',   -- user | admin
     status            TEXT DEFAULT 'active',
     group_id          INTEGER,               -- 当前套餐组
-    balance           REAL DEFAULT 0,        -- 可用余额(美元),credit_ledger 的投影
+    balance           REAL DEFAULT 0,        -- 账面余额(美元),credit_ledger 的投影
     total_spent       REAL DEFAULT 0,        -- 累计消费(美元)
     email_verified_at INTEGER DEFAULT 0,
     display_name      TEXT,                  -- 昵称,空则回落邮箱前缀
@@ -128,6 +138,15 @@ CREATE TABLE IF NOT EXISTS registration_codes (
     sent        INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS registration_sms (
+    phone_hash  TEXT PRIMARY KEY,
+    proof       TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    sent        INTEGER NOT NULL DEFAULT 0
+);
+
 -- 找回密码的一次性令牌。只存 SHA-256:库泄露时拿不到能直接用的链接。
 -- 用掉(used_at)或过期(expires_at)都作废;同一用户新发一张时旧的一并作废。
 CREATE TABLE IF NOT EXISTS password_resets (
@@ -140,41 +159,6 @@ CREATE TABLE IF NOT EXISTS password_resets (
     FOREIGN KEY(user_id) REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS idx_pwreset_user ON password_resets(user_id);
-
--- 白嫖社区身份与本地用户是一对一。subject 只存 Flarum users.id 的字符串；
--- username/name/email 都是展示快照，不能拿来认人或自动合并账号。
-CREATE TABLE IF NOT EXISTS community_identities (
-    subject       TEXT PRIMARY KEY,
-    user_id       INTEGER NOT NULL UNIQUE,
-    username      TEXT NOT NULL,
-    name          TEXT,
-    email         TEXT NOT NULL,
-    bound_at      INTEGER NOT NULL,
-    last_login_at INTEGER NOT NULL,
-    FOREIGN KEY(user_id) REFERENCES users(id)
-);
-
--- 浏览器 OAuth 短流程。state 与浏览器 nonce 只存 SHA-256；ready 后保存的
--- userinfo 是社区 access token 换回的快照，access token 本身绝不落库。
-CREATE TABLE IF NOT EXISTS community_auth_flows (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    state_hash        TEXT NOT NULL UNIQUE,
-    nonce_hash        TEXT NOT NULL UNIQUE,
-    purpose           TEXT NOT NULL CHECK(purpose IN ('login','bind')),
-    initiator_user_id INTEGER,
-    referral_code     TEXT,
-    status            TEXT NOT NULL DEFAULT 'pending',
-    subject           TEXT,
-    username          TEXT,
-    name              TEXT,
-    email             TEXT,
-    expires_at        INTEGER NOT NULL,
-    created_at        INTEGER NOT NULL,
-    used_at           INTEGER DEFAULT 0,
-    FOREIGN KEY(initiator_user_id) REFERENCES users(id)
-);
-CREATE INDEX IF NOT EXISTS idx_community_flow_expiry
-    ON community_auth_flows(status, expires_at);
 
 CREATE TABLE IF NOT EXISTS settings (
     key    TEXT PRIMARY KEY,
@@ -251,14 +235,16 @@ CREATE INDEX IF NOT EXISTS idx_order_status ON orders(status);
 CREATE TABLE IF NOT EXISTS channels (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL UNIQUE,
-    type        TEXT NOT NULL DEFAULT 'openai',   -- 目前只有 openai(兼容协议)
+    type        TEXT NOT NULL DEFAULT 'openai',   -- openai / image / video / speech / 反代插件 ID
     base_url    TEXT NOT NULL,                    -- 如 https://api.example.com/v1
     chat_path   TEXT DEFAULT '/chat/completions',
+    video_specs TEXT,                             -- 可选的分辨率与秒数组合
     models      TEXT,                             -- JSON 数组:对外模型名
     model_map   TEXT,                             -- JSON 对象:对外名 → 上游名
     headers     TEXT,                             -- JSON 对象:额外请求头
     timeout     INTEGER DEFAULT 0,                -- 秒,0 = 用 BITAPI_TIMEOUT
     key_concurrency INTEGER DEFAULT 0,            -- 每个号同时处理的请求上限,0=不限
+    shared_key INTEGER NOT NULL DEFAULT 0,         -- 用户自建的共享 Key 渠道
     notes       TEXT,
     created_at  INTEGER,
     updated_at  INTEGER
@@ -266,6 +252,18 @@ CREATE TABLE IF NOT EXISTS channels (
 
 -- 结对单价定价表。价格单位:token 类为「美元/1M token」,per_request 为「美元/次」。
 -- long_* 为长上下文阶梯(整次跳档):total_ctx > long_threshold 时该项换用长档单价。
+-- 模型以最后一次发布的完整配置为准，定价仍以 model_pricing 为准。
+CREATE TABLE IF NOT EXISTS catalog_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    actor_id INTEGER NOT NULL,
+    before_json TEXT,
+    after_json TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_catalog_target ON catalog_changes(kind, target, id);
+
 CREATE TABLE IF NOT EXISTS model_pricing (
     id                     INTEGER PRIMARY KEY AUTOINCREMENT,
     model_pattern          TEXT NOT NULL,          -- 精确名或 'prefix*'
@@ -306,37 +304,19 @@ CREATE TABLE IF NOT EXISTS model_status (
 );
 CREATE INDEX IF NOT EXISTS idx_model_status_key_time
     ON model_status(channel, model, checked_at);
-"""
+CREATE TABLE IF NOT EXISTS signup_limits(
+    user_id INTEGER PRIMARY KEY, concurrent INTEGER NOT NULL, rpm INTEGER NOT NULL);
+""" + checkout.SCHEMA + referrals.SCHEMA + cases.SCHEMA + refundable.SCHEMA + site_release.SCHEMA + organizations.SCHEMA + enterprise_trade.SCHEMA + teams.SCHEMA
 
-_JSON_COLS = {"supported_models", "meta", "pricing_snapshot",
-              "allowed_models", "allowed_ips", "models", "model_map", "headers"}
+_JSON_COLS = {"price_rules", "supported_models", "meta", "pricing_snapshot",
+              "allowed_models", "allowed_ips", "models", "model_map", "headers", "video_specs"}
 
 
-class CommunityFlowError(RuntimeError):
+class RegistrationInviteError(RuntimeError):
     pass
 
 
-class CommunityInviteError(RuntimeError):
-    pass
-
-
-class CommunityLevelError(RuntimeError):
-    pass
-
-
-class CommunityEmailConflict(RuntimeError):
-    pass
-
-
-class CommunityIdentityConflict(RuntimeError):
-    pass
-
-
-class CommunityUserDisabled(RuntimeError):
-    pass
-
-
-class CommunityAffCodeConflict(RuntimeError):
+class RegistrationEmailConflict(RuntimeError):
     pass
 
 
@@ -368,12 +348,24 @@ class UserDB:
         def cols(table):
             return {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
 
+        if "price_rules" not in cols("model_pricing"):
+            c.execute("ALTER TABLE model_pricing ADD COLUMN price_rules TEXT NOT NULL DEFAULT '{}'")
         if "attempts" not in cols("email_verifications"):
             c.execute("ALTER TABLE email_verifications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
         c.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
             id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
             action TEXT NOT NULL, target TEXT, before_state TEXT, after_state TEXT,
             changes TEXT, ip TEXT, status INTEGER NOT NULL DEFAULT 0)""")
+
+        if "login_network" not in cols("personal_sessions"):
+            c.execute("ALTER TABLE personal_sessions ADD COLUMN login_network TEXT")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_users_inviter ON users(inviter_id)")
+        audit_cols = cols("admin_audit")
+        for column in ("actor_email", "actor_role", "auth_type", "request_id", "user_agent", "duration_ms", "event"):
+            if column not in audit_cols:
+                kind = "INTEGER" if column == "duration_ms" else "TEXT"
+                c.execute(f"ALTER TABLE admin_audit ADD COLUMN {column} {kind}")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_audit_at ON admin_audit(at)")
 
         # model_status 旧版是 (channel,model) 主键的"只存最新"表,还带 probe 列;
         # 改成追加式历史表。该表数据由小时巡检可再生,直接重建(SCHEMA 全是
@@ -390,10 +382,15 @@ class UserDB:
         # 数据渠道的「每号并发」:老库没有这一列,0 = 沿用原来不限并发的口径。
         if "key_concurrency" not in cols("channels"):
             c.execute("ALTER TABLE channels ADD COLUMN key_concurrency INTEGER DEFAULT 0")
+        if "video_specs" not in cols("channels"):
+            c.execute("ALTER TABLE channels ADD COLUMN video_specs TEXT")
+        if "shared_key" not in cols("channels"):
+            c.execute("ALTER TABLE channels ADD COLUMN shared_key INTEGER NOT NULL DEFAULT 0")
 
-        if "community_level" not in cols("community_auth_flows"):
+        old_flows = cols("community_auth_flows")
+        if old_flows and "community_level" not in old_flows:
             c.execute("ALTER TABLE community_auth_flows ADD COLUMN community_level INTEGER")
-        if "referral_code" not in cols("community_auth_flows"):
+        if old_flows and "referral_code" not in old_flows:
             c.execute("ALTER TABLE community_auth_flows ADD COLUMN referral_code TEXT")
 
         added = cols("usage_logs")
@@ -406,6 +403,8 @@ class UserDB:
                 ("account_cost", "REAL")):
             if name not in added:
                 c.execute(f"ALTER TABLE usage_logs ADD COLUMN {name} {ddl}")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_usage_request_user "
+                  f"ON usage_logs(({USAGE_REQUEST_SQL}), user_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_usage_account_time ON usage_logs(upstream_account_id, created_at)")
         c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('pool_usage_tracking_since',?)",
                   (json.dumps(int(time.time())),))
@@ -469,6 +468,10 @@ class UserDB:
 
     def _conn(self):
         return self._conns.get()
+
+    def gateway_write(self, action, *args):
+        """在网关写入队列中执行短事务，提交成功后才向调用方返回。"""
+        return self._conns.gateway_write(action, *args)
 
     @staticmethod
     def _row(r):
@@ -577,8 +580,9 @@ class UserDB:
         后者过期了也算:字段还指着它,清掉组就等于把那段历史指空。"""
         with self._conn() as c:
             return c.execute(
-                "SELECT COUNT(*) n FROM users WHERE group_id=? OR plan_group_id=?",
-                (group_id, group_id)).fetchone()["n"]
+                "SELECT COUNT(*) + (SELECT COUNT(*) FROM organizations WHERE group_id=?) n "
+                "FROM users WHERE group_id=? OR plan_group_id=?",
+                (group_id, group_id, group_id)).fetchone()["n"]
 
     def delete_group(self, group_id):
         """删组,连带删掉挂在它名下的分组专属定价。
@@ -596,14 +600,18 @@ class UserDB:
         now = int(time.time())
         with self._conn() as c:
             c.execute("BEGIN IMMEDIATE")
-            c.execute("DELETE FROM registration_codes WHERE expires_at<=?", (now,))
+            policy = verification.values(c)
+            cooldown, ttl = policy["code_cooldown"], policy["code_minutes"] * 60
+            c.execute("DELETE FROM registration_codes WHERE expires_at<=? AND created_at<=?",
+                      (now, now - cooldown))
             previous = c.execute("SELECT created_at FROM registration_codes WHERE email=?",
                                  (email,)).fetchone()
-            if previous and previous["created_at"] + 60 > now:
-                raise RegistrationCodeCooldown(previous["created_at"] + 60 - now)
+            if previous and previous["created_at"] + cooldown > now:
+                raise RegistrationCodeCooldown(previous["created_at"] + cooldown - now)
             c.execute("INSERT OR REPLACE INTO registration_codes"
                       "(email,code_hash,created_at,expires_at,attempts,sent) VALUES(?,?,?,?,0,0)",
-                      (email, code_hash, now, now + 900))
+                      (email, code_hash, now, now + ttl))
+            return cooldown, ttl
 
     def finish_registration_mail(self, email, code_hash, sent):
         with self._conn() as c:
@@ -615,7 +623,8 @@ class UserDB:
                           (email, code_hash))
 
     def register_verified_user(self, email, code, password_hash, aff_code,
-                               group_id, invite_code, require_invite):
+                               group_id, invite_code, require_invite, terms_id=None, referral_code="",
+                               phone="", sms_code=""):
         """邮箱证明、邀请码占用、建号同一事务；失败不消耗验证码或邀请码。"""
         now = int(time.time())
         with self._conn() as c:
@@ -625,36 +634,50 @@ class UserDB:
                 raise RegistrationCodeError("请先获取邮件验证码")
             if proof["expires_at"] <= now:
                 raise RegistrationCodeError("验证码已过期，请重新获取")
-            if proof["attempts"] >= 5:
+            if proof["attempts"] >= verification.values(c)["code_attempts"]:
                 raise RegistrationCodeError("验证码错误次数过多，请重新获取")
             if not auth.verify_password(code, proof["code_hash"]):
                 c.execute("UPDATE registration_codes SET attempts=attempts+1 WHERE email=?", (email,))
                 c.commit()  # 错误次数必须保留，不能随下面的异常回滚。
                 raise RegistrationCodeError("邮件验证码不正确")
             if c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone():
-                raise CommunityEmailConflict("email already registered")
+                raise RegistrationEmailConflict("email already registered")
+            try:
+                verification.consume_sms(c, email, phone, sms_code, now)
+            except verification.InvalidProof as exc:
+                c.commit()  # 到这里仅可能写入短信失败计数。
+                raise RegistrationCodeError(str(exc)) from exc
             role = "user" if c.execute("SELECT 1 FROM users LIMIT 1").fetchone() else "admin"
             inviter_id = None
             claimed = None
             if role != "admin":
                 if require_invite and not invite_code:
-                    raise CommunityInviteError("invite code required")
+                    raise RegistrationInviteError("invite code required")
                 if invite_code:
-                    inviter = None if require_invite else c.execute(
-                        "SELECT id FROM users WHERE aff_code=? AND status=?", (invite_code, US_ACTIVE)).fetchone()
+                    inviter = None if require_invite else referrals.find_inviter(c, invite_code)
                     if inviter:
                         inviter_id = inviter["id"]
                     else:
                         invite = c.execute("SELECT * FROM redeem_codes WHERE code=?", (invite_code,)).fetchone()
                         if (not invite or invite["type"] != "invitation" or invite["status"] != "unused"
                                 or (invite["expires_at"] and invite["expires_at"] < now)):
-                            raise CommunityInviteError("invalid invite code")
+                            raise RegistrationInviteError("invalid invite code")
                         claimed = invite_code
+                if referral_code:
+                    referrer = referrals.find_inviter(c, referral_code)
+                    if not referrer or (inviter_id and inviter_id != referrer["id"]):
+                        raise RegistrationInviteError("返佣码失效或与邀请来源不一致")
+                    inviter_id = referrer["id"]
             cur = c.execute(
                 "INSERT INTO users(email,password_hash,role,group_id,inviter_id,aff_code,created_at,email_verified_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
                 (email, password_hash, role, group_id, inviter_id, aff_code, now, now))
             uid = cur.lastrowid
+            concurrent = site_release.setting(c, "signup_concurrency", 0)
+            rpm = site_release.setting(c, "signup_rpm", 0)
+            if concurrent or rpm:
+                c.execute("INSERT INTO signup_limits(user_id,concurrent,rpm) VALUES(?,?,?)", (uid, concurrent, rpm))
+            workforce.registration(c, uid, "email", group_id, terms_id, now)
             self._grant_invite_reward(c, uid, now)
             if claimed:
                 c.execute("UPDATE redeem_codes SET status='used',used_by=?,used_at=? WHERE code=?",
@@ -676,7 +699,8 @@ class UserDB:
     def get_user(self, user_id):
         with self._conn() as c:
             return self._row(c.execute(
-                "SELECT * FROM users WHERE id=?", (user_id,)).fetchone())
+                """SELECT u.*, l.concurrent signup_concurrency,l.rpm signup_rpm
+                FROM users u LEFT JOIN signup_limits l ON u.id=l.user_id WHERE u.id=?""", (user_id,)).fetchone())
 
     def get_user_by_email(self, email):
         with self._conn() as c:
@@ -686,7 +710,8 @@ class UserDB:
     def get_user_by_aff_code(self, aff_code):
         with self._conn() as c:
             return self._row(c.execute(
-                "SELECT * FROM users WHERE aff_code=?", (aff_code,)).fetchone())
+                """SELECT * FROM users WHERE aff_code=? OR id=(
+                    SELECT owner FROM referral_codes WHERE code=? AND active=1)""", (aff_code, aff_code)).fetchone())
 
     def count_users(self):
         with self._conn() as c:
@@ -700,7 +725,6 @@ class UserDB:
 
     def _grant_invite_reward(self, conn, user_id, now):
         """注册事务内判定资格、人数上限并入账，和建号共同提交。"""
-        from core import site_settings as settings
         user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         if not user["inviter_id"] or not user["email_verified_at"]:
             return
@@ -708,19 +732,10 @@ class UserDB:
                                (user["inviter_id"], US_ACTIVE)).fetchone()
         if not inviter:
             return
-        raw = conn.execute("SELECT value FROM settings WHERE key='invite_rewards'").fetchone()
-        policy = settings.invite_rewards(stored=(
-            json.loads(raw["value"]) if raw else settings.invite_reward_defaults()))
+        policy = referrals.fixed_policy(conn, inviter["id"])
         if not policy["enabled"]:
             return
-        rewarded = conn.execute(
-            "SELECT COUNT(*) FROM credit_ledger WHERE user_id=? AND reason='affiliate' "
-            "AND json_extract(meta,'$.kind')='fixed_invite'", (inviter["id"],)).fetchone()[0]
-        if policy["max_invitees"] and rewarded >= policy["max_invitees"]:
-            return
-        self.apply_credit(inviter["id"], policy["amount"], "affiliate", f"aff:invite:{user_id}",
-                          meta={"kind": "fixed_invite", "source_user_id": user_id},
-                          transaction=conn, now=now)
+        referrals.registered(self,conn,inviter["id"],user_id,policy,now)
 
     def invite_reward_count(self, user_id):
         with self._conn() as conn:
@@ -736,246 +751,33 @@ class UserDB:
         with self._conn() as c:
             c.execute(f"UPDATE users SET {cols} WHERE id=?", vals)
 
-    # ---- 白嫖社区登录 ----
-
-    def create_community_flow(self, state_hash, nonce_hash, purpose,
-                              initiator_user_id, expires_at, referral_code=""):
-        now = int(time.time())
-        with self._conn() as c:
-            # 流程只有五分钟寿命；每次开新流程时顺手清掉过期行，不另起定时器。
-            c.execute("DELETE FROM community_auth_flows WHERE expires_at<?", (now,))
-            cur = c.execute(
-                "INSERT INTO community_auth_flows("
-                "state_hash,nonce_hash,purpose,initiator_user_id,status,"
-                "expires_at,created_at,referral_code) VALUES(?,?,?,?,?,?,?,?)",
-                (state_hash, nonce_hash, purpose, initiator_user_id,
-                 "pending", expires_at, now, referral_code))
-            return cur.lastrowid
-
-    def claim_community_flow(self, state_hash, nonce_hash, now=None):
-        """callback 原子占用 state；同一个回调只能有一个请求进入换 token。"""
-        now = int(time.time()) if now is None else int(now)
-        with self._conn() as c:
-            changed = c.execute(
-                "UPDATE community_auth_flows SET status='exchanging' "
-                "WHERE state_hash=? AND nonce_hash=? AND status='pending' "
-                "AND expires_at>=?",
-                (state_hash, nonce_hash, now)).rowcount
-            if changed != 1:
-                return None
-            return self._row(c.execute(
-                "SELECT * FROM community_auth_flows WHERE state_hash=?",
-                (state_hash,)).fetchone())
-
-    def ready_community_flow(self, flow_id, profile, expires_at):
-        """把服务端换回的 userinfo 冻到 flow；上游 access token 不落库。"""
-        with self._conn() as c:
-            return c.execute(
-                "UPDATE community_auth_flows SET status='ready',subject=?,"
-                "username=?,name=?,email=?,community_level=?,expires_at=? "
-                "WHERE id=? AND status='exchanging'",
-                (profile["id"], profile["username"], profile.get("name"),
-                 profile["email"], profile.get("community_level"),
-                 expires_at, flow_id)).rowcount == 1
-
-    def get_ready_community_flow(self, nonce_hash, now=None):
-        now = int(time.time()) if now is None else int(now)
-        with self._conn() as c:
-            return self._row(c.execute(
-                "SELECT * FROM community_auth_flows "
-                "WHERE nonce_hash=? AND status='ready' AND expires_at>=?",
-                (nonce_hash, now)).fetchone())
-
-    def get_community_identity_by_user(self, user_id):
-        with self._conn() as c:
-            return self._row(c.execute(
-                "SELECT * FROM community_identities WHERE user_id=?",
-                (user_id,)).fetchone())
-
-    def get_community_identity_by_subject(self, subject):
-        with self._conn() as c:
-            return self._row(c.execute(
-                "SELECT * FROM community_identities WHERE subject=?",
-                (str(subject),)).fetchone())
-
-    @staticmethod
-    def _consume_community_flow(c, flow_id, now):
-        changed = c.execute(
-            "UPDATE community_auth_flows SET status='used',used_at=? "
-            "WHERE id=? AND status='ready' AND expires_at>=?",
-            (now, flow_id, now)).rowcount
-        if changed != 1:
-            raise CommunityFlowError("community flow invalid or expired")
-
-    def finish_community_login(self, flow_id, now=None):
-        """已绑定身份登录并消费 flow；未知身份返回 None 且不消费。"""
-        now = int(time.time()) if now is None else int(now)
-        c = self._conn()
-        try:
-            c.execute("BEGIN IMMEDIATE")
-            flow = c.execute(
-                "SELECT * FROM community_auth_flows WHERE id=? "
-                "AND purpose='login' AND status='ready' AND expires_at>=?",
-                (flow_id, now)).fetchone()
-            if flow is None:
-                raise CommunityFlowError("community flow invalid or expired")
-            identity = c.execute(
-                "SELECT * FROM community_identities WHERE subject=?",
-                (flow["subject"],)).fetchone()
-            if identity is None:
-                c.rollback()
-                return None
-            user = c.execute("SELECT * FROM users WHERE id=?",
-                             (identity["user_id"],)).fetchone()
-            if user is None or user["status"] != US_ACTIVE:
-                raise CommunityUserDisabled("community user is disabled")
-            c.execute(
-                "UPDATE community_identities SET username=?,name=?,email=?,"
-                "last_login_at=? WHERE subject=?",
-                (flow["username"], flow["name"], flow["email"], now,
-                 flow["subject"]))
-            self._consume_community_flow(c, flow_id, now)
-            result = self._row(user)
-            c.commit()
-            return result
-        except Exception:
-            if c.in_transaction:
-                c.rollback()
-            raise
-
-    def bind_community_identity(self, flow_id, user_id, now=None):
-        """把 ready flow 的社区身份绑给发起用户，并与 flow 消费同事务提交。"""
-        now = int(time.time()) if now is None else int(now)
-        c = self._conn()
-        try:
-            c.execute("BEGIN IMMEDIATE")
-            flow = c.execute(
-                "SELECT * FROM community_auth_flows WHERE id=? "
-                "AND purpose='bind' AND initiator_user_id=? "
-                "AND status='ready' AND expires_at>=?",
-                (flow_id, user_id, now)).fetchone()
-            if flow is None:
-                raise CommunityFlowError("community flow invalid or expired")
-            by_subject = c.execute(
-                "SELECT * FROM community_identities WHERE subject=?",
-                (flow["subject"],)).fetchone()
-            by_user = c.execute(
-                "SELECT * FROM community_identities WHERE user_id=?",
-                (user_id,)).fetchone()
-            if ((by_subject and by_subject["user_id"] != user_id) or
-                    (by_user and by_user["subject"] != flow["subject"])):
-                raise CommunityIdentityConflict("community identity conflict")
-            if by_subject:
-                c.execute(
-                    "UPDATE community_identities SET username=?,name=?,email=?,"
-                    "last_login_at=? WHERE subject=?",
-                    (flow["username"], flow["name"], flow["email"], now,
-                     flow["subject"]))
-            else:
-                c.execute(
-                    "INSERT INTO community_identities("
-                    "subject,user_id,username,name,email,bound_at,last_login_at) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (flow["subject"], user_id, flow["username"], flow["name"],
-                     flow["email"], now, now))
-            self._consume_community_flow(c, flow_id, now)
-            c.commit()
-            return self.get_community_identity_by_user(user_id)
-        except sqlite3.IntegrityError as e:
-            if c.in_transaction:
-                c.rollback()
-            raise CommunityIdentityConflict("community identity conflict") from e
-        except Exception:
-            if c.in_transaction:
-                c.rollback()
-            raise
-
-    def register_community_user(self, flow_id, aff_code,
-                                group_id=None, now=None):
-        """按当前社区等级门槛建号、绑定和消费 flow 同事务；只创建普通用户。"""
-        import config
-        from core import site_settings
-
-        now = int(time.time()) if now is None else int(now)
-        c = self._conn()
-        try:
-            c.execute("BEGIN IMMEDIATE")
-            flow = c.execute(
-                "SELECT * FROM community_auth_flows WHERE id=? "
-                "AND purpose='login' AND status='ready' AND expires_at>=?",
-                (flow_id, now)).fetchone()
-            if flow is None:
-                raise CommunityFlowError("community flow invalid or expired")
-            level = flow["community_level"]
-            # 与建号串行化：授权后调高门槛也不能沿用旧值；不能在此调用
-            # get_setting，它的连接上下文会提前提交当前事务。
-            setting = c.execute(
-                "SELECT value FROM settings WHERE key='community_min_level'").fetchone()
-            min_level = site_settings.community_min_level(stored=(
-                json.loads(setting["value"]) if setting else config.COMMUNITY_MIN_LEVEL))
-            if level is None:
-                raise CommunityLevelError("未能获取社区等级，请重新授权后重试")
-            if not min_level <= level <= 6:
-                raise CommunityLevelError(
-                    f"注册需要白嫖社区 Lv{min_level} 及以上，当前为 Lv{level}")
-            if c.execute(
-                    "SELECT 1 FROM community_identities WHERE subject=?",
-                    (flow["subject"],)).fetchone():
-                raise CommunityIdentityConflict("community identity conflict")
-
-            email = str(flow["email"] or "").strip().lower()
-            if c.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
-                raise CommunityEmailConflict("community email already registered")
-
-            inviter_id = None
-            if flow["referral_code"]:
-                inviter = c.execute("SELECT id FROM users WHERE aff_code=? AND status=?",
-                                    (flow["referral_code"], US_ACTIVE)).fetchone()
-                if not inviter:
-                    raise CommunityInviteError("邀请链接已失效，请重新获取邀请链接")
-                inviter_id = inviter["id"]
-
-            cur = c.execute(
-                "INSERT INTO users(email,password_hash,role,status,group_id,"
-                "email_verified_at,inviter_id,aff_code,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (email, "oauth-only", "user", US_ACTIVE, group_id,
-                 now, inviter_id, aff_code, now))
-            user_id = cur.lastrowid
-            self._grant_invite_reward(c, user_id, now)
-            c.execute(
-                "INSERT INTO community_identities("
-                "subject,user_id,username,name,email,bound_at,last_login_at) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (flow["subject"], user_id, flow["username"], flow["name"],
-                 flow["email"], now, now))
-            self._consume_community_flow(c, flow_id, now)
-            c.commit()
-            return {"user_id": user_id, "inviter_id": inviter_id,
-                    "aff_code": aff_code}
-        except sqlite3.IntegrityError as e:
-            if c.in_transaction:
-                c.rollback()
-            msg = str(e)
-            if "users.aff_code" in msg:
-                raise CommunityAffCodeConflict("invite allocation conflict") from e
-            if "users.email" in msg:
-                raise CommunityEmailConflict(
-                    "community email already registered") from e
-            raise CommunityIdentityConflict("community identity conflict") from e
-        except Exception:
-            if c.in_transaction:
-                c.rollback()
-            raise
-
     def list_users(self, limit=100, offset=0):
         with self._conn() as c:
             return [self._row(r) for r in c.execute(
                 "SELECT * FROM users ORDER BY id LIMIT ? OFFSET ?",
                 (limit, offset)).fetchall()]
 
+    def active_admin_count(self):
+        return self._conn().execute(
+            "SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'"
+        ).fetchone()[0]
+
+    def admin_user_context(self):
+        """筛选器只需要分组名称。管理员数量始终取全站，不随当前分页变化。"""
+        groups = self._conn().execute("SELECT id, name FROM groups ORDER BY id")
+        return {"groups": [dict(row) for row in groups], "active_admins": self.active_admin_count()}
+
+    def user_overview(self, since):
+        c = self._conn()
+        return dict(c.execute("""SELECT COUNT(*) total, COUNT(CASE WHEN created_at>=? THEN 1 END) created,
+            COUNT(CASE WHEN email_verified_at>0 THEN 1 END) verified,
+            COUNT(CASE WHEN status='active' THEN 1 END) enabled,
+            (SELECT COUNT(DISTINCT l.user_id) FROM usage_logs l JOIN users u ON u.id=l.user_id
+             WHERE l.created_at>=?) used FROM users""", (since, since)).fetchone())
+
     def search_users(self, q=None, group_id=None, status=None, role=None,
-                     limit=100, offset=0):
+                     limit=100, offset=0, *, wallet_queue=None, wallet_request=None, team_only=False,
+                     verified=None, totp=None, user_id=None, custom_only=False, scope=None, since=0, sort=None):
         """管理台的用户检索。返回 (rows, total)。
 
         q 同时匹配邮箱与昵称的子串、返佣码的精确值,以及纯数字时的用户 id ——
@@ -983,13 +785,16 @@ class UserDB:
         邀请纠纷拿的是返佣码。三样都能直接贴进同一个框。
         LIKE 的 % 与 _ 要转义,否则输入一个 _ 会匹配所有人。"""
         where, args = [], []
+        if user_id is not None:
+            where.append("id=?")
+            args.append(user_id)
         q = (q or "").strip()
         if q:
             like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             clause = ("(email LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\' "
-                      "OR aff_code = ?")
-            args += [like, like, q.upper()]
-            if q.isdigit():
+                      "OR aff_code = ? OR id IN (SELECT owner FROM referral_codes WHERE active=1 AND code=?)")
+            args += [like, like, q.upper(), q.upper()]
+            if q.isdecimal() and len(q) <= 19 and int(q) < 2**63:
                 clause += " OR id = ?"
                 args.append(int(q))
             where.append(clause + ")")
@@ -1002,13 +807,97 @@ class UserDB:
         if role:
             where.append("role = ?")
             args.append(role)
+        if verified is not None:
+            where.append("(COALESCE(email_verified_at,0)>0)=?")
+            args.append(int(verified))
+        if totp is not None:
+            where.append("(COALESCE(totp_secret,'')<>'')=?")
+            args.append(int(totp))
+        teams_sql = "EXISTS(SELECT 1 FROM team_members m WHERE m.user_id=users.id AND m.ended IS NULL)"
+        if scope in ("team", "personal"):
+            where.append(teams_sql if scope == "team" else "NOT " + teams_sql)
+        if scope == "created":
+            where.append("created_at>=?")
+            args.append(since)
+        if scope == "used":
+            where.append("EXISTS(SELECT 1 FROM usage_logs l WHERE l.user_id=users.id AND l.created_at>=?)")
+            args.append(since)
+        order = {"balance":"balance DESC,id DESC", "spent":"total_spent DESC,id DESC", "oldest":"id ASC",
+                 "last":"(SELECT MAX(created_at) FROM usage_logs WHERE user_id=users.id) DESC, id DESC"}.get(sort, "id DESC")
+        if custom_only:
+            where.append("""EXISTS(SELECT 1 FROM referral_rules r LEFT JOIN referral_terms t ON t.revision=r.id
+                WHERE r.id=(SELECT max(id) FROM referral_rules WHERE owner=users.id)
+                AND (t.spec IS NULL OR t.spec<>'{}'))""")
+        if team_only:
+            # 岗位仍在但部分权限被明确拒绝的成员也应出现在团队名册。
+            where.append("(role='admin' OR EXISTS(SELECT 1 FROM staff_access "
+                         "WHERE user_id=users.id AND json_array_length(profiles)>0))")
+        if wallet_queue == "changes":
+            where.append("EXISTS(SELECT 1 FROM wallet_changes WHERE user_id=users.id AND state='pending')")
+        if wallet_queue == "pending" and not wallet_request:
+            where.append("EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=users.id AND state='pending')")
+        if wallet_request:
+            if wallet_queue == "pending":
+                where.append("EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=users.id "
+                             "AND request_id=? AND state='pending')")
+                args.append(wallet_request)
+            else:
+                where.append("(EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=users.id AND request_id=?) "
+                             f"OR EXISTS(SELECT 1 FROM usage_logs WHERE user_id=users.id AND ({USAGE_REQUEST_SQL})=?))")
+                args += [wallet_request, wallet_request]
         sql_where = (" WHERE " + " AND ".join(where)) if where else ""
         with self._conn() as c:
             total = c.execute("SELECT COUNT(*) n FROM users" + sql_where, args).fetchone()["n"]
             rows = c.execute(
-                "SELECT * FROM users" + sql_where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                """SELECT *, (SELECT code FROM referral_codes WHERE owner=users.id AND active=1) custom_code
+                   FROM users""" + sql_where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                 args + [limit, offset]).fetchall()
         return [self._row(r) for r in rows], total
+
+    def admin_user_activity(self, users, now, days=7):
+        """仅按当前页用户批量读取个人调用与密钥数量。没有调用、没有密钥的用户也保留。"""
+        if not users:
+            return
+        ids = [u["id"] for u in users]
+        marks = ",".join("?" for _ in ids)
+        with self._conn() as c:
+            keys = {r["user_id"]: r for r in c.execute(
+                "SELECT user_id,COUNT(*) n FROM api_keys "
+                f"WHERE user_id IN ({marks}) GROUP BY user_id", ids)}
+            profiles = {r["id"]: dict(r) for r in c.execute(f"""SELECT u.id, s.issued_at login_at,
+                  s.login_network, lim.concurrent,lim.rpm,
+                  (SELECT COUNT(*) FROM users WHERE inviter_id=u.id) invited,
+                  (SELECT COALESCE(SUM(amount),0) FROM credit_ledger WHERE user_id=u.id AND reason='affiliate') rewards,
+                  (SELECT group_concat(t.name,'、') FROM team_members m JOIN teams t ON m.team_id=t.id
+                   WHERE m.user_id=u.id AND m.ended IS NULL) teams
+                FROM users u LEFT JOIN signup_limits lim ON lim.user_id=u.id
+                LEFT JOIN personal_sessions s ON s.sid=(SELECT sid FROM personal_sessions
+                  WHERE user_id=u.id ORDER BY issued_at DESC,rowid DESC LIMIT 1)
+                WHERE u.id IN ({marks})""", ids)}
+            limits = dict(c.execute("SELECT id,concurrency_limit FROM groups"))
+            recent = {r["user_id"]: r for r in c.execute(
+                f"SELECT user_id,COUNT(*) n, COUNT(CASE WHEN COALESCE(json_extract({USAGE_SNAPSHOT_SQL},'$.end_reason'),'done')='done' THEN 1 END) succeeded, "
+                "SUM(input_tokens) input,SUM(output_tokens) output,"
+                "SUM(actual_cost) cost FROM usage_logs "
+                f"WHERE user_id IN ({marks}) AND created_at>=? GROUP BY user_id",
+                [*ids, now - days * 86400])}
+            last = dict(c.execute(
+                "SELECT id,(SELECT MAX(created_at) FROM usage_logs WHERE user_id=users.id) "
+                f"FROM users WHERE id IN ({marks})", ids))
+        for u in users:
+            uid = u["id"]
+            row = recent.get(uid)
+            profile = profiles[uid]
+            profile.pop("id")
+            caps = (profile.pop("concurrent"), limits.get(self.effective_group_id(u, now)))
+            u["activity"] = {
+                **profile, "concurrency": min((v for v in caps if v), default=0),
+                "succeeded": row["succeeded"] if row else 0,
+                "keys": keys[uid]["n"] if uid in keys else 0, "last_call": last.get(uid),
+                "requests": row["n"] if row else 0, "cost": (row["cost"] or 0) if row else 0,
+                "input": (row["input"] or 0) if row else 0, "output": (row["output"] or 0) if row else 0,
+                "effective_group_id": self.effective_group_id(u, now),
+            }
 
     def count_users_since(self, since):
         with self._conn() as c:
@@ -1020,7 +909,7 @@ class UserDB:
     KEY_FIELDS = ("name", "status", "expires_at", "quota",
                   "allowed_models", "allowed_ips")
 
-    def create_api_key(self, user_id, key, name=None, expires_at=0, **extra):
+    def create_api_key(self, user_id, key, name=None, expires_at=0, *, transaction=None, **extra):
         now = int(time.time())
         allowed = {k: v for k, v in extra.items()
                    if k in self.KEY_FIELDS and k not in ("name", "expires_at")}
@@ -1030,7 +919,7 @@ class UserDB:
                 "created_at"] + list(allowed)
         vals = [user_id, key, name, KS_ACTIVE, expires_at or 0,
                 now] + list(allowed.values())
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             cur = c.execute(
                 f"INSERT INTO api_keys({','.join(cols)}) "
                 f"VALUES({','.join('?' for _ in cols)})", vals)
@@ -1065,9 +954,13 @@ class UserDB:
                 allowed[k] = json.dumps(allowed[k])
         cols = ",".join(f"{k}=?" for k in allowed)
         vals = list(allowed.values()) + [key_id, user_id]
+        active_guard = ""
+        if allowed.get("status") == "active":
+            active_guard = """ AND NOT EXISTS (SELECT 1 FROM team_keys x JOIN team_members m
+               ON m.id=x.member_id WHERE x.key_id=api_keys.id AND m.ended IS NOT NULL)"""
         with self._conn() as c:
             return c.execute(
-                f"UPDATE api_keys SET {cols} WHERE id=? AND user_id=?",
+                f"UPDATE api_keys SET {cols} WHERE id=? AND user_id=? AND status<>'compromised'{active_guard}",
                 vals).rowcount
 
     def delete_api_key(self, key_id, user_id):
@@ -1076,10 +969,10 @@ class UserDB:
                 "DELETE FROM api_keys WHERE id=? AND user_id=?",
                 (key_id, user_id)).rowcount
 
-    def touch_api_key(self, key_id, spent=0.0):
+    def touch_api_key(self, key_id, spent=0.0, *, transaction=None):
         """结算后回写:最后使用时间 + 累加已用额度。
         spent 用 SQL 里累加而非读改写,避免并发结算互相覆盖。"""
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             c.execute(
                 "UPDATE api_keys SET last_used_at=?, "
                 "used_quota=COALESCE(used_quota,0)+? WHERE id=?",
@@ -1105,13 +998,21 @@ class UserDB:
                 "SELECT api_key_id, COUNT(*) reqs, "
                 "COALESCE(SUM(input_tokens+output_tokens),0) tokens, "
                 "COALESCE(SUM(actual_cost),0) cost "
-                "FROM usage_logs WHERE user_id=? AND created_at>=? "
-                "AND api_key_id IS NOT NULL GROUP BY api_key_id",
+                "FROM usage_logs WHERE api_key_id IN (SELECT id FROM api_keys WHERE user_id=?) "
+                "AND created_at>=? GROUP BY api_key_id",
                 (user_id, since)).fetchall()
         return {r["api_key_id"]: {"requests": r["reqs"], "tokens": r["tokens"],
                                   "cost": r["cost"]} for r in rows}
 
     # ---- usage_logs ----
+
+    @staticmethod
+    def settled_usage_id(transaction, user_id, request_id):
+        """持有 BEGIN IMMEDIATE 写锁后查首笔，查重到插入之间不会有第二个写者。"""
+        row = transaction.execute(
+            f"SELECT id FROM usage_logs WHERE ({USAGE_REQUEST_SQL})=? AND user_id=? "
+            "ORDER BY id LIMIT 1", (request_id, user_id)).fetchone()
+        return row["id"] if row else None
 
     def add_usage(self, user_id, api_key_id=None, channel=None, model=None,
                   input_tokens=0, output_tokens=0, cost=0.0, actual_cost=0.0,
@@ -1170,9 +1071,9 @@ class UserDB:
                 "SELECT COUNT(*) reqs, "
                 "COALESCE(SUM(input_tokens),0) in_tok, "
                 "COALESCE(SUM(output_tokens),0) out_tok, "
-                "COALESCE(SUM(MAX(json_extract(pricing_snapshot,'$.total_ctx') "
+                f"COALESCE(SUM(MAX(json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx') "
                 "  - input_tokens, 0)),0) cache_tok, "
-                "SUM(CASE WHEN json_extract(pricing_snapshot,'$.total_ctx') "
+                f"SUM(CASE WHEN json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx') "
                 "  IS NOT NULL THEN 1 ELSE 0 END) cache_rows, "
                 "COALESCE(SUM(cost),0) cost, "
                 "COALESCE(SUM(actual_cost),0) actual_cost, "
@@ -1195,24 +1096,26 @@ class UserDB:
             "last_at": r["last_at"],
         }
 
-    def token_leaderboard(self, user_id, since=0, until=None, page=1, page_size=20):
+    def token_leaderboard(self, user_id, since=0, until=None, page=1, page_size=20, metric="total_tokens"):
         """启用账号的用量榜；无调用账号也在主体集合内，分页和本人排名用同一快照。
 
-        与 usage_overview 一致：输入 + 输出 + 从 total_ctx 反推的缓存。
+        榜单按所选指标排名，总 Token 只计输入和输出。
         并列用量同名次，分页顺序按用户 ID 稳定排列。
         """
         until = int(time.time()) if until is None else until
+        if metric not in {"total_tokens","input_tokens","output_tokens","requests"}:
+            raise ValueError("unknown ranking metric")
         offset = (page - 1) * page_size
         with self._conn() as c:
-            rows = c.execute("""
+            rows = c.execute(f"""
                 WITH totals AS (
                     SELECT u.id AS user_id, u.display_name, u.email,
                         COUNT(l.id) AS requests,
                         COALESCE(SUM(l.input_tokens),0) AS input_tokens,
                         COALESCE(SUM(l.output_tokens),0) AS output_tokens,
-                        COUNT(CASE WHEN json_extract(l.pricing_snapshot,'$.total_ctx')
+                        COUNT(CASE WHEN json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx')
                             IS NOT NULL THEN 1 END) AS cache_rows,
-                        COALESCE(SUM(MAX(json_extract(l.pricing_snapshot,'$.total_ctx')
+                        COALESCE(SUM(MAX(json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx')
                             - l.input_tokens,0)),0) AS cache_tokens
                     FROM users u LEFT JOIN usage_logs l ON l.user_id=u.id
                         AND l.created_at>=? AND l.created_at<=?
@@ -1224,16 +1127,16 @@ class UserDB:
                     SELECT *, input_tokens+output_tokens AS total_tokens
                     FROM totals
                 ), ranked AS (
-                    SELECT *, RANK() OVER (ORDER BY total_tokens DESC) AS rank,
-                        ROW_NUMBER() OVER (ORDER BY total_tokens DESC,user_id) AS position,
+                    SELECT *, RANK() OVER (ORDER BY {metric} DESC) AS rank,
+                        ROW_NUMBER() OVER (ORDER BY {metric} DESC,user_id) AS position,
                         COUNT(*) OVER () AS total_users,
                         SUM(total_tokens) OVER () AS all_tokens
                     FROM scored
                 )
                 SELECT * FROM ranked
-                WHERE (position>? AND position<=?) OR user_id=?
+                WHERE (position>? AND position<=?) OR user_id=? OR (position=1 AND ?=0)
                 ORDER BY position
-                """, (since, until, US_ACTIVE, offset, offset + page_size, user_id)).fetchall()
+                """, (since, until, US_ACTIVE, offset, offset + page_size, user_id, user_id)).fetchall()
         records = [dict(row) for row in rows]
         return {
             "rows": [r for r in records if offset < r["position"] <= offset + page_size],
@@ -1258,7 +1161,7 @@ class UserDB:
                 "COUNT(*) reqs, "
                 "COALESCE(SUM(input_tokens),0) in_tok, "
                 "COALESCE(SUM(output_tokens),0) out_tok, "
-                "COALESCE(SUM(MAX(json_extract(pricing_snapshot,'$.total_ctx') "
+                f"COALESCE(SUM(MAX(json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx') "
                 "  - input_tokens, 0)),0) cache_tok, "
                 "COALESCE(SUM(actual_cost),0) cost "
                 "FROM usage_logs WHERE user_id=? AND created_at>=? "
@@ -1278,7 +1181,7 @@ class UserDB:
             rows = c.execute(
                 "SELECT model, COUNT(*) reqs, "
                 "COALESCE(SUM(input_tokens+output_tokens),0) tokens, "
-                "COALESCE(SUM(MAX(json_extract(pricing_snapshot,'$.total_ctx') "
+                f"COALESCE(SUM(MAX(json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx') "
                 "  - input_tokens, 0)),0) cache_tok, "
                 "COALESCE(SUM(actual_cost),0) cost "
                 "FROM usage_logs WHERE user_id=? AND created_at>=? "
@@ -1289,21 +1192,21 @@ class UserDB:
         out.sort(key=lambda x: x["tokens"], reverse=True)
         return out[:limit], out[limit:]
 
+    # 旧时长卡只统计原分组调用。无快照或历史数据不可解析时保留原口径。
+    _GROUP_USAGE = (" AND CASE WHEN json_valid(pricing_snapshot)"
+                    " THEN json_type(pricing_snapshot,'$.subscription') IS NULL ELSE 1 END")
+
+    def group_usage_windows(self, user_id, starts, unit):
+        """一次索引范围查询同时检查已开启的日、周、月限额，仍排除订阅。"""
+        measure = "input_tokens+output_tokens" if unit == "tokens" else "1"
+        return usage_reports.window_sums(self._conn(), starts, measure,
+                                         "user_id=?" + self._GROUP_USAGE, (user_id,))
+
     def usage_count(self, user_id, since):
-        """某用户自 since 起的请求数(用于日/周/月 requests 限额)。"""
-        with self._conn() as c:
-            return c.execute(
-                "SELECT COUNT(*) n FROM usage_logs WHERE user_id=? AND created_at>=?",
-                (user_id, since)).fetchone()["n"]
+        return self.group_usage_windows(user_id, [since], "requests")[0]
 
     def usage_tokens(self, user_id, since):
-        """某用户自 since 起的 token 用量(用于 tokens 限额)。"""
-        with self._conn() as c:
-            r = c.execute(
-                "SELECT COALESCE(SUM(input_tokens+output_tokens),0) t "
-                "FROM usage_logs WHERE user_id=? AND created_at>=?",
-                (user_id, since)).fetchone()
-            return r["t"] or 0
+        return self.group_usage_windows(user_id, [since], "tokens")[0]
 
     def usage_summary(self, user_id, since):
         """仪表盘聚合:总请求/总 token/总 cost + 按模型分布。"""
@@ -1329,6 +1232,18 @@ class UserDB:
                 "by_model": [dict(r) for r in by_model],
             }
 
+    def latest_call(self, user_id=None):
+        """概览只取最近一笔，不为取一行重算全历史统计。"""
+        where = " WHERE user_id=?" if user_id is not None else ""
+        with self._conn() as c:
+            row = c.execute(
+                f"SELECT user_id,model,actual_cost,({USAGE_REQUEST_SQL}) AS request_id,"
+                "CASE WHEN json_valid(pricing_snapshot) THEN "
+                "json_extract(pricing_snapshot,'$.end_reason') END AS end_reason "
+                f"FROM usage_logs{where} ORDER BY id DESC LIMIT 1",
+                (user_id,) if user_id is not None else ()).fetchone()
+        return dict(row) if row else None
+
     def recent_usage(self, user_id, limit=50):
         with self._conn() as c:
             return [self._row(r) for r in c.execute(
@@ -1337,65 +1252,34 @@ class UserDB:
 
     # ---- usage_logs · 检索与全站聚合(管理台日志页 / 看板 / 用户侧分页) ----
 
-    @staticmethod
-    def _usage_where(user_id=None, api_key_id=None, model=None, channel=None,
-                     since=0, until=None, end_reason=None):
-        """过滤条件拼装,检索与计数共用同一份,否则「共 N 条」和列表对不上。
+    _usage_where = staticmethod(usage_reports.filters)
 
-        model 支持 prefix* 通配(与定价、白名单同一写法);end_reason 存在
-        pricing_snapshot 的 JSON 里,用 json_extract 过滤 —— 列上没有索引,
-        这条只在管理员点了「只看异常」时才加。"""
-        where, args = ["1=1"], []
-        if user_id is not None:
-            where.append("l.user_id=?")
-            args.append(int(user_id))
-        if api_key_id is not None:
-            where.append("l.api_key_id=?")
-            args.append(int(api_key_id))
-        if model:
-            if model.endswith("*"):
-                where.append("l.model LIKE ? ESCAPE '\\'")
-                args.append(model[:-1].replace("%", "\\%").replace("_", "\\_") + "%")
-            else:
-                where.append("l.model=?")
-                args.append(model)
-        if channel:
-            where.append("l.channel=?")
-            args.append(channel)
-        if since:
-            where.append("l.created_at>=?")
-            args.append(int(since))
-        if until:
-            where.append("l.created_at<?")
-            args.append(int(until))
-        if end_reason == "failed":
-            # 「只看异常」:done 之外的一切。没有快照的老行视同 done
-            where.append("COALESCE(json_extract(l.pricing_snapshot,'$.end_reason'),'done')!='done'")
-        elif end_reason:
-            where.append("json_extract(l.pricing_snapshot,'$.end_reason')=?")
-            args.append(end_reason)
-        return " AND ".join(where), args
+    def _usage_rows(self, where, args, limit, offset, with_user):
+        rows = usage_reports.rows(self._conn(), where, args, limit=limit,
+                                  offset=offset, with_user=with_user)
+        return [self._row(r) for r in rows]
+
+    def usage_page(self, limit=50, offset=0, with_user=False, **filters):
+        """用户使用记录与管理端调用记录。总条数直接取同一快照中的请求数。"""
+        where, args = self._usage_where(**filters)
+        conn = self._conn()
+        with usage_reports.read_snapshot(conn):
+            totals = usage_reports.totals(conn, where, args, {"filtered": None})["filtered"]
+            rows = self._usage_rows(where, args, limit, offset, with_user)
+        return rows, totals
+
+    def export_usage(self, limit, with_user=False, **filters):
+        """导出仅取限额内的行，不另做整表计数或统计。"""
+        return self._usage_rows(*self._usage_where(**filters), limit, 0, with_user)
 
     def query_usage(self, limit=50, offset=0, with_user=False, **filters):
-        """按条件检索用量日志,新→旧。返回 (rows, total)。
-
-        with_user 时带上邮箱与密钥名:管理台的日志页每行都要显示「谁」,
-        再让前端拿 user_id 去查一遍用户表就是 N+1。用户侧不需要,少两个 JOIN。"""
+        """保留需要 (明细, 条数) 的调用方，不强迫它们计算完整画像。"""
         where, args = self._usage_where(**filters)
-        cols = "l.*"
-        joins = ""
-        if with_user:
-            cols += ", u.email AS email, k.name AS key_name"
-            joins = (" LEFT JOIN users u ON u.id=l.user_id"
-                     " LEFT JOIN api_keys k ON k.id=l.api_key_id")
-        with self._conn() as c:
-            total = c.execute(
-                f"SELECT COUNT(*) n FROM usage_logs l WHERE {where}", args).fetchone()["n"]
-            rows = c.execute(
-                f"SELECT {cols} FROM usage_logs l{joins} WHERE {where} "
-                "ORDER BY l.id DESC LIMIT ? OFFSET ?",
-                args + [int(limit), int(offset)]).fetchall()
-        return [self._row(r) for r in rows], total
+        conn = self._conn()
+        with usage_reports.read_snapshot(conn):
+            total = conn.execute(f"SELECT COUNT(*) FROM usage_logs l WHERE {where}", args).fetchone()[0]
+            rows = self._usage_rows(where, args, limit, offset, with_user)
+        return rows, total
 
     def live_usage(self, now, day_start, *, user_id=None):
         """全站或指定用户的今日实扣与最近 60 秒请求/Token，使用同一统计时点。"""
@@ -1410,7 +1294,7 @@ class UserDB:
                 "COUNT(CASE WHEN created_at>? THEN 1 END) rpm, "
                 "COALESCE(SUM(CASE WHEN created_at>? THEN "
                 "COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+"
-                "COALESCE(MAX(json_extract(pricing_snapshot,'$.total_ctx')-input_tokens,0),0) "
+                f"COALESCE(MAX(json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx')-input_tokens,0),0) "
                 "ELSE 0 END),0) tpm "
                 "FROM usage_logs WHERE created_at>=? AND created_at<=?" + scope, args).fetchone()
         return {"today_cost": row["today_cost"], "rpm": row["rpm"], "tpm": row["tpm"]}
@@ -1451,12 +1335,12 @@ class UserDB:
         with self._conn() as c:
             raw = c.execute(
                 "WITH samples AS (SELECT COALESCE(NULLIF(l.model,''),'未记录模型') model, l.created_at, l.input_tokens, l.output_tokens, l.actual_cost, l.cost, "
-                "CASE WHEN json_extract(l.pricing_snapshot,'$.total_ctx') IS NOT NULL "
-                "THEN MAX(json_extract(l.pricing_snapshot,'$.total_ctx')-l.input_tokens,0) END cache_tok, "
-                "json_extract(l.pricing_snapshot,'$.cache_read_tokens') read_tok, "
-                "CASE WHEN COALESCE(json_extract(l.pricing_snapshot,'$.cache_usage_version'),0)>0 "
-                "OR json_extract(l.pricing_snapshot,'$.cache_write_tokens')<>0 "
-                "THEN json_extract(l.pricing_snapshot,'$.cache_write_tokens') END write_tok "
+                f"CASE WHEN json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx') IS NOT NULL "
+                f"THEN MAX(json_extract({USAGE_SNAPSHOT_SQL},'$.total_ctx')-l.input_tokens,0) END cache_tok, "
+                f"json_extract({USAGE_SNAPSHOT_SQL},'$.cache_read_tokens') read_tok, "
+                f"CASE WHEN COALESCE(json_extract({USAGE_SNAPSHOT_SQL},'$.cache_usage_version'),0)>0 "
+                f"OR json_extract({USAGE_SNAPSHOT_SQL},'$.cache_write_tokens')<>0 "
+                f"THEN json_extract({USAGE_SNAPSHOT_SQL},'$.cache_write_tokens') END write_tok "
                 f"FROM usage_logs l WHERE {where}) "
                 f"SELECT {dimension}, COUNT(*) requests, COALESCE(SUM(input_tokens),0) input_tokens, "
                 "COALESCE(SUM(output_tokens),0) output_tokens, SUM(cache_tok) cache_tokens, "
@@ -1471,47 +1355,15 @@ class UserDB:
         return {"series" if daily else "models": rows, "summary": self.cache_usage_summary(rows)}
 
     def usage_totals(self, **filters):
-        """一组过滤条件下的合计:请求、token(含由 total_ctx 反推的缓存)、原价/实扣、
-        活跃用户数、平均耗时与首字、长上下文次数,以及按 end_reason 的分布
-        (done 之外的每一种都是一类要盯的异常)。
-
-        过滤条件与 query_usage 同一份 _usage_where:用户侧「使用记录」的统计卡
-        与下面的分页列表必须是同一个集合,否则卡片说 40 次、翻页翻出 43 条。"""
         where, args = self._usage_where(**filters)
-        with self._conn() as c:
-            r = c.execute(
-                "SELECT COUNT(*) reqs, COUNT(DISTINCT l.user_id) users, "
-                "COALESCE(SUM(l.input_tokens),0) in_tok, "
-                "COALESCE(SUM(l.output_tokens),0) out_tok, "
-                "COALESCE(SUM(MAX(json_extract(l.pricing_snapshot,'$.total_ctx') "
-                "  - l.input_tokens, 0)),0) cache_tok, "
-                "COALESCE(SUM(l.cost),0) cost, COALESCE(SUM(l.actual_cost),0) actual_cost, "
-                "COALESCE(SUM(l.duration_ms),0) dur_ms, "
-                "SUM(CASE WHEN l.duration_ms>0 THEN 1 ELSE 0 END) dur_rows, "
-                "AVG(json_extract(l.pricing_snapshot,'$.frt_ms')) frt_ms, "
-                "SUM(CASE WHEN json_extract(l.pricing_snapshot,'$.tier')='long' "
-                "  THEN 1 ELSE 0 END) long_rows "
-                f"FROM usage_logs l WHERE {where}", args).fetchone()
-            reasons = c.execute(
-                "SELECT COALESCE(json_extract(l.pricing_snapshot,'$.end_reason'),'done') er, "
-                f"COUNT(*) n FROM usage_logs l WHERE {where} GROUP BY er", args).fetchall()
-        ends = {x["er"]: x["n"] for x in reasons}
-        return {
-            "requests": r["reqs"], "users": r["users"],
-            "input_tokens": r["in_tok"], "output_tokens": r["out_tok"],
-            "cache_tokens": r["cache_tok"],
-            "tokens": r["in_tok"] + r["out_tok"] + r["cache_tok"],
-            "cost": r["cost"], "actual_cost": r["actual_cost"],
-            "avg_ms": (r["dur_ms"] / r["dur_rows"]) if r["dur_rows"] else 0,
-            "frt_ms": r["frt_ms"],
-            "long": r["long_rows"] or 0,
-            "failed": sum(n for k, n in ends.items() if k != "done"),
-            "end_reasons": ends,
-        }
+        return usage_reports.totals(self._conn(), where, args, {"filtered": None})["filtered"]
 
-    def usage_daily_all(self, days=14):
-        """全站按北京时间日历日的日序列(请求、token、实扣、活跃用户)。补零交给前端。"""
-        since = int(time.time()) - max(1, days) * 86400
+    def usage_windows(self, windows):
+        return usage_reports.totals(self._conn(), "1=1", [], windows)
+
+    def usage_daily_all(self, days=14, *, now=None):
+        """全站按北京时间日历日的日序列。"""
+        since = (int(time.time()) if now is None else now) - max(1, days) * 86400
         with self._conn() as c:
             rows = c.execute(
                 "SELECT date(created_at,'unixepoch','+8 hours') d, COUNT(*) reqs, "
@@ -1568,19 +1420,24 @@ class UserDB:
             rows = c.execute(q + " GROUP BY reason", args).fetchall()
         return {r["reason"]: {"amount": r["s"], "count": r["n"]} for r in rows}
 
-    def orders_completed(self, since=0, until=None):
+    def orders_completed(self, since=0, until=None, *, recharge_only=False):
         """已完成订单的美元额度，以及分开统计的人民币与毛。"""
         q = ("SELECT COUNT(*) n, COALESCE(SUM(amount),0) usd, "
              "COALESCE(SUM(pay_amount_cny),0) cny, "
-             "COALESCE(SUM(pay_amount_mao),0) mao FROM orders "
+             "COALESCE(SUM(pay_amount_mao),0) mao, "
+             "SUM(CASE WHEN pay_amount_cny IS NOT NULL THEN pay_amount END) received_cny, "
+             "SUM(CASE WHEN pay_amount_mao IS NOT NULL THEN pay_amount END) received_mao FROM orders "
              "WHERE status='completed' AND completed_at>=?")
+        if recharge_only:
+            q += self._ONLY_TOPUPS
         args = [int(since)]
         if until:
             q += " AND completed_at<?"
             args.append(int(until))
         with self._conn() as c:
             r = c.execute(q, args).fetchone()
-        return {"count": r["n"], "usd": r["usd"], "cny": r["cny"], "mao": r["mao"]}
+        return {"count": r["n"], "usd": r["usd"], "cny": r["cny"], "mao": r["mao"],
+                "received_cny": r["received_cny"], "received_mao": r["received_mao"]}
 
     def balance_totals(self):
         """所有用户余额之和 —— 这是站长对用户的负债,看板上必须有这个数。"""
@@ -1591,21 +1448,29 @@ class UserDB:
                 "COUNT(*) users FROM users").fetchone()
         return {"owed": r["owed"], "overdrawn": r["overdrawn"], "users": r["users"]}
 
-    def start_admin_audit(self, actor, action, target, before, ip):
+    def start_admin_audit(self, actor, action, target, before, ip, *, auth_type=None, request_id=None,
+                          user_agent=None, event=None):
         with self._conn() as c:
-            return c.execute("INSERT INTO admin_audit(at,actor,action,target,before_state,ip) VALUES(?,?,?,?,?,?)",
-                (int(time.time()), actor, action, json.dumps(target), json.dumps(before), ip)).lastrowid
+            identity = c.execute("SELECT email,role FROM users WHERE id=?", (actor[5:],)).fetchone() \
+                if actor.startswith("user:") else None
+            email, role = identity or (None, None)
+            return c.execute("""INSERT INTO admin_audit(at,actor,action,target,before_state,ip,
+                actor_email,actor_role,auth_type,request_id,user_agent,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (int(time.time()), actor, action, json.dumps(target), json.dumps(before), ip,
+                 email, role, auth_type, request_id, user_agent, event)).lastrowid
 
-    def finish_admin_audit(self, audit_id, status, changes, after):
+    def finish_admin_audit(self, audit_id, status, changes, after, duration_ms=None):
         with self._conn() as c:
-            c.execute("UPDATE admin_audit SET status=?,changes=?,after_state=? WHERE id=?",
-                      (status, json.dumps(changes), json.dumps(after), audit_id))
+            c.execute("UPDATE admin_audit SET status=?,changes=?,after_state=?,duration_ms=? WHERE id=?",
+                      (status, json.dumps(changes), json.dumps(after), duration_ms, audit_id))
 
     def list_admin_audit(self, limit=100, offset=0):
         with self._conn() as c:
             rows = [dict(row) for row in c.execute("SELECT * FROM admin_audit ORDER BY id DESC LIMIT ? OFFSET ?",
                     (max(1, min(limit, 500)), max(0, offset)))]
+        from core.admin_audit import safe_action
         for row in rows:
+            row["action"] = safe_action(row["action"])
             for key in ("target", "before_state", "after_state", "changes"):
                 row[key] = json.loads(row[key]) if row[key] else None
         return rows
@@ -1692,14 +1557,15 @@ class UserDB:
         """改密的唯一入口:同时推进 password_changed_at,让旧会话作废。"""
         now = int(now if now is not None else time.time())
         with self._conn() as c:
+            c.execute("UPDATE personal_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now, user_id))
             c.execute("UPDATE users SET password_hash=?, password_changed_at=? WHERE id=?",
                       (password_hash, now, user_id))
 
     # ---- settings(运行时可改配置,存库) ----
 
     def get_setting(self, key, default=None):
-        with self._conn() as c:
-            r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        # 读取可能发生在钱包、报价或注册事务中，不能退出连接上下文提交调用方的写入。
+        r = self._conn().execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         if r is None:
             return default
         try:
@@ -1707,12 +1573,15 @@ class UserDB:
         except Exception:
             return r["value"]
 
-    def set_setting(self, key, value):
+    def set_setting(self, key, value, *, transaction=None):
+        sql = ("INSERT INTO settings(key,value) VALUES(?,?) "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        args = (key, json.dumps(value))
+        if transaction is not None:
+            transaction.execute(sql, args)
+            return
         with self._conn() as c:
-            c.execute(
-                "INSERT INTO settings(key,value) VALUES(?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, json.dumps(value)))
+            c.execute(sql, args)
 
     def delete_setting(self, key):
         """删掉一条运行时设置,让它回落到环境变量默认值。
@@ -1786,11 +1655,19 @@ class UserDB:
         existing = conn.execute("SELECT * FROM credit_ledger WHERE idem_key=?", (idem_key,)).fetchone()
         if existing is not None:
             return self._row(existing), False
+        if amount < 0 and reason not in ("usage", "grant_expiry", "chargeback", "rebate_reversal", "refund"):
+            b = wallet.balances(conn, user_id)
+            if (reason in ("plan", "subscription") or b["reserved"] or b["frozen"] or b["gifts"]) and -amount > b["available"] + 1e-12:
+                raise wallet.Conflict("可用余额不足，冻结、预占与赠款不可挪用")
+        # 正编号归个人。企业使用独立的负计费编号，写入同一份幂等账本。
+        account = "organizations" if user_id < 0 else "users"
         conn.execute(
-            "UPDATE users SET balance = COALESCE(balance,0) + ?, "
+            f"UPDATE {account} SET balance = COALESCE(balance,0) + ?, "
             "total_spent = COALESCE(total_spent,0) + ? WHERE id=?",
-            (amount, -amount if amount < 0 else 0, user_id))
-        row = conn.execute("SELECT balance,total_spent FROM users WHERE id=?", (user_id,)).fetchone()
+            (amount, -amount if amount < 0 and reason not in ("grant_expiry","rebate_reversal","refund","chargeback") else 0, abs(user_id)))
+        row = conn.execute(f"SELECT balance,total_spent FROM {account} WHERE id=?", (abs(user_id),)).fetchone()
+        if user_id < 0 and not row:
+            raise wallet.Conflict("企业钱包不存在")
         import math
         if row and not all(math.isfinite(float(row[key] or 0)) for key in ("balance", "total_spent")):
             raise ValueError("resulting balance and total_spent must be finite")
@@ -1807,16 +1684,19 @@ class UserDB:
                 "SELECT * FROM credit_ledger WHERE idem_key=?", (idem_key,)).fetchone()
         return self._row(row)
 
-    def list_ledger(self, user_id, limit=100, offset=0, reason=None):
-        q = "SELECT * FROM credit_ledger WHERE user_id=?"
+    def list_ledger(self, user_id, limit=100, offset=0, reason=None, *, with_count=False):
+        sql = " FROM credit_ledger WHERE user_id=?"
         args = [user_id]
         if reason:
-            q += " AND reason=?"
+            sql += " AND reason=?"
             args.append(reason)
-        q += " ORDER BY id DESC LIMIT ? OFFSET ?"
-        args += [limit, offset]
         with self._conn() as c:
-            return [self._row(r) for r in c.execute(q, args).fetchall()]
+            if with_count:
+                c.execute("BEGIN")
+                total = c.execute("SELECT count(*)" + sql, args).fetchone()[0]
+            rows = c.execute("SELECT *" + sql + " ORDER BY id DESC LIMIT ? OFFSET ?", (*args, limit, offset))
+            entries = [self._row(r) for r in rows]
+            return {"entries": entries, "total": total} if with_count else entries
 
     def ledger_sum(self, user_id, reason=None, since=0):
         q = ("SELECT COALESCE(SUM(amount),0) s FROM credit_ledger "
@@ -1841,32 +1721,149 @@ class UserDB:
 
     # ---- redeem_codes ----
 
-    def create_code(self, code, value, type="balance", expires_at=0, notes=None):
+    def create_code(self, code, value, type="balance", expires_at=0, notes=None, *, transaction=None):
         now = int(time.time())
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             cur = c.execute(
                 "INSERT INTO redeem_codes(code,type,value,status,expires_at,notes,created_at) "
                 "VALUES(?,?,?,?,?,?,?)",
                 (code, type, value, "unused", expires_at, notes, now))
             return cur.lastrowid
 
-    def get_code(self, code):
-        with self._conn() as c:
+    def get_code(self, code, *, transaction=None):
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             return self._row(c.execute(
                 "SELECT * FROM redeem_codes WHERE code=?", (code,)).fetchone())
 
-    def claim_code(self, code, user_id):
+    def claim_code(self, code, user_id, *, transaction=None):
         """原子占用:仅当 status='unused' 时置为 used。返回是否抢到(rowcount==1)。
 
         user_id 允许为 None —— 给「码先占位、用户后建」的流程留口子。当前唯一调用方
         (core/redeem.py)在调用时已有用户 id,这个口子暂时用不到。
         """
         now = int(time.time())
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             return c.execute(
                 "UPDATE redeem_codes SET status='used', used_by=?, used_at=? "
-                "WHERE code=? AND status='unused'",
-                (user_id, now, code)).rowcount == 1
+                "WHERE code=? AND status='unused' AND (expires_at IS NULL OR expires_at=0 OR expires_at>=?)",
+                (user_id, now, code, now)).rowcount == 1
+
+    def code_records(self, *, status, kind, state, q, user_id, code_id, source, since, until, limit, offset):
+        # 充值订单内部占用的码不能再用于手动兑换。聚合旧订单避免重复引用放大统计。
+        sql = """SELECT r.*,u.email AS used_email,o.out_trade_no,o.order_id,o.n IS NOT NULL AS internal,
+            CASE WHEN r.status='unused' AND r.expires_at<>0 AND r.expires_at<? THEN 'expired'
+                 WHEN r.status='unused' AND o.n IS NOT NULL THEN 'reserved'
+                 WHEN r.status='unused' THEN 'usable' ELSE r.status END AS state
+            FROM redeem_codes r LEFT JOIN users u ON u.id=r.used_by
+            LEFT JOIN (SELECT recharge_code,count(*) n,CASE WHEN count(*)=1 THEN min(id) END order_id,
+                       CASE WHEN count(*)=1 THEN min(out_trade_no) END out_trade_no
+                       FROM orders WHERE recharge_code IS NOT NULL GROUP BY recharge_code) o ON o.recharge_code=r.code
+            WHERE 1=1"""
+        args = [int(time.time())]
+        for col, value in (("r.type", kind), ("r.status", status), ("r.used_by", user_id), ("r.id", code_id)):
+            if value:
+                sql += " AND " + col + "=?"
+                args.append(value)
+        if source:
+            sql += " AND o.n IS " + ("NULL" if source == "manual" else "NOT NULL")
+        if q:
+            sql += """ AND (instr(upper(r.code),upper(?)) OR instr(r.notes,?) OR instr(lower(u.email),lower(?))
+                       OR CAST(r.id AS TEXT)=? OR o.out_trade_no=?)"""
+            args.extend([q] * 5)
+        if since:
+            sql += " AND r.created_at>=?"
+            args.append(since)
+        if until:
+            sql += " AND r.created_at<?"
+            args.append(until)
+        records = " FROM (" + sql + ") x"
+        if state:
+            records += " WHERE x.state=?"
+            args.append(state)
+        with self._conn() as c:
+            c.execute("BEGIN")
+            stats = dict(c.execute("""SELECT count(*) total,count(CASE WHEN state='usable' THEN 1 END) usable,
+                count(CASE WHEN state='used' THEN 1 END) used,count(CASE WHEN state='expired' THEN 1 END) expired,
+                count(CASE WHEN state='disabled' THEN 1 END) disabled,
+                COALESCE(sum(CASE WHEN state='used' THEN value END),0) used_value""" + records, args).fetchone())
+            page = "SELECT x.*" + records + " ORDER BY x.id DESC LIMIT ? OFFSET ?"
+            rows = c.execute("""SELECT x.*,l.id ledger_id FROM (""" + page + """) x
+                LEFT JOIN credit_ledger l ON x.type='balance' AND x.status='used' AND l.user_id=x.used_by
+                AND ((NOT x.internal AND l.reason='redeem' AND l.idem_key='redeem:'||x.code)
+                  OR (x.out_trade_no IS NOT NULL AND l.reason='recharge' AND l.idem_key='recharge:'||x.out_trade_no))
+                ORDER BY x.id DESC""", (*args, limit, offset))
+            return dict(stats, codes=[dict(r) for r in rows])
+
+    def ledger_records(self, *, user_id, entry_id, reason, direction, q, since, until, limit, offset):
+        sql = """ FROM credit_ledger l LEFT JOIN users u ON u.id=l.user_id AND l.user_id>0
+                  LEFT JOIN organizations g ON g.id=-l.user_id AND l.user_id<0 WHERE 1=1"""
+        args = []
+        for col, value in (("l.user_id", user_id), ("l.reason", reason), ("l.id", entry_id)):
+            if value:
+                sql += " AND " + col + "=?"
+                args.append(value)
+        if direction:
+            sql += " AND l.amount" + {"in": ">0", "out": "<0", "zero": "=0"}[direction]
+        if since:
+            sql += " AND l.created_at>=?"
+            args.append(since)
+        if until:
+            sql += " AND l.created_at<?"
+            args.append(until)
+        if q:
+            sql += """ AND (CAST(l.id AS TEXT)=? OR instr(lower(u.email),lower(?)) OR instr(g.name,?)
+                OR (CASE WHEN json_valid(l.meta) THEN
+                      json_extract(l.meta,'$.request_id')=? OR json_extract(l.meta,'$.out_trade_no')=? END)
+                OR (l.reason='recharge' AND l.idem_key='recharge:'||?)
+                OR (CASE WHEN json_valid(l.meta) THEN json_extract(l.meta,'$.order_id') END
+                    IN (SELECT id FROM orders WHERE out_trade_no=?)))"""
+            args.extend([q] * 7)
+        with self._conn() as c:
+            c.execute("BEGIN")
+            stats = dict(c.execute("""SELECT count(*) total,
+                COALESCE(sum(CASE WHEN l.amount>0 THEN l.amount END),0) income,
+                COALESCE(sum(CASE WHEN l.amount<0 THEN -l.amount END),0) expense,
+                COALESCE(sum(l.amount),0) net""" + sql, args).fetchone())
+            page = """SELECT l.*,COALESCE(u.email,g.name) account""" + sql + " ORDER BY l.id DESC LIMIT ? OFFSET ?"
+            rows = c.execute("""SELECT x.*,r.id redeemed_id,o.out_trade_no linked_number FROM (""" + page + """) x
+                LEFT JOIN redeem_codes r ON x.reason='redeem' AND x.idem_key LIKE 'redeem:%'
+                    AND r.code=substr(x.idem_key,8) AND r.used_by=x.user_id
+                LEFT JOIN orders o ON o.id=CASE WHEN json_valid(x.meta) THEN json_extract(x.meta,'$.order_id') END
+                ORDER BY x.id DESC""", (*args, limit, offset))
+            entries = []
+            for row in rows:
+                item = dict(row)
+                raw = item.pop("meta")
+                key = item.pop("idem_key")
+                try:
+                    meta = json.loads(raw or "{}")
+                except ValueError:
+                    meta = {}
+                keys = ("request_id", "out_trade_no", "order_id", "log_id", "model", "source_user_id", "grant_id", "case_id",
+                        "kind", "inviter_id", "rule", "rebate_id", "reviewer", "change_id", "code_id",
+                        "seat_member_id", "seat_user_id")
+                item["reference"] = ref = {k: meta[k] for k in keys if isinstance(meta, dict)
+                                           and isinstance(meta.get(k), (int, str))}
+                if item["reason"] == "affiliate" and ref.get("kind") == "revshare":
+                    rate = meta.get("rate")
+                    if type(rate) in (float, int) and 0 <= rate <= 1:
+                        ref["consumption_percent"] = round(rate * 100, 8)
+                    if type(meta.get("consumption_revision")) is int:
+                        ref["consumption_revision"] = meta["consumption_revision"]
+                if isinstance(meta, dict) and item["reason"] in {"admin", "grant", "adjust", "compensate"}:
+                    for k in ("by", "actor", "notes", "reason"):
+                        if isinstance(meta.get(k), (int, str)):
+                            ref[k] = meta[k]
+                if item["linked_number"]:
+                    ref["out_trade_no"] = item["linked_number"]
+                if item["reason"] == "recharge" and key.startswith("recharge:"):
+                    ref.setdefault("out_trade_no", key[9:])
+                if item["redeemed_id"]:
+                    ref["code_id"] = item["redeemed_id"]
+                item.pop("linked_number")
+                item.pop("redeemed_id")
+                entries.append(item)
+            return dict(stats, entries=entries)
 
     def list_codes(self, status=None, type=None, limit=100, offset=0):
         q, args = "SELECT * FROM redeem_codes WHERE 1=1", []
@@ -1890,9 +1887,9 @@ class UserDB:
     # ---- orders ----
 
     def create_order(self, user_id, out_trade_no, amount, provider,
-                     expires_at=0, recharge_code=None):
+                     expires_at=0, recharge_code=None, *, transaction=None):
         now = int(time.time())
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             cur = c.execute(
                 "INSERT INTO orders(user_id,out_trade_no,amount,provider,status,"
                 "recharge_code,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)",
@@ -1909,35 +1906,28 @@ class UserDB:
                 "WHERE out_trade_no=? AND status='pending'",
                 (out_trade_no,)).rowcount == 1
 
-    def set_order_pay_amount_cny(self, out_trade_no, cny):
+    def set_order_pay_amount_cny(self, out_trade_no, cny, merchant_id=None):
         """冻结应收人民币。渠道算出金额后回写一次,此后不再变 —— 汇率改了也不动在途单。"""
         with self._conn() as c:
             return c.execute(
-                "UPDATE orders SET pay_amount_cny=? WHERE out_trade_no=?",
-                (float(cny), out_trade_no)).rowcount == 1
+                "UPDATE orders SET pay_amount_cny=?,pay_merchant_id=? WHERE out_trade_no=? "
+                "AND status='pending' AND pay_amount_cny IS NULL",
+                (float(cny), merchant_id, out_trade_no)).rowcount == 1
 
     def get_order(self, order_id):
         with self._conn() as c:
             return self._row(c.execute(
                 "SELECT * FROM orders WHERE id=?", (order_id,)).fetchone())
 
-    def set_order_mao_quote(self, out_trade_no, mao, merchant_id):
-        """毛支付报价与收款商户一同冻结，不混入人民币统计。"""
-        with self._conn() as c:
-            return c.execute(
-                "UPDATE orders SET pay_amount_mao=?,pay_merchant_id=? "
-                "WHERE out_trade_no=? AND status='pending' AND pay_amount_mao IS NULL",
-                (int(mao), str(merchant_id), out_trade_no)).rowcount == 1
-
     def get_order_by_trade_no(self, out_trade_no):
         with self._conn() as c:
             return self._row(c.execute(
                 "SELECT * FROM orders WHERE out_trade_no=?", (out_trade_no,)).fetchone())
 
-    def mark_order_paid(self, out_trade_no, payment_trade_no=None, pay_amount=None):
+    def mark_order_paid(self, out_trade_no, payment_trade_no=None, pay_amount=None, *, transaction=None):
         """条件更新:仅 pending/expired/failed → paid。rowcount==0 表示已处理过。"""
         now = int(time.time())
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             return c.execute(
                 "UPDATE orders SET status='paid', payment_trade_no=?, pay_amount=?, "
                 "paid_at=? WHERE out_trade_no=? AND status IN ('pending','expired','failed')",
@@ -1955,17 +1945,22 @@ class UserDB:
                           (out_trade_no,)).fetchone()
             return r["lease_version"] if r else None
 
-    def complete_order(self, out_trade_no, lease_version):
+    def complete_order(self, out_trade_no, lease_version, *, transaction=None):
         """recharging + 版本匹配 → completed。防并发下重复完成。"""
         now = int(time.time())
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             return c.execute(
                 "UPDATE orders SET status='completed', completed_at=? "
                 "WHERE out_trade_no=? AND status='recharging' AND lease_version=?",
                 (now, out_trade_no, lease_version)).rowcount == 1
 
-    def list_orders(self, user_id=None, status=None, limit=100, offset=0):
+    _ONLY_TOPUPS = (" AND NOT EXISTS (SELECT 1 FROM checkout_quotes q WHERE q.order_id=orders.id"
+                    " AND q.version_id IS NOT NULL)")
+
+    def list_orders(self, user_id=None, status=None, limit=100, offset=0, *, recharge_only=False):
         q, args = "SELECT * FROM orders WHERE 1=1", []
+        if recharge_only:
+            q += self._ONLY_TOPUPS
         if user_id is not None:
             q += " AND user_id=?"
             args.append(user_id)
@@ -1996,7 +1991,7 @@ class UserDB:
 
     # ---- channels(数据渠道) ----
 
-    CHANNEL_FIELDS = ("type", "base_url", "chat_path", "models", "model_map",
+    CHANNEL_FIELDS = ("type", "video_specs", "base_url", "chat_path", "models", "model_map",
                       "headers", "timeout", "key_concurrency", "notes")
 
     def list_channels(self):
@@ -2009,25 +2004,25 @@ class UserDB:
             return self._row(c.execute("SELECT * FROM channels WHERE name=?",
                                        (name,)).fetchone())
 
-    def create_channel(self, name, **fields):
+    def create_channel(self, name, *, shared_key=False, transaction=None, **fields):
         now = int(time.time())
         data = {k: v for k, v in fields.items() if k in self.CHANNEL_FIELDS}
-        for k in ("models", "model_map", "headers"):
+        for k in ("models", "model_map", "headers", "video_specs"):
             if k in data and data[k] is not None and not isinstance(data[k], str):
                 data[k] = json.dumps(data[k], ensure_ascii=False)
-        cols = ["name"] + list(data) + ["created_at", "updated_at"]
-        vals = [name] + list(data.values()) + [now, now]
+        cols = ["name", "shared_key"] + list(data) + ["created_at", "updated_at"]
+        vals = [name, int(shared_key)] + list(data.values()) + [now, now]
+        sql = f"INSERT INTO channels({','.join(cols)}) VALUES({','.join('?' * len(cols))})"
+        if transaction is not None:
+            return transaction.execute(sql, vals).lastrowid
         with self._conn() as c:
-            cur = c.execute(
-                f"INSERT INTO channels({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
-                vals)
-            return cur.lastrowid
+            return c.execute(sql, vals).lastrowid
 
     def update_channel(self, name, **fields):
         data = {k: v for k, v in fields.items() if k in self.CHANNEL_FIELDS}
         if not data:
             return False
-        for k in ("models", "model_map", "headers"):
+        for k in ("models", "model_map", "headers", "video_specs"):
             if k in data and data[k] is not None and not isinstance(data[k], str):
                 data[k] = json.dumps(data[k], ensure_ascii=False)
         data["updated_at"] = int(time.time())
@@ -2046,13 +2041,16 @@ class UserDB:
     def add_model_status(self, channel, model, ok, latency_ms=0, ttft_ms=None,
                          error=None, checked_at=None):
         with self._conn() as c:
-            c.execute(
+            at = int(checked_at or time.time())
+            probe = c.execute(
                 "INSERT INTO model_status(channel,model,ok,latency_ms,ttft_ms,"
                 "error,checked_at) VALUES(?,?,?,?,?,?,?)",
                 (channel, model, int(ok), int(latency_ms or 0),
                  int(ttft_ms) if ttft_ms else None,
                  (str(error)[:500] if error else None),
-                 int(checked_at or time.time())))
+                 at))
+            return incidents.observe(c, channel, model, probe.lastrowid, at, int(ok),
+                                     int(latency_ms or 0), int(ttft_ms or 0))
 
     def latest_model_status(self, channel=None):
         """每个 (channel, model) 的最近一行。channel 给定时只看该渠道。"""
@@ -2092,18 +2090,20 @@ class UserDB:
         "model_pattern", "group_id", "billing_mode", "input_price", "output_price",
         "cache_read_price", "cache_write_price", "per_request_price",
         "long_threshold", "long_input_price", "long_output_price",
-        "long_cache_read_price", "long_cache_write_price", "notes")
+        "long_cache_read_price", "long_cache_write_price", "price_rules", "notes")
 
-    def upsert_pricing(self, model_pattern, group_id=None, **fields):
+    def upsert_pricing(self, model_pattern, group_id=None, *, transaction=None, **fields):
         """按 (model_pattern, group_id) upsert。未给的字段保持原值(新建时取默认)。"""
         now = int(time.time())
         allowed = {k: v for k, v in fields.items() if k in self.PRICING_FIELDS}
+        if "price_rules" in allowed:
+            allowed["price_rules"] = json.dumps(allowed["price_rules"], allow_nan=False)
         cols = ["model_pattern", "group_id"] + list(allowed)
         vals = [model_pattern, group_id] + list(allowed.values())
         placeholders = ",".join("?" for _ in cols)
         updates = ",".join(f"{k}=excluded.{k}" for k in allowed)
         updates = (updates + "," if updates else "") + "updated_at=excluded.updated_at"
-        with self._conn() as c:
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             c.execute(
                 f"INSERT INTO model_pricing({','.join(cols)},updated_at) "
                 f"VALUES({placeholders},?) "
@@ -2128,8 +2128,8 @@ class UserDB:
         with self._conn() as c:
             return [self._row(r) for r in c.execute(q, args).fetchall()]
 
-    def delete_pricing(self, pricing_id):
-        with self._conn() as c:
+    def delete_pricing(self, pricing_id, *, transaction=None):
+        with (nullcontext(transaction) if transaction is not None else self._conn()) as c:
             return c.execute("DELETE FROM model_pricing WHERE id=?",
                              (pricing_id,)).rowcount
 

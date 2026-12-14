@@ -22,6 +22,7 @@ _CAPACITY_CHANGED = threading.Condition(_LOCK)
 _WAITING = {}
 _INFLIGHT = {}
 _FAMILY_ACTIVE = {}
+_SELECTED = {}
 _RECENT = {}
 
 
@@ -146,6 +147,7 @@ class AccountContextMiddleware:
         try:
             await self.app(scope, receive, send)
         finally:
+            clear_selection()
             _REQUEST.reset(token)
 
 
@@ -194,13 +196,16 @@ def busy_ids():
 
 def rpm(account_id):
     with _LOCK:
-        recent = _RECENT.get(account_id)
-        if not recent:
-            return 0
-        since = time.time() - 60
-        while recent and recent[0] <= since:
-            recent.popleft()
-        return len(recent)
+        return _recent_count(account_id, time.time())
+
+
+def _recent_count(aid, now):
+    recent = _RECENT.get(aid)
+    if not recent:
+        return 0
+    while recent and recent[0] <= now - 60:
+        recent.popleft()
+    return len(recent)
 
 
 def capacity_limit(db, account):
@@ -213,8 +218,48 @@ def capacity_limit(db, account):
 
 def saturated(account, db=None):
     family, limit = capacity_limit(db, account) if db is not None else (account["id"], account.get("concurrency") or 0)
-    return bool((limit and capacity(family) >= limit) or
-                (account.get("base_rpm") and rpm(account["id"]) >= account["base_rpm"]))
+    with _LOCK:
+        return _full(account, family, limit)
+
+
+def _full(account, family, limit):
+    aid = account["id"]
+    rate = account.get("base_rpm")
+    return bool((limit and _FAMILY_ACTIVE.get(family, 0) + _SELECTED.get(family, 0) >= limit)
+                or (rate and _recent_count(aid, time.time()) + _SELECTED.get(aid, 0) >= rate))
+
+
+def _unselect(ctx):
+    aid = ctx.pop("selected_id", None)
+    if aid is not None:
+        _decrement(_SELECTED, aid)
+
+
+def clear_selection():
+    """调用未派发就退出，或刷新失败重新选号时，释放临时占位。"""
+    ctx = _REQUEST.get()
+    if ctx is not None and ctx.get("selected_id") is not None:
+        with _LOCK:
+            _unselect(ctx)
+
+
+def select_for_dispatch(account):
+    """普通号池在轮换写盘前先占候选，避免异步启动的多条流都选中同一个空位。
+
+    只有实际进入 dispatch 才记 RPM 和调用归属。GPT 使用自己的父子账号等待队列。
+    """
+    ctx = _REQUEST.get()
+    if not ctx or not ctx.get("model") or account.get("channel") == "gpt":
+        return True
+    aid, limit = account["id"], account.get("concurrency") or 0
+    if not limit and not account.get("base_rpm"):
+        return True
+    with _LOCK:
+        if _full(account, aid, limit):
+            return False
+        _SELECTED[aid] = _SELECTED.get(aid, 0) + 1
+        ctx["selected_id"] = aid
+        return True
 
 
 @contextmanager
@@ -250,11 +295,12 @@ def urlopen(request, timeout):
     return urllib.request.urlopen(request, timeout=timeout)
 
 
-@contextmanager
-def dispatch(db, account, *, record=True, clear_error=True):
-    aid = account["id"]
-    family, limit = capacity_limit(db, account)
+def _reserve_family(account, family, limit):
+    """锁内只调度，不查询数据库。父子账号共用名额。"""
     with _CAPACITY_CHANGED:
+        ctx = _REQUEST.get()
+        if ctx is not None and ctx.get("selected_id") == account["id"]:
+            _unselect(ctx)
         queued = False
         if limit and _FAMILY_ACTIVE.get(family, 0) >= limit:
             import config
@@ -274,42 +320,71 @@ def dispatch(db, account, *, record=True, clear_error=True):
                 _WAITING[family] -= 1
                 if not _WAITING[family]:
                     del _WAITING[family]
-        if queued:
-            current = db.get_account(aid)
-            from core.gpt_runtime import eligible
-            if not current or current["status"] != "active" or (current.get("meta") or {}).get("admin_paused") or current.get("temp_until", 0) > time.time() or not eligible(db, current, request_context().get("model"), request_context().get("client")):
-                raise AccountBusyError("queued account is no longer available")
-        rate = account.get("base_rpm") or 0
-        recent = _RECENT.setdefault(aid, deque())
-        now = time.time()
-        while recent and recent[0] <= now - 60:
-            recent.popleft()
-        if rate and len(recent) >= rate:
-            raise AccountBusyError("account rate limit reached")
-        recent.append(now)
-        _INFLIGHT[aid] = _INFLIGHT.get(aid, 0) + 1
+        if not queued:
+            _enter_account(account["id"], account.get("base_rpm") or 0)
         _FAMILY_ACTIVE[family] = _FAMILY_ACTIVE.get(family, 0) + 1
+        return queued
+
+
+def _revalidate_queued(db, account, family):
+    from core.gpt_runtime import eligible
+    current = db.get_account(account["id"])
+    context = request_context()
+    if (not current or current["status"] != "active"
+            or (current.get("meta") or {}).get("admin_paused")
+            or current.get("temp_until", 0) > time.time()
+            or not eligible(db, current, context.get("model"), context.get("client"))
+            or capacity_limit(db, current)[0] != family):
+        raise AccountBusyError("queued account is no longer available")
+    return current
+
+
+def _enter_account(aid, rate):
+    """持有 _LOCK 时把候选转成真实调用，限速失败不计入在途。"""
+    now = time.time()
+    recent_count = _recent_count(aid, now)
+    if rate and recent_count >= rate:
+        raise AccountBusyError("account rate limit reached")
+    _RECENT.setdefault(aid, deque()).append(now)
+    _INFLIGHT[aid] = _INFLIGHT.get(aid, 0) + 1
+
+
+def _decrement(counts, key):
+    counts[key] -= 1
+    if not counts[key]:
+        del counts[key]
+
+
+@contextmanager
+def dispatch(db, account, *, record=True, clear_error=True):
+    aid = account["id"]
+    family, limit = capacity_limit(db, account)
+    queued = _reserve_family(account, family, limit)
+    entered = not queued
     try:
+        if queued:
+            current = _revalidate_queued(db, account, family)
+            with _LOCK:
+                _enter_account(aid, current.get("base_rpm") or 0)
+                entered = True
         if record:
             now = int(time.time())
             db.update_account(aid, last_used_at=now, **({"last_error": ""} if clear_error else {}))
             ctx = _REQUEST.get()
             if ctx is not None:
+                ctx.setdefault("attempts", []).append({"channel": account["channel"], "account_id": aid,
+                                                       "at_ms": int(time.time() * 1000)})
                 ctx["account"] = {"id": aid, "channel": account["channel"],
                                   "rate_multiplier": account.get("rate_multiplier", 1)}
         with network(db, account):
             yield
     finally:
         with _CAPACITY_CHANGED:
-            remaining = _INFLIGHT[aid] - 1
-            if remaining:
-                _INFLIGHT[aid] = remaining
-            else:
-                del _INFLIGHT[aid]
-            _FAMILY_ACTIVE[family] -= 1
-            if not _FAMILY_ACTIVE[family]:
-                del _FAMILY_ACTIVE[family]
-            _CAPACITY_CHANGED.notify_all()
+            if entered:
+                _decrement(_INFLIGHT, aid)
+            _decrement(_FAMILY_ACTIVE, family)
+            if family in _WAITING:
+                _CAPACITY_CHANGED.notify_all()
 
 
 def call(db, adapter, method, account, *args, **kwargs):

@@ -107,6 +107,8 @@ LOGIN_EMAIL = SlidingWindow(config.AUTH_LOGIN_FAILS_PER_EMAIL, config.AUTH_LOGIN
 REGISTER_IP = SlidingWindow(config.AUTH_REGISTER_PER_IP, config.AUTH_REGISTER_WINDOW)
 RESET_EMAIL = SlidingWindow(config.AUTH_RESET_PER_EMAIL, config.AUTH_RESET_WINDOW)
 RESET_IP = SlidingWindow(config.AUTH_RESET_PER_IP, config.AUTH_RESET_WINDOW)
+SMS_IP = SlidingWindow(15, 3600)
+SMS_PHONE = SlidingWindow(5, 3600)
 REGISTER_MAIL_IP = SlidingWindow(config.AUTH_REGISTER_MAIL_PER_IP, 3600)
 REGISTER_MAIL_EMAIL = SlidingWindow(config.AUTH_REGISTER_MAIL_PER_EMAIL, 3600)
 BIND_MAIL_IP = SlidingWindow(config.AUTH_REGISTER_MAIL_PER_IP, 3600)
@@ -134,5 +136,5 @@ def reset_all():
     """测试用:清空全部限速器。"""
     for lim in (LOGIN_IP, LOGIN_EMAIL, REGISTER_IP, RESET_EMAIL, RESET_IP,
                 REGISTER_MAIL_IP, REGISTER_MAIL_EMAIL, BIND_MAIL_IP, BIND_MAIL_EMAIL,
-                BIND_MAIL_USER, REDEEM_USER, REDEEM_IP):
+                BIND_MAIL_USER, SMS_IP, SMS_PHONE, REDEEM_USER, REDEEM_IP):
         lim.reset()

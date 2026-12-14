@@ -231,6 +231,8 @@ class GatewayChargeTest(unittest.TestCase):
                         self.assertEqual(response.status_code, 200, response.text)
                         log = _DB.recent_usage(uid, limit=1)[0]
                         self.assertEqual(log["pricing_snapshot"]["client_ip"], ip)
+                        self.assertEqual(response.headers["x-request-id"],
+                                         log["pricing_snapshot"]["request_id"])
             response = self.client.post("/api/playground/chat", headers=dict(session, **{
                 "X-Real-IP": "198.51.100.9"}), json={
                     "model": "stub-model", "messages": [{"role": "user", "content": "hi"}]})
@@ -338,6 +340,59 @@ class PlaygroundChatTest(unittest.TestCase):
         self.assertAlmostEqual(log["actual_cost"], 2.0)
         # 体验没有密钥,这条账不该挂在任何 key 上
         self.assertIsNone(log["api_key_id"])
+
+    def test_project_key_and_request_id_reconcile_after_key_deletion(self):
+        import csv
+        import io
+
+        project = self.client.get("/api/me", headers=self.h).json()["project"]
+        self.assertEqual(project, self.client.get("/api/keys", headers=self.h).json()["project"])
+        admin = _DB.create_user("reader@example.com", "h", "READER", role="admin")
+        staff = {"Authorization": "Bearer " + auth.issue_token(admin)}
+        kid = _DB.create_api_key(_UID, auth.generate_api_key(), name="trial", quota=2)
+        self.assertEqual(self._post(project_id="personal-" + str(admin)).status_code, 403)
+        self.assertEqual(self._post(headers=staff, api_key_id=kid).status_code, 403)
+        for fields in ({"status": "disabled"}, {"status": "active", "expires_at": 1},
+                       {"expires_at": 0, "allowed_models": ["other"]},
+                       {"allowed_models": [], "allowed_ips": ["192.0.2.1"]}):
+            _DB.update_api_key(kid, _UID, **fields)
+            self.assertEqual(self._post(api_key_id=kid).status_code, 403, fields)
+        _DB.update_api_key(kid, _UID, allowed_ips=[])
+        response = self._post(project_id=project["id"], api_key_id=kid, request_id="ignore-me")
+        self.assertEqual(response.status_code, 200, response.text)
+        rid = response.headers["x-request-id"]
+        self.assertNotEqual(rid, "ignore-me")
+        self.assertEqual(_DB.get_api_key_by_id(kid)["used_quota"], 2)
+        self.assertEqual(self._post(api_key_id=kid).status_code, 402)
+        _DB.delete_api_key(kid, _UID)
+        self.assertEqual(self._post(api_key_id=kid).status_code, 403)
+        with _DB._conn() as conn:
+            conn.execute("UPDATE usage_logs SET created_at=1 WHERE api_key_id=?", (kid,))
+        params = {"request_id": rid}
+        for path, headers, field in (("/api/usage", self.h, "recent"),
+                                     ("/api/admin/usage", staff, "logs")):
+            data = self.client.get(path, params=params, headers=headers).json()
+            self.assertEqual(data["total"], 1)
+            self.assertEqual(data["totals"]["actual_cost"], 2)
+            row = data[field][0]
+            self.assertEqual(row["api_key_id"], kid)
+            self.assertEqual(row["pricing_snapshot"]["project_id"], project["id"])
+            self.assertEqual(row["ledger_amount"], -2)
+            self.assertEqual(row["token_source"], "upstream")
+            if field == "recent":
+                self.assertNotIn("upstream_account_id", row)
+                self.assertNotIn("account_cost", row)
+            report = self.client.get(path + "/export.csv", params=params, headers=headers)
+            exported = list(csv.DictReader(io.StringIO(report.text)))
+            self.assertEqual(len(exported), 1)
+            self.assertEqual(exported[0]["request_id"], rid)
+            self.assertEqual(exported[0]["ledger_id"], str(row["ledger_id"]))
+            self.assertEqual(exported[0]["project_id"], project["id"])
+            for miss in ({"request_id": rid[:-1]}, dict(params, since=2)):
+                self.assertEqual(self.client.get(path, params=miss, headers=headers).json()["total"], 0)
+        self.assertEqual(self.client.get("/api/usage", params=params, headers=staff).json()["total"], 0)
+        self.assertNotIn(rid, self.client.get("/api/usage/export.csv", params=params, headers=staff).text)
+        self.assertEqual(self.client.get("/api/admin/usage", params=params, headers=self.h).status_code, 403)
 
     def test_stream_flag_false_is_ignored(self):
         """页面要逐字出,非流式那条路没有消费者,所以恒定流式。"""

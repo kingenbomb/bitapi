@@ -204,6 +204,54 @@ class ChannelsTest(unittest.TestCase):
             self.assertEqual(upstream.call_count, 1)
             bill.assert_not_called()
 
+    def test_media_session_and_api_share_metering_and_never_replay(self):
+        from core import model_status
+        for kind, path in [("image", "images/generations"), ("video", "videos/generations"), ("speech", "audio/speech")]:
+            with self.subTest(kind=kind):
+                model = "acme-" + kind
+                response = self._create(name="media-"+kind, type=kind, models=[model], model_map={},
+                                        video_specs=["1280x720@5"] if kind == "video" else [])
+                self.assertEqual(response.status_code, 200, response.text)
+                self._import(name="media-"+kind)
+                ad = adapter_mod.get_adapter("media-"+kind)
+                self.assertEqual(model_status.monitored_models(ad), [])
+                self.assertFalse(ad.supports_chat(model))
+                self.assertIn(model, self.client.get("/api/media/models", headers=self.user_h).text)
+                payload = {"kind": kind, "model": model, "prompt": "test"}
+                if kind == "image":
+                    payload.update(size="2048x3072", output_format="webp")
+                if kind == "video":
+                    bad = self.client.post("/api/playground/media", headers=self.user_h,
+                                           json=dict(payload, video_spec="1280x720@6"))
+                    self.assertEqual(bad.status_code, 400)
+                    payload["video_spec"] = "1280x720@5"
+                upstream = _Json({"data": [{"url": "https://assets.test/sample"}]})
+                upstream.headers = {"Content-Type": "audio/mpeg" if kind == "speech" else "application/json"}
+                with mock.patch("core.account_runtime.urlopen", return_value=upstream) as send:
+                    result = self.client.post("/api/playground/media", json=payload, headers=self.user_h)
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertTrue(send.call_args.args[0].full_url.endswith("/"+path))
+                    if kind == "image":
+                        forwarded = json.loads(send.call_args.args[0].data)
+                        self.assertEqual((forwarded["size"], forwarded["output_format"]), ("2048x3072", "webp"))
+                        self.assertNotIn("quality", forwarded)
+                    if kind == "video":
+                        self.assertEqual(json.loads(send.call_args.args[0].data)["seconds"], 5)
+                    rejected = self.client.post("/v1/chat/completions", headers={"Authorization":"Bearer "+self.sk},
+                        json={"model":model, "messages":[{"role":"user","content":"hi"}],"stream":True})
+                    self.assertEqual(rejected.status_code, 400)
+                    rid = result.json()["request_id"]
+                    self.assertTrue(rid)
+                    trace = self.client.get("/api/ops/traces?request_id="+rid, headers=self.admin_h).json()
+                    self.assertEqual(trace["total"], 1)
+                    self.assertEqual(trace["items"][0]["attempts"][0]["channel"], ad.name)
+                    self.assertNotIn("attempts", self.client.get("/api/usage?request_id="+rid, headers=self.user_h).text)
+                    send.side_effect = TimeoutError()
+                    result = self.client.post("/v1/"+path, headers={"Authorization": "Bearer "+self.sk},
+                                              json={"model": model, "prompt": "test", "input": "test"})
+                    self.assertEqual(result.status_code, 502)
+                    self.assertEqual(send.call_count, 2)
+
     def test_validation_rejects_bad_input(self):
         cases = [
             ({"name": "Bad Name"}, "渠道名"),
@@ -238,6 +286,133 @@ class ChannelsTest(unittest.TestCase):
         r = self._create()
         self.assertEqual(r.status_code, 400)
         self.assertIn("已存在", r.json()["detail"])
+
+    def test_publication_channel_override_and_gateway_visibility(self):
+        model = "acme-catalog/v1+test"
+        for name in ["east", "west"]:
+            self.assertEqual(self._create(name=name, models=[model, "acme-neighbor"], model_map={}).status_code, 200)
+        info = {"model": model, "title": "Catalog test", "provider": "Lab", "featured": True,
+                "published": True, "disabled_channels": ["east"], "revision": 0}
+        url = "/api/admin/models"
+        self.assertEqual(self.client.get(url, headers=self.user_h).status_code, 403)
+        self.assertEqual(self.client.put(url, headers=self.user_h, json=info).status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/catalog/history?kind=model", headers=self.user_h).status_code, 403)
+        result = self.client.put(url, headers=self.admin_h, json=info)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.client.put(url, headers=self.admin_h, json=info).status_code, 409)
+        self.assertEqual(adapter_mod.model_routes(model), ["west"])
+        self.assertEqual(set(adapter_mod.model_routes("acme-neighbor")), {"east", "west"})
+        channels = self.client.get("/api/admin/channels", headers=self.admin_h).json()["channels"]
+        self.assertIn(model, next(c for c in channels if c["name"] == "west")["last_route"])
+        public = next(r for r in self.client.get("/api/models").json()["data"] if r["model"] == model)
+        self.assertEqual(public["title"], "Catalog test")
+        self.assertFalse({"disabled_channels", "channels", "routes", "revision"} & public.keys())
+        switch = "/api/admin/channels/west/switch"
+        for disabled in (True, False):
+            response = self.client.patch(switch, headers=self.admin_h, json={"disabled": disabled})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(adapter_mod.model_routes(model), [] if disabled else ["west"])
+        info.update(published=False, revision=result.json()["revision"], replacement=model)
+        self.assertEqual(self.client.put(url, headers=self.admin_h, json=info).status_code, 400)
+        info["replacement"] = "acme-neighbor"
+        self.assertEqual(self.client.put(url, headers=self.admin_h, json=info).status_code, 200)
+        portal_state.rebind(_db())
+        self.assertNotIn(model, adapter_mod.model_to_channel())
+        public = self.client.get("/api/models", headers=self.user_h, params={"previous_model": model})
+        self.assertEqual(public.json()["replacement"], "acme-neighbor")
+        self.assertNotIn(model, self.client.get("/api/keys", headers=self.user_h).json()["available_models"])
+        self.assertNotIn(model, [r["model"] for r in self.client.get("/api/models").json()["data"]])
+        h = {"Authorization": "Bearer " + self.sk}
+        self.assertNotIn(model, [r["id"] for r in self.client.get("/v1/models", headers=h).json()["data"]])
+        for path, headers in [("/v1/chat/completions", h), ("/api/playground/chat", self.user_h)]:
+            res = self.client.post(path, headers=headers, json={"model": model, "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(res.status_code, 404, res.text)
+        self.assertFalse(SENT)
+        res = self.client.get("/api/admin/catalog/history", params={"kind": "model", "target": model}, headers=self.admin_h)
+        self.assertEqual(len(res.json()["changes"]), 2)
+
+    def test_price_preview_matches_group_override_and_deletion(self):
+        model = "acme-trial/v1+plus"
+        self.assertEqual(self._create(models=[model], model_map={}).status_code, 200)
+        group = _db().effective_group(_db().get_user(self.uid))
+        original = group["rate_multiplier"]
+        self.addCleanup(_db().update_group, group["id"], rate_multiplier=original)
+        _db().update_group(group["id"], rate_multiplier=2)
+        rule = {"model_pattern": "acme-trial/*", "group_id": group["id"], "input_price": 1,
+                "output_price": 4, "cache_read_price": .5, "long_threshold": 1000, "long_input_price": 3}
+        sample = {"in_tok": 900, "out_tok": 100, "cache_read": 101}
+        url = "/api/admin/pricing"
+        result = self.client.post(url + "/preview", headers=self.admin_h, json={"rule": rule, **sample})
+        self.assertEqual(result.status_code, 200, result.text)
+        preview = result.json()
+        impact = next(r for r in preview["impacts"] if r["model"] == model)
+        self.assertEqual(impact["before"]["mode"], "free")
+        self.assertEqual(impact["after"]["tier"], "long")
+        self.assertAlmostEqual(impact["after"]["amount"], (2700 + 400 + 50.5) * 2 / 1e6)
+        self.assertEqual(portal_state.PRICING.resolve(model, group["id"])["billing_mode"], "free")
+        version = {"version": preview["version"]}
+        post = self.client.post(url, params=version, json=rule, headers=self.admin_h)
+        self.assertEqual(post.status_code, 200, post.text)
+        self.assertEqual(self.client.post(url, params=version, json=rule, headers=self.admin_h).status_code, 409)
+        estimate = self.client.post("/api/models/estimate", headers=self.user_h, json={"models": [model], **sample})
+        self.assertEqual(estimate.status_code, 200, estimate.text)
+        item = estimate.json()["results"][0]
+        self.assertEqual(item["amount"], impact["after"]["amount"])
+        self.assertEqual(item["debit"], 0)
+        self.assertFalse(SENT)
+        preview = self.client.post(url + "/preview", headers=self.admin_h,
+                                   json={"rule": rule, "removing": True}).json()
+        self.assertEqual(preview["impacts"][0]["after"]["mode"], "free")
+        self.assertEqual(self.client.delete(url + "/" + str(post.json()["id"]), headers=self.admin_h,
+                                           params={"version": preview["version"]}).status_code, 200)
+        self.assertEqual(portal_state.PRICING.resolve(model, group["id"])["billing_mode"], "free")
+        changes = self.client.get("/api/admin/catalog/history", headers=self.admin_h,
+                                  params={"kind": "price", "target": rule["model_pattern"]}).json()["changes"]
+        self.assertIsNone(changes[0]["after"])
+        self.assertEqual(changes[0]["before"]["long_input_price"], 3)
+
+    def test_draft_missing_price_and_invalid_import(self):
+        model = "catalog-draft"
+        self.assertEqual(self.client.put("/api/admin/models", headers=self.admin_h, json={
+            "model": model, "published": True, "revision": 0}).status_code, 200)
+        def state():
+            rows = self.client.get("/api/admin/models", headers=self.admin_h).json()["models"]
+            return next(r["state"] for r in rows if r["model"] == model)
+        self.assertEqual(state(), "unbound")
+        self.assertEqual(self._create(models=[model], model_map={}).status_code, 200)
+        self.assertEqual(state(), "unpriced")
+        self.assertEqual(self.client.post("/api/models/estimate", json={"models": [model]}).status_code, 404)
+        bad = [{"model_pattern": model, "input_price": -1}, {"model_pattern": "abc*test"},
+               {"model_pattern": model, "billing_mode": "unknown"}, {"model_pattern": model, "group_id": 9999999}]
+        for item in bad:
+            self.assertIn(self.client.post("/api/admin/pricing", headers=self.admin_h, json=item).status_code, (400, 422))
+        result = self.client.post("/api/admin/pricing/import", headers=self.admin_h,
+            json={"pricing": bad + [{"model_pattern": model, "billing_mode": "per_request", "per_request_price": .2}]})
+        self.assertEqual(result.json()["imported"], 1)
+        self.assertEqual(len(result.json()["skipped"]), len(bad))
+        self.assertEqual(state(), "listed")
+        self.assertAlmostEqual(self.client.post("/api/models/estimate",
+            json={"models": [model], "units": 3}).json()["results"][0]["amount"], .6)
+
+    def test_inflight_usage_keeps_accepted_price(self):
+        model = "acme-inflight"
+        self.assertEqual(self._create(models=[model], model_map={}).status_code, 200)
+        self._import()
+        url = "/api/admin/pricing"
+        rule = {"model_pattern": model, "billing_mode": "per_request", "per_request_price": .1}
+        self.assertEqual(self.client.post(url, json=rule, headers=self.admin_h).status_code, 200)
+        def reprice(ad, body, api_key, timeout):
+            _db().upsert_pricing(model, per_request_price=.5)
+            portal_state.PRICING.invalidate()
+            return fake_post(ad, body, api_key, timeout)
+        with mock.patch.object(OpenAICompatAdapter, "_post", reprice):
+            for cost in (.1, .5):
+                response = self.client.post("/v1/chat/completions", headers={"Authorization": "Bearer " + self.sk},
+                    json={"model": model, "messages": [{"role": "user", "content": "hi"}]})
+                self.assertEqual(response.status_code, 200, response.text)
+                with _db()._conn() as c:
+                    row = c.execute("SELECT cost FROM usage_logs WHERE model=? ORDER BY id DESC LIMIT 1", (model,)).fetchone()
+                self.assertAlmostEqual(row["cost"], cost)
 
     # ---- 存库即注册 ----
 

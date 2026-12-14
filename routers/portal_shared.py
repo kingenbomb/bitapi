@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from core import adapter as adapter_mod
 from core import auth
 from core import portal_state
+from core.verification import VerificationPatch
 from core import site_settings as S
 from core.clock import SITE_TZ, day_start as site_day_start
 from core.session import SessionRoute
@@ -49,7 +50,8 @@ portal_state.register_binder(bind)
 def current_user(authorization: str = Header(None)):
     token = (authorization or "").replace("Bearer ", "").strip()
     payload = auth.decode_session_token(token)
-    if not payload:
+    from core.workforce import valid_session
+    if not payload or not valid_session(_db(), payload):
         raise HTTPException(status_code=401, detail="invalid or expired token")
     user = _db().get_user(int(payload["sub"]))
     if not user or user["status"] != "active":
@@ -145,12 +147,19 @@ class AdminResetPwReq(BaseModel):
     new_password: str = Field(min_length=6, max_length=128)
 
 
-class SettingsReq(BaseModel):
+class SettingsReq(VerificationPatch):
+    model_config = {"extra": "forbid"}
+    mail_enabled: bool | None = Field(None, strict=True)
+    signup_bonus: float | None = Field(None, strict=True)
+    backup_interval: int | None = Field(None, strict=True)
+    backup_keep: int | None = Field(None, strict=True)
     require_invite: bool | None = None
     # 总开关:True 时任何入口都不再建号。None = 本次不改。
     registration_closed: bool | None = None
+    signup_concurrency: int | None = Field(None, strict=True, ge=0, le=100000)
+    signup_rpm: int | None = Field(None, strict=True, ge=0, le=1000000)
+    email_domains: list[str] | None = Field(None, max_length=100)
     default_group: str | None = None
-    community_min_level: int | None = Field(default=None, strict=True, ge=0, le=6)
     checkin_min: float | None = None
     checkin_max: float | None = None
     invite_rewards: InviteRewardsReq | None = None
@@ -167,9 +176,19 @@ class SettingsReq(BaseModel):
     epay_pid: str | None = None
     epay_key: str | None = None
     epay_usd_rate: float | None = None
-    baipiao_pid: str | None = None
-    baipiao_key: str | None = None
-    mao_per_usd: float | None = None
+    payment_enabled: bool | None = Field(None, strict=True)
+    checkin_enabled: bool | None = Field(None, strict=True)
+    alipay_app_id: str | None = None
+    alipay_seller_id: str | None = None
+    alipay_private_key: str | None = Field(None, max_length=16384)
+    alipay_public_key: str | None = Field(None, max_length=16384)
+    wechat_app_id: str | None = None
+    wechat_merchant_id: str | None = None
+    wechat_serial: str | None = None
+    wechat_key_id: str | None = None
+    wechat_private_key: str | None = Field(None, max_length=16384)
+    wechat_public_key: str | None = Field(None, max_length=16384)
+    wechat_api_key: str | None = Field(None, max_length=256)
     # 渠道上下线。传全量列表(不是增删单个):开关是一排复选,一次提交一份完整状态。
     disabled_channels: list | None = None
     # 渠道路由 {name: {priority, weight}},全量映射。单个渠道改用
@@ -187,20 +206,21 @@ class SettingsReq(BaseModel):
 
 
 PAY_KEYS = ("payment_providers", "min_topup", "site_url",
-            "epay_api_url", "epay_pid", "epay_key", "epay_usd_rate",
-            "baipiao_pid", "baipiao_key", "mao_per_usd")
+            "epay_api_url", "epay_pid", "epay_key", "epay_usd_rate")
 # 存库的其它设置项。与 PAY_KEYS 分开是因为支付那组有自己的「生效渠道」回执。
-OTHER_SETTING_KEYS = ("disabled_channels", "channel_routing", "checkin_min",
-                      "checkin_max", "community_min_level", "invite_rewards",
+OTHER_SETTING_KEYS = ("mail_enabled", "signup_bonus", "backup_interval", "backup_keep",
+                      "disabled_channels", "channel_routing", "checkin_min",
+                      "checkin_max", "email_domains", "signup_rpm", "signup_concurrency", "invite_rewards",
                       "share_rewards") + S.SMTP_KEYS
 
 
 # ==== 用户侧与管理端共用的辅助 ====
 
-def _usage_filters(model, channel, since, until, end_reason, api_key_id=None):
+def _usage_filters(model, channel, since, until, end_reason, api_key_id=None, request_id=None):
     """用户侧与管理端共用的检索条件整理。since/until 是 unix 秒;
     since 传 0/None = 不限。"""
-    f = {"model": (model or "").strip() or None,
+    f = {"request_id": (request_id or "").strip() or None,
+         "model": (model or "").strip() or None,
          "channel": (channel or "").strip() or None,
          "since": int(since) if since else 0,
          "until": int(until) if until else None,
@@ -226,9 +246,17 @@ def _usage_csv(rows, with_user=False, filename="usage.csv"):
     head = ["id", "time", "channel", "model", "input_tokens", "output_tokens",
             "cache_tokens", "cost", "actual_cost", "billing_mode", "token_source",
             "stream", "duration_ms", "first_token_ms", "end_reason", "tier",
-            "request_id", "cache_read_tokens", "cache_write_tokens", "client_ip"]
+            "request_id", "cache_read_tokens", "cache_write_tokens", "client_ip",
+            "project_id", "api_key_id", "policy", "price_source", "ledger_id", "ledger_amount"]
     if with_user:
         head[2:2] = ["email", "key"]
+        head.extend(["organization_id", "member_id", "service_id"])
+    team_columns = ("team_id", "holder_id", "seat_id") if with_user else ("team_id", "member_id", "holder_id", "seat_id")
+    dimensions = ("group_id", "group_name", "endpoint", "resolution", "units", "reasoning_effort",
+                  "effort_multiplier", "time_window", "time_multiplier", "context_min", "context_max")
+    if with_user:
+        head.extend(["user_id", "display_name", "upstream_account_id", *dimensions])
+    head.extend(team_columns)
     w.writerow(head)
     for r in rows:
         snap = r.get("pricing_snapshot") or {}
@@ -250,9 +278,15 @@ def _usage_csv(rows, with_user=False, filename="usage.csv"):
                 1 if r.get("stream") else 0, r.get("duration_ms") or 0,
                 snap.get("frt_ms", ""), snap.get("end_reason", ""),
                 snap.get("tier", ""), snap.get("request_id", ""),
-                cache_read, cache_write, snap.get("client_ip", "")]
+                cache_read, cache_write, snap.get("client_ip", ""),
+                snap.get("project_id", ""), r.get("api_key_id"), snap.get("policy", ""),
+                snap.get("source", ""), r.get("ledger_id"), r.get("ledger_amount")]
         if with_user:
             line[2:2] = [r.get("email") or "", r.get("key_name") or ""]
+            line.extend(snap.get(k) for k in ("organization_id", "member_id", "service_id"))
+            line.extend([r.get("user_id"), r.get("display_name"), r.get("upstream_account_id")])
+            line.extend(snap.get(k) for k in dimensions)
+        line.extend(snap.get(k) if snap.get("team_id") else None for k in team_columns)
         w.writerow(["'" + value if isinstance(value, str) and value.lstrip().startswith(
             ("=", "+", "-", "@")) or isinstance(value, str) and value.startswith(("\t", "\r", "\n"))
             else value for value in line])
@@ -286,8 +320,8 @@ def _ann_all():
 
 
 def _ann_sorted(items):
-    """置顶优先,同组内按发布时间倒序。"""
-    return sorted(items, key=lambda a: (0 if a.get("pinned") else 1,
+    """置顶优先，同组按优先级、发布时间倒序。"""
+    return sorted(items, key=lambda a: (0 if a.get("pinned") else 1, -a.get("priority",0),
                                         -(a.get("created_at") or 0)))
 
 

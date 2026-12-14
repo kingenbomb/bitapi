@@ -22,6 +22,7 @@ class MockProvider(PaymentProvider):
             "out_trade_no": order["out_trade_no"],
             "trade_no": "MOCK-" + str(order["id"]),
             "amount": order["amount"],
+            **({"payer": order["user_id"],"pid":"mock"} if order.get("checkout") else {}),
         })
         return {"pay_url": f"{S.site_url().rstrip('/')}/pay/notify/mock?{qs}",
                 "note": "mock 渠道:打开链接即视为付款成功"}
@@ -41,6 +42,7 @@ class MockProvider(PaymentProvider):
             amount = None
         return {"out_trade_no": out_trade_no,
                 "trade_no": data.get("trade_no") or "",
+                "payer": data.get("payer"), "pid": data.get("pid"),
                 "amount": amount}
 
     def query_order(self, out_trade_no):
@@ -48,3 +50,19 @@ class MockProvider(PaymentProvider):
 
 
 register_provider(MockProvider())
+
+
+def refund_result(db, line, query_only):
+    """仅本地模拟。渠道凭据先独立提交，查单不能生成新的成功回执。"""
+    import json
+
+    with db._conn() as c:
+        if not query_only:
+            data = dict(execution=line["execution"], order=line["out_trade_no"],
+                        channel_trade=line["payment_trade_no"], merchant=line["pay_merchant_id"],
+                        paid=line["paid"], unit=line["unit"], result="success",
+                        receipt="MOCK-RETURN-"+line["execution"])
+            c.execute("""INSERT INTO mock_returns(execution,reply) VALUES(?,?)
+                         ON CONFLICT(execution) DO NOTHING""", (line["execution"],json.dumps(data)))
+        stored = c.execute("SELECT reply FROM mock_returns WHERE execution=?", (line["execution"],)).fetchone()
+    return json.loads(stored["reply"]) if stored else None

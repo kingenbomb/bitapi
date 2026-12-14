@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title desc">
   <title id="title">一次用户对话请求的生命周期</title>
-  <desc id="desc">VIEW-README-002，confirmed。依据 server.py、core/pool.py、core/metering.py、core/billing.py 与 core/credit.py。参与者为客户端、网关、上游 Adapter 与模型、SQLite 账务存储。鉴权与预检失败时返回错误，通过后调用上游并流式返回内容，结束时计量定价，分别记录余额流水和使用记录，随后发出事件。仅无上游输出时允许符合条件的切换，不提供整请求全局原子保证。</desc>
+  <desc id="desc">VIEW-README-002，confirmed。依据 server.py、core/pool.py、core/metering.py、core/billing.py 与 core/credit.py。参与者为客户端、网关、上游 Adapter 与模型、SQLite 账务存储。鉴权与预检失败时返回错误，通过后调用上游并流式返回内容，准入时按报价预占，结束时同事务记录用量、余额流水和密钥额度，随后发出事件。仅无上游输出时允许符合条件的切换，不提供整请求全局原子保证。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#64748b"/></marker>
     <style>
@@ -31,7 +31,7 @@
   <text class="body" x="393" y="311" text-anchor="middle">01  请求 + 用户密钥</text>
   <rect x="428" y="346" width="373" height="70" rx="10" fill="#ffedd5" stroke="#ea580c"/>
   <text class="body" x="615" y="374" text-anchor="middle">鉴权 · 模型 / IP 权限</text>
-  <text class="small" x="615" y="402" text-anchor="middle">余额 / 密钥额度 / RPM 预检</text>
+  <text class="small" x="615" y="402" text-anchor="middle">余额与密钥预占 / RPM 预检</text>
   <path class="edge" d="M428 388H179" style="stroke:#dc2626"/>
   <text class="small" x="290" y="376" text-anchor="middle" style="fill:#b91c1c">失败：返回错误</text>
 
@@ -54,11 +54,11 @@
   <rect x="1110" y="654" width="426" height="108" rx="10" fill="#dbeafe" stroke="#2563eb"/>
   <text class="small" x="1130" y="684">余额策略且费用 &gt; 0：幂等扣款</text>
   <text class="small" x="1130" y="714">免费 / 配额策略：不扣余额</text>
-  <text class="small" x="1130" y="744">用量另写 usage_logs（非全局事务）</text>
+  <text class="small" x="1130" y="744">用量、扣款、密钥额度同事务</text>
   <rect x="428" y="700" width="373" height="52" rx="10" fill="#dcfce7" stroke="#16a34a"/>
   <text class="body" x="615" y="734" text-anchor="middle">06  发出用量事件，执行插件</text>
 
   <line x1="64" y1="806" x2="1536" y2="806" stroke="#e2e8f0" stroke-width="2"/>
   <text class="small" x="64" y="840">从上向下读时间。实线为请求、响应或写入，竖虚线为参与者生命线；红色为校验失败与重试边界。</text>
-  <text class="small" x="64" y="874">不预占余额；断连后尝试排空上游再结算。图中省略内部主密钥旁路、可选协议分支与网络异常细节。</text>
+  <text class="small" x="64" y="874">按已知费用预占。断连后尝试排空上游再结算。图中省略内部主密钥旁路、可选协议分支与网络异常细节。</text>
 </svg>

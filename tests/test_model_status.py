@@ -603,6 +603,17 @@ class ModelStatusUserApiTest(unittest.TestCase):
         self.assertEqual(len(st["bars"]), 7)
         self.assertNotIn("channel", repr(st))
         self.assertNotIn("error", repr(st))
+        self.assertEqual(len(st["heartbeats"]), 24)
+        self.assertEqual(data[model]["service"]["status"], "ok")
+        self.assertEqual(data["plaza-b"]["service"]["status"], "unknown")
+        self.assertNotIn("channel", repr(data[model]["service"]))
+        self.addCleanup(fresh.delete_setting, "published_site")
+        fresh.set_setting("published_site", {"features": {"public_status": False}})
+        closed = self.client.get("/api/models").json()["data"]
+        self.assertTrue(closed)
+        self.assertTrue(all(row["status"] is None and "service" not in row for row in closed))
+        private = self.client.get("/api/models", headers=self.user_h).json()["data"]
+        self.assertTrue(any(r["model"] == model and r["service"]["status"] == "ok" for r in private))
 
     def test_user_view_is_sanitized(self):
         fresh = portal_state.USER_DB

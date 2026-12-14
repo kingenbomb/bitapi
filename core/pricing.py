@@ -44,10 +44,12 @@ class Pricing:
         self.catalog = catalog
         self.cache_ttl = cache_ttl
         self._cache = {}
+        self._epoch = 0
         self._lock = threading.Lock()
 
     def invalidate(self):
         with self._lock:
+            self._epoch += 1
             self._cache.clear()
 
     # ---- 解析 ----
@@ -66,31 +68,61 @@ class Pricing:
 
     def resolve(self, model, group_id=None):
         """返回定价 dict(必含 billing_mode 与各单价字段)+ source 标记。"""
-        model = self.canonical(model)
+        return self.resolve_listed(self.canonical(model), group_id)
+
+    def resolve_listed(self, model, group_id):
+        """已从渠道目录取得准确型号，批量展示时无需为每一行重建路由表。"""
         key = (model, group_id)
         now = time.time()
         with self._lock:
+            epoch = self._epoch
             hit = self._cache.get(key)
             if hit and hit[0] > now:
                 return hit[1]
         pricing = self._resolve_uncached(model, group_id)
         with self._lock:
-            self._cache[key] = (now + self.cache_ttl, pricing)
+            if epoch == self._epoch:
+                self._cache[key] = (now + self.cache_ttl, pricing)
         return pricing
 
-    def _resolve_uncached(self, model, group_id):
+    def configured(self, model, group_id):
+        try:
+            self.resolve_listed(model, group_id)
+            return True
+        except ValueError:
+            return False
+
+    def preview(self, model, group_id, rules):
+        """基于指定的分组规则快照试算，沿用正式解析顺序，不写缓存。"""
+        try:
+            return self._resolve_uncached(model, group_id, rules=rules)
+        except ValueError:
+            return None
+
+    def _resolve_uncached(self, model, group_id, *, shared_reference=True, rules=None):
+        def rows(gid):
+            return self.db.list_pricing(gid) if rules is None else rules.get(gid, ())
+
         # 1~2: group 专属(精确 → prefix*)
         if group_id is not None:
-            hit = self._match(self.db.list_pricing(group_id), model)
+            hit = self._match(rows(group_id), model)
             if hit:
                 return dict(hit, source="group")
         # 3: 全局(精确 → prefix*)
-        hit = self._match(self.db.list_pricing(None), model)
+        hit = self._match(rows(None), model)
         if hit:
             return dict(hit, source="global")
         reference = _PRICE_REFERENCES.get(model)
-        if reference:
-            return dict(self._resolve_uncached(reference, group_id), model_pattern=model, pricing_model=reference)
+        if shared_reference and not reference:
+            from core.adapter import get_adapter
+            parts = model.split("/", 2)
+            channel = parts[1] if len(parts) == 3 and parts[0] == "shared" else model
+            ad = get_adapter(channel)
+            if getattr(ad, "shared_key", False) and (model == ad.name or model in ad.models):
+                reference = ad.upstream_model(model)
+        if reference and reference != model:
+            return dict(self._resolve_uncached(reference, group_id, shared_reference=False, rules=rules),
+                        model_pattern=model, pricing_model=reference)
         # 4: 内置价目表 → LiteLLM 价目表
         if self.catalog is not None:
             cat = self.catalog.lookup(model)
@@ -120,7 +152,7 @@ class Pricing:
 
     @staticmethod
     def compute(pricing, in_tok=0, out_tok=0, cache_read=0, cache_write=0,
-                units=1, rate_multiplier=1.0, cache_write_ttls=None):
+                units=1, rate_multiplier=1.0, cache_write_ttls=None, size=None, effort=None, clock=None):
         """返回 (cost, actual_cost, snapshot)。cost 为原价,actual_cost 乘倍率后。
 
         snapshot 冻结本次计价参数(档位 + 实际生效单价 + total_ctx + 倍率),
@@ -129,6 +161,14 @@ class Pricing:
         mode = pricing.get("billing_mode") or MODE_FREE
         mult = rate_multiplier if rate_multiplier is not None else 1.0
         reference = {"pricing_model": pricing["pricing_model"]} if pricing.get("pricing_model") else {}
+        if pricing.get("price_rules") or pricing.get("_dimensions"):
+            from core.price_rules import apply
+            pricing, dimensions, factor = apply(pricing, (in_tok or 0) + (cache_read or 0) +
+                                                 (cache_write or 0), size, effort, clock)
+            reference.update(dimensions)
+            if factor != 1:
+                reference["group_multiplier"] = mult
+                mult *= factor
         cache_meta = {}
         write_12h = 0
         if cache_write_ttls is not None:
@@ -159,7 +199,7 @@ class Pricing:
         total_ctx = (in_tok or 0) + (cache_write or 0) + (cache_read or 0)
         threshold = pricing.get("long_threshold") or 0
         is_long = bool(threshold) and total_ctx > threshold
-        tier = TIER_LONG if is_long else TIER_OFFICIAL
+        tier = "context" if "context_min" in reference else TIER_LONG if is_long else TIER_OFFICIAL
 
         def pick(long_key, base_key):
             """逐项回落:长档生效且该项长档价已配置才用长档,否则用普通价。"""

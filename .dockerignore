@@ -8,6 +8,9 @@ __pycache__
 *.log
 *.db
 *.db-*
+**/*.magpie/
+**/*.privacy.sqlite3*
+media/
 backups/
 .env
 .env.*

@@ -540,9 +540,9 @@ def save_plan(account_id: int, req: PlanReq):
 def list_proxies():
     with pool_state.DB._conn() as c:
         proxies = []
-        for row in c.execute("SELECT p.*,COUNT(a.id) accounts FROM pool_proxies p LEFT JOIN accounts a ON a.proxy_id=p.id GROUP BY p.id"):
+        for row in c.execute("SELECT p.*,i.expires_at,COUNT(a.id) accounts FROM pool_proxies p LEFT JOIN pool_proxy_info i ON i.proxy_id=p.id LEFT JOIN accounts a ON a.proxy_id=p.id GROUP BY p.id"):
             parsed = urlsplit(row["url"])
-            proxies.append({"id": row["id"], "name": row["name"], "enabled": bool(row["enabled"]),
+            proxies.append({"id": row["id"], "name": row["name"], "enabled": bool(row["enabled"] and (not row["expires_at"] or row["expires_at"] > time.time())),
                 "address": f"{parsed.scheme}://{parsed.hostname}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}", "authenticated": bool(parsed.username), "accounts": row["accounts"]})
     return {"proxies": proxies}
 
@@ -563,7 +563,8 @@ def test_proxy(proxy_id: int):
     proxy = pool_state.DB.get_pool_proxy(proxy_id)
     if proxy is None:
         raise HTTPException(404, "代理不存在")
-    return M.test_proxy(proxy)
+    from core.proxy_pool import check
+    return check(pool_state.DB, proxy)
 
 
 @router.delete("/proxies/{proxy_id}")
@@ -571,6 +572,7 @@ def delete_proxy(proxy_id: int):
     with pool_state.DB._conn() as c:
         if c.execute("SELECT 1 FROM accounts WHERE proxy_id=? LIMIT 1", (proxy_id,)).fetchone():
             raise HTTPException(409, "该代理仍有账号使用，请先更换账号代理")
+        c.execute("DELETE FROM pool_proxy_info WHERE proxy_id=?", (proxy_id,))
         c.execute("DELETE FROM pool_proxies WHERE id=?", (proxy_id,))
     return {"ok": True}
 

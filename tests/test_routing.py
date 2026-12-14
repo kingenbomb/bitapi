@@ -268,6 +268,22 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(r.status_code, 502, r.text)
         self.assertIn("fo-b exploded", r.text)
 
+    def test_chat_uses_capable_route_when_primary_only_handles_media(self):
+        self.a.capabilities = []
+        self._acct("fo-a")
+        self._acct("fo-b")
+        card = next(c for c in self.client.get("/api/models", headers=self.admin_h).json()["data"]
+                    if c["model"] == MODEL)
+        self.assertTrue(card["chat"])
+        for result in (self._chat(), self.client.post(
+                "/api/playground/chat", headers=self.admin_h,
+                json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}]})):
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertIn("hello@fo-b", result.text)
+            rows, count = _db().query_usage(user_id=self.uid, request_id=result.headers["x-request-id"])
+            self.assertEqual(count, 1)
+            self.assertEqual(rows[0]["channel"], "fo-b")
+
     def test_nonstream_stays_on_first_channel_when_it_answers(self):
         self._acct("fo-a")
         self._acct("fo-b")

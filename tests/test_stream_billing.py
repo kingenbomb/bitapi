@@ -1,4 +1,4 @@
-"""流式请求的计费生命周期 —— 不做预占,允许透支,结算幂等靠 request_id。
+"""流式请求的计费生命周期。按 request_id 幂等结算，预占覆盖见 test_wallet.py。
 
 覆盖需求里的 7 项测试要点。
 """
@@ -429,6 +429,89 @@ class SettlementTest(unittest.TestCase):
         entries = [e for e in db.list_ledger(user["id"]) if e["reason"] == "usage"]
         self.assertEqual(len(entries), 1)               # 只扣一次
         self.assertAlmostEqual(db.get_user(user["id"])["balance"], 9.0)
+
+    def test_persistent_replay_scoped_by_user_for_all_policies(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        for policy in ("free", "quota", "balance"):
+            with self.subTest(policy=policy):
+                db, billing, user, group = _setup("scope-" + policy + ".db", policy)
+                uid = user["id"]
+                user["_api_key_id"] = db.create_api_key(uid, "fixture")
+                other = db.create_user("other@x.com", "h", "OTHER", group_id=group["id"])
+                kw = dict(adapter=_Upstream(), upstream_usage={"prompt_tokens": 1_000_000},
+                          request_id="same-id", end_reason="done")
+
+                def record(_):
+                    return billing.record_usage(user, group, "ch", "m1", **kw)
+
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    ids = list(pool.map(record, range(10)))
+                self.assertEqual(len(set(ids)), 1)
+                with db._conn() as conn:
+                    for _ in range(205):
+                        db.add_usage(uid, transaction=conn)
+                # 新建对象，不能依赖进程内缓存或有限条数的近期列表。
+                reopened = UserDB(db._conns.path)
+                again = Billing(reopened, pricing=billing.pricing)
+                self.assertEqual(again.record_usage(user, group, "ch", "m1", **kw), ids[0])
+                other_id = billing.record_usage(db.get_user(other), group, "ch", "m1", **kw)
+                self.assertNotEqual(ids[0], other_id)
+                self.assertEqual(db.query_usage(request_id="same-id")[1], 2)
+                self.assertEqual(db.get_api_key_by_id(user["_api_key_id"])["used_quota"], 1)
+                for owner in (uid, other):
+                    self.assertEqual(db.get_user(owner)["balance"], -1 if policy == "balance" else 0)
+                    self.assertEqual(len(db.list_ledger(owner)), int(policy == "balance"))
+
+    def test_legacy_duplicate_snapshots_survive_index_and_blank_ids_stay_independent(self):
+        db, billing, user, group = _setup("legacy-request.db")
+        with db._conn() as conn:
+            conn.execute("DROP INDEX idx_usage_request_user")
+            old = [db.add_usage(user["id"], actual_cost=amount,
+                                pricing_snapshot={"request_id": "old"}, transaction=conn)
+                   for amount in (2, 3)]
+            conn.execute("INSERT INTO usage_logs(user_id, pricing_snapshot, created_at) VALUES(?,?,1)",
+                         (user["id"], "broken legacy JSON"))
+        restored = UserDB(db._conns.path)
+        billing = Billing(restored, pricing=billing.pricing)
+        self.assertEqual(billing.record_usage(user, group, "ch", "m1", request_id="old"), old[0])
+        rows, total = restored.query_usage(request_id="old")
+        self.assertEqual(total, 2)
+        self.assertEqual(restored.usage_totals()["requests"], 3)
+        self.assertEqual(restored.usage_totals()["actual_cost"], 5)
+        self.assertEqual(restored.usage_overview(user["id"])["requests"], 3)
+        self.assertEqual(restored.query_usage(end_reason="failed")[1], 0)
+        self.assertEqual([r["actual_cost"] for r in rows], [3, 2])
+        self.assertTrue(all("project_id" not in r["pricing_snapshot"] for r in rows))
+        self.assertEqual(len({billing.record_usage(user, group, "ch", "m1", request_id=rid)
+                              for rid in ("", None, "   ")}), 3)
+
+    def test_key_update_failure_rolls_back_everything_before_publishing(self):
+        db, billing, user, group = _setup("atomic-key.db")
+        uid = user["id"]
+        kid = user["_api_key_id"] = db.create_api_key(uid, "fixture")
+        kw = dict(adapter=_Upstream(), upstream_usage={"prompt_tokens": 1_000_000},
+                  request_id="atomic", end_reason="done")
+        original = db.touch_api_key
+
+        def failing_touch(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("injected key failure")
+
+        with mock.patch.object(db, "touch_api_key", failing_touch), \
+                mock.patch.object(C, "publish_balance_change") as publish, \
+                mock.patch("core.billing.emit") as emit:
+            with self.assertRaisesRegex(RuntimeError, "injected key"):
+                billing.record_usage(user, group, "ch", "m1", **kw)
+            publish.assert_not_called()
+            emit.assert_not_called()
+        self.assertEqual(db.get_user(uid)["balance"], 0)
+        self.assertEqual(db.get_api_key_by_id(kid)["used_quota"], 0)
+        self.assertEqual(db.list_ledger(uid), [])
+        self.assertEqual(db.recent_usage(uid), [])
+        billing.record_usage(user, group, "ch", "m1", **kw)
+        self.assertEqual(db.get_user(uid)["balance"], -1)
+        self.assertEqual(db.get_api_key_by_id(kid)["used_quota"], 1)
 
     def test_balance_boundary_zero_blocked_tiny_allowed_then_overdraft(self):
         db, billing, user, group = _setup("st5.db")

@@ -3,9 +3,7 @@ import concurrent.futures
 import os
 import shutil
 import tempfile
-import time
 import unittest
-import urllib.parse
 from unittest import mock
 
 # mkdtemp 而非 TemporaryDirectory:后者 GC 时删目录会撞上未释放的 sqlite 句柄
@@ -16,7 +14,7 @@ import config  # noqa: E402
 import server  # noqa: E402
 import core.portal_state as state  # noqa: E402
 import routers.portal as routes  # noqa: E402
-from core import auth, community_auth, hooks, site_settings  # noqa: E402
+from core import auth, hooks, site_settings  # noqa: E402
 from core.billing import Billing  # noqa: E402
 from core.user_db import UserDB  # noqa: E402
 from tests.registration_fixture import TestClient, verified_registration_body  # noqa: E402
@@ -43,10 +41,7 @@ class InviteRewardsTest(unittest.TestCase):
                 patch.start(); self.addCleanup(patch.stop)
         state.rebind(self.db)
         for key, value in {
-            "COMMUNITY_REGISTRATION_ONLY": False, "SIGNUP_BONUS": 0, "PLUGINS": [],
-            "COMMUNITY_MIN_LEVEL": 3, "COMMUNITY_BASE_URL": "https://baipiao.org/bbs",
-            "COMMUNITY_CLIENT_ID": "test-client", "COMMUNITY_CLIENT_SECRET": "test-secret",
-            "COMMUNITY_REDIRECT_URI": "http://testserver/oauth/baipiao-community",
+            "SIGNUP_BONUS": 0, "PLUGINS": [],
         }.items():
             patch = mock.patch.object(config, key, value)
             patch.start(); self.addCleanup(patch.stop)
@@ -63,22 +58,6 @@ class InviteRewardsTest(unittest.TestCase):
     def register(self, name, ref="OWNER"):
         return self.client.post("/api/register", json={
             "email": name + "@gmail.com", "password": "secret123", "invite_code": ref})
-
-    def community_ready(self, subject="42", ref="OWNER", level=3, client=None):
-        client = client or self.client
-        started = client.post("/api/community/auth/start", json={
-            "purpose": "login", "referral_code": ref})
-        self.assertEqual(started.status_code, 200, started.text)
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(started.json()["authorize_url"]).query)
-        profile = {"id": subject, "username": "community" + subject, "name": "Community User",
-                   "email": "community" + subject + "@gmail.com", "email_verified": True,
-                   "active": True, "community_level": level}
-        with mock.patch.object(community_auth, "exchange_code", return_value="test-token"), \
-                mock.patch.object(community_auth, "get_userinfo", return_value=profile):
-            callback = client.get("/oauth/baipiao-community", params={
-                "state": query["state"][0], "code": "test-code"}, follow_redirects=False)
-        self.assertEqual(callback.status_code, 302, callback.text)
-        return self.db.get_ready_community_flow(community_auth.digest(client.cookies.get(community_auth.FLOW_COOKIE)))
 
     def test_admin_policy_validation_persistence_and_permissions(self):
         initial = self.client.get("/api/admin/settings", headers=self.headers).json()
@@ -158,42 +137,52 @@ class InviteRewardsTest(unittest.TestCase):
         self.assertEqual(self.db.invite_reward_count(self.admin), 1)
         self.assertAlmostEqual(self.db.get_user(self.admin)["balance"], 0.5)
 
-    def test_community_referral_survives_oauth_and_login_cannot_rebind(self):
+    def test_personal_code_replaces_shared_link_without_retiring_original_or_rebinding(self):
         self.policy()
-        self.community_ready()
-        finished = self.client.post("/api/community/auth/finish", json={})
-        self.assertEqual(finished.status_code, 200, finished.text)
-        user = self.db.get_user_by_email("community42@gmail.com")
-        self.assertEqual(user["inviter_id"], self.admin)
-        self.assertEqual(self.client.post("/api/community/auth/finish", json={}).status_code, 400)
+        endpoint = "/api/admin/checkout/referrals/users/" + str(self.admin)
+        values = {"revision":0, "code":"partner_7", "amount":0.75}
+        self.assertEqual(self.client.put(endpoint, headers=self.headers, json=values).status_code, 200)
+        share = self.client.get("/api/invite", headers=self.headers).json()
+        self.assertEqual((share["aff_code"], share["original_code"]), ("PARTNER_7", "OWNER"))
+        self.assertEqual(self.client.put(endpoint, headers=self.headers, json=values).status_code, 409)
+        for index, code in enumerate(("partner_7", "OWNER")):
+            result = self.register("personal"+str(index), code)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(self.db.get_user(result.json()["user_id"])["inviter_id"], self.admin)
+        self.assertAlmostEqual(self.db.get_user(self.admin)["balance"], 1.5)
         other = self.db.create_user("other@gmail.com", "unused", "OTHER")
-        self.community_ready(ref="OTHER")
-        login = self.client.post("/api/community/auth/finish", json={})
-        self.assertEqual(login.status_code, 200, login.text)
-        self.assertFalse(login.json()["registered"])
-        self.assertEqual(self.db.get_user(user["id"])["inviter_id"], self.admin)
-        self.assertAlmostEqual(self.db.get_user(self.admin)["balance"], 0.25)
+        self.assertEqual(self.register("personal0", "OTHER").status_code, 409)
+        self.assertEqual(self.db.get_user_by_email("personal0@gmail.com")["inviter_id"], self.admin)
         self.assertEqual(self.db.get_user(other)["balance"], 0)
+        self.assertEqual(self.client.put("/api/admin/checkout/referrals/users/"+str(other),
+                        headers=self.headers, json=values).status_code, 409)
+        self.db.set_setting("require_invite", True)
+        self.assertEqual(self.register("inviteonly", "PARTNER_7").status_code, 403)
+        self.db.create_code("JOIN", 0, "invitation")
+        result = self.client.post("/api/register", json={"email":"inviteonly@gmail.com", "password":"secret123",
+                                   "invite_code":"JOIN", "referral_code":"PARTNER_7"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.db.get_user(result.json()["user_id"])["inviter_id"], self.admin)
 
-    def test_community_level_invalid_referral_and_disabled_inviter_do_not_pay(self):
+    def test_invalid_referral_and_disabled_inviter_do_not_pay(self):
         self.policy()
-        for subject, ref, level, status in (("51", "OWNER", 2, 403), ("52", "NO-SUCH-CODE", 3, 400)):
-            self.community_ready(subject, ref, level)
-            response = self.client.post("/api/community/auth/finish", json={})
-            self.assertEqual(response.status_code, status, response.text)
-            self.assertIsNone(self.db.get_user_by_email("community" + subject + "@gmail.com"))
-        self.community_ready("53")
+        self.assertEqual(self.register("wrongref", "NO-SUCH-CODE").status_code, 403)
+        self.assertIsNone(self.db.get_user_by_email("wrongref@gmail.com"))
         self.db.update_user(self.admin, status="disabled")
-        self.assertEqual(self.client.post("/api/community/auth/finish", json={}).status_code, 400)
+        self.assertEqual(self.register("inactive").status_code, 403)
         self.assertEqual(self.db.get_user(self.admin)["balance"], 0)
 
     def test_failed_registration_rolls_back_reward_and_account_together(self):
         self.policy()
-        flow = self.community_ready()
-        with mock.patch.object(self.db, "_consume_community_flow", side_effect=RuntimeError("test failure")):
-            with self.assertRaisesRegex(RuntimeError, "test failure"):
-                self.db.register_community_user(flow["id"], "NEW-AFF")
-        self.assertIsNone(self.db.get_user_by_email("community42@gmail.com"))
+        email = "rollback@gmail.com"
+        verified_registration_body(self.db, {"email": email})
+        with self.db._conn() as c:
+            c.execute("""CREATE TRIGGER fail_after_reward BEFORE DELETE ON registration_codes
+                       BEGIN SELECT RAISE(ABORT,'test failure'); END""")
+        import sqlite3
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "test failure"):
+            self.db.register_verified_user(email,"123456","unused","NEW-AFF",None,"OWNER",False)
+        self.assertIsNone(self.db.get_user_by_email(email))
         self.assertEqual(self.db.get_user(self.admin)["balance"], 0)
         self.assertEqual(self.db.invite_reward_count(self.admin), 0)
 
@@ -207,9 +196,10 @@ class InviteRewardsTest(unittest.TestCase):
         self.assertEqual(self.db.invite_reward_count(self.admin), 1)
 
     def test_old_flow_schema_migrates_without_changing_pending_authorization(self):
-        flow_id = self.db.create_community_flow("state", "nonce", "login", None, int(time.time()) + 300)
+        flow_id = 1
         with self.db._conn() as conn:
-            conn.execute("ALTER TABLE community_auth_flows DROP COLUMN referral_code")
+            conn.execute("CREATE TABLE community_auth_flows(id INTEGER PRIMARY KEY,status TEXT)")
+            conn.execute("INSERT INTO community_auth_flows VALUES(1,'pending')")
         migrated = UserDB(self.db.path)
         self.addCleanup(migrated._conns.close_current)
         with migrated._conn() as conn:

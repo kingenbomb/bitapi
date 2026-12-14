@@ -26,14 +26,71 @@
     return fetch(BASE + "/api/logout", { method: "POST", headers, credentials: "same-origin" }).catch(() => {});
   };
 
+  // 只在服务器要求验证时加载。令牌仅用于当前请求，取消、过期或失败后销毁组件。
+  let challengeScript;
+  const loadChallenge = () => {
+    if (window.turnstile) return Promise.resolve(window.turnstile);
+    if (!challengeScript) challengeScript = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      const fail = () => {
+        clearTimeout(timer);
+        script.remove();
+        challengeScript = null;
+        reject(Error("人机验证组件加载失败，请检查网络后重试"));
+      };
+      const timer = setTimeout(fail, 15000);
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      script.onload = () => { clearTimeout(timer); window.turnstile ? resolve(window.turnstile) : fail(); };
+      script.onerror = fail;
+      document.head.appendChild(script);
+    });
+    return challengeScript;
+  };
+  async function solveChallenge(challenge) {
+    const widget = await loadChallenge();
+    return new Promise((resolve,reject) => {
+      const dialog = document.createElement("dialog");
+      dialog.className = "auth-challenge";
+      dialog.setAttribute("aria-label", "人机验证");
+      const title = document.createElement("strong"), cancel = document.createElement("button");
+      title.textContent = "人机验证";
+      cancel.textContent = "取消";
+      const box = document.createElement("div");
+      dialog.append(title,cancel,box);
+      document.body.appendChild(dialog);
+      let id, closed = false;
+      const finish = (token,reason) => {
+        if (closed) return;
+        closed = true;
+        window.removeEventListener("hashchange",abort);
+        if (id != null) widget.remove(id);
+        dialog.close();
+        dialog.remove();
+        token ? resolve(token) : reject(Error(reason));
+      };
+      const abort = () => finish("", "已取消人机验证");
+      cancel.onclick = dialog.oncancel = abort;
+      window.addEventListener("hashchange",abort);
+      try {
+        dialog.showModal();
+        id = widget.render(box, {sitekey:challenge.site_key, action:challenge.action, size:"flexible",
+          callback:token => finish(token), "error-callback":() => { finish("", "人机验证失败，请重试"); return true; },
+          "expired-callback":() => finish("", "人机验证已过期，请重试"),
+          "timeout-callback":() => finish("", "人机验证超时，请重试")});
+      } catch { finish("", "无法启动人机验证，请检查站点配置"); }
+    });
+  }
+
   /* 401 一律视为登录态失效:清 token 并回登录页,避免各页面各写一遍。 */
-  function api(method, path, body, { timeout = 0 } = {}) {
+  function api(method, path, body, { timeout = 0, challengeToken } = {}) {
     const opts = { method: method, headers: authHeaders(), credentials: "same-origin" };
     const controller = timeout ? new AbortController() : null;
     let expired = false;
     const timeoutError = () => new Error("测试请求等待超时，请稍后重试；可在测试记录中查看结果");
     const timer = controller ? setTimeout(() => { expired = true; controller.abort(); }, timeout) : null;
     if (controller) opts.signal = controller.signal;
+    if (challengeToken) opts.headers["X-Bitapi-Turnstile"] = challengeToken;
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -42,13 +99,17 @@
       r.json().catch(() => { if (expired) throw timeoutError(); return {}; }).then((j) => {
         if (!r.ok) {
           const d = j && j.detail;
+          if (!challengeToken && r.status === 403 && d?.code === "turnstile_required") {
+            if (timer !== null) clearTimeout(timer);
+            return solveChallenge(d).then(value => api(method, path, body, {timeout,challengeToken:value}));
+          }
           const msg = d && typeof d === "object"
             ? d.message || JSON.stringify(d) : d || r.status;
           if (r.status === 401 && token()) {
             clearToken();
             location.hash = "#/login";
           }
-          throw new Error(msg);
+          throw Object.assign(new Error(msg), { status:r.status });
         }
         if (j.authenticated) sessionCleared = false;
         return j;
@@ -62,7 +123,7 @@
     const p = new URLSearchParams();
     Object.keys(params || {}).forEach((k) => {
       const v = params[k];
-      if (v === null || v === undefined || v === "" || v === "all") return;
+      if (v === null || v === undefined || v === "" || (v === "all" && k !== "request_id")) return;
       p.set(k, Array.isArray(v) ? v.join(",") : String(v));
     });
     const s = p.toString();
@@ -94,64 +155,52 @@
     });
   }
 
-  /* 极简口径:中性灰打底、无渐变、饱和度整体压低,但强调色与图标保留色相 ——
-     一个界面全灰之后,"哪里能点"就只能靠位置记忆,那是拿可用性换观感。
-
-     强调色是赭石,不是原来那个 teal(#14b8a6)。原配色整套照的是 sub2api
-     (它的 tailwind.config.js 里 primary 就是 teal-500 那一列,连 logo 渐变
-     135deg #14b8a6→#0d9488 都同一条),同类项目一眼认得出来。换色相是为了
-     不再撞脸,顺带避开 new-api 那系的紫;暖色在这类网关里几乎没人用,
-     压在中性灰上对比也明确。
-
-     warning 从琥珀 #b45309 往黄挪了一档:赭石本身就在橙色区,两者色相差
-     十几度,「警告」标签摆在主按钮旁边会看成同一个东西。 */
   const overrides = {
     common: {
-      primaryColor: "#a8613c", primaryColorHover: "#bd7248",
-      primaryColorPressed: "#8f5031", primaryColorSuppl: "#9d5a37",
-      infoColor: "#426782", successColor: "#24734e",
-      warningColor: "#936b12", errorColor: "#ba423b",
-      bodyColor: "#f5f5f3", cardColor: "#ffffff", modalColor: "#ffffff",
-      popoverColor: "#ffffff", textColorBase: "#242722",
-      textColor1: "#242722", textColor2: "#555b54", textColor3: "#697163",
-      placeholderColor: "#71796c", textColorDisabled: "#838c7d",
-      borderColor: "#e6e8e2", dividerColor: "#eceee8",
-      borderRadius: "10px", borderRadiusSmall: "7px", fontSize: "14px",
+      primaryColor: "#285abb", primaryColorHover: "#376dcc",
+      primaryColorPressed: "#204b9e", primaryColorSuppl: "#285abb",
+      infoColor: "#2864b3", successColor: "#087c68",
+      warningColor: "#976000", errorColor: "#c23e51",
+      bodyColor: "#f6f8fb", cardColor: "#ffffff", modalColor: "#ffffff",
+      popoverColor: "#ffffff", textColorBase: "#1c293c",
+      textColor1: "#1c293c", textColor2: "#536276", textColor3: "#627186",
+      placeholderColor: "#78869d", textColorDisabled: "#8c97a9",
+      borderColor: "#dfe5ec", dividerColor: "#e9edf2",
+      borderRadius: "8px", borderRadiusSmall: "6px", fontSize: "14px", heightMedium: "40px",
       fontFamily: '"Manrope","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif',
       fontFamilyMono: "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
     },
-    Card: { borderRadius: "18px", titleFontSizeSmall: "15px", titleFontWeight: "650" },
-    Button: { fontWeight: "600", heightMedium: "40px", heightSmall: "34px" },
-    Input: { color: "#f7f8f5", colorFocus: "#ffffff", heightMedium: "40px" },
-    DataTable: { thColor: "#f8f9f6", tdColorHover: "#f7f8f4", thFontWeight: "600" },
-    Layout: { color: "#f5f5f3", siderColor: "#fafbf8" },
-    Menu: { itemHeight: "44px", borderRadius: "10px", itemColorActive: "#eee4db",
-      itemColorActiveHover: "#e8dbce", itemTextColorActive: "#884b2d",
-      itemIconColorActive: "#884b2d" },
+    Card: { borderRadius: "20px", titleFontSizeSmall: "17px", titleFontWeight: "600" },
+    Button: { fontWeight: "600", heightMedium: "40px", heightSmall: "32px" },
+    Input: { color: "#ffffff", colorFocus: "#ffffff", heightMedium: "40px" },
+    DataTable: { thColor: "#f6f8fb", tdColorHover: "#f3f7fc", thFontWeight: "600" },
+    Layout: { color: "#f6f8fb", siderColor: "#ffffff" },
+    Menu: { itemHeight: "44px", borderRadius: "8px", itemColorActive: "#eaf1fd",
+      itemColorActiveHover: "#e0ebfc", itemColorHover: "#f6f8fb",
+      itemTextColor: "#536276", itemIconColor: "#536276",
+      itemTextColorActive: "#285abb", itemIconColorActive: "#285abb" },
   };
-  /* 深色主题共用同一个色相,只把亮度往上抬:低饱和色是按白底挑的,压在近黑底上
-     对比度不够(#a8613c 约 3.5:1,选中态的小字会发灰)。不换色相 ——
-     主按钮在两套主题下必须是同一个颜色,否则那是两个品牌。 */
   const overridesDark = {
     common: Object.assign({}, overrides.common, {
-      primaryColor: "#d99a72", primaryColorHover: "#e5b092",
-      primaryColorPressed: "#c98860", primaryColorSuppl: "#d1906a",
-      infoColor: "#91b7d2", successColor: "#79c6a0",
-      warningColor: "#e4be65", errorColor: "#f08a80",
-      bodyColor: "#151815", cardColor: "#1e221e", modalColor: "#222722",
-      popoverColor: "#282e28", textColorBase: "#ebeee8",
-      textColor1: "#ebeee8", textColor2: "#bdc5b9", textColor3: "#939e8e",
-      placeholderColor: "#a1ac9b", textColorDisabled: "#86937e",
-      borderColor: "#343c32", dividerColor: "#30382e",
+      primaryColor: "#94baff", primaryColorHover: "#adbeff",
+      primaryColorPressed: "#7d9bff", primaryColorSuppl: "#84a1ff",
+      infoColor: "#92bfff", successColor: "#51d8b4",
+      warningColor: "#ffca79", errorColor: "#ff8999",
+      bodyColor: "#101722", cardColor: "#192331", modalColor: "#1c2536",
+      popoverColor: "#212e40", textColorBase: "#edf2ff",
+      textColor1: "#edf2ff", textColor2: "#c5d0e4", textColor3: "#a4b1c9",
+      placeholderColor: "#92a3bf", textColorDisabled: "#8191ac",
+      borderColor: "#35435c", dividerColor: "#314056",
     }),
     Card: overrides.Card,
     Button: overrides.Button,
-    Input: { color: "#191d19", colorFocus: "#222722", heightMedium: "40px" },
-    DataTable: { thColor: "#252b23", tdColorHover: "#272f25", thFontWeight: "600" },
-    Layout: { color: "#151815", siderColor: "#1b201a" },
-    Menu: { itemHeight: "44px", borderRadius: "10px", itemColorActive: "#392d23",
-      itemColorActiveHover: "#473429", itemTextColorActive: "#edb78f",
-      itemIconColorActive: "#edb78f" },
+    Input: { color: "#151d2b", colorFocus: "#212e40", heightMedium: "40px" },
+    DataTable: { thColor: "#212e40", tdColorHover: "#222e44", thFontWeight: "600" },
+    Layout: { color: "#101722", siderColor: "#192331" },
+    Menu: { itemHeight: "44px", borderRadius: "8px", itemColorActive: "#203c61",
+      itemColorActiveHover: "#294771", itemColorHover: "#212e40",
+      itemTextColor: "#c5d0e4", itemIconColor: "#a4b1c9",
+      itemTextColorActive: "#b0c4ff", itemIconColorActive: "#94baff" },
   };
   /* 主题只有一个来源:这个 ref。html.dark 供页面级 CSS 用,localStorage 供刷新前置脚本用。 */
   const dark = ref(localStorage.getItem(THEME_KEY) === "dark");
@@ -295,7 +344,7 @@
   };
   const st = (s) => ST[s] || ["default", s || "—"];
 
-  const POLICY = { balance: "余额扣费", quota: "额度限额", free: "免费" };
+  const POLICY = { subscription:"订阅额度", balance: "余额扣费", quota: "额度限额", free: "免费" };
   const MODE = { token: "按 Token", per_request: "按次", free: "免费" };
   /* 公告级别:后端只存 info/success/warning/error 四种,与 Naive 的 type 同名,
      所以一个映射同时供 n-tag、n-alert 和铃铛圆点用。 */
@@ -305,9 +354,12 @@
 
   /* 流水来源:core 里 reason 是自由字符串,认识的给中文,不认识的原样显示。
      用户端与管理台共用一份,免得同一笔流水两处显示成两种词。 */
-  const REASON = { recharge: ["info", "充值到账"], redeem: ["success", "兑换码"],
-    affiliate: ["warning", "邀请返佣"], admin: ["error", "管理员调整"],
-    checkin: ["success", "每日签到"], usage: ["default", "调用消费"] };
+  const REASON = { refund:["info","原路退款"], chargeback:["warning","拒付扣回"], usage_correction:["success","计费更正"],
+    rebate_reversal:["warning","返利冲正"], subscription:["info","订阅扣款"], recharge: ["info", "充值到账"], redeem: ["success", "兑换码"],
+    affiliate: ["warning", "邀请返利"], admin: ["error", "管理员调整"],
+    grant:["success","赠款发放"], grant_expiry:["default","赠款到期"], compensate:["info","补偿"],
+    adjust:["warning","复核调账"], plan:["default","购买套餐"], signup:["success","注册奖励"],
+    share_key: ["success", "共享 Key 奖励"], checkin: ["success", "每日签到"], usage: ["default", "调用消费"] };
   const reasonOf = (r) => REASON[r] || ["default", r || "—"];
 
   const tag = (t, txt) => h(naive.NTag,
@@ -318,8 +370,8 @@
      得自己按主题选一档:#15803d 压在近黑底上只有 2.5:1,小字读不出来。
      深色档与 overridesDark 里的语义色取同一组值,免得同一个「成功」在标签里
      一个绿、在流水数字上另一个绿。 */
-  const SEM = { success: ["#24734e", "#79c6a0"], warning: ["#936b12", "#e4be65"],
-    error: ["#ba423b", "#f08a80"] };
+  const SEM = { success: ["#087c68", "#51d8b4"], warning: ["#976000", "#ffca79"],
+    error: ["#c23e51", "#ff8999"] };
   const sem = (k) => (SEM[k] || SEM.success)[dark.value ? 1 : 0];
   /* 调用方传进来的那些低饱和 hex 也是按白底挑的,深色下同样偏暗。这里用 filter
      整体提亮一档,而不是给每个调用点再维护一套深色 hex —— 卡片图标与强调数字
@@ -390,6 +442,21 @@
   };
   /* 内联 SVG:一个名字一条 path,零依赖零额外请求,专供「图 + 文字」并排。 */
   const ICONS = {
+    compose: "M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6M16 5l3 3m1-4a2.1 2.1 0 0 1 0 3L12 15l-4 1 1-4 8-8a2.1 2.1 0 0 1 3 0Z",
+    spark: "M11 3c1 5.8 3.2 8 9 9-5.8 1-8 3.2-9 9-1-5.8-3.2-8-9-9 5.8-1 8-3.2 9-9Zm8-2v6m-3-3h6",
+    halt: "M6 6h12v12H6z",
+    list: "M8 6h13M8 12h13M8 18h13M3 6h.2M3 12h.2M3 18h.2",
+    puzzle: "M5 4h5a2 2 0 1 1 4 0h5v6a2 2 0 1 1 0 4v6h-6a2 2 0 1 0-4 0H4v-6a2 2 0 1 0 0-4V5z",
+    exportFile: "M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4",
+    info: "M12 11v5m0-8v.25M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+    rail: "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 4v16",
+    calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18m-13 5 2.5 2.5L16 13",
+    chat: "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4.2A3 3 0 0 1 3 15V7a3 3 0 0 1 3-3ZM8 9h8m-8 4h5",
+    headset: "M3 14v-2a9 9 0 0 1 18 0v5a4 4 0 0 1-4 4h-4M3 12h4v6H5a2 2 0 0 1-2-2Zm18 0h-4v6h3",
+    layers: "m12 3 10 5-10 5L2 8Zm-9.5 9L12 17l9.5-5m-19 4.5L12 21l9.5-4.5",
+    terminal: "m4 6 6 6-6 6m9 0h7",
+    arrowUpRight: "M6 18 18 6M6 6h12v12",
+    plug: "M5 9h14v2a7 7 0 0 1-14 0ZM9 3v6m6-6v6m-3 9v3",
     pulse: "M3 12h4l2.5-7 4.5 14 2.5-7H21",
     network: "M9 3h6v5H9V3Zm-6 13h6v5H3v-5Zm12 0h6v5h-6v-5ZM12 8v4m-6 4v-4h12v4",
     users: "M15 20v-2a5 5 0 0 0-10 0v2m13-8a4 4 0 0 1 3 4v3M14 4a4 4 0 0 1 0 8M14 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
@@ -500,9 +567,9 @@
      cw 从琥珀挪到橄榄黄、err 往正红收:强调色换成赭石之后,原来那两个色
      跟它都只差一二十度色相,同一张堆叠图里「缓存写」「失败」「消费」会连成一片。 */
   const C = { in: "#5b8a6b", out: "#7d6da6", cr: "#4d7fa0", cw: "#97882f",
-    cost: "#a8613c", ctx: "#5b80b5", err: "#bf4038" };
+    cost: "#285abb", ctx: "#5b80b5", err: "#bf4038" };
   const CT = { in: "#7fae90", out: "#9d8fc4", cr: "#79a3c0", cw: "#bfae5c",
-    cost: "#d99a72", ctx: "#8fadd6", err: "#ef8080" };
+    cost: "#94baff", ctx: "#8fadd6", err: "#ef8080" };
 
   const tipRow = (label, value, color, top) => h("div", { style: Object.assign(
     { display: "flex", justifyContent: "space-between", gap: "20px" },
@@ -575,19 +642,9 @@
   /* 指标的层级固定为名称、数值、口径,与各页面共用一套视觉。
      value2 给「今日 / 累计」这种主副双值:副值同色系但降饱和,不抢主值。
      rows 给需要两行指标的卡(如 RPM / TPM),此时不显示 value。 */
-  /* 标题按词揭示，首字只作轻量强调；可访问名称始终是完整标题。 */
   const PageTitle = {
     props: ["text"],
-    render() {
-      const text = String(this.text || "");
-      const words = Array.from(new Intl.Segmenter("zh-CN", { granularity: "word" }).segment(text));
-      return h("span", { class: "console-title", "aria-label": text }, words.map((word, i) =>
-        h("span", { class: "console-title-mask", "aria-hidden": "true", key: text + i }, [
-          h("span", { class: "console-title-word", style: { "--word-delay": Math.min(i, 3) * 24 + "ms" } },
-            i === 0 ? [h("span", { class: "console-title-initial" }, Array.from(word.segment)[0]),
-              Array.from(word.segment).slice(1).join("")] : word.segment),
-        ])));
-    },
+    render() { return h("span", { class: "console-title" }, this.text); },
   };
 
   /* 默认只拆分展示，保留原始精度。只有明确 opt-in 的非金额统计才动：
@@ -699,6 +756,15 @@
     : s <= 25 ? "warning" : "error");
   const frtLv = (s) => (s <= 1.5 ? "success" : s <= 5 ? "warning" : "error");
 
+  // 首次试调常只有几个 token，固定四位小数会把真实扣款显示为零。
+  const chargeFormat = new Intl.NumberFormat("en-US", {
+    useGrouping: false, minimumFractionDigits: 4, maximumFractionDigits: 12,
+  });
+  function usageAmount(value) {
+    const n = Math.abs(value || 0);
+    return (value < 0 ? "-$" : "$") + (n && n < 1e-12 ? n.toExponential(3) : chargeFormat.format(n));
+  }
+
   /* 缓存读写与请求 ID 从冻结快照读取；历史缺失字段给 null，不能冒充 0。 */
   function normUsage(row, keyNames) {
     const snap = row.pricing_snapshot || {};
@@ -723,7 +789,7 @@
       ip: snap.client_ip || null,
       keyId: row.api_key_id,
       key: (keyNames && keyNames[row.api_key_id]) ||
-        (row.api_key_id ? "#" + row.api_key_id : "—"),
+        (row.api_key_id ? "#" + row.api_key_id : snap.project_id ? "账号试调" : "未记录"),
       channel: row.channel || "",
       model: row.model || "—",
       mode: mode,
@@ -753,11 +819,17 @@
       list: row.cost || 0,
       cost: row.actual_cost || 0,
       ms: ms,
-      frt: frt,
+      frt: frt, fallbackFirst: !row.stream && snap.frt_ms == null,
       stream: !!row.stream,
       ok: !end || end === "done",
       end: end || null,
       rid: snap.request_id || null,
+      project: snap.team_id ? "团队 #"+snap.team_id+" · 成员资格 #"+snap.member_id+
+        " · 使用人 #"+snap.holder_id+(snap.seat_id?" · 席位 #"+snap.seat_id:" · 负责人钱包") :
+        snap.project_id || "历史记录未标注",
+      ledger: row.ledger_id ? "#" + row.ledger_id + " · " + usageAmount(row.ledger_amount)
+        : !snap.policy ? "未记录"
+        : snap.policy === "balance" && row.actual_cost > 0 ? "未匹配到流水" : "未扣余额",
       policy: snap.policy || null,
       source: snap.source || null,
       tokenSource: ({ estimate: "估算", upstream: "上游实测", per_request: "按次" })[row.token_source] || row.token_source || null,
@@ -862,7 +934,7 @@
   const usageCost = (r) => {
     const rows = [tipRow("策略 / 模式", (POLICY[r.policy] || r.policy || "—") +
       " / " + (MODE[r.mode] || r.mode))];
-    const price = (v) => v == null ? "—" : usd(Number(v));
+    const price = (v) => v == null ? "—" : usageAmount(Number(v));
     if (r.px) {
       rows.push(tipRow("输入价", price(r.px.i) + " /M", CT.in),
         tipRow("输出价", price(r.px.o) + " /M", CT.out));
@@ -875,9 +947,9 @@
       rows.push(tipRow("按次单价", price(r.perPrice)), tipRow("次数", nf(r.units || 1)));
     } else rows.push(tipRow("定价快照", "未记录"));
     if (r.ratio != null) rows.push(tipRow("分组倍率", r.ratio + "x"));
-    rows.push(tipRow("原价", usd(r.list)), tipRow("实际扣费", usd(r.cost), CT.cost, true));
-    return usageHint("实际扣费 " + usd(r.cost) + "，查看定价明细",
-      h("span", { class: "usage-cost" }, usd(r.cost)), { tip: rows });
+    rows.push(tipRow("原价", usageAmount(r.list)), tipRow("计量费用", usageAmount(r.cost), CT.cost, true));
+    return usageHint("计量费用 " + usageAmount(r.cost) + "，查看定价明细",
+      h("span", { class: "usage-cost" }, usageAmount(r.cost)), { tip: rows });
   };
 
   /* 用户记录与全站日志只在客户列上不同，其余展示共用；筛选/分页仍由各页面负责。 */
@@ -935,7 +1007,10 @@
     gemini: { label: "Gemini", defaultName: "My Gemini",
       fields: [["model", "主模型", true]] },
   };
-  const ccServerAddress = () => (location.origin + BASE).replace(/\/+$/, "");
+  const selectedEndpoint = Vue.ref("");
+  const endpointOptions = Vue.computed(() => window.BitSite?.api_endpoints?.map(e=>({label:e.name,value:e.url})) || []);
+  const ccServerAddress = () => endpointOptions.value.find(e=>e.value===selectedEndpoint.value)?.value ||
+    endpointOptions.value[0]?.value || (location.origin + BASE).replace(/\/+$/, "");
   function buildCCSwitchURL(app, name, models, apiKey) {
     const server = ccServerAddress();
     const p = new URLSearchParams();
@@ -1060,7 +1135,7 @@
         return h("img", { src: this.src, alt: "",
           style: Object.assign({ objectFit: "cover" }, st) });
       return h("span", { style: Object.assign({
-        background: "#a8613c", color: "#fff",
+        background: "#285abb", color: "#fff",
         fontWeight: 700, lineHeight: 1,
         fontSize: (this.font || Math.round(sz * 0.42)) + "px" }, st) },
         String(this.text || "?").slice(0, 1).toUpperCase());
@@ -1115,22 +1190,162 @@
 
   const go = (hash) => { location.hash = hash; };
 
+  window.BitSite = Vue.reactive({ name: "bit-api", features: {} });
+  const SETTINGS_NAV = [
+    ["overview", "设置概览", "grid", "当前配置", "注册、邮件、充值与备份状态"],
+    ["publish", "通用设置", "gear", "站点运营", "品牌、首页、联系信息与发布", "governance"],
+    ["features", "功能开关", "grid", "当前配置", "在线体验、生图、团队、签到、官网、模型广场、用量排行、充值、兑换、发票与套餐"],
+    ["registration", "注册登录设置", "user", "账号安全", "注册开关、邮箱注册、邀请码、登录与验证"],
+    ["endpoints", "API 端点", "network", "业务配置", "接入地址、默认端点与备用端点"],
+    ["defaults", "默认配置", "grid", "用户与权益", "新用户初始余额、默认分组、并发、RPM"],
+    ["verification", "验证码与人机验证", "shield", "账号安全", "Cloudflare CF Turnstile 登录、注册、发送验证码、找回密码、有效期、冷却和错误次数"],
+    ["sms", "短信服务", "chat", "账号安全", "注册手机验证、阿里云短信、号码认证、腾讯云、Twilio、HTTPS 网关"],
+    ["mail", "邮件与通知", "mail", "业务配置", "SMTP、客户提醒、邮件模板、测试发信、告警与记录"],
+    ["payment", "支付设置", "wallet", "业务配置", "收费计费、模型价格、分组倍率、支付渠道、最低充值、回调地址、汇率、商户密钥、支付宝、微信支付与易支付"],
+    ["rewards", "签到奖励", "gift", "用户与权益", "每日领取的最低与最高额度"],
+    ["channels", "渠道开关", "network", "运行维护", "模型渠道上线、下线与影响范围"],
+    ["inspect", "提示词审计", "search", "站点运营", "请求内容与授权审计", "governance"],
+    ["system", "系统与备份", "database", "运行维护", "价目表来源、自动备份与手动备份"],
+  ].map(([key,label,icon,group,description,tab = "settings"]) => ({
+    key,label,icon,group,description,tab, target: "admin?tab=" + tab + "&section=" + key,
+  }));
+
+  function useAdminDraftGuard(dirty) {
+    const unload = e => { if (dirty.value) { e.preventDefault(); e.returnValue = ""; } };
+    const leave = e => {
+      if (dirty.value && !window.confirm("还有未保存的设置，离开会丢失这些修改。确定离开吗？")) e.preventDefault();
+    };
+    Vue.onMounted(() => {
+      window.addEventListener("beforeunload", unload);
+      window.addEventListener("bitapi:leave-admin", leave);
+    });
+    Vue.onUnmounted(() => {
+      window.removeEventListener("beforeunload", unload);
+      window.removeEventListener("bitapi:leave-admin", leave);
+    });
+  }
+
+  // # 后的正整数用于精确查人，普通搜索仍保留邮箱、昵称和邀请码匹配。
+  function userLookup(value) {
+    const match = /^#([1-9]\d{0,15})$/.exec(value);
+    return match && Number.isSafeInteger(Number(match[1])) ? match[1] : null;
+  }
+  function adminPath(tab, params) {
+    return "admin?" + new URLSearchParams({tab, ...params});
+  }
+  const OPS_NAV = [
+    ["proxies", "代理池", "network", "平台管理", "管理代理地址、有效期和连通性，核对账号绑定"],
+    ["customers", "客户与密钥", "user", "业务处理", "查询客户状态，申请冻结、恢复或首次签发密钥"],
+    ["requests", "操作复核", "doc", "业务处理", "跟踪申请结果，敏感操作需要另一名管理员确认"],
+    ["funds", "钱包与结算", "wallet", "业务处理", "按账户或请求核对资金，查看预占、结算及资金申请"],
+    ["desk", "工单与售后", "doc", "业务处理", "按职责查看待办、核实客户诉求和处理凭据"],
+    ["finance", "订单核对", "wallet", "业务处理", "只读查看订单与已完成金额，按币种分别汇总"],
+    ["staff", "团队成员", "users", "平台管理", "查看平台成员，为已有账号分配岗位"],
+    ["terms", "注册协议", "doc", "平台管理", "新注册用户须同意生效版本。已同意的协议保留原文"],
+    ["audit", "操作审计", "bars", "平台管理", "查看管理操作、结果和员工授权变化"]
+  ].map(([tab,label,icon,group,description]) => ({tab,label,icon,group,description,key:"ops?tab="+tab}));
+
   const ADMIN_NAV = [
-    { key: "stats", label: "运行概览", icon: "grid", group: "运行管理", description: "请求趋势、消费与上游资源的运行视图" },
+    { key: "stats", label: "仪表盘", icon: "grid", group: "平台管理", description: "请求趋势、消费与上游资源的运行视图" },
+    { key: "monitor", label: "模型监测", icon: "pulse", group: "平台管理", description: "配置自动检测、提示词、定时周期及广场可用率" },
     { key: "logs", label: "调用记录", icon: "doc", group: "运行管理", description: "从请求结果定位模型、用户与计费明细" },
+    { key: "models", label: "模型管理", icon: "grid", group: "运行管理", description: "维护模型资料、发布状态、可用渠道与分组价格" },
     { key: "channels", label: "渠道与资源", icon: "network", group: "运行管理", description: "连接上游渠道,检查配置与资源池" },
     { key: "pool", label: "号池管理", icon: "database", group: "运行管理", description: "逐号查看状态、用量与到期时间,批量启停、测试与删除" },
     { key: "users", label: "用户管理", icon: "user", group: "访问与计费", description: "查找用户,管理分组、状态与账户余额" },
-    { key: "groups", label: "用户分组", icon: "users", group: "访问与计费", description: "定义模型范围、访问限制与计费策略" },
-    { key: "pricing", label: "模型定价", icon: "dollar", group: "访问与计费", description: "维护模型费率与上下文计价档位" },
-    { key: "announcements", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
-    { key: "invites", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },
-    { key: "codes", label: "兑换码与订单", icon: "gift", group: "站点运营", description: "生成余额兑换码，核对充值订单与到账情况" },
-    { key: "settings", label: "站点设置", icon: "gear", group: "站点运营", description: "分区管理注册、安全、邮件与计费设置" },
+    { key: "groups", folder: "rates", label: "用户分组", icon: "users", group: "访问与计费", description: "定义模型范围、访问限制与计费策略" },
+    { key: "pricing", folder: "rates", label: "模型定价", icon: "dollar", group: "访问与计费", description: "维护模型费率与上下文计价档位" },
+    { key: "catalog", folder: "rates", label: "商品与收银", icon: "ticket", group: "访问与计费", description: "发布服务和套餐版本，配置收款和订单规则" },
+    { key: "referrals", label: "邀请返利", icon: "gift", group: "访问与计费", description: "设置邀请奖励与充值比例，核对消费分成与入账" },
+    { key: "ledger", folder: "orders", label: "余额流水", icon: "wallet", group: "访问与计费", description: "核对入账、扣费和变动后余额" },
+    { key: "trade", folder: "orders", label: "订单与订阅", icon: "wallet", group: "访问与计费", description: "核对收款、履约、异常回款和订阅用量" },
+    { key: "governance", folder: "site", label: "通用设置", icon: "gear", group: "后台设置", description: "管理站点资料" },
+    { key: "announcements", folder: "site", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
+    { key: "invites", folder: "site", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },
+    { key: "codes", folder: "orders", label: "兑换码管理", icon: "gift", group: "访问与计费", description: "核对兑换用户、使用时间与对应流水" },
+    { key: "plugins", label: "插件商城", icon: "puzzle", group: "站点运营", description: "反代渠道、共享 Key 和部署插件" },
+    { key: "settings", label: "系统设置", icon: "gear", group: "站点运营", description: "查看配置状态，管理注册、奖励、支付、发信与备份" },
   ];
 
+  /* 首屏显示占位，后续请求保留原布局。 */
+  const Load = {
+    props: ["loading", "error", "onRetry"],
+    setup(props) {
+      const loaded = ref(!props.loading);
+      watch(() => props.loading, (busy) => { if (!busy) loaded.value = true; });
+      return { loaded };
+    },
+    render() {
+      if (this.error)
+        return h(naive.NResult, { status: "error", title: "加载失败",
+          description: String(this.error) }, { footer: () =>
+            h(naive.NButton, { onClick: this.onRetry }, () => "重试") });
+      if (this.loading && !this.loaded)
+        return h("div", { class: "console-loading", role: "status", "aria-label": "正在加载数据", "aria-busy": "true" }, [
+          h("span", { class: "console-sr-only" }, "正在加载数据"),
+          h("div", { class: "console-loading-head", "aria-hidden": "true" }),
+          h("div", { class: "console-loading-value", "aria-hidden": "true" }),
+          h("div", { class: "console-loading-grid", "aria-hidden": "true" }, [1, 2, 3].map(() => h("div", { class: "console-loading-block" }))),
+        ]);
+      return h(naive.NSpin, { show: !!this.loading, style: "width:100%", "aria-busy": !!this.loading },
+        () => h("div", { style: this.loading ? "min-height:220px" : null },
+          this.$slots.default ? this.$slots.default() : null));
+    },
+  };
+
+  // 筛选、分页和重试共用同一套生命周期。可重叠的查询在 apply 中写入结果。
+  function useFetch(loader, apply) {
+    const loading = ref(true), error = ref("");
+    let version = 0;
+    async function reload() {
+      const seq = ++version;
+      loading.value = true;
+      error.value = "";
+      try {
+        const result = await loader();
+        if (seq === version && apply) apply(result);
+      } catch (e) {
+        if (seq === version) error.value = e.message || String(e);
+      } finally {
+        if (seq === version) loading.value = false;
+      }
+    }
+    onMounted(reload);
+    onUnmounted(() => { version++; });
+    return { loading, error, reload };
+  }
+
+  const when = t => t ? absTime(t) : "—";
+  const options = obj => Object.entries(obj).map(([value,label]) => ({label,value}));
+  const rangeOptions = options({"1":"近 24 小时","7":"近 7 天","30":"近 30 天","0":"全部时间"});
+  const since = days => days === "0" ? 0 : Math.floor(Date.now()/1000) - Number(days)*86400;
+  const listStart = `<Load :loading="loading" :error="error" :on-retry="reload">`;
+
+  // 工作台和后台共用同一组排版，指标含义及跳转由各页面提供。
+  const OverviewMetrics = {
+    props: ["items", "label"],
+    components: { Ic, MetricValue },
+    template: `
+<section class="overview-metrics" :aria-label="label">
+  <article v-for="m in items" :key="m.label" :class="m.tone && 'is-'+m.tone">
+    <header><Ic :name="m.icon" :size="17"/><span>{{m.label}}</span>
+      <n-popover v-if="m.hint" trigger="click" style="max-width:min(320px,85vw)">
+        <template #trigger><button type="button" :aria-label="m.label+'统计说明'" class="overview-hint"><Ic name="info" :size="14"/></button></template>
+        {{m.hint}}
+      </n-popover>
+    </header>
+    <component :is="m.href?'a':'div'" :href="m.href" class="overview-value" :title="m.title||m.value" :aria-label="m.href?m.label+' '+m.value:undefined">
+      <MetricValue :value="m.value" :animate="m.animate"/>
+      <small v-if="m.unit">{{m.unit}}</small>
+      <Ic v-if="m.href" name="arrowUpRight" :size="15"/>
+    </component>
+    <div v-if="m.sub" class="overview-caption">{{m.sub}}</div>
+  </article>
+</section>`,
+  };
+
   const ModelCachePanel = {
-    props: { scope: { type: String, default: "user" }, defaultRange: { type: String, default: "all" } },
+    props: { dashboard: Boolean, scope: { type: String, default: "user" }, defaultRange: { type: String, default: "all" } },
     setup(props) {
       const range = ref(props.defaultRange), search = ref(""), data = ref(null), page = ref(1);
       const loading = ref(false), error = ref("");
@@ -1203,11 +1418,11 @@
       });
       const trendCaption = computed(() => trendModels.value.length ? "对比 " + trendModels.value.length + " 个模型" : "全部模型汇总");
       const metricDefs = [
-        { key: "input_tokens", label: "Input", color: "#3974e6" },
-        { key: "output_tokens", label: "Output", color: "#009e78" },
-        { key: "cache_write_tokens", label: "Cache Creation", color: "#bd7500", coverage: "cache_write_rows" },
-        { key: "cache_read_tokens", label: "Cache Read", color: "#009cb5", coverage: "cache_read_rows" },
-        { key: "cache_hit_rate", label: "Cache Hit Rate", color: "#8b4de6", coverage: "cache_read_rows", percent: true },
+        { key: "input_tokens", label: "输入", color: "var(--console-graph-blue)" },
+        { key: "output_tokens", label: "输出", color: "var(--console-graph-teal)" },
+        { key: "cache_write_tokens", label: "缓存写", color: "var(--console-graph-gold)", coverage: "cache_write_rows" },
+        { key: "cache_read_tokens", label: "缓存读", color: "var(--console-signal-cyan)", coverage: "cache_read_rows" },
+        { key: "cache_hit_rate", label: "缓存命中率", color: "var(--console-graph-purple)", coverage: "cache_read_rows", percent: true },
       ];
       const hiddenMetrics = ref([]);
       const toggleMetric = key => {
@@ -1334,24 +1549,25 @@
         metricDefs, hiddenMetrics, toggleMetric, metricText, tooltipStyle, money };
     },
     template: `
-<n-card class="model-cache-panel console-table-card" size="small" title="模型缓存使用">
+<n-card class="model-cache-panel console-table-card" size="small" :title="dashboard ? 'Token 使用趋势' : '模型缓存使用'">
   <template #header-extra>
     <n-space :size="8" align="center" wrap>
       <n-radio-group v-model:value="range" size="small" aria-label="缓存统计时间范围">
-        <n-radio-button value="day">近 24 小时</n-radio-button><n-radio-button value="week">7 天</n-radio-button>
+        <n-radio-button value="day">今天</n-radio-button><n-radio-button value="week">7 天</n-radio-button>
         <n-radio-button value="month">30 天</n-radio-button><n-radio-button value="all">累计</n-radio-button>
       </n-radio-group>
       <n-button size="small" secondary :loading="loading" @click="load">刷新</n-button>
     </n-space>
   </template>
-  <p class="console-section-note">{{ label }}已调用模型 · 缓存率 = 缓存读写合计 ÷ 总输入，不含输出。缺失字段显示“未提供”，* 表示仅有部分记录。</p>
+
   <section ref="trendRoot" class="model-cache-trend">
     <div class="model-cache-trend-heading">
-      <div><h3>Token 使用趋势</h3><p class="console-section-note">北京时间 · {{ trendCaption }}<template v-if="trend"> · 截至 {{ trendTime(trend.as_of) }}</template></p></div>
+      <div><h3 v-if="!dashboard">Token 使用趋势</h3><p class="console-section-note">北京时间 · {{ trendCaption }}<template v-if="trend"> · 截至 {{ trendTime(trend.as_of) }}</template></p></div>
       <n-select v-model:value="trendModels" class="model-cache-trend-select" :options="trendOptions" multiple :max-tag-count="2"
-        filterable clearable :disabled="loading" placeholder="选择模型进行对比（默认全部汇总）" aria-label="多选 Token 使用趋势模型"/>
+        filterable clearable :disabled="loading" placeholder="选择模型对比" aria-label="多选 Token 使用趋势模型"/>
     </div>
-    <div v-if="trendLoading" class="model-cache-trend-loading"><n-spin size="small"/>正在读取按天趋势</div>
+    <n-alert v-if="error" type="error" :show-icon="false">{{ error }} <n-button text @click="load">重试</n-button></n-alert>
+    <div v-else-if="loading || trendLoading" class="model-cache-trend-loading"><n-spin size="small"/>正在读取按天趋势</div>
     <n-alert v-else-if="trendError" type="error" :show-icon="false">{{ trendError }} <n-button text @click="loadTrend">重试趋势</n-button></n-alert>
     <template v-else-if="trend && trend.summary.requests">
       <div class="model-cache-trend-legend" aria-label="Token 使用趋势图例">
@@ -1401,17 +1617,29 @@
       </div>
       <n-empty v-else description="暂无已启用的指标，请点击图例显示" size="small"/>
     </template>
-    <n-empty v-else-if="trend && !loading" description="所选模型在此范围内没有调用记录" size="small"/>
-    <p class="console-section-note model-cache-trend-note">左轴为 Token，右轴为命中率（缓存读取 ÷ 总输入）。可点击图例开关指标，多选模型按不同线型对比；无请求或未提供的指标留空。悬停、点选或使用左右方向键查看当天用量与费用。</p>
+    <div v-else-if="trend && !loading" class="overview-empty">
+      <svg width="62" height="46" viewBox="0 0 62 46" aria-hidden="true" fill="none">
+        <path d="M6 4v36h51M6 28h50M6 16h50" stroke="var(--console-line)" stroke-width="1.5"/>
+        <path d="m11 32 13-12 10 5L51 9" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.2"/>
+        <circle cx="51" cy="9" r="4" fill="var(--console-surface)" stroke="currentColor" stroke-width="2"/>
+      </svg>
+      <strong>{{trendModels.length?'所选模型在此范围内没有调用记录':'此时段暂无调用记录'}}</strong>
+      <a v-if="dashboard && $site.features.playground!==false && !trendModels.length" class="console-text-link" href="#/playground">在线体验 ↗</a>
+      <n-button v-if="trendModels.length" text type="primary" @click="trendModels=[]">查看全部模型</n-button>
+    </div>
+    <p v-if="trend?.summary.requests" class="console-section-note model-cache-trend-note">左轴为 Token，右轴为缓存命中率（缓存读取 ÷ 总输入）。点击图例切换指标，悬停或用方向键查看明细。</p>
   </section>
+  <details v-if="!error" class="overview-cache-detail" :open="!dashboard">
+    <summary>模型缓存明细 <span v-if="summary">{{nf(summary.requests)}} 次请求 · 缓存率 {{ rate(summary) }}</span></summary>
+    <p class="console-section-note">{{ label }}已调用模型 · 缓存率 = 缓存读写合计 ÷ 总输入，不含输出。缺失字段显示“未提供”，* 表示仅有部分记录。</p>
   <div class="model-cache-toolbar">
     <n-input v-model:value="search" clearable size="small" class="model-cache-search" placeholder="搜索模型" aria-label="搜索缓存统计模型"/>
     <div class="model-cache-legend"><span><i class="model-cache-uncached"></i>未缓存输入</span><span><i class="model-cache-cached"></i>缓存输入</span></div>
     <span v-if="summary" class="console-section-note">共 {{ nf(models.length) }} 个模型 · {{ nf(summary.requests) }} 次请求 · 缓存率 {{ rate(summary) }}</span>
   </div>
-  <n-alert v-if="error" type="error" :show-icon="false">{{ error }} <n-button text @click="load">重试</n-button></n-alert>
-  <n-data-table v-else :loading="loading" :columns="columns" :data="models" size="small"
+  <n-data-table :loading="loading" :columns="columns" :data="models" size="small"
     :bordered="false" :scroll-x="1100" :pagination="pagination" :row-key="r=>r.model || ''"/>
+  </details>
 </n-card>`,
   };
 
@@ -1461,8 +1689,9 @@
   };
 
   window.BitPortal = {
-    LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel,
-    ADMIN_NAV: ADMIN_NAV,
+    Load, useFetch, when, options, rangeOptions, since, listStart,
+    LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
+    selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, useAdminDraftGuard, userLookup, adminPath,
     BASE: BASE, api: api, qs: qs, download: download,
     token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders,
     themeOverrides: themeOverrides,
@@ -1482,7 +1711,7 @@
     BarChart: BarChart, Donut: Donut, Avatar: Avatar,
     shrinkAvatar: shrinkAvatar, AVATAR_MAX: AVATAR_MAX,
     elapsedLv: elapsedLv, frtLv: frtLv, tpsOf: tpsOf, kindOf: kindOf,
-    normUsage: normUsage, END_TEXT: END_TEXT, EXPIRY_PRESETS: EXPIRY_PRESETS,
+    normUsage: normUsage, usageAmount: usageAmount, END_TEXT: END_TEXT, EXPIRY_PRESETS: EXPIRY_PRESETS,
     usageColumns: usageColumns, usageHint: usageHint,
     CCSWITCH_APPS: CCSWITCH_APPS, ccServerAddress: ccServerAddress,
     buildCCSwitchURL: buildCCSwitchURL, ccLoadModels: ccLoadModels,

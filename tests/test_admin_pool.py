@@ -24,7 +24,6 @@ os.environ["BITAPI_REQUIRE_INVITE"] = "0"
 # 库路径在 import 时就定了，所以必须在 import server 之前把核心单例重新绑定到本文件的库。
 import config  # noqa: E402
 config.DB_PATH = os.environ["BITAPI_DB"]
-config.REQUIRE_INVITE = False
 
 import server  # noqa: E402
 import core.portal_state as portal_state  # noqa: E402
@@ -56,6 +55,8 @@ def _gpt_token(email, exp_delta=3600):
 class PoolApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # 前序模块可能在收集后开启邀请码。仅在本类的临时库中使用免邀请码配置。
+        cls.enterClassContext(mock.patch.object(config, "REQUIRE_INVITE", False))
         # 只换「用户库」，号池沿用进程内共享的 pool_state.DB —— 换掉它会让后面
         # 所有走 server.DB / POOL 的用例对着两个库各写一半。
         cls.fresh = UserDB(os.path.join(_TMP, "pool-users.db"))

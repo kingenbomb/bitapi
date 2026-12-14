@@ -40,6 +40,10 @@ def rebind(db):
     """
     credit_mod.bind(db)
     site_settings.bind(db)
+    from core.model_catalog import reload_policies
+    reload_policies(db)
+    from core import provider_plugins
+    provider_plugins.restore(db, restart=True)
     PRICING.db = db
     PRICING.invalidate()
     for fn in _BINDERS:
@@ -71,7 +75,8 @@ def ensure_default_group():
 def load_plugins():
     """按 config.PLUGINS 导入插件模块(import 即注册 hooks)。"""
     loaded = []
-    for name in config.PLUGINS:
+    from core.referrals import external_plugins
+    for name in external_plugins():
         try:
             __import__(f"plugins.{name}")
             loaded.append(name)
@@ -123,6 +128,7 @@ def apply_channel_switches():
     跟着变,那份不一致比没有开关更难查。
     """
     from core.adapter import set_channel_routing, set_disabled_channels
+    PRICING.invalidate()
     set_channel_routing(site_settings.channel_routing())
     return set_disabled_channels(site_settings.disabled_channels())
 

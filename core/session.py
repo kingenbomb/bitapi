@@ -63,7 +63,7 @@ class SessionMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         request = Request(scope)
-        protected = request.url.path.startswith(("/api/", "/admin/", "/mcp/"))
+        protected = request.url.path.startswith(("/api/", "/admin/", "/mcp/")) or request.url.path == "/pricing-seed.json"
         cookie_auth = protected and not request.headers.get("authorization") and request.cookies.get(SESSION_COOKIE)
         if cookie_auth and not auth.decode_session_token(cookie_auth):
             cookie_auth = None  # 过期或密钥轮换后的旧 cookie 不能挡住重新登录与退出。
@@ -75,6 +75,6 @@ class SessionMiddleware:
                     or not secret_equal(request.headers.get("x-csrf-token"), _csrf_for(cookie_auth))):
                 return await JSONResponse({"detail": "CSRF token required"}, 403)(scope, receive, send)
         if cookie_auth:
-            scope = dict(scope, headers=[*scope["headers"],
+            scope = dict(scope, bit_cookie_auth=True, headers=[*scope["headers"],
                 (b"authorization", ("Bearer " + cookie_auth).encode())])
         await self.app(scope, receive, send)

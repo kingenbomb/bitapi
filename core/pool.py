@@ -7,6 +7,7 @@
 这套逻辑对所有 channel 通用,新网站只要实现 adapter 即可复用。
 """
 import time
+from collections import deque
 from contextlib import nullcontext
 
 from core import db as dbmod
@@ -161,7 +162,8 @@ class Pool:
         tried = 0
         refresh_deadline = time.monotonic() + 30
         excluded = list(exclude or ())
-        waiting = []
+        waiting = deque()
+        candidates = deque()
         ctx = account_runtime.request_context()
         from core.gpt_web import MODEL as WEB_IMAGE_MODEL
         web_image = channel == "gpt" and ctx.get("model") == WEB_IMAGE_MODEL
@@ -170,16 +172,26 @@ class Pool:
             preferred = ctx.get("preferred_account_id") or gpt_runtime.preferred_id(self.db, ctx.get("client"), account_runtime.group_id())
         else:
             preferred = None
+        filters = dict(prefer=getattr(adapter, "prefer_expr", None),
+                       group_id=account_runtime.group_id(), exclude=excluded)
+        if web_image:
+            filters["web_image"] = True
+        if preferred:
+            filters["preferred_id"] = preferred
         while tried < max_tries:
+            account_runtime.clear_selection()
             if channel == "gpt" and time.monotonic() >= refresh_deadline:
                 break
-            acct = self.db.pick_active(channel, prefer=getattr(adapter, "prefer_expr", None),
-                                       group_id=account_runtime.group_id(), exclude=excluded,
-                                       **({"web_image": True} if web_image else {}),
-                                       **({"preferred_id": preferred} if preferred else {}))
+            # 通常只读首选。遇到饱和或不匹配时分批向后找，避免逐个重排整个号池。
+            if excluded and hasattr(self.db, "active_candidates"):
+                if not candidates:
+                    candidates.extend(self.db.active_candidates(channel, **filters))
+                acct = candidates.popleft() if candidates else None
+            else:
+                acct = self.db.pick_active(channel, **filters)
             wait_for_slot = False
             if not acct and waiting:
-                acct = waiting.pop(0)
+                acct = waiting.popleft()
                 wait_for_slot = True
             if not acct:
                 emit("pool.empty", channel=channel, reason="no_active")
@@ -199,6 +211,10 @@ class Pool:
                 if quota_exceeded(acct):
                     excluded.append(acct["id"])
                     continue
+            if not account_runtime.select_for_dispatch(acct):
+                excluded.append(acct["id"])
+                continue
+            candidates.clear()  # 刷新或查额可能访问网络，下一次重试须重读当前状态。
             tried += 1
 
             # token 惰性刷新:没过期不动
@@ -251,6 +267,7 @@ class Pool:
             if channel == "gpt":
                 gpt_runtime.bind_session(self.db, acct, ctx.get("client"), account_runtime.group_id())
             return acct
+        account_runtime.clear_selection()
         emit("pool.empty", channel=channel, reason="all_tries_failed")
         return None
 

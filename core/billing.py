@@ -4,7 +4,7 @@
 计费编排 —— 鉴权解析、限流预检、按策略计费结算。
 
 三种计费策略(groups.billing_policy)平级可选:
-  balance  余额扣费。预检 balance > 0,结算走 credit(-actual_cost)
+  balance  余额扣费。按已知费用预占,结算走 credit(-actual_cost)
   quota    日/周/月用量限额(不扣钱)
   free     不计费,只限制并发
 
@@ -24,7 +24,9 @@ import threading
 import time
 
 import config
+from core import referrals, wallet
 from core.hooks import emit
+from core.user_db import personal_project
 
 # 限流/计费错误码
 LIMIT_CONCURRENCY = "CONCURRENCY_LIMIT_EXCEEDED"
@@ -80,8 +82,11 @@ class Billing:
         self.cache_ttl = cache_ttl if cache_ttl is not None else config.AUTH_CACHE_TTL
         self.pricing = pricing
         self._cache = {}
+        self._cache_epoch = 0
         self._cache_lock = threading.Lock()
         self._inflight = {}
+        self._rpm = {}
+        self._rpm_sweep = 0
         self._inflight_lock = threading.Lock()
 
     # ---- 鉴权解析 ----
@@ -91,8 +96,12 @@ class Billing:
 
         密钥记录挂在 user["_api_key"] 上而不改返回元组:调用点很多,
         加第三个返回值会散落一片解包改动。"""
+        from core import teams
+        if key and key.startswith(teams.KEY_PREFIX):
+            return teams.resolve(self.db, key)
         now = time.time()
         with self._cache_lock:
+            epoch = self._cache_epoch
             hit = self._cache.get(key)
             if hit and hit[0] > now:
                 return hit[1], hit[2]
@@ -113,11 +122,14 @@ class Billing:
         if expires_at:
             ttl = min(ttl, max(0, expires_at - now))
         with self._cache_lock:
-            self._cache[key] = (now + ttl, user, group)
+            # 读取用户/分组时若管理员刚清过缓存，不允许旧读把失效的权限重新写回来。
+            if epoch == self._cache_epoch and ttl > 0:
+                self._cache[key] = (now + ttl, user, group)
         return user, group
 
     def invalidate(self, key=None):
         with self._cache_lock:
+            self._cache_epoch += 1
             if key:
                 self._cache.pop(key, None)
             else:
@@ -194,13 +206,14 @@ class Billing:
         from core.account_runtime import bind_group
         bind_group(group)
         self._check_key_quota(user)
-        if not group:
+        # 绑定套餐仍受模型、IP、并发及密钥额度约束，资金来源在预占事务中确定。
+        if not group or user.get("_selected_subscription"):
             return
         uid = user["id"]
 
         policy = self.policy_of(group)
         if policy == POLICY_BALANCE:
-            fresh = self.db.get_user(uid) or user
+            fresh = user if uid < 0 else self.db.get_user(uid) or user
             balance = fresh.get("balance") or 0.0
             if balance <= 0:
                 raise InsufficientBalanceError(
@@ -215,12 +228,27 @@ class Billing:
         调用方在完整响应结束(流式含断连后的排空与结算)后释放。
         """
         uid = user["id"]
-        limit = (group or {}).get("concurrency_limit") or 0
+        from collections import deque
+        group_cap = (group or {}).get("concurrency_limit") or 0
+        user_cap = user.get("signup_concurrency") or 0
+        limit = min(group_cap, user_cap) if user_cap and group_cap else group_cap or user_cap
+        rpm = user.get("signup_rpm") or 0
         with self._inflight_lock:
             active = self._inflight.get(uid, 0)
             if limit > 0 and active >= limit:
                 raise RateLimitError(
                     LIMIT_CONCURRENCY, f"concurrent request limit {limit} exceeded")
+            if rpm:
+                now = time.monotonic()
+                if now - self._rpm_sweep > 60:
+                    self._rpm = {k: v for k, v in self._rpm.items() if v and v[-1] > now - 60}
+                    self._rpm_sweep = now
+                events = self._rpm.setdefault(uid, deque())
+                while events and events[0] <= now - 60:
+                    events.popleft()
+                if len(events) >= rpm:
+                    raise RateLimitError("RPM_LIMIT_EXCEEDED", f"request rate limit {rpm} exceeded")
+                events.append(now)
             self._inflight[uid] = active + 1
         released = False
 
@@ -239,7 +267,7 @@ class Billing:
         return release
 
     def _check_key_quota(self, user):
-        """密钥自身的消费上限。不预占:与余额透支同策略,允许本次超,下次拦住。
+        """密钥自身的消费上限。网关另在预占事务中合并所有在途额度复查。
 
         没配上限的密钥(绝大多数)只读缓存快照就能判掉,不打库 —— 这是每个网关
         请求都走的热路径。配了上限才回库取实时 used_quota:缓存里的那份由
@@ -262,15 +290,17 @@ class Billing:
 
     def _check_quota(self, uid, group):
         unit = group.get("limit_unit") or "requests"
-        measure = self.db.usage_tokens if unit == "tokens" else self.db.usage_count
         now = int(time.time())
-        for limit_key, span, code in (
-                ("daily_limit", _DAY, LIMIT_DAILY),
-                ("weekly_limit", _WEEK, LIMIT_WEEKLY),
-                ("monthly_limit", _MONTH, LIMIT_MONTHLY)):
-            limit = group.get(limit_key) or 0
-            if limit > 0 and measure(uid, now - span) >= limit:
-                raise RateLimitError(code, f"{limit_key} {limit} {unit} exceeded")
+        windows = (("daily_limit", _DAY, LIMIT_DAILY),
+                   ("weekly_limit", _WEEK, LIMIT_WEEKLY),
+                   ("monthly_limit", _MONTH, LIMIT_MONTHLY))
+        limits = [(key, now - span, code) for key, span, code in windows if (group.get(key) or 0) > 0]
+        if not limits:
+            return
+        totals = self.db.group_usage_windows(uid, [start for _, start, _ in limits], unit)
+        for (key, _, code), used in zip(limits, totals):
+            if used >= group[key]:
+                raise RateLimitError(code, f"{key} {group[key]} {unit} exceeded")
 
     # 兼容旧调用名
     check_rate_limit = precheck
@@ -294,19 +324,32 @@ class Billing:
           first_token_ms   : 首字延迟(ms),流式争议时的复盘依据
           client_ip        : 按站点反代规则识别的客户端 IP
 
-        透支策略(对齐 sub2api):不做额度预占,允许本次请求把余额扣成负数,
-        保证进行中的请求能完成;下一次请求由 precheck 的 balance<=0 拦住。
-        风险上界 = 单个 in-flight 批次,不随时间累积。
+        有预占时按原报价结算，实际超出余额的部分记入欠费。
         """
         from core.adapter import BILL_ESTIMATE
         from core.metering import cache_tokens, cache_write_ttls, resolve_usage
 
-        if self.pricing:
+        request_id = str(request_id).strip() if request_id is not None else None
+        hold = wallet.lookup(self.db, user["id"], request_id)
+        if hold:
+            if hold["usage_id"] is not None:
+                return hold["usage_id"]
+            frozen = json.loads(hold["quote"])
+            model = hold["model"]
+            group = dict(group or {}, id=frozen["group_id"], billing_policy=hold["policy"],
+                         rate_multiplier=frozen["multiplier"])
+            user = dict(user, _api_key_id=hold["key_id"],
+                        _price_quote=(model, frozen["group_id"], frozen["price"]))
+        quote = user.get("_price_quote")
+        if self.pricing and not (quote and quote[0] == model):
             model = self.pricing.canonical(model)
 
         mode_hint = getattr(adapter, "billing_mode", BILL_ESTIMATE) if adapter else BILL_ESTIMATE
         if callable(getattr(adapter, "billing_mode_for", None)):
             mode_hint = adapter.billing_mode_for(model)
+        if getattr(adapter, "shared_key", False):
+            # 用户控制的端点可自行填写 usage，钱包只采信本站对请求和输出的计量。
+            upstream_usage = None
         in_tok, out_tok, source = resolve_usage(
             mode_hint, upstream_usage, request_messages, output_text, estimated_usage=estimated_usage)
         reported_read, reported_write = cache_tokens(upstream_usage)
@@ -325,11 +368,15 @@ class Billing:
         policy = self.policy_of(group)
 
         if self.pricing is not None:
-            priced = self.pricing.resolve(model, (group or {}).get("id"))
+            gid = (group or {}).get("id")
+            priced = quote[2] if quote and quote[:2] == (model, gid) else self.pricing.resolve(model, gid)
             cost, actual_cost, snapshot = self.pricing.compute(
                 priced, in_tok=in_tok, out_tok=out_tok,
                 cache_read=cache_read, cache_write=cache_write,
                 units=units, rate_multiplier=mult, cache_write_ttls=reported_ttls)
+            if priced.get("id") is not None:
+                snapshot["pricing_id"] = priced["id"]
+                snapshot["model_pattern"] = priced.get("model_pattern")
             billing_mode = snapshot.get("mode", "free")
         else:
             cost = actual_cost = 0.0
@@ -352,7 +399,19 @@ class Billing:
                 snapshot["client_ip"] = str(ipaddress.ip_address(client_ip))
             except ValueError:
                 pass  # 只保存有效 IP，代理头里的任意文本不能进入日志/CSV。
+        if group:
+            snapshot.update(group_id=group.get("id"), group_name=group.get("name"))
         snapshot["policy"] = policy
+        if hold and frozen.get("subscription"):
+            snapshot["subscription"] = frozen["subscription"]
+        if user["id"] < 0:
+            if not hold or not frozen.get("enterprise"):
+                raise wallet.Conflict("企业调用缺少项目预占")
+            snapshot.update(frozen["enterprise"])
+        elif hold and frozen.get("team"):
+            snapshot.update(frozen["team"])
+        else:
+            snapshot["project_id"] = personal_project(user["id"])["id"]
         if source == "estimate" and estimated_usage and estimated_usage.get("image_token_estimate"):
             snapshot["image_token_estimate"] = estimated_usage["image_token_estimate"]
         if request_id:
@@ -362,85 +421,122 @@ class Billing:
         if first_token_ms is not None:
             snapshot["frt_ms"] = first_token_ms
 
-        from core.account_runtime import attribution
+        from core.account_runtime import attribution, request_context
+        attempts = request_context().pop("attempts", None)
+        if attempts:
+            snapshot["attempts"] = attempts
         account = attribution(channel)
         if upstream_account_id is None and account:
             upstream_account_id = account["id"]
         if account_multiplier is None:
             account_multiplier = account["rate_multiplier"] if account else 1
 
-        # 幂等:优先用 request_id 作扣费键。扣费与写日志必须同一个事务 —— 分开写时,
-        # 扣费成功而 add_usage 失败会留下"钱扣了、用量查不到"的窟窿,而且重试会因
-        # 幂等键已存在直接放行(_existing_log_id 找不到就返回 None),永远不会自愈。
-        idem = f"usage:{request_id}" if request_id else None
-        charged = policy == POLICY_BALANCE and actual_cost > 0
-        conn = self.db._conn()
-        broadcast = []          # 扣费行:提交成功后才广播,回滚了就不能发
-        duplicate = None        # 重复结算时既有日志 id
-        with conn:  # BEGIN..COMMIT,异常整体回滚,扣费不会单独生效
-            conn.execute("BEGIN IMMEDIATE")
-            if charged and idem:
-                from core.credit import REASON_USAGE, credit
-                row, created = credit(
-                    user["id"], -actual_cost, REASON_USAGE, idem,
-                    meta={"model": model, "channel": channel,
-                          "request_id": request_id, "end_reason": end_reason},
-                    transaction=conn)
-                if not created:
-                    # 该 request_id 已结算过:不重复写 usage_log,返回既有日志 id
-                    duplicate = _existing_log_id(self.db, user["id"], request_id)
-                else:
-                    broadcast.append(row)
-            if duplicate is None:
-                log_id = self.db.add_usage(
-                    user_id=user["id"], api_key_id=user.get("_api_key_id"),
-                    channel=channel, model=model,
-                    input_tokens=in_tok, output_tokens=out_tok,
-                    cost=cost, actual_cost=actual_cost, billing_mode=billing_mode,
-                    pricing_snapshot=snapshot, stream=stream,
-                    duration_ms=duration_ms, token_source=source,
-                    upstream_account_id=upstream_account_id,
-                    account_cost=cost * account_multiplier if upstream_account_id is not None else None,
-                    transaction=conn)
-                # 无 request_id(非网关路径/旧调用)时退化用 log_id 作幂等键,同一事务内完成
-                if charged and not idem:
-                    from core.credit import REASON_USAGE, credit
-                    row, _created = credit(
-                        user["id"], -actual_cost, REASON_USAGE, f"usage:log:{log_id}",
-                        meta={"model": model, "channel": channel, "log_id": log_id},
-                        transaction=conn)
-                    broadcast.append(row)
-        if duplicate is not None:
-            return duplicate
-        from core.credit import publish_balance_change
-        for row in broadcast:
-            publish_balance_change(row)
+        usage = dict(
+            user_id=user["id"], api_key_id=user.get("_api_key_id"), channel=channel, model=model,
+            input_tokens=in_tok, output_tokens=out_tok, cost=cost, actual_cost=actual_cost,
+            billing_mode=billing_mode, pricing_snapshot=snapshot, stream=stream,
+            duration_ms=duration_ms, token_source=source, upstream_account_id=upstream_account_id,
+            account_cost=cost * account_multiplier if upstream_account_id is not None else None)
+        if hold:
+            wallet.stage(self.db, hold["id"], usage)
+        return self._commit_usage(user, group, usage, hold["id"] if hold else None)
 
-        # 密钥的最后使用时间与已用额度:放在幂等闸门之后,重复结算不会重复累加。
-        # 不清鉴权缓存 —— 额度判定在 _check_key_quota 里读实时行,缓存里的
-        # 密钥快照只作兜底;清了会让每次请求都回落到查库。
-        # 失败不能影响主流程:这是展示与限额用的旁路数据,不是账。
-        kid = user.get("_api_key_id")
-        if kid:
-            try:
-                self.db.touch_api_key(kid, spent=actual_cost)
-            except Exception:
-                pass
+    def retry_settlement(self, ident, actor):
+        row = self.db._conn().execute(
+            "SELECT user_id,quote,state,usage_id FROM wallet_holds WHERE id=?", (ident,)).fetchone()
+        if not row or row["state"] not in ("pending", "settled"):
+            raise wallet.Conflict("该请求没有可恢复的结算记录")
+        if row["usage_id"]:
+            return row["usage_id"]
+        if row["user_id"] < 0:
+            from core import organizations
+            user = organizations.principal(self.db._conn(), -row["user_id"])
+        else:
+            user = self.db.get_user(row["user_id"])
+        group = self.db.get_group(json.loads(row["quote"])["group_id"])
+        return self._commit_usage(user, group, None, ident, actor)
 
-        emit("usage.recorded", log_id=log_id, user=user, group=group,
-             model=model, channel=channel, cost=cost, actual_cost=actual_cost,
-             input_tokens=in_tok, output_tokens=out_tok, snapshot=snapshot,
-             request_id=request_id, end_reason=end_reason)
+    def _commit_usage(self, user, group, usage, hold_id, actor=None):
+        log_id, effects = self.db.gateway_write(self._write_usage, user, usage, hold_id, actor)
+        if effects is None:
+            return log_id  # 幂等重放不能重复通知
+        debit, reward, expire_gift, event = effects
+        if debit or reward:
+            from core.credit import publish_balance_change
+            for entry in (debit, reward):
+                if entry:
+                    publish_balance_change(entry)
+        emit("usage.recorded", log_id=log_id, user=user, group=group, **event)
+        if expire_gift:
+            wallet.expire(self.db, user["id"])
         return log_id
 
+    def _write_usage(self, conn, user, usage, hold_id, actor):
+        """在传入的写事务内查重、记用量、更新余额和密钥额度，只返回提交后需要发布的事实。"""
+        uid = user["id"]
+        debit = hold = reward = None
+        if hold_id:
+            hold = conn.execute("SELECT * FROM wallet_holds WHERE id=? AND user_id=?",
+                                (hold_id, uid)).fetchone()
+            if hold["usage_id"] is not None:
+                return hold["usage_id"], None
+            if hold["state"] != "pending":
+                raise wallet.Conflict("缺少待结算计量")
+            usage = json.loads(hold["payload"])
+        snapshot, kid = usage["pricing_snapshot"], usage["api_key_id"]
+        request_id, end_reason = snapshot.get("request_id"), snapshot.get("end_reason")
+        model, channel = usage["model"], usage["channel"]
+        cost, actual_cost = usage["cost"], usage["actual_cost"]
+        charged = snapshot["policy"] == POLICY_BALANCE and actual_cost > 0
+        if request_id:
+            existing = self.db.settled_usage_id(conn, uid, request_id)
+            if existing is not None:
+                return existing, None
 
-def _existing_log_id(db, user_id, request_id):
-    """重复结算时找回首次的 usage_log id(靠 snapshot 里的 request_id)。"""
-    for row in db.recent_usage(user_id, limit=200):
-        snap = row.get("pricing_snapshot") or {}
-        if isinstance(snap, dict) and snap.get("request_id") == request_id:
-            return row["id"]
-    return None
+        if charged and request_id:
+            # 老扣款键没有用户前缀，不能让另一用户的同号请求免单。
+            if conn.execute("SELECT 1 FROM credit_ledger WHERE idem_key=? AND user_id=? "
+                            "AND reason='usage'", (f"usage:{request_id}", uid)).fetchone():
+                raise RuntimeError("legacy usage debit exists without its matching log")
+            snapshot["ledger_key"] = f"usage-v2:{uid}:{request_id}"
+
+        gift = wallet.spend_grants(conn, hold, actual_cost) if charged and hold else 0.0
+        log_id = self.db.add_usage(**usage, transaction=conn)
+        # 与扣款共用同一读写事务确定分成规则。仅提供给提交后事件，不改变用户定价快照。
+        event_snapshot = snapshot
+        if user.get("inviter_id") and actual_cost > 0 and snapshot["policy"] != "subscription":
+            rule = referrals.consumption_rule(conn, user["inviter_id"])
+            event_snapshot = dict(snapshot, referral_consumption={
+                key: rule[key] for key in ("enabled", "percent", "revision", "personal_revision") if key in rule})
+        if charged:
+            from core.credit import REASON_USAGE, credit
+            idem = snapshot.get("ledger_key") or f"usage:log:{log_id}"
+            debit, created = credit(
+                uid, -actual_cost, REASON_USAGE, idem,
+                meta={"model": model, "channel": channel, "log_id": log_id,
+                      "request_id": request_id, "end_reason": end_reason},
+                transaction=conn)
+            if not created:
+                raise RuntimeError("usage debit already exists without its matching log")
+        if end_reason in (None,"done") and user.get("inviter_id"):
+            reward = referrals.award(self.db,conn,uid,log_id,int(time.time()))
+        if kid and uid < 0:
+            conn.execute("UPDATE org_keys SET last_used_at=?,used_quota=used_quota+? WHERE id=? AND org_id=?",
+                         (int(time.time()), actual_cost, -kid, -uid))
+        elif kid:
+            self.db.touch_api_key(kid, spent=actual_cost, transaction=conn)
+        if hold:
+            if "subscription" in snapshot:
+                conn.execute("UPDATE subscription_usage SET charge=? WHERE hold_id=?", (actual_cost,hold_id))
+            wallet.finish(conn, hold, log_id, actual_cost if charged else 0.0, gift, actor)
+            if charged and snapshot.get("member_id") and snapshot.get("team_id"):
+                conn.execute("UPDATE team_members SET spent=spent+? WHERE id=? AND team_id=?",
+                             (actual_cost,snapshot["member_id"],snapshot["team_id"]))
+
+        event = dict(model=model, channel=channel, cost=cost, actual_cost=actual_cost,
+                     input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
+                     snapshot=event_snapshot, request_id=request_id, end_reason=end_reason)
+        return log_id, (debit, reward, bool(hold and hold["gift_reserved"]), event)
 
 
 def _cache_tokens(usage):
