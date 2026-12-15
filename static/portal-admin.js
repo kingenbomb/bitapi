@@ -4515,9 +4515,8 @@
       <n-spin v-else size="small"/>`
   };
 
-  const pluginKinds = {provider:"供应商",page:"页面插件",middleware:"中间件",tools:"工具插件",agent:"智能体",unknown:"npm 包"};
-  const unsupported = row => row.blocked || (!row.page_supported && row.kind && !["provider","unknown"].includes(row.kind)
-    ? "暂未适配此"+pluginKinds[row.kind]+"。" : "");
+  const pluginKinds = {provider:"供应商",page:"页面插件",middleware:"中间件",tools:"工具插件",agent:"智能体",github:"GitHub 仓库",unknown:"npm 包"};
+  const unsupported = row => row.blocked || "";
   // 查询和核对版本共用同一解析，URL 只用于提取包名，绝不传给服务端抓取。
   function parseNpmInput(input) {
     let value = (input || "").trim();
@@ -4590,7 +4589,7 @@
     <span v-if="eta">约剩 {{eta}} 秒</span>
   </div>
   <div class="transfer-line" v-if="data.source">
-    <span>{{data.fallback?'镜像不可用，已切换至 npm 官方源':data.source==='npmmirror'?'国内镜像 · npmmirror':'npm 官方源'}}</span>
+    <span>{{data.fallback?'镜像不可用，已切换至 npm 官方源':data.source==='github'?'GitHub':data.source==='community'?'社区发布仓库':data.source==='npmmirror'?'国内镜像 · npmmirror':'npm 官方源'}}</span>
     <span v-if="data.retries">已重试 {{data.retries}} 次</span>
     <span v-if="data.stage==='download' && percent!=null">已用 {{data.elapsed}} 秒</span>
   </div>
@@ -4615,15 +4614,33 @@
       const checking=ref(""), saving=ref(false), failure=ref("");
       const installed=computed(()=>new Map(props.providers.filter(p=>p.package&&p.installed).map(p=>[p.package,p])));
       const input=computed(()=>parseNpmInput(q.value));
+      const githubLink=computed(()=>/^(?:https:\/\/(?:www\.)?github\.com\/|github:|github\.com\/|[\w-]+\/[\w.-]+\/?$)/i.test((q.value||"").trim()));
+      const kind=ref("all"), source=ref("catalog"), status=ref("all"), hits=ref([]);
+      const urls=ref([]), draft=ref(""), editing=ref(false), updating=ref(false);
+      const sources=[["catalog","全部目录"],["custom","自定义"],["npm","npm"],["github","GitHub"]];
+      const remote=computed(()=>["npm","github"].includes(source.value));
       const match=computed(()=>{
+        if(remote.value) return hits.value;
         const term=(input.value?.package || q.value?.trim() || "").toLowerCase();
-        if(!term) return [...extensions.value.filter(row=>row.page_supported),...entries.value];
+        const visible=r=>source.value!=="custom" || r.source==="custom";
+        if(!term) return [...entries.value,...extensions.value].filter(visible);
         return [...entries.value,...extensions.value].filter(row=>
-          (!input.value?.version || !row.version || row.version===input.value.version) &&
+          visible(row) && (!input.value?.version || !row.version || row.version===input.value.version) &&
           [row.package,row.name,row.summary,...row.providers].join(" ").toLowerCase().includes(term));
       });
       const pending=ref(false), found=ref(null), lookupError=ref("");
-      const filtered=computed(()=>found.value ? [found.value,...match.value.filter(r=>r.package!==found.value.package)] : match.value);
+      const matches=computed(()=>{
+        const list=found.value ? [found.value,...match.value.filter(r=>r.package!==found.value.package)] : match.value;
+        return list.filter(r=>status.value==="all" || (status.value==="installed" ? installed.value.has(r.package) :
+          status.value==="check" ? !installed.value.has(r.package)&&!unsupported(r) : !!unsupported(r)));
+      });
+      const types=computed(()=>[["all","全部"],...Object.entries(pluginKinds)].map(([key,label])=>({
+        key,label,n:matches.value.filter(r=>key==="all"||r.kind===key).length
+      })).filter(t=>t.key==="all"||t.n||kind.value===t.key));
+      const filtered=computed(()=>matches.value.filter(r=>kind.value==="all"||r.kind===kind.value));
+      watch([kind,status],()=>{page.value=1;});
+      const inventory=[{label:"全部状态",value:"all"},{label:"可核对安装",value:"check"},
+        {label:"已安装",value:"installed"},{label:"仅供查看",value:"blocked"}];
       const rows=computed(()=>filtered.value.slice((page.value-1)*10,page.value*10));
       let sequence=0, timer;
       function resetLookup() {
@@ -4635,7 +4652,34 @@
         found.value=null;
         page.value=1;
       }
+      const more=ref(false);
+      let batch=0;
+      async function discover(append=false) {
+        if(pending.value)return;
+        if(!append){resetLookup();more.value=false;batch=0;}
+        const next=batch+1;
+        const text=(q.value||"").trim();
+        if(!text&&source.value==="npm") return;
+        const current=sequence;
+        pending.value=true;
+        try {
+          const data=await api("GET","/admin/plugins/magpie/search"+qs({source:source.value,q:text,page:next}),undefined,{timeout:40000});
+          if(current!==sequence) return;
+          if(!append)hits.value=data.items;
+          else hits.value=[...new Map([...hits.value,...data.items].map(r=>[r.package,r])).values()];
+          if(!data.error||data.items.length){more.value=!!data.more;batch=next;}
+          lookupError.value=data.error;
+        } catch(e) { if(current===sequence) lookupError.value=e.message; }
+        finally { if(current===sequence) pending.value=false; }
+      }
+      function saveSources(){
+        updating.value=true;
+        api("POST","/admin/plugins/magpie/sources",{urls:draft.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean)})
+          .then(async data=>{urls.value=data.sources;editing.value=false;await refresh();source.value="custom";q.value="";})
+          .catch(e=>msg.error(e.message)).finally(()=>{updating.value=false;});
+      }
       async function lookup() {
+        if(remote.value) return discover();
         const request=input.value;
         if(!request || (pending.value && !timer)) return;
         resetLookup();
@@ -4655,8 +4699,19 @@
         } catch(e) { if(current===sequence) lookupError.value=e.message; }
         finally { if(current===sequence) pending.value=false; }
       }
-      watch(q,()=>{
-        resetLookup();
+      watch([q,source],([,next],[,prior])=>{
+        resetLookup();hits.value=[];more.value=false;batch=0;
+        if(next===prior && githubLink.value && next!=="github"){
+          source.value="github";
+          return;
+        }
+        if(next!==prior || githubLink.value) {kind.value="all";status.value="all";}
+        if(remote.value) {
+          if(next==="github" && githubLink.value) timer=setTimeout(()=>discover(),300);
+          else if(next!==prior && (next==="github" || q.value?.trim())) discover();
+          return;
+        }
+        if(source.value==="custom") return;
         const request=input.value;
         if(request && (request.version || /^https:\/\//i.test(q.value.trim()) ||
           /^(?:@magpie-community\/|magpie-)/.test(request.package))) {
@@ -4670,7 +4725,7 @@
         loading.value=true;
         try {
           const data=await api("GET","/admin/plugins/magpie"+(force?"?refresh=true":""));
-          entries.value=data.entries; extensions.value=data.extensions || [];
+          entries.value=data.entries; extensions.value=data.extensions || []; urls.value=data.sources||[];
           problem.value=data.error; runtime.value=data.runtime_error; bun.value=data.bun;
           page.value=1;
         } catch(e) { problem.value=e.message; }
@@ -4678,120 +4733,470 @@
       };
       const review=async (selected)=>{
         if (checking.value||saving.value||!selected||unsupported(selected)) return;
-        const {package:name,version}=selected;
+        const {package:name,version,revision}=selected;
         checking.value=name; failure.value="";
-        preview.value={package:name,name:selected.name,version,providers:selected.providers,remote:selected.remote,icon:selected.icon};
+        preview.value={...selected,integrity:null};
         try {
-          const info=await api("POST","/admin/plugins/magpie/preview",{package:name,version});
+          const info=await api("POST","/admin/plugins/magpie/preview",{package:name,version,revision});
           preview.value={...preview.value,...info,stage:"resolve"};
         } catch(e) { failure.value=e.message; }
         finally { checking.value=""; }
       };
-      const install=async ()=>{
+      const install=async (connect=false)=>{
         if (saving.value || !preview.value?.integrity) return;
         saving.value=true; failure.value="";
-        const {package:name,version,integrity,previous}=preview.value;
+        const {package:name,version,integrity,previous,revision}=preview.value;
         try {
-          const result=await api("POST","/admin/plugins/magpie/install",{package:name,version,integrity,previous,trusted:true,mirror:mirror.value});
-          msg.success(result.page?"已安装模型指纹检测，启用后可打开页面":"已安装 "+result.providers.length+" 个供应商，启用后可新建渠道");
+          const result=await api("POST","/admin/plugins/magpie/install",{package:name,version,integrity,previous,revision,trusted:true,mirror:!revision&&mirror.value});
+          if(result.extension?.pending) msg.warning("已安装，授权或协议待适配");
+          else msg.success(result.extension?"已安装"+pluginKinds[result.extension.kind]:result.page?"已安装模型指纹检测，启用后可打开页面":"已安装，可直接连接账号");
           preview.value=null;
-          emit("installed",result.page?[result.page]:result.providers);
+          emit("installed",result.extension?[result.extension]:result.page?[result.page]:result.providers,connect);
         } catch(e) { failure.value=e.message; }
         finally {saving.value=false;}
       };
       Vue.onMounted(()=>{
         refresh();
-        if (props.initial) {
+        if (props.initial?.startsWith("github:")) {
+          const [name,pin]=props.initial.split("@");
+          const item=installed.value.get(name);
+          q.value=item?.repository||name;
+          source.value="github";
+          review({package:name,name:item?.name,repository:item?.repository,
+            version:pin,revision:pin?item?.revision:undefined});
+        }
+        else if (props.initial) {
           const target=parseNpmInput(props.initial);
           if (target) review({...installed.value.get(target.package),...target});
         }
+        else if (githubLink.value) source.value="github";
         else if (props.search && input.value) lookup();
       });
       return {entries,q,filtered,rows,page,installed,refresh,loading,problem,runtime,bun,
-        input,lookup,pending,lookupError,pluginKinds,unsupported,
+        source,sources,types,kind,status,inventory,remote,editing,draft,urls,saveSources,updating,more,discover,
+        input,lookup,pending,lookupError,pluginKinds,unsupported,githubLink,
         preview,review,checking,saving,install,failure,mirror,setMirror};
     },
     template:`
 <section class="magpie-market">
   <div class="magpie-top">
-    <div><b>插件目录</b><p>搜索供应商及扩展，或粘贴 npm 链接核对指定版本。</p></div>
-    <n-button secondary :loading="loading" @click="refresh(true)">刷新目录</n-button>
+    <b>插件目录</b>
+    <div class="market-actions"><n-button size="small" @click="draft=urls.join(String.fromCharCode(10));editing=true">管理来源</n-button>
+      <n-button size="small" secondary :loading="loading" @click="refresh(true)">刷新目录</n-button></div>
+  </div>
+  <div class="market-sources" aria-label="插件来源">
+    <button v-for="s in sources" :key="s[0]" :aria-pressed="source===s[0]" @click="source=s[0]">{{s[1]}}</button>
   </div>
   <form class="magpie-search" @submit.prevent="lookup">
-    <n-input v-model:value="q" clearable placeholder="搜索插件、包名或 npm 详情页链接" :input-props="{'aria-label':'搜索插件'}">
+    <n-input v-model:value="q" clearable :placeholder="remote?(source==='npm'?'输入关键词，搜索 npm 插件':'粘贴 GitHub 仓库链接、作者/仓库，或搜索关键词'):'搜索插件，或粘贴 GitHub / npm 链接'" :input-props="{'aria-label':'搜索插件'}">
       <template #prefix><Ic name="search" :size="16"/></template>
     </n-input>
-    <n-button attr-type="submit" type="primary" secondary :disabled="!input" :loading="pending">查询 npm</n-button>
+    <n-select style="width:145px;flex:none" v-model:value="status" :options="inventory" aria-label="安装状态"/>
+    <n-button attr-type="submit" type="primary" :disabled="remote?(source==='npm'&&!q?.trim()):!input" :loading="pending">{{source==='github'&&githubLink?'读取仓库':remote?'搜索':'查询 npm'}}</n-button>
   </form>
-  <small>支持 API Key 对话供应商和模型指纹检测。查询不会安装插件。</small>
+  <div class="market-types" aria-label="插件分类">
+    <button v-for="t in types" :key="t.key" :aria-pressed="kind===t.key" @click="kind=t.key">{{t.label}} <span>{{t.n}}</span></button>
+  </div>
+  <n-modal v-model:show="editing" preset="card" title="管理目录来源" style="width:min(92vw,540px)">
+    <p>内置目录始终保留。每行填写一个受信任的 GitHub Raw JSON 地址，最多 4 个。新增目录中的包可由管理员确认安装。</p>
+    <n-input type="textarea" v-model:value="draft" :rows="5" placeholder="https://raw.githubusercontent.com/owner/repo/main/registry.json"/>
+    <template #footer><n-space justify="end"><n-button @click="editing=false">取消</n-button>
+      <n-button type="primary" :loading="updating" @click="saveSources">保存来源</n-button></n-space></template>
+  </n-modal>
   <n-alert v-if="runtime" type="warning" :bordered="false">{{runtime}}</n-alert>
-  <n-alert v-if="problem" type="warning" :bordered="false">{{problem}}。{{entries.length?'当前显示已有目录。':'仍可通过完整包名查询 npm。'}}</n-alert>
-  <n-alert v-if="lookupError && input" type="warning" :bordered="false" role="alert">
+  <n-alert v-if="problem&&!remote" type="warning" :bordered="false">{{problem}}。{{entries.length?'当前显示已有目录。':'仍可通过完整包名查询 npm。'}}</n-alert>
+  <n-alert v-if="lookupError" type="warning" :bordered="false" role="alert">
     {{lookupError}}
-    <a class="console-text-link" :href="'https://www.npmjs.com/package/'+input.package+(input.version?'/v/'+input.version:'')" target="_blank" rel="noopener noreferrer">在 npm 核对 ↗</a>
+    <a v-if="input&&!remote" class="console-text-link" :href="'https://www.npmjs.com/package/'+input.package+(input.version?'/v/'+input.version:'')" target="_blank" rel="noopener noreferrer">在 npm 核对 ↗</a>
   </n-alert>
-  <div v-if="!rows.length && (pending||loading)" class="magpie-empty" role="status"><n-spin size="small"/> {{pending?'正在查询 npm':'正在读取插件目录'}}</div>
-  <div v-else-if="!rows.length && !lookupError" class="magpie-empty">{{q?'目录里暂无匹配项。可输入完整包名或 npm 链接查询。':'暂时没有可显示的插件。'}}</div>
+  <div v-if="!rows.length && (pending||(loading&&!remote))" class="magpie-empty" role="status"><n-spin size="small"/> {{pending?'正在查询插件':'正在读取插件目录'}}</div>
+  <div v-else-if="!rows.length && !lookupError" class="magpie-empty">{{source==='custom'&&!urls.length?'可在「管理来源」中添加插件目录':source==='github'?'粘贴公开仓库链接，或输入关键词搜索。':remote?'输入关键词并点击搜索，或切换来源。':'没有匹配的插件，请调整筛选。'}}</div>
   <template v-else-if="rows.length">
     <div class="magpie-meta"><span role="status">{{q?'找到 '+filtered.length+' 个插件':'共 '+filtered.length+' 个插件'}}</span><span v-if="!runtime">Node.js 24 已就绪 · {{bun?'可安装运行依赖':'仅支持无依赖包'}}</span></div>
     <article class="magpie-row" v-for="row in rows" :key="row.package">
       <PluginLogo :item="row"/>
       <div class="magpie-copy">
         <div class="magpie-title"><b>{{row.name}}</b>
-          <n-tag size="small" :bordered="false" v-if="row.kind && row.kind!=='provider'">{{pluginKinds[row.kind]}}</n-tag>
+          <n-tag size="small" :bordered="false" v-if="row.kind">{{pluginKinds[row.kind]}}</n-tag>
           <code v-if="row.version">v{{row.version}}</code>
         </div>
-        <code>{{row.package}}</code>
+        <div v-if="row.repository">
+          <a class="console-text-link" :href="row.repository" target="_blank" rel="noopener noreferrer">{{row.repository.replace('https://github.com/','')}} ↗</a>
+          <code v-if="row.revision"> · {{row.revision.slice(0,8)}}</code>
+        </div>
+        <code v-else>{{row.package}}</code><small v-if="row.source==='custom'">自定义源</small>
         <p v-if="row.summary || row.providers.length">{{row.summary || row.providers.join('、')}}</p>
         <p class="magpie-blocked" v-if="unsupported(row)">{{unsupported(row)}}</p>
       </div>
       <n-button v-if="installed.has(row.package)" size="small" secondary @click="$emit('manage',installed.get(row.package))">管理 v{{installed.get(row.package).version}}</n-button>
+      <n-button v-else-if="row.repository" size="small" type="primary" :disabled="!!runtime||!!checking" :loading="checking===row.package" @click="review(row)">下载并安装</n-button>
       <n-button v-else-if="unsupported(row)" size="small" tag="a" :href="'https://www.npmjs.com/package/'+row.package+(row.version?'/v/'+row.version:'')" target="_blank" rel="noopener noreferrer">查看 npm ↗</n-button>
       <n-button v-else size="small" :disabled="!!runtime||!!checking||!!(input?.version && !row.version)" :loading="checking===row.package" @click="review(row)">查看并安装</n-button>
     </article>
     <n-pagination v-if="filtered.length>10" v-model:page="page" :item-count="filtered.length" :page-size="10" :page-slot="5"/>
   </template>
+  <div v-if="remote&&more" style="text-align:center;margin-top:12px"><n-button :loading="pending" @click="discover(true)">加载更多结果</n-button></div>
 </section>
-<n-modal :show="!!preview" preset="card" :title="saving?'正在安装插件':'安装插件'" style="width:min(500px,94vw)"
+<n-modal :show="!!preview" preset="card" :title="saving?'正在安装插件':preview?.repository?'从 GitHub 安装':'安装插件'" style="width:min(500px,94vw)"
   :closable="!checking&&!saving" :close-on-esc="!checking&&!saving" :mask-closable="false" @update:show="v=>{if(!v)preview=null}">
   <div v-if="preview" class="magpie-review">
     <div class="plugin-name"><PluginLogo :item="preview"/>
       <div><b>{{preview.name||preview.package}}</b>
-        <small><template v-if="preview.name&&preview.name!==preview.package">{{preview.package}} · </template><template v-if="preview.version">v{{preview.version}}</template></small>
+        <small><template v-if="!preview.repository&&preview.name&&preview.name!==preview.package">{{preview.package}} · </template><template v-if="preview.version">v{{preview.version}}</template></small>
       </div>
     </div>
-    <span v-if="checking">正在核对 npm 发布信息…</span>
+    <span v-if="checking">正在核对发布信息…</span>
     <InstallProgress v-else-if="saving" :initial="preview"/>
     <template v-else-if="preview.integrity">
-      <div class="transfer-setting">
+      <div v-if="preview.repository" class="github-release">
+        <b>{{pluginKinds[preview.kind]}} · {{preview.npm_name}}</b>
+        <a class="console-text-link" :href="preview.repository+'/commit/'+preview.revision" target="_blank" rel="noopener noreferrer">{{preview.repository.replace('https://github.com/','')}} · {{preview.revision.slice(0,8)}} ↗</a>
+      </div>
+      <div v-else>{{pluginKinds[preview.kind]}} · {{preview.source==='community'?'社区发布仓库':'npm 官方源'}}</div>
+      <div v-if="preview.source==='npm'" class="transfer-setting">
         <label for="install-mirror">国内下载镜像</label>
         <n-switch :value="mirror" @update:value="setMirror" aria-label="国内下载镜像" id="install-mirror"/>
       </div>
-      <small v-if="mirror">优先使用 npmmirror，缺包或连接失败时自动切换至 npm 官方源。</small>
+      <small v-if="mirror&&preview.source==='npm'">优先使用 npmmirror，缺包或连接失败时自动切换至 npm 官方源。</small>
       <details v-if="preview.dependencies.length"><summary>{{preview.dependencies.length}} 个运行依赖</summary><code>{{preview.dependencies.join('、')}}</code></details>
-      <n-alert :bordered="false" type="warning" v-if="preview.kind==='page'">启用后插件可联网，单独保存检测记录与手动添加的密钥。检测可能产生上游费用。</n-alert>
+      <n-alert :bordered="false" type="warning" v-if="preview.extension">
+        {{preview.kind==='page'?'页面在隔离窗口中运行。':'安装检查及运行会执行第三方代码，仅安装可信来源。工具可能联网。'}}
+        <div v-if="preview.permissions?.length">声明权限 · {{preview.permissions.join('、')}}</div>
+      </n-alert>
+      <n-alert :bordered="false" type="warning" v-else-if="preview.kind==='page'">启用后插件可联网，单独保存检测记录与手动添加的密钥。检测可能产生上游费用。</n-alert>
       <n-alert :bordered="false" type="warning" v-else>兼容检查会运行第三方代码。插件可联网，使用时可读取渠道密钥和请求内容。</n-alert>
-      <small>仅安装你信任的插件。安装后默认停用。</small>
+      <small v-if="preview.kind==='provider'">支持 API Key、网页授权和设备码。连接时插件可访问该账号的凭据，OAuth 插件可写入独立缓存。</small>
+      <small v-if="preview.kind==='provider'&&!preview.previous">仅安装会保持停用。安装并连接会启用单个兼容供应商，新渠道仅供管理员试用。</small>
+      <small v-else>仅安装你信任的插件。安装后默认停用。</small>
     </template>
     <n-alert v-if="failure" type="error" :bordered="false" role="alert">{{failure}}</n-alert>
   </div>
   <template #footer v-if="!saving"><n-space justify="end">
     <n-button :disabled="!!checking" @click="preview=null">取消</n-button>
-    <n-button v-if="preview?.integrity" type="primary" @click="install">{{failure?'重试安装':'确认安装'}}</n-button>
+    <template v-if="preview?.integrity&&preview.kind==='provider'&&!preview.previous">
+      <n-button @click="install()">仅安装</n-button>
+      <n-button type="primary" @click="install(true)">安装并连接</n-button>
+    </template>
+    <n-button v-else-if="preview?.integrity" type="primary" @click="install()">{{failure?'重试安装':preview.repository?'确认下载并安装':'确认安装'}}</n-button>
     <n-button v-else-if="failure" type="primary" @click="review(preview)">重新获取版本</n-button>
   </n-space></template>
 </n-modal>`
   };
 
+  const ExtensionPanel = {
+    props:["item"], emits:["updated","repair"],
+    setup(props,{emit}){
+      const item=props.item, details=item.details;
+      const options=ref(JSON.stringify(item.options || {},null,2)), gateway=ref(item.gateway);
+      const tools=(details.tools||[]).map(t=>({label:t.name,value:t.name}));
+      const hooks=(details.hooks||[]).map(v=>({label:v,value:v}));
+      const operation=ref(tools[0]?.value || hooks[0]?.value);
+      const spec=computed(()=>details.tools?.find(t=>t.name===operation.value));
+      const url=ref(location.origin), model=ref(""), text=ref("{}"), output=ref(""), busy=ref(""), error=ref("");
+      const frame=ref(null), doc=ref(""), visible=ref(false);
+      const pretty=v=>JSON.stringify(v,null,2);
+      function example(){
+        if(spec.value){
+          const s=spec.value.schema;
+          text.value=pretty(Object.fromEntries(Object.entries(s.properties||{}).filter(([name])=>!s.required||s.required.includes(name))
+            .map(([name,f])=>[name,f.default??f.examples?.[0]??({number:0,integer:0,object:{},boolean:false,array:[]}[f.type]??"")])));
+        } else if(item.kind==="middleware") text.value=pretty({model:"fast",messages:[{role:"user",content:"你好"}]});
+      }
+      watch(operation,example,{immediate:true});
+      const parse=value=>{
+        const result=JSON.parse(value);
+        if(!result||typeof result!=="object"||Array.isArray(result)) throw Error("请填写 JSON 对象");
+        return result;
+      };
+      async function send(action,settings){
+        if(busy.value)return;
+        busy.value=action;error.value="";
+        try{
+          let data={};
+          if(action==="options") data=settings || parse(options.value);
+          if(action==="run"){
+            output.value="";
+            if(item.kind==="tools") data={name:operation.value,arguments:parse(text.value)};
+            if(item.kind==="agent") data={url:url.value,model:model.value};
+            if(item.kind==="middleware") data={hook:operation.value,body:parse(text.value)};
+            if(item.kind==="page") data={dark:P.dark.value};
+          }
+          const res=await api("POST","/admin/plugins/magpie/extension",
+            {package:item.package,integrity:item.integrity,action,data,gateway:action==="options"&&gateway.value},{timeout:34000});
+          if(action==="run"){
+            if(item.kind==="page"){doc.value=res.result.document;visible.value=true;}
+            else output.value=pretty(res.result);
+          }else{
+            if(res.extension){
+              gateway.value=res.extension.gateway;
+              options.value=pretty(res.extension.options);
+            }
+            emit("updated",res.extension,item.package);
+            if(!settings) msg.success({enable:"已启用",disable:"已停用",uninstall:"已卸载",options:"已保存"}[action]);
+          }
+        }catch(e){error.value=e.message;return false;}
+        finally{busy.value="";}
+      }
+      function confirm(action){
+        if(action==="uninstall" || (action==="options" && gateway.value)){
+          const remove=action==="uninstall";
+          dlg.warning({title:remove?"卸载 "+item.name:"接入对话网关",
+            content:remove?"该扩展及其本地设置将从已安装列表移除。":"启用后会向此中间件发送全站 Chat Completions 的内容。它可以修改请求、响应及模型选择。请确认信任当前版本。",
+            positiveText:remove?"确认卸载":"确认接入",negativeText:"取消",onPositiveClick:()=>send(action)});
+        }else send(action);
+      }
+      function onOptions(e){
+        if(!visible.value || !frame.value || e.source!==frame.value.contentWindow || e.origin!=="null"
+            || e.data?.type!=="bit-api.page-options" || !e.data.options || typeof e.data.options!=="object"
+            || Array.isArray(e.data.options) || JSON.stringify(e.data.options).length>65536) return;
+        send("options",e.data.options);
+      }
+      Vue.onMounted(()=>window.addEventListener("message",onOptions));
+      Vue.onUnmounted(()=>window.removeEventListener("message",onOptions));
+      return {tools,hooks,operation,spec,url,model,text,output,busy,error,options,gateway,confirm,pretty,
+        frame,visible,doc,kind:pluginKinds[item.kind]};
+    },
+    template:`
+<div class="extension-panel">
+  <small>{{kind}} · v{{item.version}}</small>
+  <n-alert v-if="error||item.missing" type="error">{{error||"文件缺失，请重新安装"}}</n-alert>
+  <div class="provider-actions">
+    <n-button v-if="!item.pending&&!item.enabled&&!item.missing" type="primary" :loading="busy==='enable'" :disabled="!!busy" @click="confirm('enable')">启用插件</n-button>
+    <n-button v-if="item.enabled" :disabled="!!busy" @click="confirm('disable')">停用</n-button>
+    <n-button v-else :disabled="!!busy" type="error" secondary @click="confirm('uninstall')">卸载</n-button>
+    <n-button v-if="!item.enabled&&!item.pending" text :disabled="!!busy" @click="$emit('repair',item.package+'@'+item.version)">重新安装</n-button>
+    <n-button v-if="item.revision&&!item.enabled&&!item.pending" text :disabled="!!busy" @click="$emit('repair',item.package)">检查版本</n-button>
+  </div>
+  <n-alert v-if="item.pending" type="warning" :bordered="false">尚未连接。重新识别会运行已安装的插件，检查可用的登录方式和协议。</n-alert>
+  <details v-else class="ext-options" :open="item.kind==='middleware'">
+    <summary>插件配置</summary>
+    <n-input type="textarea" aria-label="插件配置" :rows="5" v-model:value="options"/>
+    <div v-if="item.kind==='middleware'&&item.details.hooks.includes('onRequest')" class="ext-switch">
+      <span>接入 /v1/chat/completions</span><n-switch v-model:value="gateway" aria-label="接入对话网关"/>
+    </div>
+    <div class="provider-actions">
+      <n-button size="small" :disabled="!!busy" @click="confirm('options')">保存配置</n-button>
+      <n-button v-if="Object.keys(item.example||{}).length" size="small" text @click="options=pretty(item.example)">填入示例</n-button>
+    </div>
+  </details>
+  <template v-if="item.enabled&&!item.missing">
+    <template v-if="item.kind==='tools'||item.kind==='middleware'">
+      <b>{{item.kind==='tools'?'选择工具':'试运行钩子'}}</b>
+      <n-select v-model:value="operation" :options="tools.length?tools:hooks" aria-label="选择入口"/>
+      <small v-if="spec">{{spec.description}}</small>
+      <details v-if="spec"><summary>参数格式</summary><pre>{{pretty(spec.schema)}}</pre></details>
+      <n-input v-model:value="text" type="textarea" :rows="6" aria-label="运行参数"/>
+    </template>
+    <template v-if="item.kind==='agent'">
+      <b>{{item.details.agent.name||item.details.agent.id}} 接入配置</b>
+      <n-input v-model:value="url" placeholder="网关地址"/>
+      <n-input v-model:value="model" placeholder="模型 ID"/>
+      <small>使用密钥占位符，生成结果供客户端配置。不会改写服务器文件。</small>
+    </template>
+    <n-button type="primary" :disabled="!!busy" :loading="busy==='run'" @click="confirm('run')">{{({tools:'调用工具',middleware:'试运行',page:'打开页面',agent:'生成配置'})[item.kind]}}</n-button>
+    <pre role="status" v-if="output">{{output}}</pre>
+  </template>
+  <n-modal v-model:show="visible" :title="item.name" preset="card" style="width:95vw" :mask-closable="false">
+    <iframe v-if="visible" ref="frame" sandbox="allow-scripts" referrerpolicy="no-referrer" :title="item.name" :srcdoc="doc" style="width:100%;height:78dvh;border:0"></iframe>
+  </n-modal>
+</div>`
+  };
+
+  const ProviderConnection = {
+    props:["item","quick"], emits:["updated","started"],
+    setup(props,{emit}){
+      const item=computed(()=>props.item), methodId=ref(item.value.methods[0].id);
+      const method=computed(()=>item.value.methods.find(m=>m.id===methodId.value));
+      const options=computed(()=>item.value.methods.map(m=>({value:m.id,label:m.label})));
+      const direct=computed(()=>method.value.type==="api" && method.value.direct!==false);
+      const fields=computed(()=>method.value.fields.filter(f=>!f.when ||
+        ((f.when.op==="eq")===(inputs.value[f.when.key]===f.when.value))));
+      const customBase=computed(()=>!method.value.fields.some(f=>f.key==="baseURL") &&
+        (!item.value.base_url || item.value.custom_url && direct.value));
+      const inputs=ref({}), key=ref(""), code=ref(""), manual=ref("");
+      const reconnect=ref(""), waiting=ref(null), busy=ref(false), error=ref("");
+      const channel=ref(""), model=ref(""), reply=ref(""), testing=ref(false);
+      const available=computed(()=>item.value.channels.filter(c=>c.connection));
+      const current=computed(()=>available.value.find(c=>c.name===channel.value));
+      const choices=computed(()=>available.value.map(c=>({label:c.name,value:c.name})));
+      const models=computed(()=>(current.value?.model_ids||[]).map(m=>({value:m,label:m})));
+      const editing=ref(!available.value.length);
+      const status=ref(0);
+      const dest="/admin/plugins/magpie/connect";
+      let pollTimer, clock, generation=0;
+      Vue.onMounted(async()=>{
+        if(!props.quick)return;
+        emit("started");
+        if(!direct.value && !fields.value.length && !customBase.value && options.value.length===1){
+          await submit();
+        } else {
+          busy.value=true;
+          try{
+            emit("updated",await api("POST","/admin/plugins/providers/"+encodeURIComponent(item.value.id),{action:"enable"}));
+          }catch(e){error.value=e.message;}finally{busy.value=false;}
+        }
+      });
+      function resetFields(){
+        key.value=""; code.value=""; manual.value="";
+        inputs.value=Object.fromEntries(method.value.fields.filter(f=>f.type==="select")
+          .map(f=>[f.key,f.options[0]?.value]));
+        if (customBase.value || method.value.fields.some(f=>f.key==="baseURL")) inputs.value.baseURL=item.value.base_url;
+      }
+      watch(methodId,resetFields,{immediate:true});
+      watch(available,rows=>{
+        if (!rows.some(r=>r.name===channel.value)) channel.value=rows[0]?.name||"";
+      },{immediate:true});
+      watch(channel,()=>{model.value=models.value[0]?.value;reply.value="";},{immediate:true});
+      watch(model,()=>{reply.value="";});
+      const revoke=session=>api("POST",dest+"/finish",{session,cancel:true}).catch(()=>{});
+      function reset(){
+        generation++;
+        clearTimeout(pollTimer); clearInterval(clock);
+        if (waiting.value) revoke(waiting.value.session);
+        waiting.value=null; busy.value=false; resetFields();
+      }
+      function edit(name=""){
+        reset(); reconnect.value=name; error.value=""; reply.value=""; editing.value=true;
+      }
+      function cancel(){
+        reset(); reconnect.value=""; error.value=""; editing.value=!available.value.length;
+      }
+      Vue.onBeforeUnmount(reset);
+      watch(()=>item.value.enabled,enabled=>{if(!enabled)cancel();});
+      async function poll(g,session){
+        if(g!==generation || busy.value) return;
+        try {
+          const r=await fetch(BASE+"/api"+dest,{headers:{...P.authHeaders(),"X-Magpie-Login":session},
+            credentials:"same-origin",cache:"no-store"});
+          if(!r.ok) throw Error("登录已结束，请重新连接");
+          const body=await r.json();
+          if(g!==generation)return;
+          if(body.ready)return submit();
+          pollTimer=setTimeout(()=>poll(g,session),1700);
+        } catch(e) {if(g===generation){reset();error.value=e.message;}}
+      }
+      async function submit(){
+        if(busy.value)return;
+        const g=++generation;
+        busy.value=true; error.value=""; clearTimeout(pollTimer);clearInterval(clock);
+        try{
+          let p=item.value;
+          if(!p.enabled){
+            if(p.online)throw Error("请先确认是否恢复原有渠道");
+            p=await api("POST","/admin/plugins/providers/"+encodeURIComponent(p.id),{action:"enable"});
+            emit("updated",p);
+            if(g!==generation)return;
+          }
+          const prev=waiting.value;
+          const data=prev?
+            await api("POST",dest+"/finish",{session:prev.session,code:code.value.trim(),models:manual.value.split(/[\s,，]+/).filter(Boolean)}):
+            await api("POST",dest,{provider:p.id,integrity:p.integrity,method:methodId.value,
+              key:key.value.trim(),inputs:inputs.value,channel:reconnect.value});
+          if(g!==generation){if(data.session)revoke(data.session);return;}
+          resetFields();
+          if(data.mode==="connected"){
+            waiting.value=null; reconnect.value=""; editing.value=false;
+            emit("updated",data.provider);
+            channel.value=data.channel;model.value=data.models[0];reply.value="";
+            msg.success("已连接，已同步 "+data.models.length+" 个模型");
+            return;
+          }
+          waiting.value={...data,host:data.url?new URL(data.url).host:""};
+          const deadline=Date.now()+1000*data.remaining;
+          status.value=data.remaining;
+          clock=setInterval(()=>{
+            status.value=Math.max(0,Math.ceil((deadline-Date.now())/1000));
+            if(!status.value){reset();error.value="登录已过期，请重新连接";}
+          },1000);
+          if(data.mode==="auto")pollTimer=setTimeout(()=>poll(g,data.session),1200);
+        }catch(e){
+          if(g===generation) {reset();error.value=e.message;}
+        }finally{if(g===generation)busy.value=false;}
+      }
+      async function trial(){
+        if(testing.value || !channel.value || !model.value)return;
+        testing.value=true;reply.value="";error.value="";
+        try{
+          const result=await api("POST","/admin/channels/"+encodeURIComponent(channel.value)+"/test",
+            {model:model.value,prompt:"请只回复 OK",stream:false});
+          if(!result.ok)throw Error(result.error||"未收到回复，请检查账号授权");
+          reply.value=result.elapsed_ms+" ms · "+(result.reply||"请求成功");
+        }catch(e){error.value=e.message;}finally{testing.value=false;}
+      }
+      return {method,methodId,options,fields,direct,customBase,inputs,key,code,manual,channel,choices,
+        current,available,model,models,reply,testing,trial,status,reconnect,editing,edit,waiting,busy,error,
+        submit,cancel,adminLink};
+    },
+    template:`
+<section class="plugin-connect">
+  <div class="provider-heading">
+    <h3>{{reconnect?'重新授权':editing?'连接账号':'连接与试用'}}</h3>
+    <n-button v-if="!editing" text type="primary" @click="edit()" :disabled="testing">添加账号</n-button>
+    <n-button v-else-if="waiting||available.length" text @click="cancel" :disabled="busy">取消</n-button>
+  </div>
+  <template v-if="editing">
+    <template v-if="!waiting">
+      <small v-if="reconnect">{{reconnect}} · 重新授权会更新此渠道的账号和模型。</small>
+      <n-select v-if="options.length>1" v-model:value="methodId" :options="options" :disabled="busy" aria-label="登录方式"/>
+      <label v-if="customBase">上游地址<n-input v-model:value="inputs.baseURL" placeholder="https://…" :disabled="busy"/></label>
+      <label v-for="f in fields" :key="f.key">{{f.label}}
+        <n-select v-if="f.type==='select'" :options="f.options" v-model:value="inputs[f.key]" :disabled="busy"/>
+        <n-input v-else v-model:value="inputs[f.key]" :type="f.type==='password'?'password':'text'" :placeholder="f.placeholder||'请输入'+f.label"
+          :disabled="busy" :input-props="{autocomplete:'off'}"/>
+      </label>
+      <label v-if="direct">API Key<n-input type="password" placeholder="输入上游 API Key" v-model:value="key" :disabled="busy" :input-props="{autocomplete:'off'}"/></label>
+      <small v-if="!reconnect">自动同步模型并创建下线渠道，仅供管理员测试。</small>
+      <n-button block type="primary" :loading="busy" @click="submit" :disabled="(direct&&!key.trim())||(customBase&&!inputs.baseURL?.trim())">
+        {{busy?'正在连接…':(item.enabled?'':'启用并')+(method.type==='oauth'?'登录授权':method.type==='none'?'同步模型':'连接账号')}}
+      </n-button>
+    </template>
+    <template v-else>
+      <div class="connect-wait" role="status"><b>{{waiting.mode==='models'?'补充模型':'等待授权'}}</b><small>{{status}} 秒后过期</small></div>
+      <template v-if="waiting.url">
+        <n-button tag="a" type="primary" secondary :href="waiting.url" target="_blank" rel="noopener noreferrer">打开供应商登录页 ↗</n-button>
+        <small>{{waiting.host}}</small>
+        <p v-if="waiting.instructions">{{waiting.instructions}}</p>
+      </template>
+      <small v-if="waiting.mode==='auto'">完成授权后将自动同步模型。</small>
+      <label v-else-if="waiting.mode==='models'">未发现模型，请填写可用模型名
+        <n-input type="textarea" v-model:value="manual" placeholder="每行一个模型" :rows="3"/>
+      </label>
+      <template v-else>
+        <small v-if="waiting.mode==='redirect'">登录后若本机页面无法打开，将地址栏里的完整回调地址粘贴到下方。请勿分享此地址。</small>
+        <n-input type="password" v-model:value="code" :input-props="{autocomplete:'off'}" :disabled="busy"
+          :placeholder="waiting.mode==='redirect'?'粘贴完整回调地址':'输入供应商返回的授权码'"/>
+      </template>
+      <n-button v-if="waiting.mode!=='auto'" type="primary" block :loading="busy"
+        :disabled="waiting.mode==='models'?!manual.trim():!code.trim()" @click="submit">完成连接</n-button>
+    </template>
+  </template>
+  <template v-else-if="current">
+    <n-select v-if="choices.length>1" v-model:value="channel" :options="choices" :disabled="testing" aria-label="试用渠道"/>
+    <div class="connect-wait"><a :href="adminLink('channels',{channel})" class="console-text-link">{{channel}} ↗</a>
+      <small>{{current.offline?'仅供测试':'已上线'}} · {{models.length}} 个模型</small>
+    </div>
+    <div class="connect-picker">
+      <n-select filterable v-model:value="model" :options="models" :disabled="testing" aria-label="试用模型"/>
+      <n-button type="primary" :disabled="!model||!item.active" :loading="testing" @click="trial">立即试用</n-button>
+    </div>
+    <small>发送一条测试消息，可能消耗上游额度。</small>
+    <div v-if="reply" class="connect-answer" role="status">{{reply}}</div>
+    <div><n-button text type="primary" :disabled="testing" v-if="current.offline" @click="edit(channel)">重新授权</n-button>
+      <small v-else>重新授权前请先将渠道下线。</small></div>
+  </template>
+  <n-alert v-if="error" type="error" :bordered="false" role="alert">{{error}}</n-alert>
+</section>`
+  };
+
   const PluginMarket = {
-    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket,PluginLogo,FingerprintPage,InstallProgress},
+    components:{Load,AdminIntro,Ic:P.Ic,MagpieMarket,PluginLogo,FingerprintPage,InstallProgress,ExtensionPanel,ProviderConnection},
     setup() {
       const catalog = {
         "shared-key":["共享 Key","key","共享资源","接收用户共享的 Key，为指定渠道设置余额奖励。"],
         alert_webhook:["Webhook 告警","bell","通知","将平台异常与消费告警发送到部署时配置的通知地址。"],
       };
       const shared = ref(null), deployed = ref([]), providers = ref([]);
-      const pages=ref([]), viewer=ref(false);
+      const pages=ref([]), extensions=ref([]), viewer=ref(false);
       const q = ref(""), scope = ref("all"), category = ref(null);
       const market=ref(false), initialPackage=ref(""), installation=ref(null);
       const selected = ref(""), show = ref(false), busy = ref(""), form = ref({});
@@ -4807,6 +5212,7 @@
       const sync = data => {
         providers.value = data.providers || [];
         pages.value = data.pages || [];
+        extensions.value = data.extensions || [];
         installation.value = data.installation || null;
         deployed.value = data.deployed.filter(p=>!["affiliate_fixed","affiliate_percent","affiliate_revshare"].includes(p.id));
         shared.value = data.shared;
@@ -4818,7 +5224,9 @@
         const linked = providers.value.find(p=>p.id===requested);
         if (linked) { requested=null; open(linked); }
       });
-      const items = computed(()=> (shared.value ? [...pages.value,...providers.value,shared.value,...deployed.value] : []).map(p=>{
+      const items = computed(()=> (shared.value ? [...extensions.value,...pages.value,...providers.value,shared.value,...deployed.value] : []).map(p=>{
+        if(p.extension) return {...p,category:p.pending?"反代插件":pluginKinds[p.kind],active:p.enabled&&!p.missing,
+          status:p.missing?"文件缺失":p.pending?"待适配":p.enabled?(p.gateway?"已接入网关":"已启用"):"已停用"};
         if (pages.value.includes(p)) {
           return {...p,page:true,category:"页面插件",active:p.enabled && p.running,
             status:p.missing?"文件缺失":!p.enabled?"已停用":p.running?"运行中":"启动失败"};
@@ -4837,25 +5245,43 @@
         return {...p, name,icon,category,summary,managed,active,status};
       }));
       const tabs = computed(()=>[
-        {key:"all",label:"发现",count:items.value.length},
+        {key:"all",label:"我的插件",count:items.value.length},
         {key:"installed",label:"已安装",count:items.value.filter(p=>p.installed).length},
         {key:"active",label:"运行中",count:items.value.filter(p=>p.active).length},
       ]);
       const categories = computed(()=>[...new Set(items.value.map(p=>p.category))].map(value=>({label:value,value})));
       const list = computed(()=>items.value.filter(p=>(scope.value==="all" || (scope.value==="installed" ? p.installed : p.active)) &&
         (!category.value || p.category===category.value) &&
-        [p.name,p.category,p.id,p.summary,p.package,p.remote].join(" ").toLowerCase().includes((q.value||"").trim().toLowerCase())));
+        [p.name,p.category,p.id,p.summary,p.package,p.remote,p.repository,p.npm_name].join(" ").toLowerCase().includes((q.value||"").trim().toLowerCase())));
       const clear = () => { scope.value="all"; category.value=null; q.value=""; };
       const current = computed(()=>items.value.find(p=>p.id===selected.value));
       const showMagpie = (name="")=>{
         show.value=false; initialPackage.value=name; market.value=true;
       };
       const manage = p=>{ market.value=false; open(p); };
-      const installed = rows=>{
-        if (rows[0].kind==="page") pages.value=rows;
+      const updateExtension=(item,name)=>{
+        extensions.value=[...(item?[item]:[]),...extensions.value.filter(e=>e.package!==name)];
+        if(!item) {show.value=false;selected.value="";}
+      };
+      const quick=ref("");
+      const installed = (rows,connect=false)=>{
+        if (rows[0].extension) updateExtension(rows[0],rows[0].package);
+        else if (rows[0].kind==="page") pages.value=rows;
         else providers.value=[...rows,...providers.value.filter(p=>p.package!==rows[0].package)];
+        quick.value=connect&&rows.length===1&&rows[0].methods?.length&&!rows[0].channels.length ? rows[0].id : "";
         clear(); scope.value="installed"; manage(rows[0]);
       };
+      const updateProvider = row=>{providers.value=providers.value.map(p=>p.id===row.id?row:p);};
+      async function recheck(item){
+        if(busy.value)return;
+        busy.value="recheck";
+        try {
+          const result=await api("POST","/admin/plugins/magpie/recheck",{package:item.package,integrity:item.integrity});
+          extensions.value=extensions.value.filter(e=>e.package!==item.package);
+          installed(result.providers);
+          msg.success("已识别登录方式，可直接连接");
+        } catch(e){msg.error(e.message);} finally {busy.value="";}
+      }
       function openPage() {
         show.value=false;
         viewer.value=true;
@@ -4985,18 +5411,18 @@
           onPositiveClick:()=>change(action,policy)});
       };
       return {...state,items,tabs,q,scope,category,categories,list,current,pane,show,busy,form,contributions,
-        historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,installation,providers,pages,viewer,pageAction,openPage,showMagpie,installed,manage,
-        channels,dirty,invalid,open,confirm,change,resetForm,absTime,providerAction,providerLink};
+        historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,installation,providers,pages,extensions,updateExtension,viewer,pageAction,openPage,showMagpie,installed,manage,
+        channels,dirty,invalid,open,confirm,change,resetForm,absTime,providerAction,providerLink,updateProvider,recheck,quick};
     },
     template:`
-<AdminIntro title="插件商城" note="管理反代插件、页面插件和共享 Key。">
+<AdminIntro title="插件商城" note="管理已安装插件与共享 Key。">
   <n-button v-if="market" secondary @click="market=false">返回我的插件</n-button>
   <template v-else>
     <n-button secondary :loading="loading" :disabled="!!busy" @click="reload">刷新状态</n-button>
     <n-button type="primary" :disabled="!!busy||loading||!!error||!!installation" @click="showMagpie()">安装插件</n-button>
   </template>
 </AdminIntro>
-<MagpieMarket v-if="market" :initial="initialPackage" :search="q" :providers="[...providers,...pages]" @installed="installed" @manage="manage"/>
+<MagpieMarket v-if="market" :initial="initialPackage" :search="q" :providers="[...providers,...pages,...extensions]" @installed="installed" @manage="manage"/>
 <Load v-else :loading="loading" :error="error" :on-retry="reload">
   <InstallProgress v-if="installation" :initial="installation" :resumed="true" @finish="installation=null; reload()"/>
   <div class="plugin-bar">
@@ -5011,7 +5437,7 @@
     </div>
   </div>
   <div class="plugin-grid" v-if="list.length">
-    <article v-for="p in list" :key="p.id" class="plugin-card" :class="{'is-managed':p.managed||p.provider||p.page}">
+    <article v-for="p in list" :key="p.id" class="plugin-card" :class="{'is-managed':p.managed||p.provider||p.page||p.extension}">
       <div class="plugin-name">
         <PluginLogo :item="p"/>
         <div><b>{{p.name}}</b><small>{{p.category}}</small></div>
@@ -5026,10 +5452,11 @@
         <template v-if="p.installed">每把 {{'$'+Number(p.policy.amount).toFixed(4)}} · {{p.policy.max_per_user?'每人最多 '+p.policy.max_per_user+' 把':'每人不限'}} </template>
         <template v-else>安装后先配置奖励，确认后再启用。</template>
       </div>
-      <div v-else class="admin-plugin-state"><code>{{p.id}}</code></div>
+      <div v-else class="admin-plugin-state"><code>{{p.package||p.id}}</code></div>
       <footer>
-        <span>{{p.provider||p.page?(p.package?'npm v':'内置 v')+(p.installed_version||p.version):p.managed?'内置插件':'部署时配置'}}</span>
-        <template v-if="p.page">
+        <span>{{p.provider||p.page||p.extension?(p.package?'v':'内置 v')+(p.installed_version||p.version):p.managed?'内置插件':'部署时配置'}}</span>
+        <n-button v-if="p.extension" size="small" type="primary" @click="open(p)">管理</n-button>
+        <template v-else-if="p.page">
           <n-button size="small" :disabled="!!busy" @click="open(p)">管理</n-button>
           <n-button v-if="p.active" size="small" type="primary" @click="openPage">打开页面</n-button>
           <n-button v-else size="small" type="primary" :loading="busy.startsWith(p.id+'/')" :disabled="!!busy"
@@ -5037,7 +5464,10 @@
         </template>
         <template v-else-if="p.provider">
           <n-button size="small" :disabled="!!busy" @click="open(p)">{{p.installed?'管理':'详情'}}</n-button>
-          <n-button v-if="p.active" size="small" type="primary" tag="a" :href="providerLink(p)">新建渠道</n-button>
+          <n-button v-if="p.methods?.length&&p.installed&&!p.missing&&!p.update_available" size="small" type="primary" @click="open(p)">
+            {{p.channels.some(c=>c.connection)?'连接与试用':'连接账号'}}
+          </n-button>
+          <n-button v-else-if="p.active" size="small" type="primary" tag="a" :href="providerLink(p)">新建渠道</n-button>
           <n-button v-else size="small" type="primary" :disabled="!!busy" :loading="busy.startsWith(p.id+'/')"
             @click="providerAction(p,p.missing?'install':p.update_available?'upgrade':p.installed?'enable':'install')">{{p.missing?'重装':p.update_available?'升级':p.installed?'启用':'安装'}}</n-button>
         </template>
@@ -5072,8 +5502,13 @@
         <div><b>{{current.name}}</b><small>{{current.package||current.id}}</small></div>
         <n-tag size="small" :bordered="false" :type="current.active?'success':'default'">{{current.status}}</n-tag>
       </div>
+      <a v-if="current.repository" class="console-text-link" :href="current.repository+'/commit/'+current.revision" target="_blank" rel="noopener noreferrer">GitHub · {{current.revision.slice(0,8)}} ↗</a>
       <p>{{current.summary}}</p>
-      <template v-if="current.page">
+      <template v-if="current.extension">
+        <n-button v-if="current.pending&&!current.missing" block type="primary" :loading="busy==='recheck'" @click="recheck(current)">重新识别登录方式</n-button>
+        <ExtensionPanel :key="current.id" :item="current" @updated="updateExtension" @repair="showMagpie"/>
+      </template>
+      <template v-else-if="current.page">
         <div class="provider-summary">
           <div><small>安装版本</small><b>v{{current.version}}</b></div>
           <div><small>页面服务</small><b>{{current.status}}</b></div>
@@ -5091,6 +5526,8 @@
       </template>
       <template v-else-if="current.provider">
         <n-alert v-if="current.missing" type="warning">本地插件文件缺失，请重新安装。</n-alert>
+        <ProviderConnection v-if="current.methods?.length&&current.installed&&!current.missing&&!current.update_available&&(current.enabled||!current.online)"
+          :item="current" :key="current.id" :quick="quick===current.id" @started="quick=''" @updated="updateProvider"/>
         <div class="provider-summary">
           <div><small>部署版本</small><b>v{{current.version}}</b></div>
           <div><small>插件进程</small><b>{{current.runtime.running?'运行中':current.runtime.active?'等待完成':current.active?'按需启动':'未启动'}}</b></div>
@@ -5100,12 +5537,11 @@
           <n-button v-if="!current.installed||current.missing" type="primary" :loading="!!busy" @click="providerAction(current,'install')">安装插件</n-button>
           <n-button v-else-if="current.update_available" type="primary" :loading="!!busy" @click="providerAction(current,'upgrade')">升级至 v{{current.version}}</n-button>
           <n-button v-else :type="current.active?'default':'primary'" :loading="!!busy" @click="providerAction(current,current.active?'disable':'enable')">{{current.active?'停用插件':'启用插件'}}</n-button>
-          <n-button v-if="current.active" type="primary" tag="a" :href="providerLink(current)">新建反代渠道</n-button>
-          <n-button v-else-if="current.package&&current.installed&&!current.missing" :disabled="!!busy" @click="showMagpie(current.package)">检查版本</n-button>
+          <n-button v-if="current.active&&(!current.methods||current.methods.some(m=>m.type==='api'&&m.direct!==false))" secondary tag="a" :href="providerLink(current)">手动新建渠道</n-button>
+          <n-button v-else-if="current.package&&current.installed&&!current.missing&&!current.active" :disabled="!!busy" @click="showMagpie(current.package)">检查版本</n-button>
         </div>
-        <p v-if="current.package">供应商 {{current.remote}} · 预置 {{current.models.length}} 个型号。仅导入该供应商的 API Key。</p>
-        <h3>关联渠道 · {{current.channels.length}}</h3>
-        <p v-if="!current.channels.length">{{current.active?'新建渠道后导入 Key，测试并配价，再将渠道上线。':'启用插件后可新建渠道。每个渠道独立配置上游地址、模型和 Key 池。'}}</p>
+        <h3 v-if="current.channels.length||!current.methods">关联渠道 · {{current.channels.length}}</h3>
+        <p v-if="!current.channels.length&&!current.methods">{{current.active?'新建渠道后导入 Key，测试并配价，再将渠道上线。':'启用插件后可新建渠道。'}}</p>
         <div class="provider-channel" v-for="row in current.channels" :key="row.name">
           <div><a :href="adminLink('channels',{channel:row.name})" class="console-text-link">{{row.name}} ↗</a>
             <small>{{row.models}} 个模型 · {{row.offline?'已下线':current.active?'已上线':'插件未启用'}}</small></div>

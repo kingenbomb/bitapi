@@ -70,8 +70,8 @@ def _plugin_entry(package, metadata):
             "icon": icon if isinstance(icon, str) and re.fullmatch("[a-z0-9-]{1,64}", icon) else ""}
 
 
-def _catalog():
-    plugins = _document(REGISTRY).get("plugins")
+def _catalog(url=REGISTRY):
+    plugins = _document(url).get("plugins")
     if not isinstance(plugins, list):
         raise PackageError("插件目录格式已改变")
     out = {}
@@ -89,7 +89,7 @@ def _catalog():
     return list(out.values())
 
 
-def catalog(refresh=False, *, include_extensions=False):
+def catalog(refresh=False, *, include_extensions=False, db=None):
     global _cache
     error = ""
     with _CATALOG_LOCK:
@@ -102,6 +102,12 @@ def catalog(refresh=False, *, include_extensions=False):
                 error = str(exc)
     result = {item["package"]: item for item in items
               if include_extensions or item["kind"] == "provider"}
+    from core.magpie_discovery import extra
+    additional, errors = extra(db, refresh)
+    for row in additional:
+        if include_extensions or row["kind"] == "provider":
+            result.setdefault(row["package"], row)
+    error = "，".join(e for e in [error, *errors] if e)
     # The community directory can omit standalone pages. Offer the reviewed version
     # by name even then. Preview and install still check npm independently.
     if include_extensions:
@@ -119,12 +125,12 @@ def _check_name(name):
         raise PackageError("请输入完整的 npm 包名，不能使用 URL 或文件路径")
 
 
-def _validate_name(name):
+def _validate_name(name, db=None):
     _check_name(name)
     if not name.startswith("@magpie-community/") and name not in config.env_list("MAGPIE_PACKAGES"):
-        entries, error = catalog()
+        entries, error = catalog(include_extensions=True, db=db)
         if not any(entry["package"] == name for entry in entries):
-            raise PackageError(error or "该包不在供应商目录或本站允许列表中")
+            raise PackageError(error or "该包不在插件目录或本站允许列表中")
 
 
 def _supported_page(info):
@@ -149,26 +155,50 @@ def _npm_entry(package, info):
     return item
 
 
-def lookup(package, version=None):
+def _metadata_version(package, version, *, single=False):
+    try:
+        if single:
+            try:
+                return _document(NPM + package.replace("/", "%2f") + "/" + (version or "latest"))
+            except _SourceUnavailable:
+                pass
+        return _published_version(package, version)
+    except PackageError as original:
+        if not package.startswith("@magpie-community/"):
+            raise
+        from core.magpie_discovery import community
+        try:
+            return community(package, version)
+        except PackageError:
+            raise original from None
+
+
+def lookup(package, version=None, *, db=None):
     """只读取指定包单个版本的公开元数据，不下载压缩包、不运行插件。"""
     _check_name(package)
     if version is not None and not VERSION.fullmatch(version):
         raise PackageError("请输入完整的 npm 版本号")
-    url = NPM + package.replace("/", "%2f")
-    try:
-        info = _document(url + "/" + (version or "latest"))
-    except _SourceUnavailable:
-        # 单版本接口不可达时只回退到同一官方源的完整包信息，仍校验包名和版本。
-        info = _published_version(package, version)
+    info = _metadata_version(package, version, single=True)
     actual = info.get("version")
     if (info.get("name") != package or not isinstance(actual, str) or not VERSION.fullmatch(actual)
             or (version is not None and actual != version)):
         raise PackageError("npm 包名或版本与查询不符")
     item = _npm_entry(package, info)
     item["version"] = actual
-    if item["kind"] not in _EXTENSION_KINDS:
+    if package == FINGERPRINT and not item["page_supported"]:
+        item["blocked"] = f"该页面仅支持已核对的 {FINGERPRINT_VERSION} 版本"
+    elif package != FINGERPRINT and (db is not None or item["kind"] not in _EXTENSION_KINDS):
         try:
-            _validate_name(package)
+            _validate_name(package, db)
+            if db is not None:
+                rows, _ = catalog(include_extensions=True, db=db)
+                listed = next((row for row in rows if row["package"] == package), None)
+                if listed and listed["kind"] != "unknown":
+                    item["kind"] = listed["kind"]
+                if item["kind"] in _EXTENSION_KINDS:
+                    if not listed:
+                        raise PackageError("该扩展未加入受信任目录")
+                    extension_manifest(info, item["kind"])
         except PackageError as exc:
             item["blocked"] = str(exc)
     return item
@@ -182,10 +212,25 @@ class Release:
     url: str
     dependencies: tuple
     page: bool = False
+    kind: str = "provider"
+    permissions: tuple = ()
+    community: bool = False
+    revision: str = ""
+    npm_name: str = ""
+
+    @property
+    def origin(self):
+        if self.revision:
+            return {"repository": "https://github.com/" + self.package.removeprefix("github:"),
+                    "revision": self.revision, "npm_name": self.npm_name}
+        return {}
 
     def download(self, progress=None):
         global _last_archive
         progress = progress or InstallProgress(self.package, self.version)
+        if self.revision:
+            # Pinned repository, commit and package.json are verified during extraction.
+            return _download(self.url, _RELEASE_LIMIT, progress)
         # Keep at most one verified npm tarball (up to 12 MiB). A retry after
         # a failed Bun install can use it without downloading the same bytes.
         cached = _last_archive
@@ -193,7 +238,7 @@ class Release:
             progress.stage("cached")
             return cached[2]
         sources = [self.url]
-        if progress.mirror:
+        if progress.mirror and not self.community:
             sources.insert(0, MIRROR + self.url.removeprefix(NPM))
         for source in sources:
             try:
@@ -231,16 +276,35 @@ def _published_version(package, version):
     return info
 
 
-def release(package, version=None):
+def extension_manifest(info, kind):
+    meta = info.get("magpie") or {}
+    if not isinstance(meta, dict):
+        raise PackageError("扩展清单无效")
+    permissions = meta.get("permissions", [])
+    if not isinstance(permissions, list) or not all(isinstance(p, str) and len(p) <= 96 for p in permissions):
+        raise PackageError("权限声明无效")
+    if kind == "page":
+        page = meta.get("page")
+        if not isinstance(page, dict) or not isinstance(page.get("file"), str):
+            raise PackageError("页面入口无效")
+        if page.get("service"):
+            raise PackageError("该页面依赖独立后台服务，需专用适配器")
+        unsupported = set(permissions) - {"usage:summary"}
+        if unsupported:
+            raise PackageError("当前页面未开放权限 " + ", ".join(sorted(unsupported)))
+    return tuple(permissions)
+
+
+def release(package, version=None, db=None):
     page = package == FINGERPRINT
     if page:
         version = version or FINGERPRINT_VERSION
         if version != FINGERPRINT_VERSION:
             raise PackageError(f"当前页面运行环境仅支持 {package}@{FINGERPRINT_VERSION}")
     else:
-        _validate_name(package)
+        _validate_name(package, db)
     try:
-        info = _published_version(package, version)
+        info = _metadata_version(package, version)
     except _SourceUnavailable:
         if not page:
             raise
@@ -248,15 +312,31 @@ def release(package, version=None):
     if page and not _supported_page(info):
         raise PackageError("模型指纹检测的版本、权限或 npm 校验值与受支持的发布包不符")
     version = info["version"]
-    if not page and _npm_entry(package, info)["kind"] in _EXTENSION_KINDS:
-        raise PackageError("该扩展需要其他运行环境，无法作为对话供应商安装")
+    kind, permissions = "provider", ()
+    if not page:
+        rows, _ = catalog(include_extensions=True, db=db)
+        listed = next((row["kind"] for row in rows if row["package"] == package), None)
+        actual = _npm_entry(package, info)["kind"]
+        if listed in _EXTENSION_KINDS:
+            kind = listed
+        elif actual in _EXTENSION_KINDS:
+            if listed != "unknown":
+                raise PackageError("此扩展需要其他运行环境，无法作为对话供应商安装")
+            kind = actual
+        if kind in _EXTENSION_KINDS:
+            permissions = extension_manifest(info, kind)
     dist = info["dist"] if isinstance(info.get("dist"), dict) else {}
     url = NPM + package + "/-/" + package.split("/")[-1] + "-" + version + ".tgz"
+    community = package.startswith("@magpie-community/") and dist.get("tarball") == (
+        "https://raw.githubusercontent.com/magpie-community/plugins/dist/tgz/magpie-community-"
+        + package.split("/")[1] + "-" + version + ".tgz")
+    if community:
+        url = dist["tarball"]
     integrity = dist.get("integrity") or ""
     if (dist.get("tarball") != url or not isinstance(integrity, str)
             or not re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", integrity)):
         raise PackageError("仅支持 npm 官方源带 SHA-512 校验的发布包")
-    return Release(package, version, integrity, url, _dependency_specs(info), page)
+    return Release(package, version, integrity, url, _dependency_specs(info), page, kind, permissions, community)
 
 
 def node():
@@ -282,20 +362,32 @@ def _bun_add(tool, root, release_info, archive, progress):
     # install hooks or let its .npmrc configure the parent workspace.
     work = root.parent / "installer"
     work.mkdir()
-    (work / "package.json").write_text('{"private":true}', "utf-8")
-    (work / "plugin.tgz").write_bytes(archive)
+    manifest = {"private": True}
+    if release_info.revision:
+        # Resolve only the reviewed dependency list outside the source tree.
+        manifest["dependencies"] = dict(release_info.dependencies)
+    else:
+        (work / "plugin.tgz").write_bytes(archive)
+    (work / "package.json").write_text(json.dumps(manifest), "utf-8")
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TMP", "TEMP") if k in os.environ}
     env.update(HOME=str(work), USERPROFILE=str(work), BUN_INSTALL_CACHE_DIR=str(work / ".cache"),
                BUN_INSTALL_GLOBAL_DIR=str(work / ".global"))
     progress.stage("dependencies" if release_info.dependencies else "install")
     try:
-        subprocess.run([tool, "add", "--ignore-scripts", "--production", "--no-progress",
-                        "--backend=copyfile", "--linker=hoisted", "--registry=" + NPM, "./plugin.tgz"],
+        action = "install" if release_info.revision else "add"
+        targets = [] if release_info.revision else ["./plugin.tgz"]
+        subprocess.run([tool, action, "--ignore-scripts", "--production", "--no-progress",
+                        "--backend=copyfile", "--linker=hoisted", "--registry=" + NPM, *targets],
                        cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        check=True, timeout=90, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         raise PackageError("Bun 安装失败，请检查运行依赖和 npm 连接") from None
     modules = work / "node_modules"
+    if release_info.revision:
+        if not modules.is_dir() or modules.resolve() != modules:
+            raise PackageError("未能为 GitHub 插件安装运行依赖")
+        modules.rename(root / "node_modules")
+        return
     installed = modules / release_info.package
     if (not installed.is_dir() or installed.resolve() != installed or modules.resolve() != modules
             or not installed.is_relative_to(work) or root.resolve() != root):
@@ -304,7 +396,7 @@ def _bun_add(tool, root, release_info, archive, progress):
     modules.rename(root / "node_modules")
 
 
-def _extract(archive, root, prefix="package"):
+def _extract(archive, root, prefix="package", revision=""):
     total = 0
     manifest = None
     # Bound the whole expansion, including metadata and padding outside file bodies.
@@ -313,11 +405,15 @@ def _extract(archive, root, prefix="package"):
     if len(unpacked) > (48 << 20):
         raise PackageError("插件压缩包展开后超过 48 MiB")
     with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as tar:
+        if revision and tar.pax_headers.get("comment") != revision:
+            raise PackageError("GitHub 归档的提交版本与确认信息不一致")
         for index, member in enumerate(tar):
             if index >= 2048:
                 raise PackageError("插件文件数量超限")
             pieces = member.name.rstrip("/").split("/")
-            if (pieces[0] != prefix or any(not part or part in (".", "..") or "\\" in part or ":" in part
+            if revision and any(part.lower() in (".git", "node_modules") for part in pieces[1:]):
+                raise PackageError("GitHub 插件包含不允许的仓库或依赖目录")
+            if ((pieces[0].lower() if revision else pieces[0]) != prefix or any(not part or part in (".", "..") or "\\" in part or ":" in part
                     or part.endswith((" ", ".")) or Path(part).is_reserved() for part in pieces)
                     or len(pieces) > 32 or len(member.name) > 512):
                 raise PackageError("插件包含非法文件路径")
@@ -349,18 +445,28 @@ def prepare(release_info, root, progress=None):
     archive = release_info.download(progress)
     progress.stage("unpack")
     try:
-        raw = _extract(archive, None if tool else root, FINGERPRINT if release_info.page else "package")
+        if release_info.revision:
+            from core.magpie_github import identity
+            prefix = release_info.package.split("/")[1] + "-" + release_info.revision
+            raw = _extract(archive, root, prefix, release_info.revision)
+            if not raw or identity(release_info.package, release_info.revision, raw) != release_info.integrity:
+                raise PackageError("GitHub 插件清单与确认信息不一致")
+        else:
+            raw = _extract(archive, None if tool else root, FINGERPRINT if release_info.page else "package")
         manifest = json.loads(raw or b"")
     except (OSError, tarfile.TarError, EOFError, UnicodeError, json.JSONDecodeError, RecursionError, zlib.error):
         raise PackageError("无法读取插件压缩包或 package.json") from None
-    if (not isinstance(manifest, dict) or manifest.get("name") != release_info.package
+    if (not isinstance(manifest, dict) or manifest.get("name") != (release_info.npm_name or release_info.package)
             or manifest.get("version") != release_info.version):
-        raise PackageError("插件清单与 npm 版本不匹配")
+        raise PackageError("插件清单与发布版本不匹配")
     if _dependency_specs(manifest) != release_info.dependencies:
         raise PackageError("插件依赖与预览不一致，请刷新后重新核对")
+    if (release_info.kind in _EXTENSION_KINDS
+            and extension_manifest(manifest, release_info.kind) != release_info.permissions):
+        raise PackageError("扩展权限与安装预览不一致")
     if release_info.page and not _supported_page({**manifest, "dist": {"integrity": release_info.integrity}}):
         raise PackageError("页面插件清单与预览不一致")
-    if tool:
+    if tool and (not release_info.revision or release_info.dependencies):
         _bun_add(tool, root, release_info, archive, progress)
         if (root / "package" / "package.json").read_bytes() != raw:
             raise PackageError("Bun 安装的插件清单与下载包不一致")

@@ -149,27 +149,26 @@ def completion(message, model):
     return data
 
 
-async def chunks(lines, model):
+def stream_decoder(model):
+    """Convert one Messages event at a time, for HTTP lines and plugin RPC alike."""
     base = {"model": model, "object": "chat.completion.chunk", "created": int(time.time())}
     usage, blocks = {}, {}
     finish = None
     tool_index = 0
     first = True
-    async for line in lines:
-        if not line.startswith("data:"):
-            continue
-        event = json.loads(line[5:])
+    def push(event):
+        nonlocal finish, first, tool_index
         kind = event["type"]
         delta = {}
         if kind == "ping":
-            continue
+            return None
         if kind == "message_start":
             message = event["message"]
             base["id"] = message["id"]
             usage.update(message.get("usage") or {})
             # The initial output count is provisional until message_delta.
             usage.pop("output_tokens", None)
-            continue
+            return None
         if "id" not in base or kind == "error":
             raise ValueError("invalid stream")
         if kind == "content_block_start":
@@ -213,13 +212,25 @@ async def chunks(lines, model):
             final = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
             if measured := _usage(usage):
                 final["usage"] = measured
-            yield final
-            return
+            return final
         if delta:
             if first:
                 delta["role"] = "assistant"
                 first = False
-            yield {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+            return {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+    return push
+
+
+async def chunks(lines, model):
+    push = stream_decoder(model)
+    async for line in lines:
+        if not line.startswith("data:"):
+            continue
+        event = json.loads(line[5:])
+        if chunk := push(event):
+            yield chunk
+        if event["type"] == "message_stop":
+            return
     raise ValueError("missing message_stop")
 
 

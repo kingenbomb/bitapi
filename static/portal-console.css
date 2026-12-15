@@ -2006,6 +2006,15 @@ a.dash-row:hover b { color:var(--console-accent); }
 .plugin-card footer { margin-top:auto; padding-top:14px; border-top:1px solid var(--console-line); gap:8px; flex-wrap:wrap; }
 .plugin-card footer>span:first-child { margin-right:auto; }
 .plugin-info { overflow-wrap:anywhere; }
+.plugin-connect { display:grid; gap:12px; margin:12px 0 22px; }
+.plugin-connect .provider-heading { margin:0; }
+.plugin-connect .provider-heading h3 { margin:0; }
+.plugin-connect label { display:grid; gap:7px; font-size:13px; }
+.plugin-connect small { color:var(--console-muted); font-size:12px; line-height:1.65; }
+.plugin-connect p { white-space:pre-line; }
+.connect-wait,.connect-picker { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+.connect-picker .n-select { flex:1 1 160px; min-width:0; }
+.connect-answer { padding:10px 12px; background:var(--console-bg); border-left:3px solid var(--console-accent); line-height:1.6; }
 .plugin-info>p { margin:14px 0 18px; }
 .plugin-info h3 { font-weight:650; font-size:15px; margin:24px 0 12px; }
 .plugin-info .n-form { margin-bottom:2px; }
@@ -2273,7 +2282,25 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .magpie-top,.magpie-search,.magpie-meta { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .magpie-top b { font-size:18px; }
 .magpie-market p { font-size:13px; color:var(--console-muted); line-height:1.6; margin:4px 0 0; }
-.magpie-search { margin:20px 0 6px; }
+.market-actions,.market-sources,.market-types,.ext-switch { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.market-sources { margin:16px 0; gap:24px; border-bottom:1px solid var(--console-line); }
+.market-sources button,.market-types button { background:none; border:0; cursor:pointer; color:var(--console-secondary); font:inherit; font-size:13px; }
+.market-sources button { padding:9px 0; border-bottom:2px solid transparent; margin-bottom:-1px; }
+.market-sources button[aria-pressed=true] { color:var(--console-accent); border-color:currentColor; font-weight:600; }
+.market-types { margin:15px 0; gap:6px; }
+.market-types button { border-radius:7px; padding:6px 11px; }
+.market-types span { font-variant-numeric:tabular-nums; font-size:12px; margin-left:3px; }
+.market-types button[aria-pressed=true] { background:color-mix(in srgb,var(--console-accent) 10%,transparent); color:var(--console-accent); font-weight:600; }
+.market-types button:hover,.market-sources button:hover { color:var(--console-accent); }
+.magpie-search { margin:14px 0 6px; }
+.magpie-search .n-input { min-width:0; flex:1; }
+.extension-panel { display:grid; min-width:0; grid-template-columns:minmax(0,1fr); gap:12px; }
+.extension-panel small { color:var(--console-muted); line-height:1.6; }
+.extension-panel pre { white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; background:var(--console-soft); border-radius:8px; margin:0; max-height:38vh; overflow:auto; }
+.extension-panel summary { cursor:pointer; color:var(--console-accent); }
+.ext-options { padding:12px 0; border-block:1px solid var(--console-line); }
+.ext-options > * + * { margin-top:10px; }
+.ext-switch { justify-content:space-between; }
 .magpie-market small,.magpie-meta,.magpie-review small { color:var(--console-muted); font-size:12px; line-height:1.65; }
 .magpie-meta,.magpie-market .n-alert { margin:16px 0 8px; }
 .tool-glyph.has-logo { background:#fff; border:1px solid var(--console-line); color:#17191f; box-sizing:border-box; }
@@ -2287,6 +2314,8 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .magpie-row .n-button { justify-self:end; }
 .magpie-row code,.magpie-review code { font-size:12px; color:var(--console-secondary); overflow-wrap:anywhere; }
 .magpie-review { display:grid; gap:14px; overflow-wrap:anywhere; }
+.github-release { display:grid; gap:5px; padding:12px 14px; background:var(--console-bg); border:1px solid var(--console-line); border-radius:10px; }
+.github-release a,.magpie-row a.console-text-link { font-size:12px; overflow-wrap:anywhere; }
 .magpie-review summary { color:var(--console-accent); cursor:pointer; }
 .magpie-review code { display:block; margin-top:10px; }
 .magpie-review .plugin-name>div { min-width:0; }
@@ -2309,7 +2338,11 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 @media(max-width:680px) {
   .magpie-market { padding:16px; }
   .magpie-search,.magpie-meta,.magpie-top { gap:8px; flex-wrap:wrap; }
-  .magpie-search .n-button { width:100%; }
+  .magpie-search .n-button { flex:auto; }
+  .magpie-search .n-input { flex-basis:100%; }
+  .market-sources { column-gap:15px; }
+  .market-types button { padding:5px 7px; }
+  .magpie-top .market-actions { gap:4px; }
   .magpie-row { grid-template-columns:36px minmax(0,1fr); gap:10px; align-items:start; }
   .magpie-row .tool-glyph { height:36px; width:36px; }
   .magpie-row .n-button { grid-column:2; justify-self:start; min-height:36px; }

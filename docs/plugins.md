@@ -4,9 +4,28 @@
 
 ## 后台插件商城
 
-管理员打开 `/portal#/admin?tab=plugins`。`GET /api/admin/plugins` 返回反代插件 `providers`、已安装的页面插件 `pages`、共享 Key `shared`、部署插件 `deployed` 和奖励候选 `reward_channels`。插件目录按需联网读取。部署事件插件只展示加载情况。
+管理员打开 `/portal#/admin?tab=plugins`。`GET /api/admin/plugins` 返回反代插件 `providers`、模型指纹检测 `pages`、已安装的扩展 `extensions`、共享 Key `shared`、部署插件 `deployed` 和奖励候选 `reward_channels`。插件目录按需联网读取。部署事件插件只展示加载情况。
 
 管理员点「确认安装」后，弹窗显示当前步骤、已收字节、平均速度和用时。下载源提供总大小时还会显示百分比和预计剩余时间。刷新页面后可在商城继续查看自己的安装进度。国内下载镜像开关保存在当前浏览器，仅对插件主包生效。镜像未同步或内容不匹配时自动使用官方源。
+
+## 目录与扩展
+
+打开「安装插件 → 全部目录」，按类型或安装状态筛选。npm 搜索公开包，GitHub 搜索标记了 `magpie-plugin` 的仓库。点击「加载更多结果」可继续读取。搜索不会自动安装插件。管理员可在「管理来源」添加最多 4 个可信的 GitHub Raw 目录，格式与[内置目录](https://github.com/magpie-community/plugins/blob/main/registry.json)相同。同名包优先采用内置声明。npm 无法提供社区包时，按包名和版本从社区发布仓库核对发布信息。
+
+### 从 GitHub 安装
+
+粘贴公开仓库链接、`作者/仓库` 或 `github:作者/仓库`。也可以使用单层分支链接和提交链接。选择「下载并安装」核对仓库、提交、包名和依赖，再选择「仅安装」或「安装并连接」。完整链接跳过关键词搜索，仓库根目录需要有效的 `package.json` 和可直接加载的插件入口。不会运行仓库的构建或安装脚本。
+
+安装后在「已安装」查看来源、提交和状态。GitHub 与 npm 使用独立标识。同一仓库更新前先停用。旧版标为「待适配」的 GitHub 插件可在详情点「重新识别登录方式」，重新运行已安装入口，不会重复下载。缺少有效登录方法或使用专用传输协议的供应商仍不能启用。已有可用版本遇到不兼容更新时继续保留原版本。
+
+### 运行与管理
+
+确认安装后扩展默认停用。去「已安装」启用并打开扩展。仅安装可信插件，检查入口时就可能运行第三方代码。卸载前先停用，卸载仅移除注册信息。
+
+- 页面在沙箱中加载包内 HTML、脚本和样式，支持主题、选项和经声明的 `usage:summary` 用量汇总。依赖专用后台或其他权限的页面需要适配。
+- 中间件可试运行钩子。管理员另行勾选接入并保存后，带 `onRequest` 的中间件才会收到 `/v1/chat/completions` 的请求内容。改写后的模型再次验权，按实际模型计费。响应依逆序执行 `onResponse` 或流式 `onEvent`。停用时断开网关。
+- 智能体通过 `agent` 和可选的 `connect` 生成客户端配置。密钥位置使用 `${BITAPI_API_KEY}` 占位，管理员自行应用配置。
+- 工具支持从 OpenCode 风格的 `tool` 或 `tools` 对象选择工具，传入 JSON 参数执行 `execute`。运行结果显示在管理页，工具可访问网络。
 
 ## 模型指纹检测
 
@@ -16,27 +35,34 @@
 
 ## 对话供应商插件
 
-1. 在「插件商城 → 安装插件」搜索名称、包名，或粘贴 npm 包详情页链接。默认浏览供应商及已适配的页面插件，搜索时也可查看目录收录的其他扩展。粘贴 npm 链接、输入 magpie 包名或指定版本时会自动查询 npm 公开元数据。其他完整包名可点击「查询 npm」。查询结果标明插件类型和安装限制，不授予安装权限。兼容喜鹊的 API Key 对话供应商插件。也可以输入 `包名@精确版本`，例如 `magpie-provider-litellm@0.1.5`。默认接受[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json)中声明供应商的包、`@magpie-community/` 作用域和站点通过 `BITAPI_MAGPIE_PACKAGES` 补充的包名。默认从 npm 官方源取包，可在安装弹窗选择国内下载镜像。目录收录不保证包已发布或能通过检查。
+1. 在「插件商城 → 安装插件」搜索名称、包名，或粘贴 npm 包详情页链接。默认列出供应商、页面、中间件、智能体和工具。粘贴 npm 链接、输入 magpie 包名或指定版本时会自动查询 npm 公开元数据。其他完整包名可点击「查询 npm」。查询结果标明插件类型和安装限制，不授予安装权限。支持声明 API Key、OAuth 或免登录方式的兼容对话供应商。也可以输入 `包名@精确版本`，例如 `magpie-provider-litellm@0.1.5`。默认接受[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json)中声明供应商的包、`@magpie-community/` 作用域和站点通过 `BITAPI_MAGPIE_PACKAGES` 补充的包名。默认从 npm 官方源取包，可在安装弹窗选择国内下载镜像。目录收录不保证包已发布或能通过检查。
 2. 核对包名、版本和直接依赖。**仅安装信任的发布者和依赖。** 确认后才会下载、解包并执行第三方代码做兼容检查。服务端自动按 npm 声明的完整性值核对主包，仍需自行判断发布者是否可信。依赖按声明的版本范围解析，重装时可能变化。插件能联网，运行时会读到该请求的上游 Key 和内容。Node 权限限制和独立进程不能隔离恶意代码。
-3. 检查通过后，包中的兼容供应商分别出现在「已安装」，默认停用。启用后点击「新建反代渠道」，填写渠道标识。固定地址由插件声明，要求自定义地址的插件可填写本方服务的 API 基址。建好后不能改地址。可选预置型号、用上游 Key 查询型号或手动填入模型清单。需要时配置对外名与上游名的映射。
-4. 新渠道默认下线。导入上游 Key，分别测试普通和流式请求，再定价、核对路由并上线。测试会调用所选上游。用户继续使用本站 Key，平台负责调度、用量、计费和审计。
+3. 单个新供应商可选「安装并连接」，自动启用并进入账号连接。选「仅安装」或安装多个供应商后，在具体供应商详情点「连接账号」。按提示填写 API Key、登录或完成设备码确认。自动登录期间保持详情打开。使用本机回调的插件在远端部署时，按提示把登录后的完整地址粘贴到当前授权窗口。授权链接及回调地址仅供本人使用。每次授权有效期最多 5 分钟，关闭详情会取消等待。
+4. 连接成功后同步可用模型，每次新增账号创建一个独立的下线渠道。没有返回模型时可补充模型名。在商城选择模型并点「立即试用」，可能消耗上游额度，不扣本站用户余额。正式对外提供服务前，请核对分组、定价和路由，在渠道管理手动上线。单账号且未自定义模型映射的下线渠道可点「重新授权」更新凭据与模型。普通 API Key 渠道也可手动创建、导入密钥。
 5. 更新前停用同一包的全部供应商，再从详情「检查版本」核对。版本变动、校验不符、加载失败或新版本无法匹配已有渠道时，原版本继续保留。升级或重装后要重新启用。卸载只解除该供应商的安装状态，保留已绑定渠道、密钥、账单及本地包目录。同一个包和供应商 ID 重新安装并启用后可复用既有渠道。
 
-兼容[喜鹊插件规范](https://usemagpie.ai/docs/zh/plugins)中采用 OpenCode 风格的 JS/TS 供应商子集。识别 `config`、直接 API Key 登录、可选 `baseURL` 文本参数、`auth.loader` 返回的自定义 `fetch`、`provider.models` 和 `chat.headers`。转发使用 OpenAI Chat Completions，包括工具、用量和完整 SSE 结束标记。浏览器登录、OAuth、自定义授权流程、专用协议、仅限 Bun 的运行时接口、未适配的页面及工具插件不在支持范围内。原生 Messages 仍使用下方内置插件。
+兼容[喜鹊插件规范](https://usemagpie.ai/docs/zh/plugins)中采用 OpenCode 风格的 JS/TS 供应商子集。识别 `config`、`auth.methods` 的文本、密码和选择参数、`authorize`、自动或授权码回调、`provider.models`、`auth.loader` 的自定义 `fetch` 和 `chat.headers`。有到期时间且提供 `auth.refresh` 的账号会在接近过期的请求前续期。支持 Chat Completions 和声明 `@ai-sdk/anthropic` 的 Messages 供应商。远端接收本机回调要求插件在登录地址中提供 state 与 S256 PKCE，且回调可接受授权码。只支持桌面导入、专用协议或依赖 Bun 专属接口的插件仍需适配。
 
 | 管理员接口 | 用途 |
 | --- | --- |
-| `GET /api/admin/plugins/magpie` | 供应商目录、其他扩展及运行环境。服务端缓存 15 分钟，`?refresh=true` 主动更新。 |
-| `GET /api/admin/plugins/magpie/lookup` | 传 `package` 和可选精确 `version`，仅查询 npm 元数据。单版本接口临时不可达时，会从同一 npm 源的版本列表核对目标版本。不会下载或执行安装包。 |
-| `POST /api/admin/plugins/magpie/preview` | 传 `package` 和可选 `version`，只读取元数据，返回版本、校验值、依赖和原有版本信息。 |
-| `POST /api/admin/plugins/magpie/install` | 回传核对过的 `package`、`version`、`integrity`、`previous` 和 `trusted: true`，可传 `mirror: true` 优先使用国内镜像。供应商安装成功返回 `providers`，页面插件另返回 `page`。 |
+| `GET /api/admin/plugins/magpie` | 供应商目录 `entries`、扩展目录 `extensions`、自定义来源 `sources` 及运行环境。服务端缓存 15 分钟，`?refresh=true` 主动更新。 |
+| `GET /api/admin/plugins/magpie/search` | 传 `source=npm` 或 `source=github`、关键词或 GitHub 仓库链接 `q` 和页号 `page`（1–10），返回 `items`、`more` 和 `error`。 |
+| `POST /api/admin/plugins/magpie/sources` | 用 `urls` 数组更新自定义目录。 |
+| `POST /api/admin/plugins/magpie/extension` | 传 `package`、`integrity` 和 `action`。支持 `enable`、`disable`、`options`、`run`、`uninstall`，用 `data` 传入配置或参数，保存配置时 `gateway` 控制中间件接入。 |
+| `GET /api/admin/plugins/magpie/lookup` | 传 `package` 和可选精确 `version`，仅查询发布元数据。单版本接口临时不可达时，会从同一 npm 源的版本列表核对目标版本。不会下载或执行安装包。 |
+| `POST /api/admin/plugins/magpie/preview` | 传 `package` 和可选 `version`，GitHub 搜索结果如有 `revision` 一并回传。只读取版本和清单信息，不执行插件。 |
+| `POST /api/admin/plugins/magpie/install` | 回传核对过的 `package`、`version`、`integrity`、`previous` 和 `trusted: true`。GitHub 安装须回传 `revision`，`integrity` 绑定仓库、提交和清单。npm 可传 `mirror: true` 优先使用国内镜像。供应商安装成功返回 `providers`，模型指纹检测另返回 `page`，四类扩展返回 `extension`。 |
+| `POST /api/admin/plugins/magpie/recheck` | 传 `package` 和 `integrity`，重新识别已安装的待适配 GitHub 插件，成功后保持停用。 |
+| `POST /api/admin/plugins/magpie/connect` | 对已启用的供应商提交 `provider`、`integrity`、`method` 以及所需的 `key` 或 `inputs`，可用 `channel` 指定重新授权的下线渠道。结果 `mode` 为 connected、auto、redirect、code 或 models。 |
+| `GET /api/admin/plugins/magpie/connect` | 自动登录用 `X-Magpie-Login` 传本次 `session`，仅返回 `ready`。 |
+| `POST /api/admin/plugins/magpie/connect/finish` | 同一管理员会话提交 `session`，按提示附上 `code`（授权码或完整回调地址）、`models` 或 `cancel: true`。成功返回渠道与模型，不返回账号凭据。 |
 | `GET /api/admin/plugins/magpie/progress` | 返回当前管理员的 `progress`，空闲时为 `null`。`GET /api/admin/plugins` 的 `installation` 提供相同数据。`received` 与 `total` 以字节计，未知总大小时 `total` 为 `null`。 |
 | `POST /api/admin/plugins/magpie/fingerprint/state` | 传当前 `integrity` 和 `action`，支持 `enable`、`disable`、`uninstall`。卸载前须停用。 |
 | `GET /api/admin/plugins/magpie/fingerprint/ui` | 仅在启用时返回隔离页面所需模块与样式。 |
 | `/api/admin/plugins/magpie/fingerprint/api/{path}` | 管理员会话代理插件的 JSON 请求和实时事件流，目标固定为本机插件服务。 |
 | `POST /api/admin/plugins/providers/{id}` | 按返回的供应商 ID 执行 `enable`、`disable`、`uninstall`。模型查询走同一路径下的 `/models`，新建渠道时 `type` 填该 ID。 |
 
-运行时和备份见[部署说明](deploy.md#喜鹊插件运行环境)。本地回归运行 `python -m pytest tests/test_magpie.py tests/test_provider_plugins.py -q`。测试使用临时数据库、内存 npm 包、真实 Node 进程和本地模拟上游，覆盖断点续传、镜像回退、下载进度、供应商转发以及页面插件版本校验、启停、会话隔离、实时事件与卸载。
+运行时和备份见[部署说明](deploy.md#喜鹊插件运行环境)。本地回归运行 `python -m pytest tests/test_magpie.py tests/test_magpie_accounts.py tests/test_magpie_extensions.py tests/test_magpie_github.py tests/test_provider_plugins.py -q`。测试使用临时数据库、内存 npm 包、真实 Node 进程和本地模拟上游，覆盖断点续传、镜像回退、下载进度、设备码登录、回调校验、会话隔离、并发续期、连接回滚、供应商转发以及页面插件版本校验、启停、会话隔离、实时事件与卸载。
 
 ## Anthropic Messages 反代
 

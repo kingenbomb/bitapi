@@ -122,7 +122,7 @@ Docker Compose 或 systemd 部署可在 `.env` 填写；直接运行 `main.py` �
 | `/portal#/admin?tab=settings&section=endpoints` | API 端点 | 配置多个客户端接入地址，首项为默认端点。 |
 | `/portal#/ops?tab=proxies` | 代理池 | 批量维护代理，查看绑定账号及连通性。 |
 | `/portal#/admin?tab=logs` | 调用记录 | 按用户、密钥、总耗时或首字延迟定位请求并导出。 |
-| `/portal#/admin?tab=plugins` | 插件商城 | [安装对话供应商插件](docs/plugins.md#对话供应商插件)，管理 Anthropic Messages 反代、共享 Key、关联渠道和部署插件。 |
+| `/portal#/admin?tab=plugins` | 插件商城 | [安装供应商、页面、中间件、智能体和工具](docs/plugins.md#目录与扩展)，管理 Anthropic Messages 反代、共享 Key、关联渠道和部署插件。 |
 | `/portal#/ops` | 团队协作 | 按岗位直接进入首个授权工具，处理工单、客户与财务事务。 |
 | `/portal#/wallet` | 个人钱包 | 查看美元可用额、预占、赠款、冻结与欠费，按请求号查调用结算，按订单号查实付。 |
 | `/portal#/subscriptions` | 订阅套餐 | 选购套餐，逐把绑定密钥，查看三项额度、开通历史及扣费授权。 |
@@ -286,7 +286,8 @@ GPT 账号池（`gpt`）支持 OAuth / accessToken 账号导入与续期。通�
 | `BITAPI_PAYMENT_PROVIDERS` | 支付渠道 | 默认空；生产不要启用 `mock`。 |
 | `BITAPI_REFERRAL_REWARDS` | 平台邀请奖励的部署默认值 | 留空关闭部署默认规则。沿用旧环境变量的站点请核对[邀请返利](docs/plugins.md#后台奖励与返利)。 |
 | `BITAPI_PLUGINS` | 部署时启用的事件插件 | 逗号分隔，留空不加载事件插件。共享 Key 和反代插件由后台插件商城单独管理。 |
-| `BITAPI_MAGPIE_PACKAGES` | 额外允许安装的喜鹊供应商 npm 包名 | 逗号分隔，默认留空。仅配置受信任的代码。 |
+| `BITAPI_MAGPIE_MARKETS` | 额外的可信 HTTPS 插件目录 | 逗号分隔，默认留空。 |
+| `BITAPI_MAGPIE_PACKAGES` | 额外允许安装的插件 npm 包名 | 逗号分隔，默认留空。仅配置受信任的代码。 |
 | `BITAPI_BACKUP_INTERVAL` / `BITAPI_BACKUP_KEEP` | 备份间隔秒数与保留份数 | 默认每天一次、保留 7 份，可在「系统与备份」中覆盖。另做异机备份。 |
 | `BITAPI_MODEL_STATUS_INTERVAL` | 模型状态探测周期，秒 | 默认 `3600`，最短 `300`。在后台「模型监测」关闭或单独配置。 |
 
@@ -376,7 +377,7 @@ python -m pytest tests/test_organizations.py tests/test_cases.py tests/test_comm
 python -m pytest tests/test_gateway_charge.py tests/test_stream_billing.py tests/test_routing.py tests/test_admin_ops.py tests/test_admin_maas.py -q
 python -m pytest tests/test_channels.py tests/test_pricing.py tests/test_model_status.py tests/test_share_keys.py tests/test_admin_nav_routing.py -q
 python -m pytest tests/test_provider_plugins.py -q  # 临时库和回环模拟上游，验证独立插件进程、流式转发、结算及停用
-python -m pytest tests/test_magpie.py -q  # 需要 Node.js 24，离线模拟 npm 源，测试供应商安装、升级、流式计量及模型指纹检测页面的启停和访问控制
+python -m pytest tests/test_magpie.py tests/test_magpie_extensions.py -q  # 需要 Node.js 24，离线模拟 npm 源，测试供应商安装、升级、流式计量及模型指纹检测页面的启停和访问控制
 python -m pytest tests/test_console_settings.py -q  # 临时库和模拟服务，检查后台配置、用户注册、权限、功能开关和备份
 python -m pytest tests/test_audit_security.py tests/test_registration.py tests/test_community_auth.py tests/test_virtual_tools.py -q
 node --check portal-app.js

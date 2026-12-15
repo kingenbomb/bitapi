@@ -38,10 +38,10 @@ class InstallProgress:
         with self._lock:
             self._stage = stage
 
-    def connecting(self, mirror):
+    def connecting(self, mirror, community=False, github=False):
         with self._lock:
             self._stage = "connect"
-            self._source = "npmmirror" if mirror else "npm"
+            self._source = "github" if github else "community" if community else "npmmirror" if mirror else "npm"
             self._received = 0
             self._total = self._since = None
             self._last = time.monotonic()
@@ -90,6 +90,8 @@ def _open(url, span=None):
         exc.close()
         if span and not span[0] and exc.code == 416:
             return _open(url)
+        if exc.code == 404 and url.startswith("https://codeload.github.com/"):
+            raise PackageError("GitHub 归档不可用，请核对仓库和提交版本") from None
         if exc.code == 404:
             raise PackageError("未找到对应的 npm 包或版本，请核对包名或稍后再试") from None
         error = SourceUnavailable if exc.code in (502, 503, 504) else PackageError
@@ -185,7 +187,8 @@ def download(url, limit, progress=None):
         return data
     mirror = url.startswith(MIRROR)
     for attempt in range(2):
-        progress.connecting(mirror)
+        progress.connecting(mirror, url.startswith("https://raw.githubusercontent.com/magpie-community/plugins/dist/"),
+                            url.startswith("https://codeload.github.com/"))
         try:
             return _archive(url, limit, progress)
         except (SourceUnavailable, OSError, HTTPException):

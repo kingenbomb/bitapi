@@ -70,8 +70,10 @@ PROVIDERS = {_MESSAGES.id: _MESSAGES}
 def restore(db, *, restart=False, sync=False):
     global PROVIDERS
     if restart:
-        from core import magpie_pages
+        from core import magpie_pages, magpie_extensions, magpie_accounts
+        magpie_accounts.cancel_all()
         magpie_pages.restore(db)
+        magpie_extensions.restore(db)
     if restart or sync:
         from core import magpie
         previous = PROVIDERS
@@ -84,7 +86,9 @@ def restore(db, *, restart=False, sync=False):
 
 
 def shutdown():
-    from core import magpie_pages
+    from core import magpie_pages, magpie_extensions, magpie_accounts
+    magpie_accounts.cancel_all()
+    magpie_extensions.shutdown()
     magpie_pages.shutdown()
     for plugin in PROVIDERS.values():
         plugin.host.configure(False)
@@ -111,7 +115,8 @@ class ProviderAdapter(KeyPoolAdapter):
     def __init__(self, *, provider_id, **kwargs):
         super().__init__(**kwargs)
         self.provider_id = provider_id
-        self.host = PROVIDERS[provider_id].host
+        self.provider = PROVIDERS[provider_id]
+        self.host = self.provider.host
 
     @property
     def plugin_enabled(self):
@@ -122,13 +127,41 @@ class ProviderAdapter(KeyPoolAdapter):
         try:
             public = model or self.models[0]
             upstream = self.models[0] if public == self.name else public
-            return self.host.call({"operation": "chat", "base_url": self.api_base, "key": self._api_key(acct),
-                                   "model": public, "upstream_model": self.upstream_model(upstream),
-                                   "body": body, "stream": on_chunk is not None,
-                                   "timeout": account_runtime.bounded_timeout(self.timeout or config.SEND_TIMEOUT)},
-                                  on_chunk)
+            request = {"operation": "chat", "base_url": self.api_base, "model": public,
+                       "upstream_model": self.upstream_model(upstream), "body": body, "stream": on_chunk is not None,
+                       "timeout": account_runtime.bounded_timeout(self.timeout or config.SEND_TIMEOUT)}
+            persist = None
+            if (acct.get("secret") or {}).get("magpie") and hasattr(self.provider, "package"):
+                from core import magpie_accounts
+                request["auth"], persist = magpie_accounts.credentials(self.provider, self.name, acct)
+                request["persist"] = True
+            else:
+                request["key"] = self._api_key(acct)
+            if self.provider.path == "/messages" and hasattr(self.provider, "package"):
+                return self._messages(request, on_chunk, persist)
+            return self.host.call(request, on_chunk, on_auth=persist)
         finally:
             self._release_slot(slot)
+
+    def _messages(self, request, on_chunk, persist):
+        from plugins import anthropic_messages as messages
+        from adapters.openai_compat import UpstreamError
+        try:
+            request["body"] = messages.payload(request["body"], request["upstream_model"], request["stream"])
+        except (ValueError, KeyError, TypeError, AttributeError, NotImplementedError):
+            raise UpstreamError(400, "Messages 不支持此请求格式") from None
+        push = messages.stream_decoder(request["model"])
+
+        def receive(event):
+            if chunk := push(event):
+                on_chunk(chunk)
+
+        try:
+            result = self.host.call(request, receive if on_chunk else None, on_auth=persist)
+            if not on_chunk:
+                return messages.completion(result, request["model"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise UpstreamError(502, "Messages 插件响应不完整") from None
 
     def chat(self, acct, messages, stream=False, model=None, on_token=None, body=None):
         data = {**(body or {}), "messages": messages}

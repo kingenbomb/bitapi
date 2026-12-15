@@ -443,6 +443,8 @@ def validate_changes(row, changes):
         values["status"] = status
     credentials = changes.get("credentials")
     if credentials is not None:
+        if (row.get("secret") or {}).get("magpie"):
+            raise ValueError("请在插件商城重新连接此账号")
         if (row.get("meta") or {}).get("parent_account_id"):
             raise ValueError("Spark 影子账号继承主账号凭据，请编辑主账号")
         if not credentials:

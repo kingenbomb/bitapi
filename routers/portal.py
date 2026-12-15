@@ -1771,7 +1771,7 @@ class SharedPluginReq(BaseModel):
 @router.get("/admin/plugins")
 def admin_plugins(user=Depends(require_admin)):
     """已注册的反代、共享 Key 与部署插件。喜鹊社区的候选包单独按需查询。"""
-    from core import magpie, magpie_pages
+    from core import magpie, magpie_pages, magpie_extensions
     with portal_state.USER_DB._conn() as conn:
         shared = share_mod.plugin_state(conn)
     packages = ("alert_webhook",)
@@ -1781,6 +1781,7 @@ def admin_plugins(user=Depends(require_admin)):
     providers = (p.describe(portal_state.USER_DB) for p in provider_plugins.PROVIDERS.values())
     page = magpie_pages.describe(portal_state.USER_DB)
     return {"shared": shared, "deployed": deployed, "pages": [page] if page else [],
+            "extensions": magpie_extensions.describe(portal_state.USER_DB),
             "installation": magpie.installation(portal_state.USER_DB, user["id"]),
             "providers": [p for p in providers if not p.get("package") or p["installed"] or p["channels"]],
             "reward_channels": share_mod.reward_channels()}

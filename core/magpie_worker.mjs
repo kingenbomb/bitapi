@@ -1,4 +1,4 @@
-// Private stdio bridge for Magpie's OpenCode v1 API-key providers. One installed
+// Private stdio bridge for Magpie's OpenCode v1 providers. One installed
 // provider per process. There is no site database, admin session or browser here.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
@@ -7,9 +7,11 @@ import { registerHooks } from "node:module";
 import { resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { Failure, login, methodsOf } from "./magpie_login.mjs";
 
 const root = resolve(process.argv[2], "package");
 const target = process.argv[3];
+if (process.argv[4]) process.env.HOME=process.env.USERPROFILE=process.argv[4];
 // Bun-compatible TS sources often use the emitted .js suffix in relative imports.
 registerHooks({
   resolve(name, ctx, next) {
@@ -36,7 +38,17 @@ const scope = new AsyncLocalStorage();
 const getAuth = async () => scope.getStore()?.auth;
 const context = {
   client: {
-    auth: { get: async () => ({data: await getAuth()}), set: async () => { throw new Error("read-only"); } },
+    auth: {
+      get: async () => ({data: await getAuth()}),
+      set: async ({path,body}) => {
+        const state=scope.getStore();
+        if (!state?.managed || path?.id!==target || state.signal.aborted ||
+            !["api","oauth"].includes(body?.type)) throw new Error("invalid account");
+        state.auth=body;
+        if (state.persist) await send(state.id,{auth:body});
+        return {data:true};
+      }
+    },
     app: { log: async () => ({}) }
   },
   directory: root, worktree: root, project: {id:"bit-api", worktree:root}
@@ -49,9 +61,6 @@ globalThis.fetch = (input, init = {}) => {
   return network(input, {...init, redirect:"error", signal:AbortSignal.any(signals)});
 };
 
-class Failure extends Error {
-  constructor(code, message) { super(message); this.code=code; }
-}
 function entry(value) {
   return typeof value === "string" ? value : value?.import || value?.default || value?.node || value?.require;
 }
@@ -61,8 +70,11 @@ function protocol(info) {
 function compatible(npm) {
   return !npm || npm === "@ai-sdk/openai-compatible" || npm === "@ai-sdk/openai";
 }
-function available(models) {
-  return Object.keys(models || {}).filter(key=>!models[key]?.disabled && compatible(protocol(models[key])));
+function available(models, messages=false) {
+  return Object.keys(models || {}).filter(key=>{
+    const sdk=protocol(models[key]);
+    return !models[key]?.disabled && (!sdk || (messages?sdk==="@ai-sdk/anthropic":compatible(sdk)));
+  });
 }
 function asProvider(id, config) {
   const provider = {...config, id, options:{...config.options}, models:{}};
@@ -94,21 +106,22 @@ async function load() {
       try { hooks = await fn(context, {}); } catch { reason="load"; continue; }
       const id = hooks?.auth?.provider || hooks?.provider?.id;
       if (!id || (target && target!==id) || providers.has(id)) continue;
-      const methods = hooks.auth?.methods ?? [];
-      const login = methods.find(m=>m.type==="api" && !m.authorize &&
-        (m.prompts||[]).every(p=>p.type==="text" && p.key==="baseURL"));
-      if (methods.length && !login) {
+      const methods = methodsOf(hooks);
+      if (!methods.length) {
         reason = "login"; continue;
       }
       const cfg = {provider:{}};
       await hooks.config?.(cfg);
       const info = cfg.provider[id] || {};
-      if (!compatible(info.npm) || info.passthrough) {reason="protocol"; continue;}
+      const messages=info.npm==="@ai-sdk/anthropic";
+      if ((!messages && !compatible(info.npm)) || info.passthrough) {reason="protocol"; continue;}
       const api = info.api || info.options?.baseURL || "";
-      const meta = {id, name:info.name || id, base_url:api, custom_url:!!login?.prompts?.length,
+      const meta = {id, name:info.name || id, base_url:api, methods, messages,
+        custom_url:methods.some(m=>m.fields.some(f=>f.key==="baseURL")),
+        refresh_lead:hooks.auth?.refresh ? (hooks.auth.refreshLead ?? 60000) : null,
         concurrency:hooks.auth?.maxConcurrency ?? pkg.magpie?.maxConcurrency ?? 0,
-        models:available(info.models).slice(0,500)};
-      providers.set(id,{meta, hooks, info,login});
+        models:available(info.models,messages).slice(0,500)};
+      providers.set(id,{meta, hooks, info});
     }
     if (providers.size || reason==="login" || reason==="protocol") break;
   }
@@ -119,26 +132,36 @@ async function call(request, id, signal, provider) {
   const {info,hooks,meta} = provider;
   const auth = await getAuth();
   const spec = asProvider(meta.id, info);
+  if (request.operation === "refresh") {
+    const update=await hooks.auth.refresh(auth,spec);
+    if (!update) return null;
+    return {...auth,...update,type:"oauth"};
+  }
   if (request.operation === "models") {
     const models = await hooks.provider?.models?.(spec, {auth,signal}) ?? spec.models;
-    return available(models).slice(0,1000);
+    return available(models,meta.messages).slice(0,1000);
   }
   const model = spec.models[request.upstream_model] ?? {
     id:request.upstream_model, providerID:meta.id, options:{},
     api:{id:request.upstream_model, url:request.base_url, npm:info.npm}
   };
-  if (model.disabled || !compatible(protocol(model)))
+  if (model.disabled || !available({model},meta.messages).length)
     throw new Failure(400,"该模型的原生协议暂不兼容");
   const options = await hooks.auth?.loader?.(getAuth,spec) || {};
   const base = options.baseURL || (meta.custom_url ? request.base_url : model.api.url) || request.base_url;
-  const path = base.replace(/\/+$/,"") + "/chat/completions";
+  const path = base.replace(/\/+$/,"") + (meta.messages?"/messages":"/chat/completions");
   const body = {...request.body, model:model.api.id || request.upstream_model, stream:request.stream};
-  if (request.stream) body.stream_options={...body.stream_options,include_usage:true};
+  if (request.stream && !meta.messages) body.stream_options={...body.stream_options,include_usage:true};
   else delete body.stream_options;
   // Apply case-insensitive overrides in order. Never forward the caller's site credentials.
   const baseHeaders = new Headers({"Content-Type":"application/json",
-    "Accept":request.stream?"text/event-stream":"application/json",
-    "Authorization":"Bearer " + (options.apiKey ?? auth.key)});
+    "Accept":request.stream?"text/event-stream":"application/json"});
+  const credential=options.apiKey ?? auth.key ?? auth.access;
+  if (meta.messages) baseHeaders.set("anthropic-version","2023-06-01");
+  if (credential) {
+    if (meta.messages && auth.type==="api") baseHeaders.set("x-api-key", credential);
+    else baseHeaders.set("authorization","Bearer "+credential);
+  }
   for (const extra of [info.options?.headers, model.headers, options.headers]) {
     if (extra) new Headers(extra).forEach((value,key)=>baseHeaders.set(key,value));
   }
@@ -158,6 +181,7 @@ async function call(request, id, signal, provider) {
   }
   if (!request.stream) {
     const reply = await response.json();
+    if (meta.messages) return reply;
     if (!reply?.choices?.[0]?.message || reply.error) throw new Error("invalid response");
     return {...reply, model:request.model};
   }
@@ -172,6 +196,13 @@ async function call(request, id, signal, provider) {
       if (!line.startsWith("data:")) continue;
       const data=line.slice(5).trim();
       if (!data) continue;
+      if (meta.messages) {
+        const event=JSON.parse(data);
+        if (event.type==="error") throw new Error("invalid response");
+        await send(id,{chunk:event});
+        if (event.type==="message_stop") return null;
+        continue;
+      }
       if (data==="[DONE]") {
         if (!tail.length) throw new Error("missing finish");
         for (const chunk of tail) await send(id,{chunk});
@@ -205,14 +236,21 @@ async function dispatch(id, request) {
     }
     const provider = providers.get(target);
     if (!provider) throw new Error("missing provider");
-    const state = {auth:{type:"api", key:request.key},signal:ctrl.signal};
-    if (provider.meta.custom_url) {
-      const validate = provider.login.prompts[0].validate;
+    const state = {id,auth:request.auth||{type:"api", key:request.key},signal:ctrl.signal,
+      managed:!!request.auth,persist:!!request.persist};
+    if (["begin","finish"].includes(request.operation)) {
+      const result=await scope.run(state,()=>login(provider,request,ctrl.signal));
+      await send(id,{result});
+      return;
+    }
+    if (!request.auth && provider.meta.custom_url) {
+      const validate = provider.hooks.auth.methods.find(m=>m.type==="api"&&!m.authorize)
+        ?.prompts?.find(p=>p.key==="baseURL")?.validate;
       if (validate && await validate(request.base_url)) throw new Failure(400,"插件不接受这个上游地址");
       state.auth.metadata = {baseURL:request.base_url};
     }
     const result = await scope.run(state,()=>call(request,id,ctrl.signal,provider));
-    await send(id,{result});
+    await send(id,{result:request.connect?{models:result,auth:state.auth}:result});
   } catch (e) {
     const failure = e instanceof Failure ? e : ctrl.signal.aborted ?
       new Failure(504,"插件请求超时") : new Failure(502,"喜鹊插件加载失败或返回了不完整的响应");

@@ -282,7 +282,7 @@ def _client_ip(request):
     return throttle.client_ip(request)
 
 
-def _authorize_gateway(authorization, model, x_api_key=None, *, request, body=None, units=1):
+def _authorize_gateway(authorization, model, x_api_key=None, *, request, body=None, units=1, chat_hooks=False):
     """网关热路径鉴权 + 计费预检。返回 (user, group) 或 (None, None)(master key 兜底)。
 
     - master key(config.API_KEY): 内部/兜底,跳过用户体系与限流。
@@ -301,6 +301,9 @@ def _authorize_gateway(authorization, model, x_api_key=None, *, request, body=No
         return user, group
     tok = (authorization or x_api_key or "").replace("Bearer ", "").strip()
     if secret_equal(tok, config.API_KEY):
+        if chat_hooks:
+            from core import magpie_extensions
+            request.state.plugin_hooks = magpie_extensions.before_chat(body)
         return None, None  # master key 兜底,不计费不限流
     resolved = BILLING.resolve_user_by_key(tok)
     if not resolved:
@@ -308,6 +311,14 @@ def _authorize_gateway(authorization, model, x_api_key=None, *, request, body=No
     user, group = resolved
     user = dict(user)  # 单次请求的报价不能写回密钥缓存。
     _check_model_access(group, model, user.get("_api_key"), request)
+    if chat_hooks:
+        from core import magpie_extensions
+        request.state.plugin_hooks = magpie_extensions.before_chat(body)
+        if request.state.plugin_hooks:
+            actual = _canonical_model(body["model"])
+            if actual != model:
+                _check_model_access(group, actual, user.get("_api_key"), request)
+            model = actual
     _enforce_limits(user, group, model, request=request, body=body, units=units)
     return user, group
 
@@ -935,8 +946,10 @@ def _openai_stream(body, usage_holder=None):
 @app.post("/v1/chat/completions")
 def chat_completions(body: dict, request: Request, authorization: str = Header(None)):
     model = body.get("model", "")
-    user, group = _authorize_gateway(authorization, model,
-                                     request=request, body=body)
+    from core import magpie_extensions
+    user, group = _authorize_gateway(authorization, model, request=request, body=body, chat_hooks=True)
+    chain = getattr(request.state, "plugin_hooks", ())
+    model = body.get("model", "")
     messages = body.get("messages") or []
     stream = bool(body.get("stream", False))
     if not messages:
@@ -953,7 +966,7 @@ def chat_completions(body: dict, request: Request, authorization: str = Header(N
     if stream:
         return _stream_chat_billed(body, user, group, channel, adapter,
                                    messages, model, started, request_id,
-                                   client_ip=_client_ip(request))
+                                   client_ip=_client_ip(request), chain=chain)
 
     served = {}
     resp = _openai_nonstream(body, served=served)
@@ -973,7 +986,7 @@ def chat_completions(body: dict, request: Request, authorization: str = Header(N
             request_id=request_id, end_reason="done",
             # 非流协议在完整 JSON 返回前没有可见 token，首字即响应到达。
             first_token_ms=elapsed_ms, client_ip=_client_ip(request))
-    return resp
+    return magpie_extensions.after_chat(chain, resp) if chain else resp
 
 
 def _request_id(request=None):
@@ -988,7 +1001,7 @@ def _request_id(request=None):
 
 
 def _stream_chat_billed(body, user, group, channel, adapter, messages, model,
-                        started, request_id, client_ip=None):
+                        started, request_id, client_ip=None, chain=()):
     """流式对话 + 结算,网关与在线体验共用。
 
     两条入口只在「怎么认人」上不同(sk- key vs JWT),出字与记账必须是同一段
@@ -1017,8 +1030,12 @@ def _stream_chat_billed(body, user, group, channel, adapter, messages, model,
             request_id=request_id, end_reason=end_reason,
             first_token_ms=usage_holder.get("frt_ms"), client_ip=client_ip)
 
+    source = _openai_stream(body, usage_holder)
+    if chain and any("onEvent" in item["details"]["hooks"] for _, item, _ in chain):
+        from core import magpie_extensions
+        source = magpie_extensions.events(source, chain)
     return _BilledStreamingResponse(
-        _billed_stream(_openai_stream(body, usage_holder), usage_holder, settle),
+        _billed_stream(source, usage_holder, settle),
         media_type="text/event-stream",
         headers={"X-Request-Id": request_id})
 

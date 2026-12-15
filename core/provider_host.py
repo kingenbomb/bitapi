@@ -99,7 +99,7 @@ class _Worker:
             inbox = self.pending[ident] = queue.Queue(maxsize=512)
             return ident, inbox
 
-    def exchange(self, ident, inbox, request, on_chunk):
+    def exchange(self, ident, inbox, request, on_chunk, on_auth):
         finished = False
         try:
             self._write({"id": ident, "request": request})
@@ -111,6 +111,11 @@ class _Worker:
                     # blocked. Drain its other requests on the old process only.
                     self.retire()
                     raise UpstreamError(504, "插件响应超时") from None
+                if "auth" in frame:
+                    if not on_auth:
+                        raise UpstreamError(502, "插件无法更新账号")
+                    on_auth(frame["auth"])
+                    continue
                 if "chunk" in frame:
                     on_chunk(frame["chunk"])
                     continue
@@ -158,7 +163,7 @@ class ProviderHost:
                     "active": self.active, "calls": self.calls, "errors": self.errors,
                     "last_ms": self.last_ms, "last_error": self.last_error}
 
-    def call(self, request, on_chunk=None):
+    def call(self, request, on_chunk=None, *, on_auth=None):
         with self.lock:
             if not self.enabled:
                 raise UpstreamError(503, "反代插件未启用")
@@ -173,11 +178,11 @@ class ProviderHost:
             self.calls += 1
         started = time.monotonic()
         try:
-            return worker.exchange(ident, inbox, request, on_chunk)
+            return worker.exchange(ident, inbox, request, on_chunk, on_auth)
         except UpstreamError as exc:
             with self.lock:
                 self.errors += 1
-                self.last_error = str(exc)
+                self.last_error = "插件调用失败" if request.get("auth") else str(exc)
             raise
         finally:
             with self.lock:

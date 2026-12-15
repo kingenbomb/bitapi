@@ -1,4 +1,4 @@
-"""Bridge inspected Magpie npm packages to the existing installed-provider lifecycle."""
+"""Bridge inspected npm and GitHub packages to the installed-provider lifecycle."""
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -10,11 +10,13 @@ import time
 from uuid import uuid4
 
 from adapters.openai_compat import UpstreamError
-from core import magpie_packages as packages, magpie_pages, model_catalog, provider_plugins as plugins
+from core import adapter, magpie_packages as packages, magpie_pages, model_catalog, provider_plugins as plugins
 from core.magpie_packages import PackageError
+from core import magpie_extensions as extensions
 from core.provider_host import ProviderHost
 
 _RUNNER = Path(__file__).with_name("magpie_worker.mjs")
+_LOGIN = _RUNNER.with_name("magpie_login.mjs")
 _MANIFEST = "magpie_packages"
 _INSTALLING = threading.Lock()
 _active = None
@@ -33,20 +35,32 @@ def _store(db):
     return path.with_name(path.name + ".magpie")
 
 
-def _launch(root, remote, script):
+def _launch(root, remote, profile, script):
     if root.resolve() != root or not script.is_file() or not _RUNNER.is_file():
         raise UpstreamError(503, "喜鹊插件文件缺失，请重新安装")
     try:
         node = packages.node()
     except PackageError as exc:
         raise UpstreamError(503, str(exc)) from exc
+    flags, home = [], []
+    if profile:
+        cache = root / ("profile-" + hashlib.sha256(remote.encode()).hexdigest()[:24])
+        if cache.is_symlink() or cache.resolve() != cache:
+            raise UpstreamError(503, "插件缓存目录无效")
+        cache.mkdir(mode=0o700, exist_ok=True)
+        flags = ["--allow-fs-write=" + str(cache)]
+        home = [str(cache)]
     return [node, "--permission", "--no-warnings", "--experimental-transform-types", "--max-old-space-size=256",
             "--allow-fs-read=" + str(root), "--allow-fs-read=" + str(_RUNNER),
-            str(_RUNNER), str(root), remote]
+            "--allow-fs-read=" + str(_LOGIN), *flags, str(_RUNNER), str(root), remote, *home]
 
 
-def _host(root, remote=""):
-    return ProviderHost(root / "package" / "package.json", launch=partial(_launch, root, remote))
+def _host(root, remote="", profile=False):
+    return ProviderHost(root / "package" / "package.json", launch=partial(_launch, root, remote, profile))
+
+
+class UnsupportedProvider(PackageError):
+    """A recognized provider needs a different login or transport."""
 
 
 def _inspect(root):
@@ -61,9 +75,11 @@ def _inspect(root):
     if not isinstance(info, dict) or not isinstance(info.get("providers"), list):
         raise PackageError("插件检查未返回有效的供应商信息")
     if not info["providers"]:
-        reasons = {"login": "插件需要浏览器登录、OAuth 或自定义授权，当前只支持直接填写 API Key",
-                   "protocol": "此插件要求专用协议或原始请求透传，当前兼容层仅支持 Chat Completions",
+        reasons = {"login": "没有可用的 OAuth 登录入口或 API Key 方式，请核对插件的授权声明",
+                   "protocol": "此插件使用专用协议或原始透传，目前支持 Chat Completions 和 Messages",
                    "load": "插件初始化失败，请检查宿主依赖及 Node.js 兼容性"}
+        if info.get("reason") in ("login", "protocol"):
+            raise UnsupportedProvider(reasons[info["reason"]])
         raise PackageError(reasons.get(info.get("reason"), "未找到兼容的 OpenCode 供应商入口"))
     return info["providers"]
 
@@ -86,8 +102,11 @@ def _metadata(package, providers):
             continue
         models = data.get("models")
         limit = data.get("concurrency")
+        lead = data.get("refresh_lead")
         result[_id(package, remote)] = {
             "remote": remote, "name": str(data.get("name") or remote)[:80], "base_url": url,
+            "methods": data.get("methods") or [], "messages": bool(data.get("messages")),
+            "refresh_lead": min(max(lead, 0), 3600000) if type(lead) is int else None,
             "custom_url": bool(data.get("custom_url")),
             "models": [m for m in models if valid_model(m)][:500] if isinstance(models, list) else [],
             "concurrency": limit if type(limit) is int and 0 < limit <= 1000 else 0}
@@ -109,6 +128,14 @@ class MagpieProvider(plugins.Provider):
     concurrency: int
     integrity: str
     custom_url: bool
+    revision: str = ""
+    npm_name: str = ""
+    methods: tuple = ()
+    refresh_lead: int | None = None
+
+    @property
+    def profile(self):
+        return any(method["type"] == "oauth" for method in self.methods)
 
     def accepts(self, base):
         return self.custom_url or not self.base_url or self.base_url == base
@@ -121,13 +148,28 @@ class MagpieProvider(plugins.Provider):
 
     def change(self, db, action):
         if action in ("install", "upgrade"):
-            raise PackageError("请在喜鹊目录中核对 npm 包及版本后安装")
+            raise PackageError("请在插件目录中核对来源与版本后安装")
         if action == "enable":
             packages.node()
+        elif action in ("disable", "uninstall"):
+            from core import magpie_accounts
+            magpie_accounts.cancel_all(self.id)
         super().change(db, action)
 
     def describe(self, db):
-        return {**super().describe(db), "package": self.package, "remote": self.remote,
+        origin = {"repository": "https://github.com/" + self.package.removeprefix("github:"),
+                  "revision": self.revision, "npm_name": self.npm_name} if self.revision else {}
+        data = super().describe(db)
+        from core import pool_state
+        for channel in data["channels"]:
+            ad = adapter.get_adapter(channel["name"])
+            channel["model_ids"] = list(ad.models) if ad else []
+            with pool_state.DB._conn() as conn:
+                rows = conn.execute("SELECT CASE WHEN json_valid(meta) THEN json_extract(meta, '$.magpie') END FROM accounts "
+                                    "WHERE channel=? LIMIT 2", (channel["name"],)).fetchall()
+            channel["connection"] = len(rows) == 1 and rows[0][0] == 1
+        return {**data, **origin, "package": self.package, "remote": self.remote,
+                "methods": self.methods, "custom_url": self.custom_url,
                 "models": self.models, "concurrency": self.concurrency, "integrity": self.integrity}
 
 
@@ -144,19 +186,72 @@ def mounted(db, existing, restart):
             if not restart and old and old.host.script.parent.parent == root:
                 result[uid] = old
                 continue
+            methods = tuple(row.get("methods") or [{"id":0, "label":"API Key", "type":"api", "fields":[]}])
+            profile = any(m["type"] == "oauth" for m in methods)
+            protocol = "/messages" if row.get("messages") else "/chat/completions"
             result[uid] = MagpieProvider(
-                uid, row["name"], record["version"], row["base_url"], "/chat/completions",
-                "通过喜鹊兼容层调用 " + row["name"] + "，使用渠道的 API Key。",
-                _host(root, row["remote"]), package, row["remote"], tuple(row["models"]),
-                row["concurrency"], record["integrity"], row.get("custom_url", False))
+                uid, row["name"], record["version"], row["base_url"], protocol,
+                " · ".join(m["label"] for m in methods) + " · " + ("Messages" if row.get("messages") else "Chat Completions"),
+                _host(root, row["remote"], profile), package, row["remote"], tuple(row["models"]),
+                row["concurrency"], record["integrity"], row.get("custom_url", False),
+                record.get("revision", ""), record.get("npm_name", ""), methods, row.get("refresh_lead"))
     return result
 
 
-def preview(db, package, version=None):
+def _resolve(db, package, version, revision):
+    if package.startswith("github:"):
+        from core import magpie_github
+        release = magpie_github.release(package, revision)
+        if version and release.version != version:
+            raise PackageError("GitHub 版本已发生变化，请重新核对")
+        return release
+    if revision:
+        raise PackageError("仅 GitHub 插件可以指定提交")
+    return packages.release(package, version, db)
+
+
+def recheck(db, package, integrity):
+    """Promote an explicitly rechecked, previously pending GitHub bundle in place."""
+    if not _INSTALLING.acquire(blocking=False):
+        raise PackageError("已有插件正在安装，请稍后重试")
+    try:
+        item = extensions.records(db).get(package) or {}
+        if not item.get("pending") or item.get("integrity") != integrity or not item.get("revision"):
+            raise PackageError("插件状态已变化，请刷新列表")
+        providers = _metadata(package, _inspect(extensions._root(db, item)))
+        with model_catalog.write_lock, extensions._LOCK:
+            table = extensions.records(db)
+            manifest = db.get_setting(_MANIFEST) or {}
+            if table.get(package) != item or package in manifest:
+                raise PackageError("插件状态已变化，请刷新列表")
+            del table[package]
+            manifest[package] = {key:item[key] for key in
+                                 ("version","bundle","integrity","revision","npm_name","repository")}
+            manifest[package]["providers"] = providers
+            with db._conn() as conn:
+                db.set_setting(_MANIFEST, manifest, transaction=conn)
+                db.set_setting(extensions._SETTING, table, transaction=conn)
+                for uid in providers:
+                    db.set_setting("provider_plugin." + uid, {"version":item["version"], "enabled":False},
+                                   transaction=conn)
+            plugins.restore(db, sync=True)
+            return [plugins.PROVIDERS[uid].describe(db) for uid in providers]
+    finally:
+        _INSTALLING.release()
+
+
+def preview(db, package, version=None, revision=None):
     global _previewed
     packages.node()
-    release = packages.release(package, version)
-    prior = magpie_pages.record(db) if release.page else (db.get_setting(_MANIFEST) or {}).get(package, {})
+    release = _resolve(db, package, version, revision)
+    if release.revision and extensions.records(db).get(package, {}).get("pending"):
+        raise PackageError("请先在已安装插件中重新识别登录方式，或卸载后再更新")
+    if release.kind != "provider":
+        prior = extensions.records(db).get(package, {})
+        if prior.get("enabled"):
+            raise PackageError("请先停用该扩展，再核对版本")
+    else:
+        prior = magpie_pages.record(db) if release.page else (db.get_setting(_MANIFEST) or {}).get(package, {})
     if release.page and prior.get("enabled"):
         raise PackageError("请先停用模型指纹检测，再重新安装")
     if release.dependencies and not packages.bun():
@@ -165,7 +260,9 @@ def preview(db, package, version=None):
     # below and digest verification against the downloaded bytes are never skipped.
     _previewed = (time.monotonic() + 120, release, db.path)
     return {"package": package, "version": release.version, "integrity": release.integrity,
-            "kind": "page" if release.page else "provider",
+            "kind": "page" if release.page else release.kind,
+            "extension": release.kind != "provider", "permissions": release.permissions,
+            **release.origin, "source": "github" if release.revision else "community" if release.community else "npm",
             "dependencies": [f"{name}@{spec}" for name, spec in release.dependencies],
             "previous": prior.get("integrity"),
             "previous_version": prior.get("version")}
@@ -199,7 +296,7 @@ def _publish(db, release, previous, providers, root):
                 or destination.exists() or destination.is_symlink()):
             raise PackageError("插件安装目录无效")
         root.rename(destination)
-        manifest[release.package] = {"version": release.version, "integrity": release.integrity,
+        manifest[release.package] = {**release.origin, "version": release.version, "integrity": release.integrity,
                                      "providers": providers, "bundle": destination.name}
         with db._conn() as conn:
             db.set_setting(_MANIFEST, manifest, transaction=conn)
@@ -215,23 +312,34 @@ def _publish(db, release, previous, providers, root):
         return [plugins.PROVIDERS[uid].describe(db) for uid in providers]
 
 
-def install(db, package, version, integrity, previous, *, user_id=None, mirror=False):
+def install(db, package, version, integrity, previous, *, user_id=None, mirror=False, revision=None):
     global _active
     if not _INSTALLING.acquire(blocking=False):
         raise PackageError("已有插件正在安装，请稍后再试")
     try:
+        if package.startswith("github:") and (not revision or mirror):
+            raise PackageError("请确认 GitHub 提交版本，GitHub 插件不使用 npm 镜像")
         progress = packages.InstallProgress(package, version, mirror)
         _active = (db.path, user_id, progress)
-        if package != packages.FINGERPRINT:
-            with model_catalog.write_lock:
-                _check_previous(db, db.get_setting(_MANIFEST) or {}, package, previous)
         packages.node()
         cached = _previewed
         if (cached and cached[0] > time.monotonic() and cached[2] == db.path and cached[1].package == package
-                and cached[1].version == version and cached[1].integrity == integrity):
+                and cached[1].version == version and cached[1].integrity == integrity
+                and cached[1].revision == (revision or "")):
             release = cached[1]
+            if package != packages.FINGERPRINT and not release.revision:
+                packages._validate_name(package, db)
         else:
-            release = packages.release(package, version)
+            release = _resolve(db, package, version, revision)
+        if release.kind != "provider":
+            prior = extensions.records(db).get(package, {})
+            if prior.get("enabled") or prior.get("integrity") != previous:
+                raise PackageError("扩展已启用或版本有变化，请重新确认")
+        elif not release.page:
+            if package in extensions.records(db):
+                raise PackageError("不能覆盖已安装的扩展")
+            with model_catalog.write_lock:
+                _check_previous(db, db.get_setting(_MANIFEST) or {}, package, previous)
         if integrity != release.integrity:
             raise PackageError("安装包与确认的校验值不一致，请重新核对")
         store = _store(db)
@@ -246,7 +354,16 @@ def install(db, package, version, integrity, previous, *, user_id=None, mirror=F
                 progress.stage("publish")
                 return [magpie_pages.publish(db, release, previous, root)]
             progress.stage("inspect")
-            providers = _metadata(package, _inspect(root))
+            if release.kind != "provider":
+                return [extensions.publish(db, release, previous, root)]
+            try:
+                providers = _metadata(package, _inspect(root))
+            except UnsupportedProvider as exc:
+                if not release.revision or previous is not None:
+                    raise
+                # No routes, account bindings or worker for an incompatible GitHub package.
+                progress.stage("publish")
+                return [extensions.publish(db, release, previous, root, pending=str(exc))]
             progress.stage("publish")
             return _publish(db, release, previous, providers, root)
     except OSError as exc:
