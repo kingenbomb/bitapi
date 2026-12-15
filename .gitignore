@@ -9,6 +9,7 @@ poolgate.db
 poolgate.db-*
 pool.db
 pool.db-*
+*.secrets.json
 # 本地隐私偏好、媒体授权及短期资料包
 *.privacy.sqlite3
 *.privacy.sqlite3-*

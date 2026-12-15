@@ -93,8 +93,7 @@ class ShareKeysTest(unittest.TestCase):
         portal_state.rebind(fresh)
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
-        r = cls.client.post("/api/register", json={"email": "root@gmail.com",
-                                                   "password": "secret123"})
+        r = cls.client.setup_admin()
         assert r.status_code == 200, r.text
         cls.admin_h = {"Authorization": "Bearer " + r.json()["token"]}
         cls._patch = mock.patch.object(OpenAICompatAdapter, "_post", fake_post)

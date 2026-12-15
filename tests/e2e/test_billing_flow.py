@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """端到端计费闭环:真实 uvicorn 子进程 + mock 支付 + 返佣插件。
 
-  注册管理员 → 建 balance 组 → 注册被邀请人 → 下单 → 支付回调 → 余额到账
+  自动初始化管理员 → 建 balance 组 → 注册被邀请人 → 下单 → 支付回调 → 余额到账
   → 邀请人收到返佣 → 建 key 调 /v1/chat/completions 扣费 → 流水可查
   → 回调重放 10 次只到账一次 → 余额清零后 402
 
@@ -83,6 +83,9 @@ def main():
         "BITAPI_API_KEY": MASTER,
         "BITAPI_ADMIN_KEY": ADMIN,
         "BITAPI_JWT_SECRET": "e2e-secret",
+        "BITAPI_AUTO_SETUP": "true",
+        "BITAPI_ADMIN_EMAIL": "admine2e@gmail.com",
+        "BITAPI_ADMIN_PASSWORD": "secret123",
         # 本用例验证返佣关系；个人返佣码只在开放注册时用于归因。
         "BITAPI_REQUIRE_INVITE": "0",
         "BITAPI_PAYMENT_PROVIDERS": "mock,epay",
@@ -149,11 +152,13 @@ def test_billing_flow():
 
 
 def run():
-    print("\n[1] 注册管理员(首个用户免邀请码)")
-    s, b = req("POST", "/api/register",
+    print("\n[1] 登录自动初始化的管理员")
+    s, b = req("POST", "/api/login",
                {"email": "admine2e@gmail.com", "password": "secret123"})
-    check("首个用户注册成为 admin", s == 200 and b.get("role") == "admin", f"{s} {b}")
+    check("首次启动已创建 admin", s == 200 and b.get("role") == "admin", str(s))
     admin_tok = b["token"]
+    s, b = req("GET", "/api/me", token=admin_tok)
+    check("管理员身份和邀请信息", s == 200 and b["role"] == "admin" and bool(b["aff_code"]))
     admin_aff = b["aff_code"]
 
     print("\n[2] 建 balance 计费组 + 定价($1/1M in, $2/1M out)")

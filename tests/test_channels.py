@@ -103,8 +103,7 @@ class ChannelsTest(unittest.TestCase):
         pricing_catalog._load_builtin()
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
-        r = cls.client.post("/api/register", json={"email": "root@gmail.com",
-                                                   "password": "secret123"})
+        r = cls.client.setup_admin()
         assert r.status_code == 200, r.text
         cls.admin_h = {"Authorization": "Bearer " + r.json()["token"]}
         r = cls.client.post("/api/register", json={"email": "u@gmail.com",

@@ -1,8 +1,15 @@
 # 部署
 
-三种起法,同一份代码。前置只有一条:**三个密钥必须改**(`BITAPI_JWT_SECRET` / `BITAPI_API_KEY` / `BITAPI_ADMIN_KEY`)。它们都有能用的默认值,本地起一下方便,但监听到非回环地址还用默认值等于没有密码 —— 进程会拒绝启动(`core/preflight.py`),不再只是 README 里一句提醒。确实要在内网裸跑,设 `BITAPI_ALLOW_DEFAULT_SECRETS=1` 明确写下来。
+## 首次初始化
 
-环境变量样板在 [`.env.example`](../.env.example),抄成 `.env` 填好。`.env` 在 `.gitignore` 里,永远不进仓。
+新库创建管理员无需 SMTP、邮箱验证码或邀请码。已有用户或已完成初始化的库不会再次创建管理员。升级时保留原有数据库、密钥和环境配置。
+
+| 启动方式 | 管理员登录方式 |
+| --- | --- |
+| Docker 或设置 `AUTO_SETUP=true` | 使用 `ADMIN_EMAIL`（默认 `admin@example.com`）登录。若未设置 `ADMIN_PASSWORD`，在首次启动日志中搜索 `admin password`。预设密码为 8 至 128 位，日志不展示预设值。 |
+| 直接运行或设置 `AUTO_SETUP=false` | 打开 `/setup`，填入当前启动日志中的 `setup code`、邮箱和密码。留空密码时，页面只显示一次生成的密码。完成后安装码失效。 |
+
+实例首次运行会补齐未设置的 `BITAPI_JWT_SECRET`、`BITAPI_API_KEY` 和 `BITAPI_ADMIN_KEY`。生成值写入数据库同级的 `<数据库文件名>.secrets.json`，Linux 文件权限为 `0600`。环境变量优先。请妥善保存该文件，防止日志、`.env` 和密钥文件外泄。首次登录后请修改随机密码。线上站点使用 HTTPS，并将 [`.env.example`](../.env.example) 中的 `BITAPI_SITE_URL` 改为实际站点地址。
 
 ## 网关并发与存储
 
@@ -11,13 +18,15 @@
 ## 一、Docker(推荐给第一次部署的人)
 
 ```bash
-cp .env.example .env        # 填密钥、站点地址、SMTP、告警地址
-docker compose up -d
-docker compose logs -f      # 看到「Application startup complete」即好
+# Linux 的挂载目录需要让容器用户 UID 10001 可写。若目录已有权限可跳过。
+sudo setfacl -m u:10001:rwx ./data
+docker compose up -d --build --wait
+docker compose logs bit-api | grep 'admin password'
 ```
 
 - 容器里监听 `0.0.0.0:8080`,compose 只把它映射到宿主机 `127.0.0.1:8080`,对外由 nginx 做 TLS(见下)
-- `./data` 挂到容器 `/data`:库(`bitapi.db`)、备份(`backups/`)、价目表都在这一个目录里。**备份它就是备份全部**
+- Compose 需要支持可选的 `env_file`，可先运行 `docker compose config --quiet` 检查。如需自定义，启动前将 `.env.example` 复制为 `.env` 并填写配置。
+- `./data` 挂到容器 `/data`，包含数据库、生成的密钥文件、备份和价目表。数据库定时备份不含密钥文件。
 - 镜像构建时把 tiktoken 的编码表拉好了,线上容器不出网也能精确估算 token
 - 单 worker 是前提(限流、渠道开关、告警去重都是进程内状态),不要 scale
 
@@ -29,7 +38,7 @@ docker compose logs -f      # 看到「Application startup complete」即好
 useradd --system --home /opt/bit-api bitapi
 git clone <repo> /opt/bit-api && cd /opt/bit-api
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-cp .env.example .env && $EDITOR .env
+cp .env.example .env && $EDITOR .env   # 使用网页向导时设置 AUTO_SETUP=false
 cp deploy/bit-api.service /etc/systemd/system/
 chown -R bitapi:bitapi /opt/bit-api
 systemctl enable --now bit-api
@@ -46,7 +55,7 @@ journalctl -u bit-api -f
 
 ```bash
 pip install -r requirements.txt
-python main.py                 # 默认 0.0.0.0:8080;密钥是默认值时会拒绝 —— 加 BITAPI_HOST=127.0.0.1 或改密钥
+BITAPI_HOST=127.0.0.1 python main.py
 ```
 
 ## nginx
@@ -67,7 +76,7 @@ Compose 使用只读根文件系统、可写 `/data` 和 `/tmp`；产号结果�
 
 ## 控制台模块与静态资源
 
-将 `routers/web_assets.py`、`core/usage_reports.py`、`core/operations_report.py` 与门户路由、用户库、`portal.html`、`portal-app.js` 及其脚本和样式一同发布。登录成功后才用到的脚本也须包含在发布包内。后台用户目录使用新版 `include_context` 响应，同一个站点应使用配套版本的前后端。
+将 `core/first_run.py`、`core/preflight.py`、`routers/portal_setup.py`、`routers/web_assets.py`、`core/usage_reports.py`、`core/operations_report.py` 与启动入口、会话防护、门户路由、用户库、`portal.html`、`portal-app.js` 及其脚本和样式一同发布。登录成功后才用到的脚本也须包含在发布包内。后台用户目录使用新版 `include_context` 响应，同一个站点应使用配套版本的前后端。
 
 公开页面和合适大小的静态文本文件支持 gzip。反向代理需保留 `Vary: Accept-Encoding`、`Cache-Control: no-cache` 和 `ETag`，浏览器再次校验相同版本时应收到 304。检查普通请求、压缩请求、范围下载以及流式回答。维持现有单 worker 配置和流式传输设置。
 
@@ -111,7 +120,7 @@ Compose 使用只读根文件系统、可写 `/data` 和 `/tmp`；产号结果�
 
 ## 上线前核对
 
-- [ ] 三个密钥已改;`BITAPI_SITE_URL` 是公网域名(支付回调、找回密码链接都用它)
+- [ ] 已完成管理员初始化并登录。实例密钥妥善保存，`BITAPI_SITE_URL` 使用公网 HTTPS 域名。
 - [ ] 管理台「后台设置」核对功能开关、邀请码、注册赠额、默认分组、SMTP 和支付渠道。在「邮件与通知」核对模板和测试发信。启用支付前检查 HTTPS 回调地址、商户身份、渠道开关与收银白名单，使用稳定的 `BITAPI_JWT_SECRET` 保留密钥解密能力。提示词审计默认关闭，开启前确认外部节点的数据处理范围。
 - [ ] 需要附加验证时按[人机验证与注册短信](operations.md#人机验证与注册短信)配置。首次启动会建立 `registration_sms` 表，默认关闭附加验证。验证域名、反代 Host、短信签名和模板，保管好用于解密的 `BITAPI_JWT_SECRET`。
 - [ ] 后台页面和服务端使用同一版本。用管理员登录核对用户详情、慢请求筛选、插件商城和号池，确认 `GET /api/admin/plugins` 可访问且返回 `providers` 和 `reward_channels`。
@@ -121,6 +130,8 @@ Compose 使用只读根文件系统、可写 `/data` 和 `/tmp`；产号结果�
 - [ ] 在「后台设置 → 系统与备份」确认间隔、保留份数和首份备份，部署环境指定备份目录。
 
 ## 恢复
+
+恢复时保留原环境变量和对应的 `<数据库文件名>.secrets.json` 文件。更换数据库路径时一并调整密钥文件路径。已完成初始化的数据库缺少必需密钥时会拒绝启动，修改 `ADMIN_PASSWORD` 不会重置已有密码。
 
 停服务 → 把 `backups/bitapi-YYYYmmdd-HHMMSS.db` 复制成库文件的路径(先把现有的连同 `-wal` / `-shm` 挪走)→ 启动。备份是普通 SQLite 文件,`sqlite3 backups/xxx.db "select count(*) from users"` 就能验。详见 [operations.md](operations.md)。
 

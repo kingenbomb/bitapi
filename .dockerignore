@@ -8,6 +8,7 @@ __pycache__
 *.log
 *.db
 *.db-*
+**/*.secrets.json
 **/*.magpie/
 **/*.privacy.sqlite3*
 media/

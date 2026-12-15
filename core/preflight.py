@@ -12,6 +12,10 @@ BITAPI_ALLOW_DEFAULT_SECRETS=1 可以强行放过 —— 给「我就是在内�
 但要他明确写下来。
 """
 import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
 
 import config
 
@@ -39,6 +43,37 @@ def default_secrets_in_use():
                "BITAPI_ADMIN_KEY": config.ADMIN_KEY}
     return [k for k, v in current.items() if not (v or "").strip()
             or v == DEFAULTS[k] or v in PLACEHOLDERS]
+
+
+def prepare_secrets(*, fresh):
+    """Keep generated secrets outside the database that they protect."""
+    missing = default_secrets_in_use()
+    if not missing:
+        return
+    db = Path(config.DB_PATH)
+    path = db.with_name(db.name + ".secrets.json")
+    if fresh and not path.exists():
+        values = {key: secrets.token_urlsafe(36) for key in missing}
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass  # Another initializer owns the file. Never replace its secrets.
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(values, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+    if not path.exists():
+        return  # Existing installations keep the original preflight policy.
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or any(
+                not isinstance(saved.get(k), str) or len(saved[k]) < 32 for k in missing):
+            raise ValueError
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"无法读取初始化密钥，请恢复 {path.name} 或补齐环境变量") from exc
+    for key in missing:
+        setattr(config, key.removeprefix("BITAPI_"), saved[key])
 
 
 def check(host=None, allow_default=None):

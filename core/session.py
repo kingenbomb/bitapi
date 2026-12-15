@@ -71,6 +71,9 @@ class SessionMiddleware:
         if cookie_auth and not auth.decode_session_token(cookie_auth):
             cookie_auth = None  # 过期或密钥轮换后的旧 cookie 不能挡住重新登录与退出。
         if protected and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            if (request.url.path != "/api/setup" and
+                    getattr(request.app.state, "setup_code", None)):
+                return await JSONResponse({"detail": "请先在 /setup 完成管理员初始化"}, 409)(scope, receive, send)
             origin = request.headers.get("origin")
             if origin and urlsplit(origin).netloc != request.url.netloc:
                 return await JSONResponse({"detail": "cross-origin request denied"}, 403)(scope, receive, send)

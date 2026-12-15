@@ -70,14 +70,13 @@ class PortalFlowTest(unittest.TestCase):
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
         if not USER_DB.get_user_by_email("root@gmail.com"):
-            cls.client.post("/api/register", json={
-                "email": "root@gmail.com", "password": "secret123"})
+            cls.client.setup_admin()
 
     def _register(self, email, password="secret123", invite=""):
         return self.client.post("/api/register", json={
             "email": email, "password": password, "invite_code": invite})
 
-    def test_first_user_is_admin(self):
+    def test_setup_creates_admin_with_invite_code(self):
         admin = USER_DB.get_user_by_email("root@gmail.com")
         self.assertEqual(admin["role"], "admin")
         self.assertTrue(admin["aff_code"])
@@ -738,8 +737,7 @@ class CheckinApiTest(unittest.TestCase):
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
         if not _db().get_user_by_email("root@gmail.com"):
-            cls.client.post("/api/register", json={
-                "email": "root@gmail.com", "password": "secret123"})
+            cls.client.setup_admin()
 
     def setUp(self):
         n = next(self._seq)
@@ -1263,8 +1261,7 @@ class PortalPlazaTest(unittest.TestCase):
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
         if not _db().get_user_by_email("root@gmail.com"):
-            cls.client.post("/api/register", json={
-                "email": "root@gmail.com", "password": "secret123"})
+            cls.client.setup_admin()
 
     def _h(self):
         tok = self.client.post("/api/login", json={
@@ -1477,11 +1474,9 @@ class PortalPlanApiTest(unittest.TestCase):
         USER_DB = portal_state.USER_DB
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
-        # 单独跑这个类时(-k Plan)前面的类不会运行,root 得自己建 —— 库空时
-        # 第一个注册的人就是管理员,后面几个才需要邀请码。
+        # 单独运行这个类时，先在空库显式初始化管理员。
         if not USER_DB.get_user_by_email("root@gmail.com"):
-            cls.client.post("/api/register", json={
-                "email": "root@gmail.com", "password": "secret123"})
+            cls.client.setup_admin()
         for email in ("planbuyer@gmail.com", "planpoor@gmail.com",
                       "planpayer@gmail.com", "plandouble@gmail.com"):
             if not USER_DB.get_user_by_email(email):
@@ -1768,8 +1763,7 @@ class ChannelSwitchApiTest(unittest.TestCase):
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
         if not USER_DB.get_user_by_email("root@gmail.com"):
-            cls.client.post("/api/register", json={
-                "email": "root@gmail.com", "password": "secret123"})
+            cls.client.setup_admin()
 
     def setUp(self):
         self.ah = self._admin_headers()

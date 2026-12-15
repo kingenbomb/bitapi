@@ -7,29 +7,14 @@ import sys
 import uvicorn
 
 import config
-from core import preflight
 
 if __name__ == "__main__":
-    ok, problems = preflight.check()
-    if not ok:
-        print("[bitapi] 拒绝启动:", file=sys.stderr)
-        for p in problems:
-            print("  - " + p, file=sys.stderr)
-        sys.exit(2)
-    # 默认密钥只在回环地址上才允许,所以能走到这里就说明:要么已经改了,要么只有本机能连。
-    # 密钥仍是默认值时打出来提醒;改过的不打 —— 生产日志里不该出现密钥明文。
-    still_default = set(preflight.default_secrets_in_use())
+    # main.py 和 uvicorn server:app 统一在 lifespan 中按实际库状态初始化并检查密钥。
     print("=" * 55)
     print("  bit-api — 极简 LLM API 网关")
     print("=" * 55)
     print(f"  监听:    http://{config.HOST}:{config.PORT}")
-    print("  网关 Key: " + (config.API_KEY if "BITAPI_API_KEY" in still_default
-                            else "(已设置)") + "  (/v1/*, new-api 侧填)")
-    print("  管理 Key: " + (config.ADMIN_KEY if "BITAPI_ADMIN_KEY" in still_default
-                            else "(已设置)") + "  (/admin/*)")
     print(f"  DB:      {config.DB_PATH}")
-    if still_default:
-        print("  提醒:    " + ", ".join(sorted(still_default)) + " 仍是默认值,上线前必须改")
     print("=" * 55, flush=True)
     # timeout_graceful_shutdown:uvicorn 默认会**无限期**等在途请求跑完再退出。
     # 出图请求动辄 40-95 秒,于是每次部署(重启服务)systemd 都要等满
@@ -53,4 +38,5 @@ if __name__ == "__main__":
                 db._conns.close_all()
         sys.stdout.flush()
         sys.stderr.flush()
-        os._exit(0)
+        if sys.exc_info()[0] is None:
+            os._exit(0)

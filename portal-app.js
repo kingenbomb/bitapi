@@ -257,6 +257,105 @@
 </main>`,
   };
 
+  const SetupWizard = {
+    components: { AuthFrame, Ic:P.Ic },
+    setup() {
+      const email = ref("admin@example.com"), code = ref(""), password = ref("");
+      const created = ref(null), busy = ref(false), error = ref(""), closed = ref(false);
+      async function create() {
+        if (busy.value || created.value) return;
+        error.value = "";
+        if (!code.value.trim()) return void (error.value = "请填写启动日志中的安装码");
+        if (!email.value.trim()) return void (error.value = "请填写管理员邮箱");
+        if (password.value && (!password.value.trim() || password.value.length < 8))
+          return void (error.value = "自定义密码至少需要 8 位，也可以留空自动生成");
+        busy.value = true;
+        try {
+          created.value = await api("POST", "/setup", {
+            email:email.value.trim(), password:password.value, setup_code:code.value.trim(),
+          });
+          code.value = "";
+        } catch (e) {
+          closed.value = e.status === 409;
+          error.value = e.message;
+        } finally { busy.value = false; }
+      }
+      async function enter() {
+        if (busy.value) return;
+        busy.value = true;
+        try {
+          const result = await api("POST", "/login", {email:created.value.email,
+            password:created.value.generated_password || password.value});
+          if (result.needs_totp) return location.replace("/portal#/login");
+          setToken(result.token);
+          password.value = "";
+          created.value.generated_password = null;
+          location.replace("/portal#/admin?tab=stats");
+        } catch (e) { error.value = e.message; }
+        finally { busy.value = false; }
+      }
+      return { email, code, password, created, busy, error, closed, create, enter,
+        copy:P.copy, theme, themeOverrides, zhCN:naive.zhCN, dateZhCN:naive.dateZhCN };
+    },
+    template:`
+<n-config-provider :theme="theme" :theme-overrides="themeOverrides" :locale="zhCN" :date-locale="dateZhCN">
+  <n-global-style/>
+  <AuthFrame>
+    <template v-if="closed">
+      <h1>初始化已完成</h1>
+      <n-button class="auth-submit" type="primary" block tag="a" href="/portal#/login">前往登录</n-button>
+    </template>
+    <template v-else-if="created">
+      <h1>管理员已创建</h1>
+      <p class="auth-subtitle">{{ created.email }}</p>
+      <div class="auth-form">
+        <div class="auth-field" v-if="created.generated_password">
+          <label for="setup-result">初始密码</label>
+          <div class="auth-code">
+            <n-input readonly :value="created.generated_password" :input-props="{id:'setup-result'}"/>
+            <n-button @click="copy(created.generated_password,'密码已复制')">复制</n-button>
+          </div>
+          <small>密码只显示一次，请先保存再进入后台。</small>
+        </div>
+        <p class="auth-error" v-if="error" role="alert">{{error}}</p>
+        <n-button class="auth-submit" type="primary" block :loading="busy" @click="enter">
+          {{created.generated_password ? '已保存，进入管理后台' : '进入管理后台'}}
+        </n-button>
+        <a v-if="error" href="/portal#/login">前往登录</a>
+      </div>
+    </template>
+    <template v-else>
+      <h1>初始化 bit-api</h1>
+      <p class="auth-subtitle">创建管理员账号。邮件服务可以稍后配置。</p>
+      <form class="auth-form" @submit.prevent="create">
+        <div class="auth-field">
+          <label for="setup-code">安装码</label>
+          <n-input v-model:value="code" placeholder="启动日志中的 setup code" maxlength="128"
+            :input-props="{id:'setup-code',autocomplete:'one-time-code',spellcheck:false}">
+            <template #prefix><Ic name="key" :size="18"/></template>
+          </n-input>
+        </div>
+        <div class="auth-field">
+          <label for="setup-email">管理员邮箱</label>
+          <n-input v-model:value="email" maxlength="254" placeholder="用于登录管理后台"
+            :input-props="{id:'setup-email',type:'email',autocomplete:'username'}">
+            <template #prefix><Ic name="mail" :size="18"/></template>
+          </n-input>
+        </div>
+        <div class="auth-field">
+          <label for="setup-password">管理员密码</label>
+          <n-input type="password" show-password-on="click" v-model:value="password" maxlength="128"
+            placeholder="留空自动生成，或设置至少 8 位密码"
+            :input-props="{id:'setup-password',autocomplete:'new-password'}"/>
+        </div>
+        <p class="auth-error" v-if="error" role="alert">{{error}}</p>
+        <n-button class="auth-submit" type="primary" block attr-type="submit" :loading="busy">创建管理员</n-button>
+      </form>
+    </template>
+  </AuthFrame>
+</n-config-provider>`,
+  };
+
   const SmsProof = {
     props: { phone:String, code:String, email:String },
     emits: ["update:phone", "update:code"],
@@ -1512,7 +1611,7 @@
 </n-config-provider>`,
   };
 
-  const app = createApp(App);
+  const app = createApp(location.pathname === "/setup" ? SetupWizard : App);
   app.config.globalProperties.$site = window.BitSite;
   app.use(naive).component("MetricValue", P.MetricValue)
     // 收银台由钱包、订单通过 ref 调用。Vue 异步组件会将 ref 交给实际收银台。

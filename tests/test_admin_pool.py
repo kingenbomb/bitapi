@@ -72,7 +72,7 @@ class PoolApiTest(unittest.TestCase):
         portal_state.rebind(cls.fresh)
         cls.addClassCleanup(cls._restore)
         cls.client = TestClient(server.app)
-        r = cls.client.post("/api/register", json={"email": "root@gmail.com", "password": "secret123"})
+        r = cls.client.setup_admin()
         assert r.status_code == 200, r.text
         cls.admin = {"Authorization": "Bearer " + r.json()["token"]}
         r = cls.client.post("/api/register", json={"email": "u@gmail.com", "password": "secret123"})

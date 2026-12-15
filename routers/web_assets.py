@@ -76,6 +76,8 @@ def _entry(request: Request, name: str) -> Response:
 
 @router.get("/", response_class=HTMLResponse)
 def home_ui(request: Request):
+    if getattr(request.app.state, "setup_code", None):
+        return RedirectResponse("/setup", status_code=303, headers={"Cache-Control": "no-store"})
     # Feature visibility must be checked even on a conditional GET.
     if not site_release.enabled(portal_state.USER_DB._conn(), "home"):
         return RedirectResponse("/portal#/login", status_code=303)
@@ -85,6 +87,15 @@ def home_ui(request: Request):
 @router.get("/portal", response_class=HTMLResponse)
 @router.get("/portal/", response_class=HTMLResponse)
 def portal_ui(request: Request):
+    if getattr(request.app.state, "setup_code", None):
+        return RedirectResponse("/setup", status_code=303, headers={"Cache-Control": "no-store"})
+    return _entry(request, "portal.html")
+
+
+@router.get("/setup", response_class=HTMLResponse)
+def setup_ui(request: Request):
+    if not getattr(request.app.state, "setup_code", None):
+        return RedirectResponse("/portal#/login", status_code=303, headers={"Cache-Control": "no-store"})
     return _entry(request, "portal.html")
 
 

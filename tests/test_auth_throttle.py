@@ -109,9 +109,8 @@ class AuthEndpointThrottleTest(unittest.TestCase):
         portal_state.rebind(fresh)
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
-        # 首个用户免码成为 admin
-        r = cls.client.post("/api/register", json={
-            "email": "root@gmail.com", "password": "secret123"})
+        # 单独初始化管理员，普通注册继续受邀请和限流约束
+        r = cls.client.setup_admin()
         assert r.status_code == 200, r.text
 
     def setUp(self):

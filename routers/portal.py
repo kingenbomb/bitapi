@@ -6,7 +6,7 @@
 邮箱注册模式
 强制邀请码(settings.require_invite 覆盖 config.REQUIRE_INVITE)时,invite_code
 只接受管理台发的一次性注册邀请码(invitation 型兑换码)。老用户的 aff_code 仅在
-开放注册时用于绑定返佣关系,不能绕过邀请制。首个用户(库空)免码成为 admin。
+开放注册时用于绑定返佣关系,不能绕过邀请制。管理员由独立初始化流程创建。
 浏览器用 HttpOnly cookie 会话与 CSRF token；脚本继续用 JWT Bearer。
 与网关 /v1/* 的 sk- key 鉴权分离。
 """
@@ -23,6 +23,7 @@ from typing import Literal
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from core.credit import publish_balance_change
+from routers import portal_setup  # noqa: F401  在共享 router 注册初始化入口
 
 import config
 from core import auth, delivery, portal_state, site_release, wallet, workforce

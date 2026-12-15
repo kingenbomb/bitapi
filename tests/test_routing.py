@@ -170,11 +170,10 @@ class FailoverTest(unittest.TestCase):
         portal_state.rebind(fresh)
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
-        r = cls.client.post("/api/register", json={"email": "root@gmail.com",
-                                                   "password": "secret123"})
+        r = cls.client.setup_admin()
         assert r.status_code == 200, r.text
         cls.admin_h = {"Authorization": "Bearer " + r.json()["token"]}
-        cls.uid = r.json()["user_id"]
+        cls.uid = fresh.get_user_by_email("root@gmail.com")["id"]
         cls.sk = cls.client.post("/api/keys", json={"name": "t"}, headers=cls.admin_h).json()["key"]
         cls.h = {"Authorization": "Bearer " + cls.sk}
 

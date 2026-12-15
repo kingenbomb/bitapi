@@ -5,6 +5,7 @@
 <p align="center"><strong>可自托管的 AI 模型网关与管理控制台</strong></p>
 <p align="center">Python 3.12 · FastAPI · SQLite · Vue · MIT</p>
 <p align="center">
+  <a href="#运行界面">运行界面</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#接入第一个模型">接入模型</a> ·
   <a href="#api-接入">API 接入</a> ·
@@ -15,7 +16,7 @@
 
 bit-api 把多个上游模型服务接到一个 API 地址。管理员维护渠道、账号、价格和访问权限，用户在模型广场选型，用自己的密钥调用模型，再按请求号核对费用。切换同一模型背后的供应商时，客户端可以继续使用原来的地址和模型名。
 
-**已有站点账号？** 直接前往站点的「API 密钥」创建密钥，按 [API 接入](#api-接入) 配置客户端。自行部署需要准备 SMTP 发信服务和有权使用的上游凭据。仓库不附带模型权重、账号或调用额度。
+**已有站点账号？** 前往「API 密钥」创建密钥，按 [API 接入](#api-接入) 配置客户端。自行部署可免 SMTP 创建管理员。调用模型前，请准备有权使用的上游凭据。
 
 | 使用场景 | 在 bit-api 中可以做什么 |
 | --- | --- |
@@ -25,50 +26,52 @@ bit-api 把多个上游模型服务接到一个 API 地址。管理员维护渠�
 | 运营服务 | 配置多渠道路由和账号池，发布分组价与套餐，管理充值、兑换、邀请返利和售后。 |
 | 排查异常 | 从管理仪表盘进入调用记录，按请求号查看实际渠道、首字延迟、用量来源和结算结果。 |
 
+## 运行界面
+
+[![工作台概览，展示个人用量、余额和最近七天的 Token 趋势](docs/images/dashboard.png)](docs/images/dashboard.png)
+
+| 管理仪表盘 | 模型广场 | 首次初始化 |
+| :---: | :---: | :---: |
+| [![全站请求、活跃用户与渠道资源](docs/images/admin.png)](docs/images/admin.png) | [![按厂商筛选模型，比较单价和可用性](docs/images/plaza.png)](docs/images/plaza.png) | [![通过网页向导创建管理员](docs/images/setup.png)](docs/images/setup.png) |
+
+截图来自本地运行的演示实例，点击可查看原图。
+
 ## 快速开始
 
-推荐使用 Docker Compose。镜像包含 Python、Node.js 24 和 Bun，前端静态资源随服务发布。单机运行只需 SQLite。
+**首次创建管理员无需 SMTP。** Docker 默认自动建号，直接运行默认打开网页向导。已有用户的数据库会保留原账号、密码和权限。
 
-### 1. 准备配置
+### Docker 自动初始化
+
+镜像包含 Python、Node.js 24 和 Bun。Linux 上请确保容器用户 UID `10001` 对挂载目录 `./data` 有写权限，见[部署指南](docs/deploy.md)。
 
 ```bash
 git clone https://github.com/kingenbomb/bitapi.git
 cd bitapi
-cp .env.example .env
-```
-
-编辑 `.env`，先填好以下配置。首次注册需要接收邮件验证码。
-
-| 配置 | 填写方式 |
-| --- | --- |
-| `BITAPI_JWT_SECRET` | 生成独立随机值，长期保存。会话签名和部分已保存凭据依赖它。 |
-| `BITAPI_API_KEY`、`BITAPI_ADMIN_KEY` | 分别生成网关内部主密钥和号池管理密钥。两者都只供管理员保管。 |
-| `BITAPI_SITE_URL` | 本机使用 `http://127.0.0.1:8080`，上线后改为实际 HTTPS 站点根地址。 |
-| `BITAPI_SMTP_HOST`、`BITAPI_SMTP_PORT`、`BITAPI_SMTP_SECURITY` | 按发信服务商填写。常用组合为 `465` 与 `ssl`，或 `587` 与 `starttls`。 |
-| `BITAPI_SMTP_USER`、`BITAPI_SMTP_PASS`、`BITAPI_SMTP_FROM` | 填写发信账号、SMTP 授权码和发件地址。 |
-
-以下命令用容器生成三个独立随机值，每行用于一项密钥配置。请勿把实际密钥提交到 Git。
-
-```bash
-docker run --rm python:3.12-slim python -c "import secrets; print(*(secrets.token_urlsafe(32) for _ in range(3)), sep='\n')"
-```
-
-### 2. 启动服务
-
-保留容器内的 `BITAPI_HOST=0.0.0.0`。Compose 默认只把端口映射到宿主机的 `127.0.0.1:8080`。Linux 上请确认容器用户 UID `10001` 对挂载目录 `./data` 有写权限。
-
-```bash
 docker compose up -d --build --wait
-docker compose logs --tail=50 bit-api
-curl -fsS http://127.0.0.1:8080/health
+docker compose logs bit-api | grep 'admin password'
 ```
 
-看到 `{"status":"ok"}` 表示网关已响应。健康检查不会调用上游模型。
+打开[控制台](http://127.0.0.1:8080/portal#/login)，使用 `admin@example.com` 和日志中的随机密码登录。PowerShell 用 `docker compose logs bit-api | Select-String 'admin password'` 查询。生成的密码只在创建时打印一次，请保管好启动日志，登录后及时改密。
+
+如需自定义，首次启动前将 [`.env.example`](.env.example) 复制为 `.env`，按需修改以下变量。
+
+| 变量 | 默认行为 |
+| --- | --- |
+| `AUTO_SETUP` | Docker 默认为 `true`。设为 `false` 可改用网页向导。 |
+| `ADMIN_EMAIL` | 自动创建的管理员登录邮箱，默认 `admin@example.com`。 |
+| `ADMIN_PASSWORD` | 留空时随机生成，指定 8 至 128 位密码时不会打印密码。 |
+
+首次启动会为未配置的 JWT 签名密钥、网关主密钥和号池管理密钥生成随机值，保存到数据库同目录的 `bitapi.db.secrets.json`。请将该文件和数据库一起备份。生产站点还需设置 `BITAPI_SITE_URL` 为实际的 HTTPS 地址。
+
+### 直接运行与网页向导
+
+打开[本机首页](http://127.0.0.1:8080/) 会自动进入 `/setup`。填写启动日志中的 `setup code` 和管理员邮箱。密码留空时，向导会生成并展示一次，保存后即可进入管理后台。
 
 <details>
 <summary>使用 Python 3.12 直接运行（Linux、macOS 或 Windows）</summary>
 
-`python main.py` 仅读取进程环境变量。请先在当前终端设置上表中的配置，单独编辑 `.env` 不会生效。例如，Bash 用 `export BITAPI_SMTP_PORT=465`，PowerShell 用 `$env:BITAPI_SMTP_PORT = '465'`。本机开发显式绑定回环地址。
+`python main.py` 读取进程环境变量。需要自动创建管理员时，在启动前设置 `AUTO_SETUP=true`，可同时指定 `ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。
+
 
 **Linux / macOS**
 
@@ -91,11 +94,9 @@ $env:BITAPI_HOST = '127.0.0.1'
 
 </details>
 
-### 3. 注册管理员
+### 邮件与用户注册
 
-打开[本机注册页](http://127.0.0.1:8080/portal#/register)，用邮箱验证码完成注册。**空库中首个成功注册的账号自动成为管理员，免填邀请码。请在对公网开放前完成此步。**
-
-后续注册默认需要一次性注册邀请码。管理员可在「注册登录设置」调整策略，或在「注册邀请码」发码。个人推广码用于绑定返利关系，不能代替注册资格。
+管理员登录后，可在「后台设置 → 邮件与通知」配置 SMTP 并测试发信。普通用户邮箱注册需要验证码，默认还需一次性注册邀请码。公开注册只会创建普通用户。找回密码和邮件通知也需要配置发信服务。
 
 ## 接入第一个模型
 
@@ -183,8 +184,8 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
 ## 生产部署
 
 - **进程与反代**　保持单实例、单 worker。限流、调度和缓存使用进程内状态。公网使用 HTTPS，反代关闭 SSE 缓冲并保留 `X-Request-Id`。只有受信任反代能访问源站时，才开启 `BITAPI_TRUST_PROXY_HEADERS`。
-- **存储与恢复**　Compose 将 `./data` 挂载到 `/data`。升级前同时备份 SQLite、同级 `<数据库文件名>.magpie/`、密钥配置及自定义插件。启动可能迁移数据库，请先验证备份可恢复。
-- **访问范围**　`/health` 公开。官网、模型目录和价格按站点开关展示。内部 `BITAPI_API_KEY` 跳过用户计费和限流，请只给应用发放用户密钥。
+- **存储与恢复**　Compose 将 `./data` 挂载到 `/data`。升级前备份 SQLite、同级 `<数据库文件名>.secrets.json` 和 `<数据库文件名>.magpie/`、环境配置及自定义插件。启动可能迁移数据库，请先验证备份可恢复。
+- **访问范围**　`/health` 公开。`GET /api/setup/status` 公开返回是否待初始化。`POST /api/setup` 仅在待初始化时接受当前启动的安装码。官网、模型目录和价格按站点开关展示。内部 `BITAPI_API_KEY` 跳过用户计费和限流，请只给应用发放用户密钥。
 - **站点配置**　部分后台设置会覆盖环境默认值。上线前核对注册、默认分组、发信和支付开关，生产环境禁用 `mock` 支付。
 
 [Docker Compose](docker-compose.yml) · [systemd 服务](deploy/bit-api.service) · [nginx 示例](deploy/nginx.conf.example) · [完整部署指南](docs/deploy.md)
@@ -193,7 +194,8 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
 
 | 现象 | 排查顺序 |
 | --- | --- |
-| 首次注册收不到验证码 | 发码返回 `503` 时检查邮件开关、SMTP 主机和发件地址。返回 `502` 时检查端口、加密方式和授权码。 |
+| 找不到 `admin password` | 检查是否使用了预设密码、网页向导或已有数据库。只有自动建号且密码留空时，首次启动日志才含随机密码。重启和修改 `ADMIN_PASSWORD` 都不会重置账号。 |
+| 普通用户收不到注册验证码 | 发码返回 `503` 时检查邮件开关、SMTP 主机和发件地址。返回 `502` 时检查端口、加密方式和授权码。 |
 | 广场看得到模型，密钥却查不到 | 用同一把密钥请求 `/v1/models`。核对用户分组、密钥限制、价格和渠道状态。GPT 号池还需有账号实际发现该模型。 |
 | 插件已安装，应用仍无法调用 | 查看供应商是否启用、账号是否完成授权、模型是否已同步，以及新渠道是否仍处于下线状态。 |
 | 接口有响应，个人记录里却查不到 | 确认应用使用的是用户密钥。若刚中断流式生成，等待网关完成用量收集后按请求号刷新。 |
@@ -204,6 +206,7 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
 
 ```bash
 python -X utf8 -m pip install -r requirements-dev.txt
+python -m pytest tests/test_first_run.py tests/test_registration.py tests/test_preflight.py -q
 python -m pytest tests/ -q
 python scripts/check_dead_code.py
 python -m pytest tests/e2e -q

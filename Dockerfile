@@ -1,10 +1,9 @@
 # bit-api —— 单容器、单 worker、SQLite 落在 /data 卷里(库、备份、价目表都在那)。
 #
 #   docker build -t bit-api .
-#   docker run -d --name bit-api --env-file .env -p 127.0.0.1:8080:8080 -v ./data:/data bit-api
+#   docker run -d --name bit-api -p 127.0.0.1:8080:8080 -v bitapi-data:/data bit-api
 #
-# 默认密钥不能上公网:容器里监听 0.0.0.0,不改 BITAPI_JWT_SECRET / API_KEY / ADMIN_KEY
-# 进程会拒绝启动(core/preflight.py)。把 .env.example 抄成 .env 填好再起。
+# 首次启动自动生成实例密钥与管理员。可设置 AUTO_SETUP=false 改用网页向导。
 FROM node:24-bookworm-slim AS magpie-node
 FROM oven/bun:1.3.10 AS magpie-bun
 FROM python:3.12-slim
@@ -15,6 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TIKTOKEN_CACHE_DIR=/app/.tiktoken \
     BITAPI_HOST=0.0.0.0 \
     BITAPI_PORT=8080 \
+    AUTO_SETUP=true \
     BITAPI_DB=/data/bitapi.db \
     BITAPI_PRICING_PATH=/data/litellm_pricing.json
 

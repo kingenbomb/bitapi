@@ -56,7 +56,7 @@ class GPTEndpointTest(unittest.TestCase):
         portal_state.ensure_default_group()
         cls.client = TestClient(server.app)
         cls.addClassCleanup(cls.client.close)
-        r = cls.client.post("/api/register", json={"email": "root@gmail.com", "password": "secret123"})
+        r = cls.client.setup_admin()
         cls.admin = {"Authorization": "Bearer " + r.json()["token"]}
         r = cls.client.post("/api/register", json={"email": "user@gmail.com", "password": "secret123"})
         cls.user = {"Authorization": "Bearer " + r.json()["token"]}

@@ -56,7 +56,9 @@ class AdminOpsTest(unittest.TestCase):
                 fresh.update_user(uid, display_name=name)
             return uid, {"Authorization": "Bearer " + r.json()["token"]}
 
-        cls.admin_id, cls.admin_h = reg("root@gmail.com")
+        result = cls.client.setup_admin()
+        cls.admin_id = fresh.get_user_by_email("root@gmail.com")["id"]
+        cls.admin_h = {"Authorization": "Bearer " + result.json()["token"]}
         cls.alice_id, cls.alice_h = reg("alice@gmail.com", "小艾")
         cls.bob_id, cls.bob_h = reg("bob@gmail.com", "Bob_B")
         cls.now = int(time.time())

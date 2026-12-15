@@ -75,12 +75,9 @@ import adapters.gpt  # noqa: F401  (原生 GPT/Codex OAuth 号池与 Responses �
 
 @asynccontextmanager
 async def lifespan(app):
-    # 默认密钥 + 非回环监听 = 没有密码。main.py 已经查过一遍;这里再查是给
-    # `uvicorn server:app --host 0.0.0.0` 这种绕开 main.py 的起法 —— README 里正是这么写的。
-    from core import preflight
-    ok, problems = preflight.check()
-    if not ok:
-        raise RuntimeError("拒绝启动:" + " ".join(problems))
+    from core import first_run
+    fresh = first_run.prepare(portal_state.USER_DB)
+    app.state.setup_code = None
     from core import privacy
     await asyncio.to_thread(wallet.startup, portal_state.USER_DB)
     await asyncio.to_thread(privacy.maintain, portal_state.USER_DB, True)
@@ -89,7 +86,11 @@ async def lifespan(app):
         g = ensure_default_group()
         print(f"[bitapi] 默认套餐组: {g['name']}(id={g['id']})", flush=True)
     except Exception as e:
+        if fresh:
+            raise
         print(f"[bitapi] 默认组初始化失败: {e}", flush=True)
+    if fresh:
+        app.state.setup_code = first_run.initialize(portal_state.USER_DB, g["id"])
     # 定价价目表(内置目录价 + LiteLLM 补充价)
     try:
         st = init_pricing_catalog()

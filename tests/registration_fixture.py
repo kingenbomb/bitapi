@@ -27,6 +27,15 @@ def verified_registration_body(db, body):
 class TestClient(FastAPITestClient):
     __test__ = False
 
+    def setup_admin(self, email="root@gmail.com", password="secret123"):
+        """Explicitly bootstrap an isolated database, then use the real login handler."""
+        from core import first_run, portal_state
+        group = portal_state.ensure_default_group()
+        assert first_run.create_admin(portal_state.USER_DB, group["id"], email, password)
+        response = self.post("/api/login", json={"email": email, "password": password})
+        assert response.status_code == 200 and response.json()["role"] == "admin"
+        return response
+
     def post(self, url, **kwargs):
         if str(url).endswith("/api/register") and isinstance(kwargs.get("json"), dict):
             from routers import portal

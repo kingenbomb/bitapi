@@ -647,27 +647,26 @@ class UserDB:
             except verification.InvalidProof as exc:
                 c.commit()  # 到这里仅可能写入短信失败计数。
                 raise RegistrationCodeError(str(exc)) from exc
-            role = "user" if c.execute("SELECT 1 FROM users LIMIT 1").fetchone() else "admin"
+            role = "user"
             inviter_id = None
             claimed = None
-            if role != "admin":
-                if require_invite and not invite_code:
-                    raise RegistrationInviteError("invite code required")
-                if invite_code:
-                    inviter = None if require_invite else referrals.find_inviter(c, invite_code)
-                    if inviter:
-                        inviter_id = inviter["id"]
-                    else:
-                        invite = c.execute("SELECT * FROM redeem_codes WHERE code=?", (invite_code,)).fetchone()
-                        if (not invite or invite["type"] != "invitation" or invite["status"] != "unused"
-                                or (invite["expires_at"] and invite["expires_at"] < now)):
-                            raise RegistrationInviteError("invalid invite code")
-                        claimed = invite_code
-                if referral_code:
-                    referrer = referrals.find_inviter(c, referral_code)
-                    if not referrer or (inviter_id and inviter_id != referrer["id"]):
-                        raise RegistrationInviteError("返佣码失效或与邀请来源不一致")
-                    inviter_id = referrer["id"]
+            if require_invite and not invite_code:
+                raise RegistrationInviteError("invite code required")
+            if invite_code:
+                inviter = None if require_invite else referrals.find_inviter(c, invite_code)
+                if inviter:
+                    inviter_id = inviter["id"]
+                else:
+                    invite = c.execute("SELECT * FROM redeem_codes WHERE code=?", (invite_code,)).fetchone()
+                    if (not invite or invite["type"] != "invitation" or invite["status"] != "unused"
+                            or (invite["expires_at"] and invite["expires_at"] < now)):
+                        raise RegistrationInviteError("invalid invite code")
+                    claimed = invite_code
+            if referral_code:
+                referrer = referrals.find_inviter(c, referral_code)
+                if not referrer or (inviter_id and inviter_id != referrer["id"]):
+                    raise RegistrationInviteError("返佣码失效或与邀请来源不一致")
+                inviter_id = referrer["id"]
             cur = c.execute(
                 "INSERT INTO users(email,password_hash,role,group_id,inviter_id,aff_code,created_at,email_verified_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",

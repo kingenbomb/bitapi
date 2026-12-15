@@ -88,6 +88,7 @@ class RegistrationTest(unittest.TestCase):
             self.assertEqual(self.sent.call_args.args[0], email)
             created = self.register(email)
             self.assertEqual(created.status_code, 200, created.text)
+            self.assertEqual(created.json()["role"], "user")
             self.assertTrue(self.db.get_user(created.json()["user_id"])["email_verified_at"])
             self.assertIsNone(self.proof(email))
             self.assertEqual(self.register(email).status_code, 409)
@@ -163,8 +164,7 @@ class RegistrationTest(unittest.TestCase):
         self.send_code()
 
         def submit(_):
-            # 不用 with:那会跑 lifespan,启动守卫拿默认密钥就拒绝启动(环境变量在
-            # 测试里没改成真密钥)。这里要的是并发打同一个 app,不需要 lifespan。
+            # 并发打同一个注册接口，避免每个线程重新执行应用初始化。
             client = TestClient(server.app)
             try:
                 return client.post("/api/register", json={
@@ -193,6 +193,10 @@ class RegistrationTest(unittest.TestCase):
             limiter.limit = previous
 
     def test_cumulative_tokens_include_all_users_old_logs_and_cache(self):
+        from core import first_run
+        first_run.create_admin(self.db, state.ensure_default_group()["id"], "stats@example.com", "secret123")
+        admin = self.client.post("/api/login", json={"email":"stats@example.com", "password":"secret123"})
+        self.assertEqual(admin.json()["role"], "admin")
         self.send_code()
         registered = self.register().json()
         uid = registered["user_id"]
@@ -202,7 +206,7 @@ class RegistrationTest(unittest.TestCase):
         self.db.add_usage(user_id=uid, input_tokens=10, output_tokens=20)
         with self.db._conn() as conn:
             conn.execute("UPDATE usage_logs SET created_at=? WHERE id=?", (int(time.time()) - 100 * 86400, old))
-        headers = {"Authorization": "Bearer " + registered["token"]}
+        headers = {"Authorization": "Bearer " + admin.json()["token"]}
         for days in (7, 90):
             response = self.client.get("/api/admin/stats", params={"days": days}, headers=headers)
             self.assertEqual(response.status_code, 200, response.text)
