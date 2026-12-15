@@ -23,6 +23,20 @@ def _fresh(name):
 
 
 class CreditIdempotencyTest(unittest.TestCase):
+    def test_readers_preserve_outer_rollback(self):
+        db, gid, uid = _fresh("readers.db")
+        for reader, arg in ((db.get_group, gid), (db.get_user, uid),
+                            (db.get_user_by_email, "u-readers.db@x.com")):
+            with self.subTest(reader=reader.__name__):
+                with self.assertRaisesRegex(RuntimeError, "abort"):
+                    with db._conn() as c:
+                        c.execute("BEGIN IMMEDIATE")
+                        C.credit(uid, 5, "recharge", reader.__name__, transaction=c)
+                        self.assertIsNotNone(reader(arg))
+                        raise RuntimeError("abort")
+                self.assertEqual(db.get_user(uid)["balance"], 0)
+                self.assertFalse(db.list_ledger(uid))
+
     def test_same_idem_key_applies_once(self):
         db, _, uid = _fresh("idem1.db")
         for _ in range(100):

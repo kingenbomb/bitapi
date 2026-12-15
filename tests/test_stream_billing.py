@@ -100,6 +100,61 @@ class SyntheticStreamTest(unittest.TestCase):
         def get_valid_account(self, _channel, _adapter):
             return {"id": 1}
 
+    def test_proxy_failure_before_output_retries_cleanly(self):
+        for mode in ("exception", "error", "invalid", "empty"):
+            def fail(body, stream, on_sse):
+                on_sse(": keepalive\n\n")
+                if mode == "exception":
+                    raise RuntimeError("offline")
+                if mode == "error":
+                    on_sse('data: {"error":{"message":"busy"}}\n\n')
+                if mode == "invalid":
+                    on_sse("data: {broken\n\n")
+
+            def answer(body, stream, on_sse):
+                on_sse(_chunk(content="backup"))
+                on_sse("data: [DONE]\n\n")
+
+            first, second = _Upstream(), _Upstream()
+            first.proxy = second.proxy = True
+            first.proxy_chat = mock.Mock(side_effect=fail)
+            second.proxy_chat = mock.Mock(side_effect=answer)
+            body = {"model": "m1", "stream": True, "messages": []}
+            routes = [("first", first), ("second", second)]
+            holder, reasons = {}, []
+            with self.subTest(mode=mode), mock.patch.object(server, "_resolve_routes",
+                    return_value=(None, None, body, routes)):
+                out = "".join(server._billed_stream(server._openai_stream(body, holder), holder, reasons.append))
+                self.assertEqual((first.proxy_chat.call_count, second.proxy_chat.call_count), (1, 1))
+                self.assertEqual((holder["channel"], holder["text"], reasons), ("second", "backup", ["done"]))
+                self.assertNotIn("error", out)
+                self.assertEqual(out.count("[DONE]"), 1)
+
+    def test_proxy_partial_failure_is_not_replayed_or_translated_to_success(self):
+        def partial(body, stream, on_sse):
+            on_sse(_chunk(content="partial"))
+            raise RuntimeError("offline")
+
+        first, second = _Upstream(), _Upstream()
+        first.proxy = second.proxy = True
+        first.proxy_chat = partial
+        second.proxy_chat = mock.Mock()
+        body = {"model": "m1", "stream": True, "messages": []}
+        routes = [("first", first), ("second", second)]
+        for translate, expected, unexpected in ((lambda lines: lines, '"error"', '"stop"'),
+                (lambda lines: server._anthropic_stream(lines, "m1"), "event: error", "event: message_stop"),
+                (lambda lines: server._responses_stream(lines, body, "m1"), "event: response.failed", "event: response.completed")):
+            holder, reasons = {}, []
+            with self.subTest(expected=expected), mock.patch.object(server, "_resolve_routes",
+                    return_value=(None, None, body, routes)):
+                stream = translate(server._openai_stream(body, holder))
+                out = "".join(server._billed_stream(stream, holder, reasons.append))
+                second.proxy_chat.assert_not_called()
+                self.assertIn("partial", out)
+                self.assertIn(expected, out)
+                self.assertNotIn(unexpected, out)
+                self.assertEqual((holder["channel"], reasons), ("first", ["error"]))
+
     def test_nonproxy_stream_marks_done_and_keeps_real_usage(self):
         class FakeAdapter:
             streaming = False

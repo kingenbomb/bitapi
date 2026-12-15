@@ -148,6 +148,17 @@ class ChatBridgeTest(unittest.TestCase):
         self.assertEqual(content, "![](https://cdn.example/cat.png)")
         self.assertAlmostEqual(before - self._balance(), PRICE, places=6)
 
+    def test_images_aliases_route_and_charge_the_canonical_model(self):
+        with mock.patch.object(server, "_rehost", return_value=[{"url": "mock"}]):
+            for model in ("STUBGEN-IMAGE", "stubgen-image[1M]"):
+                before = self._balance()
+                r = self.client.post("/v1/images/generations", headers={"Authorization": "Bearer " + _KEY},
+                                     json={"model": model, "prompt": "cat"})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertAlmostEqual(before - self._balance(), PRICE)
+                row = _DB.recent_usage(_UID, limit=1)[0]
+                self.assertEqual((row["model"], row["channel"]), ("stubgen-image", "stubgen"))
+
     def test_stream_emits_image_and_charges_once(self):
         before = self._balance()
         r = self._post(stream=True)

@@ -157,6 +157,20 @@ class ComputeTest(unittest.TestCase):
         self.assertAlmostEqual(actual, 1.5)
         self.assertEqual(snap["rate_multiplier"], 0.5)
 
+    def test_invalid_quantities_prices_and_overflow_are_rejected(self):
+        per_request = {"billing_mode": MODE_PER_REQUEST, "per_request_price": .75}
+        for key, value in (("units", -2), ("units", 0), ("units", True), ("units", 1.5),
+                           ("in_tok", -1), ("out_tok", 2**63), ("cache_read", -1),
+                           ("cache_write", -1), ("rate_multiplier", -1), ("rate_multiplier", float("nan"))):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                Pricing.compute(per_request, **{key: value})
+        for price in (-1, float("inf"), float("nan"), 1e308):
+            with self.subTest(price=price), self.assertRaises(ValueError):
+                Pricing.compute(dict(per_request, per_request_price=price), units=2)
+        with self.assertRaises(ValueError):
+            Pricing.compute(dict(self.SOL, long_input_price=-1), in_tok=300000)
+        self.assertEqual(Pricing.compute(per_request, rate_multiplier=0)[1], 0)
+
     def test_per_request_and_free(self):
         pr = {"billing_mode": MODE_PER_REQUEST, "per_request_price": 0.04}
         cost, actual, snap = Pricing.compute(pr, units=3, rate_multiplier=2)

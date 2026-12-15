@@ -735,18 +735,19 @@ def admin_delete_pricing(pricing_id: int, version: str = None, user=Depends(requ
 
 @router.post("/admin/pricing/import")
 def admin_import_pricing(req: PricingImportReq, user=Depends(require_admin)):
-    """逐行校验，保留既有部分更新和跳过无效行语义。"""
+    """跳过无效行，其他行在同一事务中合并，写入异常整批回滚。"""
     if req.replace:
         raise HTTPException(400, "仅支持合并导入")
-    imported, skipped = 0, []
+    entries, skipped = [], []
     for index, row in enumerate(req.pricing, 1):
         try:
             data = _validate_price(PricingReq.model_validate(row), partial=True)
-            _write_price(user["id"], data=data)
-            imported += 1
+            entries.append((index, data))
         except (ValidationError, HTTPException) as e:
             skipped.append({"row": index, "error": e.detail if isinstance(e, HTTPException) else "无效的价格字段"})
-    return {"ok": True, "imported": imported, "skipped": skipped}
+    skipped.extend(catalog.import_prices(_db(), portal_state.PRICING, user["id"], entries))
+    skipped.sort(key=lambda item: item["row"])
+    return {"ok": True, "imported": len(req.pricing) - len(skipped), "skipped": skipped}
 
 
 # ---- 管理端 · 兑换码 / 订单 / 余额 ----

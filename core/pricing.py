@@ -17,6 +17,7 @@
   total_ctx > long_threshold 时,该项换用长档单价;长档单价缺失则该项单独回落普通价。
   判定用严格大于(等于阈值仍算便宜档),对齐 new-api 的 `len <= T ? 便宜 : 贵`。
 """
+import math
 import threading
 import time
 
@@ -158,17 +159,21 @@ class Pricing:
         snapshot 冻结本次计价参数(档位 + 实际生效单价 + total_ctx + 倍率),
         改价后历史账仍可复算。
         """
+        for name, count in (("units", units), ("in_tok", in_tok), ("out_tok", out_tok),
+                            ("cache_read", cache_read), ("cache_write", cache_write)):
+            if type(count) is not int or not (1 if name == "units" else 0) <= count < 2**63:
+                raise ValueError(f"无效的计费数量 {name}")
         mode = pricing.get("billing_mode") or MODE_FREE
-        mult = rate_multiplier if rate_multiplier is not None else 1.0
+        mult = _amount(rate_multiplier if rate_multiplier is not None else 1.0)
         reference = {"pricing_model": pricing["pricing_model"]} if pricing.get("pricing_model") else {}
         if pricing.get("price_rules") or pricing.get("_dimensions"):
             from core.price_rules import apply
-            pricing, dimensions, factor = apply(pricing, (in_tok or 0) + (cache_read or 0) +
-                                                 (cache_write or 0), size, effort, clock)
+            pricing, dimensions, factor = apply(pricing, in_tok + cache_read + cache_write,
+                                                size, effort, clock)
             reference.update(dimensions)
             if factor != 1:
                 reference["group_multiplier"] = mult
-                mult *= factor
+                mult = _amount(mult * _amount(factor))
         cache_meta = {}
         write_12h = 0
         if cache_write_ttls is not None:
@@ -188,15 +193,15 @@ class Pricing:
             return cost, 0.0, snap
 
         if mode == MODE_PER_REQUEST:
-            unit_price = _f(pricing.get("per_request_price"))
-            cost = unit_price * (units or 1)
+            unit_price = _amount(pricing.get("per_request_price"))
+            cost = _amount(unit_price * units)
             snap = {"mode": MODE_PER_REQUEST, "tier": TIER_OFFICIAL,
-                    "per_request_price": unit_price, "units": units or 1,
+                    "per_request_price": unit_price, "units": units,
                     "rate_multiplier": mult, "source": pricing.get("source"), **reference, **cache_meta}
-            return cost, cost * mult, snap
+            return cost, _amount(cost * mult), snap
 
         # token 模式
-        total_ctx = (in_tok or 0) + (cache_write or 0) + (cache_read or 0)
+        total_ctx = in_tok + cache_write + cache_read
         threshold = pricing.get("long_threshold") or 0
         is_long = bool(threshold) and total_ctx > threshold
         tier = "context" if "context_min" in reference else TIER_LONG if is_long else TIER_OFFICIAL
@@ -206,19 +211,18 @@ class Pricing:
             if is_long:
                 lv = pricing.get(long_key)
                 if lv is not None:
-                    return _f(lv)
-            return _f(pricing.get(base_key))
+                    return _amount(lv)
+            return _amount(pricing.get(base_key))
 
         in_p = pick("long_input_price", "input_price")
         out_p = pick("long_output_price", "output_price")
         cw_p = pick("long_cache_write_price", "cache_write_price")
         cr_p = pick("long_cache_read_price", "cache_read_price")
 
-        cost = ((in_tok or 0) * in_p + (out_tok or 0) * out_p
-                + (cache_write or 0) * cw_p + write_12h * cw_p
-                + (cache_read or 0) * cr_p) / _MILLION
+        cost = _amount((in_tok * in_p + out_tok * out_p + cache_write * cw_p
+                        + write_12h * cw_p + cache_read * cr_p) / _MILLION)
         if cache_meta.get("cache_write_ttl_valid"):
-            cache_meta.update(cache_write_30m_price=cw_p, cache_write_12h_price=2 * cw_p)
+            cache_meta.update(cache_write_30m_price=cw_p, cache_write_12h_price=_amount(2 * cw_p))
         snap = {
             "mode": MODE_TOKEN, "tier": tier, "total_ctx": total_ctx,
             "long_threshold": threshold,
@@ -226,11 +230,14 @@ class Pricing:
             "cache_write_price": cw_p, "cache_read_price": cr_p,
             "rate_multiplier": mult, "source": pricing.get("source"), **reference, **cache_meta,
         }
-        return cost, cost * mult, snap
+        return cost, _amount(cost * mult), snap
 
 
-def _f(v):
+def _amount(v):
     try:
-        return float(v) if v is not None else 0.0
-    except (TypeError, ValueError):
-        return 0.0
+        value = float(v) if v is not None else 0.0
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("无效的计费金额或倍率") from exc
+    if isinstance(v, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError("计费金额和倍率必须是有限非负数")
+    return value

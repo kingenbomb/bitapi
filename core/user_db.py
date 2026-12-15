@@ -510,9 +510,9 @@ class UserDB:
             return cur.lastrowid
 
     def get_group(self, group_id):
-        with self._conn() as c:
-            return self._row(c.execute(
-                "SELECT * FROM groups WHERE id=?", (group_id,)).fetchone())
+        # 同一线程可能已有写事务，纯读取不能退出连接上下文并提交它。
+        return self._row(self._conn().execute(
+            "SELECT * FROM groups WHERE id=?", (group_id,)).fetchone())
 
     def get_group_by_name(self, name):
         with self._conn() as c:
@@ -697,15 +697,13 @@ class UserDB:
             return cur.lastrowid
 
     def get_user(self, user_id):
-        with self._conn() as c:
-            return self._row(c.execute(
-                """SELECT u.*, l.concurrent signup_concurrency,l.rpm signup_rpm
-                FROM users u LEFT JOIN signup_limits l ON u.id=l.user_id WHERE u.id=?""", (user_id,)).fetchone())
+        return self._row(self._conn().execute(
+            """SELECT u.*, l.concurrent signup_concurrency,l.rpm signup_rpm
+            FROM users u LEFT JOIN signup_limits l ON u.id=l.user_id WHERE u.id=?""", (user_id,)).fetchone())
 
     def get_user_by_email(self, email):
-        with self._conn() as c:
-            return self._row(c.execute(
-                "SELECT * FROM users WHERE email=?", (email,)).fetchone())
+        return self._row(self._conn().execute(
+            "SELECT * FROM users WHERE email=?", (email,)).fetchone())
 
     def get_user_by_aff_code(self, aff_code):
         with self._conn() as c:
@@ -2129,8 +2127,7 @@ class UserDB:
         else:
             q, args = ("SELECT * FROM model_pricing WHERE group_id=? "
                        "ORDER BY model_pattern"), [group_id]
-        with self._conn() as c:
-            return [self._row(r) for r in c.execute(q, args).fetchall()]
+        return [self._row(r) for r in self._conn().execute(q, args).fetchall()]
 
     def delete_pricing(self, pricing_id, *, transaction=None):
         with (nullcontext(transaction) if transaction is not None else self._conn()) as c:

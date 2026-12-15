@@ -350,14 +350,15 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual((log["channel"], log["input_tokens"], log["output_tokens"]), ("fo-s", 7, 1))
 
     def test_stream_all_fail_gives_parseable_closure(self):
-        """全部候选一帧没出:客户端拿到 role + 一句说明 + 终止帧 + [DONE],不是空流。"""
+        """全部候选失败时给客户端明确的错误帧，不能把错误当作模型正文。"""
         r = self._chat(stream=True)
         self.assertEqual(r.status_code, 200)
         frames = self._frames(r.text)
-        content = "".join((f["choices"][0]["delta"] or {}).get("content", "") for f in frames)
-        self.assertEqual(content, "当前没有可调度的账号（模型：shared-model）")
+        self.assertEqual(frames[-1]["error"]["message"], "当前没有可调度的账号（模型：shared-model）")
+        self.assertEqual(frames[-1]["error"]["code"], "upstream_error")
+        self.assertFalse(any(c["delta"].get("content") or c["finish_reason"] == "stop"
+                             for frame in frames for c in frame.get("choices", [])))
         self.assertNotIn("no available upstream", r.text)
-        self.assertEqual(frames[-1]["choices"][0]["finish_reason"], "stop")
         self.assertTrue(r.text.rstrip().endswith("data: [DONE]"))
         self.assertEqual(self._last_log()["pricing_snapshot"]["end_reason"], "error")
         self.assertEqual(self._last_log()["actual_cost"], 0)
@@ -379,9 +380,8 @@ class FailoverTest(unittest.TestCase):
                         if stream:
                             self.assertEqual(response.status_code, 200, response.text)
                             frames = self._frames(response.text)
-                            content = "".join((f["choices"][0]["delta"] or {}).get("content", "")
-                                              for f in frames if f.get("choices"))
-                            self.assertEqual(content, expected)
+                            self.assertEqual(frames[-1]["error"]["message"], expected)
+                            self.assertEqual(frames[-1]["error"]["code"], "upstream_error")
                             self.assertEqual(self._last_log()["pricing_snapshot"]["end_reason"], "error")
                             self.assertEqual(self._last_log()["actual_cost"], 0)
                         else:
@@ -405,6 +405,9 @@ class FailoverTest(unittest.TestCase):
                           for f in self._frames(r.text) if f.get("choices"))
         self.assertEqual(content, "partial@fo-a")
         self.assertNotIn("fo-b", content)
+        self.assertEqual(self._frames(r.text)[-1]["error"]["code"], "stream_interrupted")
+        self.assertNotIn('"stop"', r.text)
+        self.assertEqual(r.text.count("data: [DONE]"), 1)
         log = self._last_log()
         self.assertEqual(log["channel"], "fo-a")
         self.assertEqual(log["pricing_snapshot"]["end_reason"], "eof")

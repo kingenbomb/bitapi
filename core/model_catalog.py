@@ -196,6 +196,34 @@ def preview_change(db, billing, data, removing, sample):
     return {"version": rule_version(rows), "impacts": impacts, "previous": previous}
 
 
+def _save_price(db, c, actor_id, data, before):
+    pid = db.upsert_pricing(**data, transaction=c)
+    after = db._row(c.execute("SELECT * FROM model_pricing WHERE id=?", (pid,)).fetchone())
+    _log(c, "price", data["model_pattern"], actor_id, before, after)
+    return after
+
+
+def import_prices(db, pricing, actor_id, entries):
+    """有效行与变更历史共同提交，重复规则按导入顺序合并。"""
+    if not entries:
+        return []
+    skipped = []
+    with write_lock:
+        with db._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            current = {(r["group_id"], r["model_pattern"].casefold()): r for r in db.list_pricing()}
+            for index, data in entries:
+                key = (data["group_id"], data["model_pattern"].casefold())
+                before = current.get(key)
+                if before and before["model_pattern"] != data["model_pattern"]:
+                    skipped.append({"row": index, "error": "存在大小写不同的同名规则，请编辑已有规则"})
+                    continue
+                current[key] = _save_price(db, c, actor_id, data, before)
+        if len(entries) != len(skipped):
+            pricing.invalidate()
+    return skipped
+
+
 def change_price(db, pricing, actor_id, *, data=None, remove_id=None, version=None):
     with write_lock:
         rows = db.list_pricing()
@@ -211,11 +239,9 @@ def change_price(db, pricing, actor_id, *, data=None, remove_id=None, version=No
         with db._conn() as c:
             if remove_id is not None:
                 db.delete_pricing(remove_id, transaction=c)
-                after = None
+                _log(c, "price", data["model_pattern"], actor_id, before, None)
                 pid = remove_id
             else:
-                pid = db.upsert_pricing(**data, transaction=c)
-                after = db._row(c.execute("SELECT * FROM model_pricing WHERE id=?", (pid,)).fetchone())
-            _log(c, "price", data["model_pattern"], actor_id, before, after)
+                pid = _save_price(db, c, actor_id, data, before)["id"]
         pricing.invalidate()
         return pid

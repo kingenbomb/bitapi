@@ -259,6 +259,11 @@ def _responses_stream(openai_lines, body, model):
             shell = _response_shell(body, model, rid, created)
             yield ev("response.created", response=shell)
             yield ev("response.in_progress", response=shell)
+        if packet.get("error"):
+            failed = _response_shell(body, model, rid, created, status="failed")
+            failed["error"] = packet["error"]
+            yield ev("response.failed", response=failed)
+            return
         if isinstance(packet.get("usage"), dict) and packet["usage"].get("total_tokens"):
             usage = packet["usage"]
         choice = (packet.get("choices") or [{}])[0]

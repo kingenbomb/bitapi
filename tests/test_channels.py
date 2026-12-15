@@ -394,6 +394,38 @@ class ChannelsTest(unittest.TestCase):
         self.assertAlmostEqual(self.client.post("/api/models/estimate",
             json={"models": [model], "units": 3}).json()["results"][0]["amount"], .6)
 
+    def test_import_rolls_back_prices_and_history_on_unexpected_failure(self):
+        from core import model_catalog
+        db = _db()
+        pricing = portal_state.PRICING
+        rows = [{"model_pattern": name, "input_price": 1} for name in ("batch-a", "batch-b")]
+        base = db.list_pricing()
+        log = model_catalog._log
+
+        def fail_second(c, kind, target, *args):
+            if target == "batch-b":
+                raise RuntimeError("audit unavailable")
+            return log(c, kind, target, *args)
+
+        with mock.patch.object(model_catalog, "_log", side_effect=fail_second), \
+             mock.patch.object(pricing, "invalidate") as invalidate:
+            with self.assertRaisesRegex(RuntimeError, "audit unavailable"):
+                self.client.post("/api/admin/pricing/import", headers=self.admin_h, json={"pricing": rows})
+            invalidate.assert_not_called()
+        self.assertEqual(db.list_pricing(), base)
+        self.assertEqual(model_catalog.history(db, "price", "batch-a", None, 10), [])
+
+    def test_import_merges_in_order_and_skips_invalid_rows(self):
+        rows = [{"model_pattern": "batch-merge", "input_price": 2},
+                {"model_pattern": "Batch-Merge", "input_price": 8},
+                {"model_pattern": "batch-merge", "input_price": -1},
+                {"model_pattern": "batch-merge", "output_price": 3}]
+        result = self.client.post("/api/admin/pricing/import", headers=self.admin_h, json={"pricing": rows}).json()
+        self.assertEqual(result["imported"], 2)
+        self.assertEqual([s["row"] for s in result["skipped"]], [2, 3])
+        price = portal_state.PRICING.resolve("batch-merge")
+        self.assertEqual((price["input_price"], price["output_price"]), (2, 3))
+
     def test_inflight_usage_keeps_accepted_price(self):
         model = "acme-inflight"
         self.assertEqual(self._create(models=[model], model_map={}).status_code, 200)

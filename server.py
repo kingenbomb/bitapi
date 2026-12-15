@@ -860,6 +860,15 @@ def _role_chunk(cid, created, model):
                                                "finish_reason": None}]}) + "\n\n"
 
 
+def _stream_failure(holder, message, *, reason="error", code="upstream_error"):
+    # 失败原因必须先于错误帧写入，协议转换器收到 error 后就可能停止迭代。
+    if holder is not None:
+        holder["failed_reason"] = reason
+    yield "data: " + json.dumps({"error": {"type": "server_error", "code": code,
+                                          "message": message}}, ensure_ascii=False) + "\n\n"
+    yield "data: [DONE]\n\n"
+
+
 def _openai_stream(body, usage_holder=None):
     """流式:沿候选渠道序列试。一个渠道「一帧都没吐就败了」(没号 / 换遍号仍失败)
     才换下一个 —— 已经开始往客户端写的流不能中途换上游,那会拼出一份两头缝的回答。
@@ -867,7 +876,7 @@ def _openai_stream(body, usage_holder=None):
     三种内层的失败信号统一成「返回 False 且不 yield 任何东西」:
       _stream      普通型,自己拼帧;role 帧由这里先发(取号之前,首字节不等上游)
       _stream_sse  透传型,上游的帧原样过来,role 帧在上游第一帧里
-      _proxy_stream 转发型,不经号池,不判失败,永远算作答
+      _proxy_stream 转发型,首帧前失败可切换，输出后禁止重放
     usage_holder["channel"] 记下实际作答的渠道,结算按它记账。"""
     _, _, routed, routes = _resolve_routes(body, chat=True)
     _reject_prediction_chat(routed, routes)
@@ -900,8 +909,11 @@ def _openai_stream(body, usage_holder=None):
     role_sent = False
     err_holder = {}
     for i, (channel, adapter) in enumerate(routes):
+        err_holder.pop("reason", None)
+        if usage_holder is not None:
+            usage_holder["channel"] = channel
         if adapter.proxy:
-            inner = _proxy_stream(adapter, routed, usage_holder)
+            inner = _proxy_stream(adapter, routed, usage_holder, err_holder)
         elif getattr(adapter, "streaming", False):
             inner = _stream_sse(adapter, channel, model, routed, usage_holder=usage_holder,
                               err_holder=err_holder)
@@ -914,8 +926,6 @@ def _openai_stream(body, usage_holder=None):
                             err_holder=err_holder)
         ok = yield from inner
         if ok is not False:
-            if usage_holder is not None:
-                usage_holder["channel"] = channel
             return
         error = err_holder.get("last")
         if error is not None and _is_deterministic_client_error(error):
@@ -927,20 +937,8 @@ def _openai_stream(body, usage_holder=None):
             return
         if i < len(routes) - 1:
             print(f"[route] {model} 在 {channel} 一帧未出,换 {routes[i + 1][0]}", flush=True)
-    # 全部候选都没出一帧:给客户端一个能解析的收尾,而不是空流
-    if usage_holder is not None:
-        usage_holder["failed_reason"] = "error"
-    if not role_sent:
-        yield _role_chunk(cid, created, model)
-    _msg = _upstream_error_text(err_holder.get("last")) or _no_account_error(model).detail
-    payload = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-               "choices": [{"index": 0, "delta": {"content": _msg},
-                            "finish_reason": None}]}
-    yield "data: " + json.dumps(payload) + "\n\n"
-    payload["choices"] = [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-    payload["usage"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    yield "data: " + json.dumps(payload) + "\n\n"
-    yield "data: [DONE]\n\n"
+    message = _upstream_error_text(err_holder.get("last")) or _no_account_error(model).detail
+    yield from _stream_failure(usage_holder, message, reason=err_holder.get("reason", "error"))
 
 
 @app.post("/v1/chat/completions")
@@ -1347,19 +1345,23 @@ def _stream_sse(adapter, channel, model, body, max_switch=None, usage_holder=Non
                     break
                 if not items:
                     break
-                got = True
                 lines = []
                 for item in items:
+                    if not got and (not item.strip() or item.startswith(":")):
+                        continue
+                    got = True
                     line, progress = relay_frame(item, usage_holder, model)
                     if progress:
                         last_output = time.monotonic()
                     lines.append(line)
-                yield "".join(lines)
+                if lines:
+                    yield "".join(lines)
         if got:
-            if idle_timeout and usage_holder is not None:
-                usage_holder["failed_reason"] = "idle_timeout"
-            if err.get("e") is not None and usage_holder is not None:
-                usage_holder["failed_reason"] = "idle_timeout" if "stream idle timeout" in str(err["e"]) else "scanner_error"
+            if idle_timeout or err.get("e") is not None:
+                reason = "idle_timeout" if idle_timeout or "stream idle timeout" in str(err.get("e")) else "scanner_error"
+                yield from _stream_failure(usage_holder, "上游响应中断", reason=reason, code="stream_interrupted")
+            elif usage_holder is not None and not usage_holder.get("terminal") and not usage_holder.get("failed_reason"):
+                yield from _stream_failure(usage_holder, "上游响应不完整", reason="eof", code="stream_interrupted")
             return True
         if timed_out:
             # 上游卡在首字:换号重试,别让客户端干等满 SEND_TIMEOUT。
@@ -1512,35 +1514,62 @@ def _stream(adapter, channel, messages, model, body=None, max_switch=6, usage_ho
         _upstream_failed(channel, model, last_err)
         return False
 
+    if not completed:
+        yield from _stream_failure(usage_holder, "上游响应中断", reason="eof", code="stream_interrupted")
+        return True
+
     # 终止帧带 usage:上游给了真实值就用它;没给就按计量层同一套估算,让客户端看到
     # 的数和账单一致(Claude Code 之类靠这个显示花费与上下文占用,三个 0 等于告诉
     # 用户「没花钱」)。只有真实值才交给嗅探 —— 估算值进了嗅探会被记成上游真实值,
     # token_source 就撒谎了;计量层自己会算同一个估算数。
-    # 只有适配器确实正常完成时才把这帧交给嗅探;空回复/半途异常仍应落 eof。
     real = final_usage if isinstance(final_usage, dict) and final_usage.get("total_tokens") else None
     shown = real or metering.estimate_usage(messages, "".join(out_parts))
-    if completed:
-        tracked(chunk(delta={}, finish="stop", usage=real))
+    tracked(chunk(delta={}, finish="stop", usage=real))
     yield chunk(delta={}, finish="stop", usage=shown)
     yield "data: [DONE]\n\n"
     return True
 
 
-def _proxy_stream(adapter, body, usage_holder=None):
-    """转发型流式:把上游引擎的 SSE 原样透传(不改写,保留 tool_calls)。"""
+def _proxy_stream(adapter, body, usage_holder=None, err_holder=None):
+    """代理在输出前失败可交还路由层。输出后只报告中断，避免拼接两份回答。"""
+    error = None
+
     def worker(send):
+        nonlocal error
         try:
             adapter.proxy_chat(body, stream=True, on_sse=send)
         except Exception as e:
-            send(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n")
+            error = e
 
-    batch = bool(usage_holder and usage_holder.get("_direct_sse"))
+    holder = usage_holder if usage_holder is not None else {}
+    got = False
     with forward(worker) as frames:
-        while items := frames.take(batch=batch):
-            if usage_holder is not None:
-                for item in items:
-                    _sniff_usage(item, usage_holder)
-            yield "".join(items)
+        while items := frames.take(batch=bool(holder.get("_direct_sse"))):
+            lines = []
+            for item in items:
+                if not got and (not item.strip() or item.startswith(":")):
+                    continue
+                if not got:
+                    first = {}
+                    _sniff_usage(item, first)
+                    if first.get("failed_reason"):
+                        if err_holder is not None:
+                            err_holder["last"] = "上游代理未能开始响应"
+                            err_holder["reason"] = first["failed_reason"]
+                        return False
+                got = True
+                _sniff_usage(item, holder)
+                lines.append(item)
+            if lines:
+                yield "".join(lines)
+    if not got:
+        if err_holder is not None:
+            err_holder["last"] = error or "上游代理返回空响应"
+        return False
+    if not holder.get("failed_reason") and (error or not holder.get("terminal")):
+        yield from _stream_failure(holder, "上游响应中断", reason="error" if error else "eof",
+                                   code="stream_interrupted")
+    return True
 
 
 # ---- OpenAI Responses API 适配 ----
@@ -2235,17 +2264,18 @@ async def _images_response(body, request, authorization):
 
 
 def _images_billed(body, request, authorization):
-    model = body.get("model", "")
-    if model_to_channel().get(_canonical_model(model)) == "gpt":
+    model = _canonical_model(body.get("model", ""))
+    body = dict(body, model=model)
+    if model_to_channel().get(model) == "gpt":
         from core.gpt_native import images
         return images(sys.modules[__name__], body, request, authorization)
     user, group = _authorize_gateway(authorization, model, request=request, body=body, units=_gen_count(body))
     from core import openai_images
-    if any(openai_images.supports(get_adapter(channel), _canonical_model(model)) for channel in model_routes(_canonical_model(model))):
+    if any(openai_images.supports(get_adapter(channel), model) for channel in model_routes(model)):
         served = {}
         result = openai_images.generate(sys.modules[__name__], body, served)
         if user is not None:
-            BILLING.record_usage(user, group, served["channel"], _canonical_model(model), adapter=served["adapter"],
+            BILLING.record_usage(user, group, served["channel"], model, adapter=served["adapter"],
                                  upstream_usage=served["usage"], units=served["units"], stream=False,
                                  duration_ms=served["duration_ms"], client_ip=_client_ip(request),
                                  request_id=_request_id(request), end_reason="done")
@@ -2312,9 +2342,10 @@ async def _videos_response(body, request, authorization):
 
 
 def _videos_billed(body, request, authorization):
-    model = body.get("model", "")
+    model = _canonical_model(body.get("model", ""))
+    body = dict(body, model=model)
     user, group = _authorize_gateway(authorization, model, request=request, body=body, units=_gen_count(body))
-    if any(getattr(get_adapter(c), "kind", None) == "video" for c in model_routes(_canonical_model(model))):
+    if any(getattr(get_adapter(c), "kind", None) == "video" for c in model_routes(model)):
         return _sync_media("video", body, request, user, group)
     resp = _generate(body, "video")
     if user is not None:
@@ -2383,9 +2414,10 @@ async def _speech_response(body, request, authorization):
 
 
 def _speech_billed(body, request, authorization):
-    model = body.get("model", "")
+    model = _canonical_model(body.get("model", ""))
+    body = dict(body, model=model)
     user, group = _authorize_gateway(authorization, model, request=request, body=body)
-    if any(getattr(get_adapter(c), "kind", None) == "speech" for c in model_routes(_canonical_model(model))):
+    if any(getattr(get_adapter(c), "kind", None) == "speech" for c in model_routes(model)):
         return _sync_media("speech", body, request, user, group)
     data, mime = _audio_speech(body)
     if user is not None:
@@ -2422,6 +2454,7 @@ async def audio_transcriptions(request: Request, authorization: str = Header(Non
 
 
 def _transcribe_billed(model, filename, ctype, data, request, authorization):
+    model = _canonical_model(model)
     user, group = _authorize_gateway(authorization, model, request=request, body={})
     out = _audio_transcribe(model, filename, ctype, data)
     if user is not None:
