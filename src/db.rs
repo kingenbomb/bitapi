@@ -45,6 +45,11 @@ impl Db {
                 Ok(())
             })?;
         } else {
+            // Compatible additive migration: channels.param_override (nullable JSON).
+            let cols = rows(&c, "PRAGMA table_info(channels)", [])?;
+            if !cols.is_empty() && !cols.iter().any(|r| r["name"] == "param_override") {
+                c.execute("ALTER TABLE channels ADD COLUMN param_override TEXT", [])?;
+            }
             // Do not try to upgrade unknown or incomplete legacy schemas.
             #[cfg(feature = "indexed-usage")]
             c.prepare("SELECT request_id FROM usage_logs")?;
@@ -196,5 +201,34 @@ pub fn bind(v: &Value) -> rusqlite::types::Value {
             .map(Sql::Integer)
             .unwrap_or_else(|| Sql::Real(n.as_f64().unwrap())),
         _ => Sql::Text(v.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_db_gains_param_override_column() {
+        let path =
+            std::env::temp_dir().join(format!("bitapi-migration-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Fresh DB from schema.sql already has the column; drop it to
+        // simulate a pre-feature database, then reopen to run migration.
+        {
+            let db = Db::open(&path, "free").unwrap();
+            db.startup(|c| {
+                c.execute("ALTER TABLE channels DROP COLUMN param_override", [])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path, "free").unwrap();
+        let cols = db
+            .startup(|c| rows(c, "PRAGMA table_info(channels)", []))
+            .unwrap();
+        assert!(cols.iter().any(|r| r["name"] == "param_override"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

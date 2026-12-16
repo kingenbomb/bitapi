@@ -64,6 +64,238 @@ pub(crate) fn headers(v: &Value) -> Result<Value> {
     }
     Ok(out)
 }
+// ---------- param_override: per-channel request-body overrides ----------
+// Stored as a JSON object string in channels.param_override. Merged into the
+// (chat-shaped) upstream body right before forwarding, for both the chat and
+// the responses entry paths (responses are translated to chat shape first).
+// `model`/`stream` can never be overridden; token caps take the minimum.
+const TOKEN_CAPS: [&str; 3] = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+pub fn param_override(v: &Value) -> Result<Value> {
+    let out = match v {
+        Value::Null => json!({}),
+        Value::Object(_) => v.clone(),
+        Value::String(s) if s.trim().is_empty() => json!({}),
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .map_err(|_| Error::bad("param_override 必须是 JSON 对象"))?,
+        _ => return Err(Error::bad("param_override 必须是 JSON 对象")),
+    };
+    let obj = out
+        .as_object()
+        .ok_or_else(|| Error::bad("param_override 必须是 JSON 对象"))?;
+    if obj.contains_key("model") || obj.contains_key("stream") {
+        return Err(Error::bad("param_override 不能覆盖 model 或 stream"));
+    }
+    const BILLING_FIELDS: [&str; 2] = ["n", "num_images"];
+    if obj.keys().any(|k| BILLING_FIELDS.contains(&k.as_str())) {
+        return Err(Error::bad(
+            "param_override 不能覆盖计费份数或图像数量字段（n、num_images）",
+        ));
+    }
+    if out.to_string().len() > 16 * 1024 {
+        return Err(Error::bad("param_override 过长"));
+    }
+    Ok(out)
+}
+pub fn apply_param_override(body: &mut Value, over: &Value) {
+    let (Some(dst), Some(src)) = (body.as_object_mut(), over.as_object()) else {
+        return;
+    };
+    // Effective token cap from the override (minimum across cap spellings).
+    let cap = TOKEN_CAPS
+        .iter()
+        .filter_map(|k| src.get(*k).and_then(Value::as_i64))
+        .filter(|n| *n > 0)
+        .min();
+    for (k, v) in src {
+        if k == "model"
+            || k == "stream"
+            || matches!(k.as_str(), "n" | "num_images")
+            || TOKEN_CAPS.contains(&k.as_str())
+        {
+            continue;
+        }
+        dst.insert(k.clone(), v.clone());
+    }
+    if let Some(cap) = cap {
+        let mut capped = false;
+        for k in TOKEN_CAPS {
+            if let Some(n) = dst.get(k).and_then(Value::as_i64) {
+                dst.insert(k.to_string(), json!(n.min(cap)));
+                capped = true;
+            }
+        }
+        if !capped {
+            dst.insert("max_tokens".to_string(), json!(cap));
+        }
+    }
+}
+
+// ---------- circuit breaker: per-channel, persisted in settings ----------
+// State lives in settings.channel_circuits = {name: {failures,state,open_until,
+// cooldown,probe_claimed_at,last_failure_at,last_success_at}} so it survives
+// restarts and the admin list can show it without extra plumbing. The global
+// switch is settings.channel_circuit_enabled (default on). Only upstream
+// 5xx / timeout / connect errors count; 4xx never does.
+pub(crate) const CIRCUIT_THRESHOLD: i64 = 5;
+pub(crate) const CIRCUIT_BASE_COOLDOWN: i64 = 60;
+pub(crate) const CIRCUIT_MAX_COOLDOWN: i64 = 3600;
+pub(crate) const CIRCUIT_PROBE_LEASE: i64 = 180;
+pub fn circuit_enabled(c: &Connection) -> Result<bool> {
+    Ok(setting(c, "channel_circuit_enabled", json!(true))? != false)
+}
+pub fn circuits(c: &Connection) -> Result<Value> {
+    let v = setting(c, "channel_circuits", json!({}))?;
+    Ok(if v.is_object() { v } else { json!({}) })
+}
+/// Derived view for the admin UI: open past open_until reads as half_open.
+pub fn circuit_view(state: &Value, at: i64) -> Value {
+    let open = state["state"] == "open";
+    let open_until = int(&state["open_until"]);
+    json!({
+        "state": if !open { "closed" } else if at >= open_until { "half_open" } else { "open" },
+        "failures": int(&state["failures"]),
+        "open_until": open_until,
+        "cooldown": int(&state["cooldown"]),
+        "remaining_secs": if open { (open_until - at).max(0) } else { 0 },
+        "probe_claimed_at": int(&state["probe_claimed_at"]),
+        "last_failure_at": int(&state["last_failure_at"]),
+        "last_success_at": int(&state["last_success_at"]),
+    })
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CircuitGate {
+    Allow,
+    Probe,
+    Block,
+}
+pub fn circuit_gate(state: &Value, at: i64) -> CircuitGate {
+    if state["state"] != "open" {
+        return CircuitGate::Allow;
+    }
+    if at < int(&state["open_until"]) {
+        return CircuitGate::Block;
+    }
+    let claimed = int(&state["probe_claimed_at"]);
+    if claimed > 0 && at - claimed < CIRCUIT_PROBE_LEASE {
+        CircuitGate::Block // a half-open probe is already in flight
+    } else {
+        CircuitGate::Probe
+    }
+}
+/// Pure state transition, unit-tested below.
+pub fn circuit_next(state: &Value, success: bool, at: i64) -> Value {
+    if success {
+        return json!({"failures":0,"state":"closed","open_until":0,
+            "cooldown":CIRCUIT_BASE_COOLDOWN,"probe_claimed_at":0,"probe_token":null,
+            "last_failure_at":int(&state["last_failure_at"]),"last_success_at":at});
+    }
+    let failures = int(&state["failures"]) + 1;
+    if state["state"] == "open" {
+        // Half-open probe failed: double the cooldown, capped.
+        let prev = int(&state["cooldown"]);
+        let cooldown = (if prev > 0 {
+            prev * 2
+        } else {
+            CIRCUIT_BASE_COOLDOWN * 2
+        })
+        .min(CIRCUIT_MAX_COOLDOWN);
+        json!({"failures":failures,"state":"open","open_until":at + cooldown,
+            "cooldown":cooldown,"probe_claimed_at":0,"probe_token":null,
+            "last_failure_at":at,"last_success_at":int(&state["last_success_at"])})
+    } else if failures >= CIRCUIT_THRESHOLD {
+        json!({"failures":failures,"state":"open","open_until":at + CIRCUIT_BASE_COOLDOWN,
+            "cooldown":CIRCUIT_BASE_COOLDOWN,"probe_claimed_at":0,"probe_token":null,
+            "last_failure_at":at,"last_success_at":int(&state["last_success_at"])})
+    } else {
+        json!({"failures":failures,"state":"closed","open_until":0,
+            "cooldown":CIRCUIT_BASE_COOLDOWN,"probe_claimed_at":0,"probe_token":null,
+            "last_failure_at":at,"last_success_at":int(&state["last_success_at"])})
+    }
+}
+/// Claim only after the account route has actually been selected. The caller
+/// holds the SQLite write transaction, so checking and persisting is atomic.
+pub(crate) fn claim_probe(c: &Connection, name: &str) -> Result<(bool, Option<String>)> {
+    if !circuit_enabled(c)? {
+        return Ok((true, None));
+    }
+    let at = now();
+    let mut all = circuits(c)?;
+    match circuit_gate(&all[name], at) {
+        CircuitGate::Allow => Ok((true, None)),
+        CircuitGate::Block => Ok((false, None)),
+        CircuitGate::Probe => {
+            let token = format!("{at}-{}", rand::random::<u128>());
+            all[name]["probe_claimed_at"] = json!(at);
+            all[name]["probe_token"] = json!(token);
+            put_setting(c, "channel_circuits", &all)?;
+            Ok((true, Some(token)))
+        }
+    }
+}
+pub(crate) async fn release_probe(app: &App, name: String, token: Option<String>) {
+    let Some(token) = token else {
+        return;
+    };
+    let result = app
+        .db
+        .run(move |c| {
+            write(c, |tx| {
+                let mut all = circuits(tx)?;
+                if all[&name]["probe_token"] == token {
+                    all[&name]["probe_claimed_at"] = json!(0);
+                    all[&name]["probe_token"] = Value::Null;
+                    put_setting(tx, "channel_circuits", &all)?;
+                }
+                Ok(())
+            })
+        })
+        .await;
+    if let Err(e) = result {
+        eprintln!("Could not release circuit probe: {e}");
+    }
+}
+
+/// Record one upstream outcome. Success on a clean channel writes nothing,
+/// so the hot path stays read-only unless a breaker is actually engaged.
+pub async fn record_circuit(app: &App, name: String, token: Option<String>, success: bool) {
+    let result = app
+        .db
+        .run(move |c| {
+            if !circuit_enabled(c)? {
+                return Ok(());
+            }
+            let all = circuits(c)?;
+            let state = &all[&name];
+            let held = state.get("probe_token").and_then(Value::as_str);
+            if held.is_some() && held != token.as_deref() {
+                return Ok(());
+            }
+            if success && state["state"] != "open" && int(&state["failures"]) == 0 {
+                return Ok(());
+            }
+            write(c, |tx| {
+                if !circuit_enabled(tx)? {
+                    return Ok(());
+                }
+                let mut all = circuits(tx)?;
+                let held = all[&name]
+                    .get("probe_token")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if held.is_some() && held.as_deref() != token.as_deref() {
+                    return Ok(());
+                }
+                let next = circuit_next(&all[&name], success, now());
+                all[&name] = next;
+                put_setting(tx, "channel_circuits", &all)
+            })
+        })
+        .await;
+    if let Err(e) = result {
+        eprintln!("Could not record circuit outcome: {e}");
+    }
+}
+
 pub fn base(raw: &str) -> Result<Url> {
     let u = Url::parse(raw.trim()).map_err(|_| Error::bad("上游地址格式不正确"))?;
     if !matches!(u.scheme(), "http" | "https")
@@ -277,6 +509,8 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
     }
     let disabled = setting(c, "disabled_channels", json!([]))?;
     let routing = setting(c, "channel_routing", json!({}))?;
+    let circuit_states = circuits(c)?;
+    let circuit_on = circuit_enabled(c)?;
     let rules = policies(c)?;
     let plugins = market::providers(c)?;
     for item in &mut list {
@@ -285,9 +519,11 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
         for key in ["models", "video_specs"] {
             item[key] = decode(&item[key], json!([]));
         }
-        for key in ["model_map", "headers"] {
+        for key in ["model_map", "headers", "param_override"] {
             item[key] = decode(&item[key], json!({}));
         }
+        item["circuit"] = circuit_view(&circuit_states[&name], now());
+        item["circuit_enabled"] = json!(circuit_on);
         item["priority"] = json!(int(&route["priority"]));
         item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
         let plugin = plugins.iter().find(|p| p["id"] == item["type"]);
@@ -369,13 +605,13 @@ pub fn list(c: &Connection) -> Result<Value> {
         let pool = pools.get(name).cloned().unwrap_or(json!({"total":0}));
         out.push(json!({"name":name,"type":ch["type"],"models":models,"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
             "shared_models":shared,"last_route":last,"paused_models":ch["paused_models"],"shared_key":int(&ch["shared_key"])!=0,
-            "source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
+            "circuit":ch["circuit"],"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
     }
     let mut providers = market::providers(c)?;
     for p in &mut providers {
         p.as_object_mut().unwrap().remove("bundle");
     }
-    Ok(json!({"channels":out,"providers":providers}))
+    Ok(json!({"channels":out,"providers":providers,"circuit_enabled":circuit_enabled(c)?}))
 }
 fn import(c: &Connection, name: &str, key: &str) -> Result<usize> {
     if !key_valid(key) {
@@ -456,6 +692,18 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         return Err(Error::bad("映射名称不在模型清单"));
     }
     let extra = headers(&b["headers"])?;
+    let over = match b.get("param_override") {
+        Some(v) => param_override(v)?,
+        None if editing.is_some() => {
+            let cur = one(
+                c,
+                "SELECT param_override FROM channels WHERE name=?",
+                [&name],
+            )?;
+            decode(&cur["param_override"], json!({}))
+        }
+        None => json!({}),
+    };
     let timeout = int(&b["timeout"]);
     let limit = int(&b["key_concurrency"]);
     if !(0..=3600).contains(&timeout) || !(0..=1000).contains(&limit) {
@@ -470,14 +718,14 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
     }
     let specs = b.get("video_specs").cloned().unwrap_or(json!([]));
     if editing.is_some() {
-        let changed=c.execute("UPDATE channels SET type=?,base_url=?,chat_path=?,models=?,model_map=?,headers=?,timeout=?,key_concurrency=?,notes=?,video_specs=?,updated_at=? WHERE name=? AND shared_key=0 AND (type IN ('openai','image','video','speech') OR (type=?1 AND base_url=?2))",
-            params![typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),name])?;
+        let changed=c.execute("UPDATE channels SET type=?,base_url=?,chat_path=?,models=?,model_map=?,headers=?,param_override=?,timeout=?,key_concurrency=?,notes=?,video_specs=?,updated_at=? WHERE name=? AND shared_key=0 AND (type IN ('openai','image','video','speech') OR (type=?1 AND base_url=?2))",
+            params![typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),over.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),name])?;
         if changed == 0 {
             return Err(Error::conflict("该渠道不可修改"));
         }
     } else {
-        c.execute("INSERT INTO channels(name,type,base_url,chat_path,models,model_map,headers,timeout,key_concurrency,notes,video_specs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![name,typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),now()])?;
+        c.execute("INSERT INTO channels(name,type,base_url,chat_path,models,model_map,headers,param_override,timeout,key_concurrency,notes,video_specs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![name,typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),over.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),now()])?;
         if let Some(k) = b["api_key"].as_str().filter(|k| !k.is_empty())
             && import(c, &name, k.trim())? != 1
         {
@@ -494,6 +742,16 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
     let b = &cx.body;
     if path.is_empty() && cx.method == "GET" {
         return list(c);
+    }
+    // Global circuit-breaker switch: PATCH /api/admin/channels/circuit
+    if path == ["circuit"] && cx.method == "PATCH" {
+        let on = b["enabled"]
+            .as_bool()
+            .ok_or_else(|| Error::bad("请指定熔断开关 enabled"))?;
+        return write(c, |tx| {
+            put_setting(tx, "channel_circuit_enabled", &json!(on))?;
+            Ok(json!({"ok":true,"circuit_enabled":on}))
+        });
     }
     write(c, |tx| {
         let mut virtual_channel = false;
@@ -552,6 +810,14 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
                     json!({"ok":true,"channel":name,"imported":n,"skipped":keys.len()-n,"total":keys.len(),"pool":pool}),
                 )
             }
+            ("POST", [name, "circuit", "reset"]) => {
+                let mut all = circuits(tx)?;
+                if let Some(obj) = all.as_object_mut() {
+                    obj.remove(*name);
+                }
+                put_setting(tx, "channel_circuits", &all)?;
+                Ok(json!({"ok":true,"name":name,"circuit":circuit_view(&Value::Null, now())}))
+            }
             ("PATCH", [name, "switch"]) => {
                 let mut disabled =
                     crate::keys::list_values(&setting(tx, "disabled_channels", json!([]))?)?;
@@ -580,4 +846,131 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
             _ => Err(Error::missing()),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_override_merges_and_protects_model_stream() {
+        let mut body = json!({"model":"m1","stream":true,"temperature":0.7,"max_tokens":4096});
+        apply_param_override(
+            &mut body,
+            &json!({"model":"evil","stream":false,"temperature":0.2,"max_tokens":8192,"top_p":0.9}),
+        );
+        assert_eq!(body["model"], "m1");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["temperature"], 0.2);
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["max_tokens"], 4096); // cap takes the minimum
+    }
+    #[test]
+    fn param_override_token_cap_cross_spelling_and_absent() {
+        let mut body = json!({"model":"m","max_output_tokens":1000});
+        apply_param_override(&mut body, &json!({"max_tokens":256}));
+        assert_eq!(body["max_output_tokens"], 256);
+        assert!(body.get("max_tokens").is_none());
+        let mut body = json!({"model":"m","messages":[]});
+        apply_param_override(&mut body, &json!({"max_completion_tokens":512}));
+        assert_eq!(body["max_tokens"], 512);
+    }
+    #[test]
+    fn param_override_validation() {
+        assert_eq!(param_override(&json!("")).unwrap(), json!({}));
+        assert_eq!(param_override(&json!("{\"a\":1}")).unwrap(), json!({"a":1}));
+        assert!(param_override(&json!({"n":10})).is_err());
+        assert!(param_override(&json!({"num_images":10})).is_err());
+        let mut body = json!({"n":1,"num_images":1});
+        apply_param_override(&mut body, &json!({"n":10,"num_images":10}));
+        assert_eq!(body, json!({"n":1,"num_images":1}));
+        assert!(param_override(&json!({"model":"x"})).is_err());
+        assert!(param_override(&json!({"stream":true})).is_err());
+        assert!(param_override(&json!("[1]")).is_err());
+        assert!(param_override(&json!("not json")).is_err());
+    }
+    #[test]
+    fn probe_claim_is_single_winner_in_immediate_transaction() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)", [])
+            .unwrap();
+        put_setting(
+            &c,
+            "channel_circuits",
+            &json!({"half":{"state":"open","open_until":1,"probe_claimed_at":0}}),
+        )
+        .unwrap();
+        assert!(write(&c, |tx| claim_probe(tx, "half")).unwrap().0);
+        let state = circuits(&c).unwrap();
+        assert_eq!(circuit_gate(&state["half"], now()), CircuitGate::Block);
+        assert!(!write(&c, |tx| claim_probe(tx, "half")).unwrap().0);
+        assert_eq!(
+            circuits(&c).unwrap()["half"]["probe_claimed_at"],
+            json!(now())
+        );
+    }
+
+    #[test]
+    fn stale_probe_token_cannot_release_new_lease() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)", [])
+            .unwrap();
+        put_setting(
+            &c,
+            "channel_circuits",
+            &json!({"half":{"state":"open","open_until":1,"probe_claimed_at":0}}),
+        )
+        .unwrap();
+        let (_, old) = write(&c, |tx| claim_probe(tx, "half")).unwrap();
+        let mut state = circuits(&c).unwrap();
+        state["half"]["probe_claimed_at"] = json!(now() - CIRCUIT_PROBE_LEASE);
+        put_setting(&c, "channel_circuits", &state).unwrap();
+        let (_, new) = write(&c, |tx| claim_probe(tx, "half")).unwrap();
+        assert_ne!(old, new);
+        let mut state = circuits(&c).unwrap();
+        if state["half"]["probe_token"] == old.clone().unwrap() {
+            state["half"]["probe_claimed_at"] = json!(0);
+            state["half"]["probe_token"] = Value::Null;
+        }
+        assert_eq!(state["half"]["probe_token"], json!(new.unwrap()));
+        assert!(int(&state["half"]["probe_claimed_at"]) > 0);
+    }
+
+    #[test]
+    fn circuit_opens_after_five_failures_and_success_resets() {
+        let mut s = Value::Null;
+        for i in 1..5 {
+            s = circuit_next(&s, false, 1000 + i);
+            assert_eq!(s["state"], "closed");
+            assert_eq!(circuit_gate(&s, 1000 + i), CircuitGate::Allow);
+        }
+        s = circuit_next(&s, false, 1010);
+        assert_eq!(s["state"], "open");
+        assert_eq!(s["open_until"], 1070);
+        assert_eq!(circuit_gate(&s, 1069), CircuitGate::Block);
+        assert_eq!(circuit_gate(&s, 1070), CircuitGate::Probe);
+        let s = circuit_next(&s, true, 1071);
+        assert_eq!(s["state"], "closed");
+        assert_eq!(s["failures"], 0);
+    }
+    #[test]
+    fn circuit_probe_failure_doubles_cooldown_to_cap_and_single_probe() {
+        let mut s = json!({"failures":5,"state":"open","open_until":100,"cooldown":60,"probe_claimed_at":0});
+        s = circuit_next(&s, false, 100);
+        assert_eq!(s["cooldown"], 120);
+        assert_eq!(s["open_until"], 220);
+        for _ in 0..10 {
+            s = circuit_next(&s, false, int(&s["open_until"]));
+        }
+        assert_eq!(s["cooldown"], CIRCUIT_MAX_COOLDOWN);
+        // Single half-open probe: a fresh claim blocks, an expired lease frees.
+        let claimed = json!({"state":"open","open_until":100,"cooldown":60,"probe_claimed_at":150});
+        assert_eq!(circuit_gate(&claimed, 200), CircuitGate::Block);
+        assert_eq!(
+            circuit_gate(&claimed, 150 + CIRCUIT_PROBE_LEASE),
+            CircuitGate::Probe
+        );
+        assert_eq!(circuit_view(&claimed, 200)["state"], "half_open");
+        assert_eq!(circuit_view(&claimed, 90)["state"], "open");
+    }
 }

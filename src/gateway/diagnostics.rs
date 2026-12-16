@@ -1,7 +1,7 @@
 //! Account probes share network and concurrency limits with gateway requests.
 //! They do not create wallet reservations or bill users.
 use super::*;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 
 fn update_result(c: &Connection, r: &Route, error: &str, status: &str) -> Result<()> {
     // Native credentials rotate during a probe. Match their stable owner, while
@@ -37,7 +37,8 @@ pub(super) async fn rejected(app: &App, r: &Route, code: u16) {
 }
 
 pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result<Value> {
-    let input = json!({"model":r.mapped,"messages":[{"role":"user","content":prompt}],"max_tokens":max,"stream":false});
+    let mut input = json!({"model":r.mapped,"messages":[{"role":"user","content":prompt}],"max_tokens":max,"stream":false});
+    channels::apply_param_override(&mut input, &r.param_override);
     let response = if r.provider == "gpt" {
         match super::codex::start(app, r, &input, None, false, None).await {
             Ok(response) => response,
@@ -55,29 +56,81 @@ pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result
     } else if r.provider.starts_with("mp-") || r.provider == "anthropic-messages" {
         super::plugin(app, r, &input).await?
     } else {
+        // Responses-only upstream: same translation as live traffic
+        // (param_override already merged into the chat-shaped input).
+        let payload = if r.responses_upstream {
+            super::codex::responses_request(&input)?
+        } else {
+            input.clone()
+        };
         let request = channels::with_headers(
             proxies::client(app, &r.proxy)?
                 .post(&r.url)
                 .bearer_auth(&r.secret)
                 .timeout(Duration::from_secs(r.timeout.min(30)))
-                .json(&input),
+                .json(&payload),
             &r.headers,
         )?;
         match request.send().await {
             Ok(res) if res.status().is_success() => res,
             Ok(res) => {
+                let status = res.status().as_u16();
+                let raw = read_response_limit(res, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if !input["stream"].as_bool().unwrap_or(false)
+                    && super::stream_required(status, &raw)
+                {
+                    input["stream"] = json!(true);
+                    input["stream_options"] = json!({"include_usage":true});
+                    let retry = channels::with_headers(
+                        proxies::client(app, &r.proxy)?
+                            .post(&r.url)
+                            .bearer_auth(&r.secret)
+                            .timeout(Duration::from_secs(r.timeout.min(30)))
+                            .json(&input),
+                        &r.headers,
+                    )?;
+                    match retry.send().await {
+                        Ok(res) if res.status().is_success() => {
+                            let value = super::codex::collect_chat(res).await?;
+                            return Ok(
+                                json!({"ok":true,"reply":value["choices"][0]["message"]["content"],"usage":value["usage"]}),
+                            );
+                        }
+                        Ok(res) => {
+                            return Ok(
+                                json!({"ok":false,"error_code":res.status().as_u16(),"error":format!("上游返回 HTTP {}",res.status().as_u16())}),
+                            );
+                        }
+                        Err(_) => return Ok(json!({"ok":false,"error":"上游无法连接或超时"})),
+                    }
+                }
                 return Ok(
-                    json!({"ok":false,"error_code":res.status().as_u16(),"error":format!("上游返回 HTTP {}",res.status().as_u16())}),
+                    json!({"ok":false,"error_code":status,"error":format!("上游返回 HTTP {status}")}),
                 );
             }
             Err(_) => return Ok(json!({"ok":false,"error":"上游无法连接或超时"})),
         }
     };
-    let data = read_response(response)
-        .await
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .unwrap_or_default();
+    let data = if r.responses_upstream
+        && r.provider != "gpt"
+        && !r.provider.starts_with("mp-")
+        && r.provider != "anthropic-messages"
+    {
+        // Forced-stream upstream: collect the terminal event, then map back
+        // to chat shape so reply/usage extraction below is shared.
+        super::codex::collect_limit(response, 256 * 1024)
+            .await
+            .and_then(|v| super::codex::completion(&v))
+            .unwrap_or_default()
+    } else {
+        read_response_limit(response, 256 * 1024)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .unwrap_or_default()
+    };
     let msg = &data["choices"][0]["message"];
     let mut reply = if let Some(parts) = msg["content"].as_array() {
         parts
@@ -299,4 +352,72 @@ pub(crate) async fn image(app: &App, id: i64, b: &Value) -> Result<Response> {
         Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))),
     )
         .into_response())
+}
+
+/// Batch health check: every chat channel's first model, 4 concurrent,
+/// 15s per channel. Results never echo keys or account identity; the reply
+/// snippet is already secret-redacted by ping(). Disabled / non-chat
+/// channels are reported as skipped instead of being probed. Circuit-open
+/// channels ARE probed (explicit-channel routing bypasses the breaker),
+/// but the result does not mutate breaker state — recovery is either the
+/// half-open probe on real traffic or the manual reset button.
+pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
+    let targets = app
+        .db
+        .run(|c| {
+            Ok(channels::load(c)?
+                .into_iter()
+                .map(|ch| {
+                    (
+                        text(&ch["name"]).to_owned(),
+                        text(&ch["models"][0]).to_owned(),
+                        ch["kind"] == "chat" && ch["disabled"] == false,
+                        ch["circuit"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    let started = Instant::now();
+    let mut results = stream::iter(targets)
+        .map(|(name, model, eligible, circuit)| {
+            let app = app.clone();
+            async move {
+                if !eligible || model.is_empty() {
+                    return json!({"channel":name,"model":model,"ok":false,"skipped":true,
+                        "error":if model.is_empty() {"渠道未配置模型"} else {"渠道已下线或非对话渠道，跳过"},
+                        "circuit":circuit});
+                }
+                let body = json!({"model":model});
+                let report = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    manual(&app, Some(name.clone()), None, &body),
+                )
+                .await;
+                let mut out = match report {
+                    Ok(Ok(mut v)) => {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.remove("identity");
+                        }
+                        v
+                    }
+                    Ok(Err(e)) => json!({"ok":false,"error":e.1}),
+                    Err(_) => json!({"ok":false,"error":"测活超时（15 秒）"}),
+                };
+                out["channel"] = json!(name);
+                out["model"] = json!(model);
+                out["circuit"] = circuit;
+                out
+            }
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    results.sort_by(|a, b| text(&a["channel"]).cmp(text(&b["channel"])));
+    let passed = results.iter().filter(|r| r["ok"] == true).count();
+    let skipped = results.iter().filter(|r| r["skipped"] == true).count();
+    Ok(json!({"ok":true,"total":results.len(),"passed":passed,
+        "failed":results.len() - passed - skipped,"skipped":skipped,
+        "elapsed_ms":started.elapsed().as_millis() as i64,
+        "checked_at":now(),"results":results}))
 }

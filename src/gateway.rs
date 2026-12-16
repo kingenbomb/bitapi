@@ -75,6 +75,10 @@ pub struct Route {
     pub mapped: String,
     pub secret: String,
     headers: Value,
+    param_override: Value,
+    // chat_path ends in /responses: a responses-only upstream behind a plain
+    // openai channel; request/response are translated chat<->Responses.
+    responses_upstream: bool,
     pub timeout: u64,
     pub aid: i64,
     concurrency: i64,
@@ -116,6 +120,8 @@ fn routes(
                 && !channels::has(&r["paused_models"], model)
         })
         .collect::<Vec<_>>();
+    // Circuit gating happens only after account eligibility is known, so an
+    // account-less half-open channel can never consume a probe lease.
     // Exponential races give a weighted permutation within a priority tier.
     chs.sort_by_cached_key(|r| route_rank(int(&r["priority"]), int(&r["weight"]), rand::random()));
     let mut out = vec![];
@@ -229,6 +235,11 @@ fn routes(
                 policy,
                 secret: text(&account[if sealed { "magpie" } else { "api_key" }]).into(),
                 headers: ch["headers"].clone(),
+                param_override: ch["param_override"].clone(),
+                responses_upstream: text(&ch["chat_path"])
+                    .trim()
+                    .trim_end_matches('/')
+                    .ends_with("/responses"),
                 timeout,
                 aid: int(&account["id"]),
                 concurrency: if limit > 0 {
@@ -240,6 +251,13 @@ fn routes(
                 multiplier: account["rate_multiplier"].as_f64().unwrap_or(1.),
             });
         }
+    }
+    if channel.is_none() && channels::circuit_enabled(c)? {
+        let at = now();
+        let states = channels::circuits(c)?;
+        out.retain(|r| {
+            channels::circuit_gate(&states[&r.name], at) != channels::CircuitGate::Block
+        });
     }
     if out.is_empty() {
         return Err(Error::new(
@@ -262,8 +280,23 @@ struct RequestState {
     permit: Permit,
     slot: Permit,
     out: Outcome,
+    circuit_name: String,
+    circuit_token: Option<String>,
+    circuit_recorded: bool,
 }
 impl RequestState {
+    async fn record_circuit_once(&mut self, success: bool) {
+        if !self.circuit_recorded {
+            channels::record_circuit(
+                &self.app,
+                self.circuit_name.clone(),
+                self.circuit_token.clone(),
+                success,
+            )
+            .await;
+            self.circuit_recorded = true;
+        }
+    }
     fn record(&mut self, v: &mut Value) -> Result<()> {
         if self.shared
             && let Some(fields) = v.as_object_mut()
@@ -302,6 +335,14 @@ impl RequestState {
         Ok(())
     }
     async fn finish(mut self, reason: &'static str) -> Result<()> {
+        if !self.circuit_recorded {
+            channels::release_probe(
+                &self.app,
+                self.circuit_name.clone(),
+                self.circuit_token.clone(),
+            )
+            .await;
+        }
         self.out.elapsed = self.started.elapsed().as_millis() as i64;
         self.out.reason = reason;
         let alerts = &self.app.alerts;
@@ -455,6 +496,17 @@ impl RequestState {
         } else {
             reason
         };
+        if reason == "client_gone" {
+            channels::release_probe(
+                &self.app,
+                self.circuit_name.clone(),
+                self.circuit_token.clone(),
+            )
+            .await;
+            self.circuit_recorded = true;
+        } else {
+            self.record_circuit_once(reason == "done").await;
+        }
         let history = self.continuation.take();
         let aid = self.out.account;
         let settled = self.finish(reason).await.is_ok();
@@ -517,6 +569,34 @@ fn choose(app: &App, routes: &mut std::vec::IntoIter<Route>) -> Result<(Route, P
     }
     Err(Error::limited())
 }
+async fn choose_probe(
+    app: &App,
+    routes: &mut std::vec::IntoIter<Route>,
+) -> Result<(Route, Permit, Option<String>)> {
+    loop {
+        let (route, slot) = choose(app, routes)?;
+        let name = route.name.clone();
+        let (allowed, token) = app
+            .db
+            .run(move |c| write(c, |tx| channels::claim_probe(tx, &name)))
+            .await?;
+        if allowed {
+            return Ok((route, slot, token));
+        }
+    }
+}
+pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut stream = res.bytes_stream();
+    while let Some(value) = stream.next().await {
+        let chunk = value.map_err(|_| Error::upstream("上游响应中断"))?;
+        if bytes.len() + chunk.len() > limit {
+            return Err(Error::upstream("测活响应超过 256KB 限制"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
 pub async fn read_response(res: reqwest::Response) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut stream = res.bytes_stream();
@@ -555,6 +635,23 @@ async fn plugin(app: &App, r: &Route, body: &Value) -> Result<reqwest::Response>
     )
     .await
 }
+fn stream_required(status: u16, body: &[u8]) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let code = text(&v["error"]["code"]).to_ascii_lowercase();
+    let message = text(&v["error"]["message"]).to_ascii_lowercase();
+    code.contains("stream_required")
+        || code.contains("stream required")
+        || message.contains("stream_required")
+        || message.contains("stream is required")
+        || message.contains("stream must be true")
+        || message.contains("streaming is required")
+}
+
 async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Result<Response> {
     let wire = Wire::for_path(&cx.path);
     let mut continuation = if wire == Wire::Responses || kind == "compact" {
@@ -588,6 +685,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     }
     let cx = Arc::new(cx);
     let q = cx.clone();
+    let reserve_body = body.clone();
     let worker = app.clone();
     // Use a single blocking task for normal calls. Only synchronous audit needs
     // to hand the connection back and resume after a remote classification.
@@ -602,7 +700,6 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                 return Err(Error::forbidden("没有该模型的访问权限"));
             }
             let check = guard::prepare(&worker, c, &who, &q, &rid)?;
-            let estimate = wallet::estimate_input(&q.body);
             let reserve = move |c: &Connection| {
                 let mut empty = false;
                 let result = write(c, |tx| {
@@ -655,9 +752,19 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     let mut options = choices.into_iter();
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)?;
-                    let (route, slot) = choose(&worker, &mut options)?;
-                    let t = Ticket::reserve(tx, &q, &who, estimate, rid)?;
-                    Ok((t, permit, options, route, slot))
+                    let (route, slot, probe_token) = loop {
+                        let (candidate, slot) = choose(&worker, &mut options)?;
+                        let (allowed, token) = channels::claim_probe(tx, &candidate.name)?;
+                        if allowed {
+                            break (candidate, slot, token);
+                        }
+                    };
+                    let mut final_body = reserve_body.clone();
+                    final_body["model"] = json!(route.mapped);
+                    channels::apply_param_override(&mut final_body, &route.param_override);
+                    let estimate = wallet::estimate_input(&final_body);
+                    let t = Ticket::reserve(tx, &q, &who, estimate, &final_body, rid)?;
+                    Ok((t, permit, options, route, slot, probe_token))
                 });
                 if empty && worker.alerts.target.is_some() {
                     let model = text(&q.body["model"]);
@@ -677,7 +784,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             })
         })
         .await?;
-    let (ticket, permit, mut pending, mut route, mut slot) = match prep {
+    let (ticket, permit, mut pending, mut route, mut slot, mut probe_token) = match prep {
         futures_util::future::Either::Left(ready) => ready,
         futures_util::future::Either::Right((job, reserve)) => {
             guard::inspect(&app, job).await?;
@@ -693,8 +800,14 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     if ticket.stream && body["stream_options"].is_null() {
         body["stream_options"] = json!({"include_usage":true});
     }
+    let mut circuit_outcome: Option<bool> = None;
     let response = loop {
-        body["model"] = json!(route.mapped);
+        // Per-attempt copy: a retry on another channel must not inherit this
+        // channel's param_override. Chat and responses both arrive here in
+        // chat shape, so one merge covers both entry paths.
+        let mut attempt = body.clone();
+        attempt["model"] = json!(route.mapped);
+        channels::apply_param_override(&mut attempt, &route.param_override);
         if route.provider.starts_with("site-")
             || route.provider.starts_with("mp-")
             || route.provider == "anthropic-messages"
@@ -704,28 +817,35 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                 edition::current()
                     .channels
                     .ok_or_else(Error::missing)?
-                    .send(&app, &route, &body)
+                    .send(&app, &route, &attempt)
                     .await
             } else if route.provider == "gpt" {
                 codex::start(
                     &app,
                     &route,
-                    &body,
+                    &attempt,
                     (wire == Wire::Responses || kind == "compact").then_some(&cx.body),
                     kind == "compact",
                     cx.upstream_ws.as_ref(),
                 )
                 .await
             } else {
-                plugin(&app, &route, &body).await
+                plugin(&app, &route, &attempt).await
             };
+            match &res {
+                Ok(_) => {}
+                Err(e) if e.0.as_u16() >= 500 => circuit_outcome = Some(false),
+                _ => {}
+            }
             if let Err(e) = &res {
                 diagnostics::rejected(&app, &route, e.0.as_u16()).await;
                 if matches!(e.0.as_u16(), 401..=403 | 429)
-                    && let Ok((other, acquired)) = choose(&app, &mut pending)
+                    && let Ok((other, acquired, token)) = choose_probe(&app, &mut pending).await
                 {
+                    channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
                     route = other;
                     slot = acquired;
+                    probe_token = token;
                     continue;
                 }
             }
@@ -743,36 +863,106 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             .post(&route.url)
             .bearer_auth(&route.secret)
             .timeout(Duration::from_secs(route.timeout));
+        let payload = if route.responses_upstream && kind == "chat" {
+            match codex::responses_request(&attempt) {
+                Ok(v) => v,
+                Err(e) => break Err(e),
+            }
+        } else {
+            attempt
+        };
+        let payload_for_retry = payload.clone();
         let builder = if let Some(audio) = &cx.audio {
             match audio.form(&route.mapped) {
                 Ok(form) => request.multipart(form),
                 Err(e) => break Err(e),
             }
         } else {
-            request.json(&body)
+            request.json(&payload)
         };
         let builder = match channels::with_headers(builder, &route.headers) {
             Ok(v) => v,
             Err(e) => break Err(e),
         };
         match builder.send().await {
-            Ok(r) if r.status().is_success() => break Ok(r),
+            Ok(r) if r.status().is_success() => {
+                break Ok(r);
+            }
             Ok(r) => {
-                diagnostics::rejected(&app, &route, r.status().as_u16()).await;
-                if matches!(r.status().as_u16(), 401..=403 | 429)
+                let status = r.status().as_u16();
+                if !ticket.stream
                     && kind == "chat"
-                    && let Ok((other, acquired)) = choose(&app, &mut pending)
+                    && !route.responses_upstream
+                    && stream_required(
+                        status,
+                        &read_response_limit(r, 64 * 1024).await.unwrap_or_default(),
+                    )
                 {
+                    let mut retry = payload_for_retry;
+                    retry["stream"] = json!(true);
+                    retry["stream_options"] = json!({"include_usage":true});
+                    let retry_request = client
+                        .post(&route.url)
+                        .bearer_auth(&route.secret)
+                        .timeout(Duration::from_secs(route.timeout))
+                        .json(&retry);
+                    let retry_request = match channels::with_headers(retry_request, &route.headers)
+                    {
+                        Ok(v) => v,
+                        Err(e) => break Err(e),
+                    };
+                    match retry_request.send().await {
+                        Ok(res) if res.status().is_success() => {
+                            match codex::collect_chat(res).await {
+                                Ok(value) => {
+                                    break Ok(axum::http::Response::builder()
+                                        .header("content-type", "application/json")
+                                        .body(reqwest::Body::from(value.to_string()))
+                                        .unwrap()
+                                        .into());
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        }
+                        Ok(res) => {
+                            if res.status().as_u16() >= 500 {
+                                circuit_outcome = Some(false);
+                            }
+                            diagnostics::rejected(&app, &route, res.status().as_u16()).await;
+                            break Err(Error::upstream(format!(
+                                "上游返回 HTTP {}",
+                                res.status().as_u16()
+                            )));
+                        }
+                        Err(e) => {
+                            circuit_outcome = Some(false);
+                            break Err(Error::upstream(if e.is_timeout() {
+                                "上游请求超时"
+                            } else {
+                                "无法连接上游"
+                            }));
+                        }
+                    }
+                }
+                if status >= 500 {
+                    circuit_outcome = Some(false);
+                }
+                diagnostics::rejected(&app, &route, status).await;
+                if matches!(status, 401..=403 | 429)
+                    && kind == "chat"
+                    && let Ok((other, acquired, token)) = choose_probe(&app, &mut pending).await
+                {
+                    channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
                     route = other;
                     slot = acquired;
+                    probe_token = token;
                     continue;
                 }
-                break Err(Error::upstream(format!(
-                    "上游返回 HTTP {}",
-                    r.status().as_u16()
-                )));
+                break Err(Error::upstream(format!("上游返回 HTTP {}", status)));
             }
             Err(e) => {
+                // Timeout / connect error: counts toward the circuit breaker.
+                circuit_outcome = Some(false);
                 break Err(Error::upstream(if e.is_timeout() {
                     "上游请求超时"
                 } else {
@@ -781,7 +971,13 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             }
         }
     };
-    let native = (route.provider == "gpt").then_some(wire);
+    if let Some(false) = circuit_outcome {
+        channels::record_circuit(&app, route.name.clone(), probe_token.clone(), false).await;
+    } else if circuit_outcome.is_none() && response.is_err() {
+        channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
+    }
+    let upstream_responses = route.responses_upstream && kind == "chat";
+    let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {
         continuation: continuation.take(),
         shared: route.shared,
@@ -796,10 +992,13 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             first: None,
             output: String::new(),
             usage: Value::Null,
-            channel: route.name,
+            channel: route.name.clone(),
             account: route.aid,
             multiplier: route.multiplier,
         },
+        circuit_name: route.name.clone(),
+        circuit_token: probe_token.clone(),
+        circuit_recorded: circuit_outcome == Some(false),
     };
     let mut res = match response {
         Ok(v) => v,
@@ -815,7 +1014,30 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         .unwrap_or_default()
         .to_lowercase();
     if ctx.ticket.stream {
-        if !mime.starts_with("text/event-stream") {
+        if upstream_responses && !mime.starts_with("text/event-stream") {
+            let v = match codex::collect(res).await {
+                Ok(v) => {
+                    ctx.record_circuit_once(true).await;
+                    v
+                }
+                Err(e) => {
+                    ctx.record_circuit_once(false).await;
+                    ctx.finish("error").await?;
+                    return Err(e);
+                }
+            };
+            let kind = if v["status"] == "incomplete" {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            };
+            let event = json!({"type":kind,"response":v});
+            res = axum::http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::from(codex::frame(&event)))
+                .unwrap()
+                .into();
+        } else if !mime.starts_with("text/event-stream") {
             ctx.finish("error").await?;
             return Err(Error::upstream("上游未返回事件流"));
         }
@@ -833,30 +1055,57 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             .into_response());
     }
     let names = res.extensions_mut().remove::<codex::Namespaces>();
-    let raw = match read_response(res).await {
-        Ok(raw) => raw,
-        Err(e) => {
-            ctx.finish("error").await?;
-            return Err(e);
+    let mut v = if upstream_responses {
+        match codex::collect(res).await {
+            Ok(v) => {
+                ctx.record_circuit_once(true).await;
+                v
+            }
+            Err(e) => {
+                ctx.record_circuit_once(false).await;
+                ctx.finish("error").await?;
+                return Err(e);
+            }
         }
-    };
-    if kind == "speech"
-        && (mime.starts_with("audio/") || mime.starts_with("application/octet-stream"))
-        && !raw.is_empty()
-    {
-        ctx.finish("done").await?;
-        return Ok(([(header::CONTENT_TYPE, mime)], raw).into_response());
-    }
-    let mut v = match serde_json::from_slice::<Value>(&raw) {
-        Ok(v) if v.is_object() => v,
-        _ => {
-            ctx.finish("error").await?;
-            return Err(Error::upstream("上游返回格式错误"));
+    } else {
+        let raw = match read_response(res).await {
+            Ok(raw) => {
+                ctx.record_circuit_once(true).await;
+                raw
+            }
+            Err(e) => {
+                ctx.record_circuit_once(false).await;
+                ctx.finish("error").await?;
+                return Err(e);
+            }
+        };
+        if kind == "speech"
+            && (mime.starts_with("audio/") || mime.starts_with("application/octet-stream"))
+            && !raw.is_empty()
+        {
+            ctx.finish("done").await?;
+            return Ok(([(header::CONTENT_TYPE, mime)], raw).into_response());
+        }
+        match serde_json::from_slice::<Value>(&raw) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                ctx.finish("error").await?;
+                return Err(Error::upstream("上游返回格式错误"));
+            }
         }
     };
     let direct = native == Some(Wire::Responses);
     if let Some(names) = names {
         names.restore(&mut v)
+    }
+    if upstream_responses && !direct {
+        v = match codex::completion(&v) {
+            Ok(v) => v,
+            Err(e) => {
+                ctx.finish("error").await?;
+                return Err(e);
+            }
+        };
     }
     let recorded = if direct {
         codex::completion(&v).and_then(|mut chat| ctx.record(&mut chat))
@@ -903,6 +1152,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             .then(|| (ctx.app.clone(), ctx.ticket.uid));
     let history = ctx.continuation.take();
     let aid = ctx.out.account;
+    ctx.record_circuit_once(true).await;
     ctx.finish("done").await?;
     if let Some(h) = history {
         h.remember(aid, &v).await;
@@ -1178,7 +1428,27 @@ pub(crate) async fn probe(
 
 #[cfg(test)]
 mod tests {
-    use super::route_rank;
+    use super::*;
+
+    #[test]
+    fn stream_required_detection_is_explicit_and_bounded_by_status() {
+        assert!(stream_required(
+            400,
+            br#"{"error":{"code":"stream_required"}}"#
+        ));
+        assert!(stream_required(
+            422,
+            br#"{"error":{"message":"stream is required"}}"#
+        ));
+        assert!(!stream_required(
+            400,
+            br#"{"error":{"message":"invalid model"}}"#
+        ));
+        assert!(!stream_required(
+            500,
+            br#"{"error":{"code":"stream_required"}}"#
+        ));
+    }
 
     #[test]
     fn priority_precedes_weight_and_zero_weight_is_fallback() {

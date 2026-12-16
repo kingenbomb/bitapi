@@ -2935,7 +2935,7 @@
   /* 后端收结构化值也收文本;表单里用文本(多行 / a=b),回填时把对象拍平成文本。 */
   const kvText = (obj) => Object.keys(obj || {}).map((k) => k + "=" + obj[k]).join("\n");
   const blankChannel = () => ({ type: "openai", video_specs:"", name: "", base_url: "", chat_path: "/chat/completions",
-    models: "", model_map: "", headers: "", timeout: 0, key_concurrency: 0, notes: "" });
+    models: "", model_map: "", headers: "", param_override: "", timeout: 0, key_concurrency: 0, notes: "" });
 
   const channelBase = (value) => {
     let base = value.trim().replace(/\/+$/, "");
@@ -3122,6 +3122,39 @@
       const gptFiles = ref([]);
       const gptFileInput = ref(null);
       const gptError = ref("");
+      const circuitEnabled = ref(true), circuitBusy = ref(false);
+      const healthDlg = ref(false), healthBusy = ref(false), healthResult = ref(null);
+      const circuitText = (r) => {
+        const c = r.circuit || {};
+        if (c.state === "open") return "熔断中 · " + (c.remaining_secs || 0) + " 秒后探活";
+        if (c.state === "half_open") return "熔断半开 · 待探活";
+        return c.failures ? "连续失败 " + c.failures + " 次" : "";
+      };
+      const toggleCircuit = async (on) => {
+        circuitBusy.value = true;
+        try {
+          const x = await api("PATCH", "/admin/channels/circuit", { enabled: on });
+          circuitEnabled.value = x.circuit_enabled;
+          msg.success("渠道熔断已" + (on ? "开启" : "关闭"));
+          await s.reload();
+        } catch (e) { msg.error(e.message); }
+        finally { circuitBusy.value = false; }
+      };
+      const resetCircuit = async (r) => {
+        try {
+          await api("POST", "/admin/channels/" + encodeURIComponent(r.name) + "/circuit/reset", {});
+          msg.success(r.name + " 熔断已恢复");
+          await s.reload();
+        } catch (e) { msg.error(e.message); }
+      };
+      const doHealthCheck = async () => {
+        healthBusy.value = true; healthResult.value = null; healthDlg.value = true;
+        try {
+          healthResult.value = await api("POST", "/admin/channels/health-check-all", {}, { timeout: 600000 });
+          await s.reload();
+        } catch (e) { healthResult.value = { error: e.message }; }
+        finally { healthBusy.value = false; }
+      };
       const testDlg = ref(null);         // 正在测试的渠道
       const testModel = ref(null);
       const testing = ref(false);
@@ -3129,6 +3162,7 @@
 
       const s = useFetch(() => api("GET", "/admin/channels"),r => {
         rows.value = r.channels || [];
+        circuitEnabled.value = r.circuit_enabled !== false;
         providers.value=r.providers||[];
         for (const p of providers.value) typeLabels[p.id]=p.name;
         if (requestedProvider) {
@@ -3149,6 +3183,7 @@
         Object.assign(form, { type: r.type || "openai", video_specs:(c.video_specs || []).join(", "), name: r.name, base_url: c.base_url || "",
           chat_path: c.chat_path || "/chat/completions", models: (r.models || []).join("\n"),
           model_map: kvText(c.model_map), headers: kvText(c.headers),
+          param_override: c.param_override && Object.keys(c.param_override).length ? JSON.stringify(c.param_override, null, 2) : "",
           timeout: c.timeout || 0, key_concurrency: c.key_concurrency || 0,
           notes: c.notes || "" });
         if (bind.value && !r.models.includes(bind.value)) form.models += "\n" + bind.value;
@@ -3171,6 +3206,7 @@
         const pendingKey = isNew.value ? discoveryKey.value.trim() : "";
         const body = { type: form.type, base_url: form.base_url.trim(), chat_path: form.chat_path.trim(),
           models: [...selected.value], model_map: form.model_map, headers: form.headers,
+          param_override: form.param_override,
           timeout: Number(form.timeout) || 0,
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
         if (form.type === "video") body.video_specs = form.video_specs.split(/[，,\s]+/).filter(Boolean);
@@ -3330,6 +3366,7 @@
         ...(providerFor(r.type) ? [{key:"plugin",label:"管理反代插件"}] : []),
         ...(r.source === "data" && !r.plugin_blocked ? [{key:"edit",label:bind.value && !r.models.includes(bind.value) ? "绑定型号" : "编辑渠道"}] : []),
         {key:"routing",label:"调整路由"},
+        ...((r.circuit && r.circuit.state !== "closed") ? [{key:"circuit-reset",label:"恢复熔断"}] : []),
         {key:"models",label:"查看模型"},
         {key:"pool",label:"查看号池"},
         {key:"logs",label:"调用记录"},
@@ -3340,6 +3377,7 @@
         if (k === "plugin") { location.hash = adminLink("plugins",{provider:r.type}); return; }
         if (k === "edit") return openEdit(r);
         if (k === "routing") return openRoute(r);
+        if (k === "circuit-reset") return resetCircuit(r);
         if (k === "import") return r.name === "gpt" ? openGPT() : openKeys(r);
         if (k === "remove") return remove(r);
         location.hash = adminLink(k,{channel:r.name});
@@ -3352,6 +3390,8 @@
               r.shared_key ? tag("info", "共享 Key") : null,
               providerFor(r.type) ? h("a",{href:adminLink("plugins",{provider:r.type}),class:"console-text-link"},"反代插件") : null,
               r.plugin_blocked ? tag("warning","插件未启用") : r.disabled ? tag("warning", "已下线") : null,
+              r.circuit && r.circuit.state === "open" ? tag("error", circuitText(r)) :
+                r.circuit && r.circuit.state === "half_open" ? tag("warning", circuitText(r)) : null,
               r.kind === "generation" ? tag("default", "生成") : null,
               ["image","video","speech"].includes(r.type) ? tag("info", {image:"图片",video:"视频",speech:"语音"}[r.type]) : null,
               r.proxy ? tag("default", "转发") : null]),
@@ -3396,7 +3436,8 @@
         keyDlg, keyText, importing, doImport, testDlg, testModel, testing, testResult,
         provider,providerFor,typeOptions,selectType,...picker,
         singleKey,closeKeys,testStream,
-        doTest, nf, MONO,
+        doTest, nf, MONO, circuitEnabled, circuitBusy, toggleCircuit, circuitText,
+        healthDlg, healthBusy, healthResult, doHealthCheck,
         gptDlg, gptText, gptForce, gptBusy, gptResult, gptFiles, gptFileInput, gptError,
         openGPT, doGPTImport, readGPTFiles,
         gptAction: (action) => ({ imported: "新增", updated: "更新", skipped: "跳过", failed: "失败" }[action] || action),
@@ -3408,6 +3449,9 @@
 <AdminIntro title="渠道与资源" note="管理上游渠道、模型路由与账号库存。">
   <n-button tag="a" href="#/admin?tab=models" secondary>模型管理</n-button>
   <n-button v-if="rows.some(r=>r.name==='gpt')" secondary @click="openGPT">导入 GPT 账号</n-button>
+  <n-button secondary :loading="healthBusy" @click="doHealthCheck">批量测活</n-button>
+  <span style="display:inline-flex;align-items:center;gap:6px">渠道熔断
+    <n-switch :value="circuitEnabled" :loading="circuitBusy" aria-label="渠道熔断总开关" @update:value="toggleCircuit"/></span>
   <n-button type="primary" @click="openNew">新建兼容渠道</n-button>
 </AdminIntro>
 <n-alert v-if="bind" style="margin-bottom:14px" type="info" closable @close="bind=''">正在接入 {{bind}}。可选择已有渠道的「绑定型号」，也可新建兼容渠道。</n-alert>
@@ -3558,6 +3602,10 @@
           <label v-if="!provider">额外请求头
             <n-input v-model:value="form.headers" type="textarea" :autosize="{minRows:1,maxRows:6}" placeholder="X-Title=bit-api"/>
           </label>
+          <label>参数覆盖 param_override <small>JSON 对象，转发前合并进请求体；不能覆盖 model/stream，max_tokens 类上限取最小</small>
+            <n-input v-model:value="form.param_override" type="textarea" :autosize="{minRows:1,maxRows:6}"
+              placeholder='{"max_tokens":8192,"temperature":0.7}'/>
+          </label>
           <n-grid :cols="2" :x-gap="12">
             <n-gi><n-form-item label="超时 (秒，0 默认)" :show-feedback="false" label-placement="top">
               <n-input-number v-model:value="form.timeout" :min="0" :max="3600" style="width:100%"/>
@@ -3672,6 +3720,28 @@
     <n-button v-if="testResult?.ok && testDlg && providerFor(testDlg.type)" tag="a" :href="adminLink('pricing',{model:testModel})">设置模型价格</n-button>
     <n-button :disabled="testing" @click="testDlg = null">关闭</n-button>
     <n-button type="primary" :loading="testing" @click="doTest">发送测试请求</n-button>
+  </n-space></template>
+</n-modal>
+
+<n-modal :show="healthDlg" preset="card" title="批量测活结果" style="width:min(640px, calc(100vw - 32px))"
+  :closable="!healthBusy" :mask-closable="!healthBusy" @update:show="(v) => { if (!v) healthDlg = false; }">
+  <n-space vertical :size="12">
+    <n-text v-if="healthBusy" depth="3">正在逐渠道测活（4 并发，每渠道首个模型，15 秒超时）…</n-text>
+    <n-alert v-else-if="healthResult && healthResult.error" type="error" :bordered="false">{{ healthResult.error }}</n-alert>
+    <template v-else-if="healthResult">
+      <n-text>共 {{ healthResult.total }} 个渠道：通过 {{ healthResult.passed }} · 失败 {{ healthResult.failed }} · 跳过 {{ healthResult.skipped }}（{{ healthResult.elapsed_ms }} ms）</n-text>
+      <div style="max-height:360px;overflow:auto" :style="MONO">
+        <div v-for="r in healthResult.results" :key="r.channel" style="font-size:12.5px;padding:3px 0">
+          {{ r.skipped ? "跳过" : r.ok ? "通过" : "失败" }} · {{ r.channel }} · {{ r.model }}
+          <span v-if="r.elapsed_ms != null">· {{ r.elapsed_ms }} ms</span>
+          <span v-if="r.circuit && r.circuit.state !== 'closed'" style="opacity:.75">· {{ r.circuit.state === 'open' ? '熔断中' : '熔断半开' }}</span>
+          <span v-if="!r.ok && r.error" style="opacity:.75">— {{ r.error }}</span>
+        </div>
+      </div>
+    </template>
+  </n-space>
+  <template #footer><n-space justify="end">
+    <n-button :disabled="healthBusy" @click="healthDlg = false">关闭</n-button>
   </n-space></template>
 </n-modal>
 </Load>`,

@@ -85,6 +85,7 @@ CREATE TABLE channels (
     models      TEXT,                             -- JSON 数组:对外模型名
     model_map   TEXT,                             -- JSON 对象:对外名 → 上游名
     headers     TEXT,                             -- JSON 对象:额外请求头
+    param_override TEXT,                          -- JSON 对象:转发前合并进请求体(禁 model/stream)
     timeout     INTEGER DEFAULT 0,                -- 秒,0 = 用 BITAPI_TIMEOUT
     key_concurrency INTEGER DEFAULT 0,            -- 每个号同时处理的请求上限,0=不限
     shared_key INTEGER NOT NULL DEFAULT 0,         -- 用户自建的共享 Key 渠道

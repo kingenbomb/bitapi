@@ -105,6 +105,84 @@ fn input(body: &Value) -> Result<Value> {
     }
     Ok(result)
 }
+/// Chat-shaped body (param_override already merged) -> Responses-shaped body
+/// for a plain openai channel whose chat_path ends in /responses
+/// (responses-only upstreams such as jarvisai). Reuses the native input()
+/// translation; upstream streaming is forced because such upstreams commonly
+/// reject stream:false, and the gateway collects the terminal event back
+/// into JSON for non-streaming callers (collect() also accepts a plain JSON
+/// response if the upstream answers that way anyway).
+pub(super) fn responses_request(body: &Value) -> Result<Value> {
+    // Accept the flat Responses spellings a param_override may carry for
+    // tools/tool_choice; input() only understands the nested chat forms.
+    let flat_tool = body["tools"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|t| t["type"] == "function" && !t["function"].is_object())
+    });
+    let flat_choice = body["tool_choice"]["type"] == "function"
+        && body["tool_choice"]["name"].is_string()
+        && !body["tool_choice"]["function"].is_object();
+    let mut owned;
+    let body = if flat_tool || flat_choice {
+        owned = body.clone();
+        for tool in owned["tools"].as_array_mut().into_iter().flatten() {
+            if tool["type"] == "function" && !tool["function"].is_object() {
+                let mut f = tool.clone();
+                if let Some(o) = f.as_object_mut() {
+                    o.remove("type");
+                }
+                *tool = json!({"type":"function","function":f});
+            }
+        }
+        if flat_choice {
+            let name = owned["tool_choice"]["name"].clone();
+            owned["tool_choice"] = json!({"type":"function","function":{"name":name}});
+        }
+        &owned
+    } else {
+        body
+    };
+    let mut payload = input(body)?;
+    payload["model"] = body["model"].clone();
+    payload["stream"] = json!(true);
+    payload["store"] = json!(false);
+    // Responses-native fields with no chat spelling (typically from
+    // param_override); they win over the translated equivalents.
+    for k in [
+        "reasoning",
+        "text",
+        "truncation",
+        "service_tier",
+        "include",
+        "instructions",
+    ] {
+        if let Some(v) = body.get(k).filter(|v| !v.is_null()) {
+            payload[k] = v.clone();
+        }
+    }
+    if let Some(cap) = body
+        .get("max_output_tokens")
+        .and_then(Value::as_i64)
+        .filter(|n| *n > 0)
+    {
+        let cur = payload["max_output_tokens"].as_i64();
+        payload["max_output_tokens"] = json!(cur.map_or(cap, |n| n.min(cap)));
+    }
+    // Tool results in chat shape use text parts; Responses wants input_text.
+    for item in payload["input"].as_array_mut().into_iter().flatten() {
+        if item["type"] == "function_call_output" {
+            for part in item["output"].as_array_mut().into_iter().flatten() {
+                if part["type"] == "text" {
+                    part["type"] = json!("input_text");
+                }
+            }
+        }
+    }
+    if !payload["instructions"].is_string() || payload["instructions"] == "" {
+        payload["instructions"] = json!("You are a helpful assistant.");
+    }
+    Ok(payload)
+}
 fn usage(u: &Value) -> Value {
     if !u.is_object() {
         return Value::Null;
@@ -335,23 +413,124 @@ pub(super) async fn start(
         .unwrap()
         .into())
 }
+pub(super) async fn collect_chat(res: reqwest::Response) -> Result<Value> {
+    if !res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"))
+    {
+        return Err(invalid());
+    }
+    let mut output = json!({"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":null}]});
+    let mut tools: std::collections::BTreeMap<u64, Value> = Default::default();
+    let mut src = res.bytes_stream();
+    let mut parser = Events::default();
+    let mut done = false;
+    let mut total = 0usize;
+    while let Some(chunk) = src.next().await {
+        let chunk = chunk.map_err(|_| invalid())?;
+        total = total.saturating_add(chunk.len());
+        if total > 64 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        for &byte in chunk.iter() {
+            if let Some(data) = parser.push(byte)? {
+                if data.trim() == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                let v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
+                if !v["error"].is_null() {
+                    return Err(invalid());
+                }
+                for key in ["id", "model", "created"] {
+                    if v.get(key).is_some() {
+                        output[key] = v[key].clone();
+                    }
+                }
+                if v["usage"].is_object() {
+                    output["usage"] = v["usage"].clone();
+                }
+                for choice in v["choices"].as_array().into_iter().flatten() {
+                    let delta = &choice["delta"];
+                    let message = &mut output["choices"][0]["message"];
+                    if let Some(s) = delta["content"].as_str() {
+                        let current = message["content"].as_str().unwrap_or("").to_owned();
+                        message["content"] = json!(current + s);
+                    }
+                    for key in ["reasoning_content", "reasoning"] {
+                        if let Some(s) = delta[key].as_str() {
+                            let current = message[key].as_str().unwrap_or("").to_owned();
+                            message[key] = json!(current + s);
+                        }
+                    }
+                    for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                        let i = call["index"].as_u64().ok_or_else(invalid)?;
+                        let t = tools.entry(i).or_insert_with(|| json!({"index":i,"id":"","type":"function","function":{"name":"","arguments":""}}));
+                        for key in ["id"] {
+                            if let Some(s) = call[key].as_str() {
+                                let cur = t[key].as_str().unwrap_or("").to_owned();
+                                t[key] = json!(cur + s);
+                            }
+                        }
+                        for key in ["name", "arguments"] {
+                            if let Some(s) = call["function"][key].as_str() {
+                                let cur = t["function"][key].as_str().unwrap_or("").to_owned();
+                                t["function"][key] = json!(cur + s);
+                            }
+                        }
+                    }
+                    if !choice["finish_reason"].is_null() {
+                        output["choices"][0]["finish_reason"] = choice["finish_reason"].clone();
+                    }
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if !done {
+        return Err(invalid());
+    }
+    if !tools.is_empty() {
+        output["choices"][0]["message"]["tool_calls"] =
+            json!(tools.into_values().collect::<Vec<_>>());
+    }
+    if output["id"].is_null() || output["choices"][0]["finish_reason"].is_null() {
+        return Err(invalid());
+    }
+    Ok(output)
+}
+
 pub(super) async fn collect(res: reqwest::Response) -> Result<Value> {
+    collect_limit(res, 64 * 1024 * 1024).await
+}
+pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Result<Value> {
     if !res
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|s| s.to_str().ok())
         .is_some_and(|s| s.starts_with("text/event-stream"))
     {
-        let r: Value = serde_json::from_slice(&read_response(res).await?).map_err(|_| invalid())?;
+        let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
+            .map_err(|_| invalid())?;
         if !r["output"].is_array() || !r["error"].is_null() || r["status"] == "failed" {
             return Err(invalid());
         }
         return Ok(r);
     }
     let mut src = res.bytes_stream();
+    let mut total = 0usize;
     let mut parser = Events::default();
     while let Some(chunk) = src.next().await {
-        for &byte in chunk.map_err(|_| invalid())?.iter() {
+        let chunk = chunk.map_err(|_| invalid())?;
+        total = total.saturating_add(chunk.len());
+        if total > limit {
+            return Err(invalid());
+        }
+        for &byte in chunk.iter() {
             if let Some(data) = parser.push(byte)? {
                 let event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
                 if terminal(&event)? {
@@ -361,4 +540,89 @@ pub(super) async fn collect(res: reqwest::Response) -> Result<Value> {
         }
     }
     Err(invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_request_translates_chat_shape() {
+        let body = json!({
+            "model":"gpt-6.1-sol","stream":false,"temperature":0.7,"max_tokens":256,
+            "messages":[
+                {"role":"system","content":"be terse"},
+                {"role":"user","content":[{"type":"text","text":"hi"},
+                    {"type":"image_url","image_url":{"url":"https://x/y.png","detail":"low"}}]},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"done"}]}
+            ],
+            "tools":[{"type":"function","function":{"name":"f","description":"d",
+                "parameters":{"type":"object","properties":{}}}}],
+            "tool_choice":{"type":"function","function":{"name":"f"}},
+            "reasoning_effort":"high"
+        });
+        let p = responses_request(&body).unwrap();
+        assert_eq!(p["model"], "gpt-6.1-sol");
+        assert_eq!(p["stream"], true);
+        assert_eq!(p["store"], false);
+        assert_eq!(p["instructions"], "be terse");
+        assert_eq!(p["temperature"], 0.7);
+        assert_eq!(p["max_output_tokens"], 256);
+        assert!(p.get("messages").is_none() && p.get("max_tokens").is_none());
+        assert_eq!(p["reasoning"], json!({"effort":"high"}));
+        assert_eq!(p["tools"][0]["name"], "f");
+        assert!(p["tools"][0].get("function").is_none());
+        assert_eq!(p["tool_choice"], json!({"type":"function","name":"f"}));
+        let items = p["input"].as_array().unwrap();
+        assert_eq!(items[0]["content"][0]["type"], "input_text");
+        assert_eq!(items[0]["content"][1]["type"], "input_image");
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[1]["call_id"], "call_1");
+        assert_eq!(items[2]["type"], "function_call_output");
+        assert_eq!(items[2]["output"][0]["type"], "input_text");
+    }
+
+    #[test]
+    fn responses_request_override_fields_and_cap_min() {
+        // param_override merged before translation: temperature + a tighter
+        // max_output_tokens cap + Responses-native reasoning object.
+        let body = json!({"model":"m","temperature":0.2,"max_tokens":1024,
+            "max_output_tokens":128,"reasoning":{"effort":"low"},
+            "messages":[{"role":"user","content":"hi"}]});
+        let p = responses_request(&body).unwrap();
+        assert_eq!(p["max_output_tokens"], 128);
+        assert_eq!(p["reasoning"], json!({"effort":"low"}));
+        assert_eq!(p["instructions"], "You are a helpful assistant.");
+        // Flat Responses tool/tool_choice spellings are accepted too.
+        let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],
+            "tool_choice":{"type":"function","name":"f"}});
+        let p = responses_request(&body).unwrap();
+        assert_eq!(p["tools"][0]["name"], "f");
+        assert_eq!(p["tool_choice"], json!({"type":"function","name":"f"}));
+    }
+
+    #[test]
+    fn completion_and_decoder_map_usage_and_tools() {
+        let r = json!({"id":"resp_1","model":"m","created_at":1,"status":"completed",
+            "output":[{"type":"message","content":[{"type":"output_text","text":"yo"}]},
+                      {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"}],
+            "usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13,
+                     "input_tokens_details":{"cached_tokens":4}}});
+        let chat = completion(&r).unwrap();
+        assert_eq!(chat["choices"][0]["message"]["content"], "yo");
+        assert_eq!(chat["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(chat["usage"]["prompt_tokens"], 10);
+        assert_eq!(chat["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        let mut dec = Decoder::default();
+        let ev = json!({"type":"response.output_text.delta","delta":"yo"});
+        let chunk = dec.chat(&ev, "m", false).unwrap().unwrap();
+        assert_eq!(chunk["choices"][0]["delta"]["content"], "yo");
+        let ev = json!({"type":"response.completed","response":r});
+        let chunk = dec.chat(&ev, "m", true).unwrap().unwrap();
+        assert_eq!(chunk["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(chunk["usage"]["completion_tokens"], 3);
+    }
 }
