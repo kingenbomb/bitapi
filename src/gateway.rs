@@ -92,16 +92,15 @@ fn routes(
     group: Option<&Value>,
     model: &str,
     kind: &str,
-    channel: Option<&str>,
+    candidates: impl IntoIterator<Item = Value>,
     test_account: Option<i64>,
 ) -> Result<Vec<Route>> {
-    let mut chs = channels::load(c)?
+    let mut chs = candidates
         .into_iter()
         .filter(|r| {
-            channel.is_none_or(|n| r["name"] == n)
-                && edition::current()
-                    .channels
-                    .is_none_or(|e| e.supports(r, kind, model))
+            edition::current()
+                .channels
+                .is_none_or(|e| e.supports(r, kind, model))
                 && channels::model_kind(r, model)
                     == match kind {
                         "embeddings" | "compact" | "predictions" => "chat",
@@ -611,9 +610,15 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     if !who.allows(model) {
                         return Err(Error::forbidden("没有该模型的访问权限"));
                     }
-                    let mut choices =
-                        routes(tx, Some(&who.group["id"]), model, kind, None, None)
-                            .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
+                    let mut choices = routes(
+                        tx,
+                        Some(&who.group["id"]),
+                        model,
+                        kind,
+                        channels::load(tx)?,
+                        None,
+                    )
+                    .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
                     let image_tool = q.body["tools"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|t| t["type"] == "image_generation"));
@@ -1135,7 +1140,16 @@ pub(crate) async fn probe(
             if portal::site(c)?["features"]["probes"] != true {
                 return Ok(None);
             }
-            let mut choices = match routes(c, None, &target, "chat", Some(&tag), None) {
+            let mut choices = match routes(
+                c,
+                None,
+                &target,
+                "chat",
+                channels::load(c)?
+                    .into_iter()
+                    .filter(|ch| ch["name"] == tag),
+                None,
+            ) {
                 Ok(list) => list.into_iter(),
                 Err(e) if e.0 == StatusCode::SERVICE_UNAVAILABLE => {
                     return Ok(Some(Err("暂无可用账号")));

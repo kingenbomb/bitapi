@@ -113,6 +113,16 @@ impl TestSite {
         let m = mock.clone();
         let upstream = spawn(
             Router::new()
+                .route("/v1/responses",post(|h:HeaderMap,Json(b):Json<Value>|async move {
+                    assert_eq!(h["authorization"], "Bearer fake-upstream");
+                    assert_eq!(b["model"],"upstream");
+                    assert_eq!(b["input"],"test");
+                    let response=json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"pong"}]}],"usage":{"input_tokens":2,"output_tokens":1}});
+                    if b["stream"]==true {
+                        let event=json!({"type":"response.completed","response":response});
+                        ([("content-type","text/event-stream")],format!("data: {event}\n\n")).into_response()
+                    }else{Json(response).into_response()}
+                }))
                 .route("/v1/responses/compact",post(|Json(b):Json<Value>|async move{
                     assert_eq!(b["model"],"upstream");
                     Json(json!({"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"sample"}],"usage":{"input_tokens":1,"output_tokens":1}}))
@@ -2214,6 +2224,78 @@ async fn sms_previews_and_registration_proof_are_bound_to_the_recipient() {
     )
     .await;
     assert_eq!(s.get("admin/settings").await["sms_secret_set"], false);
+}
+
+#[tokio::test]
+async fn channel_probes_check_stream_completion_and_keep_offline_routes_private() {
+    let s = TestSite::new().await;
+    let path = "admin/channels/demo/test";
+    assert_eq!(
+        s.get("admin/channels").await["channels"][0]["test_models"],
+        json!(["local"])
+    );
+    let stream = s
+        .post(
+            path,
+            json!({"model":"local","endpoint":"chat","stream":true}),
+        )
+        .await;
+    assert_eq!(stream["reply"], "你好", "{stream}");
+    assert_eq!(stream["usage"]["prompt_tokens"], 250);
+    let cut = s
+        .post(path, json!({"model":"local","prompt":"cut","stream":true}))
+        .await;
+    assert_eq!(cut["ok"], false);
+    for stream in [false, true] {
+        let reply = s
+            .post(
+                path,
+                json!({"model":"local","prompt":"test","endpoint":"responses","stream":stream}),
+            )
+            .await;
+        assert_eq!(reply["reply"], "pong", "{reply}");
+        assert_eq!(reply["usage"]["completion_tokens"], 1);
+    }
+    let blocked = |body: Value| {
+        s.client
+            .post(format!("{}/api/{path}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+    };
+    assert_eq!(
+        blocked(json!({"endpoint":"https://example.invalid"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    s.app
+        .db
+        .run(|c| db::put_setting(c, "disabled_channels", &json!(["demo"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked(json!({"model":"local","online_only":true}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(s.post(path, json!({"model":"local"})).await["ok"], true);
+    assert_eq!(
+        s.get("admin/channels").await["channels"][0]["disabled"],
+        true
+    );
+    assert_eq!(
+        s.call("offline-test", "hello", false, 1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

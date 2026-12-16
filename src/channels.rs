@@ -291,13 +291,12 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
         item["priority"] = json!(int(&route["priority"]));
         item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
         let plugin = plugins.iter().find(|p| p["id"] == item["type"]);
-        item["disabled"] = json!(
-            has(&disabled, &name)
-                || (!matches!(
-                    text(&item["type"]),
-                    "openai" | "image" | "speech" | "video" | "gpt"
-                ) && plugin.is_none_or(|p| p["enabled"] != true))
-        );
+        let blocked = !matches!(
+            text(&item["type"]),
+            "openai" | "image" | "speech" | "video" | "gpt"
+        ) && plugin.is_none_or(|p| p["enabled"] != true);
+        item["plugin_blocked"] = json!(blocked);
+        item["disabled"] = json!(has(&disabled, &name) || blocked);
         item["kind"] = if matches!(text(&item["type"]), "openai" | "gpt") || plugin.is_some() {
             json!("chat")
         } else {
@@ -366,8 +365,9 @@ pub fn list(c: &Connection) -> Result<Value> {
                     && !has(&ch["paused_models"], text(m))
             })
             .collect();
+        let test_models: Vec<_> = models.iter().filter(|m| chat_model(ch, text(m))).collect();
         let pool = pools.get(name).cloned().unwrap_or(json!({"total":0}));
-        out.push(json!({"name":name,"type":ch["type"],"models":models,"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
+        out.push(json!({"name":name,"type":ch["type"],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
             "shared_models":shared,"last_route":last,"paused_models":ch["paused_models"],"shared_key":int(&ch["shared_key"])!=0,
             "source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
     }
