@@ -1,0 +1,819 @@
+//! A reservation and its final debit each have one SQLite transaction owner.
+use crate::{db::*, pricing::Usage, *};
+use rusqlite::{Connection, params};
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+
+// Keep the SQLite REAL schema, but add ledger deltas as decimal values.
+// Binary tails such as 0.7 + 0.2 must not lose a unit when refunds round down.
+fn money(value: f64) -> Result<Decimal> {
+    value
+        .to_string()
+        .parse()
+        .map_err(|_| Error::conflict("金额超出范围"))
+}
+fn real(n: Decimal) -> Result<f64> {
+    n.to_f64().ok_or_else(Error::internal)
+}
+
+// Empty f64 sums otherwise serialize as -0.0 on the public JSON endpoints.
+pub(crate) fn total(values: impl Iterator<Item = f64>) -> f64 {
+    values.reduce(|a, b| a + b).unwrap_or_default()
+}
+
+pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
+    let f=one(c,"SELECT balance,total_spent,
+        (SELECT coalesce(sum(remaining),0) FROM wallet_grants WHERE user_id=?1) gifts,
+        (SELECT coalesce(sum(CASE action WHEN 'freeze' THEN amount ELSE -amount END),0) FROM wallet_changes
+          WHERE user_id=?1 AND state='approved' AND action IN ('freeze','unfreeze')) manual,
+        (SELECT coalesce(sum(locked),0) FROM service_locks WHERE user_id=?1 AND state='locked') after_sales
+        FROM users WHERE id=?1",[uid])?;
+    if f.is_null() {
+        return Err(Error::missing());
+    }
+    let held = one(
+        c,
+        "SELECT sum(reserved) amount,sum(gift_reserved) gift FROM wallet_holds WHERE user_id=? AND state IN ('held','pending') AND released_at IS NULL",
+        [uid],
+    )?;
+    let gifts = num(&f["gifts"]);
+    let cash = money(num(&f["balance"]))? - money(gifts)?;
+    let manual = num(&f["manual"]).max(0.);
+    let frozen = money(manual)? + money(num(&f["after_sales"]))?;
+    let reserved = num(&held["amount"]);
+    let gift_reserved = num(&held["gift"]);
+    Ok(
+        json!({"balance":f["balance"],"total_spent":f["total_spent"],"frozen":real(frozen)?,"manual_frozen":manual,
+        "after_sales":f["after_sales"],"gifts":gifts,"debt":real((frozen-cash).max(Decimal::ZERO))?,"cash":real(cash)?,"reserved":reserved,
+        "gift_reserved":gift_reserved,"available":real((cash-frozen-(money(reserved)?-money(gift_reserved)?)).max(Decimal::ZERO))?,"gift_available":real((money(gifts)?-money(gift_reserved)?).max(Decimal::ZERO))?}),
+    )
+}
+pub fn credit(
+    c: &Connection,
+    uid: i64,
+    amount: f64,
+    reason: &str,
+    idem: &str,
+    meta: Value,
+) -> Result<i64> {
+    if c.is_autocommit() || !amount.is_finite() {
+        return Err(Error::internal());
+    }
+    let before: f64 = c.query_row("SELECT balance FROM users WHERE id=?", [uid], |r| r.get(0))?;
+    let after = real(
+        money(before)?
+            .checked_add(money(amount)?)
+            .ok_or_else(Error::internal)?,
+    )?;
+    let changed = c.execute(
+        "INSERT INTO credit_ledger(user_id,amount,reason,idem_key,meta,balance_after,created_at)
+        VALUES(?,?,?,?,?,?,?)",
+        params![uid, amount, reason, idem, meta.to_string(), after, now()],
+    )?;
+    if changed != 1 {
+        return Err(Error::conflict("无法写入流水"));
+    }
+    let id = c.last_insert_rowid();
+    let spent = if reason == "usage" { -amount } else { 0. };
+    c.execute(
+        "UPDATE users SET balance=?,total_spent=total_spent+? WHERE id=?",
+        params![after, spent, uid],
+    )?;
+    Ok(id)
+}
+
+fn grants(c: &Connection, uid: i64, model: &str, omit: i64) -> Result<Vec<Value>> {
+    rows(c,"SELECT g.id,g.expires_at,g.remaining-coalesce((SELECT sum(a.reserved) FROM wallet_allocations a
+        JOIN wallet_holds h ON h.id=a.hold_id WHERE a.grant_id=g.id AND h.state IN ('held','pending') AND h.released_at IS NULL AND h.id<>?1),0) avail,
+        (SELECT reserved FROM wallet_allocations WHERE grant_id=g.id AND hold_id=?1) own
+        FROM wallet_grants g WHERE g.user_id=?2 AND g.remaining>0 AND (g.model IS NULL OR g.model=?3) ORDER BY expires_at,id",params![omit,uid,model])
+}
+pub struct Identity {
+    pub uid: i64,
+    pub kid: i64,
+    pub group: Value,
+    pub key: Value,
+    pub limit: i64,
+    pub rpm: i64,
+    pub(crate) team: Value,
+    plan: Value,
+}
+impl Identity {
+    pub fn load(c: &Connection, cx: &Call, app: &App) -> Result<Self> {
+        let raw = cx.bearer();
+        let mut key = if let Some(uid) = cx.session_uid {
+            if !cx.body["subscription_id"].is_null()
+                && (!cx.body["subscription_id"].is_i64() || !cx.body["api_key_id"].is_null())
+            {
+                return Err(Error::bad("请单独选择订阅或密钥"));
+            }
+            if !cx.body["project_id"].is_null()
+                && cx.body["project_id"] != portal::project(uid)["id"]
+            {
+                return Err(Error::forbidden("无权使用此项目"));
+            }
+            if let Some(id) = cx.body.get("api_key_id").filter(|v| !v.is_null()) {
+                let k = one(
+                    c,
+                    "SELECT * FROM api_keys WHERE id=? AND user_id=? AND status='active' AND (expires_at=0 OR expires_at>?)",
+                    params![int(id), uid, now()],
+                )?;
+                if k.is_null() {
+                    return Err(Error::forbidden("密钥不可用"));
+                }
+                k
+            } else {
+                json!({"id":0,"user_id":uid})
+            }
+        } else if auth::equal(raw, &app.cfg.api_key) {
+            return Ok(Self {
+                uid: 0,
+                kid: 0,
+                group: json!({"id":0,"supported_models":["*"],"status":"active"}),
+                key: json!({"allowed_models":[]}),
+                limit: 0,
+                rpm: 0,
+                team: Value::Null,
+                plan: Value::Null,
+            });
+        } else {
+            if raw.is_empty() {
+                return Err(Error::unauthorized());
+            }
+            one(
+                c,
+                "SELECT k.* FROM api_keys k WHERE k.key=? AND k.status='active' AND (k.expires_at=0 OR k.expires_at>?)",
+                params![raw, now()],
+            )?
+        };
+        if key.is_null() {
+            return Err(Error::unauthorized());
+        }
+        let kid = int(&key["id"]);
+        let holder = int(&key["user_id"]);
+        let team = if kid > 0
+            && scalar(
+                c,
+                "SELECT EXISTS(SELECT 1 FROM team_keys WHERE key_id=?)",
+                [kid],
+            )? != 0
+        {
+            teams::context(c, kid, holder)?
+        } else {
+            Value::Null
+        };
+        if team.is_null() && text(&key["key"]).starts_with("sk-team-") {
+            return Err(Error::forbidden("团队密钥已失效"));
+        }
+        let uid = if team["seat_id"].is_null() {
+            team["owner_id"].as_i64().unwrap_or(holder)
+        } else {
+            holder
+        };
+        let user = one(
+            c,
+            "SELECT u.id,u.group_id,u.plan_group_id,u.plan_expires_at,s.concurrent,s.rpm FROM users u LEFT JOIN signup_limits s ON u.id=s.user_id WHERE u.id=? AND u.status='active'",
+            [uid],
+        )?;
+        if user.is_null() {
+            return Err(Error::unauthorized());
+        }
+        let selected = if !team.is_null() {
+            team["seat_id"].as_i64()
+        } else if kid != 0 {
+            one(
+                c,
+                "SELECT subscription_id FROM subscription_keys WHERE key_id=? AND user_id=?",
+                params![kid, uid],
+            )?["subscription_id"]
+                .as_i64()
+        } else {
+            cx.body["subscription_id"].as_i64()
+        };
+        let plan = if let Some(sid) = selected {
+            subscriptions::current(c, uid, sid, now())?
+        } else {
+            Value::Null
+        };
+        let group = group(c, &user)?;
+        if group["status"] != "active" {
+            return Err(Error::forbidden("用户分组已停用"));
+        }
+        for field in ["allowed_models", "allowed_ips"] {
+            let v = &key[field];
+            let list = if v.is_null() || v == "" {
+                json!([])
+            } else {
+                decode(v, Value::Null)
+            };
+            if !list.is_array() {
+                return Err(Error::forbidden("密钥限制配置无效"));
+            }
+            key[field] = list;
+        }
+        let ips = key["allowed_ips"].as_array().unwrap();
+        if !ips.is_empty()
+            && !ips
+                .iter()
+                .any(|s| keys::network(text(s)).is_ok_and(|cidr| cidr.contains(&cx.ip)))
+        {
+            return Err(Error::forbidden("IP 不在允许范围"));
+        }
+        let limit = [int(&group["concurrency_limit"]), int(&user["concurrent"])]
+            .into_iter()
+            .filter(|n| *n > 0)
+            .min()
+            .unwrap_or(0);
+        Ok(Self {
+            uid,
+            kid,
+            key,
+            group,
+            limit,
+            rpm: int(&user["rpm"]),
+            team,
+            plan,
+        })
+    }
+    pub fn allows(&self, model: &str) -> bool {
+        let list = &self.key["allowed_models"];
+        keys::matches_name(&self.group["supported_models"], model)
+            && (list.as_array().is_some_and(Vec::is_empty) || keys::matches_name(list, model))
+    }
+    fn check_quota(&self, c: &Connection) -> Result<()> {
+        let g = &self.group;
+        if !self.plan.is_null() || g["billing_policy"] != "quota" {
+            return Ok(());
+        }
+        for (k, start) in reports::periods() {
+            let limit = int(&g[k]);
+            if limit <= 0 {
+                continue;
+            }
+            let sql = if g["limit_unit"] == "tokens" {
+                "SELECT coalesce(sum(input_tokens+output_tokens),0) FROM usage_logs WHERE user_id=? AND created_at>=?"
+            } else {
+                "SELECT count(*) FROM usage_logs WHERE user_id=? AND created_at>=?"
+            };
+            let used = scalar(c, sql, params![self.uid, start])?;
+            let held = scalar(
+                c,
+                "SELECT coalesce(sum(CASE WHEN ?='tokens' THEN coalesce(input_estimate,0)+coalesce(output_limit,0) ELSE 1 END),0) FROM wallet_holds WHERE user_id=? AND created_at>=? AND state IN ('held','pending') AND released_at IS NULL",
+                params![text(&g["limit_unit"]), self.uid, start],
+            )?;
+            if used.saturating_add(held) >= limit {
+                return Err(Error::limited());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct Ticket {
+    pub id: i64,
+    pub uid: i64,
+    pub kid: i64,
+    pub rid: String,
+    pub price: Value,
+    pub group: Value,
+    pub model: String,
+    pub input: i64,
+    pub units: i64,
+    pub stream: bool,
+    pub ip: IpAddr,
+    pub(crate) team: Value,
+    subscription: Value,
+}
+impl Ticket {
+    pub fn reserve(
+        c: &Connection,
+        cx: &Call,
+        owner: &Identity,
+        input: i64,
+        rid: String,
+    ) -> Result<Self> {
+        if c.is_autocommit() {
+            return Err(Error::internal());
+        }
+        let b = &cx.body;
+        let name = required(b, "model")?;
+        if !owner.allows(name) {
+            return Err(Error::forbidden("无权访问该模型"));
+        }
+        let (uid, kid, g, key) = (owner.uid, owner.kid, &owner.group, &owner.key);
+        if uid == 0 {
+            return Ok(Self {
+                id: 0,
+                uid,
+                kid,
+                rid,
+                price: Value::Null,
+                group: g.clone(),
+                model: name.to_owned(),
+                input,
+                units: 1,
+                stream: b["stream"] == true,
+                ip: cx.ip,
+                team: Value::Null,
+                subscription: Value::Null,
+            });
+        }
+        let mut policy = text(&g["billing_policy"]);
+        if !matches!(policy, "quota" | "free" | "balance") {
+            return Err(Error::forbidden("未识别的计费策略"));
+        }
+        if scalar(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=?1 AND request_id=?2) OR EXISTS(SELECT 1 FROM usage_logs WHERE user_id=?1 AND (CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)=?2)",
+            params![uid, rid],
+        )? != 0
+        {
+            return Err(Error::conflict("该请求已处理"));
+        }
+        owner.check_quota(c)?;
+        let mut frozen_group = g.clone();
+        let mut subscription = Value::Null;
+
+        let at = now();
+
+        let mut max: Option<i64> = None;
+        for k in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+            if !b[k].is_null() {
+                let n = b[k]
+                    .as_i64()
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| Error::bad("输出上限必须为非负整数"))?;
+                max = Some(max.unwrap_or(0).max(n));
+            }
+        }
+        let units = match b.get("n") {
+            None => 1,
+            Some(n) => n
+                .as_i64()
+                .filter(|n| (1..=1_000_000).contains(n))
+                .ok_or_else(|| Error::bad("份数必须为正整数"))?,
+        };
+        let usage = Usage {
+            input,
+            output: max.unwrap_or(0),
+            units,
+            ..Default::default()
+        };
+        let mut rate = num(&g["rate_multiplier"]);
+        let mut price = Value::Null;
+        if !owner.plan.is_null() {
+            let rate_card = &owner.plan["spec"]["rates"][name];
+            if rate_card.is_null() {
+                return Err(Error::conflict("当前订阅不包含此模型"));
+            }
+            let frozen = pricing::freeze(rate_card.clone(), b, at, &cx.path);
+            let (_, charge, _) = pricing::cost(&frozen, usage, 1.)?;
+            subscription = subscriptions::admit(
+                c,
+                &owner.plan,
+                !owner.team.is_null(),
+                charge,
+                frozen["billing_mode"] == "free",
+                at,
+            )?;
+            if subscription["source"] == "subscription" {
+                price = frozen;
+                policy = "subscription";
+                rate = 1.;
+            } else {
+                policy = "balance";
+            }
+            frozen_group["rate_multiplier"] = json!(rate);
+            frozen_group["billing_policy"] = json!(policy);
+        }
+        if price.is_null() {
+            let p = pricing::rate(c, &pricing::list(c)?, name, int(&g["id"]))?;
+            if p.is_null() {
+                return Err(Error::forbidden("模型未定价"));
+            }
+            price = pricing::freeze(p, b, at, &cx.path);
+        }
+        let (_, estimate, _) = pricing::cost(&price, usage, rate)?;
+        let quota = num(&key["quota"]);
+        if quota > 0. {
+            let active = one(
+                c,
+                "SELECT sum(key_reserved) amount FROM wallet_holds WHERE key_id=? AND state IN ('held','pending') AND released_at IS NULL",
+                [kid],
+            )?;
+            let used = num(&key["used_quota"]) + num(&active["amount"]);
+            if used >= quota || used + estimate > quota + 1e-12 {
+                return Err(Error::payment(
+                    "KEY_QUOTA_EXHAUSTED",
+                    "密钥可用额度不足".into(),
+                    json!({"used":used, "quota":quota}),
+                ));
+            }
+        }
+        let reserved = if policy == "balance" { estimate } else { 0. };
+        let team = teams::admit(c, &owner.team, reserved)?;
+        let mut left = reserved;
+        let mut gifts = vec![];
+        if policy == "balance" {
+            let f = funds(c, uid)?;
+            let mut eligible = false;
+            if num(&f["gifts"]) > 0. {
+                for grant in grants(c, uid, name, 0)? {
+                    if int(&grant["expires_at"]) <= at || num(&grant["avail"]) <= 0. {
+                        continue;
+                    }
+                    eligible = true;
+                    if left <= 0. {
+                        break;
+                    }
+                    let take = left.min(num(&grant["avail"]));
+                    left -= take;
+                    gifts.push((int(&grant["id"]), take));
+                }
+            }
+            let cash = num(&f["available"]);
+            if num(&f["debt"]) > 1e-12
+                || left > cash + 1e-12
+                || (reserved == 0. && cash <= 0. && !eligible)
+            {
+                return Err(Error::payment(
+                    "INSUFFICIENT_BALANCE",
+                    format!("可用余额不足，本次预计需要 {reserved:.8} USD"),
+                    json!({"balance":cash}),
+                ));
+            }
+        }
+        let quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team});
+        c.execute("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,input_estimate,output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'held')",params![uid,rid,(kid>0).then_some(kid),name,policy,quote.to_string(),at,input,max,units,estimate,reserved,reserved-left,if kid>0{estimate}else{0.}])?;
+        let id = c.last_insert_rowid();
+        if !subscription.is_null() {
+            c.execute("INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source) VALUES(?,?,?,?,?)",
+                params![id,int(&subscription["subscription_id"]),int(&subscription["period_id"]),int(&subscription["version_id"]),text(&subscription["source"])])?;
+        }
+        if !team.is_null() {
+            c.execute(
+                "INSERT INTO team_calls(hold_id,member_id,seat_id,at) VALUES(?,?,?,?)",
+                params![id, int(&team["member_id"]), team["seat_id"].as_i64(), at],
+            )?;
+        }
+        for (grant, amount) in gifts {
+            c.execute(
+                "INSERT INTO wallet_allocations(hold_id,grant_id,reserved) VALUES(?,?,?)",
+                params![id, grant, amount],
+            )?;
+        }
+        Ok(Self {
+            id,
+            uid,
+            kid,
+            rid,
+            price,
+            group: frozen_group,
+            model: name.to_owned(),
+            input,
+            units,
+            stream: b["stream"] == true,
+            ip: cx.ip,
+            team,
+            subscription,
+        })
+    }
+    fn apply_gifts(&self, c: &Connection, amount: f64) -> Result<f64> {
+        let mut left = amount;
+        for g in grants(c, self.uid, &self.model, self.id)? {
+            if left <= 0. {
+                break;
+            }
+            let mut take = left.min(num(&g["avail"]));
+            if int(&g["expires_at"]) <= now() {
+                take = take.min(num(&g["own"]));
+            }
+            if take <= 0. {
+                continue;
+            }
+            c.execute(
+                "UPDATE wallet_grants SET remaining=remaining-? WHERE id=?",
+                params![take, int(&g["id"])],
+            )?;
+            c.execute(
+                "INSERT INTO wallet_allocations(hold_id,grant_id,reserved,spent) VALUES(?,?,0,?)
+                ON CONFLICT(hold_id,grant_id) DO UPDATE SET spent=excluded.spent",
+                params![self.id, int(&g["id"]), take],
+            )?;
+            left -= take;
+        }
+        Ok(amount - left)
+    }
+}
+
+pub struct Outcome {
+    pub reason: &'static str,
+    pub channel: String,
+    pub account: i64,
+    pub multiplier: f64,
+    pub elapsed: i64,
+    pub first: Option<i64>,
+    pub usage: Value,
+    pub output: String,
+}
+impl Ticket {
+    pub async fn settle(&self, db: &Db, out: Outcome) -> Result<f64> {
+        if self.uid == 0 {
+            return Ok(0.);
+        }
+        let t = self.clone();
+        db.run(move|c|{
+            let usage=t.meter(out)?;
+            // Persist a retryable metering event before changing any financial projection.
+            if c.execute("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held' AND released_at IS NULL",params![usage.to_string(),t.id])?!=1{
+                return Err(Error::conflict("预占状态已改变"))
+            }
+            write(c,|tx|t.finish(tx,&usage))?;
+            Ok(if usage["pricing_snapshot"]["policy"]=="balance" {num(&usage["actual_cost"])} else {0.})
+        }).await
+    }
+    fn meter(&self, out: Outcome) -> Result<Value> {
+        let usage = &out.usage;
+        let reported = [
+            "prompt_tokens",
+            "completion_tokens",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .any(|k| int(&usage[*k]) > 0);
+        let mut meter = Usage {
+            units: self.units,
+            ..Default::default()
+        };
+        let source = if reported {
+            meter = Usage::upstream(usage, self.units);
+            if meter.input == 0 && meter.output == 0 && meter.read == 0 && meter.write == 0 {
+                meter.output = int(&usage["total_tokens"]).max(0);
+            }
+            "upstream"
+        } else if self.price["billing_mode"] == "per_request" {
+            "per_request"
+        } else {
+            meter.input = self.input;
+            meter.output = tokens(&out.output);
+            "estimate"
+        };
+        let (mut base, mut actual, mut snap) =
+            pricing::cost(&self.price, meter, num(&self.group["rate_multiplier"]))?;
+        if out.reason != "done" && !(out.reason == "client_gone" && meter.output > 0) {
+            base = 0.;
+            actual = 0.;
+        }
+        snap["request_id"] = json!(self.rid);
+        snap["policy"] = self.group["billing_policy"].clone();
+        snap["group_id"] = self.group["id"].clone();
+        snap["group_name"] = self.group["name"].clone();
+        snap["end_reason"] = json!(out.reason);
+        snap["client_ip"] = json!(self.ip.to_string());
+        if let Some(team) = self.team.as_object() {
+            snap.as_object_mut().unwrap().extend(team.clone());
+        } else {
+            snap["project_id"] = portal::project(self.uid)["id"].clone();
+        }
+        if !self.subscription.is_null() {
+            snap["subscription"] = self.subscription.clone();
+        }
+        snap["cache_usage_version"] = json!(3);
+        snap["cache_read_tokens"] = json!(meter.reported_read);
+        snap["cache_write_tokens"] = json!(meter.reported_write);
+        if !self.price["id"].is_null() {
+            snap["pricing_id"] = self.price["id"].clone();
+            snap["model_pattern"] = self.price["model_pattern"].clone();
+        }
+        if let Some(ms) = out.first {
+            snap["frt_ms"] = json!(ms);
+        }
+        if snap["policy"] == "balance" && actual > 0. {
+            snap["ledger_key"] = json!(format!("usage-v2:{}:{}", self.uid, self.rid));
+        }
+        Ok(
+            json!({"user_id":self.uid,"api_key_id":(self.kid>0).then_some(self.kid),"channel":out.channel,"model":self.model,
+            "input_tokens":meter.input,"output_tokens":meter.output,
+            "cost":base,"actual_cost":actual,"billing_mode":self.price["billing_mode"],"pricing_snapshot":snap,
+            "token_source":source,"stream":self.stream,"duration_ms":out.elapsed,"upstream_account_id":out.account,"account_cost":base*out.multiplier}),
+        )
+    }
+    fn finish(&self, c: &Connection, log: &Value) -> Result<()> {
+        let actual = num(&log["actual_cost"]);
+        let snap = &log["pricing_snapshot"];
+        let amount = if snap["policy"] == "balance" {
+            actual
+        } else {
+            0.
+        };
+        let mut gift = 0.;
+        let at = now();
+        if amount > 0. {
+            if scalar(
+                c,
+                "SELECT EXISTS(SELECT 1 FROM credit_ledger WHERE user_id=? AND idem_key=? AND reason='usage')",
+                params![self.uid, format!("usage:{}", self.rid)],
+            )? != 0
+            {
+                return Err(Error::conflict("已有扣款记录"));
+            }
+            gift = self.apply_gifts(c, amount)?;
+            credit(
+                c,
+                self.uid,
+                -amount,
+                "usage",
+                required(snap, "ledger_key")?,
+                json!({"request_id":self.rid,"model":self.model,"channel":log["channel"],"gift":gift}),
+            )?;
+        }
+        c.execute("INSERT INTO usage_logs(user_id,api_key_id,channel,model,input_tokens,output_tokens,cost,actual_cost,billing_mode,
+            pricing_snapshot,token_source,stream,duration_ms,created_at,upstream_account_id,account_cost) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![self.uid,(self.kid>0).then_some(self.kid),text(&log["channel"]),self.model,int(&log["input_tokens"]),int(&log["output_tokens"]),num(&log["cost"]),actual,text(&log["billing_mode"]),
+            snap.to_string(),text(&log["token_source"]),self.stream,int(&log["duration_ms"]),at,int(&log["upstream_account_id"]),num(&log["account_cost"])])?;
+        let log_id = c.last_insert_rowid();
+        if amount > 0. {
+            referrals::reward(c, self.uid, log_id, amount)?;
+        }
+        if snap["end_reason"] == "done" {
+            rewards::award(c, self.uid, Some(log_id))?;
+        }
+        if !self.subscription.is_null()
+            && c.execute(
+                "UPDATE subscription_usage SET charge=? WHERE hold_id=?",
+                params![actual, self.id],
+            )? != 1
+        {
+            return Err(Error::conflict("套餐预占缺失"));
+        }
+        let holder = self.team["holder_id"].as_i64().unwrap_or(self.uid);
+        if self.kid>0&&c.execute("UPDATE api_keys SET used_quota=used_quota+?,last_used_at=? WHERE id=? AND user_id=?",params![actual,at,self.kid,holder])?!=1{return Err(Error::conflict("密钥已变更"))}
+        if amount > 0.
+            && !self.team.is_null()
+            && c.execute(
+                "UPDATE team_members SET spent=spent+? WHERE id=? AND team_id=?",
+                params![
+                    amount,
+                    int(&self.team["member_id"]),
+                    int(&self.team["team_id"])
+                ],
+            )? != 1
+        {
+            return Err(Error::conflict("团队成员记录不存在"));
+        }
+        c.execute(
+            "UPDATE accounts SET last_used_at=? WHERE id=?",
+            params![at, int(&log["upstream_account_id"])],
+        )?;
+        let debt = if amount > 0. {
+            num(&funds(c, self.uid)?["debt"])
+        } else {
+            0.
+        };
+        if c.execute("UPDATE wallet_holds SET state='settled',usage_id=?,paid=?,gift_used=?,debt=?,settled_at=?,released=max(0,reserved-?),released_at=?,
+            release_reason=?,payload=NULL WHERE id=? AND state='pending'",params![log_id,amount,gift,debt,at,amount,at,if amount>0.{"settlement"}else{"no_charge"},self.id])?!=1{return Err(Error::conflict("结算状态已改变"))}
+        Ok(())
+    }
+}
+pub fn tokens(s: &str) -> i64 {
+    if s.is_empty() {
+        return 0;
+    }
+    tiktoken_rs::cl100k_base_singleton()
+        .encode_ordinary(s)
+        .len() as i64
+}
+pub fn estimate_input(body: &Value) -> i64 {
+    let mut parts = vec![];
+    let mut ids = 0;
+    for k in [
+        "messages",
+        "input",
+        "instructions",
+        "system",
+        "tools",
+        "prompt",
+    ] {
+        let v = &body[k];
+        if v.is_null() {
+            continue;
+        }
+        if let Some(s) = v.as_str() {
+            parts.push(s.to_owned());
+            continue;
+        }
+        if k == "messages" {
+            let mut messages = vec![];
+            let mut calls = vec![];
+            for m in v.as_array().into_iter().flatten() {
+                if let Some(s) = m["content"].as_str() {
+                    messages.push(s)
+                }
+                for item in m["content"].as_array().into_iter().flatten() {
+                    if let Some(s) = item["text"].as_str() {
+                        messages.push(s)
+                    }
+                }
+                if m["tool_calls"].is_array() {
+                    calls.push(m["tool_calls"].to_string());
+                }
+            }
+            parts.push(messages.join("\n"));
+            parts.extend(calls);
+        } else if k == "input" && v.as_array().is_some_and(|a| a.iter().all(Value::is_i64)) {
+            ids += v.as_array().unwrap().len() as i64;
+        } else if k == "input"
+            && v.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|row| row.as_array().is_some_and(|r| r.iter().all(Value::is_i64)))
+            })
+        {
+            ids += v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row.as_array().unwrap().len() as i64)
+                .sum::<i64>();
+        } else {
+            parts.push(v.to_string());
+        }
+    }
+    ids + tokens(&parts.join("\n"))
+}
+
+pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
+    write(c, |tx| {
+        let h = one(tx, "SELECT * FROM wallet_holds WHERE id=?", [id])?;
+        if h["state"] == "settled" {
+            return Ok(json!({"usage_id":h["usage_id"]}));
+        }
+        if h["state"] != "pending" {
+            return Err(Error::conflict("没有可恢复的结算记录"));
+        }
+        let quote = decode(&h["quote"], Value::Null);
+        let log = decode(&h["payload"], Value::Null);
+        let snap = &log["pricing_snapshot"];
+        if !log["actual_cost"].is_number()
+            || num(&log["actual_cost"]) < 0.
+            || log["model"] != h["model"]
+            || log["user_id"] != h["user_id"]
+            || snap["request_id"] != h["request_id"]
+            || snap["policy"] != h["policy"]
+            || snap["subscription"] != quote["subscription"]
+            || log["api_key_id"].as_i64() != h["key_id"].as_i64()
+        {
+            return Err(Error::conflict("计量事件与原预占不匹配，请人工核对"));
+        }
+        let t = Ticket {
+            id,
+            uid: int(&h["user_id"]),
+            kid: int(&h["key_id"]),
+            rid: text(&h["request_id"]).to_owned(),
+            model: text(&h["model"]).to_owned(),
+            input: int(&h["input_estimate"]),
+            units: int(&h["units"]),
+            stream: log["stream"] == true || log["stream"] == 1,
+            team: quote["team"].clone(),
+            subscription: quote["subscription"].clone(),
+            price: quote["price"].clone(),
+            group: Value::Null,
+            ip: text(&snap["client_ip"])
+                .parse()
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
+        };
+        t.finish(tx, &log)?;
+        tx.execute(
+            "UPDATE wallet_holds SET recovered_by=? WHERE id=?",
+            params![actor, id],
+        )?;
+        one(tx, "SELECT usage_id FROM wallet_holds WHERE id=?", [id])
+    })
+}
+pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
+    let at = now();
+    let expired = rows(
+        c,
+        "SELECT DISTINCT user_id FROM wallet_grants WHERE expires_at<=?1 AND remaining>0 AND (?2 IS NULL OR user_id=?2)",
+        params![at, owner],
+    )?;
+    for row in expired {
+        let uid = int(&row["user_id"]);
+        write(c, |tx| {
+            for g in rows(tx,"SELECT g.id,g.remaining,coalesce((SELECT sum(a.reserved) FROM wallet_allocations a
+                JOIN wallet_holds h ON h.id=a.hold_id WHERE a.grant_id=g.id AND h.state IN ('held','pending') AND h.released_at IS NULL),0) locked
+                FROM wallet_grants g WHERE g.user_id=? AND g.remaining>0 AND g.expires_at<=?",params![uid,at])?{
+                let left=num(&g["remaining"]);let amount=left-num(&g["locked"]);let id=int(&g["id"]);
+                if amount<=0.{continue}
+                credit(tx,uid,-amount,"grant_expiry",&format!("grant-expire:{id}:{:x}",left.to_bits()),json!({"grant_id":id}))?;
+                tx.execute("UPDATE wallet_grants SET remaining=? WHERE id=?",params![num(&g["locked"]),id])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

@@ -4722,7 +4722,8 @@
     props:["providers","initial","search"],
     emits:["back","installed","manage"],
     setup(props,{emit}) {
-      const entries=ref([]), extensions=ref([]), q=ref(props.initial || props.search || ""), page=ref(1), loading=ref(false);
+      const local=props.initial?.startsWith("upload:");
+      const entries=ref([]), extensions=ref([]), q=ref(local?"":props.initial || props.search || ""), page=ref(1), loading=ref(false);
       const problem=ref(""), runtime=ref(""), bun=ref(false), preview=ref(null);
       const mirror=ref(false);
       try { mirror.value=localStorage.getItem("bitapi.plugin.mirror")==="true"; } catch {}
@@ -4734,9 +4735,9 @@
       const installed=computed(()=>new Map(props.providers.filter(p=>p.package&&p.installed).map(p=>[p.package,p])));
       const input=computed(()=>parseNpmInput(q.value));
       const githubLink=computed(()=>/^(?:https:\/\/(?:www\.)?github\.com\/|github:|github\.com\/|[\w-]+\/[\w.-]+\/?$)/i.test((q.value||"").trim()));
-      const kind=ref("all"), source=ref("catalog"), status=ref("all"), hits=ref([]);
+      const kind=ref("all"), source=ref(local?"upload":"catalog"), status=ref("all"), hits=ref([]);
       const urls=ref([]), draft=ref(""), editing=ref(false), updating=ref(false);
-      const sources=[["catalog","全部目录"],["custom","自定义"],["npm","npm"],["github","GitHub"]];
+      const sources=[["catalog","全部目录"],["custom","自定义"],["npm","npm"],["github","GitHub"],["upload","本地上传"]];
       const remote=computed(()=>["npm","github"].includes(source.value));
       const match=computed(()=>{
         if(remote.value) return hits.value;
@@ -4830,7 +4831,8 @@
           else if(next!==prior && (next==="github" || q.value?.trim())) discover();
           return;
         }
-        if(source.value==="custom") return;
+        if (prior==="upload" && !entries.value.length) refresh();
+        if(source.value==="custom" || source.value==="upload") return;
         const request=input.value;
         if(request && (request.version || /^https:\/\//i.test(q.value.trim()) ||
           /^(?:@magpie-community\/|magpie-)/.test(request.package))) {
@@ -4850,6 +4852,23 @@
         } catch(e) { problem.value=e.message; }
         finally { loading.value=false; }
       };
+      const picker=ref(null), hovering=ref(false), uploadError=ref("");
+      async function upload(files) {
+        hovering.value=false;
+        if (runtime.value||checking.value||saving.value||!files?.length) return;
+        uploadError.value="";
+        const file=files[0];
+        if(files.length!==1 || !/\.(zip|tgz|tar\.gz)$/i.test(file.name) || !file.size || file.size>12*1024*1024){
+          uploadError.value="请选择一个不超过 12 MiB 的 ZIP 或 TGZ 文件。";
+          return;
+        }
+        checking.value="upload";failure.value="";
+        try {
+          const data=await api("POST","/admin/plugins/magpie/upload",file);
+          preview.value={...data,fileName:file.name,stage:"unpack"};
+        } catch(e) {uploadError.value=e.status===413?"文件超过服务器的上传限制，请压缩后重试。":e.message;}
+        finally { checking.value=""; }
+      }
       const review=async (selected)=>{
         if (checking.value||saving.value||!selected||unsupported(selected)) return;
         const {package:name,version,revision}=selected;
@@ -4866,8 +4885,9 @@
         saving.value=true; failure.value="";
         const {package:name,version,integrity,previous,revision}=preview.value;
         try {
-          const result=await api("POST","/admin/plugins/magpie/install",{package:name,version,integrity,previous,revision,trusted:true,mirror:!revision&&mirror.value});
-          if(result.extension?.pending) msg.warning("已安装，授权或协议待适配");
+          const result=await api("POST","/admin/plugins/magpie/install",{package:name,version,integrity,previous,revision,trusted:true,mirror:preview.value.source==="npm"&&mirror.value});
+          if(previous&&preview.value.source==="upload") msg.success("已更新本地插件，原有配置已保留");
+          else if(result.extension?.pending) msg.warning("已安装，授权或协议待适配");
           else msg.success(result.extension?"已安装"+pluginKinds[result.extension.kind]:result.page?"已安装模型指纹检测，启用后可打开页面":"已安装，可直接连接账号");
           preview.value=null;
           emit("installed",result.extension?[result.extension]:result.page?[result.page]:result.providers,connect);
@@ -4875,6 +4895,7 @@
         finally {saving.value=false;}
       };
       Vue.onMounted(()=>{
+        if(local)return;
         refresh();
         if (props.initial?.startsWith("github:")) {
           const [name,pin]=props.initial.split("@");
@@ -4894,18 +4915,31 @@
       return {entries,q,filtered,rows,page,installed,refresh,loading,problem,runtime,bun,
         source,sources,types,kind,status,inventory,remote,editing,draft,urls,saveSources,updating,more,discover,
         input,lookup,pending,lookupError,pluginKinds,unsupported,githubLink,
-        preview,review,checking,saving,install,failure,mirror,setMirror};
+        preview,review,checking,saving,install,failure,mirror,setMirror,picker,hovering,upload,uploadError,transferSize};
     },
     template:`
 <section class="magpie-market">
   <div class="magpie-top">
     <b>插件目录</b>
-    <div class="market-actions"><n-button size="small" @click="draft=urls.join(String.fromCharCode(10));editing=true">管理来源</n-button>
+    <div v-if="source!=='upload'" class="market-actions"><n-button size="small" @click="draft=urls.join(String.fromCharCode(10));editing=true">管理来源</n-button>
       <n-button size="small" secondary :loading="loading" @click="refresh(true)">刷新目录</n-button></div>
   </div>
   <div class="market-sources" aria-label="插件来源">
-    <button v-for="s in sources" :key="s[0]" :aria-pressed="source===s[0]" @click="source=s[0]">{{s[1]}}</button>
+    <button v-for="s in sources" :key="s[0]" :aria-pressed="source===s[0]" @click="source=s[0]" :disabled="!!checking||saving">{{s[1]}}</button>
   </div>
+  <template v-if="source==='upload'">
+    <input ref="picker" type="file" accept=".zip,.tgz,.tar.gz" hidden @change="upload($event.target.files);$event.target.value=''"/>
+    <button type="button" class="market-drop" :class="{'is-over':hovering}" :disabled="!!checking||!!runtime"
+      @click="picker.click()" @dragover.prevent="hovering=true" @dragleave="hovering=false" @drop.prevent="upload($event.dataTransfer.files)">
+      <n-spin v-if="checking" size="small"/><Ic v-else name="puzzle" :size="26"/>
+      <strong>{{checking?'正在核对插件清单…':hovering?'松开以上传插件':'选择插件包或拖放到这里'}}</strong>
+      <span>ZIP、TGZ 或 TAR.GZ，最大 12 MiB</span>
+    </button>
+    <n-alert v-if="runtime||uploadError" type="error" :bordered="false" role="alert">{{runtime||uploadError}}</n-alert>
+    <p>把 package.json 和插件入口放在压缩包根目录或同一文件夹中。请移除 node_modules，确认安装后由服务器安装依赖。</p>
+    <p>更新本地插件时请上传同名包。GitHub 和 npm 安装的插件分别管理。</p>
+  </template>
+  <template v-else>
   <form class="magpie-search" @submit.prevent="lookup">
     <n-input v-model:value="q" clearable :placeholder="remote?(source==='npm'?'输入关键词，搜索 npm 插件':'粘贴 GitHub 仓库链接、作者/仓库，或搜索关键词'):'搜索插件，或粘贴 GitHub / npm 链接'" :input-props="{'aria-label':'搜索插件'}">
       <template #prefix><Ic name="search" :size="16"/></template>
@@ -4955,8 +4989,9 @@
     <n-pagination v-if="filtered.length>10" v-model:page="page" :item-count="filtered.length" :page-size="10" :page-slot="5"/>
   </template>
   <div v-if="remote&&more" style="text-align:center;margin-top:12px"><n-button :loading="pending" @click="discover(true)">加载更多结果</n-button></div>
+  </template>
 </section>
-<n-modal :show="!!preview" preset="card" :title="saving?'正在安装插件':preview?.repository?'从 GitHub 安装':'安装插件'" style="width:min(500px,94vw)"
+<n-modal :show="!!preview" preset="card" :title="saving?'正在安装插件':preview?.fileName?(preview.previous?'更新本地插件':'安装本地插件'):preview?.repository?'从 GitHub 安装':'安装插件'" style="width:min(500px,94vw)"
   :closable="!checking&&!saving" :close-on-esc="!checking&&!saving" :mask-closable="false" @update:show="v=>{if(!v)preview=null}">
   <div v-if="preview" class="magpie-review">
     <div class="plugin-name"><PluginLogo :item="preview"/>
@@ -4967,7 +5002,12 @@
     <span v-if="checking">正在核对发布信息…</span>
     <InstallProgress v-else-if="saving" :initial="preview"/>
     <template v-else-if="preview.integrity">
-      <div v-if="preview.repository" class="github-release">
+      <div v-if="preview.fileName" class="github-release">
+        <b>{{pluginKinds[preview.kind]}} · {{preview.fileName}} · {{transferSize(preview.size)}}</b>
+        <small v-if="preview.previous">v{{preview.previous_version}} → v{{preview.version}}，替换同名本地插件，保留配置和启停状态。</small>
+        <details><summary>查看 SHA-512 校验值</summary><code>{{preview.integrity}}</code></details>
+      </div>
+      <div v-else-if="preview.repository" class="github-release">
         <b>{{pluginKinds[preview.kind]}} · {{preview.npm_name}}</b>
         <a class="console-text-link" :href="preview.repository+'/commit/'+preview.revision" target="_blank" rel="noopener noreferrer">{{preview.repository.replace('https://github.com/','')}} · {{preview.revision.slice(0,8)}} ↗</a>
       </div>
@@ -4986,7 +5026,8 @@
       <n-alert :bordered="false" type="warning" v-else>兼容检查会运行第三方代码。插件可联网，使用时可读取渠道密钥和请求内容。</n-alert>
       <small v-if="preview.kind==='provider'">支持 API Key、网页授权和设备码。连接时插件可访问该账号的凭据，OAuth 插件可写入独立缓存。</small>
       <small v-if="preview.kind==='provider'&&!preview.previous">仅安装会保持停用。安装并连接会启用单个兼容供应商，新渠道仅供管理员试用。</small>
-      <small v-else>仅安装你信任的插件。安装后默认停用。</small>
+      <small v-else-if="!preview.previous||!preview.fileName">安装后默认停用。</small>
+      <small v-if="preview.fileName">请在 10 分钟内确认，超时后需重新上传。</small>
     </template>
     <n-alert v-if="failure" type="error" :bordered="false" role="alert">{{failure}}</n-alert>
   </div>
@@ -4996,7 +5037,7 @@
       <n-button @click="install()">仅安装</n-button>
       <n-button type="primary" @click="install(true)">安装并连接</n-button>
     </template>
-    <n-button v-else-if="preview?.integrity" type="primary" @click="install()">{{failure?'重试安装':preview.repository?'确认下载并安装':'确认安装'}}</n-button>
+    <n-button v-else-if="preview?.integrity" type="primary" @click="install()">{{failure?'重试安装':preview.fileName&&preview.previous?'确认更新':preview.repository?'确认下载并安装':'确认安装'}}</n-button>
     <n-button v-else-if="failure" type="primary" @click="review(preview)">重新获取版本</n-button>
   </n-space></template>
 </n-modal>`
@@ -5083,8 +5124,7 @@
     <n-button v-if="!item.pending&&!item.enabled&&!item.missing" type="primary" :loading="busy==='enable'" :disabled="!!busy" @click="confirm('enable')">启用插件</n-button>
     <n-button v-if="item.enabled" :disabled="!!busy" @click="confirm('disable')">停用</n-button>
     <n-button v-else :disabled="!!busy" type="error" secondary @click="confirm('uninstall')">卸载</n-button>
-    <n-button v-if="!item.enabled&&!item.pending" text :disabled="!!busy" @click="$emit('repair',item.package+'@'+item.version)">重新安装</n-button>
-    <n-button v-if="item.revision&&!item.enabled&&!item.pending" text :disabled="!!busy" @click="$emit('repair',item.package)">检查版本</n-button>
+    <n-button v-if="!item.enabled&&!item.pending&&item.update?.source!=='upload'" text :disabled="!!busy" @click="$emit('repair',item.package+'@'+item.version)">重新安装</n-button>
   </div>
   <n-alert v-if="item.pending" type="warning" :bordered="false">尚未连接。重新识别会运行已安装的插件，检查可用的登录方式和协议。</n-alert>
   <details v-else class="ext-options" :open="item.kind==='middleware'">
@@ -5321,6 +5361,7 @@
       const selected = ref(""), show = ref(false), busy = ref(""), form = ref({});
       const contributions = ref([]), channels = ref([]), historyError = ref(""), reading = ref(false);
       let seq = 0;
+      const canUpload = ref(false);
       const catalogData = async () => {
         try { return await api("GET","/admin/plugins"); }
         catch(e) {
@@ -5329,6 +5370,7 @@
         }
       };
       const sync = data => {
+        canUpload.value = data.local_upload === true;
         providers.value = data.providers || [];
         pages.value = data.pages || [];
         extensions.value = data.extensions || [];
@@ -5374,6 +5416,50 @@
         [p.name,p.category,p.id,p.summary,p.package,p.remote,p.repository,p.npm_name].join(" ").toLowerCase().includes((q.value||"").trim().toLowerCase())));
       const clear = () => { scope.value="all"; category.value=null; q.value=""; };
       const current = computed(()=>items.value.find(p=>p.id===selected.value));
+      const sourceNames={github:"GitHub",npm:"npm",community:"社区发布仓库",upload:"本地上传"};
+      const updateNames={install:"安装",reinstall:"重新安装",manual:"手动升级",auto:"自动更新",upload:"上传更新"};
+      const versionLabel=item=>"v"+item.version+(item.revision?" · "+item.revision.slice(0,8):"");
+      const versionState=computed(()=>current.value?.update);
+      async function updatePackage(item,action,options={}) {
+        if (busy.value) return false;
+        busy.value=action;
+        try {
+          const result=await api("POST","/admin/plugins/magpie/updates",{
+            package:item.package,integrity:item.integrity,action,...options});
+          if (action==="upgrade") {
+            sync(await catalogData());
+            msg.success("已更新到 "+versionLabel(current.value));
+          } else {
+            for(const p of [...providers.value,...extensions.value]){
+              if(p.package===item.package&&p.integrity===item.integrity)p.update=result;
+            }
+            if(action==="auto")msg.success(result.auto?"已开启自动更新":"已关闭自动更新");
+            else if(!result.error) msg.success(result.available?"发现新版本":"已是最新版本");
+          }
+          return true;
+        } catch(e) {
+          msg.error(e.message);
+          if(action==="upgrade") {
+            try {sync(await catalogData());} catch {}
+          }
+          return false;
+        } finally {busy.value="";}
+      }
+      function toggleAuto(item,enabled) {
+        if(!enabled)return updatePackage(item,"auto",{enabled:false});
+        dlg.warning({title:"为 "+item.name+" 开启自动更新？",
+          content:"服务器每 6 小时检查一次"+(item.repository?" GitHub 默认分支，包括版本号不变的新提交":"发布源的最新版本")+"。更新会执行第三方代码，同一包内的插件会一起更新，保留各自的启停状态。仅对长期信任的来源开启。",
+          positiveText:"信任并开启",negativeText:"取消",
+          onPositiveClick:()=>updatePackage(item,"auto",{enabled:true,trusted:true})});
+      }
+      function upgrade(item) {
+        const target=item.update.latest;
+        const permissions=target.permissions.length?" 声明权限包括 "+target.permissions.join("、")+"。":"";
+        dlg.warning({title:"将 "+item.name+" 升级到 "+versionLabel(target)+"？",
+          content:"来源为 "+sourceNames[target.source]+"。本次安装会执行插件代码，保留原有配置和启停状态。"+permissions,
+          positiveText:"确认升级",negativeText:"取消",
+          onPositiveClick:()=>updatePackage(item,"upgrade",{target:target.integrity,trusted:true})});
+      }
       const showMagpie = (name="")=>{
         show.value=false; initialPackage.value=name; market.value=true;
       };
@@ -5530,7 +5616,8 @@
           onPositiveClick:()=>change(action,policy)});
       };
       return {...state,items,tabs,q,scope,category,categories,list,current,pane,show,busy,form,contributions,
-        historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,installation,providers,pages,extensions,updateExtension,viewer,pageAction,openPage,showMagpie,installed,manage,
+        canUpload,historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,installation,providers,pages,extensions,updateExtension,viewer,pageAction,openPage,showMagpie,installed,manage,
+        sourceNames,updateNames,versionLabel,versionState,updatePackage,toggleAuto,upgrade,
         channels,dirty,invalid,open,confirm,change,resetForm,absTime,providerAction,providerLink,updateProvider,recheck,quick};
     },
     template:`
@@ -5538,6 +5625,7 @@
   <n-button v-if="market" secondary @click="market=false">返回我的插件</n-button>
   <template v-else>
     <n-button secondary :loading="loading" :disabled="!!busy" @click="reload">刷新状态</n-button>
+    <n-button v-if="canUpload" :disabled="!!busy||loading||!!error||!!installation" @click="showMagpie('upload:')">上传插件</n-button>
     <n-button type="primary" :disabled="!!busy||loading||!!error||!!installation" @click="showMagpie()">安装插件</n-button>
   </template>
 </AdminIntro>
@@ -5563,6 +5651,13 @@
         <n-tag size="small" :bordered="false" :type="p.active?'success':'default'">{{p.status}}</n-tag>
       </div>
       <p>{{p.summary}}</p>
+      <div class="market-versions" v-if="p.installed&&p.update">
+        <span>{{sourceNames[p.update.source]}}</span>
+        <button type="button" v-if="p.update.available" @click="open(p)">可升级至 {{versionLabel(p.update.latest)}}</button>
+        <button type="button" v-else-if="p.update.error" @click="open(p)">查看更新问题</button>
+        <span v-else-if="p.update.latest">已是最新版本</span>
+        <span v-if="p.update.auto">自动更新</span>
+      </div>
       <div v-if="p.provider" class="admin-plugin-state">
         <template v-if="p.installed">{{ p.active?p.online:0 }} / {{p.channels.length}} 个渠道上线 · {{p.runtime.active}} 个请求处理中</template>
         <template v-else>使用上游 API Key，安装后可创建多个渠道。</template>
@@ -5621,11 +5716,45 @@
         <div><b>{{current.name}}</b><small>{{current.package||current.id}}</small></div>
         <n-tag size="small" :bordered="false" :type="current.active?'success':'default'">{{current.status}}</n-tag>
       </div>
-      <a v-if="current.repository" class="console-text-link" :href="current.repository+'/commit/'+current.revision" target="_blank" rel="noopener noreferrer">GitHub · {{current.revision.slice(0,8)}} ↗</a>
+      <a v-if="current.repository&&(!current.installed||current.pending)" class="console-text-link" :href="current.repository+'/commit/'+current.revision" target="_blank" rel="noopener noreferrer">GitHub · {{current.revision.slice(0,8)}} ↗</a>
       <p>{{current.summary}}</p>
+      <section v-if="current.installed&&versionState&&!current.pending" class="market-version-info" aria-label="版本管理">
+        <div class="market-version-line">
+          <a v-if="current.repository" class="console-text-link" :href="current.repository+'/commit/'+current.revision" target="_blank" rel="noopener noreferrer">GitHub · {{versionLabel(current)}} ↗</a>
+          <b v-else>{{sourceNames[versionState.source]}} · {{versionLabel(current)}}</b>
+          <n-button v-if="versionState.source==='upload'" size="small" @click="showMagpie(current.package)">上传新版本</n-button>
+          <n-button v-else size="small" :disabled="!!busy" :loading="busy==='check'" @click="updatePackage(current,'check')">检查更新</n-button>
+        </div>
+        <template v-if="versionState.source!=='upload'">
+          <div v-if="versionState.available" class="market-release">
+            <div class="market-version-line"><strong>最新 {{versionLabel(versionState.latest)}}</strong>
+              <n-button size="small" type="primary" :disabled="!!busy" :loading="busy==='upgrade'" @click="upgrade(current)">立即升级</n-button>
+            </div>
+            <a v-if="current.repository" class="console-text-link" :href="current.repository+'/commit/'+versionState.latest.revision" target="_blank" rel="noopener noreferrer">查看 GitHub 提交 ↗</a>
+            <details v-if="versionState.latest.dependencies.length"><summary>{{versionState.latest.dependencies.length}} 个运行依赖</summary>
+              <small>{{versionState.latest.dependencies.join('、')}}</small></details>
+          </div>
+          <small v-if="versionState.error" role="alert" class="market-update-error">{{versionState.error}}</small>
+          <small v-else-if="versionState.checked">{{versionState.available?'已检查':'已是最新版本'}} · {{absTime(versionState.checked)}}</small>
+          <small v-else>每 6 小时检查一次，也可以立即检查。</small>
+          <div class="market-version-line">
+            <label for="market-auto">自动更新同一来源的稳定版</label>
+            <n-switch id="market-auto" aria-label="自动更新" :value="versionState.auto" :disabled="!!busy" :loading="busy==='auto'"
+              @update:value="toggleAuto(current,$event)"/>
+          </div>
+        </template>
+        <details v-if="versionState.history.length">
+          <summary>安装与更新记录</summary>
+          <div v-for="(entry,i) in versionState.history" :key="i" class="market-event">
+            <span>{{updateNames[entry.action]}} · {{entry.previous?versionLabel({version:entry.previous,revision:entry.from_revision})+' → ':''}}{{versionLabel(entry)}}</span>
+            <small>{{absTime(entry.at)}}</small>
+            <small v-if="entry.error" class="market-update-error">{{entry.error}}</small>
+          </div>
+        </details>
+      </section>
       <template v-if="current.extension">
         <n-button v-if="current.pending&&!current.missing" block type="primary" :loading="busy==='recheck'" @click="recheck(current)">重新识别登录方式</n-button>
-        <ExtensionPanel :key="current.id" :item="current" @updated="updateExtension" @repair="showMagpie"/>
+        <ExtensionPanel :key="current.id+current.integrity" :item="current" @updated="updateExtension" @repair="showMagpie"/>
       </template>
       <template v-else-if="current.page">
         <div class="provider-summary">
@@ -5646,7 +5775,7 @@
       <template v-else-if="current.provider">
         <n-alert v-if="current.missing" type="warning">本地插件文件缺失，请重新安装。</n-alert>
         <ProviderConnection v-if="current.methods?.length&&current.installed&&!current.missing&&!current.update_available&&(current.enabled||!current.online)"
-          :item="current" :key="current.id" :quick="quick===current.id" @started="quick=''" @updated="updateProvider"/>
+          :item="current" :key="current.id+current.integrity" :quick="quick===current.id" @started="quick=''" @updated="updateProvider"/>
         <div class="provider-summary">
           <div><small>部署版本</small><b>v{{current.version}}</b></div>
           <div><small>插件进程</small><b>{{current.runtime.running?'运行中':current.runtime.active?'等待完成':current.active?'按需启动':'未启动'}}</b></div>
@@ -5657,7 +5786,7 @@
           <n-button v-else-if="current.update_available" type="primary" :loading="!!busy" @click="providerAction(current,'upgrade')">升级至 v{{current.version}}</n-button>
           <n-button v-else :type="current.active?'default':'primary'" :loading="!!busy" @click="providerAction(current,current.active?'disable':'enable')">{{current.active?'停用插件':'启用插件'}}</n-button>
           <n-button v-if="current.active&&(!current.methods||current.methods.some(m=>m.type==='api'&&m.direct!==false))" secondary tag="a" :href="providerLink(current)">手动新建渠道</n-button>
-          <n-button v-else-if="current.package&&current.installed&&!current.missing&&!current.active" :disabled="!!busy" @click="showMagpie(current.package)">检查版本</n-button>
+          <n-button v-else-if="current.package&&current.installed&&!current.missing&&!current.active&&versionState?.source!=='upload'" :disabled="!!busy" @click="showMagpie(current.package+'@'+current.version)">重新安装</n-button>
         </div>
         <h3 v-if="current.channels.length||!current.methods">关联渠道 · {{current.channels.length}}</h3>
         <p v-if="!current.channels.length&&!current.methods">{{current.active?'新建渠道后导入 Key，测试并配价，再将渠道上线。':'启用插件后可新建渠道。'}}</p>

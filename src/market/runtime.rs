@@ -1,0 +1,224 @@
+use super::*;
+use std::process::Stdio;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command},
+    time::timeout,
+};
+fn invalid() -> Error {
+    Error::upstream("插件进程终止或响应格式不正确")
+}
+pub(super) fn command(program: &str) -> Command {
+    // Resolve tools before clearing the child environment (Docker installs in /usr/local/bin).
+    #[cfg(unix)]
+    let program = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(program))
+                .find(|path| path.is_file())
+        })
+        .unwrap_or_else(|| program.into());
+    let mut p = Command::new(program);
+    p.kill_on_drop(true).env_clear().stderr(Stdio::null());
+    for name in ["WINDIR", "SYSTEMROOT", "TMP", "TEMP"] {
+        if let Some(v) = std::env::var_os(name) {
+            p.env(name, v);
+        }
+    }
+    #[cfg(windows)]
+    p.creation_flags(0x08000000);
+    p
+}
+pub(super) async fn node() -> Result<()> {
+    if timeout(
+        Duration::from_secs(4),
+        command("node").arg("--version").output(),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok_and(|v| v.status.success() && v.stdout.starts_with(b"v24.")))
+    {
+        Ok(())
+    } else {
+        Err(Error::conflict("插件运行需要 Node.js 24"))
+    }
+}
+pub(super) async fn bun() -> bool {
+    timeout(
+        Duration::from_secs(4),
+        command("bun").arg("--version").output(),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok_and(|v| v.status.success()))
+}
+pub(super) struct Worker {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    seq: u64,
+}
+impl Worker {
+    pub(super) async fn stop(mut self) -> Result<()> {
+        self.child.kill().await.map_err(|_| invalid())
+    }
+    pub(super) fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    pub(super) async fn start(
+        app: &App,
+        base: &Path,
+        kind: &str,
+        remote: &str,
+        profile: bool,
+    ) -> Result<Self> {
+        node().await?;
+        let page = kind == "fingerprint";
+        let provider = kind == "provider";
+        let core = std::path::absolute(app.cfg.assets.join("core")).map_err(|_| invalid())?;
+        let script = core.join(if page {
+            "magpie_page.mjs"
+        } else if provider {
+            "magpie_worker.mjs"
+        } else {
+            "magpie_extension.mjs"
+        });
+        if !script.is_file() || script.is_symlink() {
+            return Err(Error::conflict("缺少插件运行文件"));
+        }
+        let mut p = command("node");
+        let root = std::path::absolute(base).map_err(|_| invalid())?;
+        p.current_dir(&root)
+            .args([
+                "--permission",
+                "--no-warnings",
+                "--experimental-transform-types",
+                "--max-old-space-size=256",
+            ])
+            .arg(format!("--allow-fs-read={}", root.display()))
+            .arg(format!("--allow-fs-read={}", script.display()));
+        if provider {
+            p.arg(format!(
+                "--allow-fs-read={}",
+                core.join("magpie_login.mjs").display()
+            ));
+        }
+        let data = if page {
+            store(app)?.join("fingerprint-data")
+        } else {
+            root.join(format!("profile-{}", hash(remote)))
+        };
+        if profile || page {
+            if data.is_symlink() {
+                return Err(invalid());
+            }
+            std::fs::create_dir_all(&data).map_err(|_| invalid())?;
+            p.arg(format!("--allow-fs-read={}", data.display()))
+                .arg(format!("--allow-fs-write={}", data.display()))
+                .env("HOME", &data)
+                .env("USERPROFILE", &data);
+        }
+        p.arg(script).arg(root);
+        if !page {
+            p.arg(if provider { remote } else { kind });
+        }
+        if profile || page {
+            p.arg(&data);
+        }
+        let mut child = p
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| invalid())?;
+        let reader = BufReader::new(child.stdout.take().ok_or_else(invalid)?);
+        Ok(Self {
+            child,
+            reader,
+            seq: 0,
+        })
+    }
+    pub(super) async fn line(&mut self) -> Result<Value> {
+        let mut buf = vec![];
+        let n = (&mut self.reader)
+            .take((8 << 20) + 1)
+            .read_until(b'\n', &mut buf)
+            .await
+            .map_err(|_| invalid())?;
+        if n == 0 || n > 8 << 20 {
+            return Err(invalid());
+        }
+        serde_json::from_slice(&buf).map_err(|_| invalid())
+    }
+    pub(super) async fn write(&mut self, mut req: Value, secs: u64) -> Result<()> {
+        self.seq += 1;
+        req["timeout"] = json!(secs);
+        let mut payload =
+            serde_json::to_vec(&json!({"id":self.seq,"request":req})).map_err(|_| invalid())?;
+        payload.push(b'\n');
+        self.child
+            .stdin
+            .as_mut()
+            .ok_or_else(invalid)?
+            .write_all(&payload)
+            .await
+            .map_err(|_| invalid())?;
+        Ok(())
+    }
+    pub(super) async fn frame(&mut self) -> Result<Value> {
+        let v = self.line().await?;
+        if v["id"] != self.seq {
+            return Err(invalid());
+        }
+        if let Some(code) = v["error"].as_u64() {
+            return Err(Error::new(
+                match code {
+                    400 => StatusCode::BAD_REQUEST,
+                    401 => StatusCode::UNAUTHORIZED,
+                    403 => StatusCode::FORBIDDEN,
+                    409 => StatusCode::CONFLICT,
+                    422 => StatusCode::UNPROCESSABLE_ENTITY,
+                    429 => StatusCode::TOO_MANY_REQUESTS,
+                    _ => StatusCode::BAD_GATEWAY,
+                },
+                "插件执行失败，请检查授权和输入".into(),
+            ));
+        }
+        Ok(v)
+    }
+    pub(super) async fn invoke(&mut self, req: Value, secs: u64) -> Result<Value> {
+        timeout(Duration::from_secs(secs + 1), async {
+            self.write(req, secs).await?;
+            let v = self.frame().await?;
+            v.get("result").cloned().ok_or_else(invalid)
+        })
+        .await
+        .map_err(|_| Error::upstream("插件响应超时"))?
+    }
+}
+pub(super) async fn worker(app: &App, p: &Value) -> Result<Worker> {
+    let kind = p["kind"].as_str().unwrap_or("provider");
+    let profile = p["methods"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|m| m["type"] == "oauth"));
+    Worker::start(app, &root(app, p)?, kind, text(&p["remote"]), profile).await
+}
+pub(super) async fn invoke(app: &App, p: &Value, request: Value, secs: u64) -> Result<Value> {
+    let id = p["id"]
+        .as_str()
+        .or_else(|| p["package"].as_str())
+        .ok_or_else(invalid)?;
+    let slot = app
+        .market
+        .workers
+        .lock()
+        .await
+        .entry(id.to_string())
+        .or_default()
+        .clone();
+    let mut guard = slot.lock().await;
+    let mut worker = match guard.take() {
+        Some(w) => w,
+        None => worker(app, p).await?,
+    };
+    let result = worker.invoke(request, secs).await?;
+    *guard = Some(worker);
+    Ok(result)
+}

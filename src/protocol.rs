@@ -1,0 +1,538 @@
+//! Stateless API translations for channels speaking Chat Completions.
+use crate::{pricing::Usage, *};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    Chat,
+    Messages,
+    Responses,
+}
+impl Wire {
+    pub fn for_path(path: &str) -> Self {
+        match path {
+            "/v1/messages" | "/v1/messages/count_tokens" => Self::Messages,
+            "/v1/responses" | "/backend-api/codex/responses" => Self::Responses,
+            _ => Self::Chat,
+        }
+    }
+    pub fn request(self, b: &Value) -> Result<Value> {
+        if self == Self::Chat {
+            return Ok(b.clone());
+        }
+        if !b["previous_response_id"].is_null() {
+            return Err(Error::bad("请在 input 中提供完整的对话历史"));
+        }
+        let mut messages = vec![];
+        let system = if self == Self::Messages {
+            &b["system"]
+        } else {
+            &b["instructions"]
+        };
+        if !system.is_null() {
+            messages.push(json!({"role":"system","content":content(system)?}));
+        }
+        let input = if self == Self::Messages {
+            &b["messages"]
+        } else {
+            &b["input"]
+        };
+        if let Some(s) = input.as_str().filter(|s| !s.is_empty()) {
+            messages.push(json!({"role":"user","content":s}));
+        } else if let Some(turns) = input.as_array().filter(|a| !a.is_empty()) {
+            for t in turns {
+                match text(&t["type"]){
+                    "function_call"=>{
+                        let call=json!({"id":t["call_id"],"type":"function","function":{"name":t["name"],"arguments":t["arguments"]}});
+                        if let Some(last)=messages.last_mut().filter(|v|v["role"]=="assistant"&&v["tool_calls"].is_array()){
+                            last["tool_calls"].as_array_mut().unwrap().push(call);
+                        }else{messages.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));}
+                    }
+                    "function_call_output"=>messages.push(json!({"role":"tool","tool_call_id":t["call_id"],"content":tool_result(&t["output"])?})),
+                    "reasoning"=>continue,
+                    ""|"message"=>{
+                        let role=match text(&t["role"]){"developer"|"system"=>"system","assistant"=>"assistant","user"|""=>"user",_=>return Err(Error::bad("消息角色不支持"))};
+                        let mut turn=json!({"role":role});
+                        let mut calls=vec![];
+                        let mut parts=vec![];
+                        for block in t["content"].as_array().into_iter().flatten(){
+                            match text(&block["type"]){
+                                "tool_use"=>calls.push(json!({"id":block["id"],"type":"function","function":{
+                                    "name":block["name"],"arguments":block["input"].to_string()}})),
+                                "tool_result"=>messages.push(json!({"role":"tool","tool_call_id":block["tool_use_id"],"content":tool_result(&block["content"])?})),
+                                "thinking"=>turn["reasoning_content"]=block["thinking"].clone(),
+                                _=>parts.push(block.clone())
+                            }
+                        }
+                        if !calls.is_empty(){turn["tool_calls"]=json!(calls);}
+                        if let Some(s)=t["content"].as_str(){turn["content"]=json!(s);}
+                        else if !parts.is_empty(){turn["content"]=content(&Value::Array(parts))?;}
+                        else if role=="assistant"{turn["content"]=Value::Null;}
+                        else{continue}
+                        copy(t,&mut turn,&["prompt_cache_breakpoint"]);
+                        messages.push(turn);
+                    }
+                    _=>return Err(Error::bad("上游不支持该类型的历史项"))
+                }
+            }
+        } else {
+            return Err(Error::bad("消息内容不能为空"));
+        }
+        let mut out = json!({"model":b["model"],"stream":b["stream"]==true,"messages":messages});
+        copy(
+            b,
+            &mut out,
+            &[
+                "temperature",
+                "top_p",
+                "max_tokens",
+                "parallel_tool_calls",
+                "prompt_cache_options",
+                "prompt_cache_key",
+                "prompt_cache_retention",
+            ],
+        );
+        for (a, k) in [
+            (&b["max_output_tokens"], "max_tokens"),
+            (&b["reasoning"]["effort"], "reasoning_effort"),
+            (&b["stop_sequences"], "stop"),
+        ] {
+            if !a.is_null() {
+                out[k] = a.clone();
+            }
+        }
+        let fmt = &b["text"]["format"];
+        if fmt["type"] == "json_schema" {
+            let mut schema = fmt.clone();
+            schema.as_object_mut().unwrap().remove("type");
+            out["response_format"] = json!({"type":"json_schema","json_schema":schema});
+        } else if fmt["type"] == "json_object" {
+            out["response_format"] = fmt.clone();
+        }
+        let mut tools = vec![];
+        for tool in b["tools"].as_array().into_iter().flatten() {
+            if self == Self::Responses && tool["type"] != "function"
+                || self == Self::Messages && !tool["type"].is_null() && tool["type"] != "custom"
+            {
+                return Err(Error::bad(
+                    "当前渠道仅支持函数工具，无法保留该原生工具的语义",
+                ));
+            }
+            let params = tool
+                .get("input_schema")
+                .or_else(|| tool.get("parameters"))
+                .cloned()
+                .unwrap_or(json!({"type":"object","properties":{}}));
+            let mut item = json!({"type":"function","function":{"name":required(tool,"name")?,"description":text(&tool["description"]),"parameters":params}});
+            copy(tool, &mut item["function"], &["strict"]);
+            copy(
+                tool,
+                &mut item,
+                &["cache_control", "prompt_cache_breakpoint"],
+            );
+            tools.push(item);
+        }
+        if !tools.is_empty() {
+            out["tools"] = json!(tools);
+        }
+        let choice = &b["tool_choice"];
+        if !choice.is_null() {
+            let mode = choice.as_str().unwrap_or(text(&choice["type"]));
+            out["tool_choice"] = match mode {
+                "tool" | "function" => {
+                    json!({"type":"function","function":{"name":required(choice,"name")?}})
+                }
+                "any" | "required" => json!("required"),
+                "auto" | "none" => json!(mode),
+                _ => return Err(Error::bad("不支持的工具策略")),
+            };
+            if choice["disable_parallel_tool_use"] == true {
+                out["parallel_tool_calls"] = json!(false);
+            }
+        }
+        Ok(out)
+    }
+}
+fn copy(src: &Value, dst: &mut Value, fields: &[&str]) {
+    for k in fields {
+        if !src[*k].is_null() {
+            dst[*k] = src[*k].clone();
+        }
+    }
+}
+fn tool_result(v: &Value) -> Result<Value> {
+    if v.is_array() {
+        content(v)
+    } else if v.is_string() {
+        Ok(v.clone())
+    } else {
+        Ok(json!(v.to_string()))
+    }
+}
+fn content(value: &Value) -> Result<Value> {
+    if value.is_string() {
+        return Ok(value.clone());
+    }
+    let mut parts = vec![];
+    for p in value.as_array().ok_or_else(|| Error::bad("消息内容无效"))? {
+        let mut part = match text(&p["type"]) {
+            "text" | "input_text" | "output_text" => json!({"type":"text","text":p["text"]}),
+            "image_url" => p.clone(),
+            "image" | "input_image" => {
+                let src = &p["source"];
+                let url = if src["type"] == "base64" {
+                    format!(
+                        "data:{};base64,{}",
+                        required(src, "media_type")?,
+                        required(src, "data")?
+                    )
+                } else {
+                    src.get("url")
+                        .or_else(|| p.get("image_url"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| Error::bad("图片地址无效"))?
+                        .to_owned()
+                };
+                let mut image = json!({"url":url});
+                copy(p, &mut image, &["detail"]);
+                json!({"type":"image_url","image_url":image})
+            }
+            _ => return Err(Error::bad("不支持的内容块")),
+        };
+        copy(p, &mut part, &["cache_control", "prompt_cache_breakpoint"]);
+        parts.push(part);
+    }
+    if parts
+        .iter()
+        .all(|p| p["type"] == "text" && p.as_object().unwrap().len() == 2)
+    {
+        return Ok(json!(
+            parts
+                .iter()
+                .map(|v| text(&v["text"]))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    Ok(json!(parts))
+}
+fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
+    let count = Usage::upstream(u, 1);
+    let measured = count.input > 0 || count.output > 0 || count.read > 0 || count.write > 0;
+    let i = if measured { count.input } else { input };
+    let o = if measured { count.output } else { output };
+    if wire == Wire::Messages {
+        let mut v = json!({"input_tokens":i,"output_tokens":o});
+        if count.reported_read.is_some() {
+            v["cache_read_input_tokens"] = json!(count.read);
+        }
+        if count.reported_write.is_some() {
+            v["cache_creation_input_tokens"] = json!(count.write);
+        }
+        if let Some((a, b)) = count.ttls
+            && a >= 0
+            && b >= 0
+        {
+            v["cache_write_tokens_details"] = json!({"ttl_30m_tokens":a,"ttl_12h_tokens":b});
+        }
+        v
+    } else {
+        let total = i.saturating_add(count.read).saturating_add(count.write);
+        let mut v = json!({"input_tokens":total,"output_tokens":o,"total_tokens":total.saturating_add(o),
+            "input_tokens_details":{"cached_tokens":count.read},"output_tokens_details":{"reasoning_tokens":0}});
+        if u["prompt_tokens_details"].is_object() {
+            v["input_tokens_details"] = u["prompt_tokens_details"].clone();
+        }
+        if u["completion_tokens_details"].is_object() {
+            v["output_tokens_details"] = u["completion_tokens_details"].clone();
+        }
+        v
+    }
+}
+
+pub struct Bridge {
+    wire: Wire,
+    started: bool,
+    seq: usize,
+    base: Value,
+    parts: Vec<Value>,
+    numbers: BTreeMap<String, usize>,
+    finish: String,
+}
+impl Bridge {
+    pub fn new(wire: Wire, body: &Value, model: &str) -> Self {
+        let mut base = if wire == Wire::Messages {
+            json!({"id":format!("msg_{}",auth::random_hex::<12>()),"type":"message","model":model,"role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}})
+        } else {
+            json!({"id":format!("resp_{}",auth::random_hex::<12>()),"object":"response","created_at":now(),"model":model,"status":"in_progress",
+                "output":[],"usage":null,"error":null,"incomplete_details":null,"store":false,"tools":[],"metadata":{},"tool_choice":"auto","parallel_tool_calls":true})
+        };
+        if wire == Wire::Responses {
+            base["store"] = json!(body["store"] == true);
+            copy(
+                body,
+                &mut base,
+                &[
+                    "instructions",
+                    "max_output_tokens",
+                    "parallel_tool_calls",
+                    "tool_choice",
+                    "tools",
+                    "temperature",
+                    "top_p",
+                    "metadata",
+                ],
+            );
+        }
+        Self {
+            wire,
+            base,
+            started: false,
+            seq: 0,
+            parts: vec![],
+            numbers: BTreeMap::new(),
+            finish: String::new(),
+        }
+    }
+    fn frame(&mut self, name: &str, mut data: Value) -> String {
+        data["type"] = json!(name);
+        if self.wire == Wire::Responses {
+            data["sequence_number"] = json!(self.seq);
+            self.seq += 1;
+        }
+        format!("event: {name}\ndata: {data}\n\n")
+    }
+    pub fn feed(&mut self, v: &Value) -> Result<String> {
+        if self.wire == Wire::Chat {
+            return Ok(format!("data: {v}\n\n"));
+        }
+        let mut events = String::new();
+        if !self.started {
+            self.started = true;
+            if self.wire == Wire::Messages {
+                events += &self.frame("message_start", json!({"message":self.base}));
+            } else {
+                events += &self.frame("response.created", json!({"response":self.base}));
+                events += &self.frame("response.in_progress", json!({"response":self.base}));
+            }
+        }
+        let choice = &v["choices"][0];
+        if let Some(s) = choice["finish_reason"].as_str() {
+            self.finish = s.to_owned();
+        }
+        let m = choice.get("delta").unwrap_or(&choice["message"]);
+        for (kind, val) in [
+            (
+                "thinking",
+                m.get("reasoning_content").unwrap_or(&m["reasoning"]),
+            ),
+            ("text", &m["content"]),
+        ] {
+            if let Some(t) = val.as_str().filter(|t| !t.is_empty()) {
+                events += &self.delta(kind, kind, t, None)?;
+            }
+        }
+        for (i, tool) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let key = format!("tool:{}", tool["index"].as_u64().unwrap_or(i as u64));
+            events += &self.delta(
+                &key,
+                "tool",
+                text(&tool["function"]["arguments"]),
+                Some(tool),
+            )?;
+        }
+        Ok(events)
+    }
+    fn delta(&mut self, key: &str, kind: &str, s: &str, call: Option<&Value>) -> Result<String> {
+        let mut events = String::new();
+        let index = if let Some(&i) = self.numbers.get(key) {
+            i
+        } else {
+            let i = self.parts.len();
+            if i >= 512 {
+                return Err(Error::upstream("响应内容块过多"));
+            }
+            let id = format!(
+                "{}_{}",
+                match kind {
+                    "tool" => "fc",
+                    "thinking" => "rs",
+                    _ => "msg",
+                },
+                auth::random_hex::<12>()
+            );
+            let item = if let Some(t) = call {
+                let cid = t["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("call_{}", auth::random_hex::<12>()));
+                let name = required(&t["function"], "name")
+                    .map_err(|_| Error::upstream("缺少工具名称"))?;
+                if self.wire == Wire::Messages {
+                    json!({"type":"tool_use","id":cid,"name":name,"input":{}})
+                } else {
+                    json!({"type":"function_call","id":id,"call_id":cid,"name":name,"arguments":"","status":"in_progress"})
+                }
+            } else if self.wire == Wire::Messages {
+                if kind == "thinking" {
+                    json!({"type":"thinking","thinking":""})
+                } else {
+                    json!({"type":"text","text":""})
+                }
+            } else if kind == "thinking" {
+                json!({"type":"reasoning","id":id,"summary":[]})
+            } else {
+                json!({"type":"message","id":id,"status":"in_progress","role":"assistant","content":[]})
+            };
+            if self.wire == Wire::Messages {
+                events += &self.frame(
+                    "content_block_start",
+                    json!({"index":i,"content_block":item}),
+                );
+            } else {
+                events += &self.frame(
+                    "response.output_item.added",
+                    json!({"output_index":i,"item":item}),
+                );
+                if kind == "text" {
+                    events+=&self.frame("response.content_part.added",json!({"item_id":id,"output_index":i,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}));
+                }
+                if kind == "thinking" {
+                    events+=&self.frame("response.reasoning_summary_part.added",json!({"item_id":id,"output_index":i,"summary_index":0,"part":{"type":"summary_text","text":""}}));
+                }
+            }
+            self.parts.push(json!({"item":item,"body":"","kind":kind}));
+            self.numbers.insert(key.to_owned(), i);
+            i
+        };
+        if !s.is_empty() {
+            if let Value::String(buf) = &mut self.parts[index]["body"] {
+                buf.push_str(s);
+            }
+            if self.wire == Wire::Messages {
+                let delta = match kind {
+                    "tool" => json!({"type":"input_json_delta","partial_json":s}),
+                    "thinking" => json!({"type":"thinking_delta","thinking":s}),
+                    _ => json!({"type":"text_delta","text":s}),
+                };
+                events += &self.frame("content_block_delta", json!({"index":index,"delta":delta}));
+            } else {
+                let mut data = json!({"item_id":self.parts[index]["item"]["id"],"output_index":index,"delta":s});
+                let event = match kind {
+                    "tool" => "response.function_call_arguments.delta",
+                    "thinking" => {
+                        data["summary_index"] = json!(0);
+                        "response.reasoning_summary_text.delta"
+                    }
+                    _ => {
+                        data["content_index"] = json!(0);
+                        "response.output_text.delta"
+                    }
+                };
+                events += &self.frame(event, data);
+            }
+        }
+        Ok(events)
+    }
+}
+
+impl Bridge {
+    pub fn complete(&mut self, raw: &Value, input: i64, output: i64) -> Result<(String, Value)> {
+        if self.wire == Wire::Chat {
+            return Ok(("data: [DONE]\n\n".into(), Value::Null));
+        }
+        if !self.started {
+            return Err(Error::upstream("没有收到有效事件"));
+        }
+        let mut events = String::new();
+        let mut done = vec![];
+        let mut tools = false;
+        for (i, mut part) in std::mem::take(&mut self.parts).into_iter().enumerate() {
+            let kind = text(&part["kind"]).to_owned();
+            let body = part["body"].take();
+            let mut item = part["item"].take();
+            if self.wire == Wire::Messages {
+                if kind == "tool" {
+                    tools = true;
+                    item["input"] = if body == "" {
+                        json!({})
+                    } else {
+                        serde_json::from_str(text(&body))
+                            .map_err(|_| Error::upstream("上游工具参数不完整"))?
+                    };
+                } else {
+                    item[kind] = body;
+                }
+                events += &self.frame("content_block_stop", json!({"index":i}));
+            } else {
+                let id = item["id"].clone();
+                item["status"] = json!("completed");
+                match kind.as_str() {
+                    "tool" => {
+                        item["arguments"] = body;
+                        events += &self.frame(
+                            "response.function_call_arguments.done",
+                            json!({"item_id":id,"output_index":i,"arguments":item["arguments"]}),
+                        );
+                    }
+                    "thinking" => {
+                        item["summary"] = json!([{"type":"summary_text","text":body}]);
+                        events += &self.frame(
+                            "response.reasoning_summary_text.done",
+                            json!({"item_id":id,"output_index":i,"summary_index":0,"text":body}),
+                        );
+                        events+=&self.frame("response.reasoning_summary_part.done",json!({"item_id":id,"output_index":i,"summary_index":0,"part":item["summary"][0]}));
+                    }
+                    _ => {
+                        item["content"] =
+                            json!([{"type":"output_text","text":body,"annotations":[]}]);
+                        events += &self.frame(
+                            "response.output_text.done",
+                            json!({"item_id":id,"output_index":i,"content_index":0,"text":body}),
+                        );
+                        events+=&self.frame("response.content_part.done",json!({"item_id":id,"output_index":i,"content_index":0,"part":item["content"][0]}));
+                    }
+                }
+                events += &self.frame(
+                    "response.output_item.done",
+                    json!({"output_index":i,"item":item}),
+                );
+            }
+            done.push(item);
+        }
+        self.base["usage"] = usage(self.wire, raw, input, output);
+        if self.wire == Wire::Messages {
+            let stop = if self.finish == "length" {
+                "max_tokens"
+            } else if tools || self.finish == "tool_calls" {
+                "tool_use"
+            } else {
+                "end_turn"
+            };
+            self.base["content"] = Value::Array(done);
+            self.base["stop_reason"] = json!(stop);
+            events+=&self.frame("message_delta",json!({"delta":{"stop_reason":stop,"stop_sequence":null},"usage":self.base["usage"]}));
+            events += &self.frame("message_stop", json!({}));
+        } else {
+            let incomplete = self.finish == "length";
+            if incomplete {
+                self.base["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            }
+            self.base["status"] = json!(if incomplete {
+                "incomplete"
+            } else {
+                "completed"
+            });
+            self.base["output"] = Value::Array(done);
+            events += &self.frame(
+                if incomplete {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                },
+                json!({"response":self.base}),
+            );
+        }
+        Ok((events, self.base.take()))
+    }
+}

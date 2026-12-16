@@ -1,0 +1,256 @@
+use crate::{Call, Error, Result, auth, channels, db::*, int, now, num, portal, text};
+use ipnet::IpNet;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashSet};
+use std::net::IpAddr;
+
+pub fn list_values(v: &Value) -> Result<Vec<String>> {
+    let items = match v {
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().ok_or_else(|| Error::bad("需要字符串数组")))
+            .collect::<Result<Vec<_>>>()?,
+        Value::String(s) => s.split([',', '\n']).collect(),
+        Value::Null => vec![],
+        _ => return Err(Error::bad("需要列表")),
+    };
+    let mut seen = HashSet::new();
+    Ok(items
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .map(str::to_owned)
+        .collect())
+}
+pub fn matches_name(list: &Value, model: &str) -> bool {
+    list.as_array().is_some_and(|arr| {
+        arr.iter().any(|s| {
+            s == model
+                || text(s)
+                    .strip_suffix('*')
+                    .is_some_and(|p| model.starts_with(p))
+        })
+    })
+}
+pub fn available(c: &Connection, g: &Value) -> Result<BTreeSet<String>> {
+    let mut set = BTreeSet::new();
+    if g["status"] != "active" {
+        return Ok(set);
+    }
+    for ch in channels::load(c)? {
+        if ch["disabled"] == true {
+            continue;
+        }
+        for name in list_values(&ch["models"])? {
+            if !channels::has(&ch["paused_models"], &name)
+                && matches_name(&g["supported_models"], &name)
+            {
+                set.insert(name);
+            }
+        }
+    }
+    Ok(set)
+}
+pub fn network(s: &str) -> Result<IpNet> {
+    s.parse()
+        .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
+        .map_err(|_| Error::bad("无效的 IP 或 CIDR"))
+}
+fn fields(b: &Value, rec: &Value) -> Result<Value> {
+    let val = |k: &str| {
+        b.get(k)
+            .filter(|x| !x.is_null())
+            .cloned()
+            .unwrap_or_else(|| rec[k].clone())
+    };
+    let name = val("name");
+    let expires = val("expires_at");
+    let quota = val("quota");
+    if text(&name).chars().count() > 64
+        || num(&quota) < 0.
+        || (!quota.is_null() && !quota.is_number())
+        || (!expires.is_null() && !expires.is_i64())
+    {
+        return Err(Error::bad("请检查名称、额度和有效期"));
+    }
+    let models = list_values(&val("allowed_models"))?;
+    let ips = list_values(&val("allowed_ips"))?;
+    for ip in &ips {
+        network(ip)?;
+    }
+    Ok(
+        json!({"name":name,"expires_at":int(&expires),"quota":num(&quota),"allowed_ips":ips,"allowed_models":models}),
+    )
+}
+fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+    let uid = int(&u["id"]);
+    let mut g = group(c, u)?;
+    let team = cx.n("team_id", 0);
+    let mut scopes = json!({});
+    if portal::site(c)?["features"]["teams"] == true {
+        for payer in rows(c,"SELECT m.team_id,u.group_id,u.plan_group_id,u.plan_expires_at
+           FROM team_members m JOIN teams t ON t.id=m.team_id JOIN users u ON u.id=CASE WHEN EXISTS(
+           SELECT 1 FROM team_seats x JOIN customer_subscriptions s ON x.subscription_id=s.id JOIN subscription_periods p ON p.id=s.current_period
+           WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1) THEN m.user_id ELSE t.owner_id END
+           WHERE m.user_id=?2 AND m.ended IS NULL AND t.dissolved IS NULL AND u.status='active' AND (?3=0 OR t.id=?3)",params![now(),uid,team])?{
+            let grp=group(c,&payer)?;
+            scopes[payer["team_id"].to_string()]=json!({"name":grp["name"],"models":available(c,&grp)?});
+            if team==int(&payer["team_id"]){g=grp;}
+        }
+    }
+    if cx.q.contains_key("team_id") && scopes.get(team.to_string()).is_none() {
+        return Err(Error::forbidden("团队不可用"));
+    }
+    let keys=rows(c,"SELECT k.*,t.name team,CASE WHEN m.ended IS NULL THEN t.id END team_id,b.subscription_id
+       FROM api_keys k LEFT JOIN subscription_keys b ON b.key_id=k.id AND b.user_id=k.user_id
+       LEFT JOIN team_keys x ON x.key_id=k.id LEFT JOIN team_members m ON m.id=x.member_id AND m.user_id=k.user_id
+       LEFT JOIN teams t ON t.id=m.team_id WHERE k.user_id=? AND (?=0 OR (t.id=? AND m.ended IS NULL)) ORDER BY k.id DESC",params![uid,team,team])?;
+    let mut usage = json!({});
+    let mut today = json!({});
+    let mut active = 0;
+    let mut total = 0.;
+    let mut cost_today = 0.;
+    let start = crate::reports::today();
+    for (since, dest) in [(0, &mut usage), (start, &mut today)] {
+        for v in rows(
+            c,
+            "SELECT api_key_id,count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(actual_cost) cost,sum(input_tokens+output_tokens) tokens FROM usage_logs WHERE api_key_id IN (SELECT id FROM api_keys WHERE user_id=?) AND created_at>=? GROUP BY api_key_id",
+            params![uid, since],
+        )? {
+            let id = v["api_key_id"].to_string();
+            dest[id] = v;
+        }
+    }
+    let empty = json!({"requests":0,"input_tokens":0,"output_tokens":0,"cost":0});
+    let mut out = vec![];
+    for mut k in keys {
+        let key = k.as_object_mut().unwrap().remove("key").unwrap();
+        let raw = text(&key);
+        k["key_masked"] = json!(if raw.is_ascii() && raw.len() > 14 {
+            format!("{}…{}", &raw[..10], &raw[raw.len() - 4..])
+        } else {
+            "****".to_owned()
+        });
+        let id = k["id"].to_string();
+        k["usage"] = usage.get(&id).unwrap_or(&empty).clone();
+        k["usage_today"] = today.get(&id).unwrap_or(&empty).clone();
+        total += num(&k["usage"]["cost"]);
+        cost_today += num(&k["usage_today"]["cost"]);
+        k["expired"] = json!(int(&k["expires_at"]) > 0 && int(&k["expires_at"]) <= now());
+        k["quota_exhausted"] =
+            json!(num(&k["quota"]) > 0. && num(&k["used_quota"]) >= num(&k["quota"]));
+        if k["status"] == "active" && k["expired"] == false && k["quota_exhausted"] == false {
+            active += 1;
+        }
+        for field in ["allowed_ips", "allowed_models"] {
+            k[field] = decode(&k[field], json!([]));
+        }
+        out.push(k);
+    }
+    Ok(
+        json!({"stats":{"total":out.len(),"active":active,"cost_today":cost_today,"cost_all":total},"keys":out,
+      "available_models":available(c,&g)?,"group":g["name"],"group_models":g["supported_models"],"owner":u["email"],
+      "project":portal::project(uid),"team_scopes":scopes}),
+    )
+}
+pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Result<Value> {
+    let count = b["count"].as_i64().unwrap_or(1);
+    let v = fields(b, &Value::Null)?;
+    let expires = int(&v["expires_at"]);
+    if !(1..=50).contains(&count) || expires != 0 && expires < now() {
+        return Err(Error::bad("数量或有效期不正确"));
+    }
+    let mut items = vec![];
+    for i in 0..count {
+        let mut name = text(&v["name"]).trim().to_owned();
+        if i > 0 && !name.is_empty() {
+            name.push_str(&format!("-{}", auth::random_hex::<3>()))
+        }
+        let prefix = if member.is_some() { "sk-team-" } else { "sk-" };
+        let key = format!("{prefix}{}", auth::random_hex::<32>());
+        c.execute("INSERT INTO api_keys(user_id,key,name,quota,expires_at,allowed_models,allowed_ips,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            params![uid,key,name,num(&v["quota"]),expires,v["allowed_models"].to_string(),v["allowed_ips"].to_string(),now()])?;
+        let id = c.last_insert_rowid();
+        if let Some(mid) = member {
+            c.execute(
+                "INSERT INTO team_keys(key_id,member_id) VALUES(?,?)",
+                params![id, mid],
+            )?;
+        }
+        event(c, uid, "创建密钥", &id.to_string())?;
+        items.push(json!({"name":name,"key":key,"id":id}));
+    }
+    Ok(json!({"ok":true,"count":count,"id":items[0]["id"],"key":items[0]["key"],"keys":items}))
+}
+pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Value> {
+    let uid = int(&u["id"]);
+    if path.is_empty() && cx.method == "GET" {
+        return list(c, cx, u);
+    }
+    write(c, |tx| {
+        if path.is_empty() && cx.method == "POST" {
+            return create(tx, &cx.body, uid, None);
+        }
+        let id = path
+            .first()
+            .and_then(|x| x.parse::<i64>().ok())
+            .ok_or_else(Error::missing)?;
+        let mut rec = one(
+            tx,
+            "SELECT * FROM api_keys WHERE id=? AND user_id=?",
+            params![id, uid],
+        )?;
+        if rec.is_null() {
+            return Err(Error::missing());
+        }
+        match (cx.method.as_str(), path) {
+            ("DELETE", [_]) => {
+                if scalar(
+                    tx,
+                    "SELECT count(*) FROM wallet_holds WHERE key_id=? AND state IN ('held','pending')",
+                    [id],
+                )? > 0
+                {
+                    return Err(Error::conflict("密钥有待结算请求"));
+                }
+                tx.execute("DELETE FROM subscription_keys WHERE key_id=?", [id])?;
+                tx.execute("DELETE FROM team_keys WHERE key_id=?", [id])?;
+                tx.execute(
+                    "DELETE FROM api_keys WHERE id=? AND user_id=?",
+                    params![id, uid],
+                )?;
+                event(tx, uid, "删除密钥", &id.to_string())?;
+            }
+            _ if rec["status"] == "compromised" => return Err(Error::conflict("密钥已失效")),
+            ("GET", [_, "reveal"]) => {
+                event(tx, uid, "查看密钥", &id.to_string())?;
+                return Ok(json!({"id":id,"key":rec["key"]}));
+            }
+            ("PATCH", [_]) => {
+                if text(&rec["key"]).starts_with("sk-team-")
+                    && scalar(
+                        tx,
+                        "SELECT count(*) FROM team_keys x JOIN team_members m ON x.member_id=m.id WHERE x.key_id=? AND m.user_id=? AND m.ended IS NULL",
+                        params![id, uid],
+                    )? != 1
+                {
+                    return Err(Error::forbidden("团队成员资格已失效"));
+                }
+                for key in ["allowed_ips", "allowed_models"] {
+                    rec[key] = decode(&rec[key], json!([]));
+                }
+                let v = fields(&cx.body, &rec)?;
+                let status = cx.body.get("status").unwrap_or(&rec["status"]);
+                if !matches!(text(status), "active" | "disabled") {
+                    return Err(Error::bad("密钥状态无效"));
+                }
+                tx.execute("UPDATE api_keys SET name=?,status=?,expires_at=?,quota=?,allowed_models=?,allowed_ips=? WHERE id=? AND user_id=?",
+                    params![text(&v["name"]),text(status),int(&v["expires_at"]),num(&v["quota"]),v["allowed_models"].to_string(),v["allowed_ips"].to_string(),id,uid])?;
+                event(tx, uid, "修改密钥", &id.to_string())?;
+            }
+            _ => return Err(Error::missing()),
+        }
+        Ok(json!({"ok":true}))
+    })
+}

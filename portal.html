@@ -7,7 +7,7 @@
 <title>bit-api · 控制台</title>
 <!-- 每次图标内容变化都换文件名，绕过浏览器独立维护的 favicon 强缓存。
      引降采样产物而不是 1254×1254 的母版：favicon 只画 16/32 px，
-     挂母版等于每次打开都下 946 KB。产物由 scripts/make_icons.py 生成。 -->
+     挂母版等于每次打开都下 946 KB。 -->
 <link rel="icon" type="image/png" sizes="32x32" href="/static/bit-api-icon-32.png">
 <link rel="apple-touch-icon" href="/static/bit-api-icon-180.png">
 <script src="/static/theme-init.js"></script>
@@ -205,17 +205,17 @@
       max-width:calc(100vw - 34px); }
   }
 </style>
-<link rel="stylesheet" href="/static/portal-console.css?v=channel-picker-1">
+<link rel="stylesheet" href="/static/portal-console.css?v=market-versions-1">
 </head>
 <body>
 <div id="app"></div>
 <!-- /portal 从根路径提供,资源必须写绝对路径:相对路径会被解析成 /portal/... 而 404。 -->
 <script src="/static/vue.global.prod.js"></script>
 <script src="/static/naive-ui.prod.js"></script>
-<script src="/static/portal-shared.js?v=directory-2"></script>
+<script src="/static/portal-shared.js?v=market-versions-1"></script>
 <template id="portal-modules">
   <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=directory-2"></script>
-  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=channel-picker-1"></script>
+  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=market-versions-1"></script>
   <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=gpt-reset-direct-2"></script>
   <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=maas-console-5"></script>
 </template>

@@ -1,0 +1,373 @@
+//! Proxy credentials stay on the server, including for the dependency export.
+use crate::{db::*, *};
+use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, time::Instant};
+use url::Url;
+
+fn parse(raw: &str) -> Option<Url> {
+    if raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || url.path() != "/"
+        || url.port() == Some(0)
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.username().is_empty() && url.password().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+pub(crate) fn normalize(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let url = if raw.contains("://") {
+        parse(raw)?
+    } else {
+        let mut found = BTreeSet::new();
+        let mut insert = |endpoint: &str, auth: &str| {
+            let (Some((_, port)), Some((user, pass))) =
+                (endpoint.rsplit_once(':'), auth.split_once(':'))
+            else {
+                return;
+            };
+            if user.is_empty() || endpoint.contains('@') || port.parse::<u16>().is_err() {
+                return;
+            }
+            let Some(mut p) = parse(&format!("http://{endpoint}")) else {
+                return;
+            };
+            if p.set_username(user).is_ok() && p.set_password(Some(pass)).is_ok() {
+                found.insert(p);
+            }
+        };
+        if let Some((l, r)) = raw.split_once('@') {
+            insert(l, r);
+            insert(r, l);
+        } else {
+            let parts: Vec<_> = raw.split(':').collect();
+            if parts.len() >= 4 && !raw.contains('[') {
+                insert(&parts[..2].join(":"), &parts[2..].join(":"));
+                insert(
+                    &parts[parts.len() - 2..].join(":"),
+                    &parts[..parts.len() - 2].join(":"),
+                );
+            }
+        }
+        match found.len() {
+            0 => parse(&format!("http://{raw}"))?,
+            1 => found.pop_first()?,
+            _ => return None,
+        }
+    };
+    let prefix = &url[..url::Position::AfterHost];
+    Some(format!("{prefix}:{}", url.port_or_known_default()?))
+}
+fn catalog(c: &Connection, refs_only: bool) -> Result<Vec<Value>> {
+    let mut items = if refs_only {
+        rows(c, "SELECT id,enabled FROM pool_proxies ORDER BY id", [])?
+    } else {
+        rows(c,"SELECT p.id,p.name,p.enabled,p.url,i.region,i.exit_ip,i.expires_at,i.created_at,i.checked_at,i.ok,i.latency_ms,i.http_status,i.message
+        FROM pool_proxies p LEFT JOIN pool_proxy_info i ON i.proxy_id=p.id ORDER BY p.id DESC",[])?
+    };
+    let mut refs: HashMap<i64, Vec<Value>> = HashMap::new();
+    for mut r in rows(
+        c,
+        "SELECT id,channel,status,proxy_id FROM accounts WHERE proxy_id IS NOT NULL ORDER BY id",
+        [],
+    )? {
+        let pid = int(&r["proxy_id"]);
+        if refs_only {
+            r.as_object_mut().unwrap().remove("proxy_id");
+        }
+        refs.entry(pid).or_default().push(r);
+    }
+    for p in &mut items {
+        p["references"] = json!(refs.remove(&int(&p["id"])).unwrap_or_default());
+        if let Some(raw) = p.as_object_mut().unwrap().remove("url")
+            && let Some(url) = parse(text(&raw))
+        {
+            p["address"] = json!(format!(
+                "{}:{}",
+                url.host_str().unwrap(),
+                url.port_or_known_default().unwrap()
+            ));
+            p["protocol"] = json!(url.scheme());
+            p["authenticated"] = json!(!url.username().is_empty());
+        }
+    }
+    Ok(items)
+}
+pub fn references(c: &Connection, cx: &Call) -> Result<Value> {
+    let items = catalog(c, true)?;
+    let version = format!("{:x}", Sha256::digest(json!(items).to_string()));
+    if cx.method == "GET" {
+        return Ok(json!({"items":items,"version":version,"can_manage":true}));
+    }
+    let mut chosen = selection(&cx.body)?;
+    let mut csv = "代理编号,启用,渠道,账号编号,账号状态\r\n".to_owned();
+    for p in &items {
+        if !chosen.remove(&int(&p["id"])) {
+            continue;
+        }
+        let base = format!("{},{},", p["id"], p["enabled"]);
+        let rs = p["references"].as_array().unwrap();
+        if rs.is_empty() {
+            csv.push_str(&format!("{base},,\r\n"))
+        }
+        for r in rs {
+            csv.push_str(&format!(
+                "{base}{},{},{}\r\n",
+                reports::csv_field(&r["channel"]),
+                r["id"],
+                reports::csv_field(&r["status"])
+            ));
+        }
+    }
+    if cx.body["version"] != version || !chosen.is_empty() {
+        return Err(Error::conflict("代理或引用已变化，请刷新预览"));
+    }
+    Ok(json!({"csv":csv}))
+}
+fn selection(b: &Value) -> Result<BTreeSet<i64>> {
+    let ids = b["ids"]
+        .as_array()
+        .filter(|v| (1..=500).contains(&v.len()) && v.iter().all(|i| int(i) > 0))
+        .ok_or_else(|| Error::bad("请选择代理"))?;
+    Ok(ids.iter().map(int).collect())
+}
+fn batch(c: &Connection, b: &Value) -> Result<Value> {
+    let ids = selection(b)?;
+    let list = json!(ids).to_string();
+    if scalar(
+        c,
+        "SELECT count(*) FROM pool_proxies WHERE id IN (SELECT value FROM json_each(?))",
+        [&list],
+    )? != ids.len() as i64
+    {
+        return Err(Error::conflict("代理已变化，请刷新后重试"));
+    }
+    match text(&b["action"]) {
+        "remove" => {
+            if scalar(
+                c,
+                "SELECT count(*) FROM accounts WHERE proxy_id IN (SELECT value FROM json_each(?))",
+                [&list],
+            )? > 0
+            {
+                return Err(Error::conflict("存在已绑定账号，请先解除绑定"));
+            }
+            c.execute(
+                "DELETE FROM pool_proxy_info WHERE proxy_id IN (SELECT value FROM json_each(?))",
+                [&list],
+            )?;
+            c.execute(
+                "DELETE FROM pool_proxies WHERE id IN (SELECT value FROM json_each(?))",
+                [&list],
+            )?;
+        }
+        "enable" | "disable" => {
+            c.execute(
+                "UPDATE pool_proxies SET enabled=? WHERE id IN (SELECT value FROM json_each(?))",
+                params![b["action"] == "enable", list],
+            )?;
+        }
+        _ => return Err(Error::bad("无效操作")),
+    }
+    Ok(json!({"count":ids.len()}))
+}
+pub(crate) fn save(c: &Connection, b: &Value) -> Result<Value> {
+    let pid = int(&b["id"]);
+    let mut urls = vec![];
+    let name = text(&b["name"]).trim();
+    let region = text(&b["region"]);
+    let enabled = b["enabled"].as_bool().unwrap_or(true);
+    if (!b["id"].is_null() && pid <= 0)
+        || name.chars().count() > 100
+        || region.chars().count() > 50
+        || (!b["expires_at"].is_null() && !(1..=253402300799).contains(&int(&b["expires_at"])))
+        || (!b["exit_ip"].is_null() && text(&b["exit_ip"]).parse::<std::net::IpAddr>().is_err())
+    {
+        return Err(Error::bad("请检查代理信息"));
+    }
+    for (pos, line) in b["urls"].as_array().into_iter().flatten().enumerate() {
+        let url = normalize(text(line))
+            .ok_or_else(|| Error::bad(format!("第 {} 行代理格式无效，请使用完整地址", pos + 1)))?;
+        if urls.contains(&url) {
+            return Err(Error::bad("列表中存在重复地址"));
+        }
+        urls.push(url);
+    }
+    if (pid == 0 && !(1..=200).contains(&urls.len())) || (pid > 0 && urls.len() > 1) {
+        return Err(Error::bad("请检查代理地址数量"));
+    }
+    let mut ids = vec![];
+    if pid > 0 {
+        let old = one(c, "SELECT url FROM pool_proxies WHERE id=?", [pid])?;
+        if old.is_null() {
+            return Err(Error::bad("该代理已移除"));
+        }
+        if urls.is_empty() {
+            urls.push(text(&old["url"]).to_owned());
+        }
+        if old["url"] != urls[0] {
+            c.execute("UPDATE pool_proxy_info SET checked_at=NULL,ok=NULL,latency_ms=NULL,http_status=NULL,message=NULL WHERE proxy_id=?",[pid])?;
+        }
+    }
+    for (idx, url) in urls.iter().enumerate() {
+        let id = if pid == 0 {
+            c.execute(
+                "INSERT INTO pool_proxies(name,url,enabled) VALUES(?,?,?)",
+                params![name, url, enabled],
+            )?;
+            c.last_insert_rowid()
+        } else {
+            pid
+        };
+        let label = if name.is_empty() {
+            format!("代理 {id}")
+        } else if urls.len() > 1 {
+            format!("{name} {}", idx + 1)
+        } else {
+            name.into()
+        };
+        c.execute(
+            "UPDATE pool_proxies SET name=?,url=?,enabled=? WHERE id=?",
+            params![label, url, enabled, id],
+        )?;
+        c.execute("INSERT INTO pool_proxy_info(proxy_id,region,exit_ip,expires_at,created_at) VALUES(?,?,?,?,?)
+            ON CONFLICT(proxy_id) DO UPDATE SET region=excluded.region,exit_ip=excluded.exit_ip,expires_at=excluded.expires_at",
+            params![id,region,b["exit_ip"].as_str(),b["expires_at"].as_i64(),(pid==0).then(now)])?;
+        ids.push(id);
+    }
+    Ok(json!({"ids":ids}))
+}
+pub(crate) fn legacy(c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {
+    match (cx.method.as_str(), tail) {
+        ("GET", []) => (),
+        ("POST", []) => {
+            write(c, |tx| {
+                let b = &cx.body;
+                let mut url = required(b, "url")?.to_owned();
+                if !url.contains("://") && matches!(text(&b["scheme"]), "http" | "https") {
+                    url = format!("{}://{url}", text(&b["scheme"]))
+                }
+                let url = normalize(&url).ok_or_else(|| Error::bad("代理格式无效"))?;
+                let old = one(tx, "SELECT id,name FROM pool_proxies WHERE url=?", [&url])?;
+                let mut data =
+                    json!({"urls":[url],"name":b["name"],"enabled":b["enabled"],"id":old["id"]});
+                if old["id"].is_i64() {
+                    tx.execute("UPDATE pool_proxies SET enabled=?,name=coalesce(nullif(?,''),name) WHERE id=?",params![b["enabled"].as_bool().unwrap_or(true),text(&b["name"]).trim(),int(&old["id"])])?;
+                } else {
+                    data.as_object_mut().unwrap().remove("id");
+                    save(tx, &data)?;
+                }
+                Ok(())
+            })?
+        }
+        ("DELETE", [id]) => {
+            return write(c, |tx| {
+                batch(
+                    tx,
+                    &json!({"action":"remove","ids":[id.parse::<i64>().map_err(|_|Error::missing())?]}),
+                )
+            });
+        }
+        _ => return Err(Error::missing()),
+    }
+    let mut entries = catalog(c, false)?;
+    for p in &mut entries {
+        p["enabled"] = json!(
+            int(&p["enabled"]) == 1
+                && (int(&p["expires_at"]) == 0 || int(&p["expires_at"]) > now())
+        );
+        p["accounts"] = json!(p["references"].as_array().map_or(0, Vec::len));
+        p["address"] = json!(format!(
+            "{}://{}",
+            text(&p["protocol"]),
+            text(&p["address"])
+        ));
+        p.as_object_mut().unwrap().remove("references");
+    }
+    Ok(json!({"proxies":entries}))
+}
+pub fn handle(c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {
+    match (cx.method.as_str(), tail) {
+        ("GET", []) => Ok(json!({"items":catalog(c,false)?})),
+        ("POST", []) => write(c, |tx| save(tx, &cx.body)),
+        ("POST", ["batch"]) => write(c, |tx| batch(tx, &cx.body)),
+        _ => Err(Error::missing()),
+    }
+}
+pub fn client(app: &App, url: &str) -> Result<reqwest::Client> {
+    if url.is_empty() {
+        return Ok(app.client.clone());
+    }
+    let mut cache = app.proxy_clients.lock().map_err(|_| Error::internal())?;
+    if let Some(c) = cache.get(url) {
+        return Ok(c.clone());
+    }
+    let proxy = reqwest::Proxy::all(url).map_err(|_| Error::upstream("无效的代理地址"))?;
+    let client = http_client()
+        .proxy(proxy)
+        .build()
+        .map_err(|_| Error::internal())?;
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(url.into(), client.clone());
+    Ok(client)
+}
+pub async fn check(app: &App, path: &str) -> Result<Value> {
+    let id = path
+        .strip_prefix("/api/admin/proxy-pool/")
+        .and_then(|p| p.strip_suffix("/check"))
+        .and_then(|i| i.parse::<i64>().ok())
+        .ok_or_else(Error::missing)?;
+    let url = app
+        .db
+        .run(move |c| {
+            let p = one(c, "SELECT url FROM pool_proxies WHERE id=?", [id])?;
+            p["url"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .ok_or_else(Error::missing)
+        })
+        .await?;
+    let start = Instant::now();
+    let response = client(app, &url)?
+        .get("https://chatgpt.com/backend-api/codex/models?client_version=0.166.0")
+        .header("Accept", "application/json")
+        .header("originator", "codex_cli_rs")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    let ms = start.elapsed().as_millis() as i64;
+    let status = response.as_ref().ok().map(|r| r.status().as_u16());
+    let ok = matches!(status, Some(200 | 401))
+        && response.as_ref().is_ok_and(|r| {
+            r.headers()
+                .get("content-type")
+                .and_then(|s| s.to_str().ok())
+                .is_some_and(|v| v.contains("json"))
+        });
+    let msg = if ok {
+        "连接正常"
+    } else if status == Some(407) {
+        "代理认证失败"
+    } else {
+        "代理未返回有效响应"
+    };
+    app.db.run(move|c|{
+        c.execute("INSERT INTO pool_proxy_info(proxy_id,checked_at,ok,latency_ms,http_status,message)
+            SELECT id,?,?,?,?,? FROM pool_proxies WHERE id=? AND url=?
+            ON CONFLICT(proxy_id) DO UPDATE SET checked_at=excluded.checked_at,ok=excluded.ok,
+            latency_ms=excluded.latency_ms,http_status=excluded.http_status,message=excluded.message",
+            params![now(),ok,ms,status,msg,id,url])?;
+        Ok(json!({"ok":ok,"latency_ms":ms,"http_status":status,"message":msg}))
+    }).await
+}

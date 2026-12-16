@@ -1,10 +1,16 @@
-# 如何写插件
+# 插件商城与扩展
 
-平台内置邀请返利。事件插件可在注册、充值、调用等事件发生后扩展自定义活动和通知。
+## 运行环境
+
+在 `/portal#/admin?tab=plugins` 选择目录包、输入 npm 或 GitHub 链接，也可用「上传插件」选择 ZIP、TGZ 或 TAR.GZ。压缩包上限 12 MiB。检查清单、版本和权限后确认安装。待确认的文件保留 10 分钟，每个管理员最多暂存 4 个。第三方代码会在服务器运行，只选择可信来源。
+
+已安装插件可查看版本记录。在线来源每 6 小时检查一次，自动更新默认关闭。新权限、来源变化或预发布版本需要人工处理。本地包通过重新上传升级，不自动联网找同名包。页面、中间件、智能体和工具通过 Node.js 运行器加载。单独的模型指纹检测页面使用固定适配版本。旧版进程内事件脚本不能直接使用。
+
+使用内置 Webhook 告警时，设置 `BITAPI_PLUGINS=alert_webhook` 和 `BITAPI_ALERT_WEBHOOK_URL`。支持 Telegram、Bark 和通用 JSON。号池无可用账号、上游失败、登录限速、订单超过 10 分钟未到账、备份和邮件失败会触发通知。同一事件和对象 10 分钟内最多通知一次。可用 `BITAPI_ALERT_EXPENSIVE_REQUEST` 设置单次余额扣费告警阈值，单位为美元，默认关闭。通知异步投递，不发送提示词、收件地址或上游密钥。
 
 ## 后台插件商城
 
-管理员打开 `/portal#/admin?tab=plugins`。`GET /api/admin/plugins` 返回反代插件 `providers`、模型指纹检测 `pages`、已安装的扩展 `extensions`、共享 Key `shared`、部署插件 `deployed` 和奖励候选 `reward_channels`。插件目录按需联网读取。部署事件插件只展示加载情况。
+管理员打开 `/portal#/admin?tab=plugins`。`GET /api/admin/plugins` 返回反代插件 `providers`、模型指纹检测 `pages`、已安装的扩展 `extensions`、共享 Key `shared`、部署插件 `deployed` 和奖励候选 `reward_channels`。插件目录按需联网读取。内置通知扩展只展示加载情况。
 
 管理员点「确认安装」后，弹窗显示当前步骤、已收字节、平均速度和用时。下载源提供总大小时还会显示百分比和预计剩余时间。刷新页面后可在商城继续查看自己的安装进度。国内下载镜像开关保存在当前浏览器，仅对插件主包生效。镜像未同步或内容不匹配时自动使用官方源。
 
@@ -62,7 +68,7 @@
 | `/api/admin/plugins/magpie/fingerprint/api/{path}` | 管理员会话代理插件的 JSON 请求和实时事件流，目标固定为本机插件服务。 |
 | `POST /api/admin/plugins/providers/{id}` | 按返回的供应商 ID 执行 `enable`、`disable`、`uninstall`。模型查询走同一路径下的 `/models`，新建渠道时 `type` 填该 ID。 |
 
-运行时和备份见[部署说明](deploy.md#喜鹊插件运行环境)。本地回归运行 `python -m pytest tests/test_magpie.py tests/test_magpie_accounts.py tests/test_magpie_extensions.py tests/test_magpie_github.py tests/test_provider_plugins.py -q`。测试使用临时数据库、内存 npm 包、真实 Node 进程和本地模拟上游，覆盖断点续传、镜像回退、下载进度、设备码登录、回调校验、会话隔离、并发续期、连接回滚、供应商转发以及页面插件版本校验、启停、会话隔离、实时事件与卸载。
+运行时和备份见[部署说明](deploy.md#喜鹊插件运行环境)。`cargo test --locked marketplace` 使用本地生成的插件包验证安装、升级、账号连接、页面、智能体、中间件和工具的运行。
 
 ## Anthropic Messages 反代
 
@@ -82,9 +88,7 @@
 
 ### 开发边界
 
-`core/provider_plugins.py` 是可信插件清单和网关适配层，负责状态和调用契约。新增上游时在清单中登记版本、默认地址、路径和随代码发布的脚本。脚本按 `plugins/anthropic_messages.py` 的 `handle(client, request)` 接口处理模型发现和对话。工作进程通过标准输入输出按请求编号交换消息，脚本不能向标准输出打印日志。不要向插件传递站点密钥、其他账号或数据库连接。
-
-网关保留用户鉴权、号池调度、限流、计费和审计。内置 Messages 使用 Python 子进程，喜鹊由 `core/magpie.py` 注册并通过 `core/magpie_worker.mjs` 运行。每个供应商按需启动一个进程，单进程同时处理上限为 128 个请求。内置插件直连上游，不沿用系统代理，不跟随重定向，不在账号间转发上游 Cookie。子进程使用与主服务相同的操作系统身份。
+[插件管理](../src/market.rs)处理来源、安装记录和状态，[插件进程](../src/market/runtime.rs)负责启动、超时和消息交互。网关负责鉴权、调度、限流和账务。内置 Messages 转发由 Rust 处理。第三方插件通过 `core/magpie_*.mjs` 与 Node.js 进程交互，使用标准输入输出传递协议消息。请勿在协议输出中插入日志。
 
 ## 共享 Key
 
@@ -102,16 +106,6 @@
 
 站点渠道按规则奖励首位提交成功的用户。同一把 Key 全站只奖励一次，用户自建端点不参与奖励。`GET /api/me` 返回 `share_enabled`，提交时服务端在验活前及入库事务中校验开关。`GET /api/admin/share/contributions` 可查看脱敏记录。
 
-## 部署事件插件
-
-将模块名加入环境变量后重启服务。
-
-```bash
-BITAPI_PLUGINS=alert_webhook,my_promo
-```
-
-留空时不启用插件，后台已开启的邀请奖励和充值返利规则仍生效。
-
 ## 后台奖励与返利
 
 `/invite?ref=返佣码` 将邀请来源带到注册页。邮箱注册可同时提交 `invite_code` 作为一次性注册资格和 `referral_code` 作为邀请人归属。登录已有账号不改归属。
@@ -120,229 +114,14 @@ BITAPI_PLUGINS=alert_webhook,my_promo
 
 通过 `POST /api/admin/checkout/referrals` 发布规则。`owner` 为邀请人编号，0 表示默认，个人规则优先。`trigger` 可选 `registration` 或 `first_call`。站点开启固定奖励后，新注册任务保存当时规则和金额，在注册或首次成功结算调用的事务内发放。沿用原邀请流水格式和人数上限。
 
-充值完成时，`rate` 留空沿用站点默认充值规则，0 表示关闭该笔比例返利，正数按百分比生成待转入记录。自定义充值插件应在 `order.get("managed_rebate")` 为真时跳过发放。订阅开通不触发充值返佣，套餐内消费也不触发按量消费返佣。`GET /api/referrals` 展示个人任务与返利，`POST /api/referrals/{id}/transfer` 将指定返利一次性转入余额。退款和拒付败诉按原充值单累计扣回对应比例的受管返利。未转入时减少可转金额，已转入时追加 `rebate_reversal` 流水。整单冲正只扣尚未扣回的部分。自定义插件单独发放的奖励不在受管返利内。售后余额事件在账务提交后发布。
-
-## 自定义活动扩展示例
-
-```python
-# plugins/my_affiliate.py
-from core.credit import credit
-from core.hooks import on
-
-@on("order.paid")                      # 被邀请人充值成功时
-def rebate(order, user, inviter, **_):
-    if not inviter:
-        return
-    credit(inviter["id"], order["amount"] * 0.2,
-           reason="affiliate", idem_key=f"aff:{order['id']}")
-```
-
-完事。**不需要考虑重复回调、并发、事务** —— `credit()` 靠 `idem_key` 唯一索引保证同一个键只生效一次，支付回调重放 100 次也只发一次返佣。
-
-三条必须遵守：
-
-1. **`idem_key` 必须唯一且可复现**。用事件里的稳定 id（`order['id']`、`code['id']`、`log_id`），不要用时间戳或随机数 —— 否则重放会重复发放。
-2. **处理器签名要带 `**_`**。核心以后可能往事件里加字段，带上 `**_` 你的插件不会因此崩。
-3. **别在插件里抛异常当控制流**。异常会被捕获并记日志，但主流程不会因此中断 —— 也就是说异常等于"这次没发放"，不会回滚别的东西。
-
-## 事件清单
-
-| 事件 | 何时触发 | 载荷 |
-|---|---|---|
-| `user.registered` | 注册成功（邀请关系已绑定） | `user`, `inviter` |
-| `order.paid` | 支付回调验签通过、余额已到账 | `order`, `user`, `inviter` |
-| `code.redeemed` | 兑换码占用成功并已入账 | `code`, `user`, `inviter` |
-| `usage.recorded` | 一次请求结算完成 | `log_id`, `user`, `group`, `model`, `channel`, `cost`, `actual_cost`, `input_tokens`, `output_tokens`, `snapshot`, `request_id`, `end_reason` |
-| `balance.changed` | 任何 ledger 写入后 | `user_id`, `delta`, `reason`, `balance_after`, `ledger` |
-
-`inviter` 可能为 `None`（用户没有邀请人），务必判空。
-
-注意 `order.paid` 触发时余额**已经**到账了 —— 插件是在既成事实之后做加法，不是审批环节。
-
-### 运维事实
-
-core 只发事实、不判该不该通知，也不做去重 —— 号池打空那一刻每个请求都会 emit 一次 `pool.empty`。要通知站长，订阅它们的插件自己决定频率与渠道（内置的 `alert_webhook` 就是这么做的）。
-
-| 事件 | 何时触发 | 载荷 |
-|---|---|---|
-| `incident.changed` | 巡检首次发现异常或状态变化，在巡检事实和事件提交后发出 | `db`、`event_id` |
-| `pool.empty` | 某渠道取不到可用账号（没有 active 的，或换了 20 把都不行） | `channel`, `reason`（`no_active` / `all_tries_failed`） |
-| `upstream.failed` | 一次请求换遍账号后仍失败（非流 502/429、流式一个字没出、图片生成失败） | `channel`, `model`, `error`, `kind`（`error` / `ratelimit`） |
-| `order.stuck` | 对账时发现已付订单停在 `paid` / `recharging` 超过 10 分钟且补到账失败 | `order`, `age` |
-| `backup.failed` | 定时库备份抛异常 | `error` |
-| `mail.failed` | SMTP 发信失败（找回密码 / 验证码 / 测试邮件） | `to`, `error` |
-| `auth.throttled` | 登录 / 注册 / 找回触发限速回了 429 | `scope`, `key`（IP 或邮箱）, `retry_after` |
-
 ## 平台邀请返利的部署默认值
 
-三类默认规则均由 `core/referrals.py` 加载。`BITAPI_REFERRAL_REWARDS` 以英文逗号分隔，留空时仅执行后台已配置的规则和原有兼容配置。旧 `BITAPI_PLUGINS` 中的 `affiliate_fixed`、`affiliate_percent`、`affiliate_revshare` 分别对应 `registration`、`recharge`、`consumption`，与新配置取并集。同一事件只挂接一次。旧导入路径仅供兼容，商城和已启插件列表不再计入这三项。若旧部署自行修改过源码中的奖励值，上版本前先与下面的默认值核对。
+[邀请返利](../src/referrals.rs)是内置功能。`BITAPI_REFERRAL_REWARDS` 接受用英文逗号分隔的选项，默认留空。旧的 `BITAPI_PLUGINS` 名称仍可作为开关，不会执行同名脚本。已有后台规则优先，全站关闭时专属比例不生效。
 
-下列数值为代码中的默认值。配置开关会影响后续真实余额，请先在隔离环境核对。
+| 选项 | 旧名称 | 未设后台规则时的行为 |
+| --- | --- | --- |
+| `registration` | `affiliate_fixed` | 邀请人每次有效注册获得 1 USD |
+| `recharge` | `affiliate_percent` | 充值和正额余额码按 20% 返利 |
+| `consumption` | `affiliate_revshare` | 调用实扣额按 5% 分成 |
 
-### `recharge` 充值返利
-
-被邀请人充值或兑码时，按比例给邀请人真实余额。
-
-```python
-RECHARGE = {
-    "rate": 0.20,          # 返佣比例
-    "min_amount": 0.0,     # 低于此金额不返
-    "max_per_event": 0.0,  # 单笔上限，0=不限
-    "on_redeem": True,     # 兑换码入账是否也返（防止绕过支付逃返佣）
-    "first_only": False,   # 只返首充
-}
-```
-
-### `registration` 固定奖励
-
-每成功邀请一人，给邀请人固定额度（不看对方是否花钱）。可选给被邀请人一笔见面礼。
-
-「管理后台 → 邀请返利」直接管理三项全站开关及用户专属设置。固定奖励可选注册或首次成功调用，人数上限按历次已发奖人数计算。邀请关系绑定时冻结任务，后续修改不重算。首次设置前沿用已启用的部署默认值，保存固定奖励后只奖励邀请人，原默认奖励及见面礼不再叠加。
-
-管理员使用 `GET /api/admin/checkout/referrals/users` 查询所有用户，支持 `q`、`owner`、`custom_only` 和 `offset`。按 `revision` 向 `PUT /api/admin/checkout/referrals/users/{owner}` 提交专属码、固定奖励、奖励人数、触发时机、充值百分比和消费百分比。未指定项继承全站，金额或比例填 0 可停用该项。全站关闭优先。专属码会替换 `GET /api/invite` 返回的分享码，原码仍能归因，不能替代一次性注册资格。全站固定奖励和充值规则用 `PUT /api/admin/checkout/referrals/defaults` 保存。
-
-```python
-REGISTRATION = {
-    "inviter_bonus": 1.0,             # 邀请人每邀一人得（美元）
-    "invitee_bonus": 0.0,             # 被邀请人见面礼，0=不送
-    "require_verified_email": False,  # 仅在邮箱已验证时发放
-    "max_invitees": 0,                # 每人最多计几次，0=不限
-}
-```
-
-这种形态容易被小号刷，建议配合 `require_verified_email` 或人工审核。
-
-### `consumption` 消费分成
-
-在「管理后台 → 邀请返利 → 消费分成」设置全站开关和百分比。首次保存前沿用部署默认值，后台保存后优先采用数据库中的设置，重启后仍生效。全站开启时，已设专属消费比例的邀请人使用其专属比例。关闭时可保留或修改比例，历史记录保持原值。
-
-`GET /api/admin/checkout/referrals` 的 `consumption` 返回 `enabled`、`percent`、`revision`、`actor` 和 `updated_at`。管理员向 `PUT /api/admin/checkout/referrals/consumption` 提交开关、百分比和读取的版本号。例如 `{"enabled":true,"percent":7.5,"revision":0}` 表示首次保存后按 7.5% 分成。百分比可填 0 到 100，最多四位小数，开启时必须大于 0。版本冲突返回 409，重新读取并核对后再提交。个人接口 `GET /api/referrals` 仍用小数倍率表示生效比例，关闭时 `consumption` 为 `null`。
-
-以结算时读取的设置为准。被邀请人的正额消费按原有口径计算，套餐内用量及低于单笔入账下限的分成不发放。提交成功后，邀请人入账按调用编号去重。管理员可在操作审计查看开关和比例变化，在返利流水详情查看入账时采用的比例。以下为部署默认值。
-
-```python
-CONSUMPTION = {
-    "rate": 0.05,
-    "min_payout": 0.000001,   # 低于此不记账，避免大量 0 值流水
-}
-```
-
-注意分成是**额外支出**，不是从对方消费里扣 —— 相当于你为拉新支付的持续成本。
-
-## 事件插件示例 `alert_webhook`
-
-订阅上面那组运维事实，按 `(事件, 键)` 去重（默认同一渠道的同一种告警 10 分钟一条），后台线程投递、5 秒超时，不阻塞请求路径。地址按域名识别形状：
-
-| 地址 | 发出去的 JSON |
-|---|---|
-| `https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>` | `{chat_id, text}` |
-| `https://api.day.app/<key>` | `{title, body, group}`（Bark） |
-| 其它 | `{title, text, content, event, payload, site}` —— `text` 与 `content` 都给，Slack 与 Discord 各认一个 |
-
-```python
-CONFIG = {
-    "url": os.environ.get("BITAPI_ALERT_WEBHOOK_URL", ""),
-    "cooldown": 600,            # 同一 (事件,键) 的最短间隔(秒)
-    "timeout": 5,
-    "expensive_request": 0.0,   # 单次实扣超过此美元数就报;0 = 不报
-    "auth_throttle": True,      # 是否报登录限速(撞库信号)
-}
-```
-
-启用：`BITAPI_PLUGINS=alert_webhook` 并设 `BITAPI_ALERT_WEBHOOK_URL`。模型事件投递状态记入事件时间线，失败后运维人员可手动重试。其他告警投递失败只记日志。
-
-## 更多花样
-
-**注册送体验额度**
-
-```python
-@on("user.registered")
-def welcome(user, **_):
-    credit(user["id"], 0.5, reason="promo", idem_key=f"welcome:{user['id']}")
-```
-
-**首充双倍**
-
-```python
-@on("order.paid")
-def double_first(order, user, **_):
-    from core.portal_state import USER_DB
-    prior = [e for e in USER_DB.list_ledger(user["id"], limit=500)
-             if e["reason"] == "recharge"
-             and e["idem_key"] != f"recharge:{order['out_trade_no']}"]
-    if prior:
-        return                       # 不是首充
-    credit(user["id"], order["amount"], reason="promo",
-           idem_key=f"first:{order['id']}")
-```
-
-**先进返佣池、需手动提现**
-
-核心不实现"返佣池"这个概念 —— 但你可以用两条 ledger 自己表达：
-
-```python
-@on("order.paid")
-def to_pool(order, user, inviter, **_):
-    if inviter:
-        # 记一笔 0 金额的"待提现"凭证，金额存 meta
-        credit(inviter["id"], 0, reason="affiliate_pending",
-               idem_key=f"pending:{order['id']}",
-               meta={"pending_amount": order["amount"] * 0.2})
-```
-
-然后加一个提现接口，把 `affiliate_pending` 的 `meta.pending_amount` 汇总后 `credit(..., reason="affiliate_withdraw")`。核心不需要知道这套逻辑的存在。
-
-**用量异常告警**
-
-```python
-@on("usage.recorded")
-def alert(user, actual_cost, model, **_):
-    if actual_cost > 5:
-        print(f"[alert] {user['email']} 单次消费 ${actual_cost:.2f} on {model}")
-```
-
-**接自己的对账系统**
-
-```python
-@on("balance.changed")
-def sync_to_erp(user_id, delta, reason, balance_after, **_):
-    requests.post("https://erp.internal/ledger",
-                  json={"user": user_id, "delta": delta, "reason": reason},
-                  timeout=3)
-```
-
-外部调用建议设短超时 —— 插件跑在请求路径上，慢了会拖累响应。真要做重的事，插件里只入队，另起进程消费。
-
-## credit() 参数
-
-```python
-credit(user_id, amount, reason, idem_key, meta=None) -> (ledger_row, created)
-```
-
-- `amount`：正数入账，负数扣费
-- `reason`：任意字符串。约定值 `recharge` / `redeem` / `affiliate` / `admin` / `usage`，自定义的也会正常显示在流水里
-- `idem_key`：幂等键，唯一索引。**必填**
-- `created`：`False` 表示这个键已记账过，本次是空操作
-
-## 调试
-
-插件加载情况在启动日志里：
-
-```
-[bit-api] 插件已加载: alert_webhook
-```
-
-加载失败也会打出来（不会导致启动失败）：
-
-```
-[plugins] 加载 my_broken 失败: No module named 'foo'
-```
-
-处理器抛异常时会打完整 traceback，但主流程继续：
-
-```
-[hooks] handler rebate failed on order.paid:
-Traceback ...
-```
-
-单测里想隔离插件，用 `core.hooks.clear()` 清空注册表，再手动 `hooks.on(...)` 注册要测的那个。参考 `tests/test_orders.py` 的 `PluginTest`。
+充值比例为零时不发放，正数时按百分比建立可转入的返利批次。已建立批次的订单不会再自动发一笔旧版返利。余额码仅在显式启用旧兑换返利时参与，负值码不参与。固定奖励以绑定时的规则为准，消费分成采用结算时的规则。

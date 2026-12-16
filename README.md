@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">bit-api</h1>
 <p align="center"><strong>可自托管的 AI 模型网关与管理控制台</strong></p>
-<p align="center">Python 3.12 · FastAPI · SQLite · Vue · MIT</p>
+<p align="center">Rust · Axum · SQLite · Vue · MIT</p>
 <p align="center">
   <a href="#运行界面">运行界面</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -42,11 +42,13 @@ bit-api 把多个上游模型服务接到一个 API 地址。管理员维护渠�
 
 ### Docker 自动初始化
 
-镜像包含 Python、Node.js 24 和 Bun。Linux 上请确保容器用户 UID `10001` 对挂载目录 `./data` 有写权限，见[部署指南](docs/deploy.md)。
+镜像包含 Rust 服务和插件运行环境。Linux 首次部署时请先给容器用户 UID `10001` 授予挂载目录 `./data` 的写权限，见[部署指南](docs/deploy.md)。
 
 ```bash
 git clone https://github.com/kingenbomb/bitapi.git
 cd bitapi
+# Linux 新安装，在首次启动前设置数据目录属主
+sudo chown 10001:10001 ./data
 docker compose up -d --build --wait
 docker compose logs bit-api | grep 'admin password'
 ```
@@ -65,34 +67,15 @@ docker compose logs bit-api | grep 'admin password'
 
 ### 直接运行与网页向导
 
-打开[本机首页](http://127.0.0.1:8080/) 会自动进入 `/setup`。填写启动日志中的 `setup code` 和管理员邮箱。密码留空时，向导会生成并展示一次，保存后即可进入管理后台。
-
-<details>
-<summary>使用 Python 3.12 直接运行（Linux、macOS 或 Windows）</summary>
-
-`python main.py` 读取进程环境变量。需要自动创建管理员时，在启动前设置 `AUTO_SETUP=true`，可同时指定 `ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。
-
-
-**Linux / macOS**
+安装稳定版 Rust 和本机 C/C++ 编译器，在仓库根目录运行以下命令。
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/python -X utf8 -m pip install -r requirements.txt
-BITAPI_HOST=127.0.0.1 .venv/bin/python main.py
+cargo run --release --locked
 ```
 
-**Windows PowerShell**
+打开[初始化向导](http://127.0.0.1:8181/setup)，输入终端显示的 `setup code`，创建管理员后进入[控制台](http://127.0.0.1:8181/portal)。默认数据库为 `data/bitapi-rust.db`。如需自动建号，启动前在进程环境中设置 `AUTO_SETUP=true`。二进制不会自行读取 `.env`。
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -X utf8 -m pip install -r requirements.txt
-$env:BITAPI_HOST = '127.0.0.1'
-.\.venv\Scripts\python.exe main.py
-```
-
-基础网关和控制台无需前端构建。使用商城中的第三方 JS/TS 插件时，请按[插件运行环境](docs/deploy.md#喜鹊插件运行环境)准备 Node.js 24 和 Bun。
-
-</details>
+网关和控制台直接由 Rust 提供，前端无需构建。运行商城第三方插件时还需要 [Node.js 24 和 Bun](docs/deploy.md#喜鹊插件运行环境)。旧版自定义渠道和事件脚本不能直接加载。已有实例请先阅读[升级与恢复](docs/deploy.md#升级与恢复)。
 
 ### 邮件与用户注册
 
@@ -113,7 +96,7 @@ $env:BITAPI_HOST = '127.0.0.1'
 
 在「API 密钥」复制站点端点并创建用户密钥。OpenAI 兼容客户端的 Base URL 通常以 `/v1` 结尾，Anthropic 客户端填写站点根地址。若端点已含 `/v1`，请避免重复拼接。
 
-以下 Bash 示例用 `BITAPI_BASE_URL` 保存**站点根地址**。先列出当前密钥可访问的模型，再选择一个支持对话的 `id`。
+下文以 Docker 的 8080 端口为例。直接运行时改用 8181。以下 Bash 示例用 `BITAPI_BASE_URL` 保存**站点根地址**。先列出当前密钥可访问的模型，再选择一个支持对话的 `id`。
 
 ```bash
 export BITAPI_BASE_URL='http://127.0.0.1:8080'
@@ -183,8 +166,8 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
 
 ## 生产部署
 
-- **进程与反代**　保持单实例、单 worker。限流、调度和缓存使用进程内状态。公网使用 HTTPS，反代关闭 SSE 缓冲并保留 `X-Request-Id`。只有受信任反代能访问源站时，才开启 `BITAPI_TRUST_PROXY_HEADERS`。
-- **存储与恢复**　Compose 将 `./data` 挂载到 `/data`。升级前备份 SQLite、同级 `<数据库文件名>.secrets.json` 和 `<数据库文件名>.magpie/`、环境配置及自定义插件。启动可能迁移数据库，请先验证备份可恢复。
+- **进程与反代**　每份数据库只运行一个服务进程。限流、调度和缓存使用进程内状态。公网使用 HTTPS，反代关闭 SSE 缓冲并保留 `X-Request-Id`。只有受信任反代能访问源站时，才开启 `BITAPI_TRUST_PROXY_HEADERS`。
+- **存储与恢复**　Compose 将 `./data` 挂载到 `/data`。升级前备份 SQLite、同级 `.secrets.json`、`.privacy.sqlite3`、`.magpie/`、环境配置及自定义插件。请在隔离副本上核对表结构和历史账单。
 - **访问范围**　`/health` 公开。`GET /api/setup/status` 公开返回是否待初始化。`POST /api/setup` 仅在待初始化时接受当前启动的安装码。官网、模型目录和价格按站点开关展示。内部 `BITAPI_API_KEY` 跳过用户计费和限流，请只给应用发放用户密钥。
 - **站点配置**　部分后台设置会覆盖环境默认值。上线前核对注册、默认分组、发信和支付开关，生产环境禁用 `mock` 支付。
 
@@ -202,33 +185,20 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
 
 ## 开发与测试
 
-在独立的 Python 3.12 虚拟环境中安装开发依赖。完整测试需要 Node.js 24。使用临时数据库和模拟上游、支付服务。
+使用稳定版 Rust、Node.js 24 和 Bun。以下命令与 [CI](.github/workflows/assurance.yml) 一致，测试使用临时数据库、模拟支付、邮件和模型服务。
 
 ```bash
-python -X utf8 -m pip install -r requirements-dev.txt
-python -m pytest tests/test_first_run.py tests/test_registration.py tests/test_preflight.py -q
-python -m pytest tests/ -q
-python scripts/check_dead_code.py
-python -m pytest tests/e2e -q
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+node --test tests/*.cjs
 ```
 
-端到端测试单独使用 `127.0.0.1:8123`。需要评估网关开销时，可运行 `python -m scripts.benchmark_gateway --concurrency 32 --requests 128 --rounds 3`。脚本使用模拟渠道，结果仅反映该测试环境。
-
-<details>
-<summary>架构图与代码入口</summary>
-
-![网关、控制台、上游与 SQLite 的连接关系](docs/images/system-map.svg)
-
-![从用户密钥鉴权到用量记录和余额结算](docs/images/request-flow.svg)
-
-- [网关入口](server.py) 负责协议处理和流式响应。[路由调度](core/routing.py) 与[号池](core/pool.py) 负责选择渠道和账号。
-- [计量](core/metering.py) 与[计费](core/billing.py) 记录用量、价格快照和密钥额度。余额变更统一经过 [credit](core/credit.py)，事务提交后发布事件。
-- 控制台路由共用 [portal_shared.py](routers/portal_shared.py) 中的 `router`，按请求读取当前数据库。页面入口见 [portal-app.js](portal-app.js)，管理菜单见 [portal-shared.js](static/portal-shared.js)。
-
-</details>
+[HTTP 服务](src/lib.rs) · [模型转发](src/gateway.rs) · [钱包](src/wallet.rs) · [支付](src/payment.rs) · [插件](src/market.rs) · [集成测试](tests/rust_gateway.rs) · [端到端验证](tests/server_e2e.cjs) · [检查清单](gates.txt)
 
 ## 文档导航
 
-[渠道接入](docs/adapters.md) · [模型定价](docs/pricing.md) · [支付与订阅](docs/payments.md) · [插件开发](docs/plugins.md) · [部署](docs/deploy.md) · [运维](docs/operations.md) · [历史事件](docs/incidents/README.md)
+[渠道接入](docs/adapters.md) · [模型定价](docs/pricing.md) · [支付与订阅](docs/payments.md) · [插件开发](docs/plugins.md) · [部署](docs/deploy.md) · [运维](docs/operations.md) · [历史事件](docs/incidents/)
 
 项目使用 [MIT 许可证](LICENSE)。请使用已获授权的上游服务和凭据。提交问题时，请移除日志中的密钥、Cookie、授权回调和个人信息。

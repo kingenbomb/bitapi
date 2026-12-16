@@ -127,7 +127,7 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   const shared = fs.readFileSync(path.join(repo, "static/portal-shared.js"), "utf8");
   const apiSource = shared.slice(shared.indexOf("  function api("), shared.indexOf("  /* 查询串"));
   for (const phase of ["headers", "body"]) {
-    const timed = { BASE: "", AbortController, setTimeout, clearTimeout, token: () => "cookie", authHeaders: () => ({}), clearToken() {}, location: {} };
+    const timed = { BASE: "", Blob, AbortController, setTimeout, clearTimeout, token: () => "cookie", authHeaders: () => ({}), clearToken() {}, location: {} };
     timed.fetch = (_, options) => phase === "headers"
       ? new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(new Error("aborted"))))
       : Promise.resolve({ ok: true, status: 200, json: () => new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(new Error("aborted body")))) });

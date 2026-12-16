@@ -1,0 +1,191 @@
+//! Optional single-worker LiteLLM fallback. Replace the in-memory snapshot
+//! only after a complete catalog has parsed and the cache has been persisted.
+use super::*;
+use crate::{App, gateway, opt};
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::RwLock,
+    time::Duration,
+};
+const URL: &str =
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+const LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct Feed {
+    entries: HashMap<String, Value>,
+    source: &'static str,
+    at: i64,
+}
+static TABLE: LazyLock<RwLock<Feed>> = LazyLock::new(Default::default);
+pub(super) fn lookup(name: &str) -> Value {
+    TABLE
+        .read()
+        .ok()
+        .and_then(|t| t.entries.get(name).cloned())
+        .unwrap_or(Value::Null)
+}
+pub(super) fn status(n: usize) -> Value {
+    let t = TABLE.read().unwrap_or_else(|e| e.into_inner());
+    json!({"source":if t.entries.is_empty(){"builtin".to_owned()}else{format!("builtin+{}",t.source)},
+        "entries":n+t.entries.len(),"builtin_entries":n,"litellm_entries":t.entries.len(),"loaded_at":(t.at>0).then_some(t.at)})
+}
+
+fn price(name: &str, row: &Value) -> Option<Value> {
+    if name == "sample_spec"
+        || !row.is_object()
+        || (row["input_cost_per_token"].is_null() && row["output_cost_per_token"].is_null())
+    {
+        return None;
+    }
+    let number = |key: &str| {
+        let v = &row[key];
+        if v.is_null() {
+            return Some(0.);
+        }
+        v.as_f64()
+            .or_else(|| text(v).parse().ok())
+            .filter(|n| n.is_finite() && *n >= 0.)
+    };
+    let mut rule = json!({"model_pattern":name,"billing_mode":"token","source":"litellm","per_request_price":0.0,
+        "long_threshold":int(&row["long_context_input_token_threshold"]).max(0),"price_rules":{}});
+    for (column, raw) in [
+        ("input_price", "input_cost_per_token"),
+        ("output_price", "output_cost_per_token"),
+        ("cache_read_price", "cache_read_input_token_cost"),
+        ("cache_write_price", "cache_creation_input_token_cost"),
+    ] {
+        let amount = number(raw)? * 1_000_000.;
+        if !amount.is_finite() {
+            return None;
+        }
+        rule[column] = json!(amount);
+        let direction = column.trim_end_matches("_price");
+        let multiplier = number(&format!("long_context_{direction}_cost_multiplier"))?;
+        let extended = amount * multiplier;
+        if !extended.is_finite() {
+            return None;
+        }
+        rule[format!("long_{column}")] =
+            json!((multiplier > 0. && !row[raw].is_null()).then_some(extended));
+    }
+    Some(rule)
+}
+fn parse(raw: &[u8], source: &'static str) -> anyhow::Result<Feed> {
+    anyhow::ensure!(raw.len() <= LIMIT);
+    let entries: HashMap<_, _> = serde_json::from_slice::<HashMap<String, Value>>(raw)?
+        .into_iter()
+        .filter_map(|(name, v)| price(&name, &v).map(|p| (name, p)))
+        .collect();
+    anyhow::ensure!(!entries.is_empty());
+    Ok(Feed {
+        entries,
+        at: now(),
+        source,
+    })
+}
+fn install(t: Feed) {
+    let previous = std::mem::replace(&mut *TABLE.write().unwrap_or_else(|e| e.into_inner()), t);
+    drop(previous)
+}
+fn save(path: &Path, raw: &[u8]) -> anyhow::Result<()> {
+    let t = parse(raw, "remote")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(raw)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    install(t);
+    Ok(())
+}
+async fn fetch(app: &App, url: &str, path: PathBuf) -> anyhow::Result<()> {
+    let u = url::Url::parse(url)?;
+    anyhow::ensure!(
+        u.scheme() == "https"
+            || u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "[::1]"))
+    );
+    let res = app
+        .client
+        .get(u)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?
+        .error_for_status()?;
+    let bytes = gateway::read_response(res)
+        .await
+        .map_err(|_| anyhow::anyhow!("catalog read failed"))?;
+    tokio::task::spawn_blocking(move || save(&path, &bytes)).await?
+}
+impl App {
+    pub async fn pricing_worker(self) {
+        let path = PathBuf::from(opt(
+            "PRICING_PATH",
+            &self
+                .cfg
+                .path
+                .with_file_name("litellm_pricing.json")
+                .to_string_lossy(),
+        ));
+        let url = opt("PRICING_URL", URL);
+        let seconds = opt("PRICING_REFRESH", "86400")
+            .parse::<u64>()
+            .unwrap_or(86400);
+        let file = path.clone();
+        let local = tokio::task::spawn_blocking(move || {
+            if std::fs::metadata(&file).ok()?.len() > LIMIT as u64 {
+                return None;
+            }
+            let t = parse(&std::fs::read(file).ok()?, "file").ok()?;
+            install(t);
+            Some(())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if url.is_empty() {
+            return;
+        }
+        let mut wait = local;
+        loop {
+            if wait {
+                if seconds == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+            }
+            if fetch(&self, &url, path.clone()).await.is_err() {
+                eprintln!("Pricing refresh failed, keeping previous catalog");
+            }
+            wait = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fallback_is_per_million_and_uses_long_context_threshold() {
+        let input = json!({"image":{"per_image":2},"bad":{"input_cost_per_token":-1},"sample_spec":{"input_cost_per_token":1},
+        "fixture":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002,"cache_read_input_token_cost":0.0000005,"long_context_input_token_threshold":100,"long_context_input_cost_multiplier":3}});
+        let t = parse(input.to_string().as_bytes(), "file").unwrap();
+        assert_eq!(t.entries.len(), 1);
+        let rule = &t.entries["fixture"];
+        assert_eq!(rule["input_price"], 1.0);
+        assert_eq!(rule["long_input_price"], 3.0);
+        assert_eq!(rule["cache_read_price"], 0.5);
+        assert!(rule["long_output_price"].is_null());
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("catalog.json");
+        std::fs::write(&path, b"previous").unwrap();
+        assert!(save(&path, b"{}").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    }
+}

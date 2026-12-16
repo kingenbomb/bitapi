@@ -1,0 +1,307 @@
+//! Streamable HTTP MCP. Credentials, sticky sessions and wallet summaries are local to this process.
+use crate::*;
+use futures_util::StreamExt;
+use rusqlite::params;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub struct Pool {
+    loaded: bool,
+    keys: Vec<String>,
+    index: usize,
+    sessions: HashMap<(i64, String), String>,
+    cool: HashMap<String, i64>,
+    wallets: HashMap<String, (f64, i64)>,
+    metered: u64,
+    scanning: bool,
+    done: usize,
+    total: usize,
+}
+fn upstream() -> String {
+    opt("MCP_UPSTREAM", "https://agent.tinyfish.ai/mcp")
+}
+fn open() -> bool {
+    matches!(
+        opt("MCP_OPEN", "").to_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
+}
+fn rpm() -> i64 {
+    opt("MCP_RPM", "60").parse().unwrap_or(60)
+}
+fn read(root: &std::path::Path) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
+    for pattern in opt("MCP_KEY_GLOB", "data/tf_*.txt")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Ok(paths) = glob::glob(&root.join(pattern).to_string_lossy()) else {
+            continue;
+        };
+        for path in paths.flatten() {
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(file) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            for key in file.lines().flat_map(|s| s.split('\t')).map(str::trim) {
+                if key.starts_with("sk-tinyfish-") && seen.insert(key.to_owned()) {
+                    keys.push(key.to_string())
+                }
+            }
+        }
+    }
+    keys
+}
+impl Pool {
+    fn replace(&mut self, keys: Vec<String>) {
+        self.sessions.retain(|_, k| keys.contains(k));
+        self.cool.retain(|k, _| keys.contains(k));
+        self.wallets.retain(|k, _| keys.contains(k));
+        self.keys = keys;
+        self.index = 0;
+        self.loaded = true;
+    }
+    fn next(&mut self, sticky: &(i64, String), tried: &HashSet<String>) -> Result<String> {
+        self.cool.retain(|_, t| *t > now());
+        if let Some(key) = self.sessions.get(sticky)
+            && !self.cool.contains_key(key)
+            && !tried.contains(key)
+        {
+            return Ok(key.clone());
+        }
+        for _ in 0..self.keys.len() {
+            let key = &self.keys[self.index % self.keys.len()];
+            self.index += 1;
+            if !tried.contains(key) && !self.cool.contains_key(key) {
+                return Ok(key.clone());
+            }
+        }
+        Err(Error::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "没有可用的 MCP 渠道".into(),
+        ))
+    }
+    pub(crate) fn snapshot(&self, full: bool) -> Value {
+        let cooling = self.cool.values().filter(|t| **t > now()).count();
+        let scan = json!({"running":self.scanning,"done":self.done,"total":self.total});
+        if !full {
+            return json!({"keys":self.keys.len(),"cooling":cooling,"sessions":self.sessions.len(),"metered":self.metered,"rpm":rpm(),"wallet_known":self.wallets.len(),"scan":scan,"upstream":upstream(),"open":open()});
+        }
+        let keys=self.keys.iter().map(|k|{
+       let until=self.cool.get(k).filter(|t|**t>now()).copied().unwrap_or(0);
+       let w=self.wallets.get(k);
+       json!({"id":format!("tf-{}",&hex::encode(Sha256::digest(k))[..12]),"status":if until>0{"cooldown"}else{"active"},"cooldown_until":until,"balance":w.map(|x|x.0),"wallet_at":w.map(|x|x.1)})
+    }).collect::<Vec<_>>();
+        json!({"total":keys.len(),"cooling":cooling,"by_status":{"active":keys.len()-cooling,"cooldown":cooling},"keys":keys,"scan":scan,"wallet_known":self.wallets.len(),"wallet_total":wallet::total(self.wallets.values().map(|x|x.0))})
+    }
+}
+async fn scan_one(app: &App, key: &str) -> Option<f64> {
+    let post = |v: Value| {
+        app.client
+            .post(upstream())
+            .bearer_auth(key)
+            .header("accept", "application/json, text/event-stream")
+            .timeout(Duration::from_secs(30))
+            .json(&v)
+    };
+    let res=post(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"scan","version":"1"}}})).send().await.ok()?.error_for_status().ok()?;
+    let mut req = post(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_wallet","arguments":{}}}),
+    );
+    if let Some(s) = res.headers().get("mcp-session-id") {
+        req = req.header("mcp-session-id", s)
+    }
+    let res = req.send().await.ok()?.error_for_status().ok()?;
+    let bytes = gateway::read_response(res).await.ok()?;
+    let raw = std::str::from_utf8(&bytes).ok()?;
+    let msg: Value = serde_json::from_str(
+        raw.lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("data:"))
+            .unwrap_or(raw),
+    )
+    .ok()?;
+    let content: Value =
+        serde_json::from_str(msg["result"]["content"][0]["text"].as_str()?).ok()?;
+    let v = &content["available_balance"];
+    v.as_f64()
+        .or_else(|| text(v).parse().ok())
+        .filter(|x| x.is_finite())
+}
+fn scan(app: App) -> Result<Value> {
+    let mut pool = app.mcp.lock().map_err(|_| Error::internal())?;
+    let started = !pool.scanning;
+    if started {
+        let keys = pool.keys.clone();
+        pool.scanning = true;
+        pool.done = 0;
+        pool.total = keys.len();
+        let a = app.clone();
+        tokio::spawn(async move {
+            futures_util::stream::iter(keys)
+                .for_each_concurrent(8, |key| {
+                    let app = a.clone();
+                    async move {
+                        if let Some(value) = scan_one(&app, &key).await
+                            && let Ok(mut p) = app.mcp.lock()
+                            && p.keys.contains(&key)
+                        {
+                            p.wallets.insert(key, (value, now()));
+                            p.done += 1;
+                        }
+                    }
+                })
+                .await;
+            if let Ok(mut p) = a.mcp.lock() {
+                p.scanning = false
+            }
+        });
+    }
+    Ok(json!({"ok":true,"started":started,"done":pool.done,"total":pool.total}))
+}
+pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Response> {
+    let lock = || app.mcp.lock().map_err(|_| Error::internal());
+    let path = cx.path.as_str();
+    if app.pending()
+        || !matches!(cx.method.as_str(), "GET" | "POST" | "DELETE")
+        || path.matches('/').count() > 2
+    {
+        return Err(Error::missing());
+    }
+    let admin = matches!(
+        path,
+        "/admin/mcp/keys" | "/mcp/reload" | "/mcp/status" | "/mcp/scan"
+    );
+    if admin
+        && !auth::equal(cx.bearer(), &app.cfg.admin_key)
+        && !auth::equal(cx.bearer(), &app.cfg.api_key)
+    {
+        return Err(Error::unauthorized());
+    }
+    if !lock()?.loaded || path == "/mcp/reload" && cx.method == "POST" {
+        let root = app.cfg.assets.clone();
+        let keys = tokio::task::spawn_blocking(move || read(&root))
+            .await
+            .map_err(|_| Error::internal())?;
+        lock()?.replace(keys);
+    }
+    if admin {
+        let value = match (cx.method.as_str(), path) {
+            ("GET", "/admin/mcp/keys" | "/mcp/status") => {
+                lock()?.snapshot(path.starts_with("/admin"))
+            }
+            ("POST", "/mcp/reload") => json!({"ok":true,"keys":lock()?.keys.len()}),
+            ("POST", "/mcp/scan") => scan(app.clone())?,
+            _ => return Err(Error::missing()),
+        };
+        return Ok(Json(value).into_response());
+    }
+    if cx.bearer().is_empty() && !cx.query("key").is_empty() {
+        let h = format!("Bearer {}", cx.query("key"))
+            .parse()
+            .map_err(|_| Error::unauthorized())?;
+        cx.headers.insert(header::AUTHORIZATION, h);
+    }
+    let (uid, kid) = if open() {
+        (0, 0)
+    } else {
+        let (a, call) = (app.clone(), cx.clone());
+        app.db
+            .run(move |c| {
+                let identity = wallet::Identity::load(c, &call, &a)?;
+                if !identity.team.is_null() {
+                    return Err(Error::forbidden("团队密钥仅授权模型调用"));
+                }
+                Ok((identity.uid, identity.kid))
+            })
+            .await?
+    };
+    if uid != 0 {
+        gateway::throttle(app, format!("mcp:{uid}"), rpm())?
+    }
+    let sticky = (kid, cx.header("mcp-session-id").to_owned());
+    let mut tried = HashSet::new();
+    let mut forwarded = HeaderMap::new();
+    for k in [
+        "content-type",
+        "accept",
+        "mcp-session-id",
+        "mcp-protocol-version",
+        "user-agent",
+    ] {
+        if let Some(h) = cx.headers.get(k) {
+            forwarded.insert(k, h.clone());
+        }
+    }
+    let mut metered = false;
+    if uid != 0
+        && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+        && v["method"] == "tools/call"
+    {
+        let name = v["params"]["name"]
+            .as_str()
+            .unwrap_or("mcp")
+            .chars()
+            .take(200)
+            .collect::<String>();
+        app.db.run(move|c|{c.execute("INSERT INTO usage_logs(user_id,api_key_id,channel,model,billing_mode,token_source,created_at) VALUES(?,?,'mcp',?,'free','estimate',?)",params![uid,kid,name,now()])?;Ok(())}).await?;
+        metered = true;
+    }
+    if metered {
+        lock()?.metered += 1
+    }
+    for _ in 0..4 {
+        let key = lock()?.next(&sticky, &tried)?;
+        tried.insert(key.clone());
+        let res = app
+            .client
+            .request(
+                cx.method.parse().map_err(|_| Error::bad("请求方法无效"))?,
+                upstream(),
+            )
+            .headers(forwarded.clone())
+            .bearer_auth(&key)
+            .body(raw.clone())
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await;
+        let Ok(res) = res else {
+            lock()?.cool.insert(key, now() + 60);
+            continue;
+        };
+        let status = res.status();
+        if matches!(status.as_u16(), 401..=403) {
+            lock()?.cool.insert(key, now() + 600);
+            continue;
+        }
+        if let Some(id) = res
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+        {
+            lock()?.sessions.insert((kid, id.to_owned()), key);
+        }
+        if cx.method == "DELETE" {
+            lock()?.sessions.remove(&sticky);
+        }
+        let mut headers = HeaderMap::new();
+        for k in ["content-type", "mcp-session-id", "cache-control"] {
+            if let Some(h) = res.headers().get(k) {
+                headers.insert(k, h.clone());
+            }
+        }
+        return Ok((
+            status,
+            headers,
+            axum::body::Body::from_stream(res.bytes_stream()),
+        )
+            .into_response());
+    }
+    Err(Error::upstream("MCP 上游不可用"))
+}

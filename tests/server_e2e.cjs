@@ -1,0 +1,273 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+
+const repo = path.resolve(__dirname, '..');
+const binary = process.env.BITAPI_TEST_BIN
+  ? path.resolve(process.env.BITAPI_TEST_BIN)
+  : path.join(repo, 'target', 'debug', process.platform === 'win32' ? 'bit-api.exe' : 'bit-api');
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'bitapi-e2e-'));
+  const cleanup = [];
+  t.after(async () => {
+    for (const close of cleanup.reverse()) await close();
+    assert.equal(fs.realpathSync(dir), dir);
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  async function listen(server) {
+    const clients = new Set();
+    server.on('connection', socket => {
+      clients.add(socket);
+      socket.once('close', () => clients.delete(socket));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    cleanup.push(async () => {
+      const done = once(server, 'close');
+      server.close();
+      for (const socket of clients) socket.destroy();
+      await done;
+    });
+    return server.address().port;
+  }
+
+  async function start(options = {}) {
+    // Do not inherit credentials, database paths, external proxies or any runtime on PATH.
+    const env = {
+      TEMP: dir, TMP: dir, TMPDIR: dir, HOME: dir, PATH: dir,
+      BITAPI_HOST: '127.0.0.1', BITAPI_PORT: '0', BITAPI_DB: path.join(dir, 'fixture.db'),
+      BITAPI_PRICING_URL: '', BITAPI_PRICING_PATH: path.join(dir, 'prices.json'),
+      BITAPI_MCP_KEY_GLOB: path.join(dir, '*.none'),
+      BITAPI_MAX_REQUEST_BYTES: '32768', AUTO_SETUP: 'false', ...options,
+    };
+    for (const key of ['SYSTEMROOT', 'WINDIR']) if (process.env[key]) env[key] = process.env[key];
+    const child = spawn(binary, [], { cwd: repo, env, windowsHide: true, stdio: ['ignore','pipe','pipe'] });
+    let exited = false;
+    const done = new Promise(resolve => child.once('close', code => { exited = true; resolve(code); }));
+    async function stop() {
+      if (!exited) child.kill('SIGTERM');
+      await done;
+    }
+    cleanup.push(stop);
+    let log = '', errors = '';
+    child.stderr.on('data', b => { errors += b; });
+    const root = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Server start timeout ' + errors)), 30000);
+      child.once('error', reject);
+      done.then(code => { clearTimeout(timer); reject(new Error('Server exited ' + code + ' ' + errors)); });
+      child.stdout.on('data', b => {
+        log += b;
+        const match = log.match(/listening on (127\.0\.0\.1:\d+)/);
+        if (match) { clearTimeout(timer); resolve('http://' + match[1]); }
+      });
+    });
+
+    async function api(route, body, token, expected = 200, method = body ? 'POST' : 'GET', headers = {}) {
+      const url = new URL(route, root);
+      assert.equal(url.origin, root);
+      const res = await fetch(url, {
+        method, redirect: 'manual', signal: AbortSignal.timeout(15000),
+        headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}),
+          ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body && JSON.stringify(body),
+      });
+      const reply = res.headers.get('content-type')?.includes('application/json') ? await res.json() : await res.text();
+      assert.equal(res.status, expected, method + ' ' + url.pathname + ' ' + res.status + ' ' +
+        (typeof reply?.detail === 'string' ? reply.detail : ''));
+      return reply;
+    }
+    return { root, log, api, stop };
+  }
+  return { start, listen };
+}
+
+test('setup wizard is single-use and a restart preserves the existing administrator', async t => {
+  const { start } = fixture(t);
+  const site = await start();
+  assert.equal((await site.api('/api/setup/status')).needs_setup, true);
+  await site.api('/portal', null, null, 303);
+  assert.match(await site.api('/setup'), /portal-app\.js/);
+  const account = { email: 'wizard@example.org', password: 'wizard-password' };
+  const code = site.log.match(/setup code: (\S+)/)[1];
+  await site.api('/api/setup', { ...account, setup_code: 'invalid' }, null, 403);
+  await site.api('/api/setup', { ...account, setup_code: code });
+  await site.api('/api/setup', { ...account, setup_code: code }, null, 409);
+  await site.stop();
+  const next = await start({ AUTO_SETUP: 'true', ADMIN_EMAIL: account.email, ADMIN_PASSWORD: 'another-password' });
+  assert.doesNotMatch(next.log, /admin password|setup code/);
+  assert.equal((await next.api('/api/setup/status')).needs_setup, false);
+  assert.equal((await next.api('/api/login', account)).role, 'admin');
+  await next.api('/api/login', { ...account, password: 'another-password' }, null, 401);
+});
+
+function mailbox(messages) {
+  return net.createServer(socket => {
+    socket.setEncoding('utf8');
+    socket.write('220 localhost ESMTP\r\n');
+    let pending = '', data = false, mail = '';
+    socket.on('data', chunk => {
+      pending += chunk;
+      while (pending.includes('\r\n')) {
+        const i = pending.indexOf('\r\n');
+        const line = pending.slice(0, i);
+        pending = pending.slice(i + 2);
+        if (data && line !== '.') { mail += line + '\n'; continue; }
+        if (data) { messages.push(mail); data = false; mail = ''; }
+        if (line === 'QUIT') { socket.end('221 Bye\r\n'); return; }
+        if (line === 'DATA') data = true;
+        socket.write(data ? '354 Continue\r\n' : '250 OK\r\n');
+      }
+    });
+  });
+}
+
+test('first boot, registration, recharge replay, redemption, quotas, request deduplication and ledger', async t => {
+  const { start, listen } = fixture(t);
+  const messages = [];
+  const smtpPort = await listen(mailbox(messages));
+  const requests = [];
+  const upstream = await listen(http.createServer((req, res) => {
+    requests.push([req.url, req.headers.authorization]);
+    req.resume();
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ id: 'local-test', object: 'chat.completion', model: 'local',
+      choices: [{ index: 0, message: {role: 'assistant', content: 'ok'}, finish_reason: 'stop' }],
+      usage: {prompt_tokens: 10, completion_tokens: 5, total_tokens: 15} }));
+  }));
+  const { root, log, api } = await start({
+    AUTO_SETUP: 'true', ADMIN_EMAIL: 'admin@example.org',
+    BITAPI_PAYMENT_PROVIDERS: 'mock', BITAPI_PLUGINS: 'affiliate_percent',
+  });
+  assert.equal((await api('/health')).ok, true);
+  assert.equal((await api('/api/setup/status')).needs_setup, false);
+  await api('/api/login', { email: 'admin@example.org', password: 'x'.repeat(33000) }, null, 413);
+  const password = log.match(/admin password: (\S+)/)[1];
+  const { token: admin } = await api('/api/login', {email: 'admin@example.org', password});
+  const me = await api('/api/me', null, admin);
+  assert.equal(me.role, 'admin');
+  assert.ok(me.aff_code);
+  assert.equal(messages.length, 0);
+
+  await api('/api/admin/settings', {
+    mail_enabled: true, smtp_host: '127.0.0.1', smtp_port: smtpPort, smtp_from: 'noreply@example.org',
+    smtp_security: 'none', smtp_user: '', smtp_pass: '', email_domains: ['example.org'],
+    signup_bonus: 0, require_invite: false, site_url: root,
+  }, admin, 200, 'PATCH');
+  const prefs = (await api('/api/admin/site/mail', null, admin)).current;
+  prefs.subjects.verify = 'verification {code}';
+  prefs.bodies.verify = 'Code {code} for {minutes} minutes';
+  await api('/api/admin/site/mail', prefs, admin, 200, 'PUT');
+  const site = (await api('/api/admin/site', null, admin)).current;
+  site.features.recharge = true;
+  await api('/api/admin/site', site, admin, 200, 'PUT');
+  const email = 'buyer@example.org';
+  await api('/api/register/code', { email });
+  const verification = messages.join('\n').match(/Subject: verification (\d+)/i);
+  assert.ok(verification, 'the confirmation code was delivered to the mock server');
+  const { token: buyer, user_id: id } = await api('/api/register', {
+    email, verification_code: verification[1], password: 'buyer-password', invite_code: me.aff_code,
+  });
+  assert.ok(id > me.id);
+  const group = await api('/api/admin/groups', {name: 'paid', billing_policy: 'balance', rate_multiplier: 1,
+    supported_models: ['*'], concurrency_limit: 0}, admin);
+  const user = '/api/admin/users/' + id;
+  await api(user, {group_id: group.id}, admin, 200, 'PATCH');
+  await api(user + '/balance', {amount: 5}, buyer, 403);
+  const balance = async () => (await api('/api/billing', null, buyer)).balance;
+  const ledger = async () => (await api('/api/ledger', null, buyer)).entries;
+  const rewards = async () => (await api('/api/admin/ledger?user_id=' + me.id, null, admin))
+    .entries.filter(e => e.reason === 'affiliate').map(e => e.amount).sort();
+  assert.equal(await balance(), 0);
+
+  const order = await api('/api/orders', {amount: 20, provider: 'mock'}, buyer);
+  assert.equal(order.order.status, 'pending');
+  const pay = new URL(order.payment.pay_url);
+  assert.equal(pay.origin, root);
+  assert.equal(pay.pathname, '/pay/notify/mock');
+  for (const [field, value] of [['amount', '19.99'], ['pid', 'wrong'], ['payer', String(me.id)]]) {
+    const changed = new URL(pay);
+    changed.searchParams.set(field, value);
+    await api(changed, null, null, 400);
+  }
+  assert.equal(await balance(), 0);
+  assert.deepEqual(await rewards(), []);
+  assert.match(await api(pay), /success/);
+  assert.equal(await balance(), 20);
+  assert.equal((await ledger())[0].reason, 'recharge');
+  assert.equal((await api('/api/orders', null, buyer)).orders[0].status, 'completed');
+  assert.deepEqual(await rewards(), [4]);
+  await Promise.all(Array.from({length: 10}, () => api(pay)));
+  assert.equal(await balance(), 20);
+  assert.deepEqual(await rewards(), [4]);
+  const { codes } = await api('/api/admin/codes', {count: 2, value: 5}, admin);
+  assert.equal(codes.length, 2);
+  await api('/api/redeem', { code: codes[0] }, buyer);
+  await api('/api/redeem', { code: codes[0] }, buyer, 400);
+  assert.equal(await balance(), 25);
+  assert.deepEqual(await rewards(), [1, 4]);
+
+  await api('/api/admin/channels', {name: 'demo', type: 'openai', base_url: 'http://127.0.0.1:' + upstream + '/v1',
+    api_key: 'fixture-key', models: ['local']}, admin);
+  await api('/api/admin/pricing', {model_pattern: 'local', billing_mode: 'per_request', per_request_price: 1}, admin);
+  const key = async quota => (await api('/api/keys', { name: 'local-' + quota, quota, allowed_models: ['local'] }, buyer)).key;
+  const send = (credential, rid, status) => api('/v1/chat/completions',
+    {model: 'local', messages: [{role: 'user', content: 'hi'}], max_tokens: 20},
+    credential, status, 'POST', {'X-Request-ID': rid});
+  const restricted = await key(0.25);
+  const limited = (await send(restricted, 'limited', 402)).detail;
+  assert.equal(limited.code, 'KEY_QUOTA_EXHAUSTED');
+  assert.equal(limited.quota, 0.25);
+  assert.equal(limited.used, 0);
+  const credential = await key(0);
+  assert.match(credential, /^sk-/);
+  assert.equal((await send(credential, 'once', 200)).choices[0].message.content, 'ok');
+  await send(credential, 'once', 409);
+  assert.equal(await balance(), 24);
+  await api(user + '/balance', {amount: -25, notes: 'too much'}, admin, 400);
+  assert.equal((await api(user + '/balance', {amount: -24, notes: 'fixture'}, admin)).balance, 0);
+  const empty = (await send(credential, 'empty', 402)).detail;
+  assert.equal(empty.code, 'INSUFFICIENT_BALANCE');
+  assert.equal(empty.balance, 0);
+  assert.deepEqual(requests, [['/v1/chat/completions', 'Bearer fixture-key']]);
+  assert.deepEqual((await ledger()).map(e => e.reason).sort(), ['admin', 'recharge', 'redeem', 'usage']);
+
+  // A saved switch takes precedence over the deployment default on both payout paths.
+  const config = '/api/admin/checkout/referrals';
+  async function rate(percent) {
+    const { global_rule: rule, fixed } = await api(config, null, admin);
+    await api(config + '/defaults', {revision: rule.revision, trigger: 'registration',
+      rate: percent, fixed, previous_fixed: fixed}, admin, 200, 'PUT');
+  }
+  await rate(0);
+  await api('/api/redeem', { code: codes[1] }, buyer);
+  const off = await api('/api/orders', {amount: 10, provider: 'mock'}, buyer);
+  await api(off.payment.pay_url);
+  assert.deepEqual(await rewards(), [1, 4]);
+  assert.equal((await api('/api/referrals', null, admin)).available, 0);
+  await rate(15);
+  const managed = await api('/api/orders', {amount: 10, provider: 'mock'}, buyer);
+  await api(managed.payment.pay_url);
+  await api(managed.payment.pay_url);
+  assert.deepEqual(await rewards(), [1, 4]);
+  const fees = await api('/api/referrals', null, admin);
+  assert.equal(fees.available, 1.5);
+  assert.equal(fees.rebates.length, 1);
+  assert.equal(fees.rebates[0].amount, 1.5);
+  const transfer = '/api/referrals/' + fees.rebates[0].id + '/transfer';
+  const receipt = await api(transfer, {}, admin);
+  assert.ok(receipt.ledger_id > 0);
+  assert.equal((await api(transfer, {}, admin)).ledger_id, receipt.ledger_id);
+  assert.deepEqual(await rewards(), [1, 1.5, 4]);
+  assert.equal((await api('/api/referrals', null, admin)).available, 0);
+  assert.equal(await balance(), 25);
+});

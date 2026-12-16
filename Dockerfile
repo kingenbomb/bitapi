@@ -1,45 +1,25 @@
-# bit-api —— 单容器、单 worker、SQLite 落在 /data 卷里(库、备份、价目表都在那)。
-#
-#   docker build -t bit-api .
-#   docker run -d --name bit-api -p 127.0.0.1:8080:8080 -v bitapi-data:/data bit-api
-#
-# 首次启动自动生成实例密钥与管理员。可设置 AUTO_SETUP=false 改用网页向导。
-FROM node:24-bookworm-slim AS magpie-node
-FROM oven/bun:1.3.10 AS magpie-bun
-FROM python:3.12-slim
+FROM rust:bookworm AS builder
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src/ ./src/
+COPY data/pricing_seed.json ./data/
+RUN cargo build --release --locked
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    TIKTOKEN_CACHE_DIR=/app/.tiktoken \
-    BITAPI_HOST=0.0.0.0 \
-    BITAPI_PORT=8080 \
-    AUTO_SETUP=true \
-    BITAPI_DB=/data/bitapi.db \
-    BITAPI_PRICING_PATH=/data/litellm_pricing.json
-
-WORKDIR /app
-
-# 依赖单独一层:改代码不重装
-COPY requirements.txt .
-RUN pip install -r requirements.txt
-
-# 估算 token 用的编码表在构建时拉好:线上容器往往不出网,拉不到会退化成「字符数/4」粗估
-RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
-
-COPY --from=magpie-node /usr/local/bin/node /usr/local/bin/node
-COPY --from=magpie-bun /usr/local/bin/bun /usr/local/bin/bun
-RUN node --version && bun --version
-COPY . .
-
-# 不以 root 跑;/data 是唯一可写的地方
-RUN useradd --system --uid 10001 --home /app bitapi \
-    && mkdir -p /data && chown -R bitapi:bitapi /app /data
-USER bitapi
-VOLUME ["/data"]
+FROM oven/bun:1.3.10 AS bun
+FROM node:24-bookworm-slim
+WORKDIR /srv/bit-api
+RUN mkdir -p /data && chown 10001:10001 /data
+COPY --from=builder /build/target/release/bit-api /usr/local/bin/bit-api
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY core/magpie_*.mjs ./core/
+COPY home.html portal.html portal-app.js mcp.html ./
+COPY static/ ./static/
+ENV HOME=/tmp BITAPI_HOST=0.0.0.0 BITAPI_PORT=8080 AUTO_SETUP=true \
+    BITAPI_DB=/data/bitapi.db BITAPI_PRICING_PATH=/data/litellm_pricing.json \
+    BITAPI_SITE_URL=http://127.0.0.1:8080
 EXPOSE 8080
-
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4).status == 200 else 1)"
-
-CMD ["python", "main.py"]
+VOLUME ["/data"]
+USER 10001:10001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["node", "-e", "fetch('http://127.0.0.1:'+process.env.BITAPI_PORT+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+ENTRYPOINT ["/usr/local/bin/bit-api"]

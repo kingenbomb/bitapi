@@ -20,6 +20,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       TZ: Asia/Shanghai
+      BITAPI_HOST: 0.0.0.0
+      BITAPI_PORT: "8080"
       AUTO_SETUP: ${AUTO_SETUP:-true}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
@@ -28,6 +30,6 @@ services:
     volumes:
       # 库、备份(backups/)、价目表都在这一个目录里;备份它就是备份全部
       - ./data:/data
-    # 单 worker 是前提(限流、渠道开关、告警去重都是进程内状态),不要 scale
+    # SQLite、调度与进程内限流共用一个服务实例
     deploy:
       replicas: 1

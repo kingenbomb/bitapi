@@ -1,0 +1,4331 @@
+use axum::{
+    Json, Router,
+    body::Body,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use bit_api::{App, Config, db, router};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio::{net::TcpListener, sync::Notify};
+
+async fn spawn(router: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    format!("http://{addr}")
+}
+fn config(path: &Path) -> Config {
+    Config {
+        bind: "127.0.0.1:0".into(),
+        path: path.join("temp.db"),
+        assets: env!("CARGO_MANIFEST_DIR").into(),
+        auto_setup: true,
+        email: "admin@example.org".into(),
+        password: "only-test-pass".into(),
+        group: "test".into(),
+        jwt: String::new(),
+        admin_key: "sample-script-admin-only".into(),
+        api_key: String::new(),
+        secure: false,
+        ttl: 3600,
+    }
+}
+#[derive(Clone, Default)]
+struct Mock {
+    count: Arc<AtomicUsize>,
+    inside: Arc<Notify>,
+    go: Arc<Notify>,
+}
+impl Mock {
+    async fn respond(&self, h: HeaderMap, b: Value) -> Response {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(h["authorization"], "Bearer fake-upstream");
+        assert_eq!(b["model"], "upstream");
+        let prompt = b["messages"][0]["content"].as_str().unwrap();
+        if prompt == "wait" {
+            self.inside.notify_one();
+            self.go.notified().await;
+        }
+        if prompt == "fail" {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        let usage = json!({"prompt_tokens":250,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":100}});
+        if b["stream"] == true {
+            let mut parts=vec!["data: {\"model\":\"upstream\",\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n".to_string()];
+            if prompt != "cut" {
+                parts.push(format!(
+                    "data: {{\"choices\":[],\"usage\":{usage}}}\n\ndata: [DONE]\n\n"
+                ));
+            }
+            let stream = tokio_stream::iter(
+                parts
+                    .concat()
+                    .as_bytes()
+                    .chunks(2)
+                    .map(|b| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(b)))
+                    .collect::<Vec<_>>(),
+            );
+            return (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response();
+        }
+        Json(json!({"choices":[{"message":{"content":"ok","reasoning_content":"reason","tool_calls":[{"id":"abc","type":"function","function":{"name":"show","arguments":"{\"value\":3}"}}]},"finish_reason":"tool_calls"}],"usage":usage,"model":"upstream"})).into_response()
+    }
+}
+struct TestSite {
+    root: String,
+    app: App,
+    admin: String,
+    key: String,
+    client: Client,
+    mock: Mock,
+    _dir: tempfile::TempDir,
+}
+async fn value(r: reqwest::Response) -> Value {
+    let status = r.status();
+    let v: Value = r.json().await.unwrap();
+    assert!(status.is_success(), "{status}: {v}");
+    v
+}
+impl TestSite {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open(config(dir.path())).unwrap();
+        let mock = Mock::default();
+        let m = mock.clone();
+        let upstream = spawn(
+            Router::new()
+                .route("/v1/responses/compact",post(|Json(b):Json<Value>|async move{
+                    assert_eq!(b["model"],"upstream");
+                    Json(json!({"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"sample"}],"usage":{"input_tokens":1,"output_tokens":1}}))
+                }))
+                .route(
+                    "/v1/models",
+                    axum::routing::get(|headers: HeaderMap| async move {
+                        assert_eq!(headers["authorization"], "Bearer fake-upstream");
+                        Json(json!({"data":[{"id":"upstream"},{"id":"hidden"}]}))
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(move |h, Json(b): Json<Value>| async move { m.respond(h, b).await }),
+                ),
+        )
+        .await;
+        let root = spawn(router(app.clone())).await;
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let session = value(
+            client
+                .post(format!("{root}/api/login"))
+                .json(&json!({"email":"admin@example.org","password":"only-test-pass"}))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let admin = session["token"].as_str().unwrap().to_owned();
+        let mut s = Self {
+            root,
+            app,
+            admin,
+            key: String::new(),
+            client,
+            mock,
+            _dir: dir,
+        };
+        let channel = json!({"name":"demo","type":"openai","base_url":format!("{upstream}/v1"),"api_key":"fake-upstream","models":["local"],"model_map":{"local":"upstream"}});
+        s.post("admin/channels", channel).await;
+        let rule = json!({"model_pattern":"local","billing_mode":"token","input_price":1000,"output_price":2000,"cache_read_price":500});
+        let preview = s
+            .post(
+                "admin/pricing/preview",
+                json!({"rule":rule,"in_tok":150,"out_tok":50,"cache_read":100}),
+            )
+            .await;
+        assert!((preview["impacts"][0]["after"]["amount"].as_f64().unwrap() - 0.30).abs() < 1e-9);
+        s.post("admin/pricing", rule).await;
+        let key=s.post("keys",json!({"name":"demo-user","allowed_models":["local"],"allowed_ips":["127.0.0.1/32"]})).await;
+        s.key = key["key"].as_str().unwrap().to_owned();
+        s.app.db.run(|c|{
+            db::write(c,|tx|{
+                tx.execute("UPDATE groups SET billing_policy='balance'",[])?;
+                tx.execute("INSERT INTO credit_ledger(user_id,amount,reason,idem_key,balance_after,created_at) VALUES(1,1.0,'recharge','fixture',1.0,?)",[bit_api::now()])?;
+                tx.execute("UPDATE users SET balance=(SELECT sum(amount) FROM credit_ledger WHERE user_id=1) WHERE id=1",[])?;
+                Ok(())
+            })
+        }).await.unwrap();
+        s
+    }
+    async fn post(&self, path: &str, b: Value) -> Value {
+        value(
+            self.client
+                .post(format!("{}/api/{path}", self.root))
+                .bearer_auth(&self.admin)
+                .json(&b)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+    async fn get(&self, path: &str) -> Value {
+        value(
+            self.client
+                .get(format!("{}/api/{path}", self.root))
+                .bearer_auth(&self.admin)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+    fn call(&self, rid: &str, msg: &str, stream: bool, max: i64) -> reqwest::RequestBuilder {
+        self.client.post(format!("{}/v1/chat/completions",self.root)).header("X-Request-ID",rid).bearer_auth(&self.key)
+            .json(&json!({"model":"local","messages":[{"role":"user","content":msg}],"max_tokens":max,"stream":stream}))
+    }
+}
+fn close(v: &Value, n: f64) {
+    assert!((v.as_f64().unwrap() - n).abs() < 1e-10, "{v} versus {n}")
+}
+#[tokio::test]
+async fn webhook_only_notifies_settled_calls_and_coalesces_repeats() {
+    if std::env::var("BITAPI_ALERT_FIXTURE").as_deref() != Ok("child") {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let received = Arc::new(Notify::new());
+        let notice = received.clone();
+        let endpoint = spawn(
+            Router::new()
+                .route(
+                    "/wait",
+                    axum::routing::get(move || async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            received.notified(),
+                        )
+                        .await
+                        .unwrap();
+                    }),
+                )
+                .route(
+                    "/",
+                    post(move |Json(value): Json<Value>| {
+                        let tx = tx.clone();
+                        let notice = notice.clone();
+                        async move {
+                            tx.send(value).await.unwrap();
+                            notice.notify_one();
+                            StatusCode::OK
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "webhook_only_notifies_settled_calls_and_coalesces_repeats",
+                "--nocapture",
+            ])
+            .env("BITAPI_ALERT_FIXTURE", "child")
+            .env("BITAPI_PLUGINS", "alert_webhook")
+            .env("BITAPI_ALERT_WEBHOOK_URL", endpoint)
+            .env("BITAPI_ALERT_EXPENSIVE_REQUEST", "0.01")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event["event"], "usage.expensive");
+        assert_eq!(event["payload"]["request_id"], "first");
+        assert!(!event.to_string().contains("fake-upstream"));
+        assert!(!event.to_string().contains("hello"));
+        assert!(rx.try_recv().is_err());
+        return;
+    }
+    assert!(
+        std::env::var("BITAPI_ALERT_WEBHOOK_URL")
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+    let s = TestSite::new().await;
+    assert_eq!(s.get("admin/plugins").await["deployed"][0]["loaded"], true);
+    for id in ["first", "second"] {
+        value(s.call(id, "hello", false, 50).send().await.unwrap()).await;
+    }
+    assert_eq!(
+        s.call("first", "hello", false, 12)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    s.client
+        .get(format!(
+            "{}/wait",
+            std::env::var("BITAPI_ALERT_WEBHOOK_URL").unwrap()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+#[tokio::test]
+async fn login_channel_accounting_and_streams() {
+    let s = TestSite::new().await;
+    assert_eq!(s.get("me").await["role"], "admin");
+    assert_eq!(s.get("models").await["data"][0]["model"], "local");
+    assert_eq!(s.get("keys").await["keys"][0]["name"], "demo-user");
+    let list = value(
+        s.client
+            .get(format!("{}/v1/models", s.root))
+            .bearer_auth(&s.key)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list["data"][0]["id"], "local");
+    let v = value(s.call("a", "hello", false, 50).send().await.unwrap()).await;
+    assert_eq!(v["model"], "local");
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["id"], "abc");
+    let dup = s.call("a", "hello", false, 10).send().await.unwrap();
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    let response = s
+        .call("b", "stream", true, 50)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        response.contains("你好")
+            && response.contains("\"model\":\"local\"")
+            && response.ends_with("data: [DONE]\n\n"),
+        "{response}"
+    );
+    let cut = s
+        .call("c", "cut", true, 10)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!cut.contains("[DONE]") && cut.contains("error"));
+    let fail = s.call("d", "fail", false, 10).send().await.unwrap();
+    assert_eq!(fail.status(), StatusCode::BAD_GATEWAY);
+    let balance = s.get("billing").await;
+    close(&balance["balance"], 0.40);
+    close(&balance["reserved"], 0.);
+    let recent = s.get("usage?request_id=a&model=local").await;
+    assert_eq!(recent["total"], 1);
+    assert_eq!(recent["recent"][0]["token_source"], "upstream");
+    assert_eq!(recent["totals"]["input_tokens"], 150);
+    assert_eq!(recent["totals"]["cache_tokens"], 100);
+    assert_eq!(recent["totals"]["tokens"], 300);
+    assert_eq!(recent["summary"]["by_model"][0]["reqs"], 4);
+    let overview = s.get("overview").await;
+    let today = overview["series"].as_array().unwrap().last().unwrap();
+    assert_eq!(today["tokens"], overview["total"]["tokens"]);
+    assert_eq!(overview["by_model"][0]["tokens"], today["tokens"]);
+    assert_eq!(overview["by_model"][0]["requests"], 4);
+    close(&overview["by_model"][0]["cost"], 0.60);
+    let csv = s
+        .client
+        .get(format!(
+            "{}/api/admin/usage/export.csv?request_id=a",
+            s.root
+        ))
+        .bearer_auth(&s.admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csv.status(), StatusCode::OK);
+    let text = csv.text().await.unwrap();
+    assert!(
+        text.contains("admin@example.org")
+            && text.contains("demo-user")
+            && text.contains("ledger_amount")
+    );
+    assert_eq!(text.lines().count(), 2);
+    assert!(
+        recent["recent"][0]["pricing_snapshot"]
+            .get("ledger_key")
+            .is_none()
+    );
+    assert_eq!(s.get("admin/usage?end_reason=failed").await["total"], 2);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.60);
+    let dash = s.get("admin/stats").await;
+    close(&dash["windows"]["today"]["consumed"], 0.60);
+    close(&dash["balances"]["owed"], 0.40);
+    assert_eq!(dash["top_users"][0]["status"], "active");
+    let week = s.get("admin/stats?days=7").await;
+    assert_eq!(week["series"].as_array().unwrap().len(), 7);
+    assert_eq!(week["series"][6]["users"], 1);
+    assert_eq!(s.get("ledger").await["total"], 3);
+    s.post("logout", json!({})).await;
+    assert_eq!(
+        s.client
+            .get(format!("{}/api/me", s.root))
+            .bearer_auth(&s.admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+#[tokio::test]
+async fn reservations_exclude_concurrent_spend_and_freeze_the_quote() {
+    let s = TestSite::new().await;
+    let first = s.call("slow", "wait", false, 400);
+    let inflight = tokio::spawn(async move { first.send().await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(15), s.mock.inside.notified())
+        .await
+        .unwrap();
+    assert!(s.get("billing").await["reserved"].as_f64().unwrap() > 0.8);
+    let other = s.call("other", "other", false, 200).send().await.unwrap();
+    assert_eq!(other.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","billing_mode":"per_request","per_request_price":0.4}),
+    )
+    .await;
+    s.mock.go.notify_one();
+    value(inflight.await.unwrap()).await;
+    close(&s.get("billing").await["balance"], 0.70);
+    value(s.call("after", "after", false, 20).send().await.unwrap()).await;
+    close(&s.get("billing").await["balance"], 0.30);
+    assert_eq!(
+        s.call("over", "over", false, 20)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYMENT_REQUIRED
+    );
+}
+#[tokio::test]
+async fn failed_settlement_cannot_partially_debit() {
+    let s = TestSite::new().await;
+    s.app.db.run(|c|{
+        c.execute_batch("CREATE TRIGGER abort_log BEFORE INSERT ON usage_logs BEGIN SELECT RAISE(ABORT,'simulated'); END;")?;Ok(())
+    }).await.unwrap();
+    let response = s
+        .call("rollback", "stream", true, 50)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!response.contains("[DONE]") && response.contains("error"));
+    close(&s.get("billing").await["balance"], 1.);
+    assert_eq!(s.get("ledger").await["total"], 1);
+    assert_eq!(s.get("usage").await["total"], 0);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.);
+    let pending = s
+        .app
+        .db
+        .run(|c| {
+            db::scalar(
+                c,
+                "SELECT count(*) FROM wallet_holds WHERE state='pending' AND json_valid(payload)",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending, 1);
+    s.app.release_interrupted().await.unwrap();
+    s.app
+        .db
+        .run(|c| {
+            c.execute_batch("DROP TRIGGER abort_log")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get("ops/funds?queue=pending&request_id=rollback").await["total"],
+        1
+    );
+    let held = s.get("ops/funds/1?view=pending").await;
+    assert_eq!(held["summary"]["pending"], 1);
+    assert!(held["items"][0].get("payload").is_none());
+    let retry = s.post("ops/funds/retry/1", json!({})).await;
+    assert_eq!(retry, s.post("ops/funds/retry/1", json!({})).await);
+    close(&s.get("billing").await["balance"], 0.7);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.3);
+    assert_eq!(s.get("usage").await["total"], 1);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn translations_keep_tools_cache_counters_and_stream_terminators() {
+    let s = TestSite::new().await;
+    let messages =
+        json!({"model":"local","max_tokens":30,"messages":[{"role":"user","content":"hello"}]});
+    let r = value(
+        s.client
+            .post(format!("{}/v1/messages/count_tokens", s.root))
+            .header("x-api-key", &s.key)
+            .json(&messages)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(r["input_tokens"].as_i64().unwrap() > 0);
+    let r = value(
+        s.client
+            .post(format!("{}/v1/messages", s.root))
+            .header("x-api-key", &s.key)
+            .json(&messages)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r["content"][0]["thinking"], "reason");
+    assert_eq!(r["content"][2]["input"]["value"], 3);
+    assert_eq!(r["usage"]["input_tokens"], 150);
+    assert_eq!(r["usage"]["cache_read_input_tokens"], 100);
+    assert_eq!(r["stop_reason"], "tool_use");
+    let unsupported = s
+        .client
+        .post(format!("{}/v1/responses", s.root))
+        .bearer_auth(&s.key)
+        .json(&json!({"input":"question","model":"local","tools":[{"type":"web_search"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+    let output = s
+        .client
+        .post(format!("{}/v1/responses", s.root))
+        .bearer_auth(&s.key)
+        .json(&json!({"input":"question","model":"local","stream":true}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        output.contains("response.output_text.delta")
+            && output.contains("response.completed")
+            && output.contains("你好")
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    let output = s
+        .client
+        .post(format!("{}/api/playground/chat", s.root))
+        .bearer_auth(&s.admin)
+        .json(&messages)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(output.ends_with("data: [DONE]\n\n"), "{output}");
+    let history = s.get("usage").await;
+    assert_eq!(history["total"], 3);
+    assert!(history["recent"][0]["api_key_id"].is_null());
+    close(&s.get("billing").await["balance"], 0.1);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.6);
+}
+
+#[tokio::test]
+async fn pool_and_access_controls_are_enforced() {
+    let s = TestSite::new().await;
+    let pool = s.get("admin/pool?pool_kind=key").await;
+    assert_eq!(pool["total"], 1);
+    assert!(!pool.to_string().contains("fake-upstream"));
+    assert_eq!(
+        s.get("admin/pool/summary").await["totals"]["schedulable"],
+        1
+    );
+    let patch = |path: &str| {
+        s.client
+            .patch(format!("{}/api/{path}", s.root))
+            .bearer_auth(&s.admin)
+    };
+    value(
+        patch("admin/pool/accounts/1")
+            .json(&json!({"paused":true}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        s.call("paused", "hi", false, 20)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    value(
+        patch("admin/pool/accounts/1")
+            .json(&json!({"paused":false}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        patch("admin/users/1")
+            .json(&json!({"role":"user"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    value(
+        patch("keys/1")
+            .json(&json!({"allowed_ips":["192.0.2.7"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        s.call("ip", "hi", false, 20).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    let hidden = s.get("admin/audit").await;
+    assert!(!hidden.to_string().contains("fake-upstream") && !hidden.to_string().contains(&s.key));
+    assert_eq!(
+        s.get("admin/users?q=%231&include_context=true&include_activity=true")
+            .await["users"][0]["activity"]["keys"],
+        1
+    );
+    assert_eq!(s.get("ops/desk/sources").await["total"], 0);
+}
+
+#[tokio::test]
+async fn team_keys_charge_the_owner_only_with_an_active_allocation() {
+    let mut s = TestSite::new().await;
+    s.app.db.run(|c|{
+        c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) SELECT 'member@example.org',password_hash,group_id,'M12345',created_at FROM users WHERE id=1",[])?;
+        Ok(())
+    }).await.unwrap();
+    s.post("teams", json!({"name":"Test"})).await;
+    let invitation = s
+        .post(
+            "teams/1/invites",
+            json!({"kind":"existing","email":"member@example.org","days":1}),
+        )
+        .await;
+    let sign = value(
+        s.client
+            .post(format!("{}/api/login", s.root))
+            .json(&json!({"email":"member@example.org","password":"only-test-pass"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let token = sign["token"].as_str().unwrap();
+    let join = || {
+        s.client
+            .post(format!("{}/api/teams/join", s.root))
+            .bearer_auth(token)
+            .json(&json!({"token":invitation["invite_token"]}))
+    };
+    value(join().send().await.unwrap()).await;
+    assert_eq!(
+        join().send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let team_key = value(
+        s.client
+            .post(format!("{}/api/teams/1/keys", s.root))
+            .bearer_auth(token)
+            .json(&json!({"name":"Shared"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    s.key = team_key["key"].as_str().unwrap().to_owned();
+    assert_eq!(
+        s.call("denied", "hi", false, 50)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYMENT_REQUIRED
+    );
+    let allocate = || {
+        s.client
+            .put(format!("{}/api/teams/1/members/2/allocation", s.root))
+            .json(&json!({"amount":0.5}))
+    };
+    assert_eq!(
+        allocate().bearer_auth(token).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    value(allocate().bearer_auth(&s.admin).send().await.unwrap()).await;
+    value(s.call("allowed", "hi", false, 50).send().await.unwrap()).await;
+    let team = s.get("teams/1").await;
+    assert!((team["balance"].as_f64().unwrap() - 0.7).abs() < 1e-9);
+    assert!((team["members"][1]["spent"].as_f64().unwrap() - 0.3).abs() < 1e-9);
+    assert_eq!(s.get("teams/1/usage").await["total"]["requests"], 1);
+    let keys = value(
+        s.client
+            .get(format!("{}/api/keys?team_id=1", s.root))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(keys["keys"][0]["usage"]["requests"], 1);
+    assert_eq!(keys["team_scopes"]["1"]["models"][0], "local");
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(
+                db::scalar(c, "SELECT count(*) FROM credit_ledger WHERE user_id=2", [])?,
+                0
+            );
+            assert_eq!(
+                db::scalar(c, "SELECT count(*) FROM usage_logs WHERE user_id=2", [])?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let vid = publish_plan(&s).await;
+    let recipient = s.get("subscriptions?team_options=true").await["recipients"][0].clone();
+    assert_eq!(recipient["id"], 2);
+    let quote = s
+        .post(
+            "checkout/quotes",
+            json!({"kind":"purchase","version_id":vid,"provider":"balance","seat_member_id":2}),
+        )
+        .await;
+    let order = s
+        .post(
+            &format!(
+                "checkout/quotes/{}/confirm",
+                quote["quote_id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+    assert_eq!(order["seat_user_id"], 2);
+    value(s.call("seat", "hi", false, 30).send().await.unwrap()).await;
+    assert_eq!(
+        s.call("seat-out", "hi", false, 30)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYMENT_REQUIRED
+    );
+    close(&s.get("teams/1").await["members"][1]["spent"], 0.3);
+    close(&s.get("billing").await["balance"], 0.45);
+    assert_eq!(s.get("teams/1/usage").await["total"]["requests"], 2);
+    s.post("teams/1/members/2/remove", json!({})).await;
+    assert!(
+        s.call("removed", "hi", false, 50)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+}
+
+async fn publish_plan(s: &TestSite) -> i64 {
+    let service=s.post("admin/catalog/services",json!({"code":"basic","name":"Basic","commitment":"demo","scenario":"text","exclusions":"media","delivery":"online","effective_at":0,"position":0,"revision":0})).await;
+    let product=s.post("admin/catalog/products",json!({"code":"tier1","name":"Tier1","service_id":service["id"],"family":"text","position":1,"revision":0,"price":0.25,"models":["local"],"level":1,"months":1,"five_hour":0.30,"seven_day":1,"monthly":2})).await;
+    product["id"].as_i64().unwrap()
+}
+#[tokio::test]
+async fn subscription_checkout_binding_and_explicit_overage() {
+    let s = TestSite::new().await;
+    let vid = publish_plan(&s).await;
+    assert_eq!(
+        s.get("admin/catalog").await["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let quote = s
+        .post(
+            "checkout/quotes",
+            json!({"kind":"purchase","version_id":vid,"provider":"balance"}),
+        )
+        .await;
+    let uri = format!(
+        "checkout/quotes/{}/confirm",
+        quote["quote_id"].as_str().unwrap()
+    );
+    let (a, b) = tokio::join!(s.post(&uri, json!({})), s.post(&uri, json!({})));
+    assert_eq!(a, b);
+    assert_eq!(a["status"], "completed");
+    close(&s.get("billing").await["balance"], 0.75);
+    let orders = s.get("wallet?view=orders").await;
+    assert_eq!(orders["items"][0]["kind"], "purchase");
+    assert_eq!(
+        s.get("admin/stats").await["windows"]["today"]["orders"]["count"],
+        0
+    );
+    assert_eq!(
+        s.get("ops/commerce?view=orders&kind=purchase").await["completed"],
+        1
+    );
+    assert_eq!(
+        s.get("ops/commerce?view=subscriptions&status=active").await["items"][0]["windows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(s.get("ops/commerce?view=unmatched").await["total"], 0);
+    assert_eq!(
+        s.get("admin/ledger/records?direction=out&reason=subscription")
+            .await["entries"][0]["reference"]["order_id"],
+        a["id"]
+    );
+    close(&orders["summary"]["ledger_balance"], 0.75);
+    let sub = s.get("subscriptions?team_options=true").await["items"][0].clone();
+    let id = sub["id"].as_i64().unwrap();
+    assert_eq!(sub["state"], "active");
+    assert_eq!(sub["overage"], 0);
+    assert_eq!(sub["auto_renew"], 0);
+    let bind = |sid: Value| {
+        s.client
+            .put(format!("{}/api/keys/1/subscription", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"subscription_id":sid}))
+    };
+    value(bind(json!(id)).send().await.unwrap()).await;
+    value(s.call("plan", "hi", false, 30).send().await.unwrap()).await;
+    close(&s.get("billing").await["balance"], 0.75);
+    let usage = s.get("subscriptions").await;
+    for window in usage["items"][0]["windows"].as_array().unwrap() {
+        close(&window["used"], 0.30);
+        close(&window["held"], 0.);
+    }
+    assert_eq!(usage["items"][0]["records"][0]["source"], "subscription");
+    assert_eq!(
+        s.call("over", "hi", false, 30)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYMENT_REQUIRED
+    );
+    value(
+        s.client
+            .put(format!("{}/api/subscriptions/{id}/preferences", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"auto_renew":false,"overage":true,"period_id":sub["current_period"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(s.call("authorized", "hi", false, 30).send().await.unwrap()).await;
+    close(&s.get("billing").await["balance"], 0.45);
+    assert_eq!(
+        s.get("subscriptions").await["items"][0]["records"][0]["source"],
+        "overage"
+    );
+    value(bind(Value::Null).send().await.unwrap()).await;
+    value(s.call("personal", "hi", false, 30).send().await.unwrap()).await;
+    close(&s.get("billing").await["balance"], 0.15);
+    assert_eq!(
+        s.get("subscriptions").await["items"][0]["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let holds = s.get("wallet?view=holds&query=authorized").await;
+    assert_eq!(holds["items"][0]["subscription_source"], "overage");
+    assert_eq!(
+        s.get("wallet?view=ledger").await["items"][0]["request_id"],
+        "personal"
+    );
+}
+
+#[tokio::test]
+async fn site_switches_daily_rewards_and_single_use_codes() {
+    let s = TestSite::new().await;
+    let patch = |v: Value| {
+        s.client
+            .patch(format!("{}/api/admin/settings", s.root))
+            .bearer_auth(&s.admin)
+            .json(&v)
+    };
+    let notice = s
+        .post(
+            "admin/announcements",
+            json!({"title":"成员通知","body":"内部"}),
+        )
+        .await;
+    assert_eq!(s.get("announcements").await["unread"], 1);
+    assert_eq!(s.get("site").await["notices"], json!([]));
+    s.post("announcements/read", json!({})).await;
+    assert_eq!(
+        s.get("admin/announcements").await["announcements"][0]["read_count"],
+        1
+    );
+    value(
+        s.client
+            .patch(format!(
+                "{}/api/admin/announcements/{}",
+                s.root,
+                notice["announcement"]["id"].as_str().unwrap()
+            ))
+            .bearer_auth(&s.admin)
+            .json(&json!({"body":"修改","audience":"public"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get("announcements").await["unread"], 1);
+    let public = s.get("site").await;
+    assert_eq!(public["notices"][0]["body"], "修改");
+    assert!(public["notices"][0].get("by").is_none());
+    let policy = s.get("admin/settings").await["site"].clone();
+    value(
+        patch(json!({"checkin_enabled":false,"checkin_min":0.01,"checkin_max":0.01}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get("site").await["features"]["checkin"], false);
+    assert_eq!(
+        s.client
+            .post(format!("{}/api/checkin", s.root))
+            .bearer_auth(&s.admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        s.client
+            .put(format!("{}/api/admin/site", s.root))
+            .bearer_auth(&s.admin)
+            .json(&policy)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    value(patch(json!({"checkin_enabled":true})).send().await.unwrap()).await;
+    let (a, b) = tokio::join!(s.post("checkin", json!({})), s.post("checkin", json!({})));
+    assert_ne!(a["claimed"], b["claimed"]);
+    close(&a["reward"], 0.01);
+    let codes = s
+        .post(
+            "admin/codes",
+            json!({"type":"balance","value":1.5,"count":1}),
+        )
+        .await;
+    let code = &codes["codes"][0];
+    let redeem = || {
+        s.client
+            .post(format!("{}/api/redeem", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"code":code}))
+    };
+    let (x, y) = tokio::join!(redeem().send(), redeem().send());
+    assert_ne!(
+        x.unwrap().status().is_success(),
+        y.unwrap().status().is_success()
+    );
+    let used = s.get("admin/codes?state=used&source=manual").await;
+    assert_eq!(used["used"], 1);
+    assert!(used["codes"][0]["ledger_id"].is_i64());
+    close(&s.get("billing").await["balance"], 2.51);
+    let endpoint = |url: &str| {
+        s.client
+            .put(format!("{}/api/admin/settings/endpoints", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"api_endpoints":[{"url":url,"name":"primary"}]}))
+    };
+    assert_eq!(
+        endpoint("https://example.org/v1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    value(endpoint("https://example.org/").send().await.unwrap()).await;
+    assert_eq!(
+        s.get("site").await["api_endpoints"][0]["url"],
+        "https://example.org"
+    );
+}
+
+async fn mailbox() -> (u16, tokio::sync::mpsc::Receiver<String>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = server.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read).lines();
+            write.write_all(b"220 localhost\r\n").await.unwrap();
+            while let Ok(Some(cmd)) = reader.next_line().await {
+                if cmd == "QUIT" {
+                    let _ = write.write_all(b"221 Bye\r\n").await;
+                    break;
+                }
+                if cmd == "DATA" {
+                    write.write_all(b"354 Continue\r\n").await.unwrap();
+                    let mut data = String::new();
+                    while let Some(line) = reader.next_line().await.unwrap() {
+                        if line == "." {
+                            break;
+                        }
+                        data.push_str(&line);
+                        data.push('\n');
+                    }
+                    tx.send(data).await.unwrap();
+                }
+                write.write_all(b"250 OK\r\n").await.unwrap();
+            }
+        }
+    });
+    (port, rx)
+}
+async fn mail_site() -> (TestSite, tokio::sync::mpsc::Receiver<String>) {
+    let s = TestSite::new().await;
+    let (port, inbox) = mailbox().await;
+    let url = |route: &str| format!("{}/api/{route}", s.root);
+    let patch = |v: Value| {
+        s.client
+            .patch(url("admin/settings"))
+            .bearer_auth(&s.admin)
+            .json(&v)
+    };
+    value(patch(json!({"mail_enabled":true,"smtp_host":"127.0.0.1","smtp_port":port,"smtp_from":"noreply@example.org","smtp_security":"none",
+        "smtp_user":"","smtp_pass":"","email_domains":["example.org"],"signup_bonus":0.5,"backup_keep":1,"site_url":s.root})).send().await.unwrap()).await;
+    let mut pref = s.get("admin/site/mail").await["current"].clone();
+    pref["subjects"]["verify"] = json!("test-verification {code}");
+    pref["subjects"]["login"] = json!("login-notice");
+    pref["bodies"]["verify"] = json!("Code {code} for {minutes} minutes");
+    pref["bodies"]["reset"] = json!("Reset in {minutes} minutes\n{link}");
+    value(
+        s.client
+            .put(url("admin/site/mail"))
+            .bearer_auth(&s.admin)
+            .json(&pref)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    (s, inbox)
+}
+#[tokio::test]
+async fn email_binding_is_single_use_and_login_notice_requires_opt_in() {
+    let (s, mut inbox) = mail_site().await;
+    let url = |route: &str| format!("{}/api/{route}", s.root);
+
+    let pref = || {
+        s.client
+            .put(url("me/login-email"))
+            .bearer_auth(&s.admin)
+            .json(&json!({"enabled":true}))
+    };
+    assert_eq!(pref().send().await.unwrap().status(), 400);
+    s.post("email/bind", json!({"email":"admin@example.org"}))
+        .await;
+    let binding = inbox.recv().await.unwrap();
+    let proof = binding
+        .split("test-verification ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .trim();
+    let verify = |code: &str| {
+        s.client
+            .post(url("email/verify"))
+            .bearer_auth(&s.admin)
+            .json(&json!({"code":code}))
+            .send()
+    };
+    assert_eq!(verify("xxxxxx").await.unwrap().status(), 400);
+    assert!(verify(proof).await.unwrap().status().is_success());
+    assert_eq!(verify(proof).await.unwrap().status(), 400);
+    assert_eq!(s.get("me/security").await["can_email"], true);
+    value(pref().send().await.unwrap()).await;
+    value(
+        s.client
+            .post(url("login"))
+            .json(&json!({"email":"admin@example.org","password":"only-test-pass"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), inbox.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("login-notice")
+    );
+    assert_eq!(s.get("admin/site/mail").await["total"], 2);
+}
+#[tokio::test]
+async fn email_invitation_recovery_and_backup_roundtrip() {
+    let (s, mut inbox) = mail_site().await;
+    let url = |route: &str| format!("{}/api/{route}", s.root);
+    let patch = |v: Value| {
+        s.client
+            .patch(url("admin/settings"))
+            .bearer_auth(&s.admin)
+            .json(&v)
+    };
+    s.post(
+        "admin/mail/test",
+        json!({"to":"sink@example.org","subject":"Test","body":"test-mail"}),
+    )
+    .await;
+    assert!(inbox.recv().await.unwrap().contains("test-mail"));
+    let mail = "buyer@example.org";
+    value(
+        s.client
+            .post(url("register/code"))
+            .json(&json!({"email":mail}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let message = inbox.recv().await.unwrap();
+    let code = message
+        .split("test-verification ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .trim();
+    let signup = |invite: &str| {
+        s.client.post(url("register")).json(&json!({"email":mail,"password":"previous-pass","verification_code":code,"invite_code":invite}))
+    };
+    assert_eq!(
+        signup("invalid").send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let invite = s
+        .post("admin/codes", json!({"type":"invitation","count":1}))
+        .await;
+    let account = value(
+        signup(invite["codes"][0].as_str().unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let board = s.get("leaderboard?page=2&page_size=1").await;
+    assert_eq!(board["total_users"], 2);
+    assert_eq!(board["rows"][0]["is_me"], false);
+    assert!(board["rows"][0]["rank"].is_null());
+    assert_eq!(board["me"]["name"], "a***n");
+    assert_eq!(board["me"]["is_me"], true);
+    let token = account["token"].as_str().unwrap();
+    let me = || s.client.get(url("me")).bearer_auth(token);
+    let u = value(me().send().await.unwrap()).await;
+    assert_eq!(u["role"], "user");
+    close(&u["balance"], 0.5);
+    assert_eq!(
+        s.client
+            .get(url("admin/settings"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    value(
+        s.client
+            .post(url("password/forgot"))
+            .json(&json!({"email":mail}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let message = inbox
+        .recv()
+        .await
+        .unwrap()
+        .replace("=\n", "")
+        .replace("=3D", "=");
+    let reset = message
+        .split("reset?token=")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .trim();
+    let change = || {
+        s.client
+            .post(url("password/reset"))
+            .json(&json!({"token":reset,"new_password":"changed-now"}))
+    };
+    value(change().send().await.unwrap()).await;
+    assert_eq!(
+        change().send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        me().send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    value(
+        s.client
+            .post(url("login"))
+            .json(&json!({"email":mail,"password":"changed-now"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(patch(json!({"turnstile_login":true,"turnstile_site_key":"fixture","turnstile_secret":"only-a-test-secret"})).send().await.unwrap()).await;
+    let challenge = s
+        .client
+        .post(url("login"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(challenge.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        challenge.json::<Value>().await.unwrap()["detail"]["action"],
+        "login"
+    );
+    assert!(
+        !s.get("admin/settings")
+            .await
+            .to_string()
+            .contains("only-a-test-secret")
+    );
+    assert_eq!(s.get("admin/site/mail").await["total"], 3);
+    let backup = s.post("admin/backup", json!({})).await;
+    let p = s
+        ._dir
+        .path()
+        .join("backups")
+        .join(backup["name"].as_str().unwrap());
+    let db = rusqlite::Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert_eq!(
+        db::scalar(&db, "SELECT count(*) FROM users", []).unwrap(),
+        2
+    );
+    drop(db);
+    assert_eq!(
+        s.post("admin/backup", json!({})).await["status"]["count"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn proxy_binding_never_falls_back_to_direct() {
+    let s = TestSite::new().await;
+    let proxy = Mock::default();
+    let tracker = proxy.clone();
+    let url = spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+            assert!(h.contains_key("proxy-authorization"));
+            tracker.respond(h, b).await
+        }),
+    ))
+    .await
+    .replace("http://", "http://user:private-pass@");
+    let id = s
+        .post("admin/proxy-pool", json!({"urls":[url],"name":"local"}))
+        .await["ids"][0]
+        .clone();
+    let bind = |id: Value| {
+        s.client
+            .patch(format!("{}/api/admin/pool/accounts/1", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"proxy_id":id}))
+    };
+    value(bind(id.clone()).send().await.unwrap()).await;
+    let list = s.get("admin/proxy-pool").await;
+    assert_eq!(list["items"][0]["references"][0]["id"], 1);
+    assert_eq!(list["items"][0]["authenticated"], true);
+    assert!(!list.to_string().contains("private-pass"));
+    let refs = s.get("ops/proxies").await;
+    let output = s
+        .post(
+            "ops/proxies/export",
+            json!({"ids":[id],"version":refs["version"]}),
+        )
+        .await;
+    assert!(!output.to_string().contains("private-pass") && output.to_string().contains("demo"));
+    let remove = || {
+        s.client
+            .post(format!("{}/api/admin/proxy-pool/batch", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"ids":[id],"action":"remove"}))
+    };
+    assert_eq!(
+        remove().send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    value(s.call("routed", "hi", false, 20).send().await.unwrap()).await;
+    assert_eq!(proxy.count.load(Ordering::SeqCst), 1);
+    s.post(
+        "admin/proxy-pool/batch",
+        json!({"ids":[id],"action":"disable"}),
+    )
+    .await;
+    assert_eq!(
+        s.get("admin/pool/summary").await["totals"]["schedulable"],
+        0
+    );
+    assert_eq!(
+        s.call("no-proxy", "hi", false, 20)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    value(bind(Value::Null).send().await.unwrap()).await;
+    value(remove().send().await.unwrap()).await;
+    assert_eq!(s.get("admin/proxy-pool").await["items"], json!([]));
+}
+
+#[tokio::test]
+async fn personal_code_and_commissions_obey_global_switch() {
+    let s = TestSite::new().await;
+    let original = s.get("invite").await["aff_code"].clone();
+    s.app.db.run(|c|{
+        c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) SELECT 'owner@example.org',password_hash,group_id,'O1BASE',created_at FROM users WHERE id=1",[])?;
+        c.execute("UPDATE users SET inviter_id=2 WHERE id=1",[])?;
+        Ok(())
+    }).await.unwrap();
+    let put = |path: &str, v: Value| {
+        s.client
+            .put(format!("{}/api/admin/checkout/referrals/{path}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&v)
+    };
+    let first = s.get("admin/checkout/referrals").await;
+    value(put("defaults",json!({"trigger":"registration","rate":0,"fixed":{"enabled":true,"amount":1,"max_invitees":2},"previous_fixed":first["fixed"],"revision":0})).send().await.unwrap()).await;
+    let spec = json!({"revision":0,"code":"MyCode","percent":12.5,"rate":10,"amount":0.4});
+    let published = value(put("users/1", spec.clone()).send().await.unwrap()).await;
+    assert_eq!(
+        put("users/1", spec).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let profile = s.get("invite").await;
+    assert_eq!(profile["aff_code"], "MYCODE");
+    assert_eq!(profile["original_code"], original);
+    close(&profile["reward_policy"]["amount"], 0.4);
+    let url = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("{}/invite?ref=mycode", s.root))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(url.status(), StatusCode::SEE_OTHER);
+    assert_eq!(url.headers()["location"], "/portal#/register?ref=MYCODE");
+    assert_eq!(
+        s.get("admin/checkout/referrals/users?q=mycode&custom_only=true")
+            .await["total"],
+        1
+    );
+    assert_eq!(
+        s.get("admin/checkout/referrals?owner=1").await["rule"]["rate"].as_f64(),
+        Some(0.0)
+    );
+    value(
+        put(
+            "users/1",
+            json!({"revision":published["revision"],"code":""}),
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get("invite").await["aff_code"], original);
+    assert_eq!(
+        put("users/2", json!({"revision":0,"code":"mycode"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    value(
+        put("users/2", json!({"revision":0,"percent":12.5}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(s.call("before", "hi", false, 10).send().await.unwrap()).await;
+    value(
+        put(
+            "consumption",
+            json!({"revision":0,"enabled":true,"percent":5}),
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    value(s.call("during", "hi", false, 10).send().await.unwrap()).await;
+    assert_eq!(
+        s.call("during", "hi", false, 10)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    value(
+        put(
+            "consumption",
+            json!({"revision":1,"enabled":false,"percent":5}),
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    value(s.call("after", "hi", false, 10).send().await.unwrap()).await;
+    let ledger=s.app.db.run(|c|db::rows(c,"SELECT amount,json_extract(meta,'$.rate') rate FROM credit_ledger WHERE user_id=2 AND reason='affiliate'",[])).await.unwrap();
+    assert_eq!(ledger.len(), 1);
+    close(&ledger[0]["amount"], 0.0375);
+    close(&ledger[0]["rate"], 0.125);
+}
+
+#[tokio::test]
+async fn duration_cards_and_redacted_audit() {
+    let s = TestSite::new().await;
+    s.app.db.run(|c|{
+        c.execute("INSERT INTO groups(name,listed,price,duration_hours,created_at) VALUES('hourly',1,0.4,24,?)",[bit_api::now()])?;
+        Ok(())
+    }).await.unwrap();
+    let plans = s.get("plans").await;
+    assert!(plans["current"].is_null());
+    assert_eq!(plans["plans"][0]["name"], "hourly");
+    let buy = || s.post("plans/purchase", json!({"group_id":2}));
+    let result = buy().await;
+    close(&result["balance"], 0.6);
+    let expiry = result["expires_at"].as_i64().unwrap();
+    assert_eq!(s.get("plans").await["current"]["active"], true);
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE credit_ledger SET idem_key='prior' WHERE reason='plan'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let renew = buy().await;
+    close(&renew["balance"], 0.2);
+    assert_eq!(renew["expires_at"], expiry + 86400);
+    let entry = s.get("ledger?reason=plan").await;
+    assert_eq!(entry["total"], 2);
+    assert_eq!(entry["entries"].as_array().unwrap().len(), 2);
+    let code = s
+        .post("admin/codes", json!({"type":"balance","value":1,"count":1}))
+        .await["codes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let revoke = || {
+        s.client
+            .delete(format!("{}/api/admin/codes/{code}", s.root))
+            .header("user-agent", "Test Bearer hidden")
+            .bearer_auth(&s.admin)
+    };
+    value(revoke().send().await.unwrap()).await;
+    assert_eq!(
+        revoke().send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let audit = s
+        .get("ops/audit?event=admin.codes.delete&method=DELETE&auth_type=bearer")
+        .await;
+    assert_eq!(audit["success"], 1);
+    assert_eq!(audit["failed"], 1);
+    assert_eq!(audit["items"][0]["code_id"], 1);
+    assert!(audit["items"][0]["duration_ms"].is_i64());
+    assert!(!audit.to_string().contains(&code));
+    assert!(!audit.to_string().contains("hidden"));
+    assert!(!s.get("admin/audit").await.to_string().contains(&code));
+    assert_eq!(
+        s.get("ops/audit?result=failed&q=admin%40example.org").await["total"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
+    let s = TestSite::new().await;
+    let manual = || {
+        s.client
+            .post(format!("{}/api/admin/model-status/run", s.root))
+            .bearer_auth(&s.admin)
+    };
+    assert_eq!(
+        manual().send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let before = s.get("admin/model-status/settings").await;
+    assert_eq!(before["targets"][0]["model"], "local");
+    let save = |b: &Value| {
+        s.client
+            .put(format!("{}/api/admin/model-status/settings", s.root))
+            .bearer_auth(&s.admin)
+            .json(b)
+    };
+    let mut b = before["settings"].clone();
+    b["models"] = json!(["local"]);
+    b["prompt"] = json!("wait");
+    b["enabled"] = json!(true);
+    b["days"] = json!(10);
+    b["public"] = json!(false);
+    value(save(&b).send().await.unwrap()).await;
+    assert_eq!(value(manual().send().await.unwrap()).await["started"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), s.mock.inside.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        value(manual().send().await.unwrap()).await["started"],
+        false
+    );
+    s.mock.go.notify_one();
+    for _ in 0..100 {
+        if s.get("admin/model-status").await["running"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    let latest = s.get("admin/model-status").await;
+    assert_eq!(latest["rows"][0]["ok"], 1);
+    assert_eq!(latest["rows"][0]["heartbeats"][23]["grade"], 1);
+    let guest = || s.client.get(format!("{}/api/models", s.root));
+    assert_eq!(
+        value(guest().send().await.unwrap()).await["show_status"],
+        false
+    );
+    let signed = s.get("models").await;
+    assert_eq!(signed["show_status"], true);
+    assert_eq!(signed["status_days"], 10);
+    close(&signed["data"][0]["status"]["availability"], 100.);
+    b["public"] = json!(true);
+    value(save(&b).send().await.unwrap()).await;
+    let public = value(guest().send().await.unwrap()).await;
+    assert_eq!(public["data"][0]["status"]["ok"], 1);
+    assert!(public["data"][0]["status"].get("channels").is_none());
+    assert_eq!(s.get("usage").await["total"], 0);
+    close(&s.get("wallet").await["summary"]["balance"], 1.);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_requests_keep_one_debit_per_id_and_release_all_slots() {
+    let s = TestSite::new().await;
+    s.app.db.run(|c|{
+        db::write(c,|tx|{
+            tx.execute("UPDATE accounts SET concurrency=20",[])?;
+            tx.execute("INSERT INTO credit_ledger(user_id,amount,reason,idem_key,balance_after,created_at) VALUES(1,9,'recharge','load-test',10,?)",[bit_api::now()])?;
+            tx.execute("UPDATE users SET balance=(SELECT sum(amount) FROM credit_ledger WHERE user_id=1) WHERE id=1",[])?;
+            Ok(())
+        })
+    }).await.unwrap();
+    let requests = (0..32).map(|i| {
+        let req = s.call(&format!("parallel-{}", i % 16), "hi", i % 2 == 0, 10);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status();
+            let body = r.text().await.unwrap();
+            if status.is_success() {
+                assert!(body.contains("[DONE]") || body.contains("tool_calls"));
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            }
+            status
+        }
+    });
+    let statuses = futures_util::future::join_all(requests).await;
+    assert_eq!(statuses.iter().filter(|v| v.is_success()).count(), 16);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 16);
+    let stats = s.get("wallet").await;
+    close(&stats["summary"]["reserved"], 0.);
+    close(&stats["summary"]["balance"], 5.2);
+    assert_eq!(s.get("usage").await["total"], 16);
+    assert_eq!(s.get("ledger?reason=usage").await["total"], 16);
+    value(s.call("after-burst", "hi", false, 10).send().await.unwrap()).await;
+}
+
+#[tokio::test]
+async fn multipart_transcription_and_price_visibility() {
+    let mut s = TestSite::new().await;
+    let server = spawn(Router::new().route(
+        "/v1/audio/transcriptions",
+        post(
+            |h: HeaderMap, mut form: axum::extract::Multipart| async move {
+                assert_eq!(h["authorization"], "Bearer upstream-test-key");
+                let mut file = false;
+                let mut model = String::new();
+                while let Some(field) = form.next_field().await.unwrap() {
+                    match field.name().unwrap() {
+                        "file" => {
+                            assert_eq!(field.file_name(), Some("test.wav"));
+                            assert_eq!(field.bytes().await.unwrap(), b"fake-audio".as_slice());
+                            file = true;
+                        }
+                        "model" => model = field.text().await.unwrap(),
+                        _ => panic!("unexpected field"),
+                    }
+                }
+                assert!(file);
+                assert_eq!(model, "audio-upstream");
+                Json(json!({"text":"transcription-ok"}))
+            },
+        ),
+    ))
+    .await;
+    s.post(
+        "admin/channels",
+        json!({"name":"audio-test","type":"speech","base_url":format!("{server}/v1"),
+        "api_key":"upstream-test-key","models":["asr"],"model_map":{"asr":"audio-upstream"}}),
+    )
+    .await;
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"asr","billing_mode":"per_request","per_request_price":0.1}),
+    )
+    .await;
+    s.key = s
+        .post("keys", json!({"name":"audio","allowed_models":["asr"]}))
+        .await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let req = || {
+        s.client
+            .post(format!("{}/v1/audio/transcriptions", s.root))
+            .bearer_auth(&s.key)
+    };
+    let broken = req()
+        .multipart(reqwest::multipart::Form::new().text("model", "asr"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(broken.status(), StatusCode::BAD_REQUEST);
+    let file = reqwest::multipart::Part::bytes(b"fake-audio".to_vec())
+        .file_name("test.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let answer = value(
+        req()
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text("model", "asr")
+                    .part("file", file),
+            )
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(answer["text"], "transcription-ok");
+    let bill = s.get("ledger?reason=usage").await;
+    close(&bill["balance"], 0.9);
+    assert_eq!(bill["total"], 1);
+    let seed = || s.client.get(format!("{}/pricing-seed.json", s.root));
+    assert!(value(seed().send().await.unwrap()).await["pricing"].is_array());
+    let mut site = s.get("admin/site").await["current"].clone();
+    site["features"]["prices_login"] = json!(true);
+    value(
+        s.client
+            .put(format!("{}/api/admin/site", s.root))
+            .bearer_auth(&s.admin)
+            .json(&site)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(seed().send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    let guest = value(
+        s.client
+            .get(format!("{}/api/models", s.root))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(guest["price_access"], "login");
+    assert!(guest["data"][0].get("input_price").is_none());
+    assert_eq!(
+        seed().bearer_auth(&s.admin).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn staff_approval_rechecks_assignment_and_target() {
+    let s = TestSite::new().await;
+    s.app.db.run(|c|{
+        for (email,code) in [("agent@example.org","AGENT"),("customer@example.org","CLIENT")]{
+            c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) SELECT ?,password_hash,group_id,?,created_at FROM users WHERE id=1",[email,code])?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let login = |email: &str| {
+        s.client
+            .post(format!("{}/api/login", s.root))
+            .json(&json!({"email":email,"password":"only-test-pass"}))
+    };
+    let agent = value(login("agent@example.org").send().await.unwrap()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let customer = value(login("customer@example.org").send().await.unwrap()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = |path: &str| {
+        s.client
+            .get(format!("{}/api/ops/{path}", s.root))
+            .bearer_auth(&agent)
+    };
+    let assign = |profiles: Value, rev: i64| {
+        s.client
+            .put(format!("{}/api/ops/staff/2", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"profiles":profiles,"denied":[],"revision":rev,"reason":"岗位测试"}))
+    };
+    let apply = |version: &Value| {
+        s.client
+            .post(format!("{}/api/ops/requests", s.root))
+            .bearer_auth(&agent)
+            .json(&json!({"target_id":3,"version":version,"action":"freeze","note":"test"}))
+    };
+    let review = |id: i64| {
+        s.client
+            .post(format!("{}/api/ops/requests/{id}/decision", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"approve":true,"note":"ok"}))
+    };
+    assert_eq!(
+        read("customers").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    value(assign(json!(["support"]), 0).send().await.unwrap()).await;
+    assert_eq!(s.get("ops/staff?team_only=true").await["total"], 2);
+    assert_eq!(
+        assign(json!([]), 0).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        read("finance").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        read("staff").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let entry = value(read("customers?q=customer").send().await.unwrap()).await;
+    assert_eq!(entry["items"][0]["email"], "cu***@example.org");
+    let version = &entry["items"][0]["version"];
+    assert_eq!(value(apply(version).send().await.unwrap()).await["id"], 1);
+    assert_eq!(
+        apply(version).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        value(read("desk/sources").send().await.unwrap()).await["total"],
+        1
+    );
+    value(assign(json!([]), 1).send().await.unwrap()).await;
+    assert_eq!(
+        review(1).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    value(assign(json!(["support"]), 2).send().await.unwrap()).await;
+    assert_eq!(
+        review(1).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let entry = value(read("customers?q=customer").send().await.unwrap()).await;
+    assert_eq!(
+        value(apply(&entry["items"][0]["version"]).send().await.unwrap()).await["id"],
+        2
+    );
+    value(review(2).send().await.unwrap()).await;
+    assert_eq!(
+        review(2).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        s.client
+            .get(format!("{}/api/me", s.root))
+            .bearer_auth(customer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let history = s.get("ops/audit?event=ops.staff&result=success").await;
+    assert_eq!(history["total"], 3);
+    assert_eq!(history["items"][0]["after"]["profiles"], json!(["support"]));
+    value(assign(json!(["finance"]), 3).send().await.unwrap()).await;
+    assert_eq!(
+        value(read("finance").send().await.unwrap()).await["completed"]["count"],
+        0
+    );
+    assert_eq!(
+        read("funds").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn funds_reviews_are_separate_and_use_a_fresh_statement() {
+    let s = TestSite::new().await;
+    let vid = publish_plan(&s).await;
+    s.app.db.run(|c|{
+        for (email,code,role) in [("second@example.org","OTHER","admin"),("target@example.org","USER1","user")]{
+            c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at,role) SELECT ?,password_hash,group_id,?,created_at,? FROM users WHERE id=1",[email,code,role])?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let second = value(
+        s.client
+            .post(format!("{}/api/login", s.root))
+            .json(&json!({"email":"second@example.org","password":"only-test-pass"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let apply = |changes: Value| {
+        s.client
+            .post(format!("{}/api/ops/funds/changes", s.root))
+            .bearer_auth(&s.admin)
+            .json(&changes)
+    };
+    let decide = |id: i64, actor: &str| {
+        s.client
+            .post(format!("{}/api/ops/funds/changes/{id}/decision", s.root))
+            .bearer_auth(actor)
+            .json(&json!({"approve":true,"note":"核对通过"}))
+    };
+    let snap = s.get("ops/funds/3").await;
+    let v = &snap["version"];
+    assert_eq!(
+        apply(json!({"version":v,"target_id":1,"amount":1,"action":"adjust","reason":"test"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for action in ["compensate", "adjust"] {
+        value(
+            apply(json!({"version":v,"target_id":3,"amount":1,"action":action,"reason":"test"}))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    assert_eq!(
+        decide(1, &s.admin).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let (a, b) = tokio::join!(decide(1, &second).send(), decide(1, &second).send());
+    assert_ne!(
+        a.unwrap().status().is_success(),
+        b.unwrap().status().is_success()
+    );
+    assert_eq!(
+        decide(2, &second).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let after = s.get("ops/funds/3?view=ledger").await;
+    assert_eq!(after["total"], 1);
+    close(&after["summary"]["balance"], 1.);
+    let change=s.post("ops/funds/changes",json!({"version":after["version"],"target_id":3,"amount":0.6,"action":"freeze","reason":"test"})).await;
+    value(
+        decide(change["id"].as_i64().unwrap(), &second)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let frozen = s.get("ops/funds/3").await;
+    close(&frozen["summary"]["available"], 0.4);
+    assert_eq!(apply(json!({"version":frozen["version"],"target_id":3,"amount":-0.5,"action":"adjust","reason":"test"})).send().await.unwrap().status(),StatusCode::CONFLICT);
+    let grant=s.post("ops/funds/changes",json!({"version":frozen["version"],"target_id":3,"amount":1.25,"action":"grant","reason":"test","model":"local","expires_at":bit_api::now()+3600})).await;
+    value(
+        decide(grant["id"].as_i64().unwrap(), &second)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let final_state = s.get("ops/funds/3?view=grants").await;
+    close(&final_state["summary"]["available"], 0.4);
+    close(&final_state["summary"]["gift_available"], 1.25);
+    let gift=s.post("ops/funds/changes",json!({"version":final_state["version"],"target_id":3,"amount":0,"action":"gift_plan","version_id":vid,"reason":"test"})).await;
+    value(
+        decide(gift["id"].as_i64().unwrap(), &second)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.app.db.run(|c|db::scalar(c,"SELECT count(*) FROM customer_subscriptions s JOIN subscription_periods p ON s.current_period=p.id WHERE s.user_id=3 AND p.origin='gift' AND p.paid=0",[])).await.unwrap(),1);
+    close(&s.get("ops/funds/3").await["summary"]["balance"], 2.25);
+}
+
+#[tokio::test]
+async fn shared_key_requires_successful_probe_and_awards_once() {
+    let s = TestSite::new().await;
+    let plugin = "admin/plugins/shared-key";
+    assert_eq!(s.get("admin/plugins").await["shared"]["installed"], false);
+    s.post(plugin, json!({"action":"install"})).await;
+    let p=s.post(plugin,json!({"action":"configure","policy":{"enabled":false,"amount":0.25,"max_per_user":1,"channels":["demo"]}})).await;
+    let submit = |name: &str, key: &str, base: &str| {
+        s.client
+            .post(format!("{}/api/share/keys", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"channel":name,"key":key,"endpoint":base,"model":"local"}))
+            .send()
+    };
+    assert_eq!(submit("demo", "donated-1", "").await.unwrap().status(), 400);
+    s.post(plugin, json!({"action":"enable","policy":p["policy"]}))
+        .await;
+    assert_eq!(s.get("me").await["share_enabled"], true);
+    assert_eq!(
+        submit("new-key", "donated-1", "https://127.0.0.1:9443/v1")
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let address = spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(|headers: HeaderMap, Json(b): Json<Value>| async move {
+            assert_eq!(b["model"], "upstream");
+            if b["messages"][0]["content"]=="shared request"{
+                assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer donated-"));
+                return Json(json!({"choices":[{"message":{"role":"assistant","content":"from donated key"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}})).into_response();
+            }
+            assert_eq!(b["max_tokens"], 1);
+            if headers["authorization"] == "Bearer rejected-key" {
+                return (StatusCode::UNAUTHORIZED, "rejected-key").into_response();
+            }
+            Json(json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}))
+                .into_response()
+        }),
+    ))
+    .await;
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE channels SET base_url=? WHERE name='demo'",
+                [format!("{address}/v1")],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let rejected = submit("demo", "rejected-key", "").await.unwrap();
+    assert_eq!(rejected.status(), 400);
+    assert!(!rejected.text().await.unwrap().contains("rejected-key"));
+    let (a, b) = tokio::join!(
+        submit("demo", "donated-1", ""),
+        submit("demo", "donated-2", "")
+    );
+    let mut status = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    status.sort();
+    assert_eq!(status, [200, 400]);
+    let stats = s.get("share/keys").await;
+    assert_eq!(stats["rewarded_count"], 1);
+    assert_eq!(stats["earned"], 0.25);
+    assert_eq!(stats["items"].as_array().unwrap().len(), 1);
+    assert!(!stats.to_string().contains("donated-"));
+    assert_eq!(s.get("me").await["balance"], 1.25);
+    s.post(plugin, json!({"action":"uninstall"})).await;
+    assert_eq!(s.get("me").await["share_enabled"], false);
+    assert_eq!(
+        s.get("admin/share/contributions").await["contributions"][0]["shared_by"],
+        1
+    );
+    assert_eq!(s.get("share/keys").await["earned"], 0.25);
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE accounts SET status='cooldown' WHERE id=1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let result = value(
+        s.call("shared-only", "shared request", false, 10)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        result["choices"][0]["message"]["content"],
+        "from donated key"
+    );
+    assert_eq!(
+        s.get("admin/pool?channel=demo&schedulable=true").await["total"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn sms_previews_and_registration_proof_are_bound_to_the_recipient() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let (s, mut inbox) = mail_site().await;
+    let url = |route: &str| format!("{}/api/{route}", s.root);
+    let settings = |patch: Value| {
+        s.client
+            .patch(url("admin/settings"))
+            .bearer_auth(&s.admin)
+            .json(&patch)
+            .send()
+    };
+    let mut spec = json!({"sms_enabled":true,"sms_provider":"webhook","sms_url":"https://sms.example.org/send","sms_secret":"secret-fixture"});
+    for provider in ["webhook", "tencent", "aliyun", "aliyun_pnvs", "twilio"] {
+        let mut draft = spec.clone();
+        draft["sms_provider"] = json!(provider);
+        draft["sms_sign"] = json!("demo");
+        draft["sms_access_id"] = if provider == "twilio" {
+            json!(format!("AC{:032x}", 1_u128))
+        } else {
+            json!("fixture")
+        };
+        draft["sms_template"] = json!("SMS_test");
+        draft["sms_app_id"] = json!("fixture");
+        let result = s.post("admin/settings/test/sms", draft).await;
+        assert_eq!(result["simulated"], true);
+        assert!(!result.to_string().contains("secret-fixture"));
+    }
+    assert_eq!(s.get("admin/settings").await["sms_enabled"], false);
+    spec["turnstile_site_key"] = json!("site-key");
+    spec["turnstile_secret"] = json!("cloud-fixture");
+    spec["turnstile_send_code"] = json!(true);
+    value(settings(spec).await.unwrap()).await;
+    let status = s.get("admin/settings").await;
+    assert_eq!(status["sms_secret_set"], true);
+    assert_eq!(status["turnstile_secret_set"], true);
+    assert!(
+        !status.to_string().contains("secret-fixture")
+            && !status.to_string().contains("cloud-fixture")
+    );
+    let sms = s
+        .client
+        .post(url("register/sms-code"))
+        .json(&json!({"phone":"13800000000","email":"sms-test@example.org"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sms.status(), 403);
+    assert_eq!(
+        sms.json::<Value>().await.unwrap()["detail"]["action"],
+        "send_code"
+    );
+    assert_eq!(
+        settings(json!({"sms_url":"https://different.example.org/send"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        settings(json!({"sms_url":"https://127.0.0.1/","sms_secret":"new-secret"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        s.client
+            .delete(url("admin/settings/sms_secret"))
+            .bearer_auth(&s.admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    value(
+        settings(json!({"turnstile_send_code":false}))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let address = "sms-test@example.org";
+    value(
+        s.client
+            .post(url("register/code"))
+            .json(&json!({"email":address}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mail = inbox.recv().await.unwrap();
+    let code = mail
+        .split("test-verification ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .trim();
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(s._dir.path().join("temp.db.secrets.json")).unwrap())
+            .unwrap();
+    let digest = |message: &str| {
+        let mut h = Hmac::<Sha256>::new_from_slice(
+            fixture["BITAPI_JWT_SECRET"].as_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+        h.update(message.as_bytes());
+        hex::encode(h.finalize().into_bytes())
+    };
+    let key = digest("sms\0+8613800000000");
+    let proof = digest(&format!("sms\0+8613800000000\0{address}\0{}", "123456"));
+    s.app.db.run(move|c|{
+        let stamp=bit_api::now();
+        c.execute("INSERT INTO registration_sms(phone_hash,proof,created_at,expires_at,sent) VALUES(?,?,?,?,1)",rusqlite::params![key,proof,stamp,stamp+300])?;
+        Ok(())
+    }).await.unwrap();
+    let invitation = s
+        .post("admin/codes", json!({"type":"invitation","count":1}))
+        .await;
+    let invite = invitation["codes"][0].as_str().unwrap();
+    let signup = |sms: &str, invite: &str| {
+        s.client.post(url("register")).json(&json!({"email":address,"password":"signup-password","verification_code":code,"sms_code":sms,"phone":"138 0000 0000","invite_code":invite})).send()
+    };
+    assert_eq!(signup("654321", invite).await.unwrap().status(), 400);
+    assert_eq!(signup("123456", "wrong").await.unwrap().status(), 400);
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(c, "SELECT attempts FROM registration_sms", []))
+            .await
+            .unwrap(),
+        1
+    );
+    value(signup("123456", invite).await.unwrap()).await;
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(c, "SELECT count(*) FROM registration_sms", []))
+            .await
+            .unwrap(),
+        0
+    );
+    value(
+        settings(json!({"sms_provider":"aliyun","sms_enabled":false}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get("admin/settings").await["sms_secret_set"], false);
+}
+
+#[tokio::test]
+async fn channel_diagnostics_and_due_pool_tests_never_debit_wallet() {
+    let s = TestSite::new().await;
+    let ch = s.get("admin/channels").await;
+    assert_eq!(ch["channels"][0]["proxy"], false);
+    assert_eq!(ch["channels"][0]["capabilities"][0], "chat");
+    let checked = s
+        .post("admin/channels/demo/test", json!({"model":"local"}))
+        .await;
+    assert_eq!(checked["ok"], true);
+    assert_eq!(checked["reply"], "ok");
+    assert_eq!(
+        s.get("admin/pool/accounts/1/models").await["models"][0]["id"],
+        "local"
+    );
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE accounts SET status='cooldown' WHERE id=1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.post("admin/pool/accounts/1/test", json!({})).await["ok"],
+        true
+    );
+    let save = s
+        .client
+        .put(format!("{}/api/admin/pool/accounts/1/plan", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"model":"local","interval_seconds":600,"enabled":true}))
+        .send()
+        .await
+        .unwrap();
+    value(save).await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE pool_test_plans SET next_run=0", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(s.app.maintain(), s.app.maintain());
+    a.unwrap();
+    b.unwrap();
+    let history = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let v = s.get("admin/pool/accounts/1/tests").await;
+            if v["plan"]["last_run"].is_number() {
+                break v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(history["history"].as_array().unwrap().len(), 2);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
+    assert_eq!(s.get("me").await["balance"], 1.);
+    assert_eq!(s.get("admin/usage").await["total"], 0);
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(c, "SELECT count(*) FROM accounts WHERE status='active'", []))
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn native_authorization_single_use_and_streaming() {
+    // Confine deployment variables to one child test process. No live OAuth,
+    // DNS or upstream account is involved.
+    if std::env::var("BITAPI_NATIVE_FIXTURE").as_deref() != Ok("child") {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let count = refreshes.clone();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let reset = posts.clone();
+        let invite = posts.clone();
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let connections = sessions.clone();
+        let mock=spawn(Router::new()
+        .route("/responses",axum::routing::get(move|ws:axum::extract::ws::WebSocketUpgrade,h:HeaderMap|{
+            let id=connections.fetch_add(1,Ordering::SeqCst);
+            async move{
+                assert_eq!(h["authorization"],"Bearer fixture-renewed");
+                assert_eq!(h["chatgpt-account-id"],"demo-id");
+                assert_eq!(h["openai-beta"],"responses_websockets=2026-02-06");
+                ws.on_upgrade(move|mut stream|async move {
+                    use axum::extract::ws::Message;
+                    let mut turn=0;
+                    while let Some(Ok(Message::Text(raw)))=stream.recv().await{
+                        let payload:Value=serde_json::from_str(&raw).unwrap();
+                        assert_eq!(payload["type"],"response.create");
+                        assert_eq!(payload["model"],"local");
+                        assert_eq!(payload["tools"][0]["name"],"store__lookup");
+                        assert!(payload.get("metadata").is_none());
+                        assert!(payload.get("max_output_tokens").is_none());
+                        turn+=1;
+                        let item=json!({"type":"function_call","call_id":"fn1","name":"store__lookup","arguments":"{}"});
+                        let end=json!({"type":"response.completed","response":{"id":format!("resp_{id}_{turn}"),"status":"completed","output":[item],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}});
+                        stream.send(Message::Text(end.to_string().into())).await.unwrap();
+                    }
+                })
+            }
+        }))
+        .route("/whoami",axum::routing::get(|h:HeaderMap|async move{
+            assert_eq!(h["authorization"],"Bearer at-fake-fixture");
+            Json(json!({"email":"personal@example.org","chatgpt_account_id":"other","chatgpt_user_id":"uid","chatgpt_plan_type":"plus"}))
+        }))
+        .route("/accounts/check/v4-2023-04-27",axum::routing::get(||async{
+            Json(json!({"accounts":{"other":{"account":{"name":"unrelated","is_default":true}},"demo-id":{"account":{"name":"demo","plan_type":"pro"},"entitlement":{"expires_at":4102444800_i64}}}}))
+        }))
+        .route("/settings/account_user_setting",axum::routing::patch(|h:axum::http::HeaderMap,uri:axum::http::Uri|async move{
+            assert_eq!(uri.query(),Some("feature=training_allowed&value=false"));
+            assert_eq!(h["chatgpt-account-id"],"demo-id");
+            axum::http::StatusCode::NO_CONTENT
+        }))
+        .route("/wham/usage",axum::routing::get(||async{
+            Json(json!({"account_id":"demo-id","plan_type":"pro","rate_limit":{"primary_window":{"used_percent":31,"limit_window_seconds":18000,"reset_after_seconds":30}}}))
+        }))
+        .route("/wham/rate-limit-reset-credits",axum::routing::get(||async{
+            Json(json!({"credits":[{"id":"mock-voucher","expires_at":4102444800_i64}]}))
+        }))
+        .route("/wham/rate-limit-reset-credits/consume",post(move|Json(b):Json<Value>|{
+            let n=reset.clone();async move{
+                assert_eq!(b["credit_id"],"mock-voucher");
+                n.fetch_add(1,Ordering::SeqCst);
+                Json(json!({"code":"ok","windows_reset":1}))
+            }
+        }))
+        .route("/referrals/invite/eligibility",axum::routing::get(||async{
+            Json(json!({"remaining_send_capacity":3,"remaining_reward_capacity":1,"should_show":true,"offer_id":"fixture"}))
+        }))
+        .route("/referrals/invite",post(move|Json(b):Json<Value>|{
+            let n=invite.clone();async move{
+                assert_eq!(b["emails"],json!(["mock@example.org"]));
+                n.fetch_add(1,Ordering::SeqCst);
+                Json(json!({"invites":[]}))
+            }
+        }))
+        .route("/token",post(move|axum::Form(f):axum::Form<std::collections::HashMap<String,String>>|{
+            let n=count.clone();
+            async move{
+                match f["grant_type"].as_str(){
+                  "authorization_code"=>{
+                      use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
+                      use sha2::{Digest,Sha256};
+                      assert_eq!(f["code"],URL_SAFE_NO_PAD.encode(Sha256::digest(f["code_verifier"].as_bytes())));
+                      Json(json!({"access_token":"fixture-initial","refresh_token":"fixture-refresh","email":"gpt@example.org","account_id":"demo-id","expires_in":10}))
+                  }
+                  "refresh_token"=>{
+                      assert_eq!(f["refresh_token"],"fixture-refresh");
+                      n.fetch_add(1,Ordering::SeqCst);
+                      Json(json!({"access_token":"fixture-renewed","expires_in":3600}))
+                  }
+                  _=>panic!()
+                }
+            }
+        })).route("/models",axum::routing::get(|h:HeaderMap|async move{
+            assert_eq!(h["authorization"],"Bearer fixture-renewed");
+            Json(json!({"models":[{"slug":"local"}]}))
+        })).route("/responses",post(|h:HeaderMap,Json(body):Json<Value>|async move{
+            assert_eq!(h["authorization"],"Bearer fixture-renewed");
+            assert_eq!(h["chatgpt-account-id"],"demo-id");
+            assert_eq!(body["model"],"local");
+            assert_eq!(body["store"],false);
+            assert_eq!(body["stream"],true);
+            let mut output=vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]})];
+            if body["tools"][0]["type"]=="web_search"{output.push(json!({"type":"web_search_call","status":"completed"}));}
+            if body["tools"][0]["type"]=="image_generation"{output.push(json!({"type":"image_generation_call","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lmNEAAAAASUVORK5CYII="}));}
+            let data=[json!({"type":"response.created","response":{"id":"resp_preview"}}),json!({"type":"response.output_text.delta","delta":"answer"}),
+            json!({"type":"response.completed","response":{"id":"resp_preview","status":"completed","model":"internal","output":output,"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}})]
+                  .into_iter().map(|v|format!("data: {v}\n\n")).collect::<String>();
+            ([("Content-Type","text/event-stream")],data)
+        }))).await;
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_authorization_single_use_and_streaming",
+                "--nocapture",
+            ])
+            .env("BITAPI_NATIVE_FIXTURE", "child")
+            .env("BITAPI_GPT_BASE_URL", &mock)
+            .env("BITAPI_GPT_BACKEND_URL", &mock)
+            .env("BITAPI_GPT_PAT_URL", format!("{mock}/whoami"))
+            .env("BITAPI_GPT_AUTHORIZE_URL", format!("{mock}/auth"))
+            .env("BITAPI_GPT_TOKEN_URL", format!("{mock}/token"))
+            .env("BITAPI_GPT_MODELS", "local")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert_eq!(sessions.load(Ordering::SeqCst), 3);
+        return;
+    }
+    assert!(
+        std::env::var("BITAPI_GPT_BASE_URL")
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| db::put_setting(c, "disabled_channels", &json!(["demo"])))
+        .await
+        .unwrap();
+    let begin = s.post("admin/pool/oauth/gpt/start", json!({})).await;
+    let u = url::Url::parse(begin["auth_url"].as_str().unwrap()).unwrap();
+    let f: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
+    let finish = |state: &str, auth: &str| {
+        s.client.post(format!("{}/api/admin/pool/oauth/gpt/finish",s.root)).bearer_auth(auth)
+        .json(&json!({"session_id":begin["session_id"],"callback_url":format!("{}?state={state}&code={}",f["redirect_uri"],f["code_challenge"])})).send()
+    };
+    assert!(
+        finish("wrong", &s.admin)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    assert!(
+        finish(&f["state"], &s.key)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    let reply = value(finish(&f["state"], &s.admin).await.unwrap()).await;
+    assert_eq!(reply["action"], "imported");
+    assert_eq!(reply["account"]["has_refresh_token"], true);
+    assert!(!reply.to_string().contains("fixture-"));
+    assert!(
+        finish(&f["state"], &s.admin)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    let aid = reply["account"]["id"].as_i64().unwrap();
+    let request = |stream: bool| {
+        s.client.post(format!("{}/v1/responses",s.root)).bearer_auth(&s.key)
+        .json(&json!({"model":"local","input":"hello","max_output_tokens":12,"tools":[{"type":"web_search"}],"stream":stream})).send()
+    };
+    let (r, a) = tokio::join!(
+        request(false),
+        s.call("native-test", "hello", true, 12).send()
+    );
+    let r = value(r.unwrap()).await;
+    assert_eq!(r["model"], "local");
+    assert_eq!(r["output"][1]["type"], "web_search_call");
+    let a = a.unwrap().text().await.unwrap();
+    assert!(a.contains("answer") && a.contains("[DONE]"), "{a}");
+    let native = request(true).await.unwrap().text().await.unwrap();
+    assert!(
+        native.contains("event: response.completed")
+            && native.contains("web_search_call")
+            && !native.contains("internal"),
+        "{native}"
+    );
+    let reply = value(s.call("native-chat", "hi", false, 15).send().await.unwrap()).await;
+    assert_eq!(reply["choices"][0]["message"]["content"], "answer");
+    close(&s.get("me").await["balance"], 0.92);
+    let list = s
+        .post(
+            &format!("admin/pool/accounts/{aid}/models/detect"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(list["models"][0]["id"], "local");
+    assert_eq!(
+        list,
+        s.get(&format!("admin/pool/accounts/{aid}/models")).await
+    );
+    let image = || {
+        s.client
+            .post(format!(
+                "{}/api/admin/pool/accounts/{aid}/test-image",
+                s.root
+            ))
+            .bearer_auth(&s.admin)
+            .json(&json!({"model":"local","prompt":"fixture"}))
+            .send()
+    };
+    let raw = image().await.unwrap().text().await.unwrap();
+    assert!(
+        raw.contains("event: progress")
+            && raw.contains("event: result")
+            && raw.contains("image/png"),
+        "{raw}"
+    );
+    let tests = s.get(&format!("admin/pool/accounts/{aid}/tests")).await;
+    assert_eq!(tests["history"][0]["ok"], true);
+    assert!(!tests.to_string().contains("iVBOR"));
+    close(&s.get("me").await["balance"], 0.92);
+    value(s.client.patch(format!("{}/api/admin/pool/accounts/{aid}",s.root)).bearer_auth(&s.admin)
+        .json(&json!({"gpt_settings":{"image_tool":"disabled","model_mapping":{"local-alias":"local"}}})).send().await.unwrap()).await;
+    assert_eq!(image().await.unwrap().status(), 400);
+    assert_eq!(
+        s.get(&format!("admin/pool/accounts/{aid}/models")).await["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    s.app.db.run(|c|{
+        assert_eq!(db::scalar(c,"SELECT count(*) FROM accounts WHERE secret LIKE '%fixture-%'",[])?,0);
+        assert_eq!(db::scalar(c,"SELECT count(*) FROM admin_audit WHERE changes LIKE '%fixture-%' OR changes LIKE '%localhost:%'",[])?,0);
+        Ok(())
+    }).await.unwrap();
+    let input = json!({"channel":"gpt","content":json!({"email":"other@example.org","access_token":"fake-access"}).to_string()});
+    assert_eq!(
+        s.post("admin/pool/import/preview", input.clone()).await["imported"],
+        1
+    );
+    assert_eq!(
+        s.post("admin/gpt/import", input.clone()).await["imported"],
+        1
+    );
+    assert_eq!(s.post("admin/gpt/import", input).await["skipped"], 1);
+    let target = format!("admin/pool/accounts/{aid}");
+    let pat = s
+        .post("admin/pool/pat/gpt", json!({"token":"at-fake-fixture"}))
+        .await;
+    assert_eq!(pat["identity"]["email"], "personal@example.org");
+    assert!(!pat.to_string().contains("at-fake"));
+    assert_eq!(
+        s.post(
+            "admin/pool/pat/gpt",
+            json!({"token":"at-fake-fixture","confirmed":true})
+        )
+        .await["imported"],
+        1
+    );
+    let shadow = s
+        .post(
+            &format!("{target}/spark"),
+            json!({"models":["local-spark"]}),
+        )
+        .await;
+    assert_eq!(shadow["account"]["parent_account_id"], aid);
+    assert_eq!(shadow["account"]["models"], json!(["local-spark"]));
+    assert_eq!(
+        s.post(&format!("{target}/action/recover"), json!({})).await["account"]["status"],
+        "unchecked"
+    );
+    let probe = s
+        .post(&format!("{target}/test"), json!({"model":"local"}))
+        .await;
+    assert_eq!(probe["ok"], true, "{probe}");
+    assert_eq!(s.get(&target).await["account"]["status"], "active");
+    let synced = s.post(&format!("{target}/sync"), json!({})).await;
+    assert_eq!(synced["ok"], true, "{synced}");
+    assert_eq!(synced["account"]["gpt_profile"]["workspace_name"], "demo");
+    assert_eq!(synced["account"]["can_privacy"], true);
+    assert_eq!(synced["account"]["plan_type"], "pro");
+    assert_eq!(synced["account"]["workspace_name"], "demo");
+    assert_eq!(synced["account"]["subscription_expires_at"], 4102444800_i64);
+    assert_eq!(synced["account"]["can_usage"], true);
+    assert_eq!(
+        s.post(&format!("{target}/sync"), json!({})).await["cached"],
+        true
+    );
+    assert_eq!(
+        s.post(&format!("{target}/action/privacy"), json!({})).await["result"],
+        "training_off"
+    );
+    assert_eq!(
+        s.get(&target).await["account"]["privacy_mode"],
+        "training_off"
+    );
+    for (name, body) in [
+        ("routing", json!({"priority":1,"weight":2})),
+        ("switch", json!({"disabled":true})),
+        ("switch", json!({"disabled":false})),
+    ] {
+        let result = value(
+            s.client
+                .patch(format!("{}/api/admin/channels/gpt/{name}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&body)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(result["ok"], true, "{result}");
+    }
+    assert_eq!(
+        synced["account"]["upstream_usage"]["five_hour"]["utilization"],
+        31.0
+    );
+    let actions = format!("{target}/gpt-actions");
+    let preview = format!("{actions}/preview");
+    let execute = format!("{actions}/execute");
+    let reset = s.post(&preview, json!({"action":"reset"})).await;
+    assert!(!reset.to_string().contains("mock-voucher"));
+    let confirm = json!({"request_id":reset["request_id"],"confirmed":true});
+    let (first, repeat) = tokio::join!(
+        s.post(&execute, confirm.clone()),
+        s.post(&execute, confirm.clone())
+    );
+    assert!(first["state"] == "done" || repeat["state"] == "done");
+    assert_eq!(s.post(&execute, confirm).await["state"], "done");
+    let referral = s.get(&format!("{target}/referrals")).await;
+    assert_eq!(referral["available_invites"], 1);
+    let payload = json!({"action":"referral","email":"mock@example.org"});
+    let issued = s.post(&preview, payload.clone()).await;
+    let confirm = json!({"request_id":issued["request_id"],"confirmed":true});
+    assert_eq!(s.post(&execute, confirm.clone()).await["state"], "unknown");
+    assert_eq!(s.post(&execute, confirm.clone()).await["state"], "unknown");
+    assert_eq!(
+        s.client
+            .post(format!("{}/api/{preview}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    s.post(&format!("{actions}/acknowledge"), confirm).await;
+    let history = s.get(&actions).await;
+    assert_eq!(history["history"][0]["state"], "acknowledged");
+    assert!(!history.to_string().contains("mock-voucher"));
+    // A prior full window is stale. A fresh usage read must cancel the auto action.
+    s.app.db.run(move|c|{
+        c.execute("UPDATE accounts SET meta=json_set(meta,'$.gpt_settings.auto_reset',json('true'),'$.pool_upstream_usage.five_hour.utilization',100,'$.pool_upstream_usage.five_hour.reset_at',?) WHERE id=?",[bit_api::now()+3600,aid])?;
+        Ok(())
+    }).await.unwrap();
+    s.app.maintain_accounts().await.unwrap();
+    let state = s.get(&actions).await;
+    assert_eq!(state["history"][0]["automatic"], true);
+    assert_eq!(state["history"][0]["state"], "failed");
+    assert!(
+        state["history"][0]["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("恢复")
+    );
+    verify_native_ws(&s, aid).await;
+}
+
+async fn verify_native_ws(s: &TestSite, aid: i64) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let url = format!("{}/v1/responses", s.root.replace("http://", "ws://"));
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", s.key).parse().unwrap(),
+    );
+    let (mut socket, _) = connect_async(req).await.unwrap();
+    let before = s.get("me").await["balance"].as_f64().unwrap();
+    for (mode, expected) in [
+        ("passthrough", ["resp_0_1", "resp_0_2"]),
+        ("ctx_pool", ["resp_1_1", "resp_2_1"]),
+    ] {
+        value(s.client.patch(format!("{}/api/admin/pool/accounts/{aid}",s.root)).bearer_auth(&s.admin)
+            .json(&json!({"gpt_settings":{"ws_mode":mode,"flatten_namespaces":true,"passthrough":false}})).send().await.unwrap()).await;
+        for expected_id in expected {
+            let outbound = json!({"type":"response.create","model":"local","input":"hello","metadata":{"note":"local"},"max_output_tokens":12,"tools":[{"type":"namespace","name":"store","tools":[{"type":"function","name":"lookup"}]}]});
+            socket
+                .send(Message::Text(outbound.to_string().into()))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(6), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(reply["type"], "response.completed", "{reply}");
+            let result = &reply["response"];
+            assert_eq!(result["id"], expected_id);
+            assert_eq!(result["output"][0]["namespace"], "store");
+            assert_eq!(result["output"][0]["name"], "lookup");
+        }
+    }
+    close(&s.get("me").await["balance"], before - 0.08);
+}
+
+#[tokio::test]
+async fn staff_cases_unmatched_statements_and_two_party_chargebacks() {
+    let (s, first, second) = after_sales_fixture().await;
+    let maker = first["token"].as_str().unwrap();
+    let reviewer = second["token"].as_str().unwrap();
+    let create = |b: Value| {
+        s.client
+            .post(format!("{}/api/ops/desk/cases", s.root))
+            .bearer_auth(maker)
+            .json(&b)
+            .send()
+    };
+    let act = |id: i64, actor: &str, action: &str, rev: i64| {
+        s.client
+            .post(format!("{}/api/ops/desk/cases/{id}/actions", s.root))
+            .bearer_auth(actor)
+            .json(&json!({"action":action,"revision":rev,"note":"依据凭据"}))
+            .send()
+    };
+    let diff = json!({"kind":"difference","submission":"bank-case-1","external":"missing","category":"missing","batch":"bank01","order_no":"absent","title":"对账差异","note":"缺少订单"});
+    let id = value(create(diff.clone()).await.unwrap()).await["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(value(create(diff).await.unwrap()).await["id"], id);
+    let q = value(
+        s.client
+            .get(format!("{}/api/service/cases?staff=1&batch=bank01", s.root))
+            .bearer_auth(maker)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(q["total"], 1);
+    assert_eq!(q["items"][0]["id"], id);
+    value(act(id, maker, "claim", 1).await.unwrap()).await;
+    value(act(id, maker, "explain", 2).await.unwrap()).await;
+    let complaint = json!({"kind":"complaint","submission":"bank-case-2","external":"complaint","order_no":"verified","title":"投诉","note":"关联实付订单"});
+    let id = value(create(complaint).await.unwrap()).await["id"]
+        .as_i64()
+        .unwrap();
+    value(act(id, maker, "claim", 1).await.unwrap()).await;
+    value(act(id, maker, "close", 2).await.unwrap()).await;
+    let charge = |number: &str| json!({"kind":"chargeback","submission":format!("bank-case-{number}"),"external":number,"order_no":"verified","title":"拒付","note":"支付争议","amount":0.35});
+    for (number, result) in [("cb01", "win"), ("cb02", "lose")] {
+        let id = value(create(charge(number)).await.unwrap()).await["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(create(charge("dup")).await.unwrap().status(), 409);
+        close(&s.get("service/basis").await["frozen"], 0.35);
+        value(act(id, maker, "evidence", 1).await.unwrap()).await;
+        assert_eq!(act(id, maker, result, 2).await.unwrap().status(), 409);
+        value(act(id, reviewer, result, 2).await.unwrap()).await;
+        assert_eq!(act(id, reviewer, result, 2).await.unwrap().status(), 409);
+        close(&s.get("service/basis").await["frozen"], 0.);
+        close(
+            &s.get("me").await["balance"],
+            if result == "win" { 1. } else { 0.65 },
+        );
+    }
+    assert_eq!(s.get("service/cases").await["total"], 0);
+    close(&s.get("service/basis").await["refundable"], 0.65);
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(
+                c,
+                "SELECT count(*) FROM credit_ledger WHERE reason='chargeback'",
+                []
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn response_session_websocket_follows_key_scope_and_billing() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let s = TestSite::new().await;
+    let models = || {
+        s.client
+            .get(format!("{}/backend-api/codex/models", s.root))
+            .header("x-api-key", &s.key)
+    };
+    let first = models().send().await.unwrap();
+    let etag = first.headers()["etag"].clone();
+    assert_eq!(value(first).await["models"][0]["slug"], "local");
+    assert_eq!(
+        models()
+            .header("if-none-match", etag)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        304
+    );
+    let url = format!("{}/v1/responses", s.root.replace("http://", "ws://"));
+    assert!(connect_async(&url).await.is_err());
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", s.key).parse().unwrap(),
+    );
+    let (mut socket, _) = connect_async(req).await.unwrap();
+    socket.send(Message::Text("{}".into())).await.unwrap();
+    assert!(
+        socket
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("invalid_request")
+    );
+    socket.send(Message::Text(json!({"type":"response.create","model":"local","input":"hello","store":true,"max_output_tokens":2}).to_string().into())).await.unwrap();
+    let id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_ne!(value["type"], "error", "{value}");
+            if value["type"] == "response.completed" {
+                assert_eq!(value["response"]["store"], true);
+                break value["response"]["id"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    socket.close(None).await.unwrap();
+    let second = s
+        .post("keys", json!({"name":"second","allowed_models":["local"]}))
+        .await;
+    let follow = |key: &str| {
+        s.client.post(format!("{}/v1/responses",s.root)).bearer_auth(key).json(&json!({"model":"local","input":"next","previous_response_id":id,"max_output_tokens":2}))
+    };
+    assert_eq!(
+        follow(second["key"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let next = value(follow(&s.key).send().await.unwrap()).await;
+    assert_eq!(next["status"], "completed");
+    assert_eq!(next["store"], false);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    let compact = value(
+        s.client
+            .post(format!("{}/v1/responses/compact", s.root))
+            .bearer_auth(&s.key)
+            .json(&json!({"model":"local","input":"hello","max_output_tokens":2}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(compact["object"], "response.compaction");
+    value(
+        s.client
+            .put(format!("{}/api/data/retention", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"zero":true}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(follow(&s.key).send().await.unwrap().status(), 400);
+}
+#[tokio::test]
+async fn incident_recovery_needs_fresh_probe_and_expected_revision() {
+    let s = TestSite::new().await;
+    let mut cfg = s.get("admin/model-status/settings").await["settings"].clone();
+    cfg["enabled"] = json!(true);
+    cfg["public"] = json!(true);
+    for prompt in ["fail", "hello"] {
+        cfg["prompt"] = json!(prompt);
+        value(
+            s.client
+                .put(format!("{}/api/admin/model-status/settings", s.root))
+                .bearer_auth(&s.admin)
+                .json(&cfg)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        s.post("ops/probe", json!({})).await;
+        for _ in 0..100 {
+            if s.get("ops/services").await["running"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let item = s.get("ops/incidents").await["items"][0].clone();
+        let path = format!("ops/incidents/{}", item["id"]);
+        if prompt == "fail" {
+            assert_eq!(item["state"], "open", "{item}");
+            s.post(&path, json!({"action":"ack","revision":1})).await;
+            let stale = s
+                .client
+                .post(format!("{}/api/{path}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({"action":"resolve","revision":1,"note":"old"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(stale.status(), 409)
+        } else {
+            assert_eq!(item["state"], "verifying", "{item}");
+            s.post(
+                &path,
+                json!({"action":"resolve","revision":item["revision"],"note":"checked"}),
+            )
+            .await;
+            let closed = s.get("ops/incidents?view=closed").await["items"][0].clone();
+            s.post(
+                &path,
+                json!({"action":"publish","revision":closed["revision"],"expected":"restored"}),
+            )
+            .await;
+        }
+    }
+    let status = value(
+        s.client
+            .get(format!("{}/api/status", s.root))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status["items"][0]["notice"], "restored", "{status}");
+    assert_eq!(s.get("ops/traces").await["total"], 0);
+}
+
+#[tokio::test]
+async fn local_inspection_is_metadata_only_and_purge_has_separate_scope() {
+    let s = TestSite::new().await;
+    let path = "admin/site/inspection";
+    let p = json!({"enabled":true,"revision":0,"groups":[1],"hours":1,"detector":"local/contact","reason":"fixture"});
+    let save = || {
+        s.client
+            .put(format!("{}/api/{path}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&p)
+            .send()
+    };
+    value(save().await.unwrap()).await;
+    assert_eq!(save().await.unwrap().status(), 409);
+    value(
+        s.call("sample-inspection", "use example@example.org", false, 2)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let res = s.get(path).await;
+    assert_eq!(res["total"], 1, "{res}");
+    assert_eq!(res["items"][0]["flag"], "contact");
+    assert!(!res.to_string().contains("example@example.org"));
+    value(
+        s.client
+            .put(format!("{}/api/data/retention", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"zero":true}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(
+        s.call("zero-inspection", "example@example.org", false, 2)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get(path).await["total"], 1);
+    let job = s
+        .post(
+            &format!("{path}/preview"),
+            json!({"through":bit_api::now(),"reason":"test"}),
+        )
+        .await;
+    let confirm = json!({"preview_id":job["preview_id"],"phrase":"确认清理"});
+    assert_eq!(
+        s.client
+            .post(format!("{}/api/data/cleanup", s.root))
+            .bearer_auth(&s.admin)
+            .json(&confirm)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    s.post(&format!("{path}/cleanup"), confirm).await;
+    assert_eq!(s.get(path).await["total"], 0);
+}
+#[tokio::test]
+async fn media_links_check_registry_and_expire() {
+    let s = TestSite::new().await;
+    let vault = rusqlite::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    let name = "g7_abcdefghijklmnopqrstuvwxyz1.png";
+    let folder = s._dir.path().join("media");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(name);
+    std::fs::write(&file, b"mock").unwrap();
+    let get = || s.client.get(format!("{}/media/gen/{name}", s.root));
+    assert_eq!(get().send().await.unwrap().status(), 404);
+    vault
+        .execute(
+            "INSERT INTO media VALUES(?,'test',?,4,NULL)",
+            rusqlite::params![name, bit_api::now() + 60],
+        )
+        .unwrap();
+    let r = get().send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["cache-control"], "private, no-store");
+    assert_eq!(r.text().await.unwrap(), "mock");
+    assert_eq!(
+        get()
+            .header("range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        206
+    );
+    vault
+        .execute("UPDATE media SET expires=1 WHERE name=?", [name])
+        .unwrap();
+    assert_eq!(get().send().await.unwrap().status(), 404);
+    s.app.maintain().await.unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn legacy_admin_authorization_and_account_catalog() {
+    let s = TestSite::new().await;
+    let admin = "sample-script-admin-only";
+    let list = format!("{}/admin/accounts", s.root);
+    assert_eq!(s.client.get(&list).send().await.unwrap().status(), 401);
+    assert_eq!(
+        s.client
+            .get(format!("{}/api/admin/users", s.root))
+            .bearer_auth(admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let snapshot = value(
+        s.client
+            .get(&list)
+            .header("x-bitapi-admin-key", admin)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(snapshot["count"], 1);
+    assert!(!snapshot.to_string().contains("fake-upstream"));
+    let id = snapshot["accounts"][0]["id"].as_i64().unwrap();
+    let models = s
+        .post(
+            &format!("admin/pool/accounts/{id}/models/detect"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(models["models"].as_array().unwrap().len(), 1);
+    assert_eq!(models["models"][0]["id"], "local");
+    let keys = value(
+        s.client
+            .post(format!("{}/admin/import-keys", s.root))
+            .bearer_auth(admin)
+            .json(&json!({"channel":"demo","keys":["test-sample-key","test-sample-key"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(keys["imported"], 1);
+    assert_eq!(keys["skipped"], 1);
+    let stats = value(
+        s.client
+            .get(format!("{}/admin/stats", s.root))
+            .bearer_auth(&s.admin)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(stats["pool"]["demo"]["total"], 2);
+}
+
+#[tokio::test]
+async fn admin_pool_transfer_preserves_selection_and_rolls_back_preview() {
+    let s = TestSite::new().await;
+    let payload = json!({"channel":"demo","pool_kind":"key","content":"sample-101\nsample-101\nsample-202\nbad key"});
+    let expected = s.post("admin/pool/import/preview", payload.clone()).await;
+    assert_eq!(expected["imported"], 2);
+    assert_eq!(expected["skipped"], 1);
+    assert_eq!(expected["failed"], 1);
+    assert!(!expected.to_string().contains("sample-"));
+    let got = s.post("admin/pool/import", payload).await;
+    assert_eq!(got["items"], expected["items"]);
+    let rows = s
+        .post(
+            "admin/pool/export",
+            json!({"filters":{"pool_kind":"key","q":"key-"}}),
+        )
+        .await;
+    assert_eq!(rows["accounts"].as_array().unwrap().len(), 2, "{rows}");
+    let second = s
+        .post(
+            "admin/pool/import",
+            json!({"update_existing":true,"content":rows.to_string()}),
+        )
+        .await;
+    assert_eq!(second["updated"], 2, "{second}");
+    let p = s
+        .post(
+            "admin/pool/preview",
+            json!({"filters":{"pool_kind":"key","q":"key-"}}),
+        )
+        .await;
+    let id = &p["targets"][0]["id"];
+    let one = s
+        .post(
+            "admin/pool/export",
+            json!({"ids":[id],"filters":{"pool_kind":"key"}}),
+        )
+        .await;
+    assert_eq!(one["accounts"].as_array().unwrap().len(), 1);
+    let proxy = s
+        .post(
+            "admin/pool/proxies",
+            json!({"url":"http://fixture:private@proxy.example.org:3128","name":"example"}),
+        )
+        .await;
+    assert_eq!(proxy["proxies"][0]["authenticated"], true);
+    assert!(!proxy.to_string().contains("private"));
+    let response = s
+        .client
+        .post(format!("{}/api/admin/pool/export", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"ids":[id],"filters":{"pool_kind":"account"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+}
+
+#[tokio::test]
+async fn mcp_external_process_uses_only_test_pool_and_sticky_session() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let d = tempfile::tempdir().unwrap();
+    let keys = d.path().join("keys.txt");
+    std::fs::write(&keys, "sk-tinyfish-fake-a\nsk-tinyfish-fake-b\n").unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = seen.clone();
+    let mock = spawn(Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap| {
+            let got = sink.clone();
+            async move {
+                got.lock()
+                    .unwrap()
+                    .push(headers["authorization"].to_str().unwrap().to_owned());
+                (
+                    [("mcp-session-id", "fixture")],
+                    Json(json!({"jsonrpc":"2.0","result":{},"id":1})),
+                )
+            }
+        }),
+    ))
+    .await;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_bit-api"));
+    #[cfg(windows)]
+    server.creation_flags(0x08000000);
+    let mut child = server
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .current_dir(d.path())
+        .env("BITAPI_ASSETS", env!("CARGO_MANIFEST_DIR"))
+        .env("BITAPI_DB", d.path().join("mcp.db"))
+        .env("BITAPI_MCP_KEY_GLOB", keys)
+        .env("BITAPI_PRICING_URL", "")
+        .env("BITAPI_PRICING_PATH", d.path().join("pricing.json"))
+        .env("BITAPI_MCP_UPSTREAM", format!("{mock}/mcp"))
+        .env("BITAPI_AUTO_SETUP", "true")
+        .env("BITAPI_HOST", "127.0.0.1")
+        .env("BITAPI_PORT", "0")
+        .env("BITAPI_ADMIN_KEY", "local-admin-smoke")
+        .env("BITAPI_MCP_OPEN", "false")
+        .env("BITAPI_ADMIN_EMAIL", "mcp@example.org")
+        .env("BITAPI_ADMIN_PASSWORD", "only-local-test")
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let root = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            if let Some(addr) = line.strip_prefix("[bitapi] Rust listening on ") {
+                break format!("http://{addr}");
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let login = value(
+        client
+            .post(format!("{root}/api/login"))
+            .json(&json!({"email":"mcp@example.org","password":"only-local-test"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let key = value(
+        client
+            .post(format!("{root}/api/keys"))
+            .bearer_auth(login["token"].as_str().unwrap())
+            .json(&json!({"name":"test-mcp"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let key = key["key"].as_str().unwrap();
+    let uri = format!("{root}/mcp");
+    assert_eq!(client.post(&uri).send().await.unwrap().status(), 401);
+    for method in ["initialize", "tools/call"] {
+        let mut call = client
+            .post(&uri)
+            .bearer_auth(key)
+            .json(&json!({"method":method,"params":{"name":"sample"}}));
+        if method != "initialize" {
+            call = call.header("mcp-session-id", "fixture");
+        }
+        let r = call.send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["mcp-session-id"], "fixture");
+        value(r).await;
+    }
+    let status = value(
+        client
+            .get(format!("{uri}/status"))
+            .bearer_auth("local-admin-smoke")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status["metered"], 1);
+    assert_eq!(status["keys"], 2);
+    assert_eq!(status["sessions"], 1);
+    assert!(!status.to_string().contains("sk-tinyfish"));
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got.len(), 2);
+    assert!(got[0].starts_with("Bearer sk-tinyfish-fake-"));
+    assert_eq!(got[0], got[1]);
+    child.kill().await.unwrap();
+}
+
+fn sample_bundle(kind: &str, version: &str, script: &str, tarball: bool) -> Vec<u8> {
+    use std::io::Write;
+    let mut meta = json!({"kind":kind});
+    let path = match kind {
+        "page" => {
+            meta["page"] = json!({"file":"index.html"});
+            meta["permissions"] = json!(["usage:summary"]);
+            "index.html"
+        }
+        "provider" => {
+            meta["providers"] = json!({"example":{}});
+            "index.js"
+        }
+        _ => "index.js",
+    };
+    let info=json!({"name":format!("magpie-fixture-{kind}"),"version":version,"main":"index.js","type":"module","magpie":meta}).to_string();
+    let files = [("package.json", info.as_str()), (path, script)];
+    if tarball {
+        let mut t = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        for (name, src) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(src.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            t.append_data(&mut h, format!("package/{name}"), src.as_bytes())
+                .unwrap();
+        }
+        t.into_inner().unwrap().finish().unwrap()
+    } else {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, src) in files {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(src.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+}
+impl TestSite {
+    async fn upload(&self, bytes: Vec<u8>) -> reqwest::Response {
+        self.client
+            .post(format!("{}/api/admin/plugins/magpie/upload", self.root))
+            .bearer_auth(&self.admin)
+            .body(bytes)
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn magpie(&self, op: &str, data: Value) -> reqwest::Response {
+        self.client
+            .post(format!("{}/api/admin/plugins/magpie/{op}", self.root))
+            .bearer_auth(&self.admin)
+            .json(&data)
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn install_local(&self, kind: &str, version: &str, script: &str, tgz: bool) -> Value {
+        let mut p = value(self.upload(sample_bundle(kind, version, script, tgz)).await).await;
+        assert_eq!(p["kind"], kind);
+        assert_eq!(p["source"], "upload");
+        assert!(
+            self.magpie("install", p.clone())
+                .await
+                .status()
+                .is_client_error()
+        );
+        p["trusted"] = json!(true);
+        let reply = value(self.magpie("install", p.clone()).await).await;
+        assert!(self.magpie("install", p).await.status().is_client_error());
+        reply
+    }
+    async fn operate(&self, p: &Value, action: &str, data: Value) -> Value {
+        value(self.magpie("extension",json!({"package":p["package"],"integrity":p["integrity"],"action":action,"data":data,"gateway":p["kind"]=="middleware"})).await).await
+    }
+}
+#[tokio::test]
+async fn marketplace_upload_upgrade_and_run() {
+    let s = TestSite::new().await;
+    assert!(
+        s.upload(b"not an archive".to_vec())
+            .await
+            .status()
+            .is_client_error()
+    );
+    let script = r#"export const tool={double:{args:{type:"object",properties:{n:{type:"number"}}},execute:async ({n})=>n*2}};"#;
+    let p = &s.install_local("tools", "1.0.0", script, false).await["extension"];
+    assert_eq!(p["enabled"], false);
+    assert_eq!(p["update"]["source"], "upload");
+    s.operate(p, "options", json!({"theme":"dark"})).await;
+    assert_eq!(
+        s.operate(p, "enable", json!({})).await["extension"]["update"],
+        p["update"]
+    );
+    let args = json!({"name":"double","arguments":{"n":3}});
+    assert_eq!(s.operate(p, "run", args.clone()).await["result"], 6);
+    let up = &s
+        .install_local("tools", "1.1.0", &script.replace("n*2", "n*3"), true)
+        .await["extension"];
+    assert_eq!(up["enabled"], true);
+    assert_eq!(up["options"]["theme"], "dark");
+    assert_eq!(s.operate(up, "run", args).await["result"], 9);
+    let list = s.get("admin/plugins").await;
+    let st = &list["extensions"][0]["update"];
+    assert_eq!(st, &up["update"]);
+    assert_eq!(st["auto"], false, "{list}");
+    assert_eq!(st["history"][0]["previous"], "1.0.0");
+    assert!(s.magpie("updates",json!({"action":"auto","enabled":true,"trusted":true,"package":up["package"],"integrity":up["integrity"]})).await.status().is_client_error());
+    assert_eq!(
+        s.magpie(
+            "extension",
+            json!({"action":"disable","package":p["package"],"integrity":p["integrity"]})
+        )
+        .await
+        .status(),
+        409
+    );
+    s.operate(up, "disable", json!({})).await;
+    s.operate(up, "uninstall", json!({})).await;
+    assert_eq!(s.get("admin/plugins").await["extensions"], json!([]));
+}
+#[tokio::test]
+async fn marketplace_page_agent_middleware() {
+    let s = TestSite::new().await;
+    let page = &s
+        .install_local("page", "1.0.0", "<p>Report fixture</p>", true)
+        .await["extension"];
+    s.operate(page, "enable", json!({})).await;
+    let result = s.operate(page, "run", json!({})).await;
+    let html = result["result"]["document"].as_str().unwrap();
+    assert!(html.contains("Report fixture") && html.contains("Content-Security-Policy"));
+    let agent=&s.install_local("agent","1.0.0",r#"export const agent={id:"app",config:"config.json",model:"model",prefix:"openai/"};export function connect({gateway}){return {base:gateway.v1}}"#,false).await["extension"];
+    s.operate(agent, "enable", json!({})).await;
+    let res = s
+        .operate(
+            agent,
+            "run",
+            json!({"model":"local","url":"https://example.org"}),
+        )
+        .await;
+    assert_eq!(res["result"]["keys"]["model"], "openai/local");
+    let mw=&s.install_local("middleware","1.0.0",r#"export function onRequest(body,ctx){ctx.state.tag=ctx.options.tag} export function onResponse(body,ctx){body.tag=ctx.state.tag}"#,false).await["extension"];
+    s.operate(mw, "options", json!({"tag":"test"})).await;
+    s.operate(mw, "enable", json!({})).await;
+    let reply = value(s.call("mw-test", "hello", false, 2).send().await.unwrap()).await;
+    assert_eq!(reply["tag"], "test", "{reply}");
+}
+#[tokio::test]
+async fn local_provider_upgrade_is_atomic_and_preserves_distinct_switches() {
+    let s = TestSite::new().await;
+    let first = r#"export const one=async()=>({
+      config(cfg){cfg.provider.first={api:"https://example.org/v1",npm:"@ai-sdk/openai-compatible",models:{demo:{}}}},
+      auth:{provider:"first",methods:[{type:"api",label:"Fixture"}]}
+    });"#;
+    let both = format!(
+        "{first}\n{}",
+        first.replace("one=", "two=").replace("first", "second")
+    );
+    let installed = s.install_local("provider", "1.0.0", &both, false).await;
+    let items = installed["providers"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let enabled = items[0]["id"].as_str().unwrap();
+    s.post(
+        &format!("admin/plugins/providers/{enabled}"),
+        json!({"action":"enable"}),
+    )
+    .await;
+    let mut broken = value(
+        s.upload(sample_bundle("provider", "2.0.0", first, true))
+            .await,
+    )
+    .await;
+    broken["trusted"] = json!(true);
+    assert_eq!(s.magpie("install", broken).await.status(), 409);
+    let updated = s.install_local("provider", "2.0.0", &both, true).await;
+    let rows = updated["providers"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for old in items {
+        let row = rows.iter().find(|r| r["id"] == old["id"]).unwrap();
+        assert_eq!(row["version"], "2.0.0");
+        assert_eq!(row["enabled"], row["id"] == enabled);
+        assert_eq!(row["update"]["history"][0]["previous"], "1.0.0");
+        assert_eq!(row["update"]["history"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn marketplace_provider_connect() {
+    let s = TestSite::new().await;
+    let src = r#"export default async ()=>({
+ config(cfg){cfg.provider.example={name:"Fixture",api:"https://example.org/v1",npm:"@ai-sdk/openai-compatible",models:{fixture:{}}}},
+ auth:{provider:"example",methods:[{type:"api",label:"Test"},{type:"oauth",label:"code",async authorize(){return {method:"code",url:"https://example.org/login",callback:async code=>code==="ok"?{type:"success",access:"only-sample",refresh:"only-refresh",expires:Date.now()+600000}:{type:"failed"}}}}]}
+ });"#;
+    let installed = s.install_local("provider", "1.0.0", src, true).await;
+    let p = &installed["providers"][0];
+    let id = p["id"].as_str().unwrap();
+    s.post(
+        &format!("admin/plugins/providers/{id}"),
+        json!({"action":"enable"}),
+    )
+    .await;
+    for method in [0, 1] {
+        let mut v=value(s.magpie("connect",json!({"provider":id,"integrity":p["integrity"],"method":method,"key":"only-fake","inputs":{}})).await).await;
+        if method == 1 {
+            assert_eq!(v["mode"], "code");
+            v = value(
+                s.magpie(
+                    "connect/finish",
+                    json!({"session":v["session"],"code":"ok"}),
+                )
+                .await,
+            )
+            .await;
+        }
+        assert_eq!(v["mode"], "connected", "{v}");
+        assert_eq!(v["models"], json!(["fixture"]));
+        assert!(!v.to_string().contains("only-"));
+    }
+}
+
+#[tokio::test]
+async fn external_payment_quote_identifies_merchant_and_fulfils_once() {
+    use md5::{Digest, Md5};
+    let s = TestSite::new().await;
+    let mut site = s.get("admin/site").await["current"].clone();
+    site["features"]["recharge"] = json!(true);
+    value(
+        s.client
+            .put(format!("{}/api/admin/site", s.root))
+            .bearer_auth(&s.admin)
+            .json(&site)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let cfg=value(s.client.patch(format!("{}/api/admin/settings",s.root)).bearer_auth(&s.admin).json(&json!({"epay_api_url":"https://gateway.example.org","epay_pid":"demo","epay_key":"fixture","epay_usd_rate":7.2,"payment_providers":["epay"],"payment_enabled":true})).send().await.unwrap()).await;
+    assert!(!cfg.to_string().contains("fixture"));
+    assert_eq!(
+        s.get("payment/providers").await["recharge"][0]["value"],
+        "epay"
+    );
+    let order = s
+        .post("orders", json!({"amount":1.25,"provider":"epay"}))
+        .await["order"]
+        .clone();
+    let number = order["out_trade_no"].as_str().unwrap();
+    let callback = |number: &str, pid: &str, amount: &str, trade: &str| {
+        let data = format!(
+            "money={amount}&out_trade_no={number}&pid={pid}&trade_no={trade}&trade_status=TRADE_SUCCESS&type=alipay"
+        );
+        let sig = hex::encode(Md5::digest(format!("{data}fixture")));
+        s.client
+            .post(format!("{}/pay/notify/epay", s.root))
+            .body(format!("{data}&sign={sig}"))
+            .send()
+    };
+    assert_eq!(
+        callback(number, "other", "9.00", "T1")
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        callback(number, "demo", "9.01", "T1")
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        s.get(&format!("orders/{number}")).await["order"]["status"],
+        "pending"
+    );
+    let (a, b) = tokio::join!(
+        callback(number, "demo", "9.00", "T1"),
+        callback(number, "demo", "9.00", "T1")
+    );
+    assert_eq!(a.unwrap().status(), 200);
+    assert_eq!(b.unwrap().status(), 200);
+    assert_eq!(
+        s.get(&format!("orders/{number}")).await["order"]["status"],
+        "completed"
+    );
+    let second = s
+        .post("orders", json!({"amount":1.25,"provider":"epay"}))
+        .await["order"]
+        .clone();
+    let n2 = second["out_trade_no"].as_str().unwrap();
+    assert_eq!(
+        callback(n2, "demo", "9.00", "T1").await.unwrap().status(),
+        400
+    );
+    s.post(
+        &format!("checkout/orders/{}/cancel", second["id"]),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        callback(n2, "demo", "9.00", "T2").await.unwrap().status(),
+        400
+    );
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(
+                db::scalar(
+                    c,
+                    "SELECT count(*) FROM redeem_codes WHERE status='used' AND code LIKE 'PAY-%'",
+                    []
+                )?,
+                1
+            );
+            assert_eq!(
+                db::scalar(
+                    c,
+                    "SELECT count(*) FROM credit_ledger WHERE reason='recharge' AND amount=1.25",
+                    []
+                )?,
+                1
+            );
+            assert_eq!(
+                db::scalar(
+                    c,
+                    "SELECT count(*) FROM payment_checks WHERE reason<>'matched'",
+                    []
+                )?,
+                3
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let vid = publish_plan(&s).await;
+    let quote = s
+        .post(
+            "checkout/quotes",
+            json!({"kind":"purchase","version_id":vid,"provider":"epay"}),
+        )
+        .await;
+    let subscription = s
+        .post(
+            &format!(
+                "checkout/quotes/{}/confirm",
+                quote["quote_id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+    let n3 = subscription["out_trade_no"].as_str().unwrap();
+    assert_eq!(
+        callback(
+            n3,
+            "demo",
+            &format!("{:.2}", quote["pay"].as_f64().unwrap()),
+            "T3"
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(
+        s.get("subscriptions").await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pool_preview_matches_filters_and_rejects_stale_changes() {
+    let s = TestSite::new().await;
+    let copy = s
+        .post(
+            "admin/pool/accounts/1/duplicate",
+            json!({"identity":"copy","pool_kind":"key","paused":true}),
+        )
+        .await;
+    assert_eq!(copy["account"]["id"], 2);
+    assert!(!copy.to_string().contains("fake-upstream"));
+    let preview = "admin/pool/preview";
+    let bulk = "admin/pool/bulk";
+    let filter = json!({"pool_kind":"key","schedulable":true,"privacy_mode":"__unset__"});
+    let first = s.post(preview, json!({"filters":filter})).await;
+    let page = s
+        .get("admin/pool?pool_kind=key&schedulable=true&privacy_mode=__unset__")
+        .await;
+    assert_eq!(first["count"], 1);
+    assert_eq!(first["count"], page["total"]);
+    let selected = s
+        .post(
+            preview,
+            json!({"ids":[1,2,2,999],"filters":{"pool_kind":"key"}}),
+        )
+        .await;
+    assert_eq!(selected["count"], 2);
+    let ver = json!({"1":selected["targets"][0]["version"],"2":selected["targets"][1]["version"]});
+    assert_eq!(ver["1"], first["targets"][0]["version"]);
+    assert!(!selected.to_string().contains("fake-upstream"));
+    assert_eq!(
+        s.client
+            .post(format!("{}/api/{preview}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"ids":[1,2],"filters":{"pool_kind":"account"}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let r = s
+        .post(
+            bulk,
+            json!({"action":"edit","ids":[2],"changes":{"name":"changed"},"versions":ver}),
+        )
+        .await;
+    assert_eq!(r["success"], 1);
+    value(
+        s.call("normal-traffic", "hello", false, 2)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let r = s
+        .post(
+            bulk,
+            json!({"action":"pause","ids":[1,2,1],"pool_kind":"key","versions":ver}),
+        )
+        .await;
+    assert_eq!(r["success"], 1, "{r}");
+    assert_eq!(r["failed"], 1);
+    assert_eq!(r["results"][1]["id"], 2);
+    assert_eq!(s.post(preview, json!({"filters":filter})).await["count"], 0);
+    assert_eq!(
+        s.post(bulk, json!({"action":"delete","ids":[1,2],"versions":ver}))
+            .await["success"],
+        0
+    );
+    assert_eq!(
+        s.post(
+            bulk,
+            json!({"action":"resume","ids":[1],"pool_kind":"account"})
+        )
+        .await["success"],
+        0
+    );
+    let v = s.post(preview, json!({"ids":[2]})).await;
+    let r=s.post(bulk,json!({"action":"delete","ids":[2],"pool_kind":"key","versions":{"2":v["targets"][0]["version"]}})).await;
+    assert_eq!(r["success"], 1);
+    assert_eq!(s.get("admin/pool").await["total"], 1);
+    close(&s.get("me").await["balance"], 0.70);
+}
+
+#[tokio::test]
+async fn privacy_export_owner_encryption_and_cleanup_scope() {
+    use std::io::{Cursor, Read};
+    let s = TestSite::new().await;
+    value(
+        s.call("my-usage", "private input text", false, 2)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    async fn ready(s: &TestSite) -> String {
+        let task = s.post("data/export", json!({})).await;
+        let id = task["id"].as_str().unwrap();
+        for _ in 0..60 {
+            let data = s.get("data").await;
+            let item = data["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap();
+            assert_ne!(item["state"], "failed", "{item}");
+            if item["state"] == "ready" {
+                return id.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("export timed out")
+    }
+    let id = ready(&s).await;
+    let url = format!("{}/api/data/files/{id}", s.root);
+    assert_eq!(s.client.get(&url).send().await.unwrap().status(), 401);
+    let download = || s.client.get(&url).bearer_auth(&s.admin).send();
+    let response = download().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    let mut zip = zip::ZipArchive::new(Cursor::new(response.bytes().await.unwrap())).unwrap();
+    let mut contents = String::new();
+    for i in 0..zip.len() {
+        zip.by_index(i)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+    }
+    assert!(contents.contains("my-usage") && contents.contains("admin@example.org"));
+    assert!(
+        !contents.contains(&s.key)
+            && !contents.contains("private input text")
+            && !contents.contains("password_hash")
+    );
+    let vault = rusqlite::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    assert_eq!(
+        db::scalar(
+            &vault,
+            "SELECT count(*) FROM jobs WHERE substr(payload,1,2)=X'504B' OR downloads<>1",
+            []
+        )
+        .unwrap(),
+        0
+    );
+    let preview = s.post("data/preview", json!({"packages":true})).await;
+    ready(&s).await;
+    let confirm = |v: &Value| {
+        s.client
+            .post(format!("{}/api/data/cleanup", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"preview_id":v["preview_id"],"phrase":"确认清理"}))
+            .send()
+    };
+    assert_eq!(confirm(&preview).await.unwrap().status(), 409);
+    let fresh = s.post("data/preview", json!({"packages":true})).await;
+    assert_eq!(fresh["counts"]["packages"], 2);
+    value(confirm(&fresh).await.unwrap()).await;
+    assert_eq!(download().await.unwrap().status(), 409);
+    assert_eq!(
+        db::scalar(
+            &vault,
+            "SELECT count(*) FROM jobs WHERE payload IS NOT NULL",
+            []
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(s.get("data").await["packages"], 0);
+    close(&s.get("me").await["balance"], 0.70);
+}
+
+#[tokio::test]
+async fn guard_respects_retention_and_blocks_before_debit() {
+    let s = TestSite::new().await;
+    let endpoint = "admin/site/prompt-audit";
+    let put = |path: &str, cfg: &Value| {
+        s.client
+            .put(format!("{}/api/{path}", s.root))
+            .bearer_auth(&s.admin)
+            .json(cfg)
+            .send()
+    };
+    let state = s.get(endpoint).await;
+    let mut cfg = state["current"].clone();
+    assert_eq!(state["scanners"].as_object().unwrap().len(), 9);
+    assert_eq!(cfg["enabled"], false);
+    cfg["enabled"] = json!(true);
+    cfg["blocking"] = json!(true);
+    // Private addresses are refused before any connection to the configured node.
+    cfg["nodes"] = json!([{"id":"local","enabled":true,"model":"guard","name":"test",
+        "base_url":"https://127.0.0.1","api_key":"fake-guard-secret","timeout":500,"limit":200}]);
+    let mut saved = value(put(endpoint, &cfg).await.unwrap()).await;
+    assert!(!saved.to_string().contains("fake-guard-secret"));
+    assert_eq!(saved["nodes"][0]["configured"], true);
+    assert_eq!(put(endpoint, &cfg).await.unwrap().status(), 409);
+    let mut moved = saved.clone();
+    moved["nodes"][0]["base_url"] = json!("https://example.test");
+    assert_eq!(put(endpoint, &moved).await.unwrap().status(), 400);
+    assert_eq!(
+        s.call("blocked", "private", false, 2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    close(&s.get("me").await["balance"], 1.);
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(c, "SELECT count(*) FROM wallet_holds", []))
+            .await
+            .unwrap(),
+        0
+    );
+    saved["blocking"] = json!(false);
+    saved["capacity"] = json!(1);
+    let mut cfg = value(put(endpoint, &saved).await.unwrap()).await;
+    value(
+        s.call("async-one", "private entry", false, 2)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(
+        s.call("async-two", "another entry", false, 2)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let state = s.get(endpoint).await;
+    assert_eq!(state["runtime"]["queue"]["queued"], 1);
+    assert_eq!(state["runtime"]["metrics"]["dropped"], 1);
+    let vault = rusqlite::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    assert_eq!(
+        db::scalar(
+            &vault,
+            "SELECT instr(CAST(payload AS TEXT),'private entry') FROM guard_queue",
+            []
+        )
+        .unwrap(),
+        0
+    );
+    value(put("data/retention", &json!({"zero":true})).await.unwrap()).await;
+    assert_eq!(s.get("data").await["zero"], true);
+    assert_eq!(
+        db::scalar(&vault, "SELECT count(*) FROM guard_queue", []).unwrap(),
+        0
+    );
+    cfg["blocking"] = json!(true);
+    value(put(endpoint, &cfg).await.unwrap()).await;
+    value(s.call("skip", "private", false, 2).send().await.unwrap()).await;
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
+    let insert = |rid: &str| {
+        vault.execute("INSERT INTO guard_events(owner,at,expires,uid,endpoint,model,rid,digest,decision,risk,meta,prompt) VALUES('different-owner',1,?,1,'chat','local',?,'hash','flag','high','{}',X'00')",rusqlite::params![bit_api::now()+600,rid]).unwrap()
+    };
+    insert("one");
+    let first = s.get("admin/site/prompt-audit/events?q=one").await;
+    assert_eq!(first["total"], 1);
+    assert!(first["items"][0].get("email").is_none());
+    let delete = "admin/site/prompt-audit/delete";
+    let mut body = json!({"filters":{"risk":"high"},"ids":[]});
+    let preview = s.post(delete, body.clone()).await;
+    assert_eq!(preview["count"], 1);
+    insert("two");
+    body["preview_id"] = preview["preview_id"].clone();
+    assert_eq!(s.post(delete, body.clone()).await["deleted"], 1);
+    assert_eq!(
+        s.get("admin/site/prompt-audit/events").await["items"][0]["rid"],
+        "two"
+    );
+    assert_eq!(
+        s.client
+            .post(format!("{}/api/{delete}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+}
+
+#[tokio::test]
+async fn tickets_enforce_visibility_revision_and_file_access() {
+    let s = TestSite::new().await;
+    s.app.db.run(|c|{
+        c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) SELECT 'member@example.org',password_hash,group_id,'MEMBER',created_at FROM users WHERE id=1",[])?;
+        Ok(())
+    }).await.unwrap();
+    let url = |path: &str| format!("{}/api/{path}", s.root);
+    let login = value(
+        s.client
+            .post(url("login"))
+            .json(&json!({"email":"member@example.org","password":"only-test-pass"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap();
+    let read = |path: &str| s.client.get(url(path)).bearer_auth(token).send();
+    let post = |path: &str, b: Value| s.client.post(url(path)).bearer_auth(token).json(&b).send();
+    let file = json!({"name":"工单.txt","content":"aGVsbG8="});
+    let req = json!({"submission":"ticket-0001","kind":"ticket","category":"model","title":"询问模型","note":"客服您好","file":file});
+    let first = value(post("service/cases", req.clone()).await.unwrap()).await;
+    let second = value(post("service/cases", req).await.unwrap()).await;
+    assert_eq!(first, second);
+    assert_eq!(first["id"], 1);
+    assert_eq!(
+        s.client
+            .get(url("service/cases/1"))
+            .bearer_auth(&s.admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        read("service/cases?staff=true").await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        read("service/cases/1?staff=true").await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        s.get("service/cases?staff=true&owner=unassigned&q=模型")
+            .await["total"],
+        1
+    );
+    let path = "ops/desk/cases/1/actions";
+    let view = "service/cases/1?staff=true";
+    let detail = s.get(view).await;
+    assert_eq!(detail["revision"], 1);
+    assert_eq!(detail["actions"][0], "claim");
+    let bytes = s
+        .client
+        .get(url("service/cases/1/files/1?staff=true"))
+        .bearer_auth(&s.admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bytes.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(bytes.bytes().await.unwrap().as_ref(), b"hello");
+    s.post(path, json!({"action":"claim","revision":1})).await;
+    let stale = s
+        .client
+        .post(url(path))
+        .bearer_auth(&s.admin)
+        .json(&json!({"action":"resolve","note":"old","revision":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    s.post(
+        path,
+        json!({"action":"note","note":"staff private","revision":2,"file":file}),
+    )
+    .await;
+    let staff = s.get(view).await;
+    assert_eq!(staff["events"][2]["private"], 1);
+    assert_eq!(read("service/cases/1/files/3").await.unwrap().status(), 403);
+    let customer = value(read("service/cases/1").await.unwrap()).await;
+    assert_eq!(customer["events"].as_array().unwrap().len(), 2);
+    assert!(customer.get("assignee").is_none());
+    assert!(!customer.to_string().contains("staff private"));
+    assert_eq!(
+        value(read("service/cases").await.unwrap()).await["items"][0]["unread"],
+        0
+    );
+    s.post(path, json!({"action":"reply","note":"请确认","revision":3}))
+        .await;
+    assert_eq!(
+        value(read("service/cases").await.unwrap()).await["items"][0]["unread"],
+        1
+    );
+    value(
+        post("service/cases/1/actions", json!({"action":"close"}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get("service/cases?staff=1&pending=1").await["total"], 0);
+    assert_eq!(s.get(view).await["actions"], json!([]));
+    assert!(
+        s.get("ops/desk/audit/1").await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["result"] == "denied")
+    );
+}
+
+#[tokio::test]
+async fn refundable_principal_excludes_grants_locks_and_unproven_history() {
+    let s = TestSite::new().await;
+    close(&s.get("service/basis").await["refundable"], 0.);
+    s.app.db.run(|c|db::write(c,|tx|{
+        tx.execute("UPDATE credit_ledger SET idem_key='recharge:demo-1' WHERE idem_key='fixture'",[])?;
+        tx.execute("INSERT INTO orders(user_id,out_trade_no,amount,pay_amount,pay_merchant_id,provider,payment_trade_no,status,paid_at,completed_at,created_at) VALUES(1,'demo-1',1,1,'mock','mock','MOCK-demo-1','completed',1,2,1)",[])?;
+        tx.execute("INSERT INTO credit_ledger(user_id,amount,reason,idem_key,balance_after,created_at) VALUES(1,2,'checkin','bonus-test',3,3)",[])?;
+        tx.execute("UPDATE users SET balance=3 WHERE id=1",[])?;
+        Ok(())
+    })).await.unwrap();
+    let basis = s.get("service/basis").await;
+    close(&basis["principal"], 1.);
+    close(&basis["other"], 2.);
+    let response = s
+        .call("verified-service", "hello", false, 10)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let pending = s.call("waiting-service", "wait", false, 100).send();
+    let task = tokio::spawn(pending);
+    tokio::time::timeout(std::time::Duration::from_secs(3), s.mock.inside.notified())
+        .await
+        .unwrap();
+    let held = s.get("service/basis").await;
+    close(&held["principal"], 0.7);
+    let wallet = s.get("wallet?view=orders").await;
+    assert_eq!(wallet["summary"]["refundable"], held["refundable"]);
+    assert_eq!(wallet["summary"]["principal"], held["principal"]);
+    assert_eq!(wallet["items"][0]["refundable"], held["refundable"]);
+    assert!(held["reserved"].as_f64().unwrap() > 0.0);
+    close(
+        &held["refundable"],
+        0.7 - held["reserved"].as_f64().unwrap(),
+    );
+    s.mock.go.notify_one();
+    assert!(task.await.unwrap().unwrap().status().is_success());
+    let evidence=s.post("service/cases",json!({"kind":"dispute","submission":"test-dispute","title":"确认费用","note":"用量","request_id":"verified-service"})).await;
+    assert_eq!(evidence["id"], 1);
+    let dispute = s.get("service/cases/1").await;
+    assert_eq!(dispute["evidence"]["model"], "local");
+    close(&dispute["evidence"]["debit"], 0.3);
+    assert!(dispute["evidence"]["pricing"].get("client_ip").is_none());
+    let basis = s.get("service/basis").await;
+    close(&basis["refundable"], 0.4);
+    s.app.db.run(|c|{
+        c.execute("INSERT INTO wallet_changes(user_id,actor,action,amount,reason,version,created_at,state) VALUES(1,2,'freeze',0.10,'test','v',10,'approved')",[])?;
+        Ok(())
+    }).await.unwrap();
+    close(&s.get("service/basis").await["refundable"], 0.3);
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE credit_ledger SET balance_after=4 WHERE idem_key='bonus-test'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let broken = s.get("service/basis").await;
+    assert_eq!(broken["verified_history"], false);
+    close(&broken["refundable"], 0.);
+}
+
+async fn after_sales_fixture() -> (TestSite, Value, Value) {
+    let s = TestSite::new().await;
+    s.app.db.run(|c|db::write(c,|tx|{
+        tx.execute("UPDATE credit_ledger SET idem_key='recharge:verified' WHERE idem_key='fixture'",[])?;
+        tx.execute("INSERT INTO orders(user_id,out_trade_no,amount,pay_amount,pay_merchant_id,provider,payment_trade_no,status,paid_at,completed_at,created_at)
+            VALUES(1,'verified',1,1,'mock','mock','MOCK-verified','completed',1,2,1)",[])?;
+        for (addr,code) in [("maker@example.org","MAKER"),("reviewer@example.org","REVIEW")]{
+            tx.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at,role) SELECT ?,password_hash,group_id,?,created_at,'admin' FROM users WHERE id=1",[addr,code])?;
+        }
+        db::put_setting(tx,"payment_providers",&json!(["mock"]))?;
+        Ok(())
+    })).await.unwrap();
+    let login = |email: &str| {
+        s.client
+            .post(format!("{}/api/login", s.root))
+            .json(&json!({"email":email,"password":"only-test-pass"}))
+            .send()
+    };
+    let first = value(login("maker@example.org").await.unwrap()).await;
+    let second = value(login("reviewer@example.org").await.unwrap()).await;
+    (s, first, second)
+}
+
+#[tokio::test]
+async fn dispute_and_mock_return_check_receipts_and_independent_approval() {
+    let (s, first, second) = after_sales_fixture().await;
+    let maker = first["token"].as_str().unwrap();
+    let reviewer = second["token"].as_str().unwrap();
+    let act = |cid: i64, token: &str, b: Value| {
+        s.client
+            .post(format!("{}/api/ops/desk/cases/{cid}/actions", s.root))
+            .bearer_auth(token)
+            .json(&b)
+            .send()
+    };
+    value(s.call("case-bill", "hello", false, 2).send().await.unwrap()).await;
+    s.post("service/cases",json!({"submission":"metering-case","kind":"dispute","request_id":"case-bill","title":"计费争议","note":"请核查计费"})).await;
+    assert_eq!(
+        act(
+            1,
+            reviewer,
+            json!({"action":"correct","revision":1,"note":"too much","amount":0.4})
+        )
+        .await
+        .unwrap()
+        .status(),
+        409
+    );
+    let correction = json!({"action":"correct","revision":1,"note":"adjust","amount":0.2});
+    value(act(1, reviewer, correction.clone()).await.unwrap()).await;
+    assert_eq!(act(1, reviewer, correction).await.unwrap().status(), 409);
+    close(&s.get("service/basis").await["refundable"], 0.9);
+    s.post("service/cases",json!({"submission":"refund-case","kind":"refund","balance":true,"amount":0.5,"title":"余额退款","note":"测试","expected":"原路退还"})).await;
+    value(
+        act(2, maker, json!({"revision":1,"action":"claim"}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(
+        act(
+            2,
+            maker,
+            json!({"revision":2,"action":"draft","amount":0.5,"policy":"unused","note":"review"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    value(
+        act(
+            2,
+            maker,
+            json!({"revision":3,"action":"submit","note":"submit"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    close(&s.get("service/basis").await["frozen"], 0.5);
+    let approve = json!({"revision":4,"action":"approve","note":"checked"});
+    assert_eq!(act(2, maker, approve.clone()).await.unwrap().status(), 409);
+    value(act(2, reviewer, approve).await.unwrap()).await;
+    let exec = json!({"revision":5,"action":"execute","note":"approved"});
+    assert_eq!(act(2, reviewer, exec.clone()).await.unwrap().status(), 409);
+    s.app.db.run(|c|{c.execute("INSERT INTO mock_returns VALUES('AS-2-1','{\"result\":\"success\",\"merchant\":\"wrong\"}')",[])?;Ok(())}).await.unwrap();
+    assert_eq!(
+        value(act(2, maker, exec).await.unwrap()).await["state"],
+        "unknown"
+    );
+    close(&s.get("me").await["balance"], 0.9);
+    assert_eq!(
+        value(
+            act(
+                2,
+                maker,
+                json!({"revision":7,"action":"query","note":"check"})
+            )
+            .await
+            .unwrap()
+        )
+        .await["state"],
+        "unknown"
+    );
+    s.app.db.run(|c|{
+        let proof=json!({"execution":"AS-2-1","receipt":"MOCK-RETURN-AS-2-1","order":"verified","merchant":"mock","channel_trade":"MOCK-verified","paid":0.5,"unit":"USD","result":"success"});
+        c.execute("UPDATE mock_returns SET reply=? WHERE execution='AS-2-1'",[proof.to_string()])?;
+        Ok(())
+    }).await.unwrap();
+    let query = json!({"revision":8,"action":"query","note":"check"});
+    let (a, b) = tokio::join!(act(2, maker, query.clone()), act(2, maker, query));
+    assert_eq!(value(a.unwrap()).await["state"], "refunded");
+    assert_eq!(value(b.unwrap()).await["state"], "refunded");
+    close(&s.get("me").await["balance"], 0.4);
+    let basis = s.get("service/basis").await;
+    close(&basis["frozen"], 0.);
+    close(&basis["refundable"], 0.4);
+    let mut site = s.get("admin/site").await["current"].clone();
+    site["features"]["invoices"] = json!(true);
+    value(
+        s.client
+            .put(format!("{}/api/admin/site", s.root))
+            .bearer_auth(&s.admin)
+            .json(&site)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let invoice = json!({"kind":"invoice","orders":["verified"],"buyer":"测试客户","submission":"first-issue"});
+    let cid = s.post("service/cases", invoice.clone()).await["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(s.post("service/cases", invoice).await["id"], cid);
+    close(&s.get("service/basis").await["refundable"], 0.);
+    value(
+        act(
+            cid,
+            reviewer,
+            json!({"revision":1,"action":"approve","note":"复核通过"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let issue = json!({"revision":2,"action":"issue","note":"测试开具"});
+    assert_eq!(
+        act(cid, reviewer, issue.clone()).await.unwrap().status(),
+        409
+    );
+    value(act(cid, maker, issue).await.unwrap()).await;
+    let path = format!("{}/api/service/cases/{cid}/invoice", s.root);
+    assert!(
+        s.client
+            .get(&path)
+            .bearer_auth(&s.admin)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("测试客户")
+    );
+    value(
+        act(
+            cid,
+            reviewer,
+            json!({"revision":3,"action":"red","note":"重开"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    close(&s.get("service/basis").await["refundable"], 0.4);
+    s.post(
+        &format!("service/cases/{cid}/actions"),
+        json!({"action":"reissue","buyer":"新抬头"}),
+    )
+    .await;
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(
+                c,
+                "SELECT count(*) FROM credit_ledger WHERE reason='refund'",
+                []
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+}

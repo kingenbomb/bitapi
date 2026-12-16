@@ -1,0 +1,360 @@
+//! Native Messages provider. Return canonical chat events to the shared gateway and billing path.
+use crate::*;
+use futures_util::StreamExt;
+fn bad() -> Error {
+    Error::bad("此上游无法保留请求中的内容或工具语义")
+}
+fn invalid() -> Error {
+    Error::upstream("Messages 响应不完整")
+}
+fn blocks(v: &Value) -> Result<Vec<Value>> {
+    if let Some(s) = v.as_str() {
+        return Ok(vec![json!({"type":"text","text":s})]);
+    }
+    if v.is_null() {
+        return Ok(vec![]);
+    }
+    v.as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|block| match text(&block["type"]) {
+            "text" => Ok(block.clone()),
+            "image_url" => {
+                let image = &block["image_url"];
+                let url = image
+                    .as_str()
+                    .or_else(|| image["url"].as_str())
+                    .ok_or_else(bad)?;
+                let source = if let Some(data) = url.strip_prefix("data:image/") {
+                    let (media, payload) = data.split_once(";base64,").ok_or_else(bad)?;
+                    json!({"type":"base64","media_type":format!("image/{media}"),"data":payload})
+                } else if url.starts_with("https://") {
+                    json!({"type":"url","url":url})
+                } else {
+                    return Err(bad());
+                };
+                Ok(json!({"type":"image","source":source}))
+            }
+            _ => Err(bad()),
+        })
+        .collect()
+}
+pub fn payload(b: &Value) -> Result<Value> {
+    if b["n"].as_i64().unwrap_or(1) != 1
+        || !b["functions"].is_null()
+        || !b["function_call"].is_null()
+        || b["response_format"]["type"]
+            .as_str()
+            .is_some_and(|x| x != "text")
+    {
+        return Err(bad());
+    }
+    let mut system = vec![];
+    let mut messages = Vec::<Value>::new();
+    for m in b["messages"].as_array().ok_or_else(bad)? {
+        let mut role = required(m, "role")?;
+        let mut content = blocks(&m["content"])?;
+        match role {
+            "system" | "developer" => {
+                system.extend(content);
+                continue;
+            }
+            "tool" => {
+                role = "user";
+                content = vec![
+                    json!({"type":"tool_result","tool_use_id":required(m,"tool_call_id")?,"content":content}),
+                ]
+            }
+            "assistant" => {
+                for t in m["tool_calls"].as_array().into_iter().flatten() {
+                    if t["type"] != "function" {
+                        return Err(bad());
+                    }
+                    let f = &t["function"];
+                    let args = match &f["arguments"] {
+                        Value::String(s) if !s.is_empty() => {
+                            serde_json::from_str(s).map_err(|_| bad())?
+                        }
+                        v if v.is_object() => v.clone(),
+                        _ => json!({}),
+                    };
+                    if !args.is_object() {
+                        return Err(bad());
+                    }
+                    content.push(json!({"type":"tool_use","name":required(f,"name")?,"id":required(t,"id")?,"input":args}));
+                }
+            }
+            "user" => (),
+            _ => return Err(bad()),
+        }
+        if let Some(last) = messages.last_mut().filter(|v| v["role"] == role) {
+            last["content"].as_array_mut().unwrap().extend(content)
+        } else {
+            messages.push(json!({"role":role,"content":content}))
+        }
+    }
+    let mut result = json!({"model":b["model"],"stream":b["stream"]==true,"max_tokens":b["max_completion_tokens"].as_i64().or_else(||b["max_tokens"].as_i64()).unwrap_or(4096),"messages":messages});
+    if !system.is_empty() {
+        result["system"] = json!(system)
+    }
+    for k in ["temperature", "top_k", "top_p", "cache_control", "thinking"] {
+        if !b[k].is_null() {
+            result[k] = b[k].clone()
+        }
+    }
+    if !b["stop"].is_null() {
+        result["stop_sequences"] = if b["stop"].is_string() {
+            json!([b["stop"]])
+        } else {
+            b["stop"].clone()
+        }
+    }
+    let mut tools = vec![];
+    for t in b["tools"].as_array().into_iter().flatten() {
+        if t["type"] != "function" {
+            return Err(bad());
+        }
+        let f = &t["function"];
+        let mut tool = json!({"name":required(f,"name")?,"description":text(&f["description"]),"input_schema":f.get("parameters").cloned().unwrap_or(json!({"type":"object","properties":{}}))});
+        if let Some(v) = f.get("strict") {
+            tool["strict"] = v.clone()
+        }
+        if let Some(v) = t.get("cache_control") {
+            tool["cache_control"] = v.clone()
+        }
+        tools.push(tool)
+    }
+    if !tools.is_empty() {
+        result["tools"] = json!(tools);
+        let t = &b["tool_choice"];
+        result["tool_choice"] = match t.as_str() {
+            Some("auto" | "none") => json!({"type":t}),
+            Some("required") => json!({"type":"any"}),
+            None if t.is_null() => json!({"type":"auto"}),
+            None if t["type"] == "function" => {
+                json!({"type":"tool","name":required(&t["function"],"name")?})
+            }
+            _ => return Err(bad()),
+        };
+        if b["parallel_tool_calls"] == false && result["tool_choice"]["type"] != "none" {
+            result["tool_choice"]["disable_parallel_tool_use"] = json!(true)
+        }
+    }
+    Ok(result)
+}
+fn usage(v: &Value) -> Value {
+    let (Some(i), Some(o)) = (v["input_tokens"].as_u64(), v["output_tokens"].as_u64()) else {
+        return Value::Null;
+    };
+    let read = v["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let write = v["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let input = i.saturating_add(read).saturating_add(write);
+    json!({"prompt_tokens":input,"completion_tokens":o,"total_tokens":input.saturating_add(o),"prompt_tokens_details":{"cached_tokens":read,"cache_write_tokens":write}})
+}
+fn stop(v: &Value) -> Result<&'static str> {
+    Ok(match text(v) {
+        "tool_use" => "tool_calls",
+        "max_tokens" | "model_context_window_exceeded" => "length",
+        "stop_sequence" | "end_turn" => "stop",
+        "refusal" => "content_filter",
+        _ => return Err(invalid()),
+    })
+}
+fn completion(v: &Value, model: &str) -> Result<Value> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tools = vec![];
+    for b in v["content"].as_array().ok_or_else(invalid)? {
+        match text(&b["type"]){
+    "text"=>content.push_str(text(&b["text"])),
+    "thinking"=>reasoning.push_str(text(&b["thinking"])),
+    "tool_use"=>tools.push(json!({"type":"function","id":b["id"],"function":{"name":b["name"],"arguments":b["input"].to_string()}})),
+    _=>return Err(invalid())
+   }
+    }
+    if content.is_empty() && reasoning.is_empty() && tools.is_empty() {
+        return Err(invalid());
+    }
+    let mut m = json!({"role":"assistant","content":(!content.is_empty()).then_some(content)});
+    if !reasoning.is_empty() {
+        m["reasoning_content"] = json!(reasoning)
+    }
+    if !tools.is_empty() {
+        m["tool_calls"] = json!(tools)
+    }
+    Ok(
+        json!({"id":v["id"],"object":"chat.completion","created":now(),"model":model,"choices":[{"index":0,"message":m,"finish_reason":stop(&v["stop_reason"])?}],"usage":usage(&v["usage"])}),
+    )
+}
+#[derive(Default)]
+struct Decoder {
+    id: String,
+    usage: Value,
+    finish: Option<&'static str>,
+    index: i64,
+    tools: HashMap<i64, (i64, Option<Value>)>,
+}
+impl Decoder {
+    fn feed(&mut self, v: &Value, model: &str) -> Result<Option<String>> {
+        let mut d = json!({});
+        let idx = int(&v["index"]);
+        let mut done = false;
+        match text(&v["type"]) {
+            "ping" => return Ok(None),
+            "message_start" => {
+                self.id = required(&v["message"], "id")?.to_owned();
+                self.usage = v["message"]["usage"].clone();
+                self.usage["output_tokens"] = Value::Null;
+                d["role"] = json!("assistant")
+            }
+            _ if self.id.is_empty() => return Err(invalid()),
+            "content_block_start" => {
+                let b = &v["content_block"];
+                match text(&b["type"]) {
+                    "text" => d["content"] = b["text"].clone(),
+                    "thinking" => d["reasoning_content"] = b["thinking"].clone(),
+                    "tool_use" => {
+                        let index = self.index;
+                        self.index += 1;
+                        self.tools.insert(idx, (index, Some(b["input"].clone())));
+                        d["tool_calls"] = json!([{"index":index,"id":b["id"],"type":"function","function":{"name":b["name"],"arguments":""}}])
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
+            "content_block_delta" => {
+                let delta = &v["delta"];
+                match text(&delta["type"]) {
+                    "text_delta" => d["content"] = delta["text"].clone(),
+                    "thinking_delta" => d["reasoning_content"] = delta["thinking"].clone(),
+                    "signature_delta" => return Ok(None),
+                    "input_json_delta" => {
+                        let (index, initial) = self.tools.get_mut(&idx).ok_or_else(invalid)?;
+                        *initial = None;
+                        d["tool_calls"] =
+                            json!([{"index":index,"function":{"arguments":delta["partial_json"]}}])
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
+            "content_block_stop" => {
+                if let Some((index, Some(initial))) = self.tools.remove(&idx) {
+                    d["tool_calls"] =
+                        json!([{"index":index,"function":{"arguments":initial.to_string()}}])
+                } else {
+                    return Ok(None);
+                }
+            }
+            "message_delta" => {
+                self.finish = Some(stop(&v["delta"]["stop_reason"])?);
+                if let Some(map) = v["usage"].as_object() {
+                    self.usage
+                        .as_object_mut()
+                        .ok_or_else(invalid)?
+                        .extend(map.clone())
+                }
+                return Ok(None);
+            }
+            "message_stop" if self.finish.is_some() && self.tools.is_empty() => done = true,
+            _ => return Err(invalid()),
+        }
+        let mut event = json!({"id":self.id,"model":model,"created":now(),"object":"chat.completion.chunk","choices":[{"index":0,"delta":d,"finish_reason":if done{self.finish}else{None}}]});
+        if done {
+            event["usage"] = usage(&self.usage)
+        }
+        Ok(Some(format!(
+            "data: {event}\n\n{}",
+            if done { "data: [DONE]\n\n" } else { "" }
+        )))
+    }
+}
+pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<reqwest::Response> {
+    if !stream {
+        let raw = gateway::read_response(r).await?;
+        let v = completion(&serde_json::from_slice(&raw).map_err(|_| invalid())?, model)?;
+        return Ok(axum::http::Response::builder()
+            .header("content-type", "application/json")
+            .body(reqwest::Body::from(v.to_string()))
+            .unwrap()
+            .into());
+    }
+    let model = model.to_string();
+    let frames = async_stream::try_stream! {
+       let mut src=r.bytes_stream();let mut parser=gateway::Events::default();let mut decoder=Decoder::default();
+       while let Some(chunk)=src.next().await{
+          for &byte in chunk.map_err(|_|invalid())?.iter(){
+            if let Some(data)=parser.push(byte)?{
+               let event:Value=serde_json::from_str(&data).map_err(|_|invalid())?;
+               if let Some(s)=decoder.feed(&event,&model)?{yield bytes::Bytes::from(s)}
+               if event["type"]=="message_stop"{return}
+            }
+          }
+       }
+       Err(invalid())?
+    };
+    let frames = frames.map(|v: Result<bytes::Bytes>| v);
+    Ok(axum::http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(reqwest::Body::wrap_stream(frames))
+        .unwrap()
+        .into())
+}
+pub async fn send(
+    client: reqwest::Client,
+    url: &str,
+    key: &str,
+    timeout: u64,
+    b: &Value,
+) -> Result<reqwest::Response> {
+    let res = client
+        .post(url)
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .timeout(Duration::from_secs(timeout))
+        .json(&payload(b)?)
+        .send()
+        .await
+        .map_err(|_| Error::upstream("Messages 上游不可用"))?;
+    if !res.status().is_success() {
+        return Err(Error::new(res.status(), "Messages 请求失败".into()));
+    }
+    convert(res, text(&b["model"]), b["stream"] == true).await
+}
+pub async fn models(app: &App, base: &str, key: &str) -> Result<Value> {
+    let mut names = vec![];
+    let mut cursor = String::new();
+    for _ in 0..10 {
+        let mut req = app
+            .client
+            .get(format!("{}/models", base.trim_end_matches('/')))
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .query(&[("limit", "100")])
+            .timeout(Duration::from_secs(15));
+        if !cursor.is_empty() {
+            req = req.query(&[("after_id", &cursor)])
+        }
+        let v = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| invalid())?
+            .json::<Value>()
+            .await
+            .map_err(|_| invalid())?;
+        names.extend(
+            v["data"]
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .filter_map(|x| x["id"].as_str())
+                .filter(|n| channels::valid_model(n))
+                .map(str::to_owned),
+        );
+        if v["has_more"] != true {
+            break;
+        }
+        cursor = required(&v, "last_id")?.to_owned()
+    }
+    Ok(json!({"models":names}))
+}

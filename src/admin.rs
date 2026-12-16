@@ -1,0 +1,381 @@
+use crate::{db::*, *};
+use rusqlite::{Connection, params, params_from_iter};
+
+fn yes(v: &Value) -> bool {
+    v == true || v == 1
+}
+pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
+    if cx.method == "GET" && path.is_empty() {
+        return Ok(json!({"groups":catalog::groups(c)?}));
+    }
+    write(c, |tx| {
+        let mut g = match (cx.method.as_str(), path) {
+            ("POST", []) => {
+                json!({"rate_multiplier":1.0,"billing_policy":"free","status":"active","limit_unit":"requests","supported_models":[],
+                    "concurrency_limit":0,"daily_limit":0,"weekly_limit":0,"monthly_limit":0,"price":0.0,"duration_hours":0})
+            }
+            ("DELETE" | "PATCH", [id]) => {
+                let g = one(tx, "SELECT * FROM groups WHERE id=?", [*id])?;
+                if g.is_null() {
+                    return Err(Error::missing());
+                }
+                if cx.method == "DELETE" {
+                    if yes(&g["is_default"]) {
+                        return Err(Error::bad("不能删除默认分组"));
+                    }
+                    if scalar(
+                        tx,
+                        "SELECT count(*) FROM users WHERE group_id=?1 OR plan_group_id=?1",
+                        [*id],
+                    )? > 0
+                    {
+                        return Err(Error::conflict("分组仍有用户或套餐引用"));
+                    }
+                    tx.execute("DELETE FROM model_pricing WHERE group_id=?", [*id])?;
+                    tx.execute("DELETE FROM groups WHERE id=?", [*id])?;
+                    return Ok(json!({"ok":true}));
+                }
+                g
+            }
+            _ => return Err(Error::missing()),
+        };
+        let fields = [
+            "name",
+            "rate_multiplier",
+            "billing_policy",
+            "status",
+            "limit_unit",
+            "supported_models",
+            "concurrency_limit",
+            "daily_limit",
+            "weekly_limit",
+            "monthly_limit",
+            "price",
+            "duration_hours",
+            "is_default",
+            "listed",
+            "notes",
+        ];
+        for k in fields {
+            if !cx.body[k].is_null() {
+                g[k] = cx.body[k].clone();
+            }
+        }
+        let name = required(&g, "name")?.to_string();
+        if name.chars().count() > 64
+            || !matches!(text(&g["billing_policy"]), "free" | "balance" | "quota")
+            || !matches!(text(&g["status"]), "active" | "disabled")
+            || !matches!(text(&g["limit_unit"]), "requests" | "tokens")
+            || ["rate_multiplier", "price"]
+                .iter()
+                .any(|k| g[*k].as_f64().is_none_or(|x| x < 0.))
+            || [
+                "concurrency_limit",
+                "daily_limit",
+                "weekly_limit",
+                "monthly_limit",
+                "duration_hours",
+            ]
+            .iter()
+            .any(|k| g[*k].as_i64().is_none_or(|n| n < 0))
+        {
+            return Err(Error::bad("请检查分组策略、倍率和用量限制"));
+        }
+        if yes(&g["listed"]) && num(&g["price"]) <= 0. {
+            return Err(Error::bad("上架套餐价格必须大于零"));
+        }
+        g["name"] = json!(name);
+        for k in ["is_default", "listed"] {
+            g[k] = json!(i64::from(yes(&g[k])));
+        }
+        g["supported_models"] = json!(keys::list_values(&decode(
+            &g["supported_models"],
+            json!([])
+        ))?);
+        if g["is_default"] == 1 {
+            tx.execute("UPDATE groups SET is_default=0 WHERE is_default=1", [])?;
+        }
+        let mut args: Vec<_> = fields.iter().map(|k| bind(&g[*k])).collect();
+        let id = if cx.method == "POST" {
+            args.push(bind(&json!(now())));
+            tx.execute(
+                &format!(
+                    "INSERT INTO groups({},created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    fields.join(",")
+                ),
+                params_from_iter(args),
+            )?;
+            tx.last_insert_rowid()
+        } else {
+            args.push(bind(&g["id"]));
+            tx.execute(
+                &format!(
+                    "UPDATE groups SET {} WHERE id=?",
+                    fields.map(|s| format!("{s}=?")).join(",")
+                ),
+                params_from_iter(args),
+            )?;
+            int(&g["id"])
+        };
+        Ok(json!({"ok":true,"id":id}))
+    })
+}
+
+fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
+    let at = now();
+    let since = at - 86400 * cx.n("days", 7).clamp(1, 90);
+    let tx = c.unchecked_transaction()?;
+    let (limit, offset) = (cx.n("limit", 100).clamp(1, 500), cx.n("offset", 0).max(0));
+    let mut filters = vec!["1=1"];
+    let mut p = vec![];
+    for (k, sql) in [
+        ("role", "role=?"),
+        ("status", "status=?"),
+        ("user_id", "id=?"),
+        ("group_id", "group_id=?"),
+    ] {
+        if !cx.query(k).is_empty() {
+            filters.push(sql);
+            p.push(json!(cx.query(k)));
+        }
+    }
+    for (k, sql) in [
+        ("totp", "(coalesce(totp_secret,'')<>'')=?"),
+        ("verified", "(email_verified_at>0)=?"),
+    ] {
+        if !cx.query(k).is_empty() {
+            filters.push(sql);
+            p.push(json!(matches!(cx.query(k), "1" | "true")));
+        }
+    }
+    let q = cx.query("q").trim();
+    if !q.is_empty() {
+        filters.push("(instr(lower(email),lower(?)) OR instr(lower(display_name),lower(?)) OR aff_code=upper(?) OR id IN (SELECT owner FROM referral_codes WHERE active=1 AND code=upper(?)) OR id=?)");
+        p.extend(vec![json!(q); 4]);
+        p.push(json!(
+            q.trim_start_matches('#').parse::<i64>().unwrap_or(-1)
+        ));
+    }
+    match cx.query("scope") {
+        "team" => filters.push(
+            "EXISTS(SELECT 1 FROM team_members m WHERE m.user_id=users.id AND m.ended IS NULL)",
+        ),
+        "personal" => filters.push(
+            "NOT EXISTS(SELECT 1 FROM team_members m WHERE m.user_id=users.id AND m.ended IS NULL)",
+        ),
+        "created" => {
+            filters.push("created_at>=?");
+            p.push(json!(since));
+        }
+        "used" => {
+            filters.push(
+                "EXISTS(SELECT 1 FROM usage_logs l WHERE l.user_id=users.id AND l.created_at>=?)",
+            );
+            p.push(json!(since));
+        }
+        _ => (),
+    }
+    let order = match cx.query("sort") {
+        "oldest" => "id ASC",
+        "spent" => "total_spent DESC,id DESC",
+        "last" => "(SELECT max(created_at) FROM usage_logs WHERE user_id=users.id) DESC,id DESC",
+        "balance" => "balance DESC,id DESC",
+        _ => "id DESC",
+    };
+    let w = filters.join(" AND ");
+    let total = scalar(
+        &tx,
+        &format!("SELECT count(*) FROM users WHERE {w}"),
+        params_from_iter(p.iter().map(bind)),
+    )?;
+    p.extend([json!(limit), json!(offset)]);
+    let mut users=rows(&tx,&format!("SELECT id,email,role,status,group_id,balance,total_spent,email_verified_at,display_name,avatar,
+        inviter_id,aff_code,plan_group_id,plan_expires_at,created_at,password_changed_at,coalesce(totp_secret,'')<>'' totp_enabled,
+        (SELECT code FROM referral_codes WHERE owner=users.id AND active=1) custom_code FROM users WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?"),params_from_iter(p.iter().map(bind)))?;
+    let activity = matches!(cx.query("include_activity"), "true" | "1");
+    let mut details = json!({});
+    if activity {
+        let ids = users.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
+        for mut row in rows(&tx,"WITH page AS (SELECT * FROM users WHERE id IN (SELECT value FROM json_each(?1))),
+         activity AS (SELECT user_id,count(*) requests,
+         sum(coalesce(json_extract(CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END,'$.end_reason'),'done')='done') succeeded,
+         sum(input_tokens) input,sum(output_tokens) output,sum(actual_cost) cost FROM usage_logs WHERE user_id IN (SELECT id FROM page) AND created_at>=?2 GROUP BY user_id)
+         SELECT u.id,s.issued_at login_at,s.login_network,lim.rpm,lim.concurrent,g.concurrency_limit,g.id effective_group_id,
+         coalesce(l.requests,0) requests,coalesce(l.succeeded,0) succeeded,coalesce(l.input,0) input,coalesce(l.output,0) output,coalesce(l.cost,0) cost,
+         (SELECT count(*) FROM api_keys WHERE user_id=u.id) keys,
+         (SELECT count(*) FROM users WHERE inviter_id=u.id) invited,
+         (SELECT coalesce(sum(amount),0) FROM credit_ledger WHERE user_id=u.id AND reason='affiliate') rewards,
+         (SELECT group_concat(t.name,'、') FROM team_members m JOIN teams t ON m.team_id=t.id WHERE m.user_id=u.id AND m.ended IS NULL) teams,
+         (SELECT max(created_at) FROM usage_logs WHERE user_id=u.id) last_call,
+         (SELECT created_at FROM usage_logs WHERE user_id=u.id AND coalesce(json_extract(CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END,'$.end_reason'),'done')='done' ORDER BY created_at DESC LIMIT 1) last_success
+         FROM page u LEFT JOIN activity l ON u.id=l.user_id LEFT JOIN signup_limits lim ON u.id=lim.user_id
+         LEFT JOIN personal_sessions s ON s.sid=(SELECT sid FROM personal_sessions WHERE user_id=u.id ORDER BY issued_at DESC,rowid DESC LIMIT 1)
+         LEFT JOIN groups g ON g.id=CASE WHEN u.plan_group_id IS NOT NULL AND (u.plan_expires_at=0 OR u.plan_expires_at>?3) THEN u.plan_group_id ELSE u.group_id END",
+         params![json!(ids).to_string(),since,at])?{
+            let id=row["id"].to_string();
+            row["concurrency"]=json!([int(&row["concurrent"]),int(&row["concurrency_limit"])].into_iter().filter(|n|*n>0).min().unwrap_or(0));
+            details[id]=row;
+        }
+    }
+    for u in &mut users {
+        u["totp_enabled"] = json!(yes(&u["totp_enabled"]));
+        if activity {
+            u["activity"] = details[u["id"].to_string()].take();
+        }
+    }
+    let mut result = json!({"users":users,"total":total,"limit":limit,"offset":offset});
+    if matches!(cx.query("include_context"), "1" | "true") {
+        result["context"] = json!({"groups":rows(&tx,"SELECT id,name FROM groups ORDER BY id",[])?,"actor_id":actor,"active_admins":scalar(&tx,"SELECT count(*) FROM users WHERE role='admin' AND status='active'",[])?});
+        if activity {
+            result["overview"]=one(&tx,"SELECT count(*) total,count(CASE WHEN created_at>=?1 THEN 1 END) created,
+            count(CASE WHEN email_verified_at>0 THEN 1 END) verified,count(CASE WHEN status='active' THEN 1 END) enabled,
+            (SELECT count(distinct l.user_id) FROM usage_logs l JOIN users u ON u.id=l.user_id WHERE l.created_at>=?1) used FROM users",[since])?;
+        }
+    }
+    tx.commit()?;
+    Ok(result)
+}
+pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Result<Value> {
+    if cx.method == "GET" && path.is_empty() {
+        return list_users(c, cx, actor);
+    }
+    let id = path
+        .first()
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(Error::missing)?;
+    let b = &cx.body;
+    let new_hash = if path.len() == 2 && path[1] == "password" && cx.method == "POST" {
+        let password = text(&b["new_password"]);
+        if !(6..=128).contains(&password.chars().count()) {
+            return Err(Error::bad("密码长度不正确"));
+        }
+        Some(auth::hash(password))
+    } else {
+        None
+    };
+    write(c, |tx| {
+        let u = one(
+            tx,
+            "SELECT id,role,status,group_id FROM users WHERE id=?",
+            [id],
+        )?;
+        if u.is_null() {
+            return Err(Error::missing());
+        }
+        match (cx.method.as_str(), path) {
+            ("PATCH", [_]) => {
+                let role = b["role"].as_str().unwrap_or(text(&u["role"]));
+                let status = b["status"].as_str().unwrap_or(text(&u["status"]));
+                if !matches!(role, "admin" | "user") || !matches!(status, "active" | "disabled") {
+                    return Err(Error::bad("角色或状态无效"));
+                }
+                if (role != "admin" || status != "active")
+                    && u["role"] == "admin"
+                    && u["status"] == "active"
+                    && scalar(
+                        tx,
+                        "SELECT count(*) FROM users WHERE role='admin' AND status='active'",
+                        [],
+                    )? <= 1
+                {
+                    return Err(Error::bad("不能停用或降级最后一名管理员"));
+                }
+                let gid = b["group_id"]
+                    .as_i64()
+                    .unwrap_or_else(|| int(&u["group_id"]));
+                if scalar(tx, "SELECT count(*) FROM groups WHERE id=?", [gid])? == 0 {
+                    return Err(Error::bad("分组不存在"));
+                }
+                tx.execute(
+                    "UPDATE users SET role=?,status=?,group_id=? WHERE id=?",
+                    params![role, status, gid, id],
+                )?;
+            }
+            ("POST", [_, "balance"]) => {
+                let amount = b["amount"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n != 0.)
+                    .ok_or_else(|| Error::bad("调额金额必须为非零数值"))?;
+                if amount < 0. && -amount > num(&wallet::funds(tx, id)?["available"]) + 1e-12 {
+                    return Err(Error::bad("可用余额不足"));
+                }
+                let key = format!("admin:{actor}:{id}:{}", auth::random_hex::<16>());
+                wallet::credit(
+                    tx,
+                    id,
+                    amount,
+                    "admin",
+                    &key,
+                    json!({"by":actor,"notes":b["notes"].as_str()}),
+                )?;
+                return Ok(json!({"ok":true,"balance":wallet::funds(tx, id)?["balance"]}));
+            }
+            ("POST", [_, "password"]) => {
+                tx.execute(
+                    "UPDATE users SET password_hash=?,password_changed_at=? WHERE id=?",
+                    params![new_hash, now(), id],
+                )?;
+                tx.execute("UPDATE personal_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",params![now(),id])?;
+                tx.execute("INSERT INTO personal_events(user_id,actor_id,action,item,at) VALUES(?,?,'管理员重置密码','',?)",params![id,actor,now()])?;
+            }
+            ("POST", [_, "2fa", "disable"]) => {
+                if id == actor {
+                    return Err(Error::bad("请在个人资料中验证身份后关闭二次验证"));
+                }
+                tx.execute("UPDATE users SET totp_secret=NULL,totp_pending=NULL,totp_last_step=0 WHERE id=?",[id])?;
+            }
+            _ => return Err(Error::missing()),
+        }
+        Ok(json!({"ok":true}))
+    })
+}
+
+pub(crate) fn sources(c: &Connection, cx: &Call, user: &Value) -> Result<Value> {
+    let uid = int(&user["id"]);
+    let permissions = staff::permissions(c, user)?;
+    let has = |p| channels::has(&permissions, p);
+    if !has("desk") {
+        return Err(Error::forbidden("缺少工作台权限"));
+    }
+    let tickets = i32::from(has("tickets"));
+    let care = i32::from(has("care") && has("amounts"));
+    let finances = i32::from(has("finance") && has("amounts"));
+    let funds = i32::from(finances == 1 && has("funds"));
+    let traces = i32::from(has("traces"));
+    let incidents = i32::from(has("incidents"));
+    let requests = i32::from(has("requests") || has("review"));
+    let review = i32::from(has("review"));
+    let q = cx.query("q").trim();
+    let off = cx.n("offset", 0).max(0);
+    let tx = c.unchecked_transaction()?;
+    let sql=format!("WITH work AS (
+        SELECT 1 kind_order,'case' source,id,title,state,user_id,assignee FROM service_cases x WHERE x.user_id IS NOT ?1
+        AND (({tickets} AND x.kind='ticket') OR ({care} AND x.kind IN ('refund','invoice','dispute','complaint','chargeback','difference')))
+        AND NOT EXISTS(SELECT 1 FROM org_members m WHERE m.org_id=-x.user_id AND m.user_id=?1 AND m.ended IS NULL)
+        AND CASE WHEN ?2='' THEN x.state NOT IN ('closed','rejected','refunded','issued','red','corrected','won','lost','explained')
+            ELSE CAST(x.id AS TEXT)=?2 OR order_no=?2 OR request_id=?2 OR external_ref=?2 OR ({care} AND kind<>'ticket' AND (
+                id IN (SELECT case_id FROM service_locks l JOIN orders o ON l.order_id=o.id WHERE o.out_trade_no=?2 OR l.execution=?2 OR o.payment_trade_no=?2 OR l.receipt=?2)
+                OR id IN (SELECT case_id FROM service_invoices WHERE document=?2 OR red_document=?2)
+                OR order_no IN (SELECT out_trade_no FROM orders WHERE payment_trade_no=?2))) END
+        UNION ALL SELECT 2,'receipt',id,out_trade_no,reason,NULL,NULL FROM payment_checks WHERE {finances} AND reason<>'matched' AND CASE WHEN ?2='' THEN reviewer IS NULL ELSE out_trade_no=?2 OR trade_no=?2 END
+        UNION ALL SELECT 3,'order',id,out_trade_no,status,user_id,NULL FROM orders WHERE {finances} AND CASE WHEN ?2='' THEN status IN ('paid','recharging') ELSE out_trade_no=?2 OR payment_trade_no=?2 END
+        UNION ALL SELECT 4,'renewal',s.id,p.business_key,r.result,s.user_id,NULL FROM subscription_renewals r JOIN subscription_periods p ON p.id=r.period_id JOIN customer_subscriptions s ON p.subscription_id=s.id WHERE {finances} AND CASE WHEN ?2='' THEN r.result<>'completed' AND p.id=s.current_period ELSE p.business_key=?2 END
+        UNION ALL SELECT 5,'fund',id,action,state,user_id,NULL FROM wallet_changes WHERE {funds} AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END
+        UNION ALL SELECT 6,'usage',id,model,'settled',user_id,NULL FROM usage_logs WHERE {traces} AND ?2<>'' AND (CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)=?2
+        UNION ALL SELECT 7,'incident',id,model,state,NULL,owner FROM service_incidents WHERE {incidents} AND CASE WHEN ?2='' THEN closed_at IS NULL ELSE CAST(id AS TEXT)=?2 END
+        UNION ALL SELECT 8,'request',id,action,state,target_id,actor_id FROM staff_requests WHERE {requests} AND ({review} OR actor_id=?1) AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END)");
+    let total = scalar(
+        &tx,
+        &format!("{sql} SELECT count(*) FROM work"),
+        params![uid, q],
+    )?;
+    let items = rows(
+        &tx,
+        &format!(
+            "{sql} SELECT id,source,title,state,user_id,assignee FROM work ORDER BY kind_order,id DESC LIMIT 20 OFFSET ?3"
+        ),
+        params![uid, q, off],
+    )?;
+    tx.commit()?;
+    Ok(json!({"total":total,"items":items,"unavailable":[]}))
+}

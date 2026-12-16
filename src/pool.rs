@@ -1,0 +1,684 @@
+use crate::{db::*, *};
+use rusqlite::{Connection, params, params_from_iter};
+use std::collections::BTreeMap;
+pub(crate) mod batch;
+pub(crate) mod legacy;
+pub(crate) mod native;
+mod transfer;
+
+const USAGE:&str="count(*) requests,coalesce(sum(output_tokens+coalesce(json_extract(CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END,'$.total_ctx'),input_tokens)),0) tokens,
+    count(account_cost) costed,coalesce(sum(account_cost),0) cost,coalesce(sum(actual_cost),0) user_cost,coalesce(sum(cost),0) standard_cost";
+const TYPE:&str="coalesce(nullif(account_type,''),CASE WHEN channel='gpt' OR json_extract(secret,'$.refresh_token') IS NOT NULL THEN 'oauth'
+    WHEN json_extract(secret,'$.api_key') IS NOT NULL THEN 'apikey' WHEN json_extract(secret,'$.password') IS NOT NULL THEN 'password' ELSE 'token' END)";
+const FIELDS: [&str; 17] = [
+    "name",
+    "priority",
+    "concurrency",
+    "rate_multiplier",
+    "group_ids",
+    "account_expires_at",
+    "auto_pause_on_expired",
+    "temp_until",
+    "temp_reason",
+    "proxy_id",
+    "quota_limit",
+    "quota_daily_limit",
+    "quota_weekly_limit",
+    "base_rpm",
+    "window_cost_limit",
+    "status",
+    "account_type",
+];
+pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
+    for (field, since) in [
+        ("quota_limit", 0),
+        ("quota_daily_limit", reports::today()),
+        ("quota_weekly_limit", now() - 7 * 86400),
+        ("window_cost_limit", now() - 18000),
+    ] {
+        let limit = num(&v[field]);
+        if limit <= 0. {
+            continue;
+        }
+        let spent = one(
+            c,
+            "SELECT sum(account_cost) cost FROM usage_logs WHERE upstream_account_id=? AND id>? AND created_at>=?",
+            params![int(&v["id"]), int(&v["quota_reset_log_id"]), since],
+        )?;
+        if num(&spent["cost"]) >= limit {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+fn windows(c: &Connection, ids: &[i64], start: i64) -> Result<HashMap<i64, Value>> {
+    let data = rows(
+        c,
+        &format!(
+            "SELECT upstream_account_id,{USAGE} FROM usage_logs WHERE upstream_account_id IN (SELECT value FROM json_each(?)) AND created_at>=? GROUP BY upstream_account_id"
+        ),
+        params![json!(ids).to_string(), start],
+    )?;
+    Ok(data
+        .into_iter()
+        .map(|r| (int(&r["upstream_account_id"]), r))
+        .collect())
+}
+fn options(c: &Connection) -> Result<Value> {
+    let mut channels = BTreeMap::new();
+    for ch in channels::load(c)? {
+        let name = text(&ch["name"]);
+        if ch["type"] == "gpt" {
+            let mut option = native::option();
+            option["loaded"] = json!(ch["disabled"] == false);
+            option["models"] = ch["models"].clone();
+            channels.insert(name.to_owned(), option);
+            continue;
+        }
+        channels.insert(
+            name.to_owned(),
+            json!({"name":name,"loaded":ch["disabled"]==false,"models":ch["models"],
+            "capabilities":[ch["kind"]],"can_proxy":int(&ch["shared_key"])==0,"pool_kinds":["key"]}),
+        );
+    }
+    channels
+        .entry("gpt".to_owned())
+        .or_insert_with(native::option);
+    for row in rows(
+        c,
+        &format!("SELECT channel,{TYPE} kind FROM accounts GROUP BY channel,kind"),
+        [],
+    )? {
+        let name = text(&row["channel"]);
+        let kind = if row["kind"] == "apikey" {
+            "key"
+        } else {
+            "account"
+        };
+        let opt=channels.entry(name.to_owned()).or_insert_with(||json!({"name":name,"loaded":false,"models":[],"capabilities":[],"can_proxy":false,"pool_kinds":[]}));
+        if !channels::has(&opt["pool_kinds"], kind) {
+            opt["pool_kinds"].as_array_mut().unwrap().push(json!(kind));
+        }
+    }
+    Ok(
+        json!({"channels":channels.into_values().collect::<Vec<_>>(),"groups":rows(c,"SELECT id,name FROM groups ORDER BY id",[])?,
+        "proxies":rows(c,"SELECT id,name,enabled FROM pool_proxies ORDER BY id",[])?}),
+    )
+}
+fn query(c: &Connection, cx: &Call, field: Option<i64>) -> Result<(String, Vec<Value>)> {
+    let enabled: Vec<_> = channels::load(c)?
+        .into_iter()
+        .filter(|ch| ch["disabled"] == false)
+        .map(|ch| ch["name"].clone())
+        .collect();
+    let mut p = vec![json!(now()), json!(enabled)];
+    let mut w = String::from("1=1");
+    if let Some(id) = field {
+        w.push_str(" AND id=?");
+        p.push(json!(id));
+    }
+    for (k, col) in [
+        ("channel", "channel"),
+        ("account_type", "kind"),
+        ("proxy_id", "proxy_id"),
+        ("pool_kind", "pool_kind"),
+    ] {
+        if !matches!(cx.query(k), "" | "all") {
+            w.push_str(&format!(" AND {col}=?"));
+            p.push(json!(cx.query(k)));
+        }
+    }
+    match cx.query("status") {
+        "" | "all" => (),
+        "paused" => w.push_str(" AND paused"),
+        "temporary" => w.push_str(" AND temp_until>?1"),
+        "expired" => w.push_str(" AND expired"),
+        "expiring" => w.push_str(" AND token_exp>?1 AND token_exp<=?1+3600"),
+        s => {
+            w.push_str(" AND status=?");
+            p.push(json!(s));
+        }
+    }
+    match cx.query("schedulable") {
+        "true" | "1" => w.push_str(" AND ready"),
+        "false" | "0" => w.push_str(" AND NOT ready"),
+        _ => (),
+    }
+    match cx.query("privacy_mode") {
+        "" | "all" => (),
+        "__unset__" => w.push_str(" AND json_extract(meta,'$.pool_privacy_mode') IS NULL"),
+        s => {
+            w.push_str(" AND json_extract(meta,'$.pool_privacy_mode')=?");
+            p.push(json!(s));
+        }
+    }
+    match cx.query("group_id") {
+        "" | "all" => (),
+        "ungrouped" => w.push_str(" AND json_array_length(group_ids)=0"),
+        _ => {
+            w.push_str(" AND ? IN (SELECT value FROM json_each(group_ids))");
+            p.push(json!(cx.n("group_id", -1)));
+        }
+    }
+    let s = cx.query("q").trim();
+    if !s.is_empty() {
+        w.push_str(" AND (instr(lower(name),lower(?)) OR instr(lower(identity),lower(?)) OR id=? OR instr(lower(json_extract(meta,'$.note')),lower(?)))");
+        p.extend(vec![json!(s); 4]);
+    }
+    let sql=format!("WITH base AS (SELECT accounts.*,{TYPE} kind,coalesce(json_extract(meta,'$.admin_paused'),0) paused,
+        account_expires_at>0 AND account_expires_at<=?1 expired FROM accounts),
+        list AS (SELECT *,CASE WHEN kind='apikey' THEN 'key' ELSE 'account' END pool_kind,
+        status='active' AND paused=0 AND temp_until<=?1 AND upstream_until<=?1 AND (auto_pause_on_expired=0 OR NOT expired) AND
+        kind='apikey' AND (coalesce(proxy_id,0)=0 OR proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!='')) AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND coalesce(json_extract(meta,'$.shared_key'),0)=(SELECT shared_key FROM channels WHERE name=base.channel) AND channel IN (SELECT value FROM json_each(?2)) ready FROM base)
+        SELECT * FROM list WHERE {w}");
+    Ok((sql, p))
+}
+fn summary(c: &Connection, cx: &Call) -> Result<Value> {
+    let (sql, p) = query(c, cx, None)?;
+    let data = rows(
+        c,
+        &format!(
+            "SELECT channel,status,count(*) total,sum(paused) paused,sum(token_exp>?1 AND token_exp<=?1+3600) expiring,sum(ready) schedulable FROM ({sql}) GROUP BY channel,status"
+        ),
+        params_from_iter(p.iter().map(bind)),
+    )?;
+    let mut grouped = BTreeMap::new();
+    let mut total = json!({"total":0,"active":0,"dead":0,"cooldown":0,"exhausted":0,"unchecked":0,"paused":0,"expiring":0,"schedulable":0});
+    for v in data {
+        let ch = text(&v["channel"]);
+        let s = text(&v["status"]);
+        let r=grouped.entry(ch.to_string()).or_insert_with(||json!({"channel":ch,"by_status":{"active":0,"dead":0,"cooldown":0,"exhausted":0,"unchecked":0}}));
+        for k in ["total", "paused", "expiring", "schedulable"] {
+            r[k] = json!(int(&r[k]) + int(&v[k]));
+            total[k] = json!(int(&total[k]) + int(&v[k]));
+        }
+        r["by_status"][s] = v["total"].clone();
+        total[s] = json!(int(&total[s]) + int(&v["total"]));
+    }
+    let cats = one(
+        c,
+        &format!(
+            "SELECT count(CASE WHEN {TYPE}='apikey' THEN 1 END) key,count(CASE WHEN {TYPE}<>'apikey' THEN 1 END) account FROM accounts"
+        ),
+        [],
+    )?;
+    Ok(
+        json!({"totals":total,"channels":grouped.into_values().collect::<Vec<_>>(),"categories":cats,"generated_at":now(),
+        "unassigned_today":scalar(c,"SELECT count(*) FROM usage_logs WHERE upstream_account_id IS NULL AND created_at>=?",[reports::today()])?,
+        "tracking_since":setting(c,"pool_usage_tracking_since",Value::Null)?}),
+    )
+}
+fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> {
+    let (limit, offset) = if id.is_some() { (1, 0) } else { cx.page() };
+    let (sql, mut p) = query(c, cx, id)?;
+    let total = scalar(
+        c,
+        &format!("SELECT count(*) FROM ({sql})"),
+        params_from_iter(p.iter().map(bind)),
+    )?;
+    p.extend([json!(limit), json!(offset)]);
+    let field = match cx.query("sort") {
+        s @ ("priority" | "last_used_at" | "created_at" | "updated_at" | "last_check" | "name"
+        | "balance" | "account_expires_at" | "token_exp") => s,
+        _ => "id",
+    };
+    let order = if cx.query("order") == "asc" {
+        "ASC"
+    } else {
+        "DESC"
+    };
+    let rows = rows(
+        c,
+        &format!("{sql} ORDER BY {field} {order},id DESC LIMIT ? OFFSET ?"),
+        params_from_iter(p.iter().map(bind)),
+    )?;
+    let ids = rows.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
+    let at = now();
+    let channels = channels::load(c)?;
+    let mut costs = [
+        ("today", windows(c, &ids, reports::today())?),
+        ("week", windows(c, &ids, at - 604800)?),
+        ("total_usage", windows(c, &ids, 0)?),
+    ];
+    let mut accounts = vec![];
+    for row in rows {
+        let aid = int(&row["id"]);
+        let mut item = json!({});
+        for k in FIELDS.into_iter().chain([
+            "id",
+            "channel",
+            "identity",
+            "last_used_at",
+            "last_check",
+            "last_error",
+            "balance",
+            "updated_at",
+            "created_at",
+            "pool_kind",
+            "upstream_until",
+            "upstream_reason",
+        ]) {
+            item[k] = row[k].clone();
+        }
+        let sec = decode(&row["secret"], json!({}));
+        let meta = decode(&row["meta"], json!({}));
+        if text(&item["name"]).is_empty() {
+            item["name"] = row["identity"].clone();
+        }
+        item["note"] = json!(text(&meta["note"]));
+        item["account_type"] = row["kind"].clone();
+        item["group_ids"] = decode(&row["group_ids"], json!([]));
+        item["privacy_mode"] = meta["pool_privacy_mode"].clone();
+        item["credential_fields"] = json!(
+            sec.as_object()
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .collect::<Vec<_>>()
+        );
+        item["has_api_key"] = json!(!text(&sec["api_key"]).is_empty());
+        item["has_refresh_token"] =
+            json!(sec["refreshable"] == true || !text(&sec["refresh_token"]).is_empty());
+        item["paused"] = json!(row["paused"] == 1);
+        item["expired"] = json!(row["expired"] == 1);
+        item["schedulable"] =
+            json!(row["ready"] == 1 && !over_limit(c, &row)? && item["has_api_key"] == true);
+        let label = if item["paused"] == true {
+            "已停用"
+        } else if int(&row["temp_until"]) > at {
+            "临时暂停"
+        } else if item["expired"] == true {
+            "已到期"
+        } else if int(&row["upstream_until"]) > at {
+            "上游限流"
+        } else {
+            match text(&row["status"]) {
+                "active" => "可用",
+                "cooldown" => "冷却",
+                "dead" => "失效",
+                "exhausted" => "耗尽",
+                _ => "待检",
+            }
+        };
+        item["status_label"] = json!(label);
+        let exp = int(&row["token_exp"]);
+        item["expires_at"] = json!((exp > 0).then_some(exp));
+        item["expires_in"] = json!((exp > 0).then_some(exp - at));
+        item["token_expired"] = json!(exp > 0 && exp <= at);
+        item["expiry_warning"] = json!(exp > at && exp <= at + 3600);
+        let ch = channels.iter().find(|v| v["name"] == row["channel"]);
+        item["channel_loaded"] = json!(ch.is_some());
+        item["can_proxy"] =
+            json!(ch.is_some_and(|r| int(&r["shared_key"]) == 0) && row["kind"] == "apikey");
+        item["capabilities"] = ch.map(|v| json!([v["kind"]])).unwrap_or(json!([]));
+        item["models"] = ch.map(|v| v["models"].clone()).unwrap_or(json!([]));
+        if sec["native"].is_string() || meta["parent_account_id"].is_i64() {
+            item["can_usage"] = json!(true);
+            item["can_privacy"] = json!(sec["native"].is_string());
+            if sec["refreshable"] == true {
+                item["capabilities"] = json!(["chat", "refresh_token"]);
+            }
+            item["parent_account_id"] = meta["parent_account_id"].clone();
+            item["gpt_auto_reset_state"] = meta["gpt_auto_reset_state"].clone();
+            item["can_proxy"] = json!(meta["parent_account_id"].is_null());
+            item["gpt_sync"] = meta["pool_gpt_sync"].clone();
+            item["gpt_settings"] = meta["gpt_settings"].clone();
+            let profile = &meta["pool_gpt_profile"];
+            for key in ["email", "workspace_name", "subscription_expires_at"] {
+                item[key] = profile[key].clone();
+            }
+            item["chatgpt_account_id"] = profile["account_id"].clone();
+            item["plan_type"] = [
+                &meta["gpt_settings"]["plan_override"],
+                &profile["plan_type"],
+                &meta["pool_upstream_usage"]["plan_type"],
+            ]
+            .into_iter()
+            .find(|v| !text(v).trim().is_empty())
+            .cloned()
+            .unwrap_or_default();
+            item["models"] = json!(native::visible(&meta));
+            item["auth_mode"] = sec.get("auth_mode").cloned().unwrap_or(json!("oauth"));
+            for k in [
+                "gpt_profile",
+                "gpt_reset_credits",
+                "upstream_usage",
+                "gpt_referrals",
+            ] {
+                item[k] = meta[format!("pool_{k}")].clone();
+            }
+        }
+        item["inflight"] = json!(
+            app.active
+                .lock()
+                .unwrap()
+                .get(&format!("account:{aid}"))
+                .copied()
+                .unwrap_or(0)
+        );
+        item["current_rpm"] = json!(
+            app.throttle
+                .lock()
+                .unwrap()
+                .get(&format!("pool:{aid}"))
+                .map_or(0, |v| v.iter().filter(|e| **e > at - 60).count())
+        );
+        for (key, map) in &mut costs {
+            item[*key]=map.remove(&aid).unwrap_or(json!({"requests":0,"tokens":0,"cost":0,"user_cost":0,"standard_cost":0,"costed":0}));
+        }
+        accounts.push(item);
+    }
+    if id.is_some() {
+        return Ok(json!({"account":accounts.first().ok_or_else(Error::missing)?}));
+    }
+    Ok(json!({"accounts":accounts,"total":total,"limit":limit,"offset":offset,"generated_at":at}))
+}
+
+fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
+    let mut row = if let Some(id) = existing {
+        let row = one(c, "SELECT * FROM accounts WHERE id=?", [id])?;
+        if row.is_null() {
+            return Err(Error::missing());
+        }
+        row
+    } else {
+        let ch = required(b, "channel")?;
+        let identity = required(b, "identity")?;
+        if identity.len() > 300
+            || scalar(
+                c,
+                "SELECT count(*) FROM channels WHERE name=? AND type IN ('openai','video','image','speech') AND shared_key=0",
+                [ch],
+            )? == 0
+        {
+            return Err(Error::bad("无效的渠道或标识"));
+        }
+        let key = required(&b["credentials"], "api_key")?;
+        if identity.contains(key) {
+            return Err(Error::bad("账号标识不可包含凭据"));
+        }
+        c.execute("INSERT INTO accounts(channel,identity,secret,meta,account_type,status,created_at,updated_at) VALUES(?,?,'{}','{}','apikey','unchecked',?,?)",params![ch,identity,now(),now()])?;
+        one(
+            c,
+            "SELECT * FROM accounts WHERE id=?",
+            [c.last_insert_rowid()],
+        )?
+    };
+    let aid = int(&row["id"]);
+    let mut sec = decode(&row["secret"], json!({}));
+    let mut meta = decode(&row["meta"], json!({}));
+    let native = row["channel"] == "gpt"
+        && (sec["native"].is_string() || meta["parent_account_id"].is_i64());
+    if !sec.is_object()
+        || !meta.is_object()
+        || !meta["shared_by"].is_null()
+        || sec["refresh_token"].is_string()
+    {
+        return Err(Error::conflict("仅支持普通 API Key 账号"));
+    }
+    if b["credentials"].is_object() {
+        if native || sec["magpie"].is_string() {
+            return Err(Error::conflict("请使用对应渠道的授权入口"));
+        }
+        let key = required(&b["credentials"], "api_key")?;
+        if key.len() > 4096 || !key.bytes().all(|x| x.is_ascii_graphic() && x != b',') {
+            return Err(Error::bad("无效的上游密钥"));
+        }
+        sec["api_key"] = json!(key);
+    }
+    if !b["paused"].is_null() {
+        meta["admin_paused"] = json!(
+            b["paused"]
+                .as_bool()
+                .ok_or_else(|| Error::bad("暂停参数无效"))?
+        );
+    }
+    if let Some(note) = b["note"].as_str() {
+        meta["note"] = json!(note);
+    }
+    if native && b["gpt_settings"].is_object() {
+        meta["gpt_settings"] = native::policy(&b["gpt_settings"])?;
+        if meta["parent_account_id"].is_i64() && meta["gpt_settings"]["auto_reset"] == true {
+            return Err(Error::bad("影子账号不能独立自动重置"));
+        }
+        if meta["parent_account_id"].is_i64() && native::visible(&meta).is_empty() {
+            return Err(Error::bad("影子账号必须保留模型白名单"));
+        }
+    }
+    for k in FIELDS {
+        let Some(value) = b.get(k) else { continue };
+        match k {
+            "priority" | "base_rpm" | "concurrency" | "account_expires_at" | "temp_until" => {
+                let max = match k {
+                    "concurrency" => 10000,
+                    "priority" | "base_rpm" => 100000,
+                    _ => i64::MAX,
+                };
+                if value.as_i64().is_none_or(|n| !(0..=max).contains(&n)) {
+                    return Err(Error::bad("账号参数超出范围"));
+                }
+            }
+            "window_cost_limit" | "quota_limit" | "quota_daily_limit" | "quota_weekly_limit"
+            | "rate_multiplier" => {
+                if value
+                    .as_f64()
+                    .is_none_or(|n| n < 0. || k == "rate_multiplier" && n > 10000.)
+                {
+                    return Err(Error::bad("倍率或额度不正确"));
+                }
+            }
+            "status"
+                if !matches!(
+                    text(value),
+                    "active" | "unchecked" | "dead" | "cooldown" | "exhausted"
+                ) =>
+            {
+                return Err(Error::bad("账号状态无效"));
+            }
+            "account_type"
+                if value != &row["account_type"]
+                    && (value != "apikey" || native || sec["magpie"].is_string()) =>
+            {
+                return Err(Error::bad("不能更改账号凭据类型"));
+            }
+            "auto_pause_on_expired" if !value.is_boolean() && value != 0 && value != 1 => {
+                return Err(Error::bad("到期设置无效"));
+            }
+            "name" | "temp_reason" if !value.is_string() || text(value).chars().count() > 500 => {
+                return Err(Error::bad("名称或备注无效"));
+            }
+            "proxy_id"
+                if !value.is_null()
+                    && scalar(
+                        c,
+                        "SELECT count(*) FROM pool_proxies WHERE id=? AND enabled=1",
+                        [int(value)],
+                    )? == 0 =>
+            {
+                return Err(Error::bad("请选择已启用的代理"));
+            }
+            "group_ids" => {
+                let groups = value.as_array().ok_or_else(|| Error::bad("分组格式无效"))?;
+                if groups.len() > 200
+                    || groups.iter().any(|g| !g.is_i64())
+                    || scalar(
+                        c,
+                        "SELECT count(*) FROM json_each(?) WHERE value NOT IN (SELECT id FROM groups)",
+                        [value.to_string()],
+                    )? > 0
+                {
+                    return Err(Error::bad("用户分组无效"));
+                }
+            }
+            _ => (),
+        }
+        row[k] = value.clone();
+    }
+    let set = FIELDS.map(|s| format!("{s}=?")).join(",");
+    let mut args = FIELDS.iter().map(|k| bind(&row[*k])).collect::<Vec<_>>();
+    args.extend([
+        bind(&sec),
+        bind(&meta),
+        bind(&json!(now())),
+        bind(&json!(aid)),
+    ]);
+    c.execute(
+        &format!("UPDATE accounts SET {set},secret=?,meta=?,updated_at=? WHERE id=?"),
+        params_from_iter(args),
+    )?;
+    if native && b["gpt_settings"].is_object() {
+        native::rebuild(c)?
+    }
+    Ok(aid)
+}
+fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
+    let periods = |start| {
+        one(
+            c,
+            &format!(
+                "SELECT {USAGE} FROM usage_logs WHERE upstream_account_id=? AND created_at>=?"
+            ),
+            params![id, start],
+        )
+    };
+    let since = now() - days * 86400;
+    let series = rows(
+        c,
+        &format!(
+            "SELECT date(created_at,'unixepoch','+8 hours') day,{USAGE} FROM usage_logs WHERE upstream_account_id=? AND created_at>=? GROUP BY day ORDER BY day"
+        ),
+        params![id, since],
+    )?;
+    let models = rows(
+        c,
+        &format!(
+            "SELECT model,{USAGE} FROM usage_logs WHERE upstream_account_id=? AND created_at>=? GROUP BY model ORDER BY requests DESC"
+        ),
+        params![id, since],
+    )?;
+    let recent = rows(
+        c,
+        "SELECT id,model,input_tokens,output_tokens,cost,actual_cost,account_cost,duration_ms,created_at FROM usage_logs WHERE upstream_account_id=? ORDER BY id DESC LIMIT 30",
+        [id],
+    )?;
+    Ok(
+        json!({"summary":periods(since)?,"days":days,"series":series,"models":models,"recent":recent,
+        "tracking_since":setting(c,"pool_usage_tracking_since",Value::Null)?,"windows":{"5h":periods(now()-18000)?,"7d":periods(now()-604800)?}}),
+    )
+}
+pub fn test_channel(c: &Connection, aid: i64) -> Result<Value> {
+    let ch = one(
+        c,
+        "SELECT ch.name,ch.type,ch.shared_key,ch.models,a.meta FROM channels ch JOIN accounts a ON a.channel=ch.name WHERE a.id=?",
+        [aid],
+    )?;
+    if ch.is_null() {
+        return Err(Error::missing());
+    }
+    if !matches!(text(&ch["type"]), "openai" | "gpt")
+        || int(&ch["shared_key"]) != 0
+        || !decode(&ch["meta"], json!({}))["shared_by"].is_null()
+    {
+        return Err(Error::bad("只能测试站点管理的兼容对话账号"));
+    }
+    let models = if ch["type"] == "gpt" {
+        json!(native::visible(&decode(&ch["meta"], json!({}))))
+    } else {
+        decode(&ch["models"], json!([]))
+    };
+    Ok(json!({"name":ch["name"],"models":models,"type":ch["type"]}))
+}
+pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {
+    let id = || {
+        tail.get(1)
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(Error::missing)
+    };
+    match (cx.method.as_str(), tail) {
+        ("GET", ["options"]) => options(c),
+        ("POST", ["accounts", _, "spark"]) => write(c, |tx| native::shadow(app, tx, id()?, cx)),
+        ("POST", ["import", "preview"] | ["import"])
+            if cx.body["channel"] == "gpt" && cx.body["pool_kind"] != "key" =>
+        {
+            native::import(app, c, &cx.body, tail.len() == 2)
+        }
+        ("POST", ["import", "preview"]) => transfer::import(c, &cx.body, true),
+        ("POST", ["import"]) => transfer::import(c, &cx.body, false),
+        ("POST", ["export"]) => transfer::export(c, cx),
+        (_, ["proxies", p @ ..]) => proxies::legacy(c, cx, p),
+        ("GET", ["summary"]) => summary(c, cx),
+        ("GET", []) => list(app, c, cx, None),
+        ("GET", ["accounts", _]) => list(app, c, cx, Some(id()?)),
+        ("GET", ["accounts", _, "stats"]) => stats(c, id()?, cx.n("days", 30).clamp(1, 90)),
+        ("GET", ["accounts", _, "models"]) => {
+            let ch = test_channel(c, id()?)?;
+            if ch["type"] == "gpt" {
+                return native::catalog(c, id()?);
+            }
+            let models: Vec<_> = ch["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| json!({"id":v,"name":v,"description":""}))
+                .collect();
+            Ok(json!({"models":models,"allow_custom":false,"source":"configured"}))
+        }
+        ("PUT", ["accounts", _, "plan"]) => write(c, |tx| {
+            let aid = id()?;
+            let ch = test_channel(tx, aid)?;
+            let model = required(&cx.body, "model")?;
+            let interval = int(&cx.body["interval_seconds"]);
+            let enabled = cx
+                .body
+                .get("enabled")
+                .map_or(Some(true), Value::as_bool)
+                .ok_or_else(|| Error::bad("开关无效"))?;
+            if !channels::has(&ch["models"], model) || !(300..=2592000).contains(&interval) {
+                return Err(Error::bad("请检查测试模型和间隔"));
+            }
+            tx.execute("INSERT INTO pool_test_plans(account_id,model,interval_seconds,enabled,next_run) VALUES(?,?,?,?,?)
+                ON CONFLICT(account_id) DO UPDATE SET model=excluded.model,interval_seconds=excluded.interval_seconds,enabled=excluded.enabled,next_run=excluded.next_run",
+                params![aid,model,interval,enabled,now()+interval])?;
+            Ok(json!({"ok":true}))
+        }),
+        ("GET", ["accounts", _, "tests"]) => {
+            let aid = id()?;
+            if scalar(c, "SELECT count(*) FROM accounts WHERE id=?", [aid])? == 0 {
+                return Err(Error::missing());
+            }
+            let plan = one(c, "SELECT * FROM pool_test_plans WHERE account_id=?", [aid])?;
+            let mut history = rows(
+                c,
+                "SELECT id,created_at,result FROM pool_test_results WHERE account_id=? ORDER BY id DESC LIMIT 30",
+                [aid],
+            )?;
+            for item in &mut history {
+                let result = decode(&item["result"], json!({}));
+                item.as_object_mut().unwrap().remove("result");
+                if let Some(map) = result.as_object() {
+                    item.as_object_mut().unwrap().extend(map.clone());
+                }
+            }
+            Ok(json!({"plan":plan,"history":history}))
+        }
+        ("POST", ["accounts"]) | ("PATCH", ["accounts", _]) => write(c, |tx| {
+            let aid = save(
+                tx,
+                &cx.body,
+                if cx.method == "PATCH" {
+                    Some(id()?)
+                } else {
+                    None
+                },
+            )?;
+            let mut data = list(app, tx, cx, Some(aid))?;
+            data["ok"] = json!(true);
+            Ok(data)
+        }),
+        ("POST", ["preview"]) => batch::preview(c, cx),
+        ("POST", ["accounts", _, "duplicate"]) => {
+            write(c, |tx| batch::duplicate(app, tx, cx, id()?))
+        }
+        ("POST", ["accounts", _, "action", action]) => batch::single(app, c, cx, id()?, action),
+        _ => Err(Error::missing()),
+    }
+}

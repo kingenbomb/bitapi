@@ -1,8 +1,10 @@
 __pycache__/
 *.pyc
+/target/
+/data/bitapi-rust.db
+/data/bitapi-rust.db-*
 
-# 数据库(含用户表与 API key 明文)。bitapi.db 是 config.py 的当前默认库名,
-# poolgate.db 是改名前的旧库 —— 两个都不能进仓库。
+# 运行数据库和密钥
 bitapi.db
 bitapi.db-*
 poolgate.db
@@ -27,11 +29,10 @@ pool.db-*
 .playwright-mcp/
 data/litellm_pricing.json
 
-# 生成媒体的缓存(core/media_cache.py 产物:把上游出图 URL 的字节抓下来按 token
-# 存盘,由 housekeeping 按 BITAPI_MEDIA_TTL 清理)。是短期分发,不是仓库内容。
+# 生成媒体缓存
 media/
 
-# 库备份(core/backup.py 产物,与库同级的 backups/)
+# 本地备份
 backups/
 
 # OpenRouter 自动注册产物(含 API key 明文,绝不入仓)

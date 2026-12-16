@@ -1,0 +1,576 @@
+use crate::{Call, Error, Result, db::*, int, now, num, required, text};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+mod feed;
+
+static SEED: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/pricing_seed.json")).expect("内置价目表")
+});
+pub fn status() -> Value {
+    let n = SEED["pricing"].as_array().unwrap().len();
+    feed::status(n)
+}
+const PRICES: [&str; 9] = [
+    "input_price",
+    "output_price",
+    "cache_read_price",
+    "cache_write_price",
+    "long_input_price",
+    "long_output_price",
+    "long_cache_read_price",
+    "long_cache_write_price",
+    "per_request_price",
+];
+pub fn list(c: &Connection) -> Result<Vec<Value>> {
+    let mut rows = rows(c, "SELECT * FROM model_pricing ORDER BY id", [])?;
+    for r in &mut rows {
+        r["price_rules"] = decode(&r["price_rules"], json!({}));
+    }
+    Ok(rows)
+}
+fn version(rows: &[Value]) -> String {
+    hex::encode(Sha256::digest(serde_json::to_vec(rows).expect("JSON")))
+}
+fn best<'a>(rows: &'a [Value], name: &str, gid: Option<i64>) -> Option<&'a Value> {
+    rows.iter()
+        .filter(|r| {
+            let pattern = text(&r["model_pattern"]);
+            r["group_id"].as_i64() == gid
+                && (pattern == name
+                    || pattern
+                        .strip_suffix('*')
+                        .is_some_and(|p| name.starts_with(p)))
+        })
+        .max_by_key(|v| {
+            let p = text(&v["model_pattern"]);
+            (p == name, p.len())
+        })
+}
+fn resolve(rules: &[Value], model: &str, group: i64) -> Value {
+    for (s, r) in [
+        ("group", best(rules, model, Some(group))),
+        ("global", best(rules, model, None)),
+        (
+            "builtin",
+            best(SEED["pricing"].as_array().unwrap(), model, None),
+        ),
+    ] {
+        if let Some(rule) = r {
+            let mut out = rule.clone();
+            out["source"] = json!(s);
+            return out;
+        }
+    }
+    feed::lookup(model)
+}
+pub fn rate(c: &Connection, rules: &[Value], model: &str, group: i64) -> Result<Value> {
+    let direct = resolve(rules, model, group);
+    if matches!(text(&direct["source"]), "group" | "global") {
+        return Ok(direct);
+    }
+    if model == "gpt-image-2-web" {
+        let mut reference = resolve(rules, "gpt-image-2.5-flare", group);
+        if reference.is_object() {
+            reference["model_pattern"] = json!(model);
+            reference["pricing_model"] = json!("gpt-image-2.5-flare");
+        }
+        return Ok(reference);
+    }
+    if let Some((channel, id)) = model
+        .strip_prefix("shared/")
+        .and_then(|v| v.split_once('/'))
+        && scalar(
+            c,
+            "SELECT count(*) FROM channels ch,json_each(ch.model_map) m WHERE ch.name=? AND ch.shared_key=1 AND m.key=? AND m.value=?",
+            params![channel, model, id],
+        )? == 1
+    {
+        let mut reference = resolve(rules, id, group);
+        if reference.is_object() {
+            reference["model_pattern"] = json!(model);
+            reference["pricing_model"] = json!(id);
+        }
+        return Ok(reference);
+    }
+    Ok(direct)
+}
+#[derive(Default, Clone, Copy)]
+pub struct Usage {
+    pub input: i64,
+    pub output: i64,
+    pub read: i64,
+    pub write: i64,
+    pub units: i64,
+    pub reported_read: Option<i64>,
+    pub reported_write: Option<i64>,
+    pub ttls: Option<(i64, i64)>,
+}
+impl Usage {
+    pub fn upstream(v: &Value, units: i64) -> Self {
+        let input = int(v.get("prompt_tokens").unwrap_or(&v["input_tokens"])).max(0);
+        let output = int(v.get("completion_tokens").unwrap_or(&v["output_tokens"])).max(0);
+        let details = v
+            .get("prompt_tokens_details")
+            .unwrap_or(&v["input_tokens_details"]);
+        let reported_read = v["cache_read_input_tokens"]
+            .as_i64()
+            .or_else(|| details["cached_tokens"].as_i64())
+            .map(|v| v.max(0));
+        let read = reported_read.unwrap_or(0);
+        let split = details
+            .get("cache_write_tokens_details")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&v["cache_write_tokens_details"]);
+        let ttls = split.is_object().then(|| {
+            (
+                split["ttl_30m_tokens"].as_i64().unwrap_or(-1),
+                split["ttl_12h_tokens"].as_i64().unwrap_or(-1),
+            )
+        });
+        let reported_write = v["cache_creation_input_tokens"]
+            .as_i64()
+            .or_else(|| details["cache_write_tokens"].as_i64())
+            .or_else(|| v["cache_write_tokens"].as_i64())
+            .or_else(|| {
+                ttls.and_then(|(a, b)| {
+                    if a >= 0 && b >= 0 {
+                        a.checked_add(b)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .map(|w| w.max(0));
+        let write = reported_write.unwrap_or(0);
+        let uncached = if v.get("prompt_tokens").is_some() || details.is_object() {
+            input.saturating_sub(read).saturating_sub(write).max(0)
+        } else {
+            input
+        };
+        Self {
+            input: uncached,
+            output,
+            read,
+            write,
+            units,
+            reported_read,
+            reported_write,
+            ttls,
+        }
+    }
+}
+pub fn freeze(mut p: Value, b: &Value, at: i64, endpoint: &str) -> Value {
+    let mut dims = json!({"endpoint":endpoint});
+    let rules = &p["price_rules"];
+    let effort = text(
+        b.get("reasoning_effort")
+            .unwrap_or(&b["reasoning"]["effort"]),
+    );
+    if !effort.is_empty() && p["billing_mode"] == "token" {
+        dims["reasoning_effort"] = json!(effort);
+        if rules["effort"][effort].is_number() {
+            dims["effort_multiplier"] = rules["effort"][effort].clone();
+        }
+    }
+    if endpoint.contains("images/") || endpoint.is_empty() {
+        let size = b["size"].as_str().unwrap_or("1024x1024").to_uppercase();
+        let resolution = if let Some(edge) = size
+            .split_once(['X', '×'])
+            .and_then(|(x, y)| Some(x.parse::<u32>().ok()?.min(y.parse::<u32>().ok()?)))
+        {
+            if edge <= 1024 {
+                "1K"
+            } else if edge <= 2048 {
+                "2K"
+            } else {
+                "4K"
+            }
+        } else {
+            &size
+        };
+        if matches!(resolution, "1K" | "2K" | "4K") {
+            dims["resolution"] = json!(resolution);
+            dims["image_price"] = rules["image"][resolution].clone();
+        }
+    }
+    let minute = (at + 28800).rem_euclid(86400) / 60;
+    let clock = format!("{:02}:{:02}", minute / 60, minute % 60);
+    for w in rules["windows"].as_array().into_iter().flatten() {
+        let (start, end) = (text(&w["start"]), text(&w["end"]));
+        if if start > end {
+            clock.as_str() >= start || clock.as_str() < end
+        } else {
+            clock.as_str() >= start && clock.as_str() < end
+        } {
+            dims["time_multiplier"] = w["multiplier"].clone();
+            dims["time_window"] = json!(format!("{start}–{end}"));
+            break;
+        }
+    }
+    p["_dimensions"] = dims;
+    p
+}
+pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
+    let mut snap = p["_dimensions"].clone();
+    if snap.is_null() {
+        snap = json!({})
+    }
+    let multiplier = rate
+        * snap["effort_multiplier"].as_f64().unwrap_or(1.)
+        * snap["time_multiplier"].as_f64().unwrap_or(1.);
+    let ctx = u.input.saturating_add(u.read).saturating_add(u.write);
+    let mut tier = "official";
+    let mut long_writes = 0;
+    if let Some((a, b)) = u.ttls {
+        let valid = a >= 0 && b >= 0 && a.checked_add(b).is_some_and(|sum| sum <= u.write);
+        snap["cache_write_ttl_valid"] = json!(valid);
+        if valid {
+            long_writes = b;
+            snap["cache_write_30m_tokens"] = json!(a);
+            snap["cache_write_12h_tokens"] = json!(b);
+            snap["cache_write_unclassified_tokens"] = json!(u.write - a - b);
+        }
+    }
+    let base = match text(&p["billing_mode"]) {
+        "free" => 0.,
+        "per_request" => {
+            let price = snap["image_price"]
+                .as_f64()
+                .unwrap_or_else(|| num(&p["per_request_price"]));
+            snap["per_request_price"] = json!(price);
+            price * (u.units.max(1) as f64)
+        }
+        "token" => {
+            let tiers = p["price_rules"]["tiers"].as_array();
+            let is_long = tiers.is_none_or(Vec::is_empty)
+                && int(&p["long_threshold"]) > 0
+                && ctx > int(&p["long_threshold"]);
+            let selected = tiers.into_iter().flatten().find(|t| {
+                ctx >= int(&t["minimum"]) && ctx <= t["maximum"].as_i64().unwrap_or(i64::MAX)
+            });
+            if let Some(t) = selected {
+                tier = "context";
+                snap["context_min"] = t["minimum"].clone();
+                snap["context_max"] = t["maximum"].clone();
+            }
+            if is_long {
+                tier = "long"
+            }
+            let mut sum = 0.;
+            for (key, n) in PRICES[..4].iter().zip([u.input, u.output, u.read, u.write]) {
+                let special = if is_long {
+                    p[format!("long_{key}")].as_f64()
+                } else {
+                    selected.and_then(|t| t[*key].as_f64())
+                };
+                let price = special.unwrap_or_else(|| num(&p[*key]));
+                snap[*key] = json!(price);
+                sum += price * (n as f64);
+                if *key == "cache_write_price" && snap["cache_write_ttl_valid"] == true {
+                    snap["cache_write_30m_price"] = json!(price);
+                    snap["cache_write_12h_price"] = json!(price * 2.);
+                    sum += price * (long_writes as f64);
+                }
+            }
+            sum / 1_000_000.
+        }
+        _ => return Err(Error::forbidden("请先配置模型价格")),
+    };
+    let amount = base * multiplier;
+    if !amount.is_finite() || amount < 0. || base < 0. || multiplier < 0. {
+        return Err(Error::bad("计费金额或倍率无效"));
+    }
+    snap.as_object_mut().unwrap().extend(json!({"tier":tier,"total_ctx":ctx,"mode":p["billing_mode"],"units":u.units.max(1),
+        "source":p["source"],"rate_multiplier":multiplier,"cache_read_tokens":u.read,"cache_write_tokens":u.write}).as_object().unwrap().clone());
+    Ok((base, amount, snap))
+}
+fn validate(c: &Connection, b: &Value) -> Result<Value> {
+    let pattern = required(b, "model_pattern")?;
+    if pattern.len() > 256
+        || pattern.strip_suffix('*').unwrap_or(pattern).contains('*')
+        || pattern.chars().any(char::is_whitespace)
+        || !matches!(text(&b["billing_mode"]), "token" | "per_request" | "free")
+    {
+        return Err(Error::bad("请检查模型和计费方式"));
+    }
+    if !b["group_id"].is_null()
+        && scalar(
+            c,
+            "SELECT COUNT(*) FROM groups WHERE id=?",
+            [b["group_id"].as_i64()],
+        )? == 0
+    {
+        return Err(Error::bad("分组不存在"));
+    }
+    let mut r = b.clone();
+    for k in PRICES {
+        if r[k].is_null() && !k.starts_with("long_") {
+            r[k] = json!(0)
+        }
+        if !r[k].is_null() && r[k].as_f64().is_none_or(|x| x < 0.) {
+            return Err(Error::bad("单价必须为非负数"));
+        }
+    }
+    if int(&r["long_threshold"]) < 0 {
+        return Err(Error::bad("阈值不能为负"));
+    }
+    if r["price_rules"].is_null() {
+        r["price_rules"] = json!({})
+    }
+    let rules = &r["price_rules"];
+    if !rules.is_object() {
+        return Err(Error::bad("价格规则应为对象"));
+    }
+    for k in ["image", "effort"] {
+        if let Some(v) = rules.get(k)
+            && !v
+                .as_object()
+                .is_some_and(|m| m.values().all(|x| x.as_f64().is_some_and(|n| n >= 0.)))
+        {
+            return Err(Error::bad("价格和倍率必须为非负数"));
+        }
+    }
+    for w in rules["windows"].as_array().into_iter().flatten() {
+        if w["multiplier"].as_f64().is_none_or(|x| x < 0.)
+            || text(&w["start"]) >= "24:00"
+            || text(&w["end"]) > "24:00"
+            || w["start"] == w["end"]
+        {
+            return Err(Error::bad("时段规则无效"));
+        }
+    }
+    let mut upper = -1;
+    for t in rules["tiers"].as_array().into_iter().flatten() {
+        let min = int(&t["minimum"]);
+        if min <= upper
+            || t["maximum"].as_i64().is_some_and(|n| n < min)
+            || PRICES[..4]
+                .iter()
+                .any(|k| !t[*k].is_null() && t[*k].as_f64().is_none_or(|n| n < 0.))
+        {
+            return Err(Error::bad("上下文区间或单价无效"));
+        }
+        upper = t["maximum"].as_i64().unwrap_or(i64::MAX);
+    }
+    Ok(r)
+}
+fn save(c: &Connection, b: &Value, uid: i64) -> Result<i64> {
+    let r = validate(c, b)?;
+    let before = one(
+        c,
+        "SELECT * FROM model_pricing WHERE group_id IS ? AND model_pattern=?",
+        params![r["group_id"].as_i64(), text(&r["model_pattern"])],
+    )?;
+    let fields = [
+        "model_pattern",
+        "group_id",
+        "billing_mode",
+        "input_price",
+        "output_price",
+        "cache_read_price",
+        "cache_write_price",
+        "per_request_price",
+        "long_threshold",
+        "long_input_price",
+        "long_output_price",
+        "long_cache_read_price",
+        "long_cache_write_price",
+        "notes",
+        "price_rules",
+    ];
+    let mut values: Vec<_> = fields.iter().map(|k| r[*k].clone()).collect();
+    values.push(json!(now()));
+    let id = if before.is_null() {
+        c.execute(
+            &format!(
+                "INSERT INTO model_pricing({},updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                fields.join(",")
+            ),
+            rusqlite::params_from_iter(values.iter().map(bind)),
+        )?;
+        c.last_insert_rowid()
+    } else {
+        values.push(before["id"].clone());
+        let sets = fields.map(|n| format!("{n}=?")).join(",");
+        c.execute(
+            &format!("UPDATE model_pricing SET {sets},updated_at=? WHERE id=?"),
+            rusqlite::params_from_iter(values.iter().map(bind)),
+        )?;
+        int(&before["id"])
+    };
+    c.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at) VALUES('price',?,?,?,?,?)",params![id.to_string(),uid,before.to_string(),r.to_string(),now()])?;
+    Ok(id)
+}
+pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
+    let b = &cx.body;
+    if cx.method == "POST" && path == ["preview"] {
+        return preview(c, b);
+    }
+    if cx.method == "GET" && path.is_empty() {
+        let rules = list(c)?;
+        let gid = cx.n("group_id", 0);
+        let filtered = rules
+            .iter()
+            .filter(|x| gid == 0 || int(&x["group_id"]) == gid)
+            .collect::<Vec<_>>();
+        return Ok(json!({"pricing":filtered,"version":version(&rules),"catalog":status()}));
+    }
+    write(c, |tx| {
+        let old = list(tx)?;
+        let ver = version(&old);
+        if !cx.query("version").is_empty() && cx.query("version") != ver {
+            return Err(Error::conflict("价格已变更，请刷新"));
+        }
+        match (cx.method.as_str(), path) {
+            ("POST", []) => {
+                let id = save(tx, b, uid)?;
+                Ok(json!({"ok":true,"id":id,"version":version(&list(tx)?)}))
+            }
+            ("DELETE", [id]) => {
+                let before = one(tx, "SELECT * FROM model_pricing WHERE id=?", [*id])?;
+                if before.is_null() {
+                    return Err(Error::missing());
+                }
+                tx.execute("DELETE FROM model_pricing WHERE id=?", [*id])?;
+                tx.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,created_at) VALUES('price',?,?,?,?)",params![id,uid,before.to_string(),now()])?;
+                Ok(json!({"ok":true,"version":version(&list(tx)?)}))
+            }
+            ("POST", ["import"]) => {
+                if b["replace"] == true {
+                    return Err(Error::bad("仅支持合并导入"));
+                }
+                let mut imported = 0;
+                let mut skipped = vec![];
+                for (i, v) in b["pricing"]
+                    .as_array()
+                    .ok_or_else(|| Error::bad("需要价格列表"))?
+                    .iter()
+                    .enumerate()
+                {
+                    match save(tx, v, uid) {
+                        Ok(_) => imported += 1,
+                        Err(e) if e.0 == axum::http::StatusCode::BAD_REQUEST => {
+                            skipped.push(json!({"row":i+1,"error":e.1}))
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(json!({"ok":true,"imported":imported,"skipped":skipped}))
+            }
+            _ => Err(Error::missing()),
+        }
+    })
+}
+
+fn preview(c: &Connection, b: &Value) -> Result<Value> {
+    let rule = validate(c, &b["rule"])?;
+    let old = list(c)?;
+    let mut new = old.clone();
+    let mut prev = Value::Null;
+    if let Some(i) = new.iter().position(|row| {
+        row["model_pattern"] == rule["model_pattern"] && row["group_id"] == rule["group_id"]
+    }) {
+        prev = new.remove(i);
+    }
+    if b["removing"] != true {
+        new.push(rule.clone());
+    } else if prev.is_null() {
+        return Err(Error::conflict("规则已删除"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for ch in crate::channels::load(c)? {
+        names.extend(crate::keys::list_values(&ch["models"])?);
+    }
+    let pattern = text(&rule["model_pattern"]);
+    if !pattern.contains('*') {
+        names.insert(pattern.into());
+    }
+    let at = if let Some(clock) = b["clock"].as_str() {
+        let (h, m) = clock
+            .split_once(':')
+            .ok_or_else(|| Error::bad("时间无效"))?;
+        let h = h.parse::<i64>().unwrap_or(-1);
+        let m = m.parse::<i64>().unwrap_or(-1);
+        if !(0..24).contains(&h) || !(0..60).contains(&m) {
+            return Err(Error::bad("时间无效"));
+        }
+        (h * 60 + m) * 60 - 28800
+    } else {
+        now()
+    };
+    let u = sample(b)?;
+    let mut impacts = vec![];
+    for g in crate::catalog::groups(c)? {
+        if !rule["group_id"].is_null() && rule["group_id"] != g["id"] {
+            continue;
+        }
+        let gid = int(&g["id"]);
+        let quote = |p: Value| -> Result<Value> {
+            if p.is_null() {
+                return Ok(Value::Null);
+            }
+            let p = freeze(
+                p,
+                &json!({"size":b["size"],"reasoning_effort":b["effort"]}),
+                at,
+                "",
+            );
+            let (_, amount, mut snap) = cost(&p, u, num(&g["rate_multiplier"]))?;
+            snap["pattern"] = p["model_pattern"].clone();
+            snap["amount"] = json!(amount);
+            Ok(snap)
+        };
+        for name in &names {
+            if !crate::keys::matches_name(&g["supported_models"], name) {
+                continue;
+            }
+            let before = rate(c, &old, name, gid)?;
+            let after = rate(c, &new, name, gid)?;
+            if before != after {
+                impacts.push(json!({"model":name,"group":crate::catalog::info(&g),"before":quote(before)?,"after":quote(after)?}));
+            }
+        }
+    }
+    Ok(json!({"impacts":impacts,"version":version(&old),"previous":prev}))
+}
+
+pub fn sample(b: &Value) -> Result<Usage> {
+    let u = Usage {
+        input: b["in_tok"].as_i64().unwrap_or(1000),
+        output: b["out_tok"].as_i64().unwrap_or(500),
+        read: int(&b["cache_read"]),
+        write: int(&b["cache_write"]),
+        units: b["units"].as_i64().unwrap_or(1),
+        ..Usage::default()
+    };
+    if [u.input, u.output, u.read, u.write]
+        .iter()
+        .any(|x| !(0..=1_000_000_000).contains(x))
+        || !(1..=1_000_000).contains(&u.units)
+    {
+        return Err(Error::bad("样例用量超出范围"));
+    }
+    Ok(u)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lifetime_prices_use_frozen_context_tier_and_valid_counts() {
+        let tariff = json!({"billing_mode":"token","long_threshold":100,"long_cache_write_price":1.,"cache_write_price":0.25});
+        let mut usage = json!({"prompt_tokens":110,"prompt_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":30,"ttl_12h_tokens":50}}});
+        let u = Usage::upstream(&usage, 1);
+        assert_eq!((u.input, u.write, u.reported_read), (30, 80, None));
+        let (_, amount, snap) = cost(&tariff, u, 1.).unwrap();
+        assert_eq!(snap["tier"], "long");
+        assert_eq!(snap["cache_write_12h_price"], 2.0);
+        assert!((amount - 0.00013).abs() < 1e-10);
+        usage["cache_write_tokens"] = json!(25);
+        let (_, amount, snap) = cost(&tariff, Usage::upstream(&usage, 1), 1.).unwrap();
+        assert_eq!(snap["cache_write_ttl_valid"], false);
+        assert!((amount - 0.000025).abs() < 1e-10);
+    }
+}

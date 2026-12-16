@@ -1,5 +1,5 @@
 /* Account management: interaction structure adapted from sub2api AccountsView.
-   Uses bit-api's Vue/Naive UI shell and real Python account-management APIs. */
+   Uses bit-api's Vue/Naive UI shell and account-management APIs. */
 (function () {
   "use strict";
   const { h, ref, reactive, computed, watch, onMounted, onUnmounted } = Vue;

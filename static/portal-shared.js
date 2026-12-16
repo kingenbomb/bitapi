@@ -91,7 +91,10 @@
     const timer = controller ? setTimeout(() => { expired = true; controller.abort(); }, timeout) : null;
     if (controller) opts.signal = controller.signal;
     if (challengeToken) opts.headers["X-Bitapi-Turnstile"] = challengeToken;
-    if (body !== undefined) {
+    if (body instanceof Blob) {
+      opts.headers["Content-Type"] = "application/octet-stream";
+      opts.body = body;
+    } else if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }

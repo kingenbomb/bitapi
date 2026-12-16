@@ -1,0 +1,509 @@
+//! Legacy operations APIs. Public status uses the visible catalog, staff traces use a field allowlist.
+use super::*;
+fn slow() -> i64 {
+    opt("MODEL_STATUS_SLOW_MS", "10000")
+        .parse()
+        .unwrap_or(10000)
+}
+fn signal(v: &Value) -> &'static str {
+    if v["ok"].is_null() {
+        "unknown"
+    } else if v["ok"] == -1 {
+        "empty"
+    } else if v["ok"] != 1 {
+        "failed"
+    } else if grade(v) == 2 {
+        "slow"
+    } else {
+        "ok"
+    }
+}
+fn event(
+    c: &Connection,
+    id: i64,
+    action: &str,
+    at: i64,
+    actor: Option<i64>,
+    note: &str,
+) -> Result<i64> {
+    c.execute(
+        "INSERT INTO incident_events(incident_id,action,at,actor_id,note) VALUES(?,?,?,?,?)",
+        params![id, action, at, actor, note],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+pub(crate) fn observe(c: &Connection, probe: i64) -> Result<Option<i64>> {
+    let sample = one(c, "SELECT * FROM model_status WHERE id=?", [probe])?;
+    let (ch, model, at) = (
+        text(&sample["channel"]),
+        text(&sample["model"]),
+        int(&sample["checked_at"]),
+    );
+    if sample.is_null()
+        || scalar(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM model_status WHERE channel=? AND model=? AND checked_at>?)",
+            params![ch, model, at],
+        )? == 1
+    {
+        return Ok(None);
+    }
+    let kind = signal(&sample);
+    let old = one(
+        c,
+        "SELECT * FROM service_incidents WHERE channel=? AND model=? AND closed_at IS NULL",
+        params![ch, model],
+    )?;
+    if old.is_null() {
+        if kind == "ok" {
+            return Ok(None);
+        }
+        c.execute("INSERT INTO service_incidents(channel,model,state,signal,started_at,last_at,last_probe,occurrences,revision) VALUES(?,?,'open',?,?,?,?,1,1)",params![ch,model,kind,at,at,probe])?;
+        return Ok(Some(event(c, c.last_insert_rowid(), kind, at, None, "")?));
+    }
+    let id = int(&old["id"]);
+    let state = if kind == "ok" {
+        "verifying"
+    } else if old["state"] == "verifying" {
+        if old["owner"].is_null() {
+            "open"
+        } else {
+            "ack"
+        }
+    } else {
+        text(&old["state"])
+    };
+    let changed = old["signal"] != kind;
+    c.execute("UPDATE service_incidents SET signal=?,state=?,last_at=?,last_probe=?,occurrences=occurrences+?,revision=revision+? WHERE id=?",params![kind,state,at,probe,kind!="ok",changed,id])?;
+    if changed {
+        Ok(Some(event(c, id, kind, at, None, "")?))
+    } else {
+        Ok(None)
+    }
+}
+fn publication(c: &Connection, model: &str) -> Result<&'static str> {
+    let data = rows(
+        c,
+        "SELECT signal FROM service_incidents WHERE model=? AND closed_at IS NULL",
+        [model],
+    )?;
+    Ok(if data.is_empty() {
+        "restored"
+    } else if data
+        .iter()
+        .any(|r| matches!(text(&r["signal"]), "empty" | "failed"))
+    {
+        "disruption"
+    } else if data.iter().any(|r| r["signal"] == "slow") {
+        "degraded"
+    } else {
+        "verifying"
+    })
+}
+fn responders(c: &Connection) -> Result<Vec<i64>> {
+    let mut result = vec![];
+    for u in rows(
+        c,
+        "SELECT id,role FROM users WHERE status='active' AND (role='admin' OR id IN (SELECT user_id FROM staff_access))",
+        [],
+    )? {
+        let perms = staff::permissions(c, &u)?;
+        if channels::has(&perms, "respond") && channels::has(&perms, "incidents") {
+            result.push(int(&u["id"]))
+        }
+    }
+    Ok(result)
+}
+fn change(c: &Connection, id: i64, u: &Value, b: &Value) -> Result<Value> {
+    let action = required(b, "action")?;
+    staff::require(
+        c,
+        u,
+        &[
+            "incidents",
+            if action == "publish" {
+                "publish"
+            } else {
+                "respond"
+            },
+        ],
+    )?;
+    let row = one(c, "SELECT * FROM service_incidents WHERE id=?", [id])?;
+    if row.is_null() || row["revision"] != b["revision"] {
+        return Err(Error::conflict("事件已变化，请刷新"));
+    }
+    let mut state = text(&row["state"]);
+    let mut owner = row["owner"].as_i64();
+    let mut closed = row["closed_at"].as_i64();
+    let mut note = text(&b["note"]).trim().to_owned();
+    let uid = int(&u["id"]);
+    if note.chars().count() > 500 {
+        return Err(Error::bad("处理记录过长"));
+    }
+    match action {
+        "publish" => {
+            let model = required(&row, "model")?;
+            let p = publication(c, model)?;
+            if b["expected"] != p {
+                return Err(Error::conflict("公开状态已变化"));
+            }
+            c.execute("INSERT INTO status_publications(model,state,at,actor_id,incident_id) VALUES(?,?,?,?,?)",params![model,p,now(),uid,id])?;
+            note = p.to_owned();
+        }
+        _ if closed.is_some() => return Err(Error::conflict("事件已关闭")),
+        "ack" if state == "open" => {
+            state = "ack";
+            owner = Some(uid)
+        }
+        "assign" => {
+            let assignee = int(&b["assignee"]);
+            if !responders(c)?.contains(&assignee) {
+                return Err(Error::bad("请选择在职处理人"));
+            }
+            owner = Some(assignee);
+            if state == "open" {
+                state = "ack"
+            }
+            note = format!("#{assignee} {note}");
+        }
+        "resolve" if state == "verifying" && !note.is_empty() => {
+            if now() - int(&row["last_at"]) > (int(&config(c)?["interval"]) * 2).max(300) {
+                return Err(Error::conflict("恢复检测已过期"));
+            }
+            state = "closed";
+            closed = Some(now())
+        }
+        "note" if !note.is_empty() => (),
+        _ => return Err(Error::conflict("请检查事件状态及处理说明")),
+    }
+    c.execute(
+        "UPDATE service_incidents SET state=?,owner=?,closed_at=?,revision=revision+1 WHERE id=?",
+        params![state, owner, closed, id],
+    )?;
+    event(c, id, action, now(), Some(uid), &note)?;
+    Ok(json!({"ok":true}))
+}
+fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+    let p = staff::permissions(c, u)?;
+    let clause = match cx.query("view") {
+        "" | "active" => "closed_at IS NULL",
+        "closed" => "closed_at IS NOT NULL",
+        "all" => "1",
+        _ => return Err(Error::bad("事件状态无效")),
+    };
+    let (model, channel) = (cx.query("model"), cx.query("channel"));
+    let sql = format!(
+        "FROM service_incidents WHERE {clause} AND (?1='' OR model=?1) AND (?2='' OR channel=?2)"
+    );
+    let tx = c.unchecked_transaction()?;
+    let total = scalar(
+        &tx,
+        &format!("SELECT count(*) {sql}"),
+        params![model, channel],
+    )?;
+    let mut items = rows(
+        &tx,
+        &format!("SELECT * {sql} ORDER BY last_at DESC,id DESC LIMIT 30 OFFSET ?3"),
+        params![model, channel, cx.page().1],
+    )?;
+    for v in &mut items {
+        v["timeline"] = json!(rows(
+            &tx,
+            "SELECT * FROM incident_events WHERE incident_id=? ORDER BY id DESC",
+            [int(&v["id"])]
+        )?);
+        if channels::has(&p, "publish") {
+            v["preview"] = json!(publication(&tx, text(&v["model"]))?)
+        }
+    }
+    let people = if channels::has(&p, "respond") {
+        responders(&tx)?
+    } else {
+        vec![]
+    };
+    Ok(json!({"total":total,"items":items,"responders":people}))
+}
+fn summary(raw: &Value) -> Value {
+    let mut out = json!({});
+    for k in ["requests", "tokens", "avg_ms", "frt_ms", "failed"] {
+        out[k] = raw[k].clone()
+    }
+    out
+}
+fn traces(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+    let p = staff::permissions(c, u)?;
+    let mut call = cx.clone();
+    call.q.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "request_id"
+                | "channel"
+                | "model"
+                | "user_id"
+                | "end_reason"
+                | "since"
+                | "until"
+                | "offset"
+        )
+    });
+    call.q.insert("limit".into(), "30".into());
+    if matches!(cx.query("slow"), "1" | "true") {
+        call.q.insert("slow_ms".into(), slow().to_string());
+    }
+    let data = reports::usage(c, &call, None)?;
+    let mut sums = summary(&data["totals"]);
+    let amounts = channels::has(&p, "amounts");
+    if amounts {
+        sums["amount"] = data["totals"]["actual_cost"].clone()
+    }
+    let mut items = vec![];
+    for v in data["logs"].as_array().into_iter().flatten() {
+        let mut row = json!({});
+        let snap = &v["pricing_snapshot"];
+        for k in [
+            "id",
+            "model",
+            "channel",
+            "input_tokens",
+            "output_tokens",
+            "duration_ms",
+            "created_at",
+            "user_id",
+            "token_source",
+        ] {
+            row[k] = v[k].clone()
+        }
+        for k in [
+            "request_id",
+            "frt_ms",
+            "end_reason",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "project_id",
+        ] {
+            row[k] = snap[k].clone()
+        }
+        if channels::has(&p, "services") {
+            row["account_id"] = v["upstream_account_id"].clone();
+            row["attempts"] = snap["attempts"].clone()
+        }
+        if amounts {
+            row["amount"] = v["actual_cost"].clone();
+            row["debit"] = v["ledger_amount"].clone();
+            row["policy"] = snap["policy"].clone()
+        }
+        items.push(row)
+    }
+    Ok(json!({"summary":sums,"items":items,"total":data["total"],"slow_ms":slow()}))
+}
+fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+    let cfg = config(c)?;
+    let pairs: BTreeSet<Pair> = selected(c, &cfg)?.into_iter().collect();
+    let mut call = cx.clone();
+    call.q = HashMap::from([
+        ("limit".into(), "1".into()),
+        ("since".into(), (now() - 86400).to_string()),
+    ]);
+    let sums = summary(&reports::usage(c, &call, None)?["totals"]);
+    let mut items = vec![];
+    for ch in channels::load(c)? {
+        if ch["disabled"] == true {
+            continue;
+        }
+        let name = text(&ch["name"]);
+        let accounts = rows(c, "SELECT id,status FROM accounts WHERE channel=?", [name])?;
+        let active = accounts.iter().filter(|v| v["status"] == "active").count();
+        let inflight: i64 = {
+            let a = app.active.lock().map_err(|_| Error::internal())?;
+            accounts
+                .iter()
+                .map(|v| a.get(&format!("account:{}", v["id"])).copied().unwrap_or(0))
+                .sum()
+        };
+        for model in ch["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if channels::has(&ch["paused_models"], model) {
+                continue;
+            }
+            let monitored = pairs.contains(&(name.to_string(), model.to_string()));
+            let v = if monitored {
+                one(
+                    c,
+                    "SELECT * FROM model_status WHERE model=? AND channel=? ORDER BY checked_at DESC,id DESC LIMIT 1",
+                    params![model, name],
+                )?
+            } else {
+                Value::Null
+            };
+            let state = if v["checked_at"].is_i64()
+                && now() - int(&v["checked_at"]) > int(&cfg["interval"]) * 2
+            {
+                "stale"
+            } else {
+                signal(&v)
+            };
+            items.push(json!({"channel":name,"model":model,"monitored":monitored,"state":state,"checked_at":v["checked_at"],"latency_ms":v["latency_ms"],"ttft_ms":v["ttft_ms"],"accounts":accounts.len(),"active":active,"inflight":inflight,"limit":int(&ch["key_concurrency"])}))
+        }
+    }
+    let running = app
+        .monitor
+        .state
+        .lock()
+        .map_err(|_| Error::internal())?
+        .running;
+    let mut out = json!({"items":items,"running":running,"interval":cfg["interval"],"max_bytes":audio::limit(),"timeout":opt("SEND_TIMEOUT","120").parse::<i64>().unwrap_or(120),"slow_ms":slow(),"summary":sums});
+    if channels::has(&staff::permissions(c, u)?, "incidents") {
+        out["open"] = json!(scalar(
+            c,
+            "SELECT count(*) FROM service_incidents WHERE closed_at IS NULL",
+            []
+        )?);
+    }
+    Ok(out)
+}
+pub(crate) fn public(app: &App, c: &Connection) -> Result<Value> {
+    let cfg = config(c)?;
+    if cfg["public"] != true || cfg["visible"] != true {
+        return Err(Error::forbidden("公开状态已关闭"));
+    }
+    let data = catalog::public(app, c, &Value::Null, None, "")?;
+    let pairs: BTreeSet<Pair> = selected(c, &cfg)?.into_iter().collect();
+    let mut ratings: BTreeMap<String, (i64, BTreeSet<&str>)> = BTreeMap::new();
+    for v in rows(
+        c,
+        "SELECT * FROM model_status WHERE id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY channel,model ORDER BY checked_at DESC,id DESC) AS rn FROM model_status) WHERE rn=1)",
+        [],
+    )? {
+        let model = text(&v["model"]);
+        if !pairs.contains(&(text(&v["channel"]).to_string(), model.to_string())) {
+            continue;
+        }
+        let r = ratings.entry(model.to_owned()).or_default();
+        let at = int(&v["checked_at"]);
+        r.0 = r.0.max(at);
+        if now() - at <= 2 * int(&cfg["interval"]) {
+            r.1.insert(signal(&v));
+        }
+    }
+    let mut items = vec![];
+    for m in data["data"].as_array().into_iter().flatten() {
+        let model = text(&m["model"]);
+        let r = ratings.remove(model).unwrap_or_default();
+        let kind = ["ok", "slow", "failed", "empty"]
+            .into_iter()
+            .find(|k| r.1.contains(k))
+            .unwrap_or(if r.0 == 0 { "unknown" } else { "stale" });
+        let notice = one(
+            c,
+            "SELECT state,at FROM status_publications WHERE model=? ORDER BY id DESC LIMIT 1",
+            [model],
+        )?;
+        items.push(json!({"model":model,"status":kind,"checked_at":(r.0>0).then_some(r.0),"notice":notice["state"],"published_at":notice["at"]}));
+    }
+    Ok(json!({"items":items,"as_of":now()}))
+}
+pub(crate) fn handle(
+    app: &App,
+    c: &Connection,
+    cx: &Call,
+    u: &Value,
+    part: &str,
+    tail: &[&str],
+) -> Result<Value> {
+    staff::require(c, u, &[part])?;
+    match (cx.method.as_str(), part, tail) {
+        ("GET", "traces", []) => traces(c, cx, u),
+        ("GET", "services", []) => overview(app, c, cx, u),
+        ("GET", "incidents", []) => list(c, cx, u),
+        ("POST", "incidents", [id]) => write(c, |tx| {
+            change(tx, id.parse().map_err(|_| Error::missing())?, u, &cx.body)
+        }),
+        _ => Err(Error::missing()),
+    }
+}
+
+pub(crate) async fn notify(app: &App, id: i64, retry: Option<i64>) -> Result<bool> {
+    let url = opt("ALERT_WEBHOOK_URL", "");
+    if url.is_empty() {
+        return Ok(false);
+    }
+    let target = url::Url::parse(&url).map_err(|_| Error::bad("通知地址无效"))?;
+    if !matches!(target.scheme(), "https" | "http") {
+        return Err(Error::bad("通知地址无效"));
+    }
+    let claim=app.db.run(move|c|write(c,|tx|{
+       if tx.execute("UPDATE incident_events SET delivery='sending' WHERE id=? AND delivery IS ? AND action IN ('failed','empty','slow','ok')",params![id,retry.map(|_|"failed")])?!=1{return Ok(None)}
+       let row=one(tx,"SELECT e.action,i.model,i.channel,i.id FROM incident_events e JOIN service_incidents i ON i.id=e.incident_id WHERE e.id=?",[id])?;
+       let attempt=if let Some(uid)=retry{
+          let log=event(tx,int(&row["id"]),"retry",now(),Some(uid),&format!("通知 #{id}"))?;
+          tx.execute("UPDATE incident_events SET delivery='sending' WHERE id=?",[log])?;
+          Some(log)
+       }else{None};
+       Ok(Some((row,attempt)))
+    })).await?;
+    let Some((row, attempt)) = claim else {
+        return Ok(false);
+    };
+    let (kind, status) = match text(&row["action"]) {
+        "slow" => ("model.slow", "响应缓慢"),
+        "empty" => ("model.failed", "账号不可用"),
+        "failed" => ("model.failed", "检测失败"),
+        _ => ("model.recovered", "检测恢复，等待复核"),
+    };
+    let title = format!("{} · {status}", text(&row["model"]));
+    let content = format!("事件 #{} · {} · {status}", row["id"], text(&row["channel"]));
+    let body = crate::alerts::body(&target, &title, &content, kind, row);
+    let a = app.clone();
+    tokio::spawn(async move {
+        let ok = a
+            .client
+            .post(target)
+            .json(&body)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if let Err(e)=a.db.run(move|c|{
+            c.execute("UPDATE incident_events SET delivery=? WHERE id IN (?,?) AND delivery='sending'",params![if ok{"sent"}else{"failed"},id,attempt])?;
+            Ok(())
+        }).await{eprintln!("Cannot record alert delivery: {e}")}
+    });
+    Ok(true)
+}
+pub(crate) async fn trigger(app: &App, u: &Value, path: &str) -> Result<Value> {
+    let probe = path == "/api/ops/probe";
+    let user = u.clone();
+    app.db
+        .run(move |c| {
+            staff::require(
+                c,
+                &user,
+                if probe {
+                    &["probe", "services"]
+                } else {
+                    &["incidents", "respond"]
+                },
+            )
+        })
+        .await?;
+    if probe {
+        let r = schedule(app, true).await?;
+        if r["started"] != true {
+            return Err(Error::conflict("巡检正在进行"));
+        }
+    } else {
+        let id = path
+            .trim_start_matches("/api/ops/alerts/")
+            .trim_end_matches("/retry")
+            .parse::<i64>()
+            .map_err(|_| Error::missing())?;
+        if !notify(app, id, Some(int(&u["id"]))).await? {
+            return Err(Error::conflict("告警未启用或通知已处理"));
+        }
+    }
+    Ok(json!({"started":true}))
+}

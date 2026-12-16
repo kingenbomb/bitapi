@@ -6,6 +6,11 @@
 #                               应用须显式设置 BITAPI_TRUST_PROXY_HEADERS=1，源站仅允许反代访问
 #   client_max_body_size     —— 带图的请求 base64 后轻松几 MB,默认 1m 会 413
 #   /pay/notify/             —— 支付回调必须能从公网打进来,别被别的规则挡掉
+map $http_upgrade $bitapi_connection {
+    default upgrade;
+    ''      '';
+}
+
 server {
     listen 80;
     server_name your-domain.com;
@@ -26,7 +31,7 @@ server {
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     # Vue 的本地模板编译器使用 eval；脚本来源仍限本站，禁止内联脚本。
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-eval' https://challenges.cloudflare.com; frame-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'" always;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -35,7 +40,8 @@ server {
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Connection        "";
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $bitapi_connection;
 
         proxy_buffering    off;
         proxy_cache        off;

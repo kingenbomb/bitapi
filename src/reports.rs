@@ -1,0 +1,760 @@
+use crate::{db::*, *};
+use rusqlite::{Connection, params, params_from_iter};
+use time::{Duration as Span, OffsetDateTime};
+const DAY: i64 = 86400;
+pub fn today() -> i64 {
+    (now() + 28800) / DAY * DAY - 28800
+}
+fn local(epoch: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(epoch).unwrap() + Span::hours(8)
+}
+pub fn date(epoch: i64) -> String {
+    local(epoch).date().to_string()
+}
+pub fn periods() -> [(&'static str, i64); 3] {
+    let d = today();
+    let t = local(d);
+    [
+        ("daily_limit", d),
+        (
+            "weekly_limit",
+            d - i64::from(t.weekday().number_days_from_monday()) * DAY,
+        ),
+        ("monthly_limit", d - (t.day() as i64 - 1) * DAY),
+    ]
+}
+pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
+    let uid = int(&u["id"]);
+    let g = group(c, u)?;
+    let mut value = wallet::funds(c, uid)?;
+    for k in [
+        "supported_models",
+        "concurrency_limit",
+        "limit_unit",
+        "rate_multiplier",
+    ] {
+        value[k] = g[k].clone();
+    }
+    value["group"] = g["name"].clone();
+    value["policy"] = g["billing_policy"].clone();
+    value["group_status"] = g["status"].clone();
+    for (field, start) in periods() {
+        if int(&g[field]) > 0 {
+            let used = one(
+                c,
+                "SELECT count(*) requests,coalesce(sum(input_tokens+output_tokens),0) tokens FROM usage_logs WHERE user_id=? AND created_at>=?",
+                params![uid, start],
+            )?;
+            value[field] = g[field].clone();
+            value[field.replace("_limit", "_used")] = used[text(&g["limit_unit"])].clone();
+        }
+    }
+    Ok(value)
+}
+
+fn scope(uid: Option<i64>, start: i64) -> (String, Vec<Value>) {
+    let mut w = "1=1".to_string();
+    let mut p = vec![];
+    if let Some(id) = uid {
+        w.push_str(" AND l.user_id=?");
+        p.push(json!(id));
+    }
+    if start > 0 {
+        w.push_str(" AND l.created_at>=?");
+        p.push(json!(start));
+    }
+    (w, p)
+}
+const SNAP: &str =
+    "(CASE WHEN json_valid(l.pricing_snapshot) THEN l.pricing_snapshot ELSE '{}' END)";
+fn aggregate(c: &Connection, w: &str, p: &[Value]) -> Result<Value> {
+    let sql=format!("WITH data AS MATERIALIZED (SELECT user_id,input_tokens,output_tokens,cost,actual_cost,duration_ms,created_at,
+        coalesce(json_extract({SNAP},'$.end_reason'),'done') reason,json_extract({SNAP},'$.total_ctx') total_ctx,
+        max(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)-input_tokens,0) cache,
+        json_extract({SNAP},'$.frt_ms') frt,json_extract({SNAP},'$.tier') tier FROM usage_logs l WHERE {w})
+        SELECT count(*) requests,count(distinct user_id) users,coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,
+        coalesce(sum(cache),0) cache_tokens,count(total_ctx) cache_rows,coalesce(sum(input_tokens+output_tokens+cache),0) tokens,
+        coalesce(sum(cost),0) cost,coalesce(sum(actual_cost),0) actual_cost,coalesce(avg(nullif(duration_ms,0)),0) avg_ms,
+        avg(frt) frt_ms,count(frt) frt_samples,count(nullif(duration_ms,0)) duration_samples,count(nullif(duration_ms,0)) duration_rows,
+        coalesce(sum(duration_ms),0) duration_ms,min(created_at) first_at,max(created_at) last_at,coalesce(sum(tier='long'),0) long,
+        coalesce(sum(reason<>'done'),0) failed,(SELECT json_group_object(reason,n) FROM (SELECT reason,count(*) n FROM data GROUP BY reason)) end_reasons FROM data");
+    let mut r = one(c, &sql, params_from_iter(p.iter().map(bind)))?;
+    r["end_reasons"] = decode(&r["end_reasons"], json!({}));
+    Ok(r)
+}
+fn split(
+    c: &Connection,
+    uid: Option<i64>,
+    start: i64,
+    key: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let (w, p) = scope(uid, start);
+    let extra = if key == "user_id" {
+        ",(SELECT email FROM users WHERE id=l.user_id) email,(SELECT display_name FROM users WHERE id=l.user_id) display_name,(SELECT status FROM users WHERE id=l.user_id) status"
+    } else {
+        ""
+    };
+    let sql=format!("SELECT l.{key} key,l.{key},count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
+        sum(input_tokens+output_tokens) tokens,sum(cost) cost,sum(actual_cost) actual_cost{extra} FROM usage_logs l WHERE {w}
+        GROUP BY l.{key} ORDER BY actual_cost DESC,requests DESC LIMIT {limit}");
+    rows(c, &sql, params_from_iter(p.iter().map(bind)))
+}
+fn series(c: &Connection, uid: Option<i64>, days: i64) -> Result<Vec<Value>> {
+    let start = today() - (days - 1) * DAY;
+    let (w, p) = scope(uid, start);
+    let sql=format!("SELECT date(created_at,'unixepoch','+8 hours') date,count(*) requests,count(distinct user_id) users,sum(input_tokens) input_tokens,
+        sum(output_tokens) output_tokens,sum(input_tokens+output_tokens) tokens,sum(actual_cost) cost,sum(actual_cost) actual_cost,
+        sum(max(0,coalesce(json_extract({SNAP},'$.total_ctx')-input_tokens,0))) cache_tokens FROM usage_logs l WHERE {w} GROUP BY date");
+    let mut items = HashMap::new();
+    for v in rows(c, &sql, params_from_iter(p.iter().map(bind)))? {
+        items.insert(text(&v["date"]).to_owned(), v);
+    }
+    Ok((0..days).map(|i|{
+        let d=date(start+i*DAY);
+        let mut v=items.remove(&d).unwrap_or_else(||json!({"date":d,"requests":0,"users":0,"tokens":0,"input_tokens":0,"output_tokens":0,"cache_tokens":0,"cost":0,"actual_cost":0}));
+        if uid.is_some(){
+            v["tokens"]=json!(int(&v["tokens"])+int(&v["cache_tokens"]));
+            v.as_object_mut().unwrap().remove("users");
+        }
+        v["label"]=json!(&d[5..]);v
+    }).collect())
+}
+fn top_models(c: &Connection, uid: i64) -> Result<Vec<Value>> {
+    // Personal overview includes upstream cache tokens and counts all dates.
+    // The separate usage page groups the selected time range by request count.
+    rows(c,&format!("WITH per_model AS (
+        SELECT coalesce(nullif(model,''),'—') model,count(*) requests,
+        coalesce(sum(input_tokens+output_tokens+max(0,coalesce(json_extract({SNAP},'$.total_ctx')-input_tokens,0))),0) tokens,
+        coalesce(sum(actual_cost),0) cost FROM usage_logs l WHERE user_id=? AND created_at>=0 GROUP BY model),
+        ranked AS (SELECT *,row_number() OVER (ORDER BY tokens DESC,model) seq FROM per_model)
+        SELECT CASE WHEN min(seq)>6 THEN '其他 '||count(*)||' 个' ELSE min(model) END model,
+        sum(requests) requests,sum(tokens) tokens,sum(cost) cost
+        FROM ranked GROUP BY min(seq,7) ORDER BY min(seq)"),[uid])
+}
+pub fn overview(c: &Connection, u: &Value) -> Result<Value> {
+    let uid = int(&u["id"]);
+    let mut out = billing(c, u)?;
+    let keys = one(
+        c,
+        "SELECT count(*) total,coalesce(sum(status='active' AND (expires_at=0 OR expires_at>?) AND (quota=0 OR used_quota<quota)),0) active FROM api_keys WHERE user_id=?",
+        params![now(), uid],
+    )?;
+    for (key, start) in [("today", today()), ("total", 0)] {
+        let (w, p) = scope(Some(uid), start);
+        out[key] = aggregate(c, &w, &p)?;
+    }
+    let t = &out["total"];
+    let span = if int(&t["first_at"]) == 0 || int(&t["last_at"]) == 0 {
+        0.
+    } else {
+        ((int(&t["last_at"]) - int(&t["first_at"])) as f64 / 60.).max(1.)
+    };
+    let per_minute = |n: f64| if span > 0. { n / span } else { 0. };
+    out["perf"] = json!({"rpm":per_minute(num(&t["requests"])),"tpm":per_minute(num(&t["input_tokens"])+num(&t["output_tokens"])),"avg_ms":t["avg_ms"],"samples":t["duration_samples"],"span_minutes":span});
+    out["keys"] = keys;
+    out["project"] = portal::project(uid);
+    out["checkin"] = rewards::status(c, uid, false)?;
+    out["latest_call"] = out["total"]["last_at"].clone();
+    out["series"] = json!(series(c, Some(uid), 14)?);
+    out["by_model"] = json!(top_models(c, uid)?);
+    Ok(out)
+}
+fn range(cx: &Call) -> (&str, i64) {
+    match cx.query("range") {
+        "week" => ("week", now() - 7 * DAY),
+        "month" => ("month", now() - 30 * DAY),
+        "all" => ("all", 0),
+        _ => ("day", today()),
+    }
+}
+pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
+    let admin = uid.is_none();
+    let (span, default) = range(cx);
+    let since = cx.n("since", if admin { 0 } else { default });
+    let until = cx.n("until", 0);
+    let (mut w, mut p) = scope(uid, since);
+    let exporting = cx.path.ends_with("/export.csv");
+    let (limit, offset) = if exporting {
+        (10000, 0)
+    } else {
+        let (l, o) = cx.page();
+        (l.min(if admin { 500 } else { 200 }), o)
+    };
+    if until > 0 {
+        w.push_str(" AND l.created_at<?");
+        p.push(json!(until));
+    }
+    if admin && !cx.query("email").is_empty() {
+        w.push_str(" AND l.user_id IN (SELECT id FROM users WHERE lower(email)=lower(?))");
+        p.push(json!(cx.query("email")));
+    }
+    let model = cx.query("model");
+    if let Some(prefix) = model.strip_suffix('*') {
+        w.push_str(" AND instr(lower(l.model),lower(?))=1");
+        p.push(json!(prefix));
+    } else if !model.is_empty() {
+        w.push_str(" AND l.model IN (SELECT value FROM json_each(?))");
+        p.push(json!(model.split(',').map(str::trim).collect::<Vec<_>>()));
+    }
+    let reason = format!("coalesce(json_extract({SNAP},'$.end_reason'),'done')");
+    match cx.query("end_reason") {
+        "" => (),
+        "failed" => w.push_str(&format!(" AND {reason}<>'done'")),
+        s => {
+            w.push_str(&format!(" AND {reason}=?"));
+            p.push(json!(s));
+        }
+    }
+    for (k, expr) in [
+        ("channel", "l.channel"),
+        ("mode", "l.billing_mode"),
+        ("request_id", "json_extract(@,'$.request_id')"),
+        ("policy", "json_extract(@,'$.policy')"),
+        ("effort", "json_extract(@,'$.reasoning_effort')"),
+        ("resolution", "json_extract(@,'$.resolution')"),
+        ("client_ip", "json_extract(@,'$.client_ip')"),
+    ] {
+        let s = cx.query(k);
+        if s.is_empty() {
+            continue;
+        }
+        w.push_str(&format!(" AND {}=?", expr.replace('@', SNAP)));
+        p.push(json!(s));
+    }
+    for (k, expr) in [
+        ("user_id", "l.user_id="),
+        ("api_key_id", "l.api_key_id="),
+        ("account_id", "l.upstream_account_id="),
+        ("group_id", "json_extract(@,'$.group_id')="),
+        ("slow_ms", "l.duration_ms>"),
+        ("max_ms", "l.duration_ms<="),
+        ("first_ms", "json_extract(@,'$.frt_ms')>"),
+        ("max_first_ms", "json_extract(@,'$.frt_ms')<="),
+        ("min_cost", "l.actual_cost>="),
+        ("max_cost", "l.actual_cost<="),
+        (
+            "min_tokens",
+            "(coalesce(json_extract(@,'$.total_ctx'),l.input_tokens)+l.output_tokens)>=",
+        ),
+        (
+            "max_tokens",
+            "(coalesce(json_extract(@,'$.total_ctx'),l.input_tokens)+l.output_tokens)<=",
+        ),
+        ("stream", "l.stream="),
+    ] {
+        let s = cx.query(k);
+        if s.is_empty() || (!admin && k != "api_key_id") {
+            continue;
+        }
+        let n = match s {
+            "true" => json!(1),
+            "false" => json!(0),
+            _ => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_number)
+                .ok_or_else(|| Error::bad("数值筛选不正确"))?,
+        };
+        w.push_str(&format!(" AND {}?", expr.replace('@', SNAP)));
+        p.push(n);
+    }
+    let keyword = cx.query("keyword").trim();
+    if admin && !keyword.is_empty() {
+        w.push_str(&format!(" AND (instr(lower(l.model),lower(?)) OR instr(json_extract({SNAP},'$.request_id'),?) OR l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?)) OR instr(lower(display_name),lower(?))) OR l.api_key_id IN (SELECT id FROM api_keys WHERE instr(lower(name),lower(?))))"));
+        p.extend(vec![json!(keyword); 5]);
+    }
+    let tx = c.unchecked_transaction()?;
+    let mut totals = if exporting {
+        Value::Null
+    } else {
+        aggregate(&tx, &w, &p)?
+    };
+    p.push(json!(limit));
+    p.push(json!(offset));
+    let columns = if admin { ",u.email,u.display_name" } else { "" };
+    let sql=format!("SELECT l.*,k.name key_name{columns},entry.id ledger_id,entry.amount ledger_amount FROM usage_logs l
+        LEFT JOIN users u ON l.user_id=u.id LEFT JOIN api_keys k ON l.api_key_id=k.id AND l.user_id=k.user_id
+        LEFT JOIN credit_ledger entry ON entry.idem_key=json_extract({SNAP},'$.ledger_key') AND entry.user_id=l.user_id AND entry.reason='usage'
+        WHERE {w} ORDER BY l.id DESC LIMIT ? OFFSET ?");
+    let mut logs = rows(&tx, &sql, params_from_iter(p.iter().map(bind)))?;
+    for row in &mut logs {
+        let mut snap = decode(&row["pricing_snapshot"], Value::Null);
+        if !admin {
+            if !exporting {
+                row.as_object_mut().unwrap().remove("key_name");
+            }
+            for field in ["upstream_account_id", "account_cost"] {
+                row.as_object_mut().unwrap().remove(field);
+            }
+            if let Some(map) = snap.as_object_mut() {
+                map.remove("ledger_key");
+                map.remove("attempts");
+            }
+        }
+        row["pricing_snapshot"] = snap;
+    }
+    if exporting {
+        tx.commit()?;
+        return Ok(Value::Array(logs));
+    }
+    for key in [
+        "first_at",
+        "last_at",
+        "duration_ms",
+        "duration_rows",
+        "cache_rows",
+    ] {
+        totals.as_object_mut().unwrap().remove(key);
+    }
+    let mut data =
+        json!({"total":totals["requests"],"limit":limit,"offset":offset,"totals":totals});
+    if admin {
+        data["logs"] = json!(logs);
+    } else {
+        let mut summary=one(&tx,"SELECT count(*) requests,coalesce(sum(input_tokens),0) input_tokens,
+            coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(cost),0) cost FROM usage_logs WHERE user_id=? AND created_at>=?",params![uid,default])?;
+        summary["by_model"] = json!(rows(
+            &tx,
+            "SELECT model,count(*) reqs,coalesce(sum(input_tokens+output_tokens),0) tokens
+            FROM usage_logs WHERE user_id=? AND created_at>=? GROUP BY model ORDER BY reqs DESC",
+            params![uid, default]
+        )?);
+        data["since"] = json!(since);
+        data["until"] = json!((until > 0).then_some(until));
+        data["range"] = json!(span);
+        data["recent"] = json!(logs);
+        data["summary"] = summary;
+    }
+    tx.commit()?;
+    Ok(data)
+}
+
+pub fn live(c: &Connection, uid: Option<i64>) -> Result<Value> {
+    let at = now();
+    let (w, mut p) = scope(uid, at - 59);
+    p.push(json!(at));
+    let mut d = one(
+        c,
+        &format!(
+            "SELECT count(*) rpm,coalesce(sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)+output_tokens),0) tpm FROM usage_logs l WHERE {w} AND l.created_at<=?"
+        ),
+        params_from_iter(p.iter().map(bind)),
+    )?;
+    let (w, p) = scope(uid, today());
+    d["today_cost"] = one(
+        c,
+        &format!("SELECT coalesce(sum(actual_cost),0) n FROM usage_logs l WHERE {w}"),
+        params_from_iter(p.iter().map(bind)),
+    )?["n"]
+        .clone();
+    d["as_of"] = json!(at);
+    d["day_start"] = json!(today());
+    d["window_seconds"] = json!(60);
+    d["timezone"] = json!("Asia/Shanghai");
+    Ok(d)
+}
+pub fn stats(c: &Connection, days: i64) -> Result<Value> {
+    let at = now();
+    let week = at - 7 * DAY;
+    let month = at - 30 * DAY;
+    let tx = c.unchecked_transaction()?;
+    let mut windows = json!({});
+    let mut users = one(
+        &tx,
+        "SELECT count(*) total,coalesce(sum(created_at>=?),0) new_today,coalesce(sum(created_at>=?),0) new_week,coalesce(sum(created_at>=?),0) new_month FROM users",
+        params![today(), week, month],
+    )?;
+    for (key, start) in [("today", today()), ("week", week), ("month", month)] {
+        let (w, p) = scope(None, start);
+        let totals = aggregate(&tx, &w, &p)?;
+        let mut ledger = json!({});
+        for r in rows(
+            &tx,
+            "SELECT reason,count(*) count,sum(amount) amount FROM credit_ledger WHERE created_at>=? GROUP BY reason",
+            [start],
+        )? {
+            let k = text(&r["reason"]).to_string();
+            ledger[k] = r;
+        }
+        let amt = |k: &str| num(&ledger[k]["amount"]);
+        let orders = one(
+            &tx,
+            "SELECT count(*) count,coalesce(sum(amount),0) usd,coalesce(sum(pay_amount_cny),0) cny,coalesce(sum(pay_amount_mao),0) mao,
+             sum(CASE WHEN pay_amount_cny IS NOT NULL THEN pay_amount END) received_cny,
+             sum(CASE WHEN pay_amount_mao IS NOT NULL THEN pay_amount END) received_mao
+             FROM orders WHERE status='completed' AND completed_at>=? AND NOT EXISTS (
+                SELECT 1 FROM checkout_quotes q WHERE q.order_id=orders.id AND q.version_id IS NOT NULL)",
+            [start],
+        )?;
+        users[format!("active_{key}")] = totals["users"].clone();
+        windows[key] = json!({"usage":totals,"orders":orders,"ledger":ledger,"recharge":amt("recharge"),"redeem":amt("redeem"),
+            "consumed":-amt("usage"),"plans":-amt("plan"),"giveaway":amt("checkin")+amt("signup")+amt("affiliate")+amt("admin").max(0.)});
+    }
+    let total = aggregate(&tx, "1=1", &[])?;
+    let balances = one(
+        &tx,
+        "SELECT count(*) users,coalesce(sum(max(balance,0)),0) owed,coalesce(sum(min(balance,0)),0) overdrawn FROM users",
+        [],
+    )?;
+    let out = json!({"generated_at":at,"windows":windows,"users":users,"latest_call":total["last_at"],"total_usage":total,"balances":balances,
+        "series":series(&tx,None,days)?,"by_channel":split(&tx,None,week,"channel",20)?,"by_model":split(&tx,None,week,"model",12)?,"top_users":split(&tx,None,week,"user_id",10)?});
+    tx.commit()?;
+    Ok(out)
+}
+pub(crate) fn ranking(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
+    let flags = &portal::site(c)?["features"];
+    let public = uid.is_none();
+    if (public && (flags["home"] != true || flags["public_ranking"] != true))
+        || (!public && flags["leaderboard"] != true)
+    {
+        return Err(Error::missing());
+    }
+    let metric = match cx.query("metric") {
+        m @ ("input_tokens" | "output_tokens" | "requests" | "total_tokens") => m,
+        "" => "total_tokens",
+        _ => return Err(Error::bad("无效的排行指标")),
+    };
+    let page = cx.n("page", 1);
+    let size = if public { 20 } else { cx.n("page_size", 20) };
+    if !(1..=1_000_000).contains(&page) || !(1..=100).contains(&size) {
+        return Err(Error::bad("分页参数无效"));
+    }
+    let days = match (public, cx.query(if public { "days" } else { "range" })) {
+        (true, "" | "7") | (false, "7d") => 7,
+        (true, "30") | (false, "30d") => 30,
+        (_, "all") | (false, "") => 0,
+        _ => return Err(Error::bad("排行时段无效")),
+    };
+    let at = now();
+    let since = if days == 0 { 0 } else { at - days * DAY };
+    let offset = (page - 1) * size;
+    let sql=format!("WITH v AS (
+        SELECT u.id uid,coalesce(nullif(u.display_name,''),substr(u.email,1,instr(u.email,'@')-1)) nickname,
+        coalesce(sum(l.input_tokens),0) input_tokens,coalesce(sum(l.output_tokens),0) output_tokens,
+        count(json_extract({SNAP},'$.total_ctx')) cache_rows,coalesce(sum(max(json_extract({SNAP},'$.total_ctx')-l.input_tokens,0)),0) cache_tokens,
+        count(l.id) requests FROM users u LEFT JOIN usage_logs l ON l.user_id=u.id AND l.created_at BETWEEN ?1 AND ?2
+        WHERE u.status='active' GROUP BY u.id), scores AS (
+            SELECT *,input_tokens+output_tokens total_tokens FROM v
+        ), by_rank AS (
+            SELECT *,rank() OVER(ORDER BY {metric} DESC) rank,
+            row_number() OVER(ORDER BY {metric} DESC,uid) position,
+            count(*) OVER() n,sum(total_tokens) OVER() tokens FROM scores
+        ) SELECT * FROM by_rank WHERE position BETWEEN ?3 AND ?4 OR uid=?5 OR position=1 ORDER BY position");
+    let found = rows(c, &sql, params![since, at, offset + 1, offset + size, uid])?;
+    let (n, total) = found
+        .first()
+        .map(|r| (int(&r["n"]), int(&r["tokens"])))
+        .unwrap_or_default();
+    let mut list = vec![];
+    let mut me = Value::Null;
+    for r in found {
+        let pos = int(&r["position"]);
+        let rank = if int(&r[metric]) > 0 {
+            r["rank"].clone()
+        } else {
+            Value::Null
+        };
+        let mut entry = json!({"rank":rank,"position":pos,"input_tokens":r["input_tokens"],"output_tokens":r["output_tokens"],"requests":r["requests"],"total_tokens":r["total_tokens"]});
+        if let Some(owner) = uid {
+            let s = text(&r["nickname"]);
+            let first = s.chars().next().unwrap_or('*');
+            let end = if s.chars().count() > 2 {
+                s.chars().last().unwrap().to_string()
+            } else {
+                String::new()
+            };
+            entry["name"] = json!(format!("{first}***{end}"));
+            entry["cache_rows"] = r["cache_rows"].clone();
+            entry["cache_tokens"] = r["cache_tokens"].clone();
+            entry["is_me"] = json!(int(&r["uid"]) == owner);
+            if entry["is_me"] == true {
+                me = entry.clone();
+            }
+        }
+        if pos > offset && pos <= offset + size {
+            list.push(entry);
+        }
+    }
+    if public {
+        return Ok(json!({"rows":list,"total_users":n,"metric":metric,"page":page}));
+    }
+    let range = if days == 0 {
+        "all".to_owned()
+    } else {
+        format!("{days}d")
+    };
+    Ok(
+        json!({"rows":list,"me":me,"range":range,"as_of":at,"since":since,"page":page,"page_size":size,"total_users":n,"total_tokens":total}),
+    )
+}
+
+pub(crate) fn metrics(c: &Connection, cx: &Call) -> Result<Value> {
+    let mut pace = one(
+        c,
+        &format!(
+            "SELECT count(*)/5.0 rpm,coalesce(sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)+output_tokens),0)/5.0 tpm FROM usage_logs l WHERE created_at>?1-300 AND created_at<=?1"
+        ),
+        [now()],
+    )?;
+    if cx.query("light") != "true" {
+        let f=one(c,&format!("SELECT coalesce(sum(CASE WHEN created_at>=?1 AND json_extract({SNAP},'$.policy')='balance' THEN actual_cost END),0) wallet,
+            coalesce(sum(CASE WHEN created_at>=?1 AND json_extract({SNAP},'$.policy')='subscription' THEN actual_cost END),0) plans,
+            sum(json_extract({SNAP},'$.cache_read_tokens')) reads,sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)) inputs FROM usage_logs l"),[today()])?;
+        pace.as_object_mut()
+            .unwrap()
+            .extend(f.as_object().unwrap().clone());
+    }
+    Ok(pace)
+}
+fn cache_summary<'a>(items: impl IntoIterator<Item = &'a Value>) -> Value {
+    let mut result = json!({"input_tokens":0,"output_tokens":0,"requests":0,"cache_rows":0,"cache_read_rows":0,"cache_write_rows":0,"actual_cost":0.0,"cost":0.0,
+        "cache_tokens":null,"cache_read_tokens":null,"cache_write_tokens":null});
+    for item in items {
+        for (k, v) in result.as_object_mut().unwrap() {
+            if item[k].is_null() {
+                continue;
+            }
+            *v = if k.ends_with("cost") {
+                json!(num(v) + num(&item[k]))
+            } else {
+                json!(int(v).saturating_add(int(&item[k])))
+            };
+        }
+    }
+    let total = int(&result["input_tokens"]).saturating_add(int(&result["cache_tokens"]));
+    result["total_input_tokens"] = json!(total);
+    result["tokens"] = json!(total.saturating_add(int(&result["output_tokens"])));
+    result["cache_rate"] = if total > 0 && !result["cache_tokens"].is_null() {
+        json!(num(&result["cache_tokens"]) * 100. / total as f64)
+    } else {
+        Value::Null
+    };
+    result
+}
+pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
+    let trend = cx.path.ends_with("/trend");
+    let at = if trend {
+        cx.n("as_of", now()).clamp(1, now())
+    } else {
+        now()
+    };
+    let span = match cx.query("range") {
+        "" if uid.is_some() => "all",
+        "" => "week",
+        s => s,
+    };
+    let since = match span {
+        "all" => 0,
+        "week" => at - 7 * DAY,
+        "month" => at - 30 * DAY,
+        "day" => (at + 28800) / DAY * DAY - 28800,
+        _ => return Err(Error::bad("时间范围无效")),
+    };
+    let (mut w, mut p) = scope(uid, since);
+    w.push_str(" AND l.created_at<?");
+    p.push(json!(at));
+    let model = cx.query("model");
+    if !model.is_empty() && !cx.models.is_empty() {
+        return Err(Error::bad("请只用一种模型筛选方式"));
+    }
+    if cx.models.len() > 64 || cx.models.iter().any(|s| s.is_empty() || s.len() > 1024) {
+        return Err(Error::bad("模型选择超出范围"));
+    }
+    if !model.is_empty() {
+        w.push_str(" AND l.model=?");
+        p.push(json!(model));
+    }
+    if !cx.models.is_empty() {
+        w.push_str(" AND l.model IN (SELECT value FROM json_each(?))");
+        p.push(json!(cx.models));
+    }
+    let day = if trend {
+        "date(created_at,'unixepoch','+8 hours')"
+    } else {
+        "NULL"
+    };
+    let sql=format!("WITH samples AS (SELECT coalesce(nullif(model,''),'未记录模型') model,{day} date,input_tokens,output_tokens,actual_cost,cost,
+        max(json_extract({SNAP},'$.total_ctx')-input_tokens,0) cache,json_extract({SNAP},'$.cache_read_tokens') rd,
+        CASE WHEN json_extract({SNAP},'$.cache_usage_version')>0 OR json_extract({SNAP},'$.cache_write_tokens')<>0 THEN json_extract({SNAP},'$.cache_write_tokens') END wr FROM usage_logs l WHERE {w})
+        SELECT model,date,count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache) cache_tokens,count(cache) cache_rows,
+        sum(rd) cache_read_tokens,count(rd) cache_read_rows,sum(wr) cache_write_tokens,count(wr) cache_write_rows,sum(actual_cost) actual_cost,sum(cost) cost
+        FROM samples GROUP BY model,date ORDER BY coalesce(sum(cache),0) DESC,requests DESC,model");
+    let items = rows(c, &sql, params_from_iter(p.iter().map(bind)))?;
+    let mut response =
+        json!({"summary":cache_summary(&items),"range":span,"since":since,"until":at,"as_of":at});
+    if !trend {
+        response["models"] = Value::Array(
+            items
+                .iter()
+                .map(|v| {
+                    let mut r = cache_summary([v]);
+                    r["model"] = v["model"].clone();
+                    r
+                })
+                .collect(),
+        );
+    } else {
+        let start = if since > 0 {
+            Some(date(since))
+        } else {
+            items.iter().map(|v| text(&v["date"]).to_owned()).min()
+        };
+        let mut dates = vec![];
+        if let Some(start) = start {
+            let mut t = at;
+            while t >= 0 && date(t) >= start {
+                dates.push(date(t));
+                t -= DAY;
+            }
+            dates.reverse();
+        }
+        let daily = |name: Option<&str>| {
+            let mut map = HashMap::<&str, Vec<&Value>>::new();
+            for v in &items {
+                if name.is_none_or(|s| v["model"] == s) {
+                    map.entry(text(&v["date"])).or_default().push(v);
+                }
+            }
+            Value::Array(
+                dates
+                    .iter()
+                    .map(|d| {
+                        let mut v =
+                            cache_summary(map.get(d.as_str()).into_iter().flatten().copied());
+                        v["date"] = json!(d);
+                        v
+                    })
+                    .collect(),
+            )
+        };
+        response["series"] = daily(None);
+        response["timezone"] = json!("Asia/Shanghai");
+        response["model"] = json!(cx.q.get("model"));
+        if !cx.models.is_empty() {
+            response["models"] = json!(cx.models);
+            response["model_series"]=Value::Array(cx.models.iter().map(|m|json!({"model":m,
+                "summary":cache_summary(items.iter().filter(|r|r["model"]==*m)),"series":daily(Some(m))})).collect());
+        }
+    }
+    Ok(response)
+}
+
+pub(crate) fn csv_field(value: &Value) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    if !value.is_string() {
+        return value.to_string();
+    }
+    let raw = text(value);
+    let guard = if raw.trim_start().starts_with(['=', '+', '-', '@'])
+        || raw.starts_with(['\t', '\r', '\n'])
+    {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{guard}{}\"", raw.replace('"', "\"\""))
+}
+pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
+    let admin = uid.is_none();
+    let mut fields = vec![
+        "id",
+        "time",
+        "channel",
+        "model",
+        "input_tokens",
+        "output_tokens",
+        "cache_tokens",
+        "cost",
+        "actual_cost",
+        "billing_mode",
+        "token_source",
+        "stream",
+        "duration_ms",
+        "first_token_ms",
+        "end_reason",
+        "tier",
+        "request_id",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "client_ip",
+        "project_id",
+        "api_key_id",
+        "policy",
+        "price_source",
+        "ledger_id",
+        "ledger_amount",
+    ];
+    if admin {
+        fields.splice(2..2, ["email", "key"]);
+        fields.extend([
+            "organization_id",
+            "member_id",
+            "service_id",
+            "user_id",
+            "display_name",
+            "upstream_account_id",
+            "group_id",
+            "group_name",
+            "endpoint",
+            "resolution",
+            "units",
+            "reasoning_effort",
+            "effort_multiplier",
+            "time_window",
+            "time_multiplier",
+            "context_min",
+            "context_max",
+            "team_id",
+            "holder_id",
+            "seat_id",
+        ]);
+    } else {
+        fields.extend(["team_id", "member_id", "holder_id", "seat_id"]);
+    }
+    let mut data = fields.join(",");
+    data.push_str("\r\n");
+    let logs = usage(c, cx, uid)?;
+    let stamp = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+    for log in logs.as_array().unwrap() {
+        let snap = &log["pricing_snapshot"];
+        for (i, k) in fields.iter().enumerate() {
+            if i > 0 {
+                data.push(',');
+            }
+            let v = match *k {
+                "time" => local(int(&log["created_at"]))
+                    .format(stamp)
+                    .unwrap_or_default(),
+                "cache_tokens" => snap["total_ctx"]
+                    .as_i64()
+                    .map(|ctx| {
+                        ctx.saturating_sub(int(&log["input_tokens"]))
+                            .max(0)
+                            .to_string()
+                    })
+                    .unwrap_or_default(),
+                "key" => csv_field(&log["key_name"]),
+                "first_token_ms" => csv_field(&snap["frt_ms"]),
+                "price_source" => csv_field(&snap["source"]),
+                key => csv_field(log.get(key).unwrap_or(&snap[key])),
+            };
+            data.push_str(&v);
+        }
+        data.push_str("\r\n");
+    }
+    let prefix = if admin { "site-usage" } else { "usage" };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{prefix}-{}.csv\"", date(now())),
+            ),
+        ],
+        data,
+    )
+        .into_response())
+}
