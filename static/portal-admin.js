@@ -3063,7 +3063,7 @@
     for (const channel of channels) {
       const {name, models, paused_models, test_models} = channel;
       const supported = new Set(test_models || models), paused = new Set(paused_models);
-      const blocked = channel.plugin_blocked ? "插件未启用" : channel.shared_key ? "共享渠道" :
+      const blocked = channel.plugin_blocked ? "插件未启用" :
         bulk && channel.disabled ? "已下线" : channel.pool && !channel.pool.active && !channel.proxy ? "无可用账号" : "";
       const items = [];
       for (const model of new Set(models)) {
@@ -3080,7 +3080,7 @@
     const channel = channels[0];
     return {rows, bulk, firstOnly, pricing, count:rows.filter(r=>!r.skip).length,
       name:bulk ? "渠道测活" : "测试渠道 · " + channel.name,
-      override:!bulk && channel.type === "openai" && channel.source === "data" };
+      override:!bulk && !channel.shared_key && channel.type === "openai" && channel.source === "data" };
   }
 
   // Keep probes for a given channel serial so that a single-key channel
@@ -3229,7 +3229,7 @@
     </div>
   </div>
   <n-pagination v-if="filtered.length>50" size="small" v-model:page="page" :page-size="50" :item-count="filtered.length" :page-slot="5"/>
-  <div class="probe-notes">测试会消耗上游额度。401、402 或 403 可能使账号退出调度。</div>
+  <div class="probe-notes">测试会消耗上游额度，含共享 Key。401、402 或 403 可能使账号退出调度。</div>
   <template #footer>
     <div class="probe-bottom">
       <span v-if="active && batch.stopping">正在等待已发出的请求完成</span>
@@ -3505,7 +3505,7 @@
         if (p.unchecked) parts.push(p.unchecked + " 待验");
         return parts.length ? parts.join(" · ") : "空";
       };
-      const canTest = r => !r.plugin_blocked && !r.shared_key && (r.test_models?.length ?? (r.capabilities?.includes("chat") && r.models.length));
+      const canTest = r => !r.plugin_blocked && (r.test_models?.length ?? (r.capabilities?.includes("chat") && r.models.length));
       const actions = r => [
         ...(providerFor(r.type) ? [{key:"plugin",label:"管理反代插件"}] : []),
         ...(r.source === "data" && !r.plugin_blocked ? [{key:"edit",label:bind.value && !r.models.includes(bind.value) ? "绑定型号" : "编辑渠道"}] : []),

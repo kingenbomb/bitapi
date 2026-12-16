@@ -12,7 +12,8 @@ function probes(api) {
 const channels = [
   {name:"demo", models:["paused","image","first","first","next"], test_models:["paused","first","next"], paused_models:["paused"]},
   {name:"offline", models:["first"], disabled:true},
-  {name:"shared", models:["first"], shared_key:true},
+  {name:"shared", models:["first"], type:"openai", source:"data", shared_key:true},
+  {name:"blocked", models:["first"], plugin_blocked:true},
   {name:"empty", models:["first"], pool:{total:0}},
   {name:"other", models:["first"]},
 ];
@@ -20,8 +21,9 @@ const ready = plan => Array.from(plan.rows).filter(r=>!r.skip).map(r=>r.channel+
 
 test("health checks target one eligible model per channel or all distinct channel/model pairs", ()=>{
   const {probePlan} = probes();
-  assert.deepEqual(ready(probePlan(channels,"first")), ["demo/first","other/first"]);
-  assert.deepEqual(ready(probePlan(channels,"all")), ["demo/first","demo/next","other/first"]);
+  assert.deepEqual(ready(probePlan(channels,"first")), ["demo/first","shared/first","other/first"]);
+  assert.equal(probePlan([channels[2]],"channel").override,false);
+  assert.deepEqual(ready(probePlan(channels,"all")), ["demo/first","demo/next","shared/first","other/first"]);
   assert.deepEqual(ready(probePlan([channels[1]],"channel")), ["offline/first"]);
 });
 

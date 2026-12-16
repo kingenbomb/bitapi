@@ -87,14 +87,27 @@ fn route_rank(priority: i64, weight: i64, draw: f64) -> (Reverse<i64>, bool, u64
     (Reverse(priority), weight == 0, rank.to_bits())
 }
 
+enum RouteFor<'a> {
+    User(&'a Value),
+    AdminTest(Option<i64>),
+    Monitor,
+}
+
 fn routes(
     c: &Connection,
-    group: Option<&Value>,
+    audience: RouteFor<'_>,
     model: &str,
     kind: &str,
     candidates: impl IntoIterator<Item = Value>,
-    test_account: Option<i64>,
 ) -> Result<Vec<Route>> {
+    // Explicit admin tests may spend a contributed key's upstream quota.
+    // Automatic model monitoring must never use these keys.
+    let testing = matches!(audience, RouteFor::AdminTest(_));
+    let (group, test_account, allow_shared) = match audience {
+        RouteFor::User(id) => (Some(id), None, kind == "chat"),
+        RouteFor::AdminTest(id) => (None, id, kind == "chat"),
+        RouteFor::Monitor => (None, None, false),
+    };
     let mut chs = candidates
         .into_iter()
         .filter(|r| {
@@ -110,7 +123,7 @@ fn routes(
                 && r["disabled"] == false
                 && (kind != "compact" || matches!(text(&r["type"]), "openai" | "gpt"))
                 && (r["type"] != "gpt" || matches!(kind, "chat" | "compact"))
-                && (int(&r["shared_key"]) == 0 || (kind == "chat" && group.is_some()))
+                && (int(&r["shared_key"]) == 0 || (allow_shared && r["type"] == "openai"))
                 && channels::has(&r["models"], model)
                 && !channels::has(&r["paused_models"], model)
         })
@@ -129,13 +142,13 @@ fn routes(
             list
         } else {
             rows(c,"SELECT id,identity,group_ids,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
-            coalesce(nullif(json_extract(secret,'$.api_key'),''),case when ?6 then token end) api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta END native,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
+            coalesce(nullif(json_extract(secret,'$.api_key'),''),case when ?6 then token end) api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta WHEN ?8 AND ?5=1 THEN meta END routing_meta,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
             AND ((?3 IS NULL AND status='active') OR id=?3)
             AND (coalesce(proxy_id,0)=0 OR proxy IS NOT NULL AND proxy!='') AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
             AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR ?4)
             AND coalesce(json_extract(meta,'$.shared_key'),0)=?5 AND (?5=0 OR coalesce(proxy_id,0)=0)
             AND temp_until<=?2 AND upstream_until<=?2 AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?2)
-            ORDER BY priority,last_used_at,last_check,id",params![text(&ch["name"]),now(),test_account,kind=="chat" && group.is_some(),int(&ch["shared_key"]),private,edition::current().legacy_accounts])?
+            ORDER BY priority,last_used_at,last_check,id",params![text(&ch["name"]),now(),test_account,allow_shared,int(&ch["shared_key"]),private,edition::current().legacy_accounts,testing])?
         };
         let assigned = if ch["type"] == "gpt" {
             rows(c,"SELECT json_extract(meta,'$.parent_account_id') parent FROM accounts WHERE channel='gpt' AND json_extract(meta,'$.parent_account_id') IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(accounts.meta,'$.gpt_settings.model_whitelist') WHERE value=?)",[model])?.into_iter().map(|r|int(&r["parent"])).collect::<std::collections::HashSet<_>>()
@@ -143,6 +156,16 @@ fn routes(
             Default::default()
         };
         for account in accounts {
+            if testing
+                && int(&ch["shared_key"]) != 0
+                && !sharing::verified_for_test(
+                    &ch,
+                    &decode(&account["routing_meta"], Value::Null),
+                    model,
+                )
+            {
+                continue;
+            }
             let groups = decode(&account["group_ids"], Value::Null);
             if group.is_some_and(|g| {
                 !groups
@@ -157,13 +180,13 @@ fn routes(
             let mut policy = Value::Null;
             let mut mapped = ch["model_map"][model].as_str().unwrap_or(model).to_owned();
             if native {
-                if !account["native"].is_string()
+                if !account["routing_meta"].is_string()
                     || ch["name"] != "gpt"
                     || assigned.contains(&int(&account["id"]))
                 {
                     continue;
                 }
-                let meta = decode(&account["native"], json!({}));
+                let meta = decode(&account["routing_meta"], json!({}));
                 if !pool::native::visible(&meta).iter().any(|s| s == model) {
                     continue;
                 }
@@ -248,8 +271,12 @@ fn routes(
     }
     Ok(out)
 }
-async fn shared_client(url: &str) -> Result<reqwest::Client> {
-    channels::public_client(&channels::base(url)?).await
+async fn route_client(app: &App, route: &Route) -> Result<reqwest::Client> {
+    if route.shared {
+        channels::public_client(&channels::base(&route.url)?).await
+    } else {
+        proxies::client(app, &route.proxy)
+    }
 }
 type Sender = mpsc::Sender<std::io::Result<Bytes>>;
 struct RequestState {
@@ -612,11 +639,10 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     }
                     let mut choices = routes(
                         tx,
-                        Some(&who.group["id"]),
+                        RouteFor::User(&who.group["id"]),
                         model,
                         kind,
                         channels::load(tx)?,
-                        None,
                     )
                     .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
                     let image_tool = q.body["tools"]
@@ -736,11 +762,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             }
             break res;
         }
-        let client = match if route.shared {
-            shared_client(&route.url).await
-        } else {
-            crate::proxies::client(&app, &route.proxy)
-        } {
+        let client = match route_client(&app, &route).await {
             Ok(v) => v,
             Err(e) => break Err(e),
         };
@@ -1142,13 +1164,12 @@ pub(crate) async fn probe(
             }
             let mut choices = match routes(
                 c,
-                None,
+                RouteFor::Monitor,
                 &target,
                 "chat",
                 channels::load(c)?
                     .into_iter()
                     .filter(|ch| ch["name"] == tag),
-                None,
             ) {
                 Ok(list) => list.into_iter(),
                 Err(e) if e.0 == StatusCode::SERVICE_UNAVAILABLE => {

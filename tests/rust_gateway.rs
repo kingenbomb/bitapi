@@ -1998,6 +1998,12 @@ async fn shared_key_requires_successful_probe_and_awards_once() {
         "/v1/chat/completions",
         post(|headers: HeaderMap, Json(b): Json<Value>| async move {
             assert_eq!(b["model"], "upstream");
+            if b["messages"][0]["content"]=="hi" {
+                let key = headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
+                assert!(key.starts_with("donated-"));
+                assert_eq!(b["max_tokens"],256);
+                return Json(json!({"choices":[{"message":{"content":format!("tested {key}")}}]})).into_response();
+            }
             if b["messages"][0]["content"]=="shared request"{
                 assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer donated-"));
                 return Json(json!({"choices":[{"message":{"role":"assistant","content":"from donated key"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}})).into_response();
@@ -2037,6 +2043,57 @@ async fn shared_key_requires_successful_probe_and_awards_once() {
     assert_eq!(stats["earned"], 0.25);
     assert_eq!(stats["items"].as_array().unwrap().len(), 1);
     assert!(!stats.to_string().contains("donated-"));
+    assert_eq!(s.get("me").await["balance"], 1.25);
+    let aid = s
+        .app
+        .db
+        .run(|c| {
+            db::scalar(
+                c,
+                "SELECT id FROM accounts WHERE json_extract(meta,'$.shared_by')=1",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    let path = format!("admin/pool/accounts/{aid}");
+    assert_eq!(s.get(&path).await["account"]["shared_key"], true);
+    assert_eq!(
+        s.get(&format!("{path}/models")).await["models"][0]["id"],
+        "local"
+    );
+    let no_session = s
+        .client
+        .post(format!("{}/api/{path}/test", s.root))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_session.status(), 401);
+    let probe = s
+        .post(
+            &format!("{path}/test"),
+            json!({"model":"local","prompt":"ignore"}),
+        )
+        .await;
+    assert_eq!(probe["account_id"], aid);
+    assert_eq!(probe["reply"], "tested ***");
+    let preview = s.post("admin/pool/preview", json!({"ids":[aid]})).await;
+    let bulk = s.post("admin/pool/bulk",json!({"ids":[aid],"action":"test","pool_kind":"key","versions":{(aid.to_string()):preview["targets"][0]["version"]}})).await;
+    assert_eq!(bulk["success"], 1, "{bulk}");
+    let history = run_due_test(&s, aid).await;
+    assert_eq!(history["history"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        db::decode(&history["plan"]["last_result"], Value::Null)["ok"],
+        true
+    );
+    assert_eq!(history["history"][0]["reply"], "tested ***");
+    assert!(!history.to_string().contains("donated-"));
+    assert_eq!(
+        s.get("admin/pool/accounts/1/tests").await["history"],
+        json!([])
+    );
+    assert_eq!(s.get("admin/usage").await["total"], 0);
     assert_eq!(s.get("me").await["balance"], 1.25);
     s.post(plugin, json!({"action":"uninstall"})).await;
     assert_eq!(s.get("me").await["share_enabled"], false);
@@ -2299,6 +2356,168 @@ async fn channel_probes_check_stream_completion_and_keep_offline_routes_private(
 }
 
 #[tokio::test]
+async fn shared_endpoint_probes_keep_public_address_and_endpoint_checks() {
+    let s = TestSite::new().await;
+    // Convert only the temporary local fixture. The loopback server must
+    // never receive a request via a contributor-defined endpoint.
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE channels SET shared_key=1,models=json_array('other','local') WHERE name='demo'", [])?;
+            c.execute(
+                "UPDATE accounts SET meta=json_object('shared_by',9,'shared_key',1,'probe_model','local') WHERE id=1",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get("admin/pool/accounts/1").await["account"]["test_models"],
+        json!(["local"])
+    );
+    s.app.db.run(|c|{
+        c.execute("UPDATE accounts SET meta=json_set(meta,'$.verified_models',json_array('upstream')) WHERE id=1", [])?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        s.get("admin/pool/accounts/1/models").await["models"][0]["id"],
+        "local"
+    );
+    for path in ["admin/pool/accounts/1/test", "admin/channels/demo/test"] {
+        let rejected = s
+            .client
+            .post(format!("{}/api/{path}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"model":"other"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            rejected.status(),
+            if path.contains("pool") { 400 } else { 503 }
+        );
+        let report = s.post(path, json!({"model":"local"})).await;
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["error"], "请使用公网 HTTPS 地址");
+        assert!(!report.to_string().contains("fake-upstream"));
+    }
+    let r = s
+        .client
+        .post(format!("{}/api/admin/channels/demo/test", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"endpoint":"chat"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn installed_chat_provider_pool_probes_use_its_protocol_and_enabled_state() {
+    let s = TestSite::new().await;
+    let plugin = "admin/plugins/providers/anthropic-messages";
+    s.post(plugin, json!({"action":"install"})).await;
+    let address = spawn(Router::new().route("/messages",
+        post(|h:HeaderMap,Json(b):Json<Value>| async move {
+            assert_eq!(h["x-api-key"],"fake-upstream");
+            assert_eq!(b["model"],"upstream");
+            assert_eq!(b["max_tokens"],256);
+            Json(json!({"type":"message","role":"assistant","content":[{"type":"text","text":"plugin OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}))
+        })
+    )).await;
+    s.app.db.run(move|c|{
+        c.execute("UPDATE channels SET type='anthropic-messages',base_url=?,chat_path='/messages' WHERE name='demo'",[address])?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        s.get("admin/pool/accounts/1").await["account"]["test_models"],
+        json!([])
+    );
+    let test = "admin/pool/accounts/1/test";
+    let r = s
+        .client
+        .post(format!("{}/api/{test}", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"model":"local"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    s.post(plugin, json!({"action":"enable"})).await;
+    assert_eq!(
+        s.get("admin/pool/accounts/1/models").await["models"][0]["id"],
+        "local"
+    );
+    assert_eq!(
+        s.post(test, json!({"model":"local"})).await["reply"],
+        "plugin OK"
+    );
+    let history = run_due_test(&s, 1).await;
+    assert_eq!(
+        db::decode(&history["plan"]["last_result"], Value::Null)["reply"],
+        "plugin OK"
+    );
+    assert_eq!(history["history"][0]["reply"], "plugin OK");
+    assert_eq!(history["history"].as_array().unwrap().len(), 2);
+    assert_eq!(s.get("admin/usage").await["total"], 0);
+    s.app.db.run(|c|{
+        c.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at) VALUES('model','local',1,'{}',?,?)",rusqlite::params![json!({"published":false}).to_string(),bit_api::now()])?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        s.get("admin/pool/accounts/1/models").await["models"],
+        json!([])
+    );
+    let blocked = s
+        .post("admin/pool/bulk", json!({"action":"test","ids":[1]}))
+        .await;
+    assert_eq!(blocked["failed"], 1);
+    assert_eq!(
+        s.get("admin/pool/accounts/1/tests").await["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+async fn run_due_test(s: &TestSite, aid: i64) -> Value {
+    let save = s
+        .client
+        .put(format!("{}/api/admin/pool/accounts/{aid}/plan", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"model":"local","interval_seconds":600,"enabled":true}))
+        .send()
+        .await
+        .unwrap();
+    value(save).await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE pool_test_plans SET next_run=0", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(s.app.maintain(), s.app.maintain());
+    a.unwrap();
+    b.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let v = s.get(&format!("admin/pool/accounts/{aid}/tests")).await;
+            if v["plan"]["last_run"].is_number() {
+                break v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
 async fn channel_diagnostics_and_due_pool_tests_never_debit_wallet() {
     let s = TestSite::new().await;
     let ch = s.get("admin/channels").await;
@@ -2325,37 +2544,7 @@ async fn channel_diagnostics_and_due_pool_tests_never_debit_wallet() {
         s.post("admin/pool/accounts/1/test", json!({})).await["ok"],
         true
     );
-    let save = s
-        .client
-        .put(format!("{}/api/admin/pool/accounts/1/plan", s.root))
-        .bearer_auth(&s.admin)
-        .json(&json!({"model":"local","interval_seconds":600,"enabled":true}))
-        .send()
-        .await
-        .unwrap();
-    value(save).await;
-    s.app
-        .db
-        .run(|c| {
-            c.execute("UPDATE pool_test_plans SET next_run=0", [])?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let (a, b) = tokio::join!(s.app.maintain(), s.app.maintain());
-    a.unwrap();
-    b.unwrap();
-    let history = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let v = s.get("admin/pool/accounts/1/tests").await;
-            if v["plan"]["last_run"].is_number() {
-                break v;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let history = run_due_test(&s, 1).await;
     assert_eq!(history["history"].as_array().unwrap().len(), 2);
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
     assert_eq!(s.get("me").await["balance"], 1.);

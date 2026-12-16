@@ -376,3 +376,14 @@ pub async fn submit(app: &App, uid: i64, b: &Value) -> Result<Value> {
         .run(move |c| write(c, |tx| d.accept(tx, uid, existing.as_ref(), &model)))
         .await
 }
+
+// Older shared endpoints may hold several keys with distinct verified
+// upstream models. Single-model records store the public alias instead.
+pub(crate) fn verified_for_test(ch: &Value, meta: &Value, model: &str) -> bool {
+    if meta["verified_models"].is_array() {
+        let mapped = ch["model_map"][model].as_str().unwrap_or(model);
+        channels::has(&meta["verified_models"], mapped)
+    } else {
+        meta["probe_model"] == model
+    }
+}

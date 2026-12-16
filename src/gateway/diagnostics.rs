@@ -124,7 +124,8 @@ async fn probe(
             _ => (r.url.clone(), input),
         };
         let request = channels::with_headers(
-            proxies::client(app, &r.proxy)?
+            route_client(app, r)
+                .await?
                 .post(url)
                 .bearer_auth(&r.secret)
                 .timeout(Duration::from_secs(r.timeout.min(30)))
@@ -205,8 +206,7 @@ async fn select(
             let snapshot = c.unchecked_transaction()?;
             let c = &*snapshot;
             let mut ch = if let Some(id) = aid {
-                pool::batch::checked(c, id, &selection)?;
-                pool::test_channel(c, id)?
+                pool::test_channel(c, id, &selection)?
             } else {
                 channels::load(c)?
                     .into_iter()
@@ -214,21 +214,21 @@ async fn select(
                     .ok_or_else(Error::missing)?
             };
             if override_endpoint
-                && (aid.is_some() || ch["type"] != "openai" || ch["private"] == true)
+                && (aid.is_some()
+                    || ch["type"] != "openai"
+                    || ch["private"] == true
+                    || int(&ch["shared_key"]) != 0)
             {
                 return Err(Error::bad("此渠道仅支持自动检测"));
             }
-            if aid.is_none() {
-                if ch["plugin_blocked"] == true || int(&ch["shared_key"]) != 0 {
-                    return Err(Error::bad("此渠道不支持测试"));
-                }
-                if online_only && ch["disabled"] == true {
-                    return Err(Error::bad("渠道已下线"));
-                }
-                // A named admin test can validate an offline channel before
-                // publication. Only this local snapshot is used for the test.
-                ch["disabled"] = json!(false);
+            if ch["plugin_blocked"] == true {
+                return Err(Error::bad("渠道插件未启用"));
             }
+            if online_only && ch["disabled"] == true {
+                return Err(Error::bad("渠道已下线"));
+            }
+            // Only an explicit admin test may probe an offline channel.
+            ch["disabled"] = json!(false);
             let model = if requested.is_empty() {
                 ch["models"]
                     .as_array()
@@ -249,15 +249,8 @@ async fn select(
             if channels::has(&ch["paused_models"], &model) {
                 return Err(Error::bad("该模型已暂停"));
             }
-            let candidates = if aid.is_some() {
-                channels::load(c)?
-                    .into_iter()
-                    .filter(|v| v["name"] == ch["name"])
-                    .collect()
-            } else {
-                vec![ch]
-            };
-            let mut options = routes(c, None, &model, "chat", candidates, aid)?.into_iter();
+            let mut options =
+                routes(c, RouteFor::AdminTest(aid), &model, "chat", [ch])?.into_iter();
             let (r, guard) = choose(&worker, &mut options)?;
             snapshot.commit()?;
             Ok((r, model, guard))
@@ -293,19 +286,19 @@ pub(crate) async fn manual(
     }
     let (r, model, _guard) = select(app, channel, aid, b, requested).await?;
     let start = Instant::now();
-    let mut report = if aid.is_some() {
-        ping(app, &r, prompt, 256).await?
-    } else {
-        match tokio::time::timeout(
-            Duration::from_secs(30),
-            probe(app, &r, prompt, 32, endpoint, stream),
-        )
-        .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => json!({"ok":false,"error":e.1}),
-            Err(_) => json!({"ok":false,"error":"测试超时（30 秒）"}),
+    let max = if aid.is_some() { 256 } else { 32 };
+    let mut report = match tokio::time::timeout(
+        Duration::from_secs(30),
+        probe(app, &r, prompt, max, endpoint, stream),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) if matches!(e.0.as_u16(), 401..=403 | 429) => {
+            json!({"ok":false,"error_code":e.0.as_u16(),"error":format!("上游返回 HTTP {}",e.0.as_u16())})
         }
+        Ok(Err(e)) => json!({"ok":false,"error":e.1}),
+        Err(_) => json!({"ok":false,"error":"测试超时（30 秒）"}),
     };
     report["elapsed_ms"] = json!(start.elapsed().as_millis() as i64);
     report["model"] = json!(model);
@@ -333,7 +326,7 @@ pub(crate) async fn due(app: &App) -> Result<()> {
     let plans=app.db.run(|c|write(c,|tx|{
         let at=now();
         let plans=rows(tx,"SELECT p.account_id,p.model,p.interval_seconds FROM pool_test_plans p JOIN accounts a ON a.id=p.account_id
-            JOIN channels ch ON ch.name=a.channel WHERE p.enabled=1 AND p.next_run<=? AND ch.type='openai' AND ch.shared_key=0
+            WHERE p.enabled=1 AND p.next_run<=?
             ORDER BY p.next_run LIMIT 20",[at])?;
         for p in &plans{
             tx.execute("UPDATE pool_test_plans SET next_run=? WHERE account_id=?",params![at+int(&p["interval_seconds"]).max(300),int(&p["account_id"])])?;
@@ -345,10 +338,11 @@ pub(crate) async fn due(app: &App) -> Result<()> {
     }
     let worker = app.clone();
     tokio::spawn(async move {
-        stream::iter(plans).for_each_concurrent(3,|p|{
+        stream::iter(plans).for_each_concurrent(3,|mut p|{
             let app=worker.clone();
             async move {
                 let aid=int(&p["account_id"]);
+                p["online_only"]=json!(true);
                 let report=manual(&app,None,Some(aid),&p).await.unwrap_or_else(|e|json!({"ok":false,"error":e.1}));
                 if let Err(e)=app.db.run(move|c|{
                     c.execute("UPDATE pool_test_plans SET last_run=?,last_result=? WHERE account_id=? AND model=? AND enabled=1",
