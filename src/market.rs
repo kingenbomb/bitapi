@@ -203,6 +203,11 @@ pub fn plugins(app: &App, c: &Connection, uid: i64) -> Result<Value> {
         out["deployed"] =
             json!([{"id":"alert_webhook","installed":true,"loaded":app.alerts.target.is_some()}]);
     }
+    if let Some(ext) = edition::current().channels {
+        let mut plugins = out["deployed"].as_array().cloned().unwrap_or_default();
+        plugins.extend(ext.deployed(c)?);
+        out["deployed"] = json!(plugins);
+    }
     out["local_upload"] = json!(true);
     let mut entries = vec![];
     for mut p in providers(c)? {

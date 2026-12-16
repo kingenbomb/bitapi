@@ -22,7 +22,7 @@ const SMS_FIELDS: [&str; 11] = [
     "sms_include_minutes",
     "sms_text",
 ];
-pub(crate) fn cipher(app: &App, name: &str) -> Fernet {
+pub fn cipher(app: &App, name: &str) -> Fernet {
     Fernet::new(&URL_SAFE.encode(auth::sign(&app.cfg.jwt, &format!("verification:{name}"))))
         .unwrap()
 }
@@ -161,6 +161,13 @@ pub async fn check(app: &App, cx: &Call) -> Result<Option<Response>> {
         return Ok(None);
     }
     let scene = match cx.path.as_str() {
+        path if edition::current()
+            .login
+            .is_some_and(|login| path == login.start())
+            && cx.body["purpose"] != "bind" =>
+        {
+            "login"
+        }
         "/api/login" => "login",
         "/api/register" => "register",
         "/api/register/code" | "/api/register/sms-code" | "/api/email/bind" => "send_code",

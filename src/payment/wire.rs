@@ -13,7 +13,7 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
 use time::{OffsetDateTime, UtcOffset, macros::format_description};
-fn invalid() -> Error {
+pub fn invalid() -> Error {
     Error::conflict("渠道数据或签名无效")
 }
 fn decode64(s: &str) -> Result<Vec<u8>> {
@@ -76,7 +76,7 @@ fn verify(key: &str, bytes: &[u8], sig: &str) -> Result<()> {
         )
         .map_err(|_| invalid())
 }
-fn canonical(d: &Value, ignore_type: bool) -> String {
+pub fn canonical(d: &Value, ignore_type: bool) -> String {
     let mut pairs = d
         .as_object()
         .unwrap()
@@ -91,7 +91,7 @@ fn canonical(d: &Value, ignore_type: bool) -> String {
         .collect::<Vec<_>>()
         .join("&")
 }
-fn form(raw: &[u8]) -> Result<Value> {
+pub fn form(raw: &[u8]) -> Result<Value> {
     let mut v = json!({});
     for (k, val) in url::form_urlencoded::parse(raw) {
         if k.is_empty() || v.get(k.as_ref()).is_some() {
@@ -109,6 +109,9 @@ fn epay_sign(d: &Value, p: &Value) -> String {
     )))
 }
 pub(super) fn link(d: &Value, n: &str, order: &Value, title: &str) -> Result<String> {
+    if let Some(p) = edition::payment(n) {
+        return p.link(d, order);
+    }
     let site = text(&d["site_url"]).trim_end_matches('/');
     if n == "mock" && mock_enabled() {
         let mut url = channels::base(site)?;
@@ -195,7 +198,7 @@ fn fields(raw: &[u8]) -> Result<BTreeMap<String, &RawValue>> {
     de.end().map_err(|_| invalid())?;
     Ok(obj)
 }
-fn parse_json(raw: &[u8]) -> Result<Value> {
+pub fn parse_json(raw: &[u8]) -> Result<Value> {
     let map = fields(raw)?;
     for k in ["amount", "resource", "data"] {
         if let Some(v) = map.get(k)
@@ -260,6 +263,9 @@ fn receipt(d: &Value, name: &str, v: &Value) -> Result<Option<Value>> {
     ))
 }
 pub(super) fn notification(d: &Value, n: &str, h: &HeaderMap, raw: &[u8]) -> Result<Option<Value>> {
+    if let Some(p) = edition::payment(n) {
+        return p.notification(d, raw);
+    }
     let v = match n {
         "alipay" => {
             let v = form(raw)?;
@@ -329,7 +335,7 @@ fn date(ts: i64) -> Result<String> {
         ))
         .map_err(|_| invalid())
 }
-async fn send(request: reqwest::RequestBuilder) -> Result<(HeaderMap, Vec<u8>)> {
+pub async fn send(request: reqwest::RequestBuilder) -> Result<(HeaderMap, Vec<u8>)> {
     let mut response = request
         .timeout(Duration::from_secs(10))
         .send()
@@ -360,6 +366,9 @@ pub(super) async fn call(
         return Err(invalid());
     }
     let name = required(o, "provider")?;
+    if let Some(p) = edition::payment(name) {
+        return p.query(app, d, number).await;
+    }
     let notify = format!(
         "{}/pay/notify/{name}",
         text(&d["site_url"]).trim_end_matches('/')

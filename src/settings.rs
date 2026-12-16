@@ -107,11 +107,15 @@ fn endpoints(c: &Connection, b: &Value) -> Result<Value> {
     Ok(json!({"api_endpoints":out}))
 }
 fn defaults(app: &App) -> Value {
-    json!({"invite_rewards":referrals::fixed_defaults(),"share_rewards":sharing::defaults(),
+    let mut defaults = json!({"invite_rewards":referrals::fixed_defaults(),"share_rewards":sharing::defaults(),
         "site_url":opt("SITE_URL","http://127.0.0.1:8181"),"mail_enabled":!matches!(opt("MAIL_ENABLED","true").to_lowercase().as_str(),"0"|"false"|"off"),
         "signup_bonus":0,"signup_concurrency":0,"signup_rpm":0,"email_domains":["qq.com","gmail.com"],"registration_closed":false,
         "default_group":app.cfg.group,"require_invite":true,"disabled_channels":[],"checkin_min":0.01,"checkin_max":0.1,
-        "channel_routing":{},"site_name":"bit-api","backup_interval":86400,"backup_keep":7})
+        "channel_routing":{},"site_name":"bit-api","backup_interval":86400,"backup_keep":7});
+    if let Some(login) = edition::current().login {
+        login.settings(&mut defaults);
+    }
+    defaults
 }
 fn get(app: &App, c: &Connection) -> Result<Value> {
     let defaults = defaults(app);
@@ -137,6 +141,9 @@ fn get(app: &App, c: &Connection) -> Result<Value> {
     verification::admin(app, c, &mut v)?;
     payment::admin(app, c, &mut v)?;
 
+    if let Some(login) = edition::current().login {
+        login.admin(&mut v);
+    }
     v["registration_policy"] = registration::policy(c)?;
     Ok(v)
 }
@@ -190,6 +197,9 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
                     .as_i64()
                     .is_some_and(|v| v == 0 || (600..=31536000).contains(&v)) => {}
             "backup_keep" if val.as_i64().is_some_and(|v| (0..=365).contains(&v)) => {}
+            k if edition::current()
+                .login
+                .is_some_and(|l| l.accepts(k, Some(val))) => {}
             "require_invite" if val.is_boolean() => {}
             "registration_closed" if val.is_boolean() => {}
             "email_domains" => {
@@ -255,7 +265,7 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
                     | "require_invite"
                     | "backup_keep"
                     | "backup_interval"
-            ) =>
+            ) || edition::current().login.is_some_and(|l| l.accepts(k, None)) =>
         {
             write(c, |tx| {
                 tx.execute("DELETE FROM settings WHERE key=?", [*k])?;

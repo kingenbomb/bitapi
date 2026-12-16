@@ -4,6 +4,7 @@
   "use strict";
   const { createApp, ref, computed, watch, watchEffect, onMounted, onUnmounted, nextTick, h } = Vue;
   const P = window.BitPortal;
+  const Ext = window.BitPortalExtension || {};
   const { api, msg, token, setToken, clearToken, dark, theme, themeOverrides, ic,
     tag, POLICY, ANN_LEVEL, relTime, nf, fmt, narrow } = P;
   /* portal.html 保留实际文件名与版本。模板中的脚本不会在登录时下载。
@@ -114,7 +115,7 @@
 
   /* 登录页那几张:未登录才给看,已登录访问会被弹回概览。 */
   const AUTHONLY = { login: 1, register: 1, forgot: 1 };
-  const AUTHFLOW = { reset: 1 };
+  const AUTHFLOW = { reset: 1, ...Ext.authRoutes };
   /* 登录与否都给看的页面。模型广场是站点对外的模型清单,拦在登录后面就没人看得到。 */
   const OPEN = { plaza: 1 };
 
@@ -455,6 +456,7 @@
           .finally(() => { mailBusy.value = false; });
       };
       const finish = (r) => {
+        if (extra?.complete(r)) return;
         setToken(r.token);
         if (reg.value) msg.success("注册成功,你的邀请码 " + r.aff_code);
         location.hash = "#/" + authDestination(props.next);
@@ -509,7 +511,8 @@
       };
       const backToPassword = () => { ticket.value = ""; err.value = ""; };
 
-      return { invalidRef: parseHash(location.hash).query.has("invalid_ref"), f, busy, err, reg, registrationPolicy, agreement, accepted, submit,
+      const extra = Ext.auth?.({ props, f, busy, err, ticket, parseHash, authDestination, setToken, finish });
+      return { ...extra, invalidRef: parseHash(location.hash).query.has("invalid_ref"), f, busy, err, reg, registrationPolicy, agreement, accepted, submit,
         ticket, backToPassword, mailBusy, mailWait, mailSent, sendRegistrationCode,
         nextQuery: computed(() => loginQuery(authDestination(props.next), props.ref0)) };
     },
@@ -528,6 +531,7 @@
   </form>
   <div class="authswitch"><button type="button" @click="backToPassword">返回密码登录</button></div>
 </template>
+${Ext.callbackView || ''}
 <template v-else-if="reg && registrationPolicy?.closed">
   <h1>当前已关闭注册</h1>
   <p class="auth-subtitle">已有账号可以直接登录。如需新账号，请联系站长。</p>
@@ -539,7 +543,8 @@
 <template v-else>
   <h1>{{reg ? '创建账号' : '欢迎回来'}}</h1>
   <p v-if="!reg" class="auth-subtitle">登录 {{ $site.name }} 控制台</p>
-  <form class="auth-form" :class="{'is-register':reg}" novalidate @submit.prevent="submit">
+  ${Ext.registrationIntro || ''}
+  <form ${Ext.registrationIntro ? "v-else" : ""} class="auth-form" :class="{'is-register':reg}" novalidate @submit.prevent="submit">
     <div class="auth-field">
       <label for="auth-email">邮箱</label>
       <n-input v-model:value="f.email" placeholder="请输入邮箱地址"
@@ -594,6 +599,7 @@
     <p v-if="err" class="auth-error" role="alert">{{err}}</p>
     <n-button type="primary" class="auth-submit" attr-type="submit" block :loading="busy">{{reg?'注册':'登录'}}</n-button>
   </form>
+  ${Ext.authButtons || ''}
   <div class="authswitch">
     <span v-if="reg">已有账号？<a :href="'#/login' + nextQuery">去登录</a></span>
     <span v-else>还没有账号？<a :href="'#/register' + nextQuery">注册</a></span>
@@ -1510,7 +1516,7 @@
        邮箱框和上一步的报错会原地留下来。 -->
   <Recover v-if="path === 'forgot' || path === 'reset'" :key="path" :mode="path"
     :token="route.query.get('token') || ''"/>
-  <Auth v-else :mode="path" :ref0="route.query.get('ref') || ''" :next="authDestination(route.query.get('next'), route.query)"/>
+  <Auth v-else :key="path" :mode="path" :ref0="route.query.get('ref') || ''" :next="authDestination(route.query.get('next'), route.query)"/>
 </AuthFrame>
 <n-layout v-else class="console-shell" has-sider position="absolute">
   <!-- 桌面保留折叠图标栏；手机以独立抽屉呈现同一套导航。 -->

@@ -6,11 +6,12 @@ pub fn project(uid: i64) -> Value {
 }
 pub fn site(c: &Connection) -> Result<Value> {
     let stored = setting(c, "published_site", json!({}))?;
+    let prior_defaults = edition::current().site_defaults;
     let mut s = json!({"intro":"","company":"","contact":"","mode":"standard","features":{
         "home":true,"company":false,"public_models":true,"model_prices":true,"prices_login":false,"public_status":true,
-        "announcements":true,"leaderboard":true,"public_ranking":false,"probes":false,"playground":true,"media":true,
-        "teams":true,"checkin":true,"recharge":false,"redeem":true,"invoices":false,"purchases":true},
-        "name":setting(c,"site_name",json!("bit-api"))?,"revision":scalar(c,"SELECT coalesce(max(id),0) FROM site_versions WHERE domain='site'",[])?,"api_endpoints":setting(c,"api_endpoints",json!([]))?,"notices":[]});
+        "announcements":true,"leaderboard":true,"public_ranking":false,"probes":prior_defaults,"playground":true,"media":true,
+        "teams":true,"checkin":true,"recharge":prior_defaults,"redeem":true,"invoices":prior_defaults,"purchases":true},
+        "name":setting(c,"site_name",json!(opt("SITE_NAME","bit-api")))?,"revision":scalar(c,"SELECT coalesce(max(id),0) FROM site_versions WHERE domain='site'",[])?,"api_endpoints":setting(c,"api_endpoints",json!([]))?,"notices":[]});
     for k in ["intro", "company", "contact", "mode"] {
         if let Some(v) = stored.get(k) {
             s[k] = v.clone();
@@ -32,14 +33,16 @@ fn me(c: &Connection, u: &Value) -> Result<Value> {
         "SELECT code FROM referral_codes WHERE owner=? AND active=1",
         [uid],
     )?;
-    Ok(
-        json!({"id":uid,"email":u["email"],"status":u["status"],"role":u["role"],"project":project(uid),
+    let mut profile = json!({"id":uid,"email":u["email"],"status":u["status"],"role":u["role"],"project":project(uid),
         "staff_permissions":permissions,"email_verified":int(&u["email_verified_at"])>0,"email_verified_at":u["email_verified_at"],
         "display_name":text(&u["display_name"]),"avatar":text(&u["avatar"]),"aff_code":code.get("code").unwrap_or(&u["aff_code"]),
         "created_at":u["created_at"],"balance":u["balance"],"total_spent":u["total_spent"],"group":g["name"],
-        "concurrency_limit":g["concurrency_limit"],"has_password":!text(&u["password_hash"]).is_empty(),"totp_enabled":!text(&u["totp_secret"]).is_empty(),
-        "share_enabled":sharing::enabled(c)?}),
-    )
+        "concurrency_limit":g["concurrency_limit"],"has_password":!matches!(text(&u["password_hash"]),""|"oauth-only"),"totp_enabled":!text(&u["totp_secret"]).is_empty(),
+        "share_enabled":sharing::enabled(c)?});
+    if let Some(login) = edition::current().login {
+        login.profile(c, uid, &mut profile)?;
+    }
+    Ok(profile)
 }
 pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     if cx.method == "POST"

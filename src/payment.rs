@@ -3,7 +3,22 @@ use crate::{db::*, *};
 use rusqlite::{Connection, params};
 use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
 use std::str::FromStr;
-mod wire;
+pub(crate) mod wire;
+fn methods() -> impl Iterator<Item = (&'static str, &'static str)> {
+    METHODS.iter().map(|m| (m.0, m.1)).chain(
+        edition::current()
+            .payments
+            .iter()
+            .map(|p| (p.name(), p.label())),
+    )
+}
+fn extension_setting(key: &str) -> Option<&'static dyn edition::Payment> {
+    edition::current()
+        .payments
+        .iter()
+        .copied()
+        .find(|p| p.settings().contains(&key))
+}
 const ALI: &[&str] = &[
     "alipay_app_id",
     "alipay_seller_id",
@@ -36,10 +51,14 @@ fn defaults() -> Value {
     let active: Vec<_> = opt("PAYMENT_PROVIDERS", "")
         .split(',')
         .map(str::trim)
-        .filter(|s| METHODS.iter().any(|v| v.0 == *s))
+        .filter(|s| methods().any(|v| v.0 == *s))
         .map(str::to_string)
         .collect();
-    json!({"payment_enabled":true,"min_topup":opt("MIN_TOPUP","1").parse::<f64>().unwrap_or(1.),"epay_usd_rate":opt("EPAY_USD_RATE","7.2").parse::<f64>().unwrap_or(7.2),"payment_providers":active,"site_url":opt("SITE_URL","http://127.0.0.1:8181")})
+    let mut out = json!({"payment_enabled":true,"min_topup":opt("MIN_TOPUP","1").parse::<f64>().unwrap_or(1.),"epay_usd_rate":opt("EPAY_USD_RATE","7.2").parse::<f64>().unwrap_or(7.2),"payment_providers":active,"site_url":opt("SITE_URL","http://127.0.0.1:8181")});
+    for p in edition::current().payments {
+        p.defaults(&mut out);
+    }
+    out
 }
 fn config(c: &Connection, app: Option<&App>) -> Result<Value> {
     let mut d = defaults();
@@ -68,6 +87,9 @@ fn config(c: &Connection, app: Option<&App>) -> Result<Value> {
             d[key] = json!("configured")
         }
     }
+    for p in edition::current().payments {
+        p.config(c, app, &mut d)?;
+    }
     Ok(d)
 }
 pub fn admin(app: &App, c: &Connection, out: &mut Value) -> Result<()> {
@@ -84,8 +106,7 @@ pub fn admin(app: &App, c: &Connection, out: &mut Value) -> Result<()> {
         .unwrap()
         .extend(defaults().as_object().unwrap().clone());
     out["registered_providers"] = json!(
-        METHODS
-            .iter()
+        methods()
             .map(|x| x.0)
             .filter(|x| *x != "mock" || mock_enabled())
             .collect::<Vec<_>>()
@@ -99,8 +120,12 @@ pub fn accepts(k: &str) -> bool {
     ) || ALI.contains(&k)
         || WX.contains(&k)
         || EPAY.contains(&k)
+        || extension_setting(k).is_some()
 }
 pub fn set(app: &App, c: &Connection, k: &str, v: &Value) -> Result<()> {
+    if let Some(p) = extension_setting(k) {
+        return p.set(app, c, k, v);
+    }
     let s = text(v).trim();
     match k {
         "payment_enabled" if v.is_boolean() => {}
@@ -146,13 +171,16 @@ pub fn method_list(v: &Value) -> Result<Vec<String>> {
     if *v != json!(names)
         || names
             .iter()
-            .any(|n| !METHODS.iter().any(|p| p.0 == n) || n == "mock" && !mock_enabled())
+            .any(|n| !methods().any(|p| p.0 == n) || n == "mock" && !mock_enabled())
     {
         return Err(Error::bad("支付渠道无效"));
     }
     Ok(names)
 }
 fn ready(d: &Value, name: &str) -> bool {
+    if let Some(p) = edition::payment(name) {
+        return p.ready(d);
+    }
     METHODS.iter().any(|(n, _, keys)| {
         *n == name
             && keys.iter().all(|k| !text(&d[*k]).is_empty())
@@ -192,10 +220,11 @@ pub fn channels(c: &Connection, kind: &str) -> Result<Vec<Value>> {
             "subscription_channels"
         }];
         for n in keys::list_values(&d["payment_providers"])? {
-            if ready(&d, &n)
+            if (recharge || edition::payment(&n).is_none_or(|p| p.subscriptions()))
+                && ready(&d, &n)
                 && (allow.as_array().is_none_or(Vec::is_empty) || channels::has(allow, &n))
             {
-                let label = METHODS.iter().find(|v| v.0 == n).unwrap().1;
+                let label = methods().find(|v| v.0 == n).unwrap().1;
                 all.push(json!({"value":n,"label":label}));
             }
         }
@@ -209,6 +238,9 @@ pub fn providers(c: &Connection) -> Result<Value> {
     )
 }
 fn merchant(d: &Value, name: &str) -> String {
+    if let Some(p) = edition::payment(name) {
+        return p.merchant(d);
+    }
     match name {
         "alipay" => format!(
             "{}/{}",
@@ -224,7 +256,7 @@ fn merchant(d: &Value, name: &str) -> String {
         _ => name.to_string(),
     }
 }
-fn decimal(v: &Value) -> Result<Decimal> {
+pub fn decimal(v: &Value) -> Result<Decimal> {
     Decimal::from_str(&if v.is_string() {
         text(v).to_string()
     } else {
@@ -244,6 +276,9 @@ pub fn quote(c: &Connection, b: &Value, amount: f64) -> Result<Value> {
         return Ok(json!({"unit":"USD","pay":amount,"merchant":null}));
     }
     let d = config(c, None)?;
+    if let Some(p) = edition::payment(name) {
+        return p.quote(&d, amount);
+    }
     if name == "mock" {
         return Ok(json!({"unit":"USD","pay":amount,"merchant":"mock"}));
     }
@@ -342,7 +377,15 @@ fn settle(
             || o["provider"] != n
             || o["pay_merchant_id"] != pid
             || amount <= Decimal::ZERO
-            || decimal(&o[if mock { "amount" } else { "pay_amount_cny" }]).ok() != Some(amount)
+            || decimal(
+                &o[if mock {
+                    "amount"
+                } else {
+                    edition::payment(n).map_or("pay_amount_cny", |p| p.amount_key())
+                }],
+            )
+            .ok()
+                != Some(amount)
             || mock
                 && (text(&receipt["payer"]) != int(&o["user_id"]).to_string()
                     || trade != format!("MOCK-{number}"))
@@ -367,7 +410,7 @@ fn settle(
         } else {
             "matched"
         };
-        tx.execute("INSERT INTO payment_checks(provider,trade_no,out_trade_no,unit,amount,reason,origin,created_at) VALUES(?,?,?,?,?,?,?,?)",params![n,trade,number,if mock{"USD"}else{"CNY"},amount.to_string(),why,origin,now()])?;
+        tx.execute("INSERT INTO payment_checks(provider,trade_no,out_trade_no,unit,amount,reason,origin,created_at) VALUES(?,?,?,?,?,?,?,?)",params![n,trade,number,if mock{"USD"}else{edition::payment(n).map_or("CNY",|p|p.unit())},amount.to_string(),why,origin,now()])?;
         if why != "matched" {
             return Ok(None);
         }
@@ -387,7 +430,7 @@ fn settle(
 pub async fn callback(app: &App, cx: &Call, body: &[u8]) -> Result<Response> {
     let n = cx.path.trim_start_matches("/pay/notify/").to_owned();
     if !matches!(cx.method.as_str(), "GET" | "POST")
-        || !METHODS.iter().any(|m| m.0 == n)
+        || !methods().any(|m| m.0 == n)
         || body.len() > 128 * 1024
         || app.pending()
     {
@@ -460,6 +503,12 @@ pub fn manage(c: &Connection, cx: &Call, uid: i64, tail: &[&str]) -> Result<Valu
                     .any(|k| !b[*k].as_i64().is_some_and(|n| (0..=10000).contains(&n)))
             {
                 return Err(Error::bad("收银规则无效"));
+            }
+
+            for p in edition::current().payments {
+                if !p.subscriptions() && channels::has(&b["subscription_channels"], p.name()) {
+                    return Err(Error::bad(format!("{}仅支持钱包充值", p.label())));
+                }
             }
             let spec = json!({"title":title,"ttl":b["ttl"],"pending_limit":b["pending_limit"],"cancel_limit":b["cancel_limit"],"subscription_channels":method_list(&b["subscription_channels"])?,"recharge_channels":method_list(&b["recharge_channels"])?});
             tx.execute(
@@ -578,9 +627,11 @@ pub async fn order(app: &App, cx: &Call, uid: i64) -> Result<Value> {
                 })
                 .await?;
             let item = process(app, uid, id, false).await?;
-            Ok(
-                json!({"ok":true,"order":item,"payment":{"pay_url":item["pay_url"],"qr_code":item["qr_code"],"amount_cny":item["pay_amount_cny"]}}),
-            )
+            let mut payment = json!({"pay_url":item["pay_url"],"qr_code":item["qr_code"],"amount_cny":item["pay_amount_cny"]});
+            for p in edition::current().payments {
+                payment[p.response_key()] = item[p.amount_key()].clone();
+            }
+            Ok(json!({"ok":true,"order":item,"payment":payment}))
         }
         ["checkout", "quotes", token, "confirm"] => {
             let token = token.to_string();
@@ -626,7 +677,7 @@ pub async fn order(app: &App, cx: &Call, uid: i64) -> Result<Value> {
 }
 pub async fn reconcile(app: &App) -> Result<()> {
     let list=app.db.run(|c|{
-  let rows=rows(c,"SELECT id,user_id,status FROM orders WHERE status='paid' OR (status='recharging' AND paid_at<unixepoch()-600) OR (status='pending' AND provider IN ('alipay','wechat','epay') AND expires_at>unixepoch()) ORDER BY id LIMIT 100",[])?;
+  let rows=rows(c,"SELECT id,user_id,status FROM orders WHERE status='paid' OR (status='recharging' AND paid_at<unixepoch()-600) OR (status='pending' AND (provider IN ('alipay','wechat','epay') OR provider IN (SELECT value FROM json_each(?))) AND expires_at>unixepoch()) ORDER BY id LIMIT 100",[json!(edition::current().payments.iter().map(|p|p.name()).collect::<Vec<_>>()).to_string()])?;
   c.execute("UPDATE orders SET status='expired' WHERE status='pending' AND expires_at>0 AND expires_at<=unixepoch()",[])?;
   Ok(rows)
  }).await?;

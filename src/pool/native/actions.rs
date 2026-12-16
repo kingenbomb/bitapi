@@ -20,7 +20,7 @@ fn stale() -> Error {
 }
 fn parent(c: &Connection, id: i64) -> Result<Value> {
     let r = account(c, id)?;
-    if !decode(&r["secret"], json!({}))["native"].is_string() {
+    if !crate::pool::native_parent(&r, &decode(&r["secret"], json!({}))) {
         return Err(Error::bad("请在原生主账号上执行"));
     }
     Ok(r)

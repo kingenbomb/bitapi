@@ -209,7 +209,14 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     for (k, expr) in [
         ("channel", "l.channel"),
         ("mode", "l.billing_mode"),
-        ("request_id", "json_extract(@,'$.request_id')"),
+        (
+            "request_id",
+            if cfg!(feature = "indexed-usage") {
+                "coalesce(nullif(l.request_id,''),json_extract(@,'$.request_id'))"
+            } else {
+                "json_extract(@,'$.request_id')"
+            },
+        ),
         ("policy", "json_extract(@,'$.policy')"),
         ("effort", "json_extract(@,'$.reasoning_effort')"),
         ("resolution", "json_extract(@,'$.resolution')"),
@@ -260,7 +267,12 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     }
     let keyword = cx.query("keyword").trim();
     if admin && !keyword.is_empty() {
-        w.push_str(&format!(" AND (instr(lower(l.model),lower(?)) OR instr(json_extract({SNAP},'$.request_id'),?) OR l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?)) OR instr(lower(display_name),lower(?))) OR l.api_key_id IN (SELECT id FROM api_keys WHERE instr(lower(name),lower(?))))"));
+        let request_key = if cfg!(feature = "indexed-usage") {
+            format!("coalesce(nullif(l.request_id,''),json_extract({SNAP},'$.request_id'))")
+        } else {
+            format!("json_extract({SNAP},'$.request_id')")
+        };
+        w.push_str(&format!(" AND (instr(lower(l.model),lower(?)) OR instr({request_key},?) OR l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?)) OR instr(lower(display_name),lower(?))) OR l.api_key_id IN (SELECT id FROM api_keys WHERE instr(lower(name),lower(?))))"));
         p.extend(vec![json!(keyword); 5]);
     }
     let tx = c.unchecked_transaction()?;
@@ -279,6 +291,12 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     let mut logs = rows(&tx, &sql, params_from_iter(p.iter().map(bind)))?;
     for row in &mut logs {
         let mut snap = decode(&row["pricing_snapshot"], Value::Null);
+        if cfg!(feature = "indexed-usage")
+            && !text(&row["request_id"]).is_empty()
+            && (snap.is_null() || snap.is_object())
+        {
+            snap["request_id"] = row["request_id"].clone();
+        }
         if !admin {
             if !exporting {
                 row.as_object_mut().unwrap().remove("key_name");

@@ -34,12 +34,23 @@ impl Db {
             c.execute_batch("PRAGMA journal_mode=WAL;")?;
             write(&c, |tx| {
                 tx.execute_batch(include_str!("schema.sql"))?;
+                #[cfg(feature="indexed-usage")]
+                tx.execute_batch("ALTER TABLE usage_logs ADD COLUMN request_id TEXT;
+                    DROP INDEX idx_usage_request_user;
+                    CREATE INDEX idx_usage_request_user ON usage_logs((coalesce(nullif(request_id,''),CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)), user_id);
+                    CREATE UNIQUE INDEX ix_usage_idempotency ON usage_logs(user_id,request_id) WHERE request_id IS NOT NULL;")?;
+                tx.execute_batch(crate::edition::current().schema)?;
                 tx.execute("INSERT INTO groups(name,supported_models,billing_policy,concurrency_limit,is_default,created_at) VALUES(?,'[\"*\"]','free',20,1,?)",params![group,now()])?;
                 put_setting(tx, "pool_usage_tracking_since", &json!(now()))?;
                 Ok(())
             })?;
         } else {
             // Do not try to upgrade unknown or incomplete legacy schemas.
+            #[cfg(feature = "indexed-usage")]
+            c.prepare("SELECT request_id FROM usage_logs")?;
+            for sql in crate::edition::current().schema_checks {
+                c.prepare(sql)?;
+            }
             for sql in [
                 "SELECT password_hash,password_changed_at FROM users",
                 "SELECT key,allowed_models FROM api_keys",

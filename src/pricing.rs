@@ -6,8 +6,29 @@ use std::sync::LazyLock;
 mod feed;
 
 static SEED: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../data/pricing_seed.json")).expect("内置价目表")
+    let mut catalog: Value =
+        serde_json::from_str(include_str!("../data/pricing_seed.json")).expect("内置价目表");
+    let extra = crate::edition::current().extra_prices;
+    if !extra.is_empty() {
+        let prices: Value = serde_json::from_str(extra).expect("发行版参考价格");
+        catalog["pricing"].as_array_mut().unwrap().extend(
+            prices["pricing"]
+                .as_array()
+                .expect("pricing")
+                .iter()
+                .cloned(),
+        );
+    }
+    catalog
 });
+pub fn seed_json() -> &'static str {
+    static JSON: LazyLock<String> = LazyLock::new(|| SEED.to_string());
+    if crate::edition::current().extra_prices.is_empty() {
+        include_str!("../data/pricing_seed.json")
+    } else {
+        JSON.as_str()
+    }
+}
 pub fn status() -> Value {
     let n = SEED["pricing"].as_array().unwrap().len();
     feed::status(n)
@@ -33,28 +54,66 @@ pub fn list(c: &Connection) -> Result<Vec<Value>> {
 fn version(rows: &[Value]) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(rows).expect("JSON")))
 }
-fn best<'a>(rows: &'a [Value], name: &str, gid: Option<i64>) -> Option<&'a Value> {
+fn best<'a>(
+    rows: &'a [Value],
+    name: &str,
+    gid: Option<i64>,
+    case_sensitive: bool,
+) -> Option<&'a Value> {
+    // The previous store read ORDER BY model_pattern, then matched without
+    // regard to case. Preserve its first match even for a reordered preview.
+    // The bundled price catalog has always kept case-sensitive identifiers.
+    let matches = |pattern: &str| {
+        let (pattern, prefix) = pattern
+            .strip_suffix('*')
+            .map_or((pattern, false), |p| (p, true));
+        if case_sensitive {
+            return if prefix {
+                name.starts_with(pattern)
+            } else {
+                name == pattern
+            };
+        }
+        if pattern.is_ascii() && name.is_ascii() {
+            let candidate = if prefix {
+                name.get(..pattern.len()).unwrap_or(name)
+            } else {
+                name
+            };
+            return candidate.eq_ignore_ascii_case(pattern);
+        }
+        let (name, pattern) = (name.to_lowercase(), pattern.to_lowercase());
+        if prefix {
+            name.starts_with(&pattern)
+        } else {
+            name == pattern
+        }
+    };
     rows.iter()
         .filter(|r| {
             let pattern = text(&r["model_pattern"]);
-            r["group_id"].as_i64() == gid
-                && (pattern == name
-                    || pattern
-                        .strip_suffix('*')
-                        .is_some_and(|p| name.starts_with(p)))
+            r["group_id"].as_i64() == gid && matches(pattern)
         })
         .max_by_key(|v| {
             let p = text(&v["model_pattern"]);
-            (p == name, p.len())
+            (!p.ends_with('*'), p.chars().count(), std::cmp::Reverse(p))
         })
 }
 fn resolve(rules: &[Value], model: &str, group: i64) -> Value {
+    resolve_with(
+        rules,
+        model,
+        group,
+        !crate::edition::current().legacy_prices,
+    )
+}
+fn resolve_with(rules: &[Value], model: &str, group: i64, case_sensitive: bool) -> Value {
     for (s, r) in [
-        ("group", best(rules, model, Some(group))),
-        ("global", best(rules, model, None)),
+        ("group", best(rules, model, Some(group), case_sensitive)),
+        ("global", best(rules, model, None, case_sensitive)),
         (
             "builtin",
-            best(SEED["pricing"].as_array().unwrap(), model, None),
+            best(SEED["pricing"].as_array().unwrap(), model, None, true),
         ),
     ] {
         if let Some(rule) = r {
@@ -558,6 +617,35 @@ pub fn sample(b: &Value) -> Result<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rate_precedence_matches_legacy_store_and_preview() {
+        let mut rows = vec![
+            json!({"model_pattern":"glm-5.3-flash","input_price":0.15}),
+            json!({"model_pattern":"GLM-5.3-Flash","input_price":0.1}),
+            json!({"model_pattern":"GLM-*","input_price":0.2}),
+            json!({"model_pattern":"Glm-5*","input_price":0.3}),
+            json!({"model_pattern":"glm-*","group_id":3,"input_price":0.4}),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                resolve_with(&rows, "glm-5.3-flash", 1, false)["input_price"],
+                0.1
+            );
+            assert_eq!(
+                resolve_with(&rows, "GLM-5.3-FLASH", 1, false)["input_price"],
+                0.1
+            );
+            assert_eq!(resolve_with(&rows, "glm-5.1", 1, false)["input_price"], 0.3);
+            assert_eq!(
+                resolve_with(&rows, "glm-5.3-flash", 3, false)["input_price"],
+                0.4
+            );
+            rows.reverse();
+        }
+        assert!(
+            best(&rows, "GLM-5.3-FLASH", None, true).is_some_and(|r| r["model_pattern"] == "GLM-*")
+        );
+    }
     #[test]
     fn lifetime_prices_use_frozen_context_tier_and_valid_counts() {
         let tariff = json!({"billing_mode":"token","long_threshold":100,"long_cache_write_price":1.,"cache_write_price":0.25});

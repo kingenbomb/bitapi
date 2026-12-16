@@ -9,9 +9,9 @@ fn update_result(c: &Connection, r: &Route, error: &str, status: &str) -> Result
     c.execute(
         "UPDATE accounts SET last_check=?1,last_error=?2,status=coalesce(nullif(?3,''),status)
          WHERE id=?4 AND channel=?5 AND identity=?6 AND CASE
-             WHEN ?7 THEN json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer'
+             WHEN ?7 THEN channel='gpt' OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer'
              WHEN ?8 THEN json_extract(secret,'$.magpie')=?9
-             ELSE json_extract(secret,'$.api_key')=?9 END",
+             ELSE coalesce(nullif(json_extract(secret,'$.api_key'),''),token)=?9 END",
         params![now(),error,status,r.aid,r.name,r.identity,r.provider=="gpt",r.sealed,r.secret],
     )?;
     Ok(())
@@ -46,6 +46,12 @@ pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result
             }
             Err(e) => return Err(e),
         }
+    } else if r.provider.starts_with("site-") {
+        edition::current()
+            .channels
+            .ok_or_else(Error::missing)?
+            .send(app, r, &input)
+            .await?
     } else if r.provider.starts_with("mp-") || r.provider == "anthropic-messages" {
         super::plugin(app, r, &input).await?
     } else {
@@ -124,11 +130,18 @@ async fn select(
                     .ok_or_else(Error::missing)?
             };
             let model = if requested.is_empty() {
-                text(&ch["models"][0]).to_string()
+                ch["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find(|m| channels::chat_model(&ch, m))
+                    .ok_or_else(|| Error::bad("该渠道没有对话模型"))?
+                    .to_owned()
             } else {
                 requested
             };
-            if !channels::has(&ch["models"], &model) {
+            if !channels::has(&ch["models"], &model) || !channels::chat_model(&ch, &model) {
                 return Err(Error::bad("该渠道不支持此模型"));
             }
             let mut options =

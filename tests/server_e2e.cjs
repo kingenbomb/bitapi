@@ -88,8 +88,10 @@ function fixture(t) {
     }
     return { root, log, api, stop };
   }
-  return { start, listen };
+  return { start, listen, dir };
 }
+
+module.exports = { fixture };
 
 test('setup wizard is single-use and a restart preserves the existing administrator', async t => {
   const { start } = fixture(t);

@@ -49,7 +49,7 @@ impl Book {
         }
     }
     fn load(c: &Connection, uid: i64) -> Result<Self> {
-        let orders=rows(c,"SELECT o.id,o.out_trade_no,o.provider,o.amount,o.pay_amount,o.pay_amount_cny,
+        let orders=rows(c,"SELECT o.id,o.out_trade_no,o.provider,o.amount,o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,
             o.pay_merchant_id,o.payment_trade_no,o.paid_at,o.completed_at,coalesce(q.kind,'recharge') kind,p.id period,l.id ledger_id,l.amount credited
             FROM orders o LEFT JOIN checkout_quotes q ON q.order_id=o.id
             LEFT JOIN subscription_periods p ON p.business_key=o.out_trade_no AND p.subscription_id IN (SELECT id FROM customer_subscriptions WHERE user_id=o.user_id)
@@ -66,7 +66,13 @@ impl Book {
                     ("USD", dec(&r["amount"])?)
                 }
                 "alipay" | "wechat" | "epay" => ("CNY", dec(&r["pay_amount_cny"])?),
-                _ => ("", ZERO),
+                name => {
+                    if let Some(p) = crate::edition::payment(name) {
+                        (p.unit(), dec(&r[p.amount_key()])?)
+                    } else {
+                        ("", ZERO)
+                    }
+                }
             };
             let paid = dec(&r["amount"])?;
             let verified = paid > ZERO

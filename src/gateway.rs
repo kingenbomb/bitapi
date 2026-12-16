@@ -3,6 +3,7 @@ use crate::protocol::{Bridge, Wire};
 mod codex;
 pub(crate) mod diagnostics;
 pub(crate) mod responses;
+
 pub(crate) mod socket;
 use crate::{
     db::*,
@@ -46,7 +47,7 @@ impl Drop for Permit {
         }
     }
 }
-pub(crate) fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
+pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
     if limit <= 0 {
         return Ok(());
     }
@@ -61,21 +62,21 @@ pub(crate) fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
     Ok(())
 }
 #[derive(Clone)]
-struct Route {
+pub struct Route {
     provider: String,
     policy: Value,
-    base: String,
+    pub base: String,
     sealed: bool,
     shared: bool,
-    identity: String,
-    name: String,
-    url: String,
-    proxy: String,
-    mapped: String,
-    secret: String,
+    pub identity: String,
+    pub name: String,
+    pub url: String,
+    pub proxy: String,
+    pub mapped: String,
+    pub secret: String,
     headers: Value,
-    timeout: u64,
-    aid: i64,
+    pub timeout: u64,
+    pub aid: i64,
     concurrency: i64,
     rpm: i64,
     multiplier: f64,
@@ -98,9 +99,12 @@ fn routes(
         .into_iter()
         .filter(|r| {
             channel.is_none_or(|n| r["name"] == n)
-                && r["kind"]
+                && edition::current()
+                    .channels
+                    .is_none_or(|e| e.supports(r, kind, model))
+                && channels::model_kind(r, model)
                     == match kind {
-                        "embeddings" | "compact" => "chat",
+                        "embeddings" | "compact" | "predictions" => "chat",
                         "transcription" => "speech",
                         _ => kind,
                     }
@@ -116,14 +120,24 @@ fn routes(
     chs.sort_by_cached_key(|r| route_rank(int(&r["priority"]), int(&r["weight"]), rand::random()));
     let mut out = vec![];
     for ch in chs {
-        let accounts=rows(c,"SELECT id,identity,group_ids,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
-            json_extract(secret,'$.api_key') api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND (json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta END native,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
+        let private = ch["private"] == true;
+        let ext = edition::current().channels.filter(|_| private);
+        let transport = ext.and_then(|e| e.transport(&ch));
+        let injected = ext
+            .filter(|_| test_account.is_none())
+            .and_then(|e| e.accounts(&ch));
+        let accounts = if let Some(list) = injected {
+            list
+        } else {
+            rows(c,"SELECT id,identity,group_ids,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
+            coalesce(nullif(json_extract(secret,'$.api_key'),''),case when ?6 then token end) api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta END native,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
             AND ((?3 IS NULL AND status='active') OR id=?3)
             AND (coalesce(proxy_id,0)=0 OR proxy IS NOT NULL AND proxy!='') AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
             AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR ?4)
             AND coalesce(json_extract(meta,'$.shared_key'),0)=?5 AND (?5=0 OR coalesce(proxy_id,0)=0)
             AND temp_until<=?2 AND upstream_until<=?2 AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?2)
-            ORDER BY priority,last_used_at,last_check,id",params![text(&ch["name"]),now(),test_account,kind=="chat" && group.is_some(),int(&ch["shared_key"])])?;
+            ORDER BY priority,last_used_at,last_check,id",params![text(&ch["name"]),now(),test_account,kind=="chat" && group.is_some(),int(&ch["shared_key"]),private,edition::current().legacy_accounts])?
+        };
         let assigned = if ch["type"] == "gpt" {
             rows(c,"SELECT json_extract(meta,'$.parent_account_id') parent FROM accounts WHERE channel='gpt' AND json_extract(meta,'$.parent_account_id') IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(accounts.meta,'$.gpt_settings.model_whitelist') WHERE value=?)",[model])?.into_iter().map(|r|int(&r["parent"])).collect::<std::collections::HashSet<_>>()
         } else {
@@ -173,7 +187,10 @@ fn routes(
             }
             if (plugin && (kind != "chat" || int(&account["proxy_id"]) != 0))
                 || (sealed && !plugin)
-                || (!native && !sealed && text(&account["api_key"]).is_empty())
+                || (!native
+                    && !sealed
+                    && ext.is_none_or(|e| e.needs_key(&ch))
+                    && text(&account["api_key"]).is_empty())
             {
                 continue;
             }
@@ -186,23 +203,28 @@ fn routes(
             };
             let limit = int(&account["concurrency"]);
             out.push(Route {
-                provider: text(&ch["type"]).into(),
+                provider: transport.unwrap_or_else(|| text(&ch["type"])).into(),
                 base: text(&ch["base_url"]).into(),
                 sealed,
                 identity: text(&account["identity"]).into(),
                 shared: int(&ch["shared_key"]) != 0,
                 proxy: text(&account["proxy"]).into(),
                 name: text(&ch["name"]).into(),
-                url: format!(
-                    "{}/{}",
-                    text(&ch["base_url"]).trim_end_matches('/'),
-                    match kind {
-                        "embeddings" => "embeddings",
-                        "compact" => "responses/compact",
-                        "transcription" => "audio/transcriptions",
-                        _ => text(&ch["chat_path"]).trim_start_matches('/'),
-                    }
-                ),
+                url: if let Some(url) = ext.and_then(|e| e.url(kind)) {
+                    url.to_owned()
+                } else {
+                    format!(
+                        "{}/{}",
+                        text(&ch["base_url"]).trim_end_matches('/'),
+                        match kind {
+                            "embeddings" => "embeddings",
+                            "image" if ch["type"] == "openai" => "images/generations",
+                            "compact" => "responses/compact",
+                            "transcription" => "audio/transcriptions",
+                            _ => text(&ch["chat_path"]).trim_start_matches('/'),
+                        }
+                    )
+                },
                 mapped,
                 policy,
                 secret: text(&account[if sealed { "magpie" } else { "api_key" }]).into(),
@@ -495,7 +517,7 @@ fn choose(app: &App, routes: &mut std::vec::IntoIter<Route>) -> Result<(Route, P
     }
     Err(Error::limited())
 }
-pub(crate) async fn read_response(res: reqwest::Response) -> Result<Vec<u8>> {
+pub async fn read_response(res: reqwest::Response) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut stream = res.bytes_stream();
     while let Some(value) = stream.next().await {
@@ -595,6 +617,18 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     let image_tool = q.body["tools"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|t| t["type"] == "image_generation"));
+                    if q.body["tools"].as_array().is_some_and(|v| !v.is_empty())
+                        || q.body["tool_choice"].is_object()
+                    {
+                        choices.retain(|r| {
+                            edition::current()
+                                .channels
+                                .is_none_or(|e| e.tools(&r.provider))
+                        });
+                        if choices.is_empty() {
+                            return Err(Error::bad("该模型没有支持原生工具的渠道"));
+                        }
+                    }
                     choices.retain(|r| {
                         r.provider != "gpt"
                             || ((r.policy["cli_only"] != true
@@ -661,11 +695,18 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     }
     let response = loop {
         body["model"] = json!(route.mapped);
-        if route.provider.starts_with("mp-")
+        if route.provider.starts_with("site-")
+            || route.provider.starts_with("mp-")
             || route.provider == "anthropic-messages"
             || route.provider == "gpt"
         {
-            let res = if route.provider == "gpt" {
+            let res = if route.provider.starts_with("site-") {
+                edition::current()
+                    .channels
+                    .ok_or_else(Error::missing)?
+                    .send(&app, &route, &body)
+                    .await
+            } else if route.provider == "gpt" {
                 codex::start(
                     &app,
                     &route,
@@ -823,6 +864,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         ctx.record(&mut v)
     };
     if recorded.is_err()
+        || kind == "predictions" && v["predictions"].is_null() && v["data"].is_null()
         || kind == "transcription" && !v["text"].is_string()
         || kind == "compact" && !v["output"].is_array()
         || kind == "chat" && !direct && !v["choices"].as_array().is_some_and(|a| !a.is_empty())
@@ -946,7 +988,10 @@ pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
         ("POST", "/v1/audio/speech") => "speech",
         ("POST", "/v1/audio/transcriptions") => "transcription",
         ("POST", "/v1/videos/generations") => "video",
-        _ => return Err(Error::missing()),
+        _ => edition::current()
+            .channels
+            .and_then(|e| e.endpoint(&mut cx))
+            .ok_or_else(Error::missing)?,
     };
     if !cx.body["stream"].is_null()
         && (!cx.body["stream"].is_boolean() || cx.body["stream"] == true && kind != "chat")

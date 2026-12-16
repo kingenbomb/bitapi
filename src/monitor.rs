@@ -53,7 +53,7 @@ fn targets(c: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
             .flatten()
             .filter_map(Value::as_str)
         {
-            if !channels::has(&ch["paused_models"], m) {
+            if channels::chat_model(&ch, m) && !channels::has(&ch["paused_models"], m) {
                 options
                     .entry(m.to_owned())
                     .or_default()

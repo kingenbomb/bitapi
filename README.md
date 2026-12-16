@@ -185,6 +185,10 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
 
 ## 开发与测试
 
+公共网关、控制台和测试均在本仓库维护。下游站点可作为独立的 Rust 可执行包依赖本仓库，在启动时通过 [Edition](src/edition.rs) 注册登录、支付和渠道实现，再调用 `bit_api::serve`。默认构建不加载站点扩展。页面扩展由下游组装时在 `portal.html` 的 `<!-- portal-extension -->` 处插入受信任的脚本，向 `window.BitPortalExtension` 提供登录、资料和配置界面。
+
+`indexed-usage` 适用于已带独立 `usage_logs.request_id` 的旧库或全新安装。此选项不会自动转换已有数据库。
+
 使用稳定版 Rust、Node.js 24 和 Bun。以下命令与 [CI](.github/workflows/assurance.yml) 一致，测试使用临时数据库、模拟支付、邮件和模型服务。
 
 ```bash

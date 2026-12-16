@@ -10,7 +10,7 @@ use std::{
 };
 use url::Url;
 
-pub(crate) fn valid_model(s: &str) -> bool {
+pub fn valid_model(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 256
         && !s
@@ -259,8 +259,22 @@ pub fn policies(c: &Connection) -> Result<Value> {
 pub fn has(list: &Value, s: &str) -> bool {
     list.as_array().is_some_and(|a| a.iter().any(|x| x == s))
 }
+pub fn model_kind<'a>(ch: &'a Value, model: &str) -> &'a str {
+    crate::edition::current()
+        .channels
+        .map_or_else(|| text(&ch["kind"]), |e| e.model_kind(ch, model))
+}
+pub fn chat_model(ch: &Value, model: &str) -> bool {
+    model_kind(ch, model) == "chat"
+        && crate::edition::current()
+            .channels
+            .is_none_or(|e| e.supports(ch, "chat", model))
+}
 pub fn load(c: &Connection) -> Result<Vec<Value>> {
     let mut list = rows(c, "SELECT * FROM channels ORDER BY name", [])?;
+    if let Some(ext) = crate::edition::current().channels {
+        ext.mount(c, &mut list)?;
+    }
     let disabled = setting(c, "disabled_channels", json!([]))?;
     let routing = setting(c, "channel_routing", json!({}))?;
     let rules = policies(c)?;
@@ -289,6 +303,20 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
         } else {
             item["type"].clone()
         };
+        if item["type"] == "openai"
+            && let Some(models) = item["models"].as_array()
+        {
+            let mut kinds = Vec::new();
+            for model in models {
+                let kind = model_kind(item, text(model));
+                if !kinds.contains(&kind) {
+                    kinds.push(kind)
+                }
+            }
+            if kinds.contains(&"image") {
+                item["capabilities"] = json!(kinds);
+            }
+        }
         let paused: Vec<_> = item["models"]
             .as_array()
             .into_iter()
@@ -341,7 +369,7 @@ pub fn list(c: &Connection) -> Result<Value> {
         let pool = pools.get(name).cloned().unwrap_or(json!({"total":0}));
         out.push(json!({"name":name,"type":ch["type"],"models":models,"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
             "shared_models":shared,"last_route":last,"paused_models":ch["paused_models"],"shared_key":int(&ch["shared_key"])!=0,
-            "source":if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0,"capabilities":[ch["kind"]],"stateless_keys":ch["type"]!="gpt","streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
+            "source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
     }
     let mut providers = market::providers(c)?;
     for p in &mut providers {
@@ -358,12 +386,21 @@ fn import(c: &Connection, name: &str, key: &str) -> Result<usize> {
         params![name,id,json!({"api_key":key}).to_string(),now(),now()])?)
 }
 pub fn key_identity(name: &str, key: &str) -> String {
+    let name = crate::edition::current()
+        .channels
+        .map_or(name, |e| e.normalize(name));
     format!(
         "{name}-{}",
         &hex::encode(Sha1::digest(key.as_bytes()))[..16]
     )
 }
 pub fn check_name(name: &str) -> Result<()> {
+    if crate::edition::current()
+        .channels
+        .is_some_and(|e| e.registered(name))
+    {
+        return Err(Error::conflict("该名称已由内置插件保留"));
+    }
     if !(2..=32).contains(&name.len())
         || !name.bytes().enumerate().all(|(i, x)| {
             x.is_ascii_lowercase() || x.is_ascii_digit() || i > 0 && matches!(x, b'-' | b'_')
@@ -459,10 +496,20 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
         return list(c);
     }
     write(c, |tx| {
+        let mut virtual_channel = false;
         if let Some(name) = path.first()
             && scalar(tx, "SELECT count(*) FROM channels WHERE name=?", [*name])? != 1
         {
-            return Err(Error::missing());
+            let plugin = load(tx)?
+                .into_iter()
+                .find(|v| v["name"] == *name && v["private"] == true)
+                .ok_or_else(Error::missing)?;
+            virtual_channel = true;
+            if !matches!(path, [_, "switch"] | [_, "routing"])
+                && !(matches!(path, [_, "keys"]) && plugin["stateless_keys"] == true)
+            {
+                return Err(Error::bad("内置渠道请通过插件或号池管理"));
+            }
         }
         if path.first() == Some(&"gpt")
             && matches!(path, [_] | [_, "keys"])
@@ -483,7 +530,9 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
                 Ok(json!({"ok":true,"accounts_deleted":n}))
             }
             ("POST", [name, "keys"]) => {
-                if scalar(tx, "SELECT shared_key FROM channels WHERE name=?", [*name])? != 0 {
+                if !virtual_channel
+                    && scalar(tx, "SELECT shared_key FROM channels WHERE name=?", [*name])? != 0
+                {
                     return Err(Error::bad("共享渠道请从共享 Key 页面提交"));
                 }
                 let keys = crate::keys::list_values(b.get("keys").unwrap_or(&b["key"]))?;

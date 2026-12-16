@@ -214,7 +214,7 @@ pub(super) fn recipients(c: &Connection, uid: i64, at: i64) -> Result<Vec<Value>
 }
 fn stamp(c: &Connection) -> Result<String> {
     let settings=rows(c,"SELECT key,value FROM settings WHERE key IN ('payment_providers','site_url','min_topup','payment_enabled')
-        OR key LIKE 'epay_%' OR key LIKE 'alipay_%' OR key LIKE 'wechat_%' ORDER BY key",[])?;
+        OR key IN (SELECT value FROM json_each(?)) OR key LIKE 'epay_%' OR key LIKE 'alipay_%' OR key LIKE 'wechat_%' ORDER BY key",[json!(edition::current().payments.iter().flat_map(|p|p.settings()).collect::<Vec<_>>()).to_string()])?;
     let values = settings
         .iter()
         .map(|r| json!([r["key"], r["value"]]))
@@ -403,6 +403,9 @@ pub(crate) fn confirm(c: &Connection, uid: i64, token: &str) -> Result<Value> {
         c.execute("INSERT INTO orders(user_id,out_trade_no,amount,pay_amount_cny,pay_merchant_id,provider,status,created_at,expires_at,recharge_code)
             VALUES(?,?,?,?,?,?,'pending',?,?,?)",params![uid,number,amount,(d["unit"]=="CNY").then(||num(&d["pay"])),text(&d["merchant"]),text(&d["provider"]),at,at+int(&t.policy["ttl"]),(q["kind"]=="recharge").then(||format!("PAY-{number}"))])?;
         let oid = c.last_insert_rowid();
+        if let Some(p) = edition::payment(text(&d["provider"])) {
+            p.freeze(c, number, &d)?;
+        }
         c.execute(
             "UPDATE checkout_quotes SET order_id=? WHERE token=?",
             params![oid, token],

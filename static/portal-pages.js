@@ -4,6 +4,7 @@
   "use strict";
   const { h, ref, reactive, computed, onMounted, onUnmounted, watch } = Vue;
   const P = window.BitPortal;
+  const Ext = window.BitPortalExtension || {};
   const { api, msg, dlg, copy, nf, usd, kf, fmt, MONO, SUBSTY, absTime, dayTime,
     relTime, st, POLICY, MODE, tag, money, reasonOf, ic, Ic, C, CT, tipRow, wrapTip,
     subline, stack, box, modelChip, Pills, StatCard,
@@ -1465,7 +1466,7 @@
           summary.value.warning=r.warning; msg.success(r.warning?"已保存余额预警":"已关闭余额预警");
         } catch(e) { msg.error(e.message); } finally { busy.value=false; }
       };
-      return {products,cashier,staff,canApply,canReview,view,views,input,show,page,loading,error,reload,
+      return {products,cashier,staff,channels:window.BitCommerce.channels,canApply,canReview,view,views,input,show,page,loading,error,reload,
         data:response,bal:summary,actions,busy,modal,form,open,submit,warning,saveWarning,
         actionNames,stateNames,MODE,reasonOf,fmt,usd:usdDetail,absTime,usageLink,copy,
         dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算"},
@@ -1611,7 +1612,7 @@
         <div><b>#{{r.id}} · {{r.name||(r.version_id?'订阅':'充值余额')}} {{r.version_id?'· 版本 #'+r.version_id:''}}</b><p>{{r.out_trade_no}}</p>
           <p v-if="r.seat_user_id">团队席位 · 使用人 #{{r.seat_user_id}}</p>
           <p v-if="staff && r.payment_trade_no">渠道交易号 {{r.payment_trade_no}}</p>
-          <p>{{absTime(r.created_at)}} · {{({wechat:'微信支付',alipay:'支付宝',epay:'易支付'})[r.provider]||r.provider}}</p>
+          <p>{{absTime(r.created_at)}} · {{channels[r.provider]||r.provider}}</p>
           <p v-if="r.paid_at">{{absTime(r.paid_at)}} 已收款</p><p v-if="r.completed_at">{{absTime(r.completed_at)}} 已完成</p>
           <p v-if="r.status==='pending' && r.expires_at">{{absTime(r.expires_at)}} 过期</p></div>
         <div>{{usd(r.amount)}}<p>应付 {{orderUnit(r)?(r.pay_amount_mao??r.pay_amount_cny??r.amount)+' '+orderUnit(r):'—'}}</p>
@@ -2405,7 +2406,7 @@
           .then(() => { msg.success("邮箱已验证"); bind.code = ""; s.reload(); })
           .catch((x) => msg.error(x.message)).then(() => { busy.verify = false; });
       };
-      return Object.assign({ showFiles: routeParams().get("files")==="1", me, pw, bind, busy, savePw, send,
+      return Object.assign({ ...Ext.profile?.({busy,msg}), showFiles: routeParams().get("files")==="1", me, pw, bind, busy, savePw, send,
         verify, absTime, relTime, go, fmt, MONO,
         form, dirty, shown, initial, regMonth, pickFile, saveProfile,
         dropAvatar, copy, tf, totpSetup, totpEnable, totpDisable,
@@ -2497,6 +2498,7 @@
 </n-card>
 
 <n-card id="profile-login" class="console-anchor-section" tabindex="-1" size="small">
+  ${Ext.profileBinding || ''}
   <SectionHead icon="mail" title="登录方式绑定"
     sub="查看当前绑定状态,并把更多登录方式关联到这个账号" color="#15803d"/>
   <div class="bindrow" style="margin-top:16px">
@@ -3467,38 +3469,63 @@
   /* 把 SSE 流读成一段段增量。fetch + ReadableStream 而不是 EventSource:
      EventSource 只能 GET、不能带 Authorization 头。 */
   async function readSSE(res, onDelta, onUsage) {
+    if (!res.body) throw new Error("响应没有可读取的事件流");
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = "";
-    let finished = false;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        if (finished) return;
-        throw new Error("响应提前结束，请按请求 ID 核对用量");
+    let buf = "", data = [], terminal = false, ended = false;
+    const frame = () => {
+      if (!data.length) return;
+      const raw = data.join("\n");
+      data = [];
+      if (raw.trim() === "[DONE]") { terminal = true; ended = true; return; }
+      let obj;
+      try { obj = JSON.parse(raw); }
+      catch (e) { throw new Error("事件流数据格式错误，请重试"); }
+      if (obj.error) {
+        const error = obj.error;
+        throw new Error(typeof error === "string" ? error
+          : error.message || JSON.stringify(error));
       }
-      buf += dec.decode(value, { stream: true });
-      /* 兼容 LF 和 CRLF。跨网络分片的事件留给下一轮解码。 */
-      const parts = buf.split(/\r?\n\r?\n/);
-      buf = parts.pop();
-      for (const part of parts) {
-        const line = part.split("\n").find((l) => l.startsWith("data:"));
-        if (!line) continue;
-        const raw = line.slice(5).trim();
-        if (raw === "[DONE]") return;
-        let obj;
-        try { obj = JSON.parse(raw); } catch (e) { throw new Error("响应格式异常，请核对请求记录"); }
-        if (obj.error) throw new Error(obj.error.message || "模型调用失败，请核对请求记录");
-        if (obj.usage) onUsage(obj.usage);
-        const choice = obj.choices?.[0];
-        if (["error", "failed"].includes(choice?.finish_reason))
-          throw new Error("生成失败，请按请求 ID 核对用量");
-        if (choice?.finish_reason) finished = true;
-        const d = choice?.delta || {};
-        if (d.content) onDelta(d.content);
-        /* 推理模型把思维链放在 reasoning_content,单独收,不混进正文。 */
-        if (d.reasoning_content) onDelta(d.reasoning_content, true);
+      if (obj.usage) onUsage(obj.usage);
+      const choice = (obj.choices || [])[0] || {};
+      const delta = choice.delta || {};
+      if (delta.content) onDelta(delta.content);
+      if (delta.reasoning_content) onDelta(delta.reasoning_content, true);
+      if (["error", "failed"].includes(choice.finish_reason)) throw new Error("生成失败，请按请求 ID 核对用量");
+      if (choice.finish_reason != null) terminal = true;
+    };
+    const consume = (eof = false) => {
+      while (!ended) {
+        const i = buf.search(/[\r\n]/);
+        if (i < 0 || (!eof && buf[i] === "\r" && i === buf.length - 1)) break;
+        const line = buf.slice(0, i);
+        const width = buf[i] === "\r" && buf[i + 1] === "\n" ? 2 : 1;
+        buf = buf.slice(i + width);
+        if (!line) { frame(); continue; }
+        if (line.startsWith(":")) continue;
+        const colon = line.indexOf(":");
+        const field = colon < 0 ? line : line.slice(0, colon);
+        if (field === "data") {
+          let value = colon < 0 ? "" : line.slice(colon + 1);
+          if (value.startsWith(" ")) value = value.slice(1);
+          data.push(value);
+        }
       }
+    };
+    try {
+      while (!ended) {
+        const { done, value } = await reader.read();
+        buf += done ? dec.decode() : dec.decode(value, { stream: true });
+        consume(done);
+        if (done) {
+          if (buf.trim() || data.length || !terminal)
+            throw new Error("事件流提前结束，已收到的部分内容已保留，请重试");
+          break;
+        }
+      }
+    } finally {
+      try { await reader.cancel(); } catch (e) { /* 保留原始读取/上游错误 */ }
+      reader.releaseLock();
     }
   }
 
@@ -4035,7 +4062,7 @@
     released:"已释放",settled:"已结算",held:"预占中"};
   const sources = {purchase:"开通",upgrade:"升级",gift:"赠送",renew:"余额续费",recharge:"充值",team_seat:"团队席位"};
   const names = {five_hour:"滚动 5 小时",seven_day:"每 7 天",monthly:"每月"};
-  const channels = {epay:"易支付",alipay:"支付宝",wechat:"微信支付",mock:"模拟支付",balance:"钱包余额"};
+  const channels = {...window.BitPortalExtension?.paymentLabels,epay:"易支付",alipay:"支付宝",wechat:"微信支付",mock:"模拟支付",balance:"钱包余额"};
   const triggerName = {registration:"有效注册",first_call:"首次成功调用"};
   const refreshBalance = () => window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
   const Checkout = {

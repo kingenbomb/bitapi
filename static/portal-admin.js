@@ -4,6 +4,7 @@
   "use strict";
   const { h, ref, reactive, computed, watch } = Vue;
   const P = window.BitPortal;
+  const Ext = window.BitPortalExtension || {};
   const { api, qs, download, msg, dlg, copy, nf, kf, usd, fmt, MONO, absTime,
     relTime, st, POLICY, MODE, tag, money, reasonOf, modelChip, StatCard, Pills,
     BarChart, Donut, C, CT, stack, box, ic, tipRow, wrapTip,
@@ -220,13 +221,14 @@
         enabled: "每日签到", amount: "每人奖励", max_invitees: "奖励人数上限",
         payment_providers: "支付渠道", min_topup: "最低充值", site_url: "公网地址",
         epay_api_url: "易支付地址", epay_pid: "易支付商户", epay_usd_rate: "人民币汇率", epay_key: "易支付密钥",
+        ...Ext.settingsLabels,
         payment_enabled:"在线支付",alipay_app_id:"应用 ID",alipay_seller_id:"收款商户 PID",alipay_private_key:"应用私钥",alipay_public_key:"支付宝公钥",
         wechat_merchant_id:"商户号",wechat_serial:"商户证书序列号",wechat_app_id:"应用 AppID",wechat_private_key:"商户私钥",
         wechat_public_key:"微信支付公钥",wechat_key_id:"微信支付公钥 ID",wechat_api_key:"API v3 密钥",
         smtp_host: "SMTP 主机", smtp_port: "SMTP 端口", smtp_security: "加密方式", smtp_user: "登录用户名",
         smtp_pass: "SMTP 密码", smtp_from: "发件地址", smtp_from_name: "发件人", site_name: "站点名称",
       };
-      const secret = key => /_(private|public|api)_key$/.test(key)||["epay_key", "smtp_pass", "sms_secret", "turnstile_secret"].includes(key);
+      const secret = key => Ext.secrets?.includes(key) || /_(private|public|api)_key$/.test(key)||["epay_key", "smtp_pass", "sms_secret", "turnstile_secret"].includes(key);
       const fieldsOf = c => ({
         endpoints: {api_endpoints:c.api_endpoints || []},
         features: { ...c.site.features },
@@ -236,13 +238,13 @@
           sms_access_id:c.sms_access_id, sms_secret:"", sms_app_id:c.sms_app_id, sms_sign:c.sms_sign,
           sms_template:c.sms_template, sms_url:c.sms_url, sms_text:c.sms_text, sms_include_minutes:c.sms_include_minutes },
         system: { backup_interval:c.backup_interval, backup_keep:c.backup_keep },
-        registration: {require_invite: !!c.require_invite, registration_closed: !!c.registration_closed,
+        registration: {...Ext.registrationFields?.(c), require_invite: !!c.require_invite, registration_closed: !!c.registration_closed,
           email_domains: c.email_domains||["qq.com","gmail.com"]},
         defaults: {signup_bonus:c.signup_bonus??0, default_group:c.default_group,signup_rpm:c.signup_rpm??0,signup_concurrency:c.signup_concurrency??0},
-        payment: { payment_providers: c.payment_providers || [], min_topup: c.min_topup,
+        payment: { ...Ext.paymentFields?.(c), payment_providers: c.payment_providers || [], min_topup: c.min_topup,
           site_url: c.site_url || "", epay_api_url: c.epay_api_url || "", epay_pid: c.epay_pid || "",
           epay_key:"", epay_usd_rate:c.epay_usd_rate, payment_enabled:c.payment_enabled??true,
-          ...Object.fromEntries(paymentChannels.slice(0,2).flatMap(t=>t.fields).map(k=>[k,c[k]||""]))},
+          ...Object.fromEntries(paymentChannels.filter(t=>t.id==="alipay" || t.id==="wechat").flatMap(t=>t.fields).map(k=>[k,c[k]||""]))},
         rewards: {enabled: c.site.features.checkin, min: c.checkin_min, max: c.checkin_max},
         mail: { mail_enabled:c.mail_enabled ?? true, smtp_host: c.smtp_host || "", smtp_port: c.smtp_port, smtp_user: c.smtp_user || "",
           smtp_pass: "", smtp_from: c.smtp_from || "", smtp_from_name: c.smtp_from_name || "",
@@ -291,6 +293,7 @@
       const merchant=ref("");
       const paymentChannels=[
         {id:"alipay",name:"支付宝",note:"当面付 · RSA2 扫码支付",fields:["alipay_app_id","alipay_seller_id","alipay_private_key","alipay_public_key"]},
+        ...(Ext.paymentChannels || []),
         {id:"wechat",name:"微信支付",note:"Native 扫码支付 · API v3",fields:["wechat_app_id","wechat_merchant_id","wechat_serial","wechat_key_id","wechat_private_key","wechat_public_key","wechat_api_key"]},
         {id:"epay",name:"易支付",note:"已有聚合收款服务的商户可选",fields:["epay_api_url","epay_pid","epay_key"]},
       ];
@@ -500,7 +503,7 @@
       return { section, area, sections, matches, selectFirst, search, cfg, form, pay, checkinForm, gopts, popts, cat,
         features, featureGroups, flags, scenes, codeRules, verify, sms, system, periodText,
         providerOptions, templateSms, hasSmsKey, hasCfKey, testDraft, testing,
-        paymentChannels,merchant,labels,secret,toggleProvider,
+        paymentChannels,inviteEnabled: Ext.inviteEnabled || (()=>true),merchant,labels,secret,toggleProvider,
         endpoints, setPrimary, locationOrigin:location.origin, defaults, busy, changed, edits, activeKeys, issues, errors, pending, dependency,
         review, resetKey, src, isDb, discard, status, loadExtra, adminLink, drafts,
         channels, busyCh, setChannel, backup, backingUp, backupNow, backupStale,
@@ -620,7 +623,8 @@
     <n-card size="small" title="注册登录设置">
       <div class="config-toggle"><div><strong>开放新用户注册</strong><p>关闭后停止发送注册验证码，已有账号仍可登录和找回密码。</p></div>
         <n-switch aria-label="开放新用户注册" :value="!form.registration_closed" @update:value="v=>form.registration_closed=!v"/></div>
-      <div class="config-toggle"><div><strong>邀请码注册</strong><p>新用户需要一次性注册邀请码。推广码只用于绑定邀请人。</p></div>
+      ${Ext.registrationSettings || ''}
+      <div v-if="inviteEnabled(cfg)" class="config-toggle"><div><strong>邀请码注册</strong><p>新用户需要一次性注册邀请码。推广码只用于绑定邀请人。</p></div>
         <n-switch aria-label="邀请码注册" :disabled="form.registration_closed" v-model:value="form.require_invite"/></div>
       <n-form-item label="邮箱注册白名单" label-placement="top" :show-feedback="false">
         <n-select multiple filterable tag clearable :options="[]" v-model:value="form.email_domains" placeholder="输入域名后按回车添加"/>
@@ -837,6 +841,7 @@
                 :placeholder="cfg[k+'_set']?'已配置，留空保留原值':'请输入'+labels[k]" :show-password-on="secret(k)?'click':undefined"/>
             </n-form-item>
           </div>
+          ${Ext.paymentSettings || ''}
           <div class="config-note" style="overflow-wrap:anywhere">通知地址 {{pay.site_url || 'https://站点域名'}}/pay/notify/{{p.id}}</div>
         </div>
       </div>
@@ -4188,7 +4193,8 @@
         return save("POST","catalog/"+tab.value+"s",data);
       };
       const listing=(v,enabled)=>save("PUT","catalog/listings/"+v.id,{revision:v.revision,position:v.position,enabled});
-      return {d,tab,pages,fields,edit,effective,busy,open,publish,listing,rows,months,serviceOpts,channelOpts,
+      const subscriptionOpts=channelOpts.filter(o=>!Ext.paymentChannels?.some(p=>p.id===o.value && p.subscriptions===false));
+      return {d,tab,pages,fields,edit,effective,busy,open,publish,listing,rows,months,serviceOpts,channelOpts,subscriptionOpts,
         money,names,absTime,save,...fetch};
     },
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
@@ -4232,7 +4238,7 @@
         <p class="console-section-note">渠道须在 <a class="console-text-link" href="#/admin?tab=settings&amp;section=payment">支付与充值</a> 中启用。留空表示使用全部可用渠道，订阅始终可以选择钱包余额。</p>
         <label>收款标题<n-input v-model:value="d.rules.title" maxlength="36"/></label>
         <label>充值渠道<n-select v-model:value="d.rules.recharge_channels" :options="channelOpts" multiple clearable placeholder="全部可用渠道"/></label>
-        <label>订阅渠道<n-select v-model:value="d.rules.subscription_channels" :options="channelOpts" multiple clearable placeholder="全部可用渠道"/></label>
+        <label>订阅渠道<n-select v-model:value="d.rules.subscription_channels" :options="subscriptionOpts" multiple clearable placeholder="全部可用渠道"/></label>
         <label>订单有效期（秒）<n-input-number v-model:value="d.rules.ttl" :min="60" :max="86400" :precision="0"/></label>
         <label>每人待付单数上限（0 不限）<n-input-number v-model:value="d.rules.pending_limit" :min="0" :precision="0"/></label>
         <label>每人每小时取消上限（0 不限）<n-input-number v-model:value="d.rules.cancel_limit" :min="0" :precision="0"/></label>

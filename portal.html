@@ -213,12 +213,13 @@
 <script src="/static/vue.global.prod.js"></script>
 <script src="/static/naive-ui.prod.js"></script>
 <script src="/static/portal-shared.js?v=market-versions-1"></script>
+<!-- portal-extension -->
 <template id="portal-modules">
-  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=directory-2"></script>
-  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=admin-lists-1"></script>
+  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=extension-1"></script>
+  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=extension-1"></script>
   <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=gpt-reset-direct-2"></script>
   <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=maas-console-5"></script>
 </template>
-<script src="/portal-app.js?v=first-run-1"></script>
+<script src="/portal-app.js?v=extension-1"></script>
 </body>
 </html>

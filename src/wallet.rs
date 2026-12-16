@@ -324,7 +324,10 @@ impl Ticket {
         }
         if scalar(
             c,
-            "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=?1 AND request_id=?2) OR EXISTS(SELECT 1 FROM usage_logs WHERE user_id=?1 AND (CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)=?2)",
+            usage_id_sql!(
+                "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=?1 AND request_id=?2) OR EXISTS(SELECT 1 FROM usage_logs WHERE user_id=?1 AND (",
+                ")=?2)"
+            ),
             params![uid, rid],
         )? != 0
         {
@@ -632,10 +635,36 @@ impl Ticket {
                 json!({"request_id":self.rid,"model":self.model,"channel":log["channel"],"gift":gift}),
             )?;
         }
-        c.execute("INSERT INTO usage_logs(user_id,api_key_id,channel,model,input_tokens,output_tokens,cost,actual_cost,billing_mode,
-            pricing_snapshot,token_source,stream,duration_ms,created_at,upstream_account_id,account_cost) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![self.uid,(self.kid>0).then_some(self.kid),text(&log["channel"]),self.model,int(&log["input_tokens"]),int(&log["output_tokens"]),num(&log["cost"]),actual,text(&log["billing_mode"]),
-            snap.to_string(),text(&log["token_source"]),self.stream,int(&log["duration_ms"]),at,int(&log["upstream_account_id"]),num(&log["account_cost"])])?;
+        let values = params![
+            self.uid,
+            (self.kid > 0).then_some(self.kid),
+            text(&log["channel"]),
+            self.model,
+            int(&log["input_tokens"]),
+            int(&log["output_tokens"]),
+            num(&log["cost"]),
+            actual,
+            text(&log["billing_mode"]),
+            snap.to_string(),
+            text(&log["token_source"]),
+            self.stream,
+            int(&log["duration_ms"]),
+            at,
+            int(&log["upstream_account_id"]),
+            num(&log["account_cost"])
+        ];
+        let request_id = (!self.rid.is_empty()).then_some(&self.rid);
+        let (sql, extra) = if cfg!(feature = "indexed-usage") {
+            ("INSERT INTO usage_logs(user_id,api_key_id,channel,model,input_tokens,output_tokens,cost,actual_cost,billing_mode,
+             pricing_snapshot,token_source,stream,duration_ms,created_at,upstream_account_id,account_cost,request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",Some(&request_id as &dyn rusqlite::ToSql))
+        } else {
+            ("INSERT INTO usage_logs(user_id,api_key_id,channel,model,input_tokens,output_tokens,cost,actual_cost,billing_mode,
+             pricing_snapshot,token_source,stream,duration_ms,created_at,upstream_account_id,account_cost) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",None)
+        };
+        c.execute(
+            sql,
+            rusqlite::params_from_iter(values.iter().copied().chain(extra)),
+        )?;
         let log_id = c.last_insert_rowid();
         if amount > 0. {
             referrals::reward(c, self.uid, log_id, amount)?;

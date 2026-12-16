@@ -7,7 +7,7 @@ fn stats(app: &App, c: &Connection) -> Result<Value> {
     let mut pool = json!({});
     for ch in channels::load(c)? {
         let name = text(&ch["name"]);
-        channels[name] = json!({"models":ch["models"],"capabilities":[ch["kind"]],"columns":["identity","status","last_check"],"registerable":false});
+        channels[name] = json!({"models":ch["models"],"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"columns":["identity","status","last_check"],"registerable":false});
     }
     for v in rows(
         c,

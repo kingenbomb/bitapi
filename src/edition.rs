@@ -1,0 +1,129 @@
+//! Native additions are linked by the distribution's binary, never loaded from
+//! untrusted settings. Registration is immutable after the first App is opened.
+use crate::{App, Call, Result};
+use axum::response::Response;
+use futures_util::future::BoxFuture;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::sync::{Arc, OnceLock};
+
+pub use crate::gateway::{Route, read_response, throttle};
+pub use crate::proxies::client as proxy_client;
+pub use crate::verification::cipher;
+pub mod identity {
+    pub use crate::auth::{complete, equal, random, random_hex, response};
+    pub use crate::registration::{create, email, inviter, policy};
+}
+pub mod channel {
+    pub use crate::channels::{base, has, load, model_kind, valid_model};
+}
+pub mod payment {
+    pub use crate::payment::wire::{canonical, form, invalid, parse_json, send};
+    pub use crate::payment::{channels, decimal};
+}
+
+#[derive(Default)]
+pub struct Edition {
+    pub login: Option<&'static dyn Login>,
+    pub payments: &'static [&'static dyn Payment],
+    pub channels: Option<&'static dyn Channels>,
+    pub schema: &'static str,
+    pub schema_checks: &'static [&'static str],
+    pub extra_prices: &'static str,
+    pub site_defaults: bool,
+    pub legacy_prices: bool,
+    pub legacy_accounts: bool,
+}
+static EDITION: OnceLock<Edition> = OnceLock::new();
+
+pub(crate) fn install(edition: Edition) -> anyhow::Result<()> {
+    EDITION
+        .set(edition)
+        .map_err(|_| anyhow::anyhow!("distribution already initialized"))
+}
+pub(crate) fn current() -> &'static Edition {
+    EDITION.get_or_init(Edition::default)
+}
+
+pub trait Login: Sync {
+    fn start(&self) -> &'static str;
+    fn finish(&self) -> &'static str;
+    fn callback_path(&self) -> &'static str;
+    fn callback<'a>(&self, app: &'a App, call: &'a Call) -> BoxFuture<'a, Result<Response>>;
+    fn handle<'a>(
+        &self,
+        app: &'a App,
+        call: Arc<Call>,
+        user: Value,
+    ) -> BoxFuture<'a, Result<Response>>;
+    fn check_registration(&self) -> Result<()>;
+    fn method(&self) -> &'static str;
+    fn require_invite(&self) -> bool;
+    fn bonus(&self) -> f64;
+    fn profile(&self, db: &Connection, user_id: i64, out: &mut Value) -> Result<()>;
+    fn policy(&self, db: &Connection, out: &mut Value) -> Result<()>;
+    fn settings(&self, defaults: &mut Value);
+    fn admin(&self, out: &mut Value);
+    fn accepts(&self, key: &str, value: Option<&Value>) -> bool;
+}
+
+pub(crate) fn login_path(path: &str) -> bool {
+    current()
+        .login
+        .is_some_and(|l| path == l.start() || path == l.finish())
+}
+
+// Payment extensions supply provider-specific transport and verification.
+// Order ownership, frozen quotes and ledger writes stay in the core.
+pub trait Payment: Sync {
+    fn name(&self) -> &'static str;
+    fn label(&self) -> &'static str;
+    fn unit(&self) -> &'static str;
+    fn amount_key(&self) -> &'static str;
+    fn response_key(&self) -> &'static str;
+    fn settings(&self) -> &'static [&'static str];
+    fn defaults(&self, out: &mut Value);
+    fn config(&self, db: &Connection, app: Option<&App>, out: &mut Value) -> Result<()>;
+    fn set(&self, app: &App, db: &Connection, key: &str, value: &Value) -> Result<()>;
+    fn ready(&self, config: &Value) -> bool;
+    fn subscriptions(&self) -> bool;
+    fn merchant(&self, config: &Value) -> String;
+    fn quote(&self, config: &Value, amount: f64) -> Result<Value>;
+    fn freeze(&self, db: &Connection, number: &str, quote: &Value) -> Result<()>;
+    fn link(&self, config: &Value, order: &Value) -> Result<String>;
+    fn notification(&self, config: &Value, raw: &[u8]) -> Result<Option<Value>>;
+    fn query<'a>(
+        &self,
+        app: &'a App,
+        config: &'a Value,
+        number: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Value>>>;
+}
+pub(crate) fn payment(name: &str) -> Option<&'static dyn Payment> {
+    current()
+        .payments
+        .iter()
+        .copied()
+        .find(|p| p.name() == name)
+}
+
+pub trait Channels: Sync {
+    fn mount(&self, db: &Connection, out: &mut Vec<Value>) -> Result<()>;
+    fn registered(&self, name: &str) -> bool;
+    fn normalize<'a>(&self, name: &'a str) -> &'a str;
+    fn deployed(&self, db: &Connection) -> Result<Vec<Value>>;
+    fn model_kind<'a>(&self, channel: &'a Value, model: &str) -> &'a str;
+    fn supports(&self, channel: &Value, kind: &str, model: &str) -> bool;
+    fn accounts(&self, channel: &Value) -> Option<Vec<Value>>;
+    fn transport(&self, channel: &Value) -> Option<&'static str>;
+    fn needs_key(&self, channel: &Value) -> bool;
+    fn tools(&self, provider: &str) -> bool;
+    fn send<'a>(
+        &self,
+        app: &'a App,
+        route: &'a Route,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<reqwest::Response>>;
+    fn endpoint(&self, call: &mut Call) -> Option<&'static str>;
+    fn url(&self, kind: &str) -> Option<&'static str>;
+}

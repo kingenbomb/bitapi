@@ -4,6 +4,12 @@ use std::collections::BTreeMap;
 pub(crate) mod batch;
 pub(crate) mod legacy;
 pub(crate) mod native;
+
+fn native_parent(row: &Value, secret: &Value) -> bool {
+    secret["native"].is_string()
+        || edition::current().legacy_accounts
+            && (secret["access_token"].is_string() || !text(&row["token"]).is_empty())
+}
 mod transfer;
 
 const USAGE:&str="count(*) requests,coalesce(sum(output_tokens+coalesce(json_extract(CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END,'$.total_ctx'),input_tokens)),0) tokens,
@@ -78,7 +84,7 @@ fn options(c: &Connection) -> Result<Value> {
         channels.insert(
             name.to_owned(),
             json!({"name":name,"loaded":ch["disabled"]==false,"models":ch["models"],
-            "capabilities":[ch["kind"]],"can_proxy":int(&ch["shared_key"])==0,"pool_kinds":["key"]}),
+            "capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"can_proxy":int(&ch["shared_key"])==0,"pool_kinds":[if ch["stateless_keys"]==false{"account"}else{"key"}]}),
         );
     }
     channels
@@ -169,7 +175,7 @@ fn query(c: &Connection, cx: &Call, field: Option<i64>) -> Result<(String, Vec<V
         account_expires_at>0 AND account_expires_at<=?1 expired FROM accounts),
         list AS (SELECT *,CASE WHEN kind='apikey' THEN 'key' ELSE 'account' END pool_kind,
         status='active' AND paused=0 AND temp_until<=?1 AND upstream_until<=?1 AND (auto_pause_on_expired=0 OR NOT expired) AND
-        kind='apikey' AND (coalesce(proxy_id,0)=0 OR proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!='')) AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND coalesce(json_extract(meta,'$.shared_key'),0)=(SELECT shared_key FROM channels WHERE name=base.channel) AND channel IN (SELECT value FROM json_each(?2)) ready FROM base)
+        kind='apikey' AND (coalesce(proxy_id,0)=0 OR proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!='')) AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND coalesce(json_extract(meta,'$.shared_key'),0)=coalesce((SELECT shared_key FROM channels WHERE name=base.channel),0) AND channel IN (SELECT value FROM json_each(?2)) ready FROM base)
         SELECT * FROM list WHERE {w}");
     Ok((sql, p))
 }
@@ -311,10 +317,13 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
             json!(ch.is_some_and(|r| int(&r["shared_key"]) == 0) && row["kind"] == "apikey");
         item["capabilities"] = ch.map(|v| json!([v["kind"]])).unwrap_or(json!([]));
         item["models"] = ch.map(|v| v["models"].clone()).unwrap_or(json!([]));
-        if sec["native"].is_string() || meta["parent_account_id"].is_i64() {
+        let gpt = row["channel"] == "gpt" && native_parent(&row, &sec);
+        if gpt || meta["parent_account_id"].is_i64() {
             item["can_usage"] = json!(true);
-            item["can_privacy"] = json!(sec["native"].is_string());
-            if sec["refreshable"] == true {
+            item["can_privacy"] = json!(gpt);
+            if sec["refreshable"] == true
+                || edition::current().legacy_accounts && sec["refresh_token"].is_string()
+            {
                 item["capabilities"] = json!(["chat", "refresh_token"]);
             }
             item["parent_account_id"] = meta["parent_account_id"].clone();
@@ -384,11 +393,14 @@ fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
         let ch = required(b, "channel")?;
         let identity = required(b, "identity")?;
         if identity.len() > 300
-            || scalar(
-                c,
-                "SELECT count(*) FROM channels WHERE name=? AND type IN ('openai','video','image','speech') AND shared_key=0",
-                [ch],
-            )? == 0
+            || !channels::load(c)?
+                .iter()
+                .any(|v| v["name"] == ch && v["private"] == true && v["stateless_keys"] == true)
+                && scalar(
+                    c,
+                    "SELECT count(*) FROM channels WHERE name=? AND type IN ('openai','video','image','speech') AND shared_key=0",
+                    [ch],
+                )? == 0
         {
             return Err(Error::bad("无效的渠道或标识"));
         }
@@ -407,11 +419,12 @@ fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
     let mut sec = decode(&row["secret"], json!({}));
     let mut meta = decode(&row["meta"], json!({}));
     let native = row["channel"] == "gpt"
-        && (sec["native"].is_string() || meta["parent_account_id"].is_i64());
+        && (native_parent(&row, &sec) || meta["parent_account_id"].is_i64());
     if !sec.is_object()
         || !meta.is_object()
         || !meta["shared_by"].is_null()
-        || sec["refresh_token"].is_string()
+        || (sec["refresh_token"].is_string()
+            && (!edition::current().legacy_accounts || !native && b["credentials"].is_object()))
     {
         return Err(Error::conflict("仅支持普通 API Key 账号"));
     }
@@ -566,11 +579,12 @@ fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
     )
 }
 pub fn test_channel(c: &Connection, aid: i64) -> Result<Value> {
-    let ch = one(
-        c,
-        "SELECT ch.name,ch.type,ch.shared_key,ch.models,a.meta FROM channels ch JOIN accounts a ON a.channel=ch.name WHERE a.id=?",
-        [aid],
-    )?;
+    let acct = one(c, "SELECT channel,meta FROM accounts WHERE id=?", [aid])?;
+    let mut ch = channels::load(c)?
+        .into_iter()
+        .find(|v| v["name"] == acct["channel"])
+        .ok_or_else(Error::missing)?;
+    ch["meta"] = acct["meta"].clone();
     if ch.is_null() {
         return Err(Error::missing());
     }
@@ -580,12 +594,16 @@ pub fn test_channel(c: &Connection, aid: i64) -> Result<Value> {
     {
         return Err(Error::bad("只能测试站点管理的兼容对话账号"));
     }
-    let models = if ch["type"] == "gpt" {
+    let mut models = if ch["type"] == "gpt" {
         json!(native::visible(&decode(&ch["meta"], json!({}))))
     } else {
         decode(&ch["models"], json!([]))
     };
-    Ok(json!({"name":ch["name"],"models":models,"type":ch["type"]}))
+    if let Some(names) = models.as_array_mut() {
+        names.retain(|m| channels::chat_model(&ch, text(m)));
+    }
+    ch["models"] = models;
+    Ok(ch)
 }
 pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {
     let id = || {

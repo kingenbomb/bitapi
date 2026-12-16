@@ -87,7 +87,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
     let mut total = count(from, condition)?;
     let legacy = total == 0 && view == "holds" && !query.is_empty();
     if legacy {
-        from = "usage_logs WHERE user_id=?1 AND (CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)=?2";
+        from = usage_id_sql!("usage_logs WHERE user_id=?1 AND (", ")=?2");
         cols = "id,id usage_id,model,input_tokens,output_tokens,created_at,cost original,actual_cost rated,token_source,billing_mode mode,?2 request_id,'legacy' state";
         condition = "";
         extra = "";

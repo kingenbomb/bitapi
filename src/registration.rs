@@ -5,8 +5,11 @@ use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 pub fn policy(c: &Connection) -> Result<Value> {
-    let mut v = json!({"closed":setting(c,"registration_closed",json!(false))?,"require_invite":setting(c,"require_invite",json!(true))?,
+    let mut v = json!({"closed":setting(c,"registration_closed",json!(false))?,"require_invite":setting(c,"require_invite",json!(edition::current().login.is_none_or(|l|l.require_invite())))?,
         "email_domains":setting(c,"email_domains",json!(["qq.com","gmail.com"]))?});
+    if let Some(login) = edition::current().login {
+        login.policy(c, &mut v)?;
+    }
     if verification::policy(c)?["sms_enabled"] == true {
         v["sms_required"] = json!(true);
     }
@@ -101,7 +104,7 @@ fn send(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     )?;
     Ok(json!({"ok":true,"sent":true,"expires_in":ttl,"retry_after":cooldown}))
 }
-fn inviter(c: &Connection, code: &str) -> Result<Option<i64>> {
+pub fn inviter(c: &Connection, code: &str) -> Result<Option<i64>> {
     if code.is_empty() {
         return Ok(None);
     }
@@ -174,56 +177,15 @@ fn register(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
         if !terms.is_null() && terms["id"] != b["terms_id"] {
             return Err(Error::conflict("请先同意当前版本的注册协议"));
         }
-        let group_name = setting(tx, "default_group", json!(app.cfg.group))?;
-        let mut group = one(
+        let user = create(
+            app,
             tx,
-            "SELECT id,concurrency_limit,daily_limit,weekly_limit,monthly_limit,limit_unit FROM groups WHERE name=? AND status='active'",
-            [text(&group_name)],
+            &mail,
+            &hashed,
+            owner,
+            claim.then_some(invite.as_str()),
+            &terms,
         )?;
-        if group.is_null() {
-            return Err(Error::conflict("默认分组不可用"));
-        }
-        let gid = int(&group["id"]);
-        group.as_object_mut().unwrap().remove("id");
-        let aff = auth::random_hex::<4>().to_uppercase();
-        tx.execute("INSERT INTO users(email,password_hash,role,group_id,inviter_id,aff_code,created_at,email_verified_at) VALUES(?,?,'user',?,?,?,?,?)",
-            params![mail,hashed,gid,owner,aff,at,at])?;
-        let uid = tx.last_insert_rowid();
-        if claim&&tx.execute("UPDATE redeem_codes SET status='used',used_by=?1,used_at=?2 WHERE code=?3 AND type='invitation' AND status='unused' AND (expires_at=0 OR expires_at>=?2)",
-            params![uid,at,invite])?!=1{return Err(Error::bad("注册邀请码无效"))}
-        let concurrent = int(&setting(tx, "signup_concurrency", json!(0))?);
-        let rpm = int(&setting(tx, "signup_rpm", json!(0))?);
-        if concurrent > 0 || rpm > 0 {
-            tx.execute(
-                "INSERT INTO signup_limits VALUES(?,?,?)",
-                params![uid, concurrent, rpm],
-            )?;
-        }
-        if !terms.is_null() {
-            tx.execute(
-                "INSERT INTO terms_consent VALUES(?,?,?,'email',?)",
-                params![uid, int(&terms["id"]), at, gid],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO signup_defaults VALUES(?,?,'email',?,?)",
-            params![uid, gid, at, group.to_string()],
-        )?;
-        let bonus = num(&setting(tx, "signup_bonus", json!(0))?);
-        if bonus > 0. {
-            wallet::credit(
-                tx,
-                uid,
-                bonus,
-                "signup",
-                &format!("signup:{uid}"),
-                json!({"source":"register"}),
-            )?;
-        }
-        if let Some(source) = owner {
-            rewards::bind_invite(tx, source, uid)?;
-        }
-        let user = one(tx, "SELECT * FROM users WHERE id=?", [uid])?;
         limit(app, cx, "signup", &mail, 5, 5)?;
         Ok(user)
     })?;
@@ -411,4 +373,78 @@ pub fn verify_binding(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         return Err(Error::bad("验证码不正确"));
     }
     Ok(json!({"ok":true}))
+}
+
+pub fn create(
+    app: &App,
+    tx: &Connection,
+    mail: &str,
+    hashed: &str,
+    owner: Option<i64>,
+    claim: Option<&str>,
+    terms: &Value,
+) -> Result<Value> {
+    let at = now();
+    let method = if hashed == "oauth-only" {
+        edition::current()
+            .login
+            .ok_or_else(Error::missing)?
+            .method()
+    } else {
+        "email"
+    };
+    let group_name = setting(tx, "default_group", json!(app.cfg.group))?;
+    let mut group = one(
+        tx,
+        "SELECT id,concurrency_limit,daily_limit,weekly_limit,monthly_limit,limit_unit FROM groups WHERE name=? AND status='active'",
+        [text(&group_name)],
+    )?;
+    if group.is_null() {
+        return Err(Error::conflict("默认分组不可用"));
+    }
+    let gid = int(&group["id"]);
+    group.as_object_mut().unwrap().remove("id");
+    let aff = auth::random_hex::<4>().to_uppercase();
+    tx.execute("INSERT INTO users(email,password_hash,role,group_id,inviter_id,aff_code,created_at,email_verified_at) VALUES(?,?,'user',?,?,?,?,?)",
+            params![mail,hashed,gid,owner,aff,at,at])?;
+    let uid = tx.last_insert_rowid();
+    if let Some(invite)=claim&&tx.execute("UPDATE redeem_codes SET status='used',used_by=?1,used_at=?2 WHERE code=?3 AND type='invitation' AND status='unused' AND (expires_at=0 OR expires_at>=?2)",
+            params![uid,at,invite])?!=1{return Err(Error::bad("注册邀请码无效"))}
+    let concurrent = int(&setting(tx, "signup_concurrency", json!(0))?);
+    let rpm = int(&setting(tx, "signup_rpm", json!(0))?);
+    if concurrent > 0 || rpm > 0 {
+        tx.execute(
+            "INSERT INTO signup_limits VALUES(?,?,?)",
+            params![uid, concurrent, rpm],
+        )?;
+    }
+    if !terms.is_null() {
+        tx.execute(
+            "INSERT INTO terms_consent VALUES(?,?,?,'email',?)",
+            params![uid, int(&terms["id"]), at, gid],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO signup_defaults VALUES(?,?,?,?,?)",
+        params![uid, gid, method, at, group.to_string()],
+    )?;
+    let bonus = num(&setting(
+        tx,
+        "signup_bonus",
+        json!(edition::current().login.map_or(0., |l| l.bonus())),
+    )?);
+    if bonus > 0. {
+        wallet::credit(
+            tx,
+            uid,
+            bonus,
+            "signup",
+            &format!("signup:{uid}"),
+            json!({"source":if method=="email"{"register"}else{method}}),
+        )?;
+    }
+    if let Some(source) = owner {
+        rewards::bind_invite(tx, source, uid)?;
+    }
+    one(tx, "SELECT * FROM users WHERE id=?", [uid])
 }

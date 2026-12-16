@@ -564,8 +564,8 @@ fn emit(c: &Connection, access: &Access, r: &Value, m: Message<'_>) -> Result<i6
     Ok(eid)
 }
 fn request_evidence(c: &Connection, uid: i64, rid: &str, full: bool) -> Result<Value> {
-    let mut list=rows(c,"SELECT id,model,input_tokens,output_tokens,created_at,actual_cost,cost,pricing_snapshot,token_source FROM usage_logs
-        WHERE user_id=? AND (CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)=? LIMIT 2",params![uid,rid])?;
+    let mut list=rows(c,usage_id_sql!("SELECT id,model,input_tokens,output_tokens,created_at,actual_cost,cost,pricing_snapshot,token_source FROM usage_logs
+        WHERE user_id=? AND (", ")=? LIMIT 2"),params![uid,rid])?;
     if list.len() != 1 {
         return Err(Error::conflict("未找到唯一的本人调用记录，请核对请求编号"));
     }

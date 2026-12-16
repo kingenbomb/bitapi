@@ -226,6 +226,9 @@ pub(crate) fn authorize(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
             return Ok(json!({"id":0,"role":"admin","service":true}));
         }
     }
+    if crate::edition::login_path(&cx.path) && payload.is_none() {
+        return Ok(Value::Null);
+    }
     if matches!(
         cx.path.as_str(),
         "/api/status"
@@ -400,6 +403,17 @@ fn login(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
             hits.remove(i);
         }
     }
+    complete(app, c, cx, &user, step, second)
+}
+pub fn complete(
+    app: &App,
+    c: &Connection,
+    cx: &Call,
+    user: &Value,
+    step: Option<i64>,
+    second: bool,
+) -> Result<Value> {
+    let at = now();
     if !text(&user["totp_secret"]).is_empty() && !second {
         let ticket = encode(
             app,
@@ -407,7 +421,7 @@ fn login(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
         );
         return Ok(json!({"ok":false,"needs_totp":true,"ticket":ticket}));
     }
-    let session = issue(app, c, cx, &user, step)?;
+    let session = issue(app, c, cx, user, step)?;
     let uid = int(&user["id"]);
     let db = app.db.clone();
     tokio::spawn(async move {
@@ -601,12 +615,14 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         _ => Err(Error::missing()),
     }
 }
-pub(crate) fn response(app: &App, cx: &Call, mut out: Value) -> Result<Response> {
+pub fn response(app: &App, cx: &Call, mut out: Value) -> Result<Response> {
     let cookie = cx.header("x-bitapi-session") == "cookie"
-        && matches!(
+        && (matches!(
             cx.path.as_str(),
             "/api/login" | "/api/login/totp" | "/api/register"
-        );
+        ) || crate::edition::current()
+            .login
+            .is_some_and(|login| cx.path == login.finish()));
     let token = if cookie {
         out.as_object_mut().and_then(|x| x.remove("token"))
     } else {

@@ -15,7 +15,10 @@ const TABLES: &[(&str, &str)] = &[
     ),
     (
         "usage",
-        "SELECT id,model,input_tokens,output_tokens,cost,actual_cost,token_source,billing_mode,created_at,CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END request_id FROM usage_logs WHERE user_id=?",
+        usage_id_sql!(
+            "SELECT id,model,input_tokens,output_tokens,cost,actual_cost,token_source,billing_mode,created_at,",
+            " request_id FROM usage_logs WHERE user_id=?"
+        ),
     ),
     (
         "ledger",

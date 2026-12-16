@@ -1,4 +1,14 @@
 #![recursion_limit = "256"]
+// Older installations keep a separate indexed ID. Do not rewrite settled snapshots.
+macro_rules! usage_id_sql {
+    ($before:literal, $after:literal) => {
+        if cfg!(feature="indexed-usage") {
+            concat!($before, "coalesce(nullif(request_id,''),CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)", $after)
+        } else {
+            concat!($before, "CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END", $after)
+        }
+    }
+}
 mod admin;
 mod alerts;
 mod anthropic;
@@ -10,6 +20,9 @@ mod cases;
 mod catalog;
 mod channels;
 mod checkout;
+pub mod edition;
+mod server;
+pub use server::serve;
 pub mod db;
 mod funds;
 mod gateway;
@@ -26,6 +39,7 @@ mod portal;
 mod pricing;
 mod principal;
 mod privacy;
+
 mod protocol;
 mod proxies;
 mod referrals;
@@ -95,7 +109,7 @@ pub fn opt(name: &str, default: &str) -> String {
 pub struct Error(pub StatusCode, pub String, Option<Box<Value>>);
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
-    fn new(status: StatusCode, message: String) -> Self {
+    pub fn new(status: StatusCode, message: String) -> Self {
         Self(status, message, None)
     }
     fn payment(code: &str, message: String, mut details: Value) -> Self {
@@ -221,6 +235,12 @@ pub struct App {
     guard: Arc<guard::Runtime>,
 }
 impl App {
+    pub fn http(&self) -> &reqwest::Client {
+        &self.client
+    }
+    pub fn secure_cookies(&self) -> bool {
+        self.cfg.secure
+    }
     pub async fn audit_worker(self) {
         guard::serve(self).await
     }
@@ -258,11 +278,21 @@ impl App {
         }).await
     }
     pub fn open(mut cfg: Config) -> anyhow::Result<Self> {
+        let reuse = opt("REQUIRE_EXISTING_DB", "") == "1";
+        if reuse {
+            anyhow::ensure!(
+                cfg.path.is_absolute()
+                    && cfg.path.is_file()
+                    && std::fs::metadata(&cfg.path)?.len() > 0,
+                "缺少指定的既有数据库"
+            );
+        }
         if let Some(p) = cfg.path.parent() {
             std::fs::create_dir_all(p)?;
         }
         let db = db::Db::open(&cfg.path, &cfg.group)?;
         let fresh = db.startup(auth::pending)?;
+        anyhow::ensure!(!reuse || !fresh, "既有站点没有初始化数据，拒绝创建新账号");
         auth::secrets(&mut cfg, fresh)?;
         let code = if fresh && cfg.auto_setup {
             let admin = db.startup(|c| auth::setup(c, &cfg.email, &cfg.password))?;
@@ -324,13 +354,13 @@ fn http_client() -> reqwest::ClientBuilder {
         .pool_idle_timeout(Duration::from_secs(75))
 }
 #[derive(Clone)]
-struct Call {
-    method: String,
-    path: String,
+pub struct Call {
+    pub method: String,
+    pub path: String,
     q: HashMap<String, String>,
     headers: HeaderMap,
-    ip: IpAddr,
-    body: Value,
+    pub ip: IpAddr,
+    pub body: Value,
     models: Vec<String>,
     session_uid: Option<i64>,
     audio: Option<audio::Upload>,
@@ -343,7 +373,7 @@ impl Call {
             .and_then(|x| x.to_str().ok())
             .unwrap_or("")
     }
-    fn query(&self, key: &str) -> &str {
+    pub fn query(&self, key: &str) -> &str {
         self.q.get(key).map(String::as_str).unwrap_or("")
     }
     fn n(&self, key: &str, default: i64) -> i64 {
@@ -361,7 +391,7 @@ impl Call {
             .unwrap_or("")
             .trim()
     }
-    fn cookie(&self, k: &str) -> &str {
+    pub fn cookie(&self, k: &str) -> &str {
         self.header("cookie")
             .split(';')
             .filter_map(|kv| kv.trim().split_once('='))
@@ -477,6 +507,13 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
     let raw = to_bytes(body, app.max_request_bytes)
         .await
         .map_err(|_| Error::new(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大".into()))?;
+    if let Some(login) = edition::current().login
+        && call.method == "GET"
+        && call.path == login.callback_path()
+        && !app.pending()
+    {
+        return login.callback(&app, &call).await;
+    }
     if call.path == "/mcp" || call.path.starts_with("/mcp/") || call.path == "/admin/mcp/keys" {
         return mcp::handle(&app, call, raw).await;
     }
@@ -556,7 +593,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                 (header::CONTENT_TYPE, "application/json"),
                 (header::CACHE_CONTROL, "private, no-store"),
             ],
-            include_str!("../data/pricing_seed.json"),
+            pricing::seed_json(),
         )
             .into_response());
     }
@@ -583,8 +620,22 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             .run(move |c| cases::invoice::download(c, &cx, int(&user["id"]), id))
             .await;
     }
+    if let Some(login) = edition::current().login
+        && matches!(
+            cx.path.as_str(),
+            "/api/register" | "/api/register/code" | "/api/register/sms-code"
+        )
+    {
+        login.check_registration()?;
+    }
     if let Some(answer) = verification::check(&app, &cx).await? {
         return Ok(answer);
+    }
+    if cx.method == "POST"
+        && let Some(login) = edition::current().login
+        && edition::login_path(&cx.path)
+    {
+        return login.handle(&app, cx, user).await;
     }
     if cx.method == "GET"
         && matches!(

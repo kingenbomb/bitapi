@@ -34,8 +34,8 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
         for name in keys::list_values(&ch["models"])? {
             let online = ch["disabled"] == false;
             let active = online && !channels::has(&ch["paused_models"], &name);
-            routes.entry(name).or_default().push(json!({"name":ch["name"],"online":online,"active":active,
-                "shared_key":int(&ch["shared_key"])!=0,"priority":ch["priority"],"weight":ch["weight"],"chat":ch["kind"]=="chat","kind":ch["kind"]}));
+            routes.entry(name.clone()).or_default().push(json!({"name":ch["name"],"online":online,"active":active,
+                "shared_key":int(&ch["shared_key"])!=0,"priority":ch["priority"],"weight":ch["weight"],"chat":channels::chat_model(&ch,&name),"kind":channels::model_kind(&ch,&name)}));
         }
     }
     let mut models = Vec::new();

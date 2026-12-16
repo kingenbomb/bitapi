@@ -70,8 +70,8 @@ fn proxy(c: &Connection, id: Option<i64>) -> Result<String> {
 fn account(c: &Connection, id: i64) -> Result<Value> {
     let r = one(
         c,
-        "SELECT a.id,a.identity,a.secret,a.token_exp,a.proxy_id,a.meta FROM accounts a JOIN channels ch ON a.channel=ch.name WHERE a.id=? AND a.channel='gpt' AND ch.type='gpt'",
-        [id],
+        "SELECT a.id,a.identity,a.secret,a.token,a.token_exp,a.proxy_id,a.meta FROM accounts a WHERE a.id=? AND a.channel='gpt' AND coalesce((SELECT type='gpt' FROM channels WHERE name='gpt'),?2)",
+        params![id, edition::current().legacy_accounts],
     )?;
     if r.is_null() {
         return Err(Error::missing());
@@ -80,6 +80,23 @@ fn account(c: &Connection, id: i64) -> Result<Value> {
 }
 fn unpack(app: &App, row: &Value) -> Result<Value> {
     let secret = decode(&row["secret"], json!({}));
+    if edition::current().legacy_accounts && secret["native"].is_null() {
+        let mut v = secret;
+        let access = first(&[&row["token"], &v["access_token"]]);
+        if access.is_empty() && text(&v["refresh_token"]).is_empty() {
+            return Err(Error::conflict("请重新授权此账号"));
+        }
+        v["expires_at"] = if access.is_empty() {
+            json!(1)
+        } else {
+            row["token_exp"].clone()
+        };
+        v["access_token"] = json!(access);
+        if v["account_id"].is_null() {
+            v["account_id"] = v["chatgpt_account_id"].clone()
+        }
+        return Ok(v);
+    }
     let raw = verification::cipher(app, &format!("gpt:{}", text(&row["identity"])))
         .decrypt(text(&secret["native"]))
         .map_err(|_| Error::conflict("请重新授权此账号"))?;
@@ -715,8 +732,8 @@ pub(super) fn rebuild(c: &Connection) -> Result<()> {
     let mut all = std::collections::BTreeSet::new();
     for row in rows(
         c,
-        "SELECT meta FROM accounts WHERE channel='gpt' AND (json_extract(secret,'$.native') IS NOT NULL OR json_extract(meta,'$.parent_account_id') IS NOT NULL)",
-        [],
+        "SELECT meta FROM accounts WHERE channel='gpt' AND ((? AND (token IS NOT NULL OR json_extract(secret,'$.access_token') IS NOT NULL)) OR json_extract(secret,'$.native') IS NOT NULL OR json_extract(meta,'$.parent_account_id') IS NOT NULL)",
+        [edition::current().legacy_accounts],
     )? {
         all.extend(visible(&decode(&row["meta"], json!({}))));
     }
@@ -742,7 +759,7 @@ pub(super) fn catalog(c: &Connection, id: i64) -> Result<Value> {
 
 pub(super) fn shadow(app: &App, c: &Connection, id: i64, cx: &Call) -> Result<Value> {
     let parent = account(c, id)?;
-    if !decode(&parent["secret"], json!({}))["native"].is_string() {
+    if unpack(app, &parent).is_err() {
         return Err(Error::bad("请选择原生主账号"));
     }
     if scalar(
