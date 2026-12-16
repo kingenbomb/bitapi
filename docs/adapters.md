@@ -4,7 +4,7 @@
 
 - **Anthropic Messages 反代**。在[插件商城](plugins.md)安装并启用，选择「新建反代渠道」，拉取或填写型号，导入 Key 并测试。新渠道先下线保存，配好价格后手动上线。停用插件时保留每个渠道各自的上线设置。
 
-- **OpenAI 兼容的上游（八成情况）**：不写代码。管理台「渠道」页点「新建 OpenAI 兼容渠道」，填 base_url、模型清单、模型映射（可选）、额外请求头（可选），存库即注册；再「导入 key」「测试」，最后去「模型定价」配价。见下一节。
+- **OpenAI 兼容的上游**。在「渠道与资源 → 新建兼容渠道」输入地址和 API Key，点「获取模型」，勾选后即可创建并导入 Key。再测试渠道、核对分组和模型定价。
 - **别的形状（逆向、非 OpenAI 协议、图片视频）**：写一个 adapter 文件、`register_adapter()`、在 `server.py` 里 import 一行。**不需要改核心代码**。
 
 ## 账号管理
@@ -42,6 +42,12 @@ OpenAI 兼容 Key 池也支持在同一渠道上混合发布对话模型及 `gpt
 - GPT 空号池下，控制台保留预置型号供配置。客户端 `/v1/models` 的 GPT 清单只返回账号发现的型号。服务状态页的固定健康探针独立于可售清单，遵守上架和分组限制。
 
 ## 数据渠道（管理台建的 OpenAI 兼容上游）
+
+渠道名按上游域名生成。只填域名时自动补全 HTTPS，粘贴完整的对话或模型列表地址时会移除接口后缀。支持搜索、全选搜索结果和手动输入。路径、映射、额外请求头和并发限制在「高级设置」中。
+
+- 管理员调用 `POST /api/admin/channels/discover`，传入 `base_url` 和可选的 `api_key`、`headers`。服务端只向公网 HTTPS 上游读取 `/models`，不跟随跳转。新建时用 `try_v1=true` 可让纯域名先试 `/v1/models`，遇到 404 或 405 再试 `/models`。响应为 `base_url` 和去重后的 `models`。获取列表不会导入凭据或发起推理。
+- 编辑时可以只传 `channel`，使用已保存的地址、请求头和号池中可直连的 Key。共享 Key、代理账号和反代插件不走这条路径。另填临时 Key 只用于本次获取。上游没有列表接口时可直接输入模型 ID。
+- `POST /api/admin/channels` 可携带单个 `api_key`，普通兼容渠道与首个账号在同一事务中创建。留空后仍可批量导入。反代插件继续单独确认导入，默认下线。用 `python -m pytest tests/test_channel_setup.py` 验证发现、权限和回滚。
 
 实现是 `adapters/openai_compat.py` 的 `OpenAICompatAdapter`，`core/channels.py` 把 `channels` 表里每一行实例化并注册；代码渠道也只是它的子类（填了上游地址与默认模型）。向量渠道不声明 `CAP_CHAT`，只走 `/v1/embeddings`，模型名用上游短名。渠道形状：
 

@@ -2982,6 +2982,124 @@
   const blankChannel = () => ({ type: "openai", video_specs:"", name: "", base_url: "", chat_path: "/chat/completions",
     models: "", model_map: "", headers: "", timeout: 0, key_concurrency: 0, notes: "" });
 
+  const channelBase = (value) => {
+    let base = value.trim().replace(/\/+$/, "");
+    if (/^[\w.-]+\.[\w-]+(?::\d+)?(?:\/|$)/.test(base)) base = "https://" + base;
+    return base.replace(/\/(?:models|chat\/completions|images\/generations|videos\/generations|audio\/speech)$/, "");
+  };
+  const channelUrl = value => {
+    try { return new URL(value); } catch { return null; }
+  };
+  function suggestChannelName(base, reserved, models) {
+    const host = channelUrl(base)?.hostname;
+    if (!host) return "";
+    const label = host.replace(/^(?:api|www|gateway)\./, "").split(".")[0].replace(/[^a-z0-9_-]/g, "");
+    const stem = /^[a-z0-9][a-z0-9_-]+$/.test(label) ? label.slice(0,32) : "upstream";
+    let name = stem;
+    for (let n = 2; reserved.has(name) || models.has(name); n++) {
+      const suffix = "-" + n;
+      name = stem.slice(0, 32 - suffix.length) + suffix;
+    }
+    return name;
+  }
+
+  function useChannelModels(form, editing, isNew, provider, rows) {
+    const discoveryKey = ref(""), discovering = ref(false), discoveryError = ref("");
+    const fetched = ref(null), modelSearch = ref(""), manual = ref(false), limit = ref(80);
+    const selected = computed(() => new Set(form.models.split(/[\n,，]/).map(x=>x.trim()).filter(Boolean)));
+    const available = computed(() => [...new Set([...(fetched.value ?? provider.value?.models ?? []),
+      ...(editing.value?.models || []), ...selected.value])]);
+    const matches = computed(() => {
+      const query = modelSearch.value.trim().toLowerCase();
+      return available.value.filter(m => m.toLowerCase().includes(query));
+    });
+    const allChecked = computed(() => matches.value.length > 0 && matches.value.every(m => selected.value.has(m)));
+    // Only discard choices made from the previous source. Keep saved, bound and manually entered IDs.
+    const pendingChoices = new Set();
+    const choose = (models, checked) => {
+      const next = new Set(selected.value);
+      for (const model of models) {
+        if (checked && !next.has(model)) pendingChoices.add(model);
+        if (checked) next.add(model);
+        else next.delete(model);
+      }
+      form.models = [...next].join("\n");
+    };
+    const enterModels = value => {
+      pendingChoices.clear();
+      form.models = value;
+    };
+    const reserved = computed(() => new Set(rows.value.flatMap(r => [r.name,...r.models])));
+    const suggested = computed(() => isNew.value ? suggestChannelName(form.base_url, reserved.value, selected.value) : "");
+    watch(suggested, (value, old) => {
+      if (isNew.value && (!form.name || form.name === old)) form.name = value;
+    });
+    const normalizeBase = () => {
+      if (isNew.value && !provider.value) form.base_url = channelBase(form.base_url);
+    };
+    const fromPool = computed(() => !isNew.value && !provider.value && !editing.value?.shared_key &&
+      !!editing.value?.pool?.active && form.base_url.trim() === editing.value.config?.base_url &&
+      form.headers === kvText(editing.value.config?.headers) && !discoveryKey.value.trim());
+
+    let seq = 0;
+    const invalidate = (resetChoices = true) => {
+      seq++;
+      if (resetChoices && pendingChoices.size) {
+        choose(pendingChoices, false);
+        pendingChoices.clear();
+      }
+      discovering.value = false;
+      discoveryError.value = modelSearch.value = "";
+      fetched.value = null;
+      limit.value = 80;
+    };
+    watch(editing, () => {
+      pendingChoices.clear();
+      discoveryKey.value = "";
+      manual.value = false;
+      invalidate();
+    }, { flush:"sync" });
+    watch(() => form.base_url, (to, from) => {
+      const origin = channelUrl(from)?.origin;
+      if (origin && origin !== channelUrl(to)?.origin) discoveryKey.value = "";
+    }, { flush:"sync" });
+    watch(() => form.type, () => { discoveryKey.value = ""; }, {flush:"sync"});
+    watch([() => form.type, () => form.base_url, discoveryKey], () => invalidate(), {flush:"sync"});
+    watch(() => form.headers, () => invalidate(false), {flush:"sync"});
+    watch(modelSearch, () => { limit.value = 80; });
+    const discover = async () => {
+      if (discovering.value || !form.base_url.trim()) return;
+      normalizeBase();
+      const token = ++seq;
+      const key = discoveryKey.value.trim();
+      const plugin = provider.value;
+      const path = plugin ? "/admin/plugins/providers/" + encodeURIComponent(plugin.id) + "/models" : "/admin/channels/discover";
+      const body = fromPool.value ? {channel:editing.value.name} : {base_url:form.base_url.trim(), api_key:key};
+      if (!plugin && !fromPool.value) Object.assign(body, {headers:form.headers, try_v1:isNew.value});
+      discovering.value = true;
+      discoveryError.value = "";
+      try {
+        const result = await api("POST", path, body, {timeout:30000});
+        if (token !== seq) return;
+        if (isNew.value && !plugin) form.base_url = result.base_url;
+        modelSearch.value = "";
+        if (result.models.length) {
+          fetched.value = result.models;
+          manual.value = false;
+        } else {
+          fetched.value = null;
+          discoveryError.value = "没有可用模型，可手动输入。";
+        }
+      } catch (e) {
+        if (token === seq) discoveryError.value = e.message.includes("超时") ? "获取模型超时，请重试或手动输入" : e.message;
+      } finally {
+        if (token === seq) discovering.value = false;
+      }
+    };
+    return { discoveryKey, discovering, discoveryError, fromPool, normalizeBase, discover,
+      matches, selected, available, allChecked, modelSearch, manual, choose, enterModels, limit, suggested };
+  }
+
   const Channels = {
     components: { Load, AdminIntro },
     setup() {
@@ -3021,15 +3139,9 @@
       const isNew = ref(true);
       const form = reactive(blankChannel());
       const provider = computed(()=>providerFor(form.type));
-      const discoveryKey = ref(""), discovering = ref(false), discovered = ref([]), picked = ref([]);
-      const discoveryError = ref(""), testStream = ref(false), singleKey = ref(false);
-      let discoverySeq = 0;
-      const presetModels = () => (provider.value?.models||[]).map(value=>({value,label:value}));
-      const forgetDiscovery = () => {
-        discoverySeq++;
-        discoveryKey.value=""; discovering.value=false; discovered.value=presetModels(); picked.value=[]; discoveryError.value="";
-      };
-      watch(()=>[form.type, form.base_url, editing.value],forgetDiscovery,{flush:"sync"});
+      const picker = useChannelModels(form, editing, isNew, provider, rows);
+      const {discoveryKey, discovering, selected} = picker;
+      const testStream = ref(false), singleKey = ref(false);
       const selectType = type => {
         const previous = provider.value;
         form.type=type;
@@ -3040,24 +3152,6 @@
           form.headers="";
           form.key_concurrency=plugin?.concurrency || 0;
         }
-      };
-      const discover = async () => {
-        if (!discoveryKey.value.trim() || !form.base_url.trim() || discovering.value) return;
-        const seq = ++discoverySeq;
-        discovering.value=true; discovered.value=presetModels(); picked.value=[]; discoveryError.value="";
-        try {
-          const result=await api("POST","/admin/plugins/providers/"+encodeURIComponent(provider.value.id)+"/models",
-            {base_url:form.base_url.trim(),api_key:discoveryKey.value.trim()});
-          if (seq!==discoverySeq) return;
-          if (result.models.length) discovered.value=result.models.map(value=>({value,label:value}));
-          else discoveryError.value="上游未返回可用型号，可手动填写模型清单。";
-        } catch(e) { if (seq===discoverySeq) discoveryError.value=e.message; }
-        finally { if (seq===discoverySeq) discovering.value=false; }
-      };
-      const addModels = ()=>{
-        const before = form.models.split(/[\n,]/).map(v=>v.trim()).filter(Boolean);
-        form.models=[...new Set([...before,...picked.value])].join("\n");
-        picked.value=[];
       };
       const saving = ref(false);
       const busyCh = ref("");
@@ -3107,39 +3201,37 @@
         editing.value = r;
       };
       const delta = computed(() => {
-        const names = [...new Set(form.models.split(/[\n,]/).map(x=>x.trim()).filter(Boolean))];
-        const before = editing.value?.models || [];
-        const removed = before.filter(m=>!names.includes(m));
-        const added = names.filter(m=>!before.includes(m));
+        if (isNew.value) return "";
+        const names = [...selected.value];
+        const before = new Set(editing.value?.models || []);
+        const removed = [...before].filter(m=>!selected.value.has(m));
+        const added = names.filter(m=>!before.has(m));
         return [added.length ? "新增 " + added.join("、") : "",
           removed.length ? "移除 " + removed.join("、") + "。" + channelImpact(editing.value, removed) : ""].filter(Boolean).join("。");
       });
       const save = () => {
         if (saving.value || discovering.value) return;
+        picker.normalizeBase();
         const pluginCreate = isNew.value && provider.value;
-        const pendingKey = pluginCreate ? discoveryKey.value.trim() : "";
+        const pendingKey = isNew.value ? discoveryKey.value.trim() : "";
         const body = { type: form.type, base_url: form.base_url.trim(), chat_path: form.chat_path.trim(),
-          models: form.models, model_map: form.model_map, headers: form.headers,
+          models: [...selected.value], model_map: form.model_map, headers: form.headers,
           timeout: Number(form.timeout) || 0,
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
         if (form.type === "video") body.video_specs = form.video_specs.split(/[，,\s]+/).filter(Boolean);
-        if (isNew.value) body.name = form.name.trim();
+        if (isNew.value) body.name = form.name.trim() || picker.suggested.value;
+        if (pendingKey && !pluginCreate) body.api_key = pendingKey;
         saving.value = true;
         (isNew.value ? api("POST", "/admin/channels", body)
           : api("PATCH", "/admin/channels/" + form.name, body))
           .then((result) => {
-            msg.success(pluginCreate ? "渠道已保存为下线状态，导入 Key 后可测试" : isNew.value ? "渠道已创建，接着导入 Key" : "渠道已更新，已生效");
-            if (bind.value) {
-              filter.value = form.name;
-              scope.value = null;
-              bind.value = "";
-            }
+            msg.success(pluginCreate ? "渠道已下线保存，请确认导入 Key" : !isNew.value ? "渠道已更新" :
+              pendingKey ? "渠道已创建，已导入 1 把 Key" : "渠道已创建，可继续导入 Key");
+            if (isNew.value || bind.value) reset();
+            if (bind.value || pluginCreate) filter.value = result.name || form.name;
+            bind.value = "";
             editing.value = null;
-            if (pluginCreate) {
-              reset();
-              filter.value=result.name;
-              openKeys({name:result.name},pendingKey);
-            }
+            if (pluginCreate) openKeys({name:result.name},pendingKey);
             return s.reload();
           })
           .catch((e) => msg.error(e.message))
@@ -3347,7 +3439,7 @@
         ...tableView("channels",cols,["name","act","disabled"]),source,kind,sources,kinds,typeLabels,reset,layout,adminLink,
         canTest,openTest,actions,runAction,setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,
         keyDlg, keyText, importing, doImport, testDlg, testModel, testing, testResult,
-        provider,providerFor,typeOptions,selectType,discover,discovering,discoveryError,discoveryKey,discovered,picked,addModels,
+        provider,providerFor,typeOptions,selectType,...picker,
         singleKey,closeKeys,testStream,
         doTest, nf, MONO,
         gptDlg, gptText, gptForce, gptBusy, gptResult, gptFiles, gptFileInput, gptError,
@@ -3358,7 +3450,7 @@
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<AdminIntro title="渠道与资源" note="查看上游模型、路由顺序与账号库存。先配置渠道，再导入密钥、测试请求并设置模型价格。">
+<AdminIntro title="渠道与资源" note="管理上游渠道、模型路由与账号库存。">
   <n-button tag="a" href="#/admin?tab=models" secondary>模型管理</n-button>
   <n-button v-if="rows.some(r=>r.name==='gpt')" secondary @click="openGPT">导入 GPT 账号</n-button>
   <n-button type="primary" @click="openNew">新建兼容渠道</n-button>
@@ -3427,81 +3519,108 @@
     <n-button type="primary" :disabled="!routeChanged" :loading="savingRoute" @click="saveRouting">保存路由</n-button></n-space></template>
 </n-modal>
 
-<n-drawer :show="!!editing" width="min(560px, 100vw)" placement="right"
+<n-drawer :show="!!editing" width="min(560px, 100vw)" placement="right" :auto-focus="false"
   @update:show="(v) => { if (!v && !saving) editing = null; }">
   <n-drawer-content v-if="editing" :title="isNew ? provider ? '新建反代渠道' : '新建兼容渠道' : '编辑渠道 ' + form.name"
     :closable="!saving" :native-scrollbar="false">
-    <n-space vertical :size="14">
-      <n-form-item label="上游接口" :show-feedback="false" label-placement="top">
-        <n-select :value="form.type" :disabled="!!editing.shared_key || (!isNew && !!provider) || saving"
-          :options="typeOptions.map(o=>({...o,disabled:o.disabled||(!isNew && !!providerFor(o.value))}))" @update:value="selectType"/>
-      </n-form-item>
+    <div class="channel-editor">
+      <div class="channel-kind" :class="{'channel-kind-new':isNew}">
+        <label>上游接口
+          <n-select :value="form.type" :disabled="!!editing.shared_key || (!isNew && !!provider) || saving"
+            :options="typeOptions.map(o=>({...o,disabled:o.disabled||(!isNew && !!providerFor(o.value))}))" @update:value="selectType"/>
+        </label>
+        <label v-if="isNew">渠道名
+          <n-input v-model:value="form.name" :placeholder="suggested || '自动生成'" :disabled="saving" :maxlength="32"
+            :input-props="{'aria-label':'渠道名',autocomplete:'off'}"/>
+        </label>
+      </div>
       <div v-if="provider" class="admin-plugin-state">
         <b>{{provider.name}}</b>
-        <p>{{isNew?'新渠道默认下线。创建后导入 Key，测试并设置价格，再手动上线。':'上游地址和协议已锁定。更换上游请新建渠道，分别管理 Key。'}}</p>
+        <p>{{isNew?'默认下线，导入 Key 并测试后手动上线。':'上游地址和协议已锁定。'}}</p>
+        <p v-if="provider.package">{{provider.package}} 可读取此渠道的 Key 和消息。</p>
       </div>
-      <n-form-item v-if="isNew" label="渠道名" :show-feedback="false" label-placement="top">
-        <n-input v-model:value="form.name" placeholder="小写字母/数字/-/_,建后不可改"/>
-      </n-form-item>
-      <n-form-item label="上游地址(base_url)" :show-feedback="false" label-placement="top">
-        <n-input v-model:value="form.base_url" :disabled="!!provider && (!isNew || saving || !!(provider.package&&provider.base_url&&!provider.custom_url))" placeholder="https://api.example.com/v1"/>
-      </n-form-item>
-      <div v-if="provider" class="provider-discover">
-        <b>从上游选择模型</b>
-        <small v-if="provider.package">{{provider.package}} 可读取此渠道的 Key 和消息。可选择预置型号，也可填入 Key 拉取账号可用的模型。</small>
-        <small v-else>可跳过并手动填写。拉取时会向上方地址发送 Key，仅确认导入后才会保存。</small>
-        <div>
-          <n-input type="password" v-model:value="discoveryKey" placeholder="上游 API Key（可选）" :disabled="discovering||saving"
-            :input-props="{'aria-label':'上游 API Key',autocomplete:'off'}"/>
-          <n-button :loading="discovering" :disabled="saving||!discoveryKey.trim()||!form.base_url.trim()" @click="discover">拉取模型</n-button>
+      <label>上游地址
+        <n-input v-model:value="form.base_url" :disabled="saving || (!!provider && (!isNew || !!(provider.package&&provider.base_url&&!provider.custom_url)))"
+          :input-props="{'aria-label':'上游地址',inputmode:'url',autocomplete:'off',autocapitalize:'off',spellcheck:false}"
+          placeholder="https://api.example.com/v1" @blur="normalizeBase"/>
+      </label>
+      <div>
+        <div class="channel-row">
+          <label for="channel-api-key">API Key</label>
+          <small v-if="!isNew">{{fromPool ? '使用号池 Key' : '仅用于获取模型'}}</small>
+          <small v-else-if="!provider">{{discoveryKey.trim() ? '创建时导入号池' : '可稍后导入'}}</small>
         </div>
-        <small v-if="discoveryError" class="provider-error" role="alert">{{discoveryError}}</small>
-        <div v-if="discovered.length">
-          <n-select v-model:value="picked" multiple filterable clearable :options="discovered" :max-tag-count="2" :placeholder="'选择型号（共 '+discovered.length+' 个）'"/>
-          <n-button :disabled="!picked.length" @click="addModels">加入清单</n-button>
+        <div class="channel-discover">
+          <n-input type="password" v-model:value="discoveryKey" :disabled="saving"
+            :placeholder="fromPool ? '使用已有 Key' : isNew ? '输入上游 API Key' : '输入临时 Key'"
+            :input-props="{id:'channel-api-key','aria-label':'上游 API Key',autocomplete:'off',autocapitalize:'off',spellcheck:false}"
+            @keydown.enter.prevent="discover"/>
+          <n-button secondary type="primary" :loading="discovering" :disabled="saving || !form.base_url.trim() || (!!provider && !discoveryKey.trim())" @click="discover">
+            {{discovering ? '获取中' : '获取模型'}}
+          </n-button>
         </div>
+        <div v-if="discoveryError" class="channel-model-error" role="alert">{{discoveryError}}</div>
       </div>
-      <p v-else-if="form.type !== 'openai'" class="catalog-meta">仅接收同步结果，不做自动生成巡检。视频和语音请配置按次价格或明确设为免费。</p>
-      <n-form-item v-if="form.type === 'video'" label="视频规格（宽x高@秒数，逗号分隔）" :show-feedback="false" label-placement="top">
-        <n-input v-model:value="form.video_specs" placeholder="1280x720@5, 1920x1080@10，留空使用上游默认"/>
-      </n-form-item>
-      <n-form-item v-if="form.type === 'openai'" label="对话路径" :show-feedback="false" label-placement="top">
-        <n-input v-model:value="form.chat_path" placeholder="/chat/completions"/>
-      </n-form-item>
-      <n-form-item label="模型清单(一行一个,对外名)" :show-feedback="false" label-placement="top">
-        <n-input v-model:value="form.models" type="textarea" :autosize="{minRows:3,maxRows:10}"
-          placeholder="gpt-4.1-mini&#10;claude-sonnet-4"/>
-      </n-form-item>
+      <section class="channel-models" aria-label="选择模型">
+        <div class="channel-row">
+          <span>模型 <small aria-live="polite">{{selected.size ? '已选 '+selected.size+' 个' : ''}}</small></span>
+          <button type="button" class="channel-action" @click="manual=!manual">{{manual?'返回选择':'手动输入'}}</button>
+        </div>
+        <n-input v-if="manual" :value="form.models" @update:value="enterModels" type="textarea" :autosize="{minRows:3,maxRows:8}"
+          placeholder="每行一个模型 ID，也可用逗号分隔" :input-props="{'aria-label':'手动输入模型'}"/>
+        <div v-else-if="available.length" class="channel-model-picker">
+          <div class="channel-row channel-model-tools">
+            <input v-model="modelSearch" type="search" aria-label="搜索模型" :placeholder="'搜索 '+available.length+' 个模型'" autocomplete="off"/>
+            <button type="button" class="channel-action" :disabled="!matches.length" @click="choose(matches,!allChecked)">
+              {{allChecked ? '取消全选' : '全选'}}{{modelSearch ? ' ('+matches.length+')' : ''}}
+            </button>
+          </div>
+          <div class="channel-model-list" :key="modelSearch">
+            <label v-for="model in matches.slice(0,limit)" :key="model" :class="{'is-selected':selected.has(model)}">
+              <input type="checkbox" :checked="selected.has(model)" @change="choose([model],$event.target.checked)"/>
+              <span>{{model}}</span>
+            </label>
+            <button v-if="matches.length>limit" type="button" class="channel-action" @click="limit+=80">显示更多</button>
+            <div v-if="!matches.length" class="channel-empty">没有匹配的模型</div>
+          </div>
+        </div>
+        <div v-else class="channel-empty" role="status">{{discovering ? '正在获取模型…' : '获取模型后在这里勾选'}}</div>
+      </section>
       <div v-if="delta" class="admin-impact">{{ delta }}</div>
-      <n-form-item label="模型映射(可空,对外名=上游名)" :show-feedback="false" label-placement="top">
-        <n-input v-model:value="form.model_map" type="textarea" :autosize="{minRows:2,maxRows:8}"
-          placeholder="gpt-4.1-mini=gpt-4.1-mini-2025-04-14"/>
-      </n-form-item>
-      <n-form-item v-if="!provider" label="额外请求头(可空,名=值)" :show-feedback="false" label-placement="top">
-        <n-input v-model:value="form.headers" type="textarea" :autosize="{minRows:1,maxRows:6}"
-          placeholder="X-Title=bit-api"/>
-      </n-form-item>
-      <n-grid :cols="2" :x-gap="12">
-        <n-gi><n-form-item label="超时(秒,0=默认)" :show-feedback="false" label-placement="top">
-          <n-input-number v-model:value="form.timeout" :min="0" :max="3600" style="width:100%"/>
-        </n-form-item></n-gi>
-        <n-gi><n-form-item label="每号并发(0=不限)" :show-feedback="false" label-placement="top">
-          <n-input-number v-model:value="form.key_concurrency" :min="0" :max="1000" style="width:100%"/>
-        </n-form-item></n-gi>
-        <n-gi><n-form-item label="备注" :show-feedback="false" label-placement="top">
-          <n-input v-model:value="form.notes" placeholder="可空"/>
-        </n-form-item></n-gi>
-      </n-grid>
-      <n-text depth="3" style="font-size:11.5px">
-        渠道使用导入的 Key 生成鉴权头。
-        <template v-if="provider">插件负责 {{provider.path}} 的协议转换，调度、限流和计费由平台执行。</template>
-        <template v-else-if="form.type==='openai'">对话渠道透传 SSE、工具调用与用量。</template>
-        <template v-else>媒体渠道只提交一次。等待超时后请先核对上游任务。</template>
-      </n-text>
-    </n-space>
+      <details class="channel-advanced">
+        <summary>高级设置</summary>
+        <div class="channel-options">
+          <label v-if="form.type === 'openai'">对话路径
+            <n-input v-model:value="form.chat_path" placeholder="/chat/completions"/>
+          </label>
+          <label v-if="form.type === 'video'">视频规格（宽x高@秒数）
+            <n-input v-model:value="form.video_specs" placeholder="1280x720@5, 1920x1080@10"/>
+          </label>
+          <label>模型映射 <small>对外名 = 上游名</small>
+            <n-input v-model:value="form.model_map" type="textarea" :autosize="{minRows:2,maxRows:8}"
+              placeholder="gpt-4.1-mini=gpt-4.1-mini-2025-04-14"/>
+          </label>
+          <label v-if="!provider">额外请求头
+            <n-input v-model:value="form.headers" type="textarea" :autosize="{minRows:1,maxRows:6}" placeholder="X-Title=bit-api"/>
+          </label>
+          <n-grid :cols="2" :x-gap="12">
+            <n-gi><n-form-item label="超时 (秒，0 默认)" :show-feedback="false" label-placement="top">
+              <n-input-number v-model:value="form.timeout" :min="0" :max="3600" style="width:100%"/>
+            </n-form-item></n-gi>
+            <n-gi><n-form-item label="每号并发 (0 不限)" :show-feedback="false" label-placement="top">
+              <n-input-number v-model:value="form.key_concurrency" :min="0" :max="1000" style="width:100%"/>
+            </n-form-item></n-gi>
+          </n-grid>
+          <label>备注<n-input v-model:value="form.notes" placeholder="选填"/></label>
+          <small v-if="!provider && form.type !== 'openai'">仅支持同步结果。视频、语音请配置按次价格或设为免费。超时后请先核对上游任务。</small>
+        </div>
+      </details>
+    </div>
     <template #footer><n-space justify="end">
       <n-button :disabled="saving" @click="editing = null">取消</n-button>
-      <n-button type="primary" :loading="saving" :disabled="discovering" @click="save">{{ isNew ? provider ? '创建并导入 Key' : '创建' : '保存' }}</n-button>
+      <n-button type="primary" :loading="saving" :disabled="discovering || !form.base_url.trim() || !selected.size || (isNew && !form.name.trim() && !suggested)" @click="save">
+        {{ !isNew ? '保存' : provider || discoveryKey.trim() ? '创建并导入 Key' : '创建渠道' }}
+      </n-button>
     </n-space></template>
   </n-drawer-content>
 </n-drawer>

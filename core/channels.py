@@ -119,12 +119,12 @@ def _as_list(v, label):
         v = [x.strip() for chunk in v.split("\n") for x in chunk.split(",")]
     if not isinstance(v, (list, tuple)):
         raise ChannelError(f"{label} 需是列表")
-    out = []
+    out = {}
     for x in v:
         s = str(x).strip()
-        if s and s not in out:
-            out.append(s)
-    return out
+        if s:
+            out[s] = None
+    return list(out)
 
 
 def _as_dict(v, label):
@@ -147,6 +147,14 @@ def _as_dict(v, label):
         raise ChannelError(f"{label} 需是对象")
     return {str(k).strip(): str(val).strip() for k, val in v.items()
             if str(k).strip() and str(val).strip()}
+
+
+def parse_headers(value):
+    headers = _as_dict(value, "额外请求头")
+    for k in headers:
+        if k.lower() in ("authorization", "content-type"):
+            raise ChannelError(f"请求头 {k} 由渠道自己生成,不能覆盖")
+    return headers
 
 
 def validate(data, db, editing=None):
@@ -222,12 +230,9 @@ def validate(data, db, editing=None):
         raise ChannelError(f"模型映射里的 {unknown[0]} 不在模型清单里")
     out["model_map"] = mm
 
-    headers = _as_dict(data.get("headers"), "额外请求头")
+    headers = parse_headers(data.get("headers"))
     if plugin and headers:
         raise ChannelError("反代插件统一生成请求头，凭据请从号池导入")
-    for k in headers:
-        if k.lower() in ("authorization", "content-type"):
-            raise ChannelError(f"请求头 {k} 由渠道自己生成,不能覆盖")
     out["headers"] = headers
 
     t = data.get("timeout")

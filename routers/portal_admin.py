@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core import adapter as adapter_mod
 from core import channels as channels_mod
+from core import channel_setup
 from core import mailer
 from core import model_catalog as catalog
 from core import model_status
@@ -356,6 +357,23 @@ def admin_list_channels(user=Depends(require_admin)):
         p.state(_db())["installed"] or any(getattr(a, "provider_id", None) == p.id for a in registry.values())]}
 
 
+class ChannelDiscoveryReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_url: str = Field(default="", max_length=2048)
+    api_key: str = Field(default="", max_length=4096, repr=False)
+    headers: dict | str | None = None
+    channel: str = ""
+    try_v1: bool = False
+
+
+@router.post("/admin/channels/discover")
+def admin_discover_channel_models(req: ChannelDiscoveryReq, user=Depends(require_admin)):
+    try:
+        return channel_setup.discover(_db(), **req.model_dump())
+    except channels_mod.ChannelError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 class ChannelReq(BaseModel):
     """数据渠道。models / model_map / headers 既收结构化值也收文本(多行 / a=b)。"""
     name: str | None = None
@@ -369,6 +387,10 @@ class ChannelReq(BaseModel):
     timeout: int | None = 0
     key_concurrency: int | None = 0
     notes: str | None = None
+
+
+class CreateChannelReq(ChannelReq):
+    api_key: str = Field(default="", max_length=4096, repr=False)
 
 
 def _channel_row(name):
@@ -387,16 +409,21 @@ def _reload_channels():
 
 
 @router.post("/admin/channels")
-def admin_create_channel(req: ChannelReq, user=Depends(require_admin)):
+def admin_create_channel(req: CreateChannelReq, user=Depends(require_admin)):
     """反代渠道先下线建档，导入 Key 和测试完成后由管理员单独上线。"""
     with catalog.write_lock:
         db = _db()
         try:
-            data = channels_mod.validate(req.model_dump(exclude_unset=True), db)
+            data = channels_mod.validate(req.model_dump(exclude_unset=True, exclude={"api_key"}), db)
         except channels_mod.ChannelError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         name = data.pop("name")
-        if data["type"] in provider_plugins.PROVIDERS:
+        if req.api_key:
+            try:
+                channel_setup.create_with_key(db, name, data, req.api_key)
+            except channels_mod.ChannelError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        elif data["type"] in provider_plugins.PROVIDERS:
             offline = sorted(set(adapter_mod.disabled_channels()) | {name})
             with db._conn() as conn:
                 db.create_channel(name, transaction=conn, **data)
