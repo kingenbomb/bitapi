@@ -13,15 +13,13 @@
 
   const MONO_ATTR = { style: MONO };
   const muted = (t) => h(naive.NText, { depth: 3 }, () => t);
-  const px = (v) => (v == null ? muted("—")
-    : h("span", MONO_ATTR, "$" + Number(v).toFixed(4)));
+  const priceFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 4, maximumFractionDigits: 10 });
+  const priceText = v => v == null ? "—" : "$" + priceFormat.format(v);
   /* 表单里 0 与「不填」语义不同:长档 5 项留空表示该项回落普通价,不能补 0。 */
   const orNull = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
 
-  const POLICY_OPTS = ["balance", "quota", "free"].map(
-    (v) => ({ label: POLICY[v] + "(" + v + ")", value: v }));
-  const MODE_OPTS = ["token", "per_request", "free"].map(
-    (v) => ({ label: MODE[v] + "(" + v + ")", value: v }));
+  const POLICY_OPTS = ["balance", "quota", "free"].map(value => ({ label: POLICY[value], value }));
+  const MODE_OPTS = ["token", "per_request", "free"].map(value => ({ label: MODE[value], value }));
 
   const AdminIntro = {
     props: ["title", "note", "eyebrow"],
@@ -36,6 +34,113 @@
       ]);
     },
   };
+
+  // 同一份列定义渲染桌面表格与窄屏记录，行内控件只挂载一次。
+  function ListBody({ rows, columns }) {
+    return h("tbody", rows.map(row => {
+      const cells = columns.map(col => h("td",
+        { key: col.key, class: col.cell, "data-label": col.title }, [col.render(row)]));
+      return h("tr", { key: row.id }, cells);
+    }));
+  }
+  const AdminList = {
+    components: { Ic: P.Ic, ListBody },
+    props: ["title", "rows", "columns", "placeholder", "searchText", "filters", "initialQuery", "empty"],
+    setup(props) {
+      const query = ref(props.initialQuery || ""), selected = reactive({});
+      const page = ref(1), size = ref(10), top = ref(null);
+      const keyword = computed(() => (query.value || "").trim().toLowerCase());
+      const active = computed(() => props.filters.filter(f => selected[f.key] != null));
+      const filtered = computed(() => !!keyword.value || active.value.length > 0);
+      const matches = computed(() => filtered.value ? props.rows.filter(row =>
+        active.value.every(f => (f.read ? f.read(row) : row[f.key]) === selected[f.key]) &&
+        (!keyword.value || props.searchText(row).toLowerCase().includes(keyword.value))) : props.rows);
+      const visible = computed(() => matches.value.slice((page.value - 1) * size.value, page.value * size.value));
+      watch([query, selected, size], () => { page.value = 1; });
+      watch(() => matches.value.length, n => { page.value = Math.min(page.value, Math.max(1, Math.ceil(n / size.value))); });
+      function clear() {
+        query.value = "";
+        for (const f of props.filters) selected[f.key] = null;
+      }
+      function jump(value) {
+        page.value = value;
+        Vue.nextTick(() => top.value?.scrollIntoView({ block: "start" }));
+      }
+      return { query, selected, filtered, matches, visible, page, size, top, clear, jump, nf };
+    },
+    template: `
+<section class="admin-records" ref="top" :aria-label="title">
+  <header class="al-head">
+    <h2>{{ title }}<span>{{ nf(rows.length) }}</span></h2>
+    <div class="al-summary"><slot name="summary"/></div>
+  </header>
+  <div class="al-toolbar">
+    <div class="al-filters">
+      <n-input class="al-search" v-model:value="query" :placeholder="placeholder" :input-props="{'aria-label':placeholder}" clearable>
+        <template #prefix><Ic name="search" :size="16"/></template>
+      </n-input>
+      <n-select v-for="f in filters" :key="f.key" v-model:value="selected[f.key]" :aria-label="f.placeholder"
+        :options="f.options" :placeholder="f.placeholder" :consistent-menu-width="false" clearable/>
+      <n-button v-if="filtered" quaternary @click="clear">重置</n-button>
+    </div>
+    <div v-if="$slots.tools" class="al-tools"><slot name="tools"/></div>
+  </div>
+  <table v-if="visible.length" class="al-table" :aria-label="title">
+    <colgroup><col v-for="c in columns" :key="c.key" :style="{width:c.width}"/></colgroup>
+    <thead><tr><th v-for="c in columns" :key="c.key" scope="col" :class="c.cell">{{ c.title }}</th></tr></thead>
+    <ListBody :rows="visible" :columns="columns"/>
+  </table>
+  <div v-else class="al-empty" role="status">
+    <Ic :name="filtered?'search':'list'" :size="27"/>
+    {{ filtered ? '没有符合条件的记录' : empty }}
+    <n-button v-if="filtered" text type="primary" @click="clear">清空筛选</n-button>
+  </div>
+  <footer class="al-foot" v-if="matches.length && (filtered || matches.length > 10)">
+    <span aria-live="polite">{{ filtered ? '筛选结果' : '共' }} {{ nf(matches.length) }} 条</span>
+    <n-pagination v-if="matches.length > 10" :page="page" @update:page="jump"
+      :item-count="matches.length" v-model:page-size="size" :page-sizes="[10,20,50]" :page-slot="5" show-size-picker/>
+  </footer>
+</section>`,
+  };
+
+  // 编辑器统一处理关闭、保存状态和可滚动的表单区域。
+  const AdminEditor = {
+    props: ["show", "title", "busy", "action", "wide", "cancel", "danger"],
+    emits: ["update:show", "submit"],
+    template: `
+<n-modal :show="show" preset="card" :title="title" :bordered="false" :class="['admin-editor',{'ae-wide':wide}]"
+  :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy" @update:show="$emit('update:show',$event)">
+  <slot/>
+  <template #footer>
+    <div class="ae-actions">
+      <slot name="extra"/>
+      <n-button :disabled="busy" @click="$emit('update:show',false)">{{ cancel || '取消' }}</n-button>
+      <n-button :type="danger ? 'error' : 'primary'" :loading="busy" @click="$emit('submit')">{{ action }}</n-button>
+    </div>
+  </template>
+</n-modal>`,
+  };
+  const listComponents = { Load, AdminIntro, AdminList, AdminEditor, Ic: P.Ic };
+  const pair = (value, detail) => h("div", { class: "al-pair" }, [
+    h("div", { class: "al-line", title: typeof value === "string" ? value : null }, value),
+    detail ? h("div", { class: "al-detail", title: detail }, detail) : null,
+  ]);
+  const statusDot = (label, tone) => h("span", { class: ["al-status", tone] }, label);
+  const rowActions = (label, edit, items) => {
+    const actions = items.filter(Boolean);
+    const options = actions.map(({ label, icon, danger }, key) => ({
+      key, label, icon: () => ic(icon, 16, danger ? "var(--console-negative)" : undefined),
+      props: danger ? { style: { color: "var(--console-negative)" } } : {},
+    }));
+    return h("div", { class: "al-actions" }, [
+      h("button", { type: "button", "aria-label": "编辑 " + label, onClick: edit }, [ic("pencil", 15), "编辑"]),
+      h(naive.NDropdown, { trigger: "click", placement: "bottom-end", options,
+        onSelect: key => actions[key].run() },
+        { default: () => h("button", { type: "button", title: "更多操作", "aria-haspopup": "menu",
+          "aria-label": "更多操作 " + label }, [ic("moreHorizontal", 19, undefined, 3)]) }),
+    ]);
+  };
+  const actionCol = render => ({ title: "操作", key: "act", cell: "al-act", width: "122px", render });
 
   function channelImpact(r, removed = r.models) {
     const last = r.last_route.filter(m => removed.includes(m));
@@ -849,7 +954,7 @@
     listed: 0, price: 0, duration_hours: 24, notes: "" });
 
   const Groups = {
-    components: { Load, AdminIntro },
+    components: listComponents,
     setup() {
       const rows = ref([]);
       const chans = ref([]);
@@ -962,181 +1067,123 @@
           .catch((e) => msg.error(e.message)),
       });
 
-      const cols = [
-        { title: "分组", key: "name", minWidth: 150, fixed: "left",
-          render: (r) => stack(h(naive.NSpace, { size: 5, align: "center" },
-            () => [h("span", { style: { fontWeight: 600 } }, r.name),
-              r.is_default ? tag("primary", "默认") : null,
-              r.status === "active" ? null : tag("error", "已停用")]),
-            "#" + r.id + " · 倍率 ×" + r.rate_multiplier) },
-        { title: "计费策略", key: "billing_policy", width: 148,
-          render: (r) => h(naive.NSelect, { size: "tiny",
-            value: r.billing_policy || "free", options: POLICY_OPTS,
-            consistentMenuWidth: false,
-            onUpdateValue: (v) => patch(r, { billing_policy: v }, "计费策略已改为 " +
-              (POLICY[v] || v)) }) },
-        /* 上架开关直接放在表里:上/下架是最常动的一栏,不值得为它开弹窗。
-           0 元档上架会被服务端 400 拦下,提示照原样弹出来。 */
-        { title: "上架售卖", key: "listed", width: 176,
-          render: (r) => h(naive.NSpace, { size: 8, align: "center" }, () => [
-            h(naive.NSwitch, { size: "small", value: !!r.listed,
-              onUpdateValue: (v) => patch(r, { listed: v ? 1 : 0 },
-                v ? "已上架,用户端可购" : "已下架") }),
-            r.listed
-              ? stack(h("span", MONO_ATTR, "$" + Number(r.price || 0).toFixed(2)),
-                  planKind(r.duration_hours) + " · " + planDur(r.duration_hours))
-              : muted("未上架"),
-          ]) },
-        { title: "限额(日/周/月)", key: "limits", width: 168,
-          render: (r) => stack(h("span", MONO_ATTR,
-            [r.daily_limit || 0, r.weekly_limit || 0, r.monthly_limit || 0]
-              .map((x) => (x ? nf(x) : "∞")).join(" / ")),
-            "口径 " + (r.limit_unit === "tokens" ? "Token" : "请求次数")) },
-        { title: "并发上限", key: "concurrency_limit", width: 98, align: "right",
-          render: (r) => h("span", MONO_ATTR, r.concurrency_limit ? nf(r.concurrency_limit) : "∞") },
-        { title: "可用模型", key: "supported_models", minWidth: 240,
-          render: (r) => {
-            const list = r.supported_models || [];
-            if (!list.length) return muted("未配置(禁止全部)");
-            return h(naive.NSpace, { size: 4 }, () => list.slice(0, 6).map(
-              (m) => tag(m === "*" ? "success" : "default", m)).concat(
-              list.length > 6 ? [muted("+" + (list.length - 6))] : [])); } },
-        { title: "操作", key: "act", width: 238, fixed: "right",
-          render: (r) => h(naive.NSpace, { size: 6 }, () => [
-            h(naive.NButton, { size: "tiny", secondary: true,
-              onClick: () => openEdit(r) }, () => "编辑"),
-            r.is_default ? null : h(naive.NButton, { size: "tiny",
-              secondary: true, onClick: () => patch(r, { is_default: 1 },
-                "已设为默认分组") }, () => "设默认"),
-            h(naive.NButton, { size: "tiny", secondary: true,
-              type: r.status === "active" ? "warning" : "success",
-              onClick: () => patch(r, { status: r.status === "active"
-                ? "disabled" : "active" }) },
-              () => (r.status === "active" ? "停用" : "启用")),
-            r.is_default ? null : h(naive.NButton, { size: "tiny",
-              quaternary: true, type: "error", onClick: () => del(r) },
-              () => "删除"),
-          ]) },
+      const filters = [
+        { key: "billing_policy", placeholder: "计费策略", options: POLICY_OPTS, read: r => r.billing_policy || "free" },
+        { key: "listed", placeholder: "上架状态", options: [{label:"已上架",value:1},{label:"未上架",value:0}],
+          read: r => r.listed ? 1 : 0 },
       ];
-      return Object.assign({ rows, cols, show, busy, g, editing, submit,
-        openNew, modelOpts, DUR_PRESETS, POLICY_OPTS, nf, planDur, planKind }, s);
+      const searchText = r => [r.name, "#" + r.id, ...(r.supported_models || [])].join(" ");
+      const models = r => {
+        const list = r.supported_models || [];
+        if (!list.length) return statusDot("禁止调用", "negative");
+        const all = list.includes("*");
+        if (all && list.length === 1) return "全部模型";
+        return h(naive.NPopover, { trigger: "click", placement: "bottom-start" }, {
+          trigger: () => h("button", { type: "button", class: "al-models", "aria-label": "查看 " + r.name + " 的模型范围" },
+            [pair(all ? "全部模型" : list.length + " 项", list.filter(m => m !== "*").join("、")), ic("chevronDown", 15)]),
+          default: () => h("div", { class: "al-model-list", tabindex: 0 },
+            list.map(m => h("div", m === "*" ? "* · 全部模型" : m))),
+        });
+      };
+      const cols = [
+        { title: "分组", key: "name", cell: "al-main", render: r => pair([
+          h("strong", { title: r.name }, r.name),
+          r.is_default ? h("span", { class: "al-mark" }, "默认") : null,
+          r.status !== "active" ? statusDot("停用", "negative") : null,
+        ], "#" + r.id + " · 倍率 ×" + r.rate_multiplier) },
+        { title: "计费策略", key: "billing_policy", width: "135px",
+          render: r => h(naive.NSelect, { size: "small", value: r.billing_policy || "free",
+            "aria-label": r.name + " 计费策略", options: POLICY_OPTS, consistentMenuWidth: false,
+            onUpdateValue: v => patch(r, { billing_policy: v }, "计费策略已改为 " + (POLICY[v] || v)) }) },
+        { title: "上架售卖", key: "listed", width: "17%",
+          render: r => h("div", { class: "al-sale" }, [
+            h(naive.NSwitch, { size: "small", value: !!r.listed, "aria-label": r.name + " 上架售卖",
+              onUpdateValue: v => patch(r, { listed: v ? 1 : 0 }, v ? "已上架，用户端可购" : "已下架") }),
+            r.listed ? pair("$" + Number(r.price || 0).toFixed(2), planKind(r.duration_hours) + " · " + planDur(r.duration_hours))
+              : h("span", { class: "al-subtle" }, "未上架"),
+          ]) },
+        { title: "限额（日 / 周 / 月）", key: "limits", width: "17%",
+          render: r => pair([r.daily_limit, r.weekly_limit, r.monthly_limit].map(n => n ? nf(n) : "∞").join(" / "),
+            r.limit_unit === "tokens" ? "Token" : "请求次数") },
+        { title: "并发上限", key: "concurrency_limit", width: "84px",
+          render: r => r.concurrency_limit ? nf(r.concurrency_limit) : "不限" },
+        { title: "可用模型", key: "supported_models", width: "18%", render: models },
+        actionCol(r => rowActions(r.name, () => openEdit(r), [
+          !r.is_default && { label: "设为默认", icon: "circleCheck", run: () => patch(r, { is_default: 1 }, "已设为默认分组") },
+          { label: r.status === "active" ? "停用" : "启用", icon: r.status === "active" ? "ban" : "check",
+            run: () => patch(r, { status: r.status === "active" ? "disabled" : "active" }) },
+          !r.is_default && { label: "删除", icon: "trash", danger: true, run: () => del(r) },
+        ])),
+      ];
+      return Object.assign({ rows, cols, filters, searchText, show, busy, g, editing, submit,
+        openNew, modelOpts, DUR_PRESETS, POLICY_OPTS, planDur, planKind }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<AdminIntro title="套餐与分组" note="把模型范围、额度和售价组织成清晰的服务档位。现有用户与新购用户的影响在编辑时分别说明。">
-  <n-button type="primary" @click="openNew">新建分组</n-button>
+<AdminIntro title="用户分组">
+  <n-button type="primary" @click="openNew">＋ 新建分组</n-button>
 </AdminIntro>
-<div class="console-resource-strip">
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ rows.length }}</span><span class="console-inline-stat-label">已配置分组</span></div>
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ rows.filter(r => r.listed).length }}</span><span class="console-inline-stat-label">上架售卖</span></div>
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ (rows.find(r => r.is_default) || {}).name || '—' }}</span><span class="console-inline-stat-label">默认标记 · 注册分组由站点设置控制</span></div>
-</div>
-<n-card class="console-table-card" size="small" title="当前分组">
-  <n-data-table :columns="cols" :data="rows" size="small" :bordered="false"
-    :single-line="false" :scroll-x="1300" :row-key="(r) => r.id"/>
-  <n-text depth="3" style="font-size:11.5px;display:block;margin-top:10px">
-    上架后这个分组就是用户端「计费与套餐」页里的一张时长卡:用户按售价从余额扣款、
-    按时长生效,到期自动回落默认分组按量计费。分组名建好不改;删除只在没有用户挂着时可用,
-    其余情况用下架(停止售卖)或停用(对现有用户失效)。
-  </n-text>
-</n-card>
-
-<n-modal v-model:show="show" preset="card"
-  :title="editing ? '编辑分组 · ' + g.name : '新建分组'"
-  style="max-width:660px" :bordered="false">
-  <n-grid :cols="'1 500:2'" :x-gap="12" :y-gap="12" responsive="self">
-    <n-gi><n-form-item label="分组名" :show-feedback="false"
-      label-placement="top"><n-input v-model:value="g.name" :disabled="!!editing"
-      placeholder="day-card"/></n-form-item></n-gi>
-    <n-gi><n-form-item label="计费策略" :show-feedback="false"
-      label-placement="top"><n-select v-model:value="g.billing_policy"
-      :options="POLICY_OPTS"/></n-form-item></n-gi>
-    <n-gi :span="2"><n-form-item :show-feedback="false" label-placement="top"
-      label="可用模型(按渠道分组;也可直接输入 prefix* 这类模式后回车)">
-      <!-- 这一项必须关掉虚拟滚动:naive 的虚拟列表遇上「分组选项」会漏更新,
-           往下滑的时候窗口顶部会挂着几行已经滑过去的旧行(实测:滚到 kogo 一带,
-           顶上还有别的渠道,越滚越多)。同一份选项拍平了就没事,所以是分组
-           那个形状踩的坑,不是项数多。关掉以后就是普通 DOM,滚动只是移容器。
-           项数就两百上下,全渲染的代价可以忽略。 -->
-      <n-select v-model:value="g.models" multiple filterable tag
-        :options="modelOpts" max-tag-count="responsive" :virtual-scroll="false"
-        placeholder="选 * 放开全部,或按渠道/单个模型挑"/>
-    </n-form-item>
-    <n-text depth="3" style="font-size:11px;display:block;margin-top:5px">
-      空着 = 这个分组一个模型都不能调(不是「不限」)。
-      「整个渠道」那一项是按该渠道现有模型名的公共前缀算的,
-      以后新增的模型只要还带这个前缀就自动包含在内。
-    </n-text></n-gi>
-    <n-gi><n-form-item label="倍率" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="g.rate_multiplier"
-      :min="0" :step="0.1" style="width:100%"/></n-form-item></n-gi>
-    <n-gi><n-form-item label="每用户并发上限(0=不限)" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="g.concurrency_limit" :min="0"
-      :precision="0" style="width:100%"/></n-form-item>
-      <n-text depth="3" style="font-size:11px;display:block;margin-top:5px">
-        同一用户的所有密钥与在线体验共用。流式请求结束后释放名额。
-      </n-text></n-gi>
-    <n-gi><n-form-item label="限额口径" :show-feedback="false"
-      label-placement="top"><n-select v-model:value="g.limit_unit" :options="[
-        {label:'请求次数',value:'requests'},{label:'Token',value:'tokens'}]"/>
-    </n-form-item></n-gi>
-    <n-gi><n-form-item label="日限额(0=不限)" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="g.daily_limit"
-      :min="0" style="width:100%"/></n-form-item></n-gi>
-    <n-gi><n-form-item label="周限额" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="g.weekly_limit"
-      :min="0" style="width:100%"/></n-form-item></n-gi>
-    <n-gi><n-form-item label="月限额" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="g.monthly_limit"
-      :min="0" style="width:100%"/></n-form-item></n-gi>
-    <n-gi :span="2"><n-checkbox :checked="!!g.is_default"
-      @update:checked="(v) => g.is_default = v ? 1 : 0">
-      设为新用户默认分组</n-checkbox></n-gi>
-  </n-grid>
-
-  <n-divider style="margin:16px 0 12px"><n-text depth="3"
-    style="font-size:12px">上架售卖(时长卡)</n-text></n-divider>
-  <n-space vertical :size="12">
-    <n-checkbox :checked="!!g.listed"
-      @update:checked="(v) => g.listed = v ? 1 : 0">
-      放进用户端可购列表 —— 用户自助购买并切到这个档</n-checkbox>
-    <n-grid :cols="'1 500:2'" :x-gap="12" :y-gap="12" responsive="self">
-      <n-gi><n-form-item label="售价(美元,从余额扣)" :show-feedback="false"
-        label-placement="top"><n-input-number v-model:value="g.price" :min="0"
-        :precision="2" :disabled="!g.listed" style="width:100%">
-        <template #prefix>$</template></n-input-number></n-form-item></n-gi>
-      <n-gi><n-form-item :show-feedback="false" label-placement="top"
-        :label="'有效时长:' + planKind(g.duration_hours) + ' · '
-          + planDur(g.duration_hours)">
-        <n-input-number v-model:value="g.duration_hours" :min="0"
-        :disabled="!g.listed" style="width:100%">
-        <template #suffix>小时</template></n-input-number></n-form-item></n-gi>
-    </n-grid>
-    <n-space :size="6">
-      <n-button v-for="d in DUR_PRESETS" :key="d[1]" size="tiny"
-        :secondary="g.duration_hours !== d[1]"
-        :type="g.duration_hours === d[1] ? 'primary' : 'default'"
-        :disabled="!g.listed" @click="g.duration_hours = d[1]">{{ d[0] }}</n-button>
-    </n-space>
-    <n-input v-model:value="g.notes" :disabled="!g.listed"
-      placeholder="卖点文案,显示在用户端套餐卡上,如「不限量、10 并发、含 Claude 全系」"/>
-  </n-space>
-  <n-text depth="3" style="font-size:11.5px;display:block;margin-top:12px">
-    限额只在「额度限额」策略下生效 —— 天卡/小时卡通常配这个策略加日限额,
-    卖的就是这份额度;配「余额扣费」的档卖的是倍率与模型范围,用量仍按单价扣余额。
-  </n-text>
-  <div class="admin-impact" style="margin-top:16px">
-    <template v-if="editing">修改计费策略、模型范围和限额，将影响使用此分组的后续请求。</template>
-    <template v-else>创建后可将用户分配到此分组；新用户的注册分组由站点设置控制。</template>
-    <template v-if="g.listed">上架后，用户可支付 \${{ Number(g.price || 0).toFixed(2) }} 购买 {{ planDur(g.duration_hours) }} 的使用时长。</template>
-    <template v-else>当前不开放自助购买；已有用户的分组关系不会因下架而解除。</template>
-  </div>
-  <template #footer><n-space justify="end">
-    <n-button size="small" @click="show = false">取消</n-button>
-    <n-button size="small" type="primary" :loading="busy" @click="submit">
-      {{ editing ? '保存' : '创建' }}</n-button>
-  </n-space></template>
-</n-modal>
+<AdminList title="当前分组" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
+  placeholder="搜索分组、编号或模型" empty="暂无分组">
+  <template #summary>
+    <span>已上架 <b>{{ rows.filter(r => r.listed).length }}</b></span>
+    <span>默认分组 <b>{{ rows.find(r => r.is_default)?.name || '—' }}</b></span>
+  </template>
+</AdminList>
+<AdminEditor v-model:show="show" :title="editing ? '编辑分组' : '新建分组'"
+  :busy="busy" :action="editing ? '保存修改' : '创建分组'" @submit="submit">
+  <section class="ae-block">
+    <h3>基本信息</h3>
+    <div class="ae-grid">
+      <label>分组名<n-input v-model:value="g.name" :disabled="!!editing" placeholder="创建后不可修改"/></label>
+      <label>计费策略<n-select v-model:value="g.billing_policy" :options="POLICY_OPTS"/></label>
+      <label class="ae-full">可用模型
+        <!-- 分组下拉关闭虚拟滚动，避免带分组标题的旧选项重叠。 -->
+        <n-select v-model:value="g.models" multiple filterable tag
+          :options="modelOpts" max-tag-count="responsive" :virtual-scroll="false"
+          placeholder="按渠道选择模型，或输入 gpt-* 后回车"/>
+        <small :class="{'ae-warn':!g.models?.length}">* 匹配全部模型，留空将禁止该组调用。</small>
+      </label>
+      <n-checkbox class="ae-full" :checked="!!g.is_default" @update:checked="v => g.is_default = v ? 1 : 0">
+        设为默认分组<span class="ae-muted">（注册分组由站点设置指定）</span>
+      </n-checkbox>
+    </div>
+  </section>
+  <section class="ae-block">
+    <h3>用量限制 <small>上限填 0 表示不限</small></h3>
+    <div class="ae-grid">
+      <label>计费倍率<n-input-number v-model:value="g.rate_multiplier" :min="0" :step="0.1"/></label>
+      <label>每用户并发上限<n-input-number v-model:value="g.concurrency_limit" :min="0" :precision="0"/></label>
+    </div>
+    <div class="ae-grid ae-four">
+      <label>限额口径<n-select v-model:value="g.limit_unit" :options="[
+        {label:'请求次数',value:'requests'},{label:'Token',value:'tokens'}]"/></label>
+      <label v-for="(name,key) in {daily_limit:'日限额',weekly_limit:'周限额',monthly_limit:'月限额'}" :key="key">
+        {{ name }}<n-input-number v-model:value="g[key]" :min="0" :show-button="false"/>
+      </label>
+    </div>
+    <small v-if="g.billing_policy!=='quota'">日、周、月限额仅在「额度限额」策略下生效。</small>
+  </section>
+  <section class="ae-block">
+    <h3>上架售卖<n-switch aria-label="上架售卖" :value="!!g.listed" @update:value="v => g.listed = v ? 1 : 0"/></h3>
+    <template v-if="g.listed">
+      <div class="ae-grid">
+        <label>售价（美元）<n-input-number v-model:value="g.price" :min="0" :precision="2">
+          <template #prefix>$</template></n-input-number></label>
+        <label>有效时长 · {{ planKind(g.duration_hours) }} · {{ planDur(g.duration_hours) }}
+          <n-input-number v-model:value="g.duration_hours" :min="0"><template #suffix>小时</template></n-input-number>
+        </label>
+        <n-space class="ae-full" :size="6">
+          <n-button v-for="d in DUR_PRESETS" :key="d[1]" size="small" secondary
+            :type="g.duration_hours === d[1] ? 'primary' : 'default'" @click="g.duration_hours = d[1]">{{ d[0] }}</n-button>
+        </n-space>
+        <label class="ae-full">套餐说明<n-input v-model:value="g.notes" placeholder="显示在订阅套餐页"/></label>
+      </div>
+    </template>
+    <small v-else>下架后停止新购，现有用户仍可使用。</small>
+    <small v-if="editing">计费策略、模型与限额的修改将影响本组后续请求。</small>
+  </section>
+</AdminEditor>
 </Load>`,
   };
   const adminParams = () => new URLSearchParams(location.hash.split("?")[1] || "");
@@ -1348,7 +1395,7 @@
     long_cache_read_price: null, long_cache_write_price: null, notes: "" });
 
   const Pricing = {
-    components: { Load, AdminIntro, CatalogHistory },
+    components: { ...listComponents, CatalogHistory },
     setup() {
       const rows = ref([]);
       const cat = ref({});
@@ -1359,7 +1406,12 @@
       const levels=["none","minimal","low","medium","high","xhigh","max"];
       const resolutions=["1K","2K","4K"];
       const selectOpts=list=>list.map(value=>({label:value,value}));
-      const byGroup=ref(null),byMode=ref(null);
+      const rates = [
+        { key: "input_price", label: "输入", step: 0.1 },
+        { key: "output_price", label: "输出", step: 0.1 },
+        { key: "cache_read_price", label: "缓存读", step: 0.01 },
+        { key: "cache_write_price", label: "缓存写", step: 0.01 },
+      ];
       const addTier=()=>{
         const tiers=p.price_rules.tiers;
         const last=tiers.at(-1);
@@ -1367,11 +1419,11 @@
         tiers.push({minimum:last?last.maximum+1:0, maximum:null, input_price:p.input_price||0, output_price:p.output_price||0, cache_read_price:null,cache_write_price:null});
       };
       const cleanMap=m=>Object.fromEntries(Object.entries(m).filter(([,v])=>v!=null));
-      const priceCell=(r,k)=>{
-        if(r.billing_mode!=="token")return muted("—");
-        if(!r.long_threshold||r.price_rules?.tiers?.length)return px(r[k]);
-        const long=r["long_"+k]??r[k];
-        return stack(px(r[k]),"长档 $"+Number(long).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:10}),"flex-end");
+      const priceCell = (r, key) => {
+        if (r.billing_mode === "per_request" && key === "input_price") return priceText(r.per_request_price) + " /次";
+        if (r.billing_mode !== "token") return h("span", { class: "al-subtle" }, "—");
+        if (!r.long_threshold || r.price_rules?.tiers?.length) return priceText(r[key]);
+        return pair(priceText(r[key]), "长档 " + priceText(r["long_" + key] ?? r[key]));
       };
       const describeRules=r=>{
         const rules=r.price_rules||{},tags=[];
@@ -1387,7 +1439,7 @@
       const samples = { in_tok: "普通输入", out_tok: "输出", cache_read: "缓存读", cache_write: "缓存写", units: "按次数量" };
       let first = true;
       const busy = reactive({ save: false, seed: false, imp: false });
-      const filter = ref("");
+      const initialQuery = params.get("model") || "";
       const file = ref(null);
       const showEditor = ref(false);
       const openNew = () => { Object.assign(p, NEW_PRICE()); showEditor.value = true; };
@@ -1398,15 +1450,13 @@
         cat.value = r[0].catalog || {};
         version.value = r[0].version;
         groups.value = r[1].groups || [];
-        const model = params.get("model");
-        if (first && model) {
+        if (first && initialQuery) {
           const gid = Number(params.get("group_id")) || 0;
-          filter.value = model;
-          const row = rows.value.find(x => x.model_pattern.toLowerCase() === model.toLowerCase() && (x.group_id || 0) === gid);
+          const row = rows.value.find(x => x.model_pattern.toLowerCase() === initialQuery.toLowerCase() && (x.group_id || 0) === gid);
           if (row) edit(row);
           else {
             openNew();
-            p.model_pattern = model;
+            p.model_pattern = initialQuery;
             p.group_id = gid;
           }
         }
@@ -1420,13 +1470,19 @@
         const g = groups.value.filter((x) => x.id === id)[0];
         return g ? g.name : "#" + id;
       };
-      const view = computed(() => {
-        const q = (filter.value || "").trim().toLowerCase();
-        return rows.value.filter(r=>(byGroup.value==null||(r.group_id||0)===byGroup.value)&&
-          (!byMode.value||r.billing_mode===byMode.value)&&[r.model_pattern,r.notes].join(" ").toLowerCase().includes(q));
-      });
+      const filters = computed(() => [
+        { key: "group_id", placeholder: "全部分组", options: gopts.value, read: r => r.group_id || 0 },
+        { key: "billing_mode", placeholder: "全部模式", options: MODE_OPTS },
+      ]);
+      const searchText = r => [r.model_pattern, r.notes].join(" ");
       const longCount = computed(() =>
         rows.value.filter((r) => r.long_threshold||r.price_rules?.tiers?.length).length);
+      const expandedRules = computed(() => {
+        const { tiers, effort, windows } = p.price_rules;
+        const tokenRules = p.billing_mode === "token" &&
+          (tiers.length || Object.values(effort).some(v => v != null));
+        return tokenRules || windows.length ? ["advanced"] : [];
+      });
 
       /* 编辑就是把行灌回表单:后端是 upsert,同 (pattern, group) 再存一次即覆盖。 */
       const edit = (r) => {
@@ -1566,146 +1622,116 @@
       };
 
       const cols = [
-        { title: "模型", key: "model_pattern", minWidth: 216, fixed: "left",
-          render: (r) => stack(modelChip(r.model_pattern),
-            r.notes || (r.group_id ? "限 " + gname(r.group_id) : "全局")) },
-        { title: "范围", key: "group_id", width: 96,
-          render: (r) => (r.group_id ? tag("info", gname(r.group_id))
-            : tag("default", "全局")) },
-        { title: "模式", key: "billing_mode", width: 88,
-          render: (r) => tag(r.billing_mode === "free" ? "success"
-            : r.billing_mode === "per_request" ? "warning" : "default",
-            MODE[r.billing_mode] || r.billing_mode) },
-        { title: "输入", key: "input_price", width: 104, align: "right",
-          render: (r) => (r.billing_mode === "per_request"
-            ? h("span", MONO_ATTR, "$" + fmt(r.per_request_price, 4) + " /次")
-            : priceCell(r,"input_price")) },
-        { title: "输出", key: "output_price", width: 100, align: "right",
-          render: (r) => (r.billing_mode === "per_request" ? muted("—")
-            : priceCell(r,"output_price")) },
-        { title: "缓存读", key: "cache_read_price", width: 100, align: "right",
-          render: (r) => (r.billing_mode === "per_request" ? muted("—")
-            : priceCell(r,"cache_read_price")) },
-        { title: "缓存写", key: "cache_write_price", width: 100, align: "right",
-          render: (r) => (r.billing_mode === "per_request" ? muted("—")
-            : priceCell(r,"cache_write_price")) },
-        { title:"价格规则",key:"rules",minWidth:190,render:r=>h("span",{class:"maas-rule-cell"},describeRules(r)) },
-        { title: "操作", key: "act", width: 118, fixed: "right",
-          render: (r) => h(naive.NSpace, { size: 6 }, () => [
-            h(naive.NButton, { size: "tiny", secondary: true,
-              onClick: () => edit(r) }, () => "编辑"),
-            h(naive.NButton, { size: "tiny", secondary: true, type: "error",
-              onClick: () => del(r) }, () => "删除"),
+        { title: "模型", key: "model_pattern", cell: "al-main",
+          render: r => h("div", { class: "al-identity" }, [
+            h("span", { class: "al-logo" }, [P.provIcon(r.model_pattern, 21)]),
+            pair(h("strong", { title: r.model_pattern }, r.model_pattern), r.notes),
           ]) },
+        { title: "计费 / 范围", key: "billing_mode", width: "110px",
+          render: r => pair(statusDot(MODE[r.billing_mode] || r.billing_mode,
+            r.billing_mode === "free" ? "positive" : r.billing_mode === "per_request" ? "warning" : "accent"),
+            gname(r.group_id) || "全局") },
+        ...rates.map(({key, label}) => ({
+          title: key === "input_price" ? "输入 / 按次" : label, key, width: "10.5%", cell: "al-money",
+          render: r => priceCell(r, key),
+        })),
+        { title: "价格规则", key: "rules", width: "13%", cell: "al-rules", render: describeRules },
+        actionCol(r => rowActions(r.model_pattern, () => edit(r), [
+          { label: "删除", icon: "trash", danger: true, run: () => del(r) },
+        ])),
       ];
-      return Object.assign({ levels,resolutions,byGroup,byMode,selectOpts,addTier,rows, view, cat, cols, p, busy, filter, file, showEditor, openNew, gname,
+      return Object.assign({ levels, resolutions, selectOpts, addTier, rows, filters, searchText, initialQuery,
+        cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules,
         gopts, longCount, save, exportJson, seed, pick, sample, samples, preview, history, confirm, quote, POLICY, rateText,
         MODE_OPTS, nf, fmt, MONO,
         reset: () => { Object.assign(p, NEW_PRICE()); msg.info("已清空表单"); } }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<AdminIntro title="模型定价" note="以美元结算。按分组和模型设置基础价、区间价与倍率，仅对新请求生效。">
+<AdminIntro title="模型定价" note="美元 / 百万 Token 或美元 / 次，改价仅对新请求生效。">
   <a class="admin-link-btn" href="#/admin?tab=settings&section=features">广场价格展示 ↗</a>
-  <n-button secondary @click="history=true">价格记录</n-button>
-  <n-button type="primary" @click="openNew">新增定价</n-button>
+  <n-button secondary @click="history=true"><template #icon><Ic name="clock" :size="16"/></template>价格记录</n-button>
+  <n-button type="primary" @click="openNew">＋ 新增定价</n-button>
 </AdminIntro>
-<div class="console-resource-strip">
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ nf(rows.length) }}</span><span class="console-inline-stat-label">自定义价格</span></div>
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ nf(longCount) }}</span><span class="console-inline-stat-label">上下文分档</span></div>
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{rows.filter(r=>Object.keys(r.price_rules?.image||{}).length).length}}</span><span class="console-inline-stat-label">分辨率计价</span></div>
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{rows.filter(r=>r.price_rules?.windows?.length).length}}</span><span class="console-inline-stat-label">时段倍率</span></div>
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ nf(cat.entries || 0) }}</span><span class="console-inline-stat-label">兜底价目表模型</span></div>
-</div>
-<n-modal v-model:show="showEditor" preset="card" title="新增 / 更新定价" class="maas-price-modal" style="width:min(880px, calc(100vw - 32px))">
-  <template #header-extra><n-text depth="3" style="font-size:11.5px">
-    单位为美元 / 1M Token 或美元 / 次</n-text></template>
-  <n-text depth="3" style="font-size:12.5px">
-    先匹配分组价，再匹配全局价。同一范围内，精确型号优先，其次选择最长前缀，如 kg-*。
-
-  </n-text>
-  <n-grid :cols="'1 560:3'" :x-gap="12" :y-gap="12" responsive="self"
-    style="margin-top:14px">
-    <n-gi :span="2"><n-form-item label="模型名" :show-feedback="false"
-      label-placement="top"><n-input v-model:value="p.model_pattern"
-      placeholder="kg-gpt-5.6-sol 或 kg-*"/></n-form-item></n-gi>
-    <n-gi><n-form-item label="范围" :show-feedback="false" label-placement="top">
-      <n-select v-model:value="p.group_id" :options="gopts"/>
-    </n-form-item></n-gi>
-    <n-gi><n-form-item label="计费模式" :show-feedback="false"
-      label-placement="top"><n-select v-model:value="p.billing_mode"
-      :options="MODE_OPTS"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='per_request'"><n-form-item label="默认单价 / 次" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.per_request_price"
-      :min="0" :step="0.001" style="width:100%"
-      :disabled="p.billing_mode !== 'per_request'"/></n-form-item></n-gi>
-
-    <n-gi v-if="p.billing_mode==='token'"><n-form-item label="输入 /1M" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.input_price"
-      :min="0" :step="0.1" style="width:100%"
-      :disabled="p.billing_mode !== 'token'"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='token'"><n-form-item label="输出 /1M" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.output_price"
-      :min="0" :step="0.1" style="width:100%"
-      :disabled="p.billing_mode !== 'token'"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='token'"><n-form-item label="缓存读 /1M" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.cache_read_price"
-      :min="0" :step="0.01" style="width:100%"
-      :disabled="p.billing_mode !== 'token'"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='token'"><n-form-item label="缓存写 /1M" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.cache_write_price"
-      :min="0" :step="0.01" style="width:100%"
-      :disabled="p.billing_mode !== 'token'"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='token'&&!p.price_rules.tiers.length"><n-form-item label="长档阈值 · 0 关闭" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.long_threshold" :clearable="false"
-      :min="0" :step="1000" style="width:100%"
-      :disabled="p.billing_mode !== 'token'"/></n-form-item></n-gi>
-
-    <n-gi v-if="p.billing_mode==='token'&&p.long_threshold>0&&!p.price_rules.tiers.length"><n-form-item label="长·输入 /1M" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.long_input_price"
-      :min="0" :step="0.1" style="width:100%" clearable placeholder="留空回落"
-      :disabled="!p.long_threshold"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='token'&&p.long_threshold>0&&!p.price_rules.tiers.length"><n-form-item label="长·输出 /1M" :show-feedback="false"
-      label-placement="top"><n-input-number v-model:value="p.long_output_price"
-      :min="0" :step="0.1" style="width:100%" clearable placeholder="留空回落"
-      :disabled="!p.long_threshold"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='token'&&p.long_threshold>0&&!p.price_rules.tiers.length"><n-form-item label="长·缓存读 /1M" :show-feedback="false"
-      label-placement="top">
-      <n-input-number v-model:value="p.long_cache_read_price" :min="0"
-      :step="0.01" style="width:100%" clearable placeholder="留空回落"
-      :disabled="!p.long_threshold"/></n-form-item></n-gi>
-    <n-gi v-if="p.billing_mode==='token'&&p.long_threshold>0&&!p.price_rules.tiers.length"><n-form-item label="长·缓存写 /1M" :show-feedback="false"
-      label-placement="top">
-      <n-input-number v-model:value="p.long_cache_write_price" :min="0"
-      :step="0.01" style="width:100%" clearable placeholder="留空回落"
-      :disabled="!p.long_threshold"/></n-form-item></n-gi>
-    <n-gi :span="2"><n-form-item label="备注" :show-feedback="false"
-      label-placement="top"><n-input v-model:value="p.notes"
-      placeholder="可空,列表里会显示在模型名下方"/></n-form-item></n-gi>
-  </n-grid>
-  <div v-if="p.billing_mode==='per_request'" class="maas-rule">
-    <b>图片分辨率定价</b><p>按请求尺寸的短边归档，1K ≤ 1024，2K ≤ 2048，其余为 4K。留空使用默认单价。</p>
+<AdminList title="当前价格" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
+  :initial-query="initialQuery" placeholder="搜索模型或备注" empty="暂无自定义价格">
+  <template #summary>
+    <span>上下文分档 <b>{{ nf(longCount) }}</b></span>
+    <span>分辨率计价 <b>{{ rows.filter(r=>Object.keys(r.price_rules?.image||{}).length).length }}</b></span>
+    <span>时段倍率 <b>{{ rows.filter(r=>r.price_rules?.windows?.length).length }}</b></span>
+    <span>兜底模型 <b>{{ nf(cat.entries || 0) }}</b></span>
+  </template>
+  <template #tools>
+    <n-button secondary :loading="busy.seed" @click="seed">导入种子价目</n-button>
+    <n-upload :show-file-list="false" accept=".json" :default-upload="false" @change="d => pick(d.fileList)">
+      <n-button secondary :loading="busy.imp">导入 JSON</n-button>
+    </n-upload>
+    <n-button secondary :disabled="!rows.length" @click="exportJson">导出 JSON</n-button>
+  </template>
+</AdminList>
+<AdminEditor v-model:show="showEditor" :wide="true" title="设置模型定价" :busy="busy.save" action="预览改价" @submit="save">
+  <section class="ae-block">
+    <h3>匹配规则</h3>
+    <div class="ae-grid">
+      <label>模型名<n-input v-model:value="p.model_pattern" placeholder="精确型号或前缀，如 gpt-*"/></label>
+      <label>适用分组<n-select v-model:value="p.group_id" :options="gopts"/></label>
+      <label>计费模式<n-select v-model:value="p.billing_mode" :options="MODE_OPTS"/></label>
+      <label>备注<n-input v-model:value="p.notes" placeholder="可选，显示在模型名下方"/></label>
+    </div>
+    <small>分组价优先于全局价，精确型号优先于前缀。同名同分组的规则将被覆盖。</small>
+  </section>
+  <section class="ae-block" v-if="p.billing_mode==='token'">
+    <h3>基础价格 <small>美元 / 百万 Token</small></h3>
+    <div class="ae-grid ae-four">
+      <label v-for="r in rates" :key="r.key">{{ r.label }}
+        <n-input-number v-model:value="p[r.key]" :min="0" :step="r.step" :show-button="false"><template #prefix>$</template></n-input-number>
+      </label>
+    </div>
+    <template v-if="!p.price_rules.tiers.length">
+      <div class="ae-threshold">
+        <label>长档阈值 <n-input-number v-model:value="p.long_threshold" :clearable="false" :min="0" :step="1000"/></label>
+        <small>填 0 关闭长档，单价留空沿用基础价。</small>
+      </div>
+      <div v-if="p.long_threshold>0" class="ae-grid ae-four">
+        <label v-for="r in rates" :key="r.key">长档{{ r.label }}
+          <n-input-number v-model:value="p['long_'+r.key]" :min="0" :step="r.step" clearable :show-button="false" placeholder="基础价">
+            <template #prefix>$</template>
+          </n-input-number>
+        </label>
+      </div>
+    </template>
+  </section>
+  <section class="ae-block" v-if="p.billing_mode==='per_request'">
+    <div class="ae-grid"><label>默认单价（美元 / 次）
+      <n-input-number v-model:value="p.per_request_price" :min="0" :step="0.001"><template #prefix>$</template></n-input-number>
+    </label></div>
+  </section>
+  <div v-if="p.billing_mode==='per_request'" class="ae-block">
+    <h3>图片分辨率定价</h3><p>按请求尺寸的短边归档，1K ≤ 1024，2K ≤ 2048，其余为 4K。留空使用默认单价。</p>
     <div class="maas-fields"><label v-for="k in resolutions" :key="k">{{k}} · 美元 / 张
       <n-input-number :min="0" :show-button="false" clearable placeholder="默认单价" v-model:value="p.price_rules.image[k]"/></label></div>
   </div>
+  <n-collapse class="ae-block" :key="p.billing_mode" :default-expanded-names="expandedRules">
+  <n-collapse-item v-if="p.billing_mode!=='free'" name="advanced"
+    :title="p.billing_mode==='token' ? '上下文区间、思考等级与时段倍率' : '时段倍率'">
   <template v-if="p.billing_mode==='token'">
-    <div class="maas-rule">
-      <div class="admin-split"><b>上下文区间定价</b><n-button size="small" type="primary" secondary @click="addTier" :disabled="p.price_rules.tiers.length>=32">＋ 添加区间</n-button></div>
-      <p>按输入与缓存读写总量匹配，包含两端。未命中按基础价，缓存留空沿用基础价。设置区间后替代原长档。</p>
+    <div class="ae-block">
+      <div class="admin-split"><h3>上下文区间定价</h3><n-button size="small" type="primary" secondary @click="addTier" :disabled="p.price_rules.tiers.length>=32">＋ 添加区间</n-button></div>
+      <p>按输入和缓存总量匹配，含上下限。区间替代长档，未命中或缓存留空沿用基础价。</p>
       <div class="maas-fields" v-for="(t,i) in p.price_rules.tiers" :key="i">
         <label v-for="(title,k) in {minimum:'下限',maximum:'上限',input_price:'输入 /1M',output_price:'输出 /1M',cache_read_price:'缓存读 /1M',cache_write_price:'缓存写 /1M'}" :key="k">
           {{title}}<n-input-number :min="0" :precision="['minimum','maximum'].includes(k)?0:undefined" :show-button="false" :placeholder="k==='maximum'?'不限':k==='minimum'?'0':'基础价'" v-model:value="t[k]"/></label>
         <n-button text type="error" @click="p.price_rules.tiers.splice(i,1)">移除</n-button>
       </div>
     </div>
-    <div class="maas-rule">
-      <b>思考等级倍率</b><p>对整次调用计价。未设置的等级按 1 倍。</p>
+    <div class="ae-block">
+      <h3>思考等级倍率</h3><p>未设置的等级按 1 倍。</p>
       <div class="maas-fields"><label v-for="level in levels" :key="level">{{level}}
       <n-input-number :min="0" :max="1000" :show-button="false" placeholder="× 1" v-model:value="p.price_rules.effort[level]"/></label></div>
     </div>
   </template>
-  <div class="maas-rule" v-if="p.billing_mode!=='free'">
-    <div class="admin-split"><b>时段倍率</b><n-button type="primary" secondary size="small" :disabled="p.price_rules.windows.length>=48"
+  <div class="ae-block">
+    <div class="admin-split"><h3>时段倍率</h3><n-button type="primary" secondary size="small" :disabled="p.price_rules.windows.length>=48"
       @click="p.price_rules.windows.push({start:'00:00',end:'08:00',multiplier:1})">＋ 添加时段</n-button></div>
     <p>北京时间，包含开始时刻，不含结束时刻。可跨午夜，与分组和思考倍率相乘。</p>
     <div class="maas-fields" v-for="(w,i) in p.price_rules.windows" :key="i">
@@ -1714,34 +1740,24 @@
       <n-button text type="error" @click="p.price_rules.windows.splice(i,1)">移除</n-button>
     </div>
   </div>
-  <n-collapse style="margin-top:15px"><n-collapse-item title="试算用量与请求参数" name="sample">
+  </n-collapse-item>
+  <n-collapse-item title="试算用量与请求参数" name="sample">
     <div class="maas-fields">
       <label>分辨率<n-select v-model:value="sample.size" clearable placeholder="默认单价" :options="selectOpts(resolutions)"/></label>
       <label>思考等级<n-select v-model:value="sample.effort" clearable placeholder="未指定" :options="selectOpts(levels)"/></label>
       <label>北京时间<input type="time" :value="sample.clock" @change="sample.clock=$event.target.value||null"/></label>
     </div>
-    <div class="catalog-pair"><label v-for="(text,k) in samples" :key="k">{{ text }}
+    <div class="maas-fields"><label v-for="(text,k) in samples" :key="k">{{ text }}
       <n-input-number v-model:value="sample[k]" :precision="0" :min="k==='units'?1:0" :clearable="false"/></label></div>
   </n-collapse-item></n-collapse>
-  <div class="admin-impact" style="margin-top:16px">
-    保存后，{{ gname(p.group_id) || '所有分组' }}中匹配「{{ p.model_pattern || '待填写模型名' }}」的后续请求会按定价优先级匹配此规则。
-    <template v-if="p.billing_mode === 'free'">此规则按免费计费。</template>
-    <template v-else-if="p.billing_mode === 'per_request'">按分辨率或默认单价乘实际份数，再按分组和时段倍率结算。</template>
-    <template v-else>按输入、输出及缓存用量分别计价，再按分组策略结算。</template>
-    同模型名与范围的现有规则会被覆盖。
-  </div>
-  <template #footer><n-space justify="end" align="center">
-    <n-button size="small" @click="showEditor = false">取消</n-button>
-    <n-button size="small" secondary @click="reset">清空</n-button>
-    <n-button type="primary" size="small" :loading="busy.save" @click="save">
-      预览改价</n-button>
-  </n-space></template>
-</n-modal>
+  <template #extra><n-button quaternary :disabled="busy.save" @click="reset">清空</n-button></template>
+</AdminEditor>
 <n-drawer v-model:show="history" width="min(540px,100vw)">
   <n-drawer-content title="价格变更记录" closable><CatalogHistory kind="price"/></n-drawer-content>
 </n-drawer>
-<n-modal :show="!!preview" @update:show="v=>{if(!v)preview=null}" preset="card" title="确认价格影响" style="width:min(760px,calc(100vw - 24px))">
-  <template v-if="preview">
+<AdminEditor :show="!!preview" @update:show="v=>{if(!v)preview=null}" title="确认价格影响" :wide="true"
+  :busy="busy.save" :danger="!!preview?.id" cancel="返回" :action="preview?.id ? '确认删除' : '确认保存'" @submit="confirm">
+  <section class="ae-block ae-preview" v-if="preview">
     <h3>{{ preview.rule.model_pattern }} · {{ gname(preview.rule.group_id) || '全局' }}</h3>
     <div class="admin-impact">{{ preview.previous ? rateText(preview.previous) : '新增规则' }} → {{ preview.id ? '删除并重新匹配' : rateText(preview.rule) }}</div>
     <p>共影响 {{ preview.impacts.length }} 项授权组合。试算包含分组倍率，只有余额扣费分组会扣款。历史账单保持原价。</p>
@@ -1754,36 +1770,9 @@
       <p v-if="!preview.impacts.length">目前没有授权型号的有效价格发生变化。保存后，未来匹配的型号仍会使用这条规则。</p>
     </div>
     <p class="catalog-meta">试算用量为普通输入 {{sample.in_tok}}、输出 {{sample.out_tok}}、缓存读 {{sample.cache_read}}、缓存写 {{sample.cache_write}}，按次 {{sample.units}} 份。删除后依次匹配分组、全局与参考价，无价则拒绝调用。</p>
-    <n-space justify="end"><n-button @click="preview=null">返回</n-button>
-      <n-button :type="preview.id ? 'error' : 'primary'" :loading="busy.save" @click="confirm">{{ preview.id ? '确认删除' : '确认保存' }}</n-button></n-space>
-  </template>
-</n-modal>
+  </section>
+</AdminEditor>
 
-<n-card class="console-table-card" size="small" title="当前价格">
-  <div class="console-toolbar">
-    <n-input v-model:value="filter" clearable placeholder="搜索模型或备注" style="width:220px;max-width:100%"/>
-    <n-select :options="gopts" v-model:value="byGroup" clearable placeholder="全部分组" style="width:165px"/>
-    <n-select :options="MODE_OPTS" v-model:value="byMode" clearable placeholder="全部模式" style="width:146px"/>
-    <n-space :size="8" align="center">
-    <n-button size="small" secondary :loading="busy.seed" @click="seed">
-      导入种子价目</n-button>
-    <n-upload :show-file-list="false" accept=".json" :default-upload="false"
-      @change="(d) => pick(d.fileList)">
-      <n-button size="small" secondary :loading="busy.imp">导入 JSON</n-button>
-    </n-upload>
-    <n-button size="small" secondary :disabled="!rows.length"
-      @click="exportJson">导出 JSON</n-button>
-    </n-space>
-  </div>
-  <template #header-extra><n-text depth="3">{{ view.length }} / {{ rows.length }} 条</n-text></template>
-  <n-data-table :columns="cols" :data="view" size="small" :bordered="false"
-    :single-line="false" :scroll-x="1120" :max-height="520" virtual-scroll
-    :row-key="(r) => r.id"/>
-  <n-text depth="3" style="font-size:11.5px;display:block;margin-top:10px">
-    解析顺序:分组专属精确名 → 分组专属 prefix* → 全局精确名 → 全局 prefix* →
-    内置价目表 → 免费兜底。改价只影响之后的请求,历史账单读各自快照。
-  </n-text>
-</n-card>
 </Load>`,
   };
   /* ---------------- tab 4 用户 ---------------- */
@@ -2495,7 +2484,12 @@
   const Invites = { components:{Codes}, template:"<Codes invite/>" };
 
   const ANN_LEVEL_OPTS = ["info", "success", "warning", "error"].map(
-    (v) => ({ label: P.ANN_LEVEL[v] + "(" + v + ")", value: v }));
+    value => ({ label: P.ANN_LEVEL[value], value }));
+  const ANN_AUDIENCE = [
+    { value: "members", label: "全部登录用户" },
+    { value: "public", label: "官网与控制台" },
+    { value: "group", label: "指定分组" },
+  ];
   const ANN_MODE_OPTS = ["silent", "popup"].map(
     (v) => ({ label: P.ANN_MODE[v], value: v }));
   const NEW_ANN = () => ({ title: "", body: "", level: "info",
@@ -2514,7 +2508,7 @@
   };
 
   const Announcements = {
-    components: { Load, AdminIntro },
+    components: listComponents,
     setup() {
       const rows = ref([]);
       const show = ref(false);
@@ -2565,7 +2559,7 @@
           ? api("PATCH", "/admin/announcements/" + editing.value, body)
           : api("POST", "/admin/announcements", body);
         p.then(() => {
-          msg.success(editing.value ? "公告已更新" : "公告已发布");
+          msg.success(!f.active ? "草稿已保存" : editing.value ? "公告已更新" : "公告已发布");
           show.value = false;
           return notify();
         }).catch((e) => msg.error(e.message))
@@ -2587,136 +2581,92 @@
           .catch((e) => msg.error(e.message)),
       });
 
-      const cols = [
-        { title: "公告", key: "title", minWidth: 260, fixed: "left",
-          render: (r) => stack(h(naive.NSpace, { size: 5, align: "center" },
-            () => [tag(r.level, P.ANN_LEVEL[r.level] || r.level),
-              h("span", { style: { fontWeight: 600 } }, r.title),
-              r.pinned ? tag("default", "置顶") : null,
-              tag(r.audience==="public"?"warning":"default", r.audience==="public"?"公开到官网":r.audience==="group"?"分组 #"+r.group_id:"登录用户"),
-              r.priority ? tag("default","优先级 "+r.priority) : null,
-              r.notify_mode === "popup" ? tag("info", "弹窗") : null,
-              r.active ? null : tag("error", "草稿"),
-              /* 已发布但落在窗口外的,状态跟草稿不是一回事,要分开说。 */
-              r.active && windowText(r) ? tag("warning", windowText(r)) : null]),
-            /* 正文在列表里只给一行预览,全文在编辑弹窗里看。 */
-            String(r.body || "").replace(/\s+/g, " ").slice(0, 68) +
-              (String(r.body || "").length > 68 ? "…" : "")) },
-        { title: "展示窗口", key: "starts_at", width: 148,
-          render: (r) => (!r.starts_at && !r.ends_at ? muted("立即 · 永久")
-            : stack(h("span", MONO_ATTR,
-                r.starts_at ? absTime(r.starts_at).slice(0, 16) : "立即"),
-              r.ends_at ? "至 " + absTime(r.ends_at).slice(0, 16) : "永久")) },
-        { title: "已读", key: "read_count", width: 88, align: "right",
-          render: (r) => h("span", MONO_ATTR,
-            (r.read_count || 0) + " / " + (r.user_count || 0)) },
-        /* 发布人并进发布时间的副行:单开一列要 168px,把「已读」挤到横向滚动里去了。 */
-        { title: "发布", key: "created_at", width: 152,
-          render: (r) => stack(h("span", MONO_ATTR, absTime(r.created_at)),
-            (r.by || "—") + (r.updated_at && r.updated_at !== r.created_at
-              ? " · 改于 " + relTime(r.updated_at) : "")) },
-        { title: "操作", key: "act", width: 236, fixed: "right",
-          render: (r) => h(naive.NSpace, { size: 6 }, () => [
-            h(naive.NButton, { size: "tiny", secondary: true,
-              onClick: () => openEdit(r) }, () => "编辑"),
-            h(naive.NButton, { size: "tiny", secondary: true,
-              onClick: () => patch(r, { pinned: !r.pinned },
-                r.pinned ? "已取消置顶" : "已置顶") },
-              () => (r.pinned ? "取消置顶" : "置顶")),
-            h(naive.NButton, { size: "tiny", secondary: true,
-              type: r.active ? "warning" : "success",
-              onClick: () => patch(r, { active: !r.active },
-                r.active ? "已下架" : "已发布") },
-              () => (r.active ? "下架" : "发布")),
-            h(naive.NButton, { size: "tiny", secondary: true, type: "error",
-              onClick: () => del(r) }, () => "删除"),
-          ]) },
+      const state = r => !r.active ? "草稿" : windowText(r) || "展示中";
+      const filters = [
+        { key: "state", placeholder: "全部状态", read: state,
+          options: ["展示中", "未开始", "已过期", "草稿"].map(value => ({ value, label: value })) },
+        { key: "audience", placeholder: "可见范围", options: ANN_AUDIENCE, read: r => r.audience || "members" },
       ];
-
-      const live = computed(() => rows.value.filter(
-        (r) => r.active && !windowText(r)).length);
-      return Object.assign({ rows, cols, show, busy, f, editing, openNew,
-        submit, live, groups, ANN_LEVEL_OPTS, ANN_MODE_OPTS, nf }, s);
+      const searchText = r => [r.title, r.body, r.by].join(" ");
+      const audience = r => r.audience === "group"
+        ? groups.value.find(g => g.value === r.group_id)?.label || "分组 #" + r.group_id
+        : r.audience === "public" ? "官网与控制台" : "登录用户";
+      const cols = [
+        { title: "公告", key: "title", cell: "al-main", render: r => h("div", { class: "al-identity" }, [
+          h("span", { class: ["al-logo", "al-" + r.level], title: P.ANN_LEVEL[r.level] },
+            [ic(({ warning: "alert", error: "xCircle", success: "circleCheck" })[r.level] || "bell", 18)]),
+          pair([r.pinned ? h("span", { class: "al-mark" }, "置顶") : null, h("strong", { title: r.title }, r.title)],
+            (P.ANN_LEVEL[r.level] || r.level) + " · " + String(r.body || "").replace(/\s+/g, " ").slice(0, 100)),
+        ]) },
+        { title: "状态", key: "state", width: "96px", render: r => pair(
+          statusDot(state(r), ({ "展示中": "positive", "未开始": "warning" })[state(r)] || "subtle"),
+          r.priority ? "优先级 " + r.priority : null) },
+        { title: "可见范围", key: "audience", width: "13%",
+          render: r => pair(audience(r), P.ANN_MODE[r.notify_mode || "silent"]) },
+        { title: "展示时间", key: "starts_at", width: "145px",
+          render: r => pair(r.starts_at ? absTime(r.starts_at).slice(0, 16) : "立即",
+            r.ends_at ? "至 " + absTime(r.ends_at).slice(0, 16) : "永久") },
+        { title: "已读 / 总人数", key: "read_count", width: "12%", render: r => h("div", { class: "al-reads" }, [
+          h("span", [nf(r.read_count || 0), h("span", { class: "al-subtle" }, " / " + nf(r.user_count || 0))]),
+          r.user_count > 0 ? h("progress", { value: r.read_count || 0, max: r.user_count, "aria-label": "已读人数" }) : null,
+        ]) },
+        { title: "发布信息", key: "created_at", width: "17%", render: r => pair(
+          absTime(r.created_at), (r.by || "—") + (r.updated_at && r.updated_at !== r.created_at ? " · 改于 " + relTime(r.updated_at) : "")) },
+        actionCol(r => rowActions(r.title, () => openEdit(r), [
+          { label: r.pinned ? "取消置顶" : "置顶", icon: r.pinned ? "arrowDown" : "arrowUp",
+            run: () => patch(r, { pinned: !r.pinned }, r.pinned ? "已取消置顶" : "已置顶") },
+          { label: r.active ? "下架" : "发布", icon: r.active ? "minusCircle" : "circleCheck",
+            run: () => patch(r, { active: !r.active }, r.active ? "已下架" : "已发布") },
+          { label: "删除", icon: "trash", danger: true, run: () => del(r) },
+        ])),
+      ];
+      const live = computed(() => rows.value.filter(r => state(r) === "展示中").length);
+      return Object.assign({ rows, cols, filters, searchText, show, busy, f, editing, openNew,
+        submit, live, groups, ANN_LEVEL_OPTS, ANN_MODE_OPTS, ANN_AUDIENCE }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<AdminIntro title="公告" note="可按分组发布或公开到官网。已读数按符合条件的启用账号计算，版本记录在站点运营中查看。">
-  <n-button type="primary" @click="openNew">发布公告</n-button>
+<AdminIntro title="站点公告">
+  <n-button type="primary" @click="openNew">＋ 新建公告</n-button>
 </AdminIntro>
-<div class="console-resource-strip">
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ nf(live) }}</span><span class="console-inline-stat-label">当前展示中</span></div>
-  <div class="console-inline-stat"><span class="console-inline-stat-value">{{ nf(rows.length) }} / 50</span><span class="console-inline-stat-label">已保存公告 / 上限</span></div>
-</div>
-<n-card class="console-table-card" size="small" title="公告列表">
-  <n-data-table :columns="cols" :data="rows" size="small" :bordered="false"
-    :single-line="false" :scroll-x="1000" :row-key="(r) => r.id"/>
-  <n-text depth="3" style="font-size:11.5px;display:block;margin-top:10px">
-    公告出现在所有登录用户的顶栏铃铛里,置顶的排最前。已读状态按用户存库(换设备也
-    保持),改动正文会让已读过的人重新看到红点。「已读」列是读过的人数 / 总用户数。
-    上限 50 条。
-  </n-text>
-</n-card>
-
-<n-modal :show="show" preset="card" style="max-width:600px" :bordered="false"
-  :title="editing ? '编辑公告' : '发布公告'"
-  @update:show="(v) => show = v">
-  <n-space vertical :size="14">
-    <n-form-item label="标题" :show-feedback="false" label-placement="top">
-      <n-input v-model:value="f.title" placeholder="一句话说清这条公告是什么"
-        maxlength="120" show-count/>
-    </n-form-item>
-    <n-form-item label="正文" :show-feedback="false" label-placement="top">
-      <n-input v-model:value="f.body" type="textarea" :rows="6"
-        placeholder="支持换行,按原样显示,不解析 Markdown"
-        maxlength="4000" show-count/>
-    </n-form-item>
-    <div class="sale-fields">
-      <label>可见范围<n-select v-model:value="f.audience" :options="[{value:'members',label:'全部登录用户'},{value:'public',label:'公开到官网与控制台'},{value:'group',label:'指定分组'}]"/></label>
-      <label v-if="f.audience==='group'">目标分组<n-select v-model:value="f.group_id" :options="groups" placeholder="选择分组"/></label>
-      <label>优先级（置顶后按数值从高到低）<n-input-number v-model:value="f.priority" :min="0" :max="99" :precision="0"/></label>
+<AdminList title="公告列表" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
+  placeholder="搜索标题、正文或发布人" empty="暂无公告">
+  <template #summary>
+    <span>展示中 <b>{{ live }}</b></span>
+    <span>草稿 <b>{{ rows.filter(r => !r.active).length }}</b></span>
+    <span>已保存 <b>{{ rows.length }} / 50</b></span>
+  </template>
+</AdminList>
+<AdminEditor v-model:show="show" :title="editing ? '编辑公告' : '新建公告'" :busy="busy"
+  :action="!f.active ? '保存草稿' : editing ? '保存修改' : '发布公告'" @submit="submit">
+  <section class="ae-block">
+    <h3>公告内容</h3>
+    <div class="ae-grid">
+      <label class="ae-full">标题<n-input v-model:value="f.title" placeholder="输入公告标题" maxlength="120" show-count/></label>
+      <label class="ae-full">正文<n-input v-model:value="f.body" type="textarea" :rows="5"
+        placeholder="输入正文，支持换行" maxlength="4000" show-count/>
+        <small v-if="editing">修改正文会将公告重新标为未读。</small>
+      </label>
+      <label class="ae-full">详情链接<n-input v-model:value="f.link" placeholder="可选，站内路径或 HTTPS 链接"/></label>
     </div>
-    <n-input v-model:value="f.link" placeholder="详情链接（可选，站内路径或 HTTPS）"/>
-    <n-grid :cols="2" :x-gap="12" :y-gap="12">
-      <n-gi><n-form-item label="级别" :show-feedback="false"
-        label-placement="top">
-        <n-select v-model:value="f.level" :options="ANN_LEVEL_OPTS"/>
-      </n-form-item></n-gi>
-      <n-gi><n-form-item label="提醒方式" :show-feedback="false"
-        label-placement="top">
-        <n-select v-model:value="f.notify_mode" :options="ANN_MODE_OPTS"/>
-      </n-form-item></n-gi>
-      <n-gi><n-form-item label="开始展示(空=立即)" :show-feedback="false"
-        label-placement="top">
-        <n-date-picker v-model:value="f.starts_at" type="datetime" clearable
-          style="width:100%"/>
-      </n-form-item></n-gi>
-      <n-gi><n-form-item label="结束展示(空=永久)" :show-feedback="false"
-        label-placement="top">
-        <n-date-picker v-model:value="f.ends_at" type="datetime" clearable
-          style="width:100%"/>
-      </n-form-item></n-gi>
-    </n-grid>
-    <n-space :size="24">
-      <n-space :size="8" align="center">
-        <span style="font-size:12.5px">置顶</span>
-        <n-switch v-model:value="f.pinned" size="small"/>
-      </n-space>
-      <n-space :size="8" align="center">
-        <span style="font-size:12.5px">立即发布</span>
-        <n-switch v-model:value="f.active" size="small"/>
-      </n-space>
-    </n-space>
-    <n-text depth="3" style="font-size:11.5px">
-      「登录弹窗」会在用户下次进控制台时弹一次,关掉即算已读、不再弹;「仅铃铛」只进
-      铃铛列表。关掉「立即发布」存成草稿,用户端看不到,之后在列表里点「发布」再放出去。
-    </n-text>
-  </n-space>
-  <template #footer><n-space justify="end">
-    <n-button size="small" @click="show = false">取消</n-button>
-    <n-button size="small" type="primary" :loading="busy" @click="submit">
-      {{ editing ? '保存' : '发布' }}</n-button>
-  </n-space></template>
-</n-modal>
+  </section>
+  <section class="ae-block">
+    <h3>展示设置</h3>
+    <div class="ae-grid">
+      <label>公告级别<n-select v-model:value="f.level" :options="ANN_LEVEL_OPTS"/></label>
+      <label>提醒方式<n-select v-model:value="f.notify_mode" :options="ANN_MODE_OPTS"/></label>
+      <label>可见范围<n-select v-model:value="f.audience" :options="ANN_AUDIENCE"/></label>
+      <label>优先级（0–99）<n-input-number v-model:value="f.priority" :min="0" :max="99" :precision="0"/></label>
+      <label class="ae-full" v-if="f.audience==='group'">目标分组<n-select v-model:value="f.group_id" :options="groups" placeholder="选择分组"/></label>
+      <label>开始时间<n-date-picker v-model:value="f.starts_at" type="datetime" clearable placeholder="立即展示"/></label>
+      <label>结束时间<n-date-picker v-model:value="f.ends_at" type="datetime" clearable placeholder="永久展示"/></label>
+    </div>
+    <div class="ae-switches">
+      <span>置顶<n-switch aria-label="置顶" v-model:value="f.pinned"/></span>
+      <span>发布<n-switch aria-label="发布" v-model:value="f.active"/></span>
+    </div>
+  </section>
+</AdminEditor>
 </Load>`,
   };
 
@@ -3749,7 +3699,8 @@
       const searchFields={mode:"计费方式",policy:"结算方式",group_id:"分组 ID",account_id:"上游账号 ID",stream:"请求类型",
         effort:"思考等级",resolution:"图片分辨率",min_cost:"最低费用 ($)",max_cost:"最高费用 ($)",min_tokens:"最少 Token",
         max_tokens:"最多 Token",min_ms:"总耗时大于 (ms)",max_ms:"总耗时上限 (ms)",min_first_ms:"首字大于 (ms)",max_first_ms:"首字上限 (ms)"};
-      const choices={mode:MODE_OPTS,policy:[...POLICY_OPTS,{value:"subscription",label:"订阅套餐"}],
+      const withCodes = list => list.map(({ label, value }) => ({ label: label + "(" + value + ")", value }));
+      const choices={mode:withCodes(MODE_OPTS),policy:[...withCodes(POLICY_OPTS),{value:"subscription",label:"订阅套餐"}],
         stream:[{value:true,label:"流式"},{value:false,label:"非流式"}],
         resolution:["1K","2K","4K"].map(value=>({label:value,value})),
         effort:["none","minimal","low","medium","high","xhigh","max"].map(value=>({label:value,value}))};
