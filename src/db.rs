@@ -61,6 +61,11 @@ impl Db {
             ] {
                 c.prepare(sql)?;
             }
+            // Compatible additive migration: channels.param_override (nullable JSON).
+            let cols = rows(&c, "PRAGMA table_info(channels)", [])?;
+            if !cols.iter().any(|r| r["name"] == "param_override") {
+                c.execute("ALTER TABLE channels ADD COLUMN param_override TEXT", [])?;
+            }
         }
         Ok(Self {
             path: Arc::new(path.into()),
@@ -196,5 +201,31 @@ pub fn bind(v: &Value) -> rusqlite::types::Value {
             .map(Sql::Integer)
             .unwrap_or_else(|| Sql::Real(n.as_f64().unwrap())),
         _ => Sql::Text(v.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_db_gains_param_override_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.db");
+        // Fresh DB from schema.sql already has the column; drop it to
+        // simulate a pre-feature database, then reopen to run migration.
+        {
+            let db = Db::open(&path, "free").unwrap();
+            db.startup(|c| {
+                c.execute("ALTER TABLE channels DROP COLUMN param_override", [])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path, "free").unwrap();
+        let cols = db
+            .startup(|c| rows(c, "PRAGMA table_info(channels)", []))
+            .unwrap();
+        assert!(cols.iter().any(|r| r["name"] == "param_override"));
     }
 }

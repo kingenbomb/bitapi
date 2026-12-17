@@ -785,6 +785,9 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             pool::legacy::probe(&app, id.parse().map_err(|_| Error::missing())?, action, &cx).await
         }
         ("POST", "/api/admin/channels/discover") => channels::discover(&app, &cx).await,
+        ("POST", "/api/admin/channels/health-check-all") => {
+            gateway::diagnostics::health_check_all(&app).await
+        }
         ("POST", path) if path.starts_with("/api/admin/channels/") && path.ends_with("/test") => {
             let name = path
                 .trim_start_matches("/api/admin/channels/")

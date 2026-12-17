@@ -2935,7 +2935,7 @@
   /* 后端收结构化值也收文本;表单里用文本(多行 / a=b),回填时把对象拍平成文本。 */
   const kvText = (obj) => Object.keys(obj || {}).map((k) => k + "=" + obj[k]).join("\n");
   const blankChannel = () => ({ type: "openai", video_specs:"", name: "", base_url: "", chat_path: "/chat/completions",
-    models: "", model_map: "", headers: "", timeout: 0, key_concurrency: 0, notes: "" });
+    models: "", model_map: "", headers: "", param_override: "", timeout: 0, key_concurrency: 0, notes: "" });
 
   const channelBase = (value) => {
     let base = value.trim().replace(/\/+$/, "");
@@ -3309,6 +3309,31 @@
       const gptFiles = ref([]);
       const gptFileInput = ref(null);
       const gptError = ref("");
+      const circuitEnabled = ref(true), circuitBusy = ref(false);
+      const circuitText = (r) => {
+        const c = r.circuit || {};
+        if (!circuitEnabled.value) return "";
+        if (c.state === "open") return "熔断中 · " + new Date(c.open_until * 1000).toLocaleTimeString("zh-CN") + " 后可重试";
+        if (c.state === "half_open") return "熔断半开 · 待探活";
+        return c.failures ? "连续失败 " + c.failures + " 次" : "";
+      };
+      const toggleCircuit = async (on) => {
+        circuitBusy.value = true;
+        try {
+          const x = await api("PATCH", "/admin/channels/circuit", { enabled: on });
+          circuitEnabled.value = x.circuit_enabled;
+          msg.success("渠道熔断已" + (on ? "开启" : "关闭"));
+          await s.reload();
+        } catch (e) { msg.error(e.message); }
+        finally { circuitBusy.value = false; }
+      };
+      const resetCircuit = async (r) => {
+        try {
+          await api("POST", "/admin/channels/" + encodeURIComponent(r.name) + "/circuit/reset", {});
+          msg.success(r.name + " 熔断已重置");
+          await s.reload();
+        } catch (e) { msg.error(e.message); }
+      };
       const testDlg = ref(null), lastHealth = ref(null), healthScope = ref("first");
       const healthCount = computed(()=>probePlan(view.value, healthScope.value).count);
       const openTest = r => { testDlg.value = probePlan([r], "channel", !!providerFor(r.type)); };
@@ -3325,6 +3350,7 @@
 
       const s = useFetch(() => api("GET", "/admin/channels"),r => {
         rows.value = r.channels || [];
+        circuitEnabled.value = r.circuit_enabled !== false;
         providers.value=r.providers||[];
         for (const p of providers.value) typeLabels[p.id]=p.name;
         if (requestedProvider) {
@@ -3345,6 +3371,7 @@
         Object.assign(form, { type: r.type || "openai", video_specs:(c.video_specs || []).join(", "), name: r.name, base_url: c.base_url || "",
           chat_path: c.chat_path || "/chat/completions", models: (r.models || []).join("\n"),
           model_map: kvText(c.model_map), headers: kvText(c.headers),
+          param_override: c.param_override && Object.keys(c.param_override).length ? JSON.stringify(c.param_override, null, 2) : "",
           timeout: c.timeout || 0, key_concurrency: c.key_concurrency || 0,
           notes: c.notes || "" });
         if (bind.value && !r.models.includes(bind.value)) form.models += "\n" + bind.value;
@@ -3367,6 +3394,7 @@
         const pendingKey = isNew.value ? discoveryKey.value.trim() : "";
         const body = { type: form.type, base_url: form.base_url.trim(), chat_path: form.chat_path.trim(),
           models: [...selected.value], model_map: form.model_map, headers: form.headers,
+          param_override: form.param_override,
           timeout: Number(form.timeout) || 0,
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
         if (form.type === "video") body.video_specs = form.video_specs.split(/[，,\s]+/).filter(Boolean);
@@ -3510,6 +3538,7 @@
         ...(providerFor(r.type) ? [{key:"plugin",label:"管理反代插件"}] : []),
         ...(r.source === "data" && !r.plugin_blocked ? [{key:"edit",label:bind.value && !r.models.includes(bind.value) ? "绑定型号" : "编辑渠道"}] : []),
         {key:"routing",label:"调整路由"},
+        ...((r.circuit && r.circuit.state !== "closed") ? [{key:"circuit-reset",label:"重置熔断"}] : []),
         {key:"models",label:"查看模型"},
         {key:"pool",label:"查看号池"},
         {key:"logs",label:"调用记录"},
@@ -3520,6 +3549,7 @@
         if (k === "plugin") { location.hash = adminLink("plugins",{provider:r.type}); return; }
         if (k === "edit") return openEdit(r);
         if (k === "routing") return openRoute(r);
+        if (k === "circuit-reset") return resetCircuit(r);
         if (k === "import") return r.name === "gpt" ? openGPT() : openKeys(r);
         if (k === "remove") return remove(r);
         location.hash = adminLink(k,{channel:r.name});
@@ -3532,6 +3562,7 @@
               r.shared_key ? tag("info", "共享 Key") : null,
               providerFor(r.type) ? h("a",{href:adminLink("plugins",{provider:r.type}),class:"console-text-link"},"反代插件") : null,
               r.plugin_blocked ? tag("warning","插件未启用") : r.disabled ? tag("warning", "已下线") : null,
+              circuitText(r) ? tag(r.circuit.state === "open" ? "error" : "warning", circuitText(r)) : null,
               r.kind === "generation" ? tag("default", "生成") : null,
               ["image","video","speech"].includes(r.type) ? tag("info", {image:"图片",video:"视频",speech:"语音"}[r.type]) : null,
               r.proxy ? tag("default", "转发") : null]),
@@ -3576,6 +3607,7 @@
         keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, startHealth, lastHealth, closeTest,
         provider,providerFor,typeOptions,selectType,...picker,
         singleKey,closeKeys,nf, MONO,
+        circuitEnabled, circuitBusy, toggleCircuit, circuitText,
         gptDlg, gptText, gptForce, gptBusy, gptResult, gptFiles, gptFileInput, gptError,
         openGPT, doGPTImport, readGPTFiles,
         gptAction: (action) => ({ imported: "新增", updated: "更新", skipped: "跳过", failed: "失败" }[action] || action),
@@ -3586,6 +3618,8 @@
 <AdminIntro title="渠道与资源" note="管理上游渠道、模型路由与账号库存。">
   <n-button tag="a" href="#/admin?tab=models" secondary>模型管理</n-button>
   <n-button v-if="rows.some(r=>r.name==='gpt')" secondary @click="openGPT">导入 GPT 账号</n-button>
+  <span style="display:inline-flex;align-items:center;gap:6px">渠道熔断
+    <n-switch :value="circuitEnabled" :loading="circuitBusy" aria-label="渠道熔断总开关" @update:value="toggleCircuit"/></span>
   <n-button type="primary" @click="openNew">新建兼容渠道</n-button>
 </AdminIntro>
 <n-alert v-if="bind" style="margin-bottom:14px" type="info" closable @close="bind=''">正在接入 {{bind}}。可选择已有渠道的「绑定型号」，也可新建兼容渠道。</n-alert>
@@ -3630,6 +3664,7 @@
       <div class="admin-split"><b>{{r.name}}</b>
         <n-switch :value="!r.disabled" :aria-label="'切换渠道 '+r.name" :loading="busyCh===r.name" :disabled="!!busyCh||r.plugin_blocked" @update:value="v=>setOn(r,v)"/></div>
       <p>{{r.source==='data'?'控制台创建':'内置渠道'}} · {{typeLabels[r.type]||r.type}} {{r.shared_key?' · 共享 Key':''}} {{r.plugin_blocked?' · 插件未启用':r.disabled?' · 已下线':''}}</p>
+      <p v-if="circuitText(r)"><n-tag size="small" :type="r.circuit.state==='open'?'error':'warning'">{{circuitText(r)}}</n-tag></p>
       <div class="admin-split"><span>模型</span><a :href="adminLink('models',{channel:r.name})">{{r.models.length}} 个 · {{r.last_route.length}} 个唯一</a></div>
       <div class="admin-split"><span>可用账号</span><a :href="adminLink('pool',{channel:r.name})">{{r.proxy && !r.pool.total?'转发渠道':(r.pool.active||0)+' / '+(r.pool.total||0)}}</a></div>
       <div class="admin-split"><span>优先级 / 权重</span><button class="admin-identity" @click="openRoute(r)">{{r.priority}} / {{r.weight}} · 调整</button></div>
@@ -3747,6 +3782,10 @@
           </label>
           <label v-if="!provider">额外请求头
             <n-input v-model:value="form.headers" type="textarea" :autosize="{minRows:1,maxRows:6}" placeholder="X-Title=bit-api"/>
+          </label>
+          <label>参数覆盖 <small>JSON 对象，输出上限取较小值。模型、流式开关和计费份数不可覆盖。</small>
+            <n-input v-model:value="form.param_override" type="textarea" :autosize="{minRows:1,maxRows:6}"
+              placeholder='{"max_tokens":8192,"temperature":0.7}'/>
           </label>
           <n-grid :cols="2" :x-gap="12">
             <n-gi><n-form-item label="超时 (秒，0 默认)" :show-feedback="false" label-placement="top">

@@ -2284,6 +2284,286 @@ async fn sms_previews_and_registration_proof_are_bound_to_the_recipient() {
 }
 
 #[tokio::test]
+async fn channel_override_reserves_effective_limit_and_settles_unexpected_usage() {
+    let s = TestSite::new().await;
+    let hits = s.mock.count.clone();
+    let address = spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(b): Json<Value>| async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(b["model"], "upstream");
+            assert_eq!(b["max_tokens"], 1);
+            assert_eq!(b["temperature"], 0.2);
+            Json(
+                json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1200,"completion_tokens":1}}),
+            )
+        }),
+    ))
+    .await;
+    let channel = json!({"base_url":format!("{address}/v1"),"models":["local"],
+        "model_map":{"local":"upstream"},"param_override":{"max_tokens":1000,"temperature":0.2}});
+    value(
+        s.client
+            .patch(format!("{}/api/admin/channels/demo", s.root))
+            .bearer_auth(&s.admin)
+            .json(&channel)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let too_large = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.root))
+        .bearer_auth(&s.key)
+        .json(&json!({"model":"local","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), 402);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    let result = value(s.call("overrun", "hi", false, 1).send().await.unwrap()).await;
+    assert_eq!(result["choices"][0]["message"]["content"], "ok");
+    close(&s.get("me").await["balance"], -0.202);
+    let hold = s
+        .app
+        .db
+        .run(|c| {
+            db::one(
+                c,
+                "SELECT state, debt FROM wallet_holds WHERE request_id='overrun'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(hold["state"], "settled");
+    close(&hold["debt"], 0.202);
+    assert_eq!(
+        s.call("overrun", "hi", false, 1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        s.call("next", "hi", false, 1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        402
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(s.get("admin/usage").await["total"], 1);
+}
+
+#[tokio::test]
+async fn channel_circuit_rejects_stale_success_and_allows_one_recovery_probe() {
+    let s = TestSite::new().await;
+    let wait_for_upstream =
+        || tokio::time::timeout(std::time::Duration::from_secs(5), s.mock.inside.notified());
+    let older = tokio::spawn(s.call("before-open", "wait", false, 1).send());
+    wait_for_upstream().await.unwrap();
+    for i in 0..5 {
+        let r = s
+            .call(&format!("failure-{i}"), "fail", false, 1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+    }
+    s.mock.go.notify_one();
+    value(older.await.unwrap().unwrap()).await;
+    assert_eq!(
+        s.get("admin/channels").await["channels"][0]["circuit"]["state"],
+        "open"
+    );
+    assert_eq!(
+        s.post("admin/channels/demo/test", json!({})).await["ok"],
+        true
+    );
+    assert_eq!(
+        s.call("blocked", "hi", false, 1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    s.app
+        .db
+        .run(|c| {
+            let mut states = db::setting(c, "channel_circuits", json!({}))?;
+            states["demo"]["open_until"] = json!(1);
+            db::put_setting(c, "channel_circuits", &states)
+        })
+        .await
+        .unwrap();
+    let recovery = tokio::spawn(s.call("recovery", "wait", false, 1).send());
+    wait_for_upstream().await.unwrap();
+    assert_eq!(
+        s.call("second-probe", "hi", false, 1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    s.mock.go.notify_one();
+    value(recovery.await.unwrap().unwrap()).await;
+    assert_eq!(
+        s.get("admin/channels").await["channels"][0]["circuit"]["state"],
+        "closed"
+    );
+    close(&s.get("me").await["balance"], 0.4);
+}
+
+#[tokio::test]
+async fn channel_stream_retry_keeps_choices_separate_and_limits_health_reports() {
+    let s = TestSite::new().await;
+    let address=spawn(Router::new().route("/v1/chat/completions",post(|Json(b):Json<Value>|async move{
+        assert_eq!(b["model"],"upstream");
+        if b["stream"]!=true {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"stream_required"}}))).into_response();
+        }
+        assert_eq!(b["stream_options"]["include_usage"],true);
+        let prompt = &b["messages"][0]["content"];
+        let choices=if b["n"]==2 {
+            json!([{"index":1,"delta":{"content":"B","reasoning_content":"why-B","tool_calls":[{"index":0,"id":"b","function":{"name":"second","arguments":"{}"}}]},"finish_reason":"tool_calls"},
+                   {"index":0,"delta":{"content":"A","reasoning_content":"why-A","tool_calls":[{"index":0,"id":"a","function":{"name":"first","arguments":"{}"}}]},"finish_reason":"tool_calls"}])
+        } else {
+            let size=if prompt=="large" {270_000} else {300};
+            json!([{"index":0,"delta":{"content":format!("fake-upstream{}","x".repeat(size))},"finish_reason":"stop"}])
+        };
+        let part=json!({"id":"chatcmpl-123","model":"upstream","choices":choices});
+        let usage=json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":4,"total_tokens":6}});
+        let done=if prompt=="cut"{""}else{"data: [DONE]\n\n"};
+        ([("content-type","text/event-stream")],format!("data: {part}\n\ndata: {usage}\n\n{done}")).into_response()
+    }))).await;
+    s.app.db.run(move |c| {
+        c.execute("UPDATE channels SET base_url=?,models=json_array('paused','local') WHERE name='demo'",[format!("{address}/v1")])?;
+        c.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at) VALUES('model','paused',1,'{}',?,?)",rusqlite::params![json!({"published":false}).to_string(),bit_api::now()])?;
+        Ok(())
+    }).await.unwrap();
+    let result=value(s.client.post(format!("{}/v1/chat/completions",s.root))
+        .bearer_auth(&s.key).json(&json!({"model":"local","messages":[{"role":"user","content":"pair"}],"n":2,"max_tokens":5}))
+        .send().await.unwrap()).await;
+    assert_eq!(result["model"], "local");
+    assert_eq!(result["usage"]["total_tokens"], 6);
+    for (i, (content, name)) in [("A", "first"), ("B", "second")].into_iter().enumerate() {
+        let choice = &result["choices"][i];
+        assert_eq!(choice["index"], i);
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["content"], content);
+        assert_eq!(
+            choice["message"]["reasoning_content"],
+            format!("why-{content}")
+        );
+        assert_eq!(choice["message"]["tool_calls"][0]["function"]["name"], name);
+    }
+    let path = "admin/channels/health-check-all";
+    let unauth = s
+        .client
+        .post(format!("{}/api/{path}", s.root))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let report = s.post(path, json!({})).await;
+    assert_eq!(report["passed"], 1, "{report}");
+    let probe = &report["results"][0];
+    assert_eq!(probe["model"], "local");
+    assert!(probe.get("identity").is_none());
+    assert!(!report.to_string().contains("fake-upstream"));
+    let reply = probe["reply"].as_str().unwrap();
+    assert_eq!(reply.len(), 200);
+    assert!(reply.starts_with("***"));
+    for prompt in ["large", "cut"] {
+        let probe = s
+            .post("admin/channels/demo/test", json!({"prompt":prompt}))
+            .await;
+        assert_eq!(probe["ok"], false, "{probe}");
+        assert!(probe.get("reply").is_none());
+    }
+    close(&s.get("me").await["balance"], 0.99);
+    assert_eq!(s.get("admin/usage").await["total"], 1);
+}
+
+#[tokio::test]
+async fn channel_responses_path_translates_chat_and_preserves_native_input() {
+    let s = TestSite::new().await;
+    let address = spawn(Router::new().route(
+        "/v1/responses",
+        post(|Json(b): Json<Value>| async move {
+            assert_eq!(b["model"], "upstream");
+            assert_eq!(b["stream"], true);
+            assert_eq!(b["max_output_tokens"], 5);
+            assert!(b.get("max_tokens").is_none());
+            if b["input"].is_array() {
+                assert_eq!(b["input"][0]["content"][0]["text"], "test");
+            } else {
+                assert_eq!(b["input"], "native");
+                assert_eq!(b["tools"][0]["type"], "web_search");
+            }
+            let data = json!({"id":"resp_fixture","model":"upstream","status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"pong"}]}],
+            "usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}});
+            let event = json!({"type":"response.completed","response":data});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {event}\n\n"),
+            )
+        }),
+    ))
+    .await;
+    s.app.db.run(move |c|{
+        c.execute("UPDATE channels SET base_url=?,chat_path='/responses',param_override=? WHERE name='demo'",
+            [format!("{address}/v1"),json!({"max_tokens":5}).to_string()])?;
+        Ok(())
+    }).await.unwrap();
+    let probe = s
+        .post(
+            "admin/channels/demo/test",
+            json!({"model":"local","prompt":"test"}),
+        )
+        .await;
+    assert_eq!(probe["reply"], "pong", "{probe}");
+    let chat = value(
+        s.call("responses-chat", "test", false, 8)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(chat["choices"][0]["message"]["content"], "pong");
+    assert_eq!(chat["model"], "local");
+    let chat_stream = s
+        .call("responses-stream", "test", true, 8)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        chat_stream.contains("pong") && chat_stream.contains("[DONE]"),
+        "{chat_stream}"
+    );
+    let native=value(s.client.post(format!("{}/v1/responses",s.root)).bearer_auth(&s.key)
+        .json(&json!({"input":"native","model":"local","max_output_tokens":8,"tools":[{"type":"web_search"}]}))
+        .send().await.unwrap()).await;
+    assert_eq!(native["model"], "local");
+    assert_eq!(native["output"][0]["content"][0]["text"], "pong");
+    close(&s.get("me").await["balance"], 0.988);
+}
+
+#[tokio::test]
 async fn channel_probes_check_stream_completion_and_keep_offline_routes_private() {
     let s = TestSite::new().await;
     let path = "admin/channels/demo/test";
