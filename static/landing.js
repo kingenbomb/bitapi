@@ -363,7 +363,7 @@
       if (item.link) {
         const a=document.createElement("a");
         a.href=item.link;
-        a.textContent="查看详情 ↗";
+        a.textContent="查看详情";
         a.rel="noopener noreferrer";
         details.append(a);
       }
@@ -372,7 +372,7 @@
     }
     canTry = flags.playground !== false;
     if (!canTry) {
-      set("guide-try", "查看模型 ↗");
+      set("guide-try", "查看模型");
       set("guide-note", "先确认可用模型与价格，再使用密钥接入。");
     }
     if (flags.public_models) loadModels();

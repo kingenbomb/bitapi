@@ -15,6 +15,18 @@ test('public pages, lazy modules and their assets ship together', () => {
   verifyAssets(root, tracked);
 });
 
+test('homepage routing controls share the SDK picker and each have a signal path', () => {
+  const home = read('home.html');
+  assert.match(home, /src="\/static\/landing\.js"[\s\S]+src="\/static\/ui\/home\.js"/);
+  assert.equal((home.match(/id="guide-model"/g) || []).length, 1);
+  const nodes = [...home.matchAll(/data-model="(\w+)"/g)];
+  assert.ok(nodes.length);
+  for (const [, key] of nodes) {
+    assert.ok(home.includes('id="' + key + '-wire"'), key);
+    assert.ok(home.includes('href="#' + key + '-wire"'), key);
+  }
+});
+
 test('deployment and CI use the Rust service', () => {
   const image = read('Dockerfile');
   const service = read('deploy/bit-api.service');

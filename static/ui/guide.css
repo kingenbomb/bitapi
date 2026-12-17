@@ -1,6 +1,5 @@
 body { background:var(--console-canvas); }
 .guide-header { padding-block:14px; }
-.guide-brand img { filter:hue-rotate(211deg) saturate(1.7); }
 .guide-layout { gap:var(--ui-space); padding-top:30px; grid-template-columns:212px minmax(0,1fr); }
 .guide-aside nav,.guide-intro,.guide-section,.quiet-button {
   background:var(--console-surface); border:var(--ui-panel);

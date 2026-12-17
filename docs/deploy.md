@@ -74,6 +74,8 @@ sudo journalctl -u bit-api.service -n 50
 
 二进制默认从工作目录读取 `home.html`、`portal.html`、`portal-app.js`、`mcp.html` 和整个 `static/`。自定义资源根目录用 `BITAPI_ASSETS`。前端无需打包，必须和服务一起更新。`node --test tests/assets.cjs` 检查资源引用、Git 跟踪状态和按需加载的模块关系。
 
+首页由 [站点脚本](../static/landing.js) 读取公开设置和模型目录，[首页交互](../static/ui/home.js) 将首屏选择与接入示例联动。更新后从 `/` 点选模型图标，核对代码、试调与密钥链接中的型号。关闭公开目录或没有匹配的对话模型时，图标仅作演示。
+
 ## 喜鹊插件运行环境
 
 第三方插件需要 Node.js 24，安装依赖需要 Bun。将 `core/magpie_*.mjs` 放在资源根目录的 `core/` 下，确保服务用户的 `PATH` 包含运行时所在的绝对路径。执行 `node --version`、`bun --version` 检查。基础网关和控制台可以独立运行。

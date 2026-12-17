@@ -189,7 +189,7 @@ html.dark body { background:var(--console-canvas); }
   font-size:20px; letter-spacing:-.02em; font-weight:700; text-decoration:none;
 }
 .console-sidebar .brand > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.console-sidebar .brandmark { width:33px; height:33px; border-radius:10px; filter:hue-rotate(211deg) saturate(1.72) brightness(1.04); }
+.console-sidebar .brandmark { width:33px; height:33px; border-radius:10px; }
 .console-workspace-switch {
   display:flex; gap:3px; padding:3px; border-radius:9px; margin:14px 12px 2px; background:var(--console-soft);
 }
@@ -859,7 +859,7 @@ html.dark .console-primary-nav a:is(:hover,[aria-current]) { color:var(--console
   display:inline-flex; gap:12px; align-items:center; color:inherit; text-decoration:none; max-width:100%;
   font-size:25px; font-weight:800; letter-spacing:-.035em; line-height:1.35;
 }
-.authbrand .brandmark { width:40px; height:40px; filter:hue-rotate(211deg) saturate(1.72) brightness(1.1); border-radius:12px; }
+.authbrand .brandmark { width:40px; height:40px; border-radius:12px; }
 .authbrand span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .auth-caption { font-size:clamp(23px,2.2vw,38px); font-weight:650; line-height:1.35; }
 .auth-theme {

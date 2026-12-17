@@ -1,90 +1,162 @@
-/* 首页保留模型目录、示例、站点开关与入口，操作和统计沿用控制台的样式。 */
-:root,html.dark {
-  --font:var(--console-font); --paper:var(--console-canvas); --ink:var(--console-ink);
-  --muted:var(--console-secondary); --rule:var(--console-line);
-  --orange:var(--console-accent); --lime:var(--console-accent-soft); --dark:var(--console-surface);
+/* 首页的屏幕适配与动效。 */
+@media (min-width:961px) and (max-height:820px) {
+  :root { --header:72px }
+  .integrations { padding-top:14px }
+  .wordmarks { padding-top:20px }
 }
-.site-header,.site-footer { background:var(--console-surface); }
-.header-inner { height:auto; min-height:68px; padding-block:10px; }
-.brand,.footer-top .brand { font-size:22px; letter-spacing:-.5px; }
-.brand img,.guide-brand img { filter:hue-rotate(211deg) saturate(1.7); width:30px; height:30px; }
-.site-header nav { color:var(--muted); font-weight:500; }
-.button,.theme-button,.code-toolbar button,.guide-model select,.site-bar :is(select,button) {
-  border-radius:var(--ui-control-radius); background:var(--console-surface); color:var(--ink); border:var(--ui-panel);
+@media (min-width:961px) and (max-width:1180px) {
+  .shell { width:90% }
+  .hero-layout { min-height:510px }
+  .hero-copy { padding-left:0 }
+  .hero-description { max-width:25em }
+  .wide { display:none }
+  .benefits,.hookup { gap:5% }
+  nav { gap:2.1vw }
 }
-.button { min-height:42px; font-weight:550; font-size:14px; padding:10px 18px; gap:16px; }
-.button-small { min-height:38px; padding:8px 14px; }
-.button-orange,.button-dark,.skip-link,.cta-circle { color:white; background:#415bb8; border-color:transparent; }
-.button:hover,.cta-link:hover .cta-circle { transform:none; border-color:var(--orange); }
-.button-orange:hover,.button-dark:hover,.cta-link:hover .cta-circle { background:#354da3; }
-.hero { padding-top:40px; gap:24px; }
-.hero .eyebrow,.art-caption,.orbit-sticker,.statement-strip,.big-spark,.feature-tag,
-.section-kicker .eyebrow,.hookup-copy .eyebrow,.faq-section .eyebrow,.final-cta .eyebrow,.hero-bottom > span { display:none; }
-.hero h1 { font-size:clamp(42px,4.8vw,72px); margin:0; letter-spacing:-.035em; line-height:1.25; font-weight:750; }
-.hero-description { font-size:16px; line-height:1.85; margin-top:20px; }
-.hero-note { font-size:13px; letter-spacing:0; }
-.hero-art { width:100%; max-width:495px; justify-self:center; }
-.orbit { filter:hue-rotate(210deg) saturate(.64); }
-.endpoint-card,.stat,.features article,.code-panel,.dark .code-panel,.faq-list,#rank-list {
-  background:var(--console-surface); color:var(--ink); border:var(--ui-panel);
-  border-radius:var(--console-radius); box-shadow:var(--console-shadow);
+@media (max-width:1130px) {
+  .header-inner:has(a[href="#company"]:not([hidden])) #navigation { gap:1.5vw; font-size:14px }
+  .header-inner { gap:14px }
+  .header-actions { gap:10px }
+  .brand { font-size:24px; gap:7px }
+  .brand img { width:34px; height:34px }
+  .catalog-top { gap:18px 30px }
+  .code-toolbar button { font-size:13px }
+  #copybtn span { display:none }
 }
-.endpoint-card { transform:none; padding:16px 20px; }
-.endpoint-label { color:var(--muted); font-size:10px; letter-spacing:.08em; }
-.endpoint-card code { font-size:clamp(14px,1.5vw,18px); color:var(--ink); }
-.endpoint-card button,.connection-hub,.top-rank { background:var(--lime); color:var(--orange); border:0; border-radius:8px; }
-.endpoint-card button:hover { background:var(--orange); color:var(--paper); }
-.hero-bottom,.section-kicker { justify-content:flex-end; }
-.hero-bottom { padding-top:16px; border-color:var(--rule); }
-.text-link,.hero-bottom a,.steps a>span { font-size:13px; letter-spacing:0; color:var(--orange); border:0; }
-.models-section,.why-section,.hookup-section,.faq-section,.site-section { padding-block:clamp(36px,4vw,68px); }
-.section-heading { margin-top:12px; gap:24px; }
-.section-heading h2,.hookup-section h2,.faq-section h2,.final-cta h2,.site-section h2 {
-  font-size:clamp(27px,2.65vw,42px); letter-spacing:-.025em; font-weight:700; line-height:1.38; margin-top:0;
+@media (max-width:960px) {
+  :root { --header:68px; --section:64px }
+  .shell { width:90% }
+  #menu { display:inline-flex }
+  .header-actions { margin-left:auto }
+  #navigation {
+    position:absolute; top:100%; left:0; width:100%; display:none; align-items:stretch; flex-direction:column;
+    gap:3px; background:var(--paper); box-shadow:0 15px 24px #14328014; max-height:calc(100dvh - var(--header));
+    overflow:auto; border-top:1px solid var(--fine); padding:12px 5% 22px;
+  }
+  #navigation.open { display:flex }
+  #navigation a { padding:10px }
+  .hero-layout { min-height:475px; grid-template-columns:46% 54% }
+  .hero-copy { padding-left:0 }
+  .hero-description { font-size:15px }
+  .wide { display:none }
+  h1 { margin:18px 0; font-size:5.95vw }
+  .hero-actions { margin-top:26px; gap:12px }
+  .hero-actions .button { height:46px; font-size:15px; min-width:126px; padding-inline:16px }
+  .integrations { padding-bottom:48px }
+  .wordmarks { font-size:2.17vw; padding-top:26px }
+  .benefits,.hookup,.faq-section { gap:36px }
+  .illustration { min-height:350px; padding:32px 20px }
+  .diagram span:not(code span),.sdk code { font-size:14px; padding:12px 14px }
+  .diagram .hub img { width:38px; height:38px }
+  .hookup { grid-template-columns:minmax(0,1fr) }
+  .instructions { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.1fr); column-gap:48px; align-content:start }
+  .instructions>* { grid-column:1 }
+  .steps { grid-column:2; grid-row:1/6 }
+  .catalog-top { gap:16px 24px }
+  .catalog-top h2 { flex-basis:100% }
+  .catalog .button { margin-left:auto }
+  .faq-section { grid-template-columns:25% minmax(0,1fr) }
 }
-.stats { grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:var(--ui-space); margin-top:28px; border:0; padding:0; }
-.stats .stat { padding:var(--ui-inset); display:flex; flex-direction:column-reverse; gap:10px; border:var(--ui-panel); }
-.stat>div { min-height:0; }
-.stat strong,#n-price { color:var(--ink); font-size:clamp(26px,2.6vw,38px); font-weight:700; letter-spacing:0; }
-.stat p,.stat-note,.steps p,.features p,.code-note { font-size:13px; }
-.provider-row { padding-top:24px; gap:20px 30px; }
-.why-section,.final-cta { background:transparent; color:var(--ink); border-block:var(--ui-panel); }
-.why-section h2>span { color:inherit; }
-.why-section .section-heading>p,.features p,.connection-sub,.connection-hub .connection-sub,.connection-arrow { color:var(--muted); }
-.connection { border:0; margin:24px 0; padding:14px 0; }
-.connection-hub { font-size:clamp(18px,2vw,24px); }
-.features { gap:var(--ui-space); }
-.features article,.faq-list,#rank-list { padding:var(--ui-inset); }
-.features h3 { font-size:20px; margin-top:6px; }
-.features p { margin-top:8px; max-width:none; }
-.feature-number,.tab[aria-selected="true"] { color:var(--orange); border-color:var(--orange); }
-.code-toolbar,.code-note,.tab { color:var(--muted); border-color:var(--rule); }
-.code-toolbar { background:var(--console-soft); }
-.code-toolbar button { font-size:12px; }
-.code-note>span { background:var(--console-positive); }
-#code { color:var(--ink); font-size:12px; }
-#code .c { color:var(--console-positive); }
-.faq-list details:last-child,.public-rank:last-child { border-bottom:0; }
-.faq-list { padding-block:0; }
-.cta-inner { padding-block:36px; }
-.cta-circle { width:64px; height:64px; font-size:32px; border-radius:16px; }
-.cta-link { margin:0; gap:10px; }
-@media(max-width:800px) {
-  .hero { gap:10px; padding-top:32px; }
-  .hero-art { max-width:350px; margin:0 auto; }
-  .hero-copy { padding:0; }
-  .endpoint-card { bottom:5px; left:0; width:100%; }
-  .connection { gap:12px; }
-  .connection-hub { padding:12px; }
-  .features article { border:var(--ui-panel); }
+@media (max-width:720px) {
+  :root { --header:64px; --section:48px }
+  .shell { width:calc(100% - 40px) }
+  .brand { font-size:22px; gap:6px }
+  .brand img { width:31px; height:31px }
+  .header-actions { gap:5px }
+  .console { height:36px; font-size:13px; padding-inline:13px }
+  #themebtn,#menu { width:36px; height:36px }
+  #menu { margin-right:-7px }
+  .hero-layout { grid-template-columns:minmax(0,1fr); text-align:center; padding:clamp(34px,7svh,58px) 0 0 }
+  .hero::before {
+    background:radial-gradient(ellipse 66% 29% at 55% 74%,var(--sky),transparent),linear-gradient(transparent,var(--wash) 74%,transparent);
+  }
+  .gateway-label { padding:4px 12px; font-size:13px; gap:6px }
+  h1 { font-size:clamp(42px,11.9vw,64px); line-height:1.17; margin:15px 0 18px }
+  .hero-description { font-size:clamp(14px,3.55vw,16px); max-width:24em; margin-inline:auto; text-wrap:balance; line-height:1.8 }
+  .hero-actions { margin-top:24px }
+  .hero-art { width:min(110%,480px); justify-self:center; margin:15px 0 0; padding-bottom:10px }
+  .hero-copy .endpoint { justify-content:center }
+  .node {
+    box-shadow:inset 0 -1px 1px #c5d8ff7a,0 2px #e5ecff,0 4px #ccdcff,1px 9px 11px #4064b832,4px 18px 24px #3965d322;
+  }
+  .route-caption { margin-top:-5%; font-size:12px }
+  .route-info { font-size:12px; text-align:left; max-width:90% }
+  .integrations { padding:32px 0 42px }
+  .integrations p { font-size:13px; gap:12px }
+  .wordmarks { font-size:clamp(16px,3.8vw,20px); column-gap:18px; row-gap:16px; justify-content:center }
+  .benefits,.faq-section { grid-template-columns:minmax(0,1fr); gap:24px }
+  .benefits h2,.instructions h2 { margin-bottom:18px }
+  .illustration { border-radius:18px; min-height:315px }
+  summary { font-size:16px; padding:17px 0 }
+  details p { font-size:14px }
+  .catalog-top { display:grid; grid-template-columns:1fr auto; gap:22px 14px }
+  .catalog-top h2 { grid-area:1/1 }
+  .catalog .button { grid-area:1/2; height:38px; font-size:14px; padding:0 14px }
+  .stat { font-size:13px; gap:4px; align-items:start; flex-direction:column }
+  #vendrow { gap:16px 24px; font-size:14px }
+  #vendrow:not(:empty) { padding-block:22px; margin-top:24px }
+  .instructions { display:block }
+  .code-toolbar { padding:0 14px }
+  .code-tabs { gap:3vw }
+  .code-toolbar button { font-size:clamp(11px,3.3vw,14px); padding:16px 0 }
+  #copybtn { min-width:24px; justify-content:center }
+  #code { padding:16px; font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere }
+  .code-note { padding:12px 16px }
+  .site-bar { gap:8px }
+  .site-bar h2 { width:100% }
+  .site-bar button { padding:6px 10px }
+  #rank-total { font-size:13px }
+  footer { display:grid; justify-content:start; gap:16px; padding-block:32px }
+  footer nav { white-space:normal; column-gap:20px; font-size:13px }
 }
-@media(max-width:540px) {
-  .brand,.footer-top .brand { gap:6px; font-size:19px; }
-  .header-inner { gap:6px; }
-  .hero h1 { font-size:clamp(33px,10vw,45px); }
-  .hero-description { font-size:14px; }
-  .hero-actions .button { font-size:13px; padding:10px; gap:10px; }
-  .connection-sub { display:none; }
-  .connection { gap:8px; font-size:13px; }
-  .code-tabs .tab { font-size:11px; padding-inline:6px; }
+@media (max-width:380px) {
+  .shell { width:calc(100% - 32px) }
+  .console .icon { display:none }
+  .wordmarks { column-gap:16px; font-size:15px }
+  .diagram span:not(code span),.sdk code { font-size:13px; padding:10px }
+  .diagram.receipt { padding:16px }
+  .code-tabs { gap:7px }
+  .code-toolbar { padding:0 9px; gap:4px }
+  .code-toolbar button { font-size:11px }
+}
+
+/* Reverse the separation as the planes leave the viewport. */
+@media (prefers-reduced-motion:no-preference) {
+  html { scroll-behavior:smooth }
+  .hero-copy { animation:focus-in .74s var(--ease) backwards }
+  .plate { animation:assemble .94s var(--ease) backwards }
+  .base { --start:64px; --depth:.3 }
+  .middle { --start:12px; --depth:.6; animation-delay:.08s }
+  .crown { --start:-80px; --depth:1; animation-delay:.16s }
+  .node { animation:arrive .78s var(--ease) .32s backwards }
+  .node.claude,.node.deepseek { animation-delay:.44s }
+  .plate,.node { translate:calc(var(--mx,0px) * var(--depth,1)) calc(var(--my,0px) * var(--depth,1)) }
+  .node.openai,.node.gemini { --depth:-.7 }
+  .pulses use:not(.on) { animation:signal 4s ease-in-out 1s infinite }
+  .pulses .claude:not(.on),.pulses .deepseek:not(.on) { animation-delay:2.6s }
+  .diagram,.route-info,#navigation.open,details[open] p { animation:focus-in .42s var(--ease) }
+  .route-hint { animation:focus-in .54s var(--ease) .65s backwards }
+  @supports (animation-timeline:view()) {
+    .hero-art { view-timeline:--depart }
+    .scene,.plate > use,.crown > g {
+      animation:depart linear both; animation-timeline:--depart; animation-range:exit 0% exit 90%;
+    }
+    .plate > use,.crown > g { animation-name:separate }
+    .illustration,.code-panel { animation:unfold linear backwards; animation-timeline:view(); animation-range:entry 0% entry 60% }
+  }
+}
+@keyframes focus-in { from { opacity:0; transform:translateY(12px) } }
+@keyframes assemble { from { opacity:0; transform:translateY(var(--start)) } }
+@keyframes arrive { from { opacity:0; translate:0 -28px; scale:.85 } }
+@keyframes signal {
+  0%,65%,100% { opacity:0; stroke-dashoffset:30 }
+  6% { opacity:1 }
+  47% { opacity:1; stroke-dashoffset:-165 }
+  55%,64% { opacity:0; stroke-dashoffset:-200 }
+}
+@keyframes depart { to { opacity:.15; transform:translate3d(5%,10%,0) scale(.88) } }
+@keyframes separate { to { translate:0 var(--start) } }
+@keyframes unfold { from { opacity:.2; transform:perspective(1200px) translateY(35px) rotateX(10deg) scale(.97) } }
+@media (prefers-reduced-motion:reduce) {
+  *,*::before,*::after { transition:none!important }
 }
