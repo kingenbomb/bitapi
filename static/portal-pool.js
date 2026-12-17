@@ -110,7 +110,7 @@
       const modelCatalog = reactive({}), modelLoading = reactive({}), modelPending = new Map(), modelTimers = new Map();
       const modelsFor = (row, kind = "chat") => row ? [
         ...(kind === "image" ? ((modelCatalog[row.id] || {}).image_models || []) : []),
-        ...((modelCatalog[row.id] || {}).models || (row.channel === "gpt" ? [] : row.models.map((id) => ({ id, name: id }))))]
+        ...((modelCatalog[row.id] || {}).models || (row.channel === "gpt" ? [] : (row.test_models ?? row.models).map((id) => ({ id, name: id }))))]
         .map((model) => ({ label: (model.backend === "web" ? model.name : model.id + (kind === "image" ? " · Codex 生图工具" : "")) + (model.hidden ? " · 隐藏" : "") +
           (model.test_status ? " · " + ({ verified: "已验证", busy: "上次繁忙", failed: "上次失败", untested: "未测试" }[model.test_status] || "未测试") : ""), value: model.id })) : [];
       const modelScan = (row) => (row && modelCatalog[row.id] || {}).scan || {};
@@ -134,6 +134,7 @@
         modelPending.set(row.id, pending); return pending;
       };
       const modelHint = (row) => {
+        if (row?.shared_key) return "共享 Key · 仅测试所选账号，会使用贡献者的上游额度";
         if (!row || row.channel !== "gpt") return "使用此渠道配置的对话模型";
         const catalog = modelCatalog[row.id] || {};
         const scan = catalog.scan || {};
@@ -471,7 +472,7 @@
         finally { if (seq === detailRequestSeq) detail.loading = false; }
       };
       const openTest = (row, model = null) => {
-        if (test.running) return;
+        if (test.running || !canTest(row)) return;
         Object.assign(test, { show: true, row, kind: "chat", model: model || (modelsFor(row)[0] || {}).value || null, result: null, error: "" });
         loadTestModels(row);
       };
@@ -497,7 +498,7 @@
             test.result = await imageTest(root + "/accounts/" + aid + "/test-image", { model: test.model, prompt: test.prompt.trim() },
               message => { test.progress = message; }, testAbort);
           } else {
-            test.result = await api("POST", root + "/accounts/" + aid + "/test", { model: test.model }, { timeout: row.channel === "gpt" ? 35000 : 0 });
+            test.result = await api("POST", root + "/accounts/" + aid + "/test", { model: test.model }, { timeout: 35000 });
           }
           if (!test.result || typeof test.result.ok !== "boolean") throw new Error("测试接口未返回有效结果，请稍后重试");
         }
@@ -586,7 +587,7 @@
           setTimeout(() => URL.revokeObjectURL(url), 1000); msg.success("已导出 " + data.accounts.length + " 个账号");
         } catch (e) { msg.error(e.message); } finally { busy.value = ""; }
       };
-      const canTest = (r) => r.capabilities.includes("chat") && (r.channel === "gpt" || r.models.length > 0);
+      const canTest = (r) => r?.capabilities?.includes("chat") && (r.test_models ? r.test_models.length > 0 : r.channel === "gpt" || r.models.length > 0);
       const saveProxy = async () => {
         proxy.running = true; proxy.error = "";
         try { await api("POST", root + "/proxies", { name: proxy.name.trim(), url: proxy.url }); proxy.name = ""; proxy.url = ""; await loadOptions(); }
@@ -850,7 +851,7 @@
   </n-modal>
 
   <n-modal v-model:show="batch.show" preset="card" :title="ACTION[batch.action]+' · 操作预览'" class="pool-editor-modal" :mask-closable="!batch.running" :close-on-esc="!batch.running" :closable="!batch.running">
-    <n-alert :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span><span v-if="batch.action==='test'">每个账号会真实调用一次上游，可能消耗上游额度。</span></n-alert>
+    <n-alert :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span><span v-if="batch.action==='test'">逐个测试所选账号，含共享 Key。测试会消耗上游额度。</span></n-alert>
     <n-alert v-if="batch.error" type="error" :show-icon="false" style="margin-top:12px">{{ batch.error }}</n-alert>
     <div v-if="batch.edit && !batch.results.length" class="pool-batch-fields">
       <p>只修改勾选的字段，其他设置保持原值。</p>
@@ -929,7 +930,7 @@
           <div><span><Ic name="wallet" :size="15"/>账号计费</span><strong :title="'官方原价 ' + usd(detail.stats.summary.standard_cost)">{{ usd(detail.stats.summary.cost) }}</strong><small>原价 {{ usd(detail.stats.summary.standard_cost) }} × 账号倍率</small></div>
           <div><span><Ic name="user" :size="15"/>用户计费</span><strong :title="'官方原价 ' + usd(detail.stats.summary.standard_cost)">{{ usd(detail.stats.summary.user_cost) }}</strong><small>原价 {{ usd(detail.stats.summary.standard_cost) }} × 分组倍率</small></div>
         </div>
-        <div v-if="!hasStats" class="pool-detail-empty"><span class="pool-empty-mark"><Ic name="bars" :size="28"/></span><h3>还没有本站调用记录</h3><p>通过网关调用后，趋势、模型分布与请求明细会显示在这里。<br>账号测试单独保存在“测试与计划”，不计入调用统计。</p><n-button secondary @click="openTest(detail.row)">发送 hi 测试账号</n-button></div>
+        <div v-if="!hasStats" class="pool-detail-empty"><span class="pool-empty-mark"><Ic name="bars" :size="28"/></span><h3>还没有本站调用记录</h3><p>通过网关调用后，趋势、模型分布与请求明细会显示在这里。<br>账号测试单独保存在“测试与计划”，不计入调用统计。</p><n-button v-if="canTest(detail.row)" secondary @click="openTest(detail.row)">发送 hi 测试账号</n-button></div>
         <template v-else>
           <section class="pool-detail-section"><div class="pool-section-heading"><h3>每日请求</h3><span>近 30 天</span></div><BarChart :items="chartItems" color="var(--console-accent)" :height="130"/></section>
           <div class="pool-window-totals"><div v-for="key in ['5h','7d']" :key="key"><span><Ic name="clock" :size="14"/>近 {{ key }}</span><b>{{ nf(detail.stats.windows[key].requests) }} 次</b><small>{{ compact(detail.stats.windows[key].tokens) }} Token · {{ usd(detail.stats.windows[key].cost) }}</small></div></div>

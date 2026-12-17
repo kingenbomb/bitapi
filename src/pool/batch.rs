@@ -300,7 +300,7 @@ pub(crate) async fn bulk(app: &App, call: Arc<Call>) -> Result<Value> {
                     if v["ok"] == true {
                         Ok(())
                     } else {
-                        Err(Error::bad("测试未通过"))
+                        Err(Error::bad(v["error"].as_str().unwrap_or("测试未通过")))
                     }
                 })
         } else {

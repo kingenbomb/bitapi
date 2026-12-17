@@ -302,7 +302,6 @@ impl Ticket {
         c: &Connection,
         cx: &Call,
         owner: &Identity,
-        input: i64,
         final_body: &Value,
         rid: String,
     ) -> Result<Self> {
@@ -310,7 +309,7 @@ impl Ticket {
             return Err(Error::internal());
         }
         let b = &cx.body;
-        let capped = final_body;
+        let input = estimate_input(final_body);
         let name = required(b, "model")?;
         if !owner.allows(name) {
             return Err(Error::forbidden("无权访问该模型"));
@@ -354,7 +353,7 @@ impl Ticket {
 
         let at = now();
 
-        let max = output_limit(capped)?;
+        let max = output_limit(final_body)?;
         let units = match b.get("n") {
             None => 1,
             Some(n) => n
@@ -375,7 +374,7 @@ impl Ticket {
             if rate_card.is_null() {
                 return Err(Error::conflict("当前订阅不包含此模型"));
             }
-            let frozen = pricing::freeze(rate_card.clone(), b, at, &cx.path);
+            let frozen = pricing::freeze(rate_card.clone(), final_body, at, &cx.path);
             let (_, charge, _) = pricing::cost(&frozen, usage, 1.)?;
             subscription = subscriptions::admit(
                 c,
@@ -400,7 +399,7 @@ impl Ticket {
             if p.is_null() {
                 return Err(Error::forbidden("模型未定价"));
             }
-            price = pricing::freeze(p, b, at, &cx.path);
+            price = pricing::freeze(p, final_body, at, &cx.path);
         }
         let (_, estimate, _) = pricing::cost(&price, usage, rate)?;
         let quota = num(&key["quota"]);
@@ -623,23 +622,8 @@ impl Ticket {
         let mut gift = 0.;
         let at = now();
         if amount > 0. {
-            let hold = one(
-                c,
-                "SELECT reserved,gift_reserved FROM wallet_holds WHERE id=? AND state='pending' AND released_at IS NULL",
-                [self.id],
-            )?;
-            let f = funds(c, self.uid)?;
-            let spendable = num(&f["available"])
-                + (num(&hold["reserved"]) - num(&hold["gift_reserved"])).max(0.)
-                + num(&f["gift_available"])
-                + num(&hold["gift_reserved"]);
-            if amount > spendable + 1e-12 {
-                return Err(Error::payment(
-                    "INSUFFICIENT_BALANCE",
-                    "结算金额超过可用余额与预占额度".into(),
-                    json!({"available":spendable,"actual":amount}),
-                ));
-            }
+            // Once the upstream has performed the work, settle actual usage even
+            // when it exceeds the hold. Existing debt blocks the next admission.
             if scalar(
                 c,
                 "SELECT EXISTS(SELECT 1 FROM credit_ledger WHERE user_id=? AND idem_key=? AND reason='usage')",
@@ -798,24 +782,6 @@ pub fn estimate_input(body: &Value) -> i64 {
     ids + tokens(&parts.join("\n"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn final_override_cap_is_reserved() {
-        let mut body = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
-        crate::channels::apply_param_override(&mut body, &json!({"max_output_tokens":2048}));
-        assert_eq!(output_limit(&body).unwrap(), Some(2048));
-        assert!(estimate_input(&body) >= 0);
-    }
-
-    #[test]
-    fn output_limit_accepts_final_aliases() {
-        assert_eq!(output_limit(&json!({"max_tokens":128})).unwrap(), Some(128));
-        assert_eq!(output_limit(&json!({})).unwrap(), None);
-    }
-}
 pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
     write(c, |tx| {
         let h = one(tx, "SELECT * FROM wallet_holds WHERE id=?", [id])?;
@@ -886,4 +852,23 @@ pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_override_cap_is_reserved() {
+        let mut body = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        crate::channels::apply_param_override(&mut body, &json!({"max_output_tokens":2048}));
+        assert_eq!(output_limit(&body).unwrap(), Some(2048));
+        assert!(estimate_input(&body) >= 0);
+    }
+
+    #[test]
+    fn output_limit_accepts_final_aliases() {
+        assert_eq!(output_limit(&json!({"max_tokens":128})).unwrap(), Some(128));
+        assert_eq!(output_limit(&json!({})).unwrap(), None);
+    }
 }

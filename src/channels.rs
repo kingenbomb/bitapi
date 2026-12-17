@@ -91,6 +91,13 @@ pub fn param_override(v: &Value) -> Result<Value> {
             "param_override 不能覆盖计费份数或图像数量字段（n、num_images）",
         ));
     }
+    if TOKEN_CAPS
+        .iter()
+        .filter_map(|k| obj.get(*k))
+        .any(|v| !v.as_i64().is_some_and(|n| n > 0))
+    {
+        return Err(Error::bad("参数覆盖中的输出上限必须为正整数"));
+    }
     if out.to_string().len() > 16 * 1024 {
         return Err(Error::bad("param_override 过长"));
     }
@@ -255,6 +262,23 @@ pub(crate) async fn release_probe(app: &App, name: String, token: Option<String>
     }
 }
 
+fn reset_circuit(tx: &Connection, name: &str) -> Result<()> {
+    let mut all = circuits(tx)?;
+    if all.as_object_mut().and_then(|m| m.remove(name)).is_some() {
+        put_setting(tx, "channel_circuits", &all)?;
+    }
+    Ok(())
+}
+
+// While open only the active half-open probe owns the outcome. An older
+// in-flight request has no lease, even when there is no current probe.
+fn owns_outcome(state: &Value, token: Option<&str>) -> bool {
+    match token {
+        None => state["state"] != "open",
+        Some(id) => state["state"] == "open" && state["probe_token"] == id,
+    }
+}
+
 /// Record one upstream outcome. Success on a clean channel writes nothing,
 /// so the hot path stays read-only unless a breaker is actually engaged.
 pub async fn record_circuit(app: &App, name: String, token: Option<String>, success: bool) {
@@ -266,8 +290,7 @@ pub async fn record_circuit(app: &App, name: String, token: Option<String>, succ
             }
             let all = circuits(c)?;
             let state = &all[&name];
-            let held = state.get("probe_token").and_then(Value::as_str);
-            if held.is_some() && held != token.as_deref() {
+            if !owns_outcome(state, token.as_deref()) {
                 return Ok(());
             }
             if success && state["state"] != "open" && int(&state["failures"]) == 0 {
@@ -278,11 +301,7 @@ pub async fn record_circuit(app: &App, name: String, token: Option<String>, succ
                     return Ok(());
                 }
                 let mut all = circuits(tx)?;
-                let held = all[&name]
-                    .get("probe_token")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if held.is_some() && held.as_deref() != token.as_deref() {
+                if !owns_outcome(&all[&name], token.as_deref()) {
                     return Ok(());
                 }
                 let next = circuit_next(&all[&name], success, now());
@@ -509,8 +528,6 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
     }
     let disabled = setting(c, "disabled_channels", json!([]))?;
     let routing = setting(c, "channel_routing", json!({}))?;
-    let circuit_states = circuits(c)?;
-    let circuit_on = circuit_enabled(c)?;
     let rules = policies(c)?;
     let plugins = market::providers(c)?;
     for item in &mut list {
@@ -522,18 +539,15 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
         for key in ["model_map", "headers", "param_override"] {
             item[key] = decode(&item[key], json!({}));
         }
-        item["circuit"] = circuit_view(&circuit_states[&name], now());
-        item["circuit_enabled"] = json!(circuit_on);
         item["priority"] = json!(int(&route["priority"]));
         item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
         let plugin = plugins.iter().find(|p| p["id"] == item["type"]);
-        item["disabled"] = json!(
-            has(&disabled, &name)
-                || (!matches!(
-                    text(&item["type"]),
-                    "openai" | "image" | "speech" | "video" | "gpt"
-                ) && plugin.is_none_or(|p| p["enabled"] != true))
-        );
+        let blocked = !matches!(
+            text(&item["type"]),
+            "openai" | "image" | "speech" | "video" | "gpt"
+        ) && plugin.is_none_or(|p| p["enabled"] != true);
+        item["plugin_blocked"] = json!(blocked);
+        item["disabled"] = json!(has(&disabled, &name) || blocked);
         item["kind"] = if matches!(text(&item["type"]), "openai" | "gpt") || plugin.is_some() {
             json!("chat")
         } else {
@@ -569,6 +583,7 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
 }
 pub fn list(c: &Connection) -> Result<Value> {
     let channels = load(c)?;
+    let circuit_states = circuits(c)?;
     let mut pools = json!({});
     for row in rows(
         c,
@@ -602,10 +617,11 @@ pub fn list(c: &Connection) -> Result<Value> {
                     && !has(&ch["paused_models"], text(m))
             })
             .collect();
+        let test_models: Vec<_> = models.iter().filter(|m| chat_model(ch, text(m))).collect();
         let pool = pools.get(name).cloned().unwrap_or(json!({"total":0}));
-        out.push(json!({"name":name,"type":ch["type"],"models":models,"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
+        out.push(json!({"name":name,"type":ch["type"],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
             "shared_models":shared,"last_route":last,"paused_models":ch["paused_models"],"shared_key":int(&ch["shared_key"])!=0,
-            "circuit":ch["circuit"],"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
+            "circuit":circuit_view(&circuit_states[name],now()),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
     }
     let mut providers = market::providers(c)?;
     for p in &mut providers {
@@ -744,7 +760,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
         return list(c);
     }
     // Global circuit-breaker switch: PATCH /api/admin/channels/circuit
-    if path == ["circuit"] && cx.method == "PATCH" {
+    if path == ["circuit"] && cx.method == "PATCH" && b.get("enabled").is_some() {
         let on = b["enabled"]
             .as_bool()
             .ok_or_else(|| Error::bad("请指定熔断开关 enabled"))?;
@@ -763,8 +779,10 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
                 .find(|v| v["name"] == *name && v["private"] == true)
                 .ok_or_else(Error::missing)?;
             virtual_channel = true;
-            if !matches!(path, [_, "switch"] | [_, "routing"])
-                && !(matches!(path, [_, "keys"]) && plugin["stateless_keys"] == true)
+            if !matches!(
+                path,
+                [_, "switch"] | [_, "routing"] | [_, "circuit", "reset"]
+            ) && !(matches!(path, [_, "keys"]) && plugin["stateless_keys"] == true)
             {
                 return Err(Error::bad("内置渠道请通过插件或号池管理"));
             }
@@ -785,6 +803,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
             ("DELETE", [name]) => {
                 let n = tx.execute("DELETE FROM accounts WHERE channel=?", [*name])?;
                 tx.execute("DELETE FROM channels WHERE name=?", [*name])?;
+                reset_circuit(tx, name)?;
                 Ok(json!({"ok":true,"accounts_deleted":n}))
             }
             ("POST", [name, "keys"]) => {
@@ -811,11 +830,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
                 )
             }
             ("POST", [name, "circuit", "reset"]) => {
-                let mut all = circuits(tx)?;
-                if let Some(obj) = all.as_object_mut() {
-                    obj.remove(*name);
-                }
-                put_setting(tx, "channel_circuits", &all)?;
+                reset_circuit(tx, name)?;
                 Ok(json!({"ok":true,"name":name,"circuit":circuit_view(&Value::Null, now())}))
             }
             ("PATCH", [name, "switch"]) => {
@@ -886,6 +901,7 @@ mod tests {
         assert_eq!(body, json!({"n":1,"num_images":1}));
         assert!(param_override(&json!({"model":"x"})).is_err());
         assert!(param_override(&json!({"stream":true})).is_err());
+        assert!(param_override(&json!({"max_tokens":-5})).is_err());
         assert!(param_override(&json!("[1]")).is_err());
         assert!(param_override(&json!("not json")).is_err());
     }
@@ -900,13 +916,16 @@ mod tests {
             &json!({"half":{"state":"open","open_until":1,"probe_claimed_at":0}}),
         )
         .unwrap();
+        let before = now();
         assert!(write(&c, |tx| claim_probe(tx, "half")).unwrap().0);
         let state = circuits(&c).unwrap();
+        let claimed = int(&state["half"]["probe_claimed_at"]);
+        assert!((before..=now()).contains(&claimed));
         assert_eq!(circuit_gate(&state["half"], now()), CircuitGate::Block);
         assert!(!write(&c, |tx| claim_probe(tx, "half")).unwrap().0);
         assert_eq!(
             circuits(&c).unwrap()["half"]["probe_claimed_at"],
-            json!(now())
+            json!(claimed)
         );
     }
 
@@ -934,6 +953,18 @@ mod tests {
         }
         assert_eq!(state["half"]["probe_token"], json!(new.unwrap()));
         assert!(int(&state["half"]["probe_claimed_at"]) > 0);
+    }
+
+    #[test]
+    fn late_outcomes_never_reclose_an_open_circuit_or_replace_a_new_probe() {
+        let opened = circuit_next(&json!({"failures":4}), false, 100);
+        assert!(!owns_outcome(&opened, None));
+        assert!(!owns_outcome(&opened, Some("stale")));
+        let held = json!({"state":"open","probe_token":"current"});
+        assert!(owns_outcome(&held, Some("current")));
+        assert!(!owns_outcome(&held, Some("stale")));
+        assert!(!owns_outcome(&held, None));
+        assert!(!owns_outcome(&Value::Null, Some("current")));
     }
 
     #[test]

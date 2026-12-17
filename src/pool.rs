@@ -356,6 +356,16 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
                 item[k] = meta[format!("pool_{k}")].clone();
             }
         }
+        item["shared_key"] =
+            json!(int(&meta["shared_by"]) > 0 || ch.is_some_and(|v| int(&v["shared_key"]) != 0));
+        if let Some(ch) = ch {
+            let models = test_models(ch, &item["models"], &meta);
+            // Keep the configured catalog intact. Only send an override if the
+            // probe picker needs a subset of that catalog.
+            if models != item["models"] {
+                item["test_models"] = models;
+            }
+        }
         item["inflight"] = json!(
             app.active
                 .lock()
@@ -578,33 +588,44 @@ fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
         "tracking_since":setting(c,"pool_usage_tracking_since",Value::Null)?,"windows":{"5h":periods(now()-18000)?,"7d":periods(now()-604800)?}}),
     )
 }
-pub fn test_channel(c: &Connection, aid: i64) -> Result<Value> {
-    let acct = one(c, "SELECT channel,meta FROM accounts WHERE id=?", [aid])?;
+
+fn test_models(ch: &Value, models: &Value, meta: &Value) -> Value {
+    if ch["plugin_blocked"] == true {
+        return json!([]);
+    }
+    Value::Array(
+        models
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| {
+                channels::chat_model(ch, text(m))
+                    && !channels::has(&ch["paused_models"], text(m))
+                    && (int(&ch["shared_key"]) == 0
+                        || sharing::verified_for_test(ch, meta, text(m)))
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
+pub(crate) fn test_channel(c: &Connection, aid: i64, selection: &Value) -> Result<Value> {
+    let acct = batch::checked(c, aid, selection)?;
     let mut ch = channels::load(c)?
         .into_iter()
         .find(|v| v["name"] == acct["channel"])
         .ok_or_else(Error::missing)?;
-    ch["meta"] = acct["meta"].clone();
-    if ch.is_null() {
-        return Err(Error::missing());
+    if ch["plugin_blocked"] == true {
+        return Err(Error::bad("渠道插件未启用"));
     }
-    if !matches!(text(&ch["type"]), "openai" | "gpt")
-        || int(&ch["shared_key"]) != 0
-        || !decode(&ch["meta"], json!({}))["shared_by"].is_null()
-    {
-        return Err(Error::bad("只能测试站点管理的兼容对话账号"));
+    let meta = decode(&acct["meta"], json!({}));
+    if ch["type"] == "gpt" {
+        ch["models"] = json!(native::visible(&meta));
     }
-    let mut models = if ch["type"] == "gpt" {
-        json!(native::visible(&decode(&ch["meta"], json!({}))))
-    } else {
-        decode(&ch["models"], json!([]))
-    };
-    if let Some(names) = models.as_array_mut() {
-        names.retain(|m| channels::chat_model(&ch, text(m)));
-    }
-    ch["models"] = models;
+    ch["models"] = test_models(&ch, &ch["models"], &meta);
     Ok(ch)
 }
+
 pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {
     let id = || {
         tail.get(1)
@@ -628,9 +649,13 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, tail: &[&str]) -> Res
         ("GET", ["accounts", _]) => list(app, c, cx, Some(id()?)),
         ("GET", ["accounts", _, "stats"]) => stats(c, id()?, cx.n("days", 30).clamp(1, 90)),
         ("GET", ["accounts", _, "models"]) => {
-            let ch = test_channel(c, id()?)?;
+            let ch = test_channel(c, id()?, &Value::Null)?;
             if ch["type"] == "gpt" {
-                return native::catalog(c, id()?);
+                let mut catalog = native::catalog(c, id()?)?;
+                if let Some(items) = catalog["models"].as_array_mut() {
+                    items.retain(|item| channels::has(&ch["models"], text(&item["id"])));
+                }
+                return Ok(catalog);
             }
             let models: Vec<_> = ch["models"]
                 .as_array()
@@ -642,7 +667,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, tail: &[&str]) -> Res
         }
         ("PUT", ["accounts", _, "plan"]) => write(c, |tx| {
             let aid = id()?;
-            let ch = test_channel(tx, aid)?;
+            let ch = test_channel(tx, aid, &Value::Null)?;
             let model = required(&cx.body, "model")?;
             let interval = int(&cx.body["interval_seconds"]);
             let enabled = cx

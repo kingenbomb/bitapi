@@ -3055,8 +3055,195 @@
       matches, selected, available, allChecked, modelSearch, manual, choose, enterModels, limit, suggested };
   }
 
+  // A plan is a snapshot of the visible channels. Only explicit channel tests
+  // may address offline routes. Recheck that distinction on the server too.
+  function probePlan(channels, scope, pricing = false) {
+    const bulk = scope !== "channel", firstOnly = scope === "first";
+    const rows = [];
+    for (const channel of channels) {
+      const {name, models, paused_models, test_models} = channel;
+      const supported = new Set(test_models || models), paused = new Set(paused_models);
+      const blocked = channel.plugin_blocked ? "插件未启用" :
+        bulk && channel.disabled ? "已下线" : channel.pool && !channel.pool.active && !channel.proxy ? "无可用账号" : "";
+      const items = [];
+      for (const model of new Set(models)) {
+        const skip = blocked || (!supported.has(model) ? "非对话模型" : paused.has(model) ? "已暂停" : "");
+        items.push({ channel:name, model, skip });
+        if (firstOnly && !skip) break;
+      }
+      const primary = items.find(r => !r.skip);
+      if (primary) primary.primary = true;
+      if (!items.length) rows.push({ channel:name, model:"", skip:blocked || "无模型" });
+      else if (firstOnly) rows.push(primary || { channel:name, model:"", skip:blocked || "无可测模型" });
+      else rows.push(...items);
+    }
+    const channel = channels[0];
+    return {rows, bulk, firstOnly, pricing, count:rows.filter(r=>!r.skip).length,
+      name:bulk ? "渠道测活" : "测试渠道 · " + channel.name,
+      override:!bulk && !channel.shared_key && channel.type === "openai" && channel.source === "data" };
+  }
+
+  // Keep probes for a given channel serial so that a single-key channel
+  // cannot fail its own concurrency check. Other channels can run in parallel.
+  async function runProbes(rows, options, batch) {
+    const groups = new Map();
+    for (const row of rows) {
+      row.status = "queued";
+      row.result = null;
+      if (!groups.has(row.channel)) groups.set(row.channel, []);
+      groups.get(row.channel).push(row);
+    }
+    const queue = groups.values();
+    async function worker() {
+      for (const group of queue) {
+        for (const row of group) {
+          if (batch.stopping) return;
+          row.status = "running";
+          try {
+            const result = await api("POST", "/admin/channels/" + encodeURIComponent(row.channel) + "/test",
+              {model:row.model, ...options}, {timeout:35000});
+            if (typeof result?.ok !== "boolean") throw new Error("未收到有效的测试结果");
+            row.result = result;
+          } catch (e) {
+            row.result = {ok:false, error:e.message};
+            if (e.status === 401) batch.stopping = true;
+          }
+          row.status = row.result.ok ? "pass" : "fail";
+          if (row.result.ok) batch.passed++;
+          else batch.failed++;
+        }
+      }
+    }
+    await Promise.all(Array.from({length:Math.min(groups.size, 3)}, worker));
+    for (const row of rows) if (row.status === "queued") row.status = "stopped";
+  }
+
+  const ChannelTests = {
+    props:["plan","startImmediately"], emits:["close"],
+    setup(props,{emit}) {
+      const {rows,bulk} = props.plan;
+      const search = ref(""), sort = ref(0), page = ref(1), selected = reactive(new Set());
+      const stream = ref(false), endpoint = ref("auto"), active = ref(false);
+      const endpoints = [{label:"自动检测（默认）",value:"auto"},
+        {label:"Chat Completions",value:"chat"},{label:"Responses",value:"responses"}];
+      const labels = {queued:"排队中", running:"测试中", pass:"成功", fail:"失败", stopped:"已停止"};
+      const label = r => bulk ? r.channel+" / "+r.model : r.model;
+      const filtered = computed(()=>{
+        const find = (search.value || "").trim().toLowerCase();
+        const matches = rows.filter(r=>!find || label(r).toLowerCase().includes(find));
+        if (sort.value) matches.sort((a,b)=>sort.value*label(a).localeCompare(label(b), "zh-CN", {numeric:true}));
+        return matches;
+      });
+      const eligible = computed(()=>filtered.value.filter(r=>!r.skip));
+      const picked = computed(()=>eligible.value.filter(r=>selected.has(r)));
+      const targets = computed(()=>selected.size ? picked.value : eligible.value);
+      const failures = computed(()=>eligible.value.filter(r=>r.status==="fail"));
+      const visible = computed(()=>filtered.value.slice((page.value-1)*50,page.value*50));
+      const batch = computed(()=>props.plan.batch);
+      const done = computed(()=>batch.value ? batch.value.passed+batch.value.failed : 0);
+      const action = computed(()=>{
+        if (selected.size && !picked.value.length) return "已选项不在筛选内";
+        const verb = bulk ? "测活" : "测试";
+        const scope = selected.size ? "已选" : search.value?.trim() ? "筛选的" : "全部";
+        return verb + scope + " " + targets.value.length + (props.plan.firstOnly ? " 个渠道" : " 个模型");
+      });
+      watch([search,sort],()=>{page.value=1;});
+      function select(row,on) {
+        if (on) selected.add(row);
+        else selected.delete(row);
+      }
+      function stop() { if (active.value) batch.value.stopping = true; }
+      async function run(list) {
+        if (active.value || !list.length) return;
+        active.value = true;
+        props.plan.batch = {total:list.length,passed:0,failed:0,stopping:false};
+        try {
+          await runProbes(list, {stream:stream.value,endpoint:endpoint.value,online_only:bulk}, batch.value);
+        } finally {
+          active.value = false;
+        }
+      }
+      watch([endpoint,stream],()=>{
+        props.plan.batch = null;
+        for (const row of rows) { row.result=null; row.status=""; }
+      });
+      Vue.onBeforeUnmount(stop);
+      Vue.onMounted(()=>{ if (props.startImmediately) run(targets.value); });
+      return {active,stream,endpoint,endpoints,search,sort,selected,select,labels,label,
+        page,filtered,visible,eligible,picked,targets,action,failures,batch,done,run,stop,adminLink,
+        close:()=>{if(!active.value) emit("close");}};
+    },
+    template:`
+<n-modal :show="true" preset="card" class="channel-probes" :title="plan.name"
+  :closable="!active" :mask-closable="!active" :close-on-esc="!active" @update:show="v=>{if(!v) close()}">
+  <div class="probe-settings" v-if="!plan.bulk">
+    <div><b>端点类型</b><n-select v-if="plan.override" aria-label="端点类型" v-model:value="endpoint" :options="endpoints" :disabled="active"/>
+      <span v-else>自动检测</span></div>
+    <label>流式模式<n-switch aria-label="流式模式" v-model:value="stream" :disabled="active" size="small"/></label>
+  </div>
+  <div class="probe-tools">
+    <n-input v-model:value="search" clearable :placeholder="plan.bulk?'筛选渠道或模型':'筛选模型'">
+      <template #prefix><Ic name="search" :size="16"/></template>
+    </n-input>
+    <n-button v-if="active" secondary type="error" @click="stop" :disabled="batch.stopping">{{batch.stopping?'正在停止':'停止测试'}}</n-button>
+    <n-button v-else type="primary" :disabled="!targets.length" @click="run(targets)">{{action}}</n-button>
+  </div>
+  <div v-if="batch" class="probe-summary" role="status">
+    <div><strong>{{active?'测试中':done<batch.total?'已停止':'已完成'}} {{done}} / {{batch.total}}</strong>
+      <span class="is-pass">成功 {{batch.passed}}</span><span class="is-fail">失败 {{batch.failed}}</span>
+      <span v-if="!active && done<batch.total">未测 {{batch.total-done}}</span>
+    </div>
+    <div class="probe-track"><i :style="{width:batch.passed/batch.total*100+'%'}"></i><i :style="{width:batch.failed/batch.total*100+'%'}"></i></div>
+  </div>
+  <div class="probe-list">
+    <div class="probe-grid probe-head">
+      <n-checkbox aria-label="全选筛选结果" :disabled="active||!eligible.length" :checked="!!eligible.length && picked.length===eligible.length"
+        :indeterminate="!!picked.length && picked.length<eligible.length" @update:checked="v=>eligible.forEach(r=>select(r,v))"/>
+      <button type="button" @click="sort=sort===1?-1:1">{{plan.bulk?'渠道 / 模型':'模型'}} <span>{{sort===1?'↑':sort===-1?'↓':'↕'}}</span></button>
+      <span>状态</span><span>操作</span>
+    </div>
+    <div v-if="!visible.length" class="probe-empty">没有匹配的{{plan.bulk?'渠道或模型':'模型'}}</div>
+    <div v-for="r in visible" :key="r.channel+'/'+r.model" class="probe-item">
+      <div class="probe-grid">
+        <n-checkbox :aria-label="'选择 '+label(r)" :disabled="active||!!r.skip" :checked="selected.has(r)" @update:checked="v=>select(r,v)"/>
+        <div class="probe-name">
+          <b v-if="plan.bulk">{{r.channel}}</b>
+          <span>{{r.model}}</span><small v-if="!plan.bulk && r.primary">默认</small>
+        </div>
+        <span class="probe-state" :class="'is-'+r.status">
+          <n-spin v-if="r.status==='running'" :size="13"/>
+          {{r.skip || labels[r.status] || '未测试'}}
+          <small v-if="r.result?.elapsed_ms!=null">{{r.result.elapsed_ms}} ms</small>
+        </span>
+        <n-button size="small" text type="primary" :aria-label="'测试 '+label(r)" :disabled="active||!!r.skip" @click="run([r])">
+          <Ic name="gauge" :size="17"/>{{r.status==='fail'?'重试':'测试'}}
+        </n-button>
+      </div>
+      <div v-if="r.status==='fail'" class="probe-error">{{r.result.error || '上游没有返回有效内容'}}</div>
+      <details v-if="r.status==='pass'" class="probe-detail">
+        <summary>{{r.result.reply || '查看回复'}}</summary>
+        <span v-if="r.result.identity">账号 {{r.result.identity}}</span>
+        <span v-if="r.result.usage">输入 {{r.result.usage.prompt_tokens ?? '—'}} · 输出 {{r.result.usage.completion_tokens ?? '—'}} Token</span>
+        <a v-if="plan.pricing && !active" class="console-text-link" :href="adminLink('pricing',{model:r.model})">设置模型价格 ↗</a>
+      </details>
+    </div>
+  </div>
+  <n-pagination v-if="filtered.length>50" size="small" v-model:page="page" :page-size="50" :item-count="filtered.length" :page-slot="5"/>
+  <div class="probe-notes">测试会消耗上游额度，含共享 Key。401、402 或 403 可能使账号退出调度。</div>
+  <template #footer>
+    <div class="probe-bottom">
+      <span v-if="active && batch.stopping">正在等待已发出的请求完成</span>
+      <n-button v-else-if="selected.size" text @click="selected.clear()" :disabled="active">清空已选 ({{selected.size}})</n-button>
+      <span v-else>可测 {{plan.count}} 项{{plan.rows.length>plan.count?' · 跳过 '+(plan.rows.length-plan.count)+' 项':''}}</span>
+      <n-button v-if="!active && failures.length" secondary type="primary" @click="run(failures)">重试失败项 ({{failures.length}})</n-button>
+      <n-button :disabled="active" @click="close">关闭</n-button>
+    </div>
+  </template>
+</n-modal>`,
+  };
+
   const Channels = {
-    components: { Load, AdminIntro },
+    components: { Load, AdminIntro, ChannelTests, Ic:P.Ic },
     setup() {
       const rows = ref([]), params = adminParams(), bind = ref(params.get("bind") || "");
       const filter = ref(params.get("channel") || params.get("model") || ""), scope = ref(null);
@@ -3096,7 +3283,7 @@
       const provider = computed(()=>providerFor(form.type));
       const picker = useChannelModels(form, editing, isNew, provider, rows);
       const {discoveryKey, discovering, selected} = picker;
-      const testStream = ref(false), singleKey = ref(false);
+      const singleKey = ref(false);
       const selectType = type => {
         const previous = provider.value;
         form.type=type;
@@ -3123,10 +3310,10 @@
       const gptFileInput = ref(null);
       const gptError = ref("");
       const circuitEnabled = ref(true), circuitBusy = ref(false);
-      const healthDlg = ref(false), healthBusy = ref(false), healthResult = ref(null);
       const circuitText = (r) => {
         const c = r.circuit || {};
-        if (c.state === "open") return "熔断中 · " + (c.remaining_secs || 0) + " 秒后探活";
+        if (!circuitEnabled.value) return "";
+        if (c.state === "open") return "熔断中 · " + new Date(c.open_until * 1000).toLocaleTimeString("zh-CN") + " 后可重试";
         if (c.state === "half_open") return "熔断半开 · 待探活";
         return c.failures ? "连续失败 " + c.failures + " 次" : "";
       };
@@ -3143,22 +3330,23 @@
       const resetCircuit = async (r) => {
         try {
           await api("POST", "/admin/channels/" + encodeURIComponent(r.name) + "/circuit/reset", {});
-          msg.success(r.name + " 熔断已恢复");
+          msg.success(r.name + " 熔断已重置");
           await s.reload();
         } catch (e) { msg.error(e.message); }
       };
-      const doHealthCheck = async () => {
-        healthBusy.value = true; healthResult.value = null; healthDlg.value = true;
-        try {
-          healthResult.value = await api("POST", "/admin/channels/health-check-all", {}, { timeout: 600000 });
-          await s.reload();
-        } catch (e) { healthResult.value = { error: e.message }; }
-        finally { healthBusy.value = false; }
-      };
-      const testDlg = ref(null);         // 正在测试的渠道
-      const testModel = ref(null);
-      const testing = ref(false);
-      const testResult = ref(null);
+      const testDlg = ref(null), lastHealth = ref(null), healthScope = ref("first");
+      const healthCount = computed(()=>probePlan(view.value, healthScope.value).count);
+      const openTest = r => { testDlg.value = probePlan([r], "channel", !!providerFor(r.type)); };
+      function startHealth() {
+        if (testDlg.value || !view.value.length) return;
+        testDlg.value = probePlan(view.value, healthScope.value);
+      }
+      function closeTest() {
+        const plan = testDlg.value;
+        testDlg.value = null;
+        if (plan.bulk) lastHealth.value = plan;
+        if (plan.batch) s.reload();
+      }
 
       const s = useFetch(() => api("GET", "/admin/channels"),r => {
         rows.value = r.channels || [];
@@ -3254,21 +3442,6 @@
           })
           .catch((e) => msg.error(e.message)).then(() => { importing.value = false; });
       };
-      const openTest = (r) => {
-        testStream.value=false;
-        testDlg.value = r;
-        testModel.value = (r.models || [])[0] || null;
-        testResult.value = null;
-      };
-      const doTest = () => {
-        testing.value = true;
-        testResult.value = null;
-        api("POST", "/admin/channels/" + testDlg.value.name + "/test", { model: testModel.value,stream:testStream.value })
-          .then((x) => { testResult.value = x; })
-          .catch((e) => { testResult.value = { ok: false, error: e.message }; })
-          .then(() => { testing.value = false; });
-      };
-
       const openGPT = () => {
         gptDlg.value = true;
         gptText.value = "";
@@ -3360,13 +3533,12 @@
         if (p.unchecked) parts.push(p.unchecked + " 待验");
         return parts.length ? parts.join(" · ") : "空";
       };
-      const canTest = (r) => !r.plugin_blocked && r.kind !== "generation" && !r.proxy && r.models.length > 0 &&
-        (r.capabilities || []).indexOf("chat") >= 0;
+      const canTest = r => !r.plugin_blocked && (r.test_models?.length ?? (r.capabilities?.includes("chat") && r.models.length));
       const actions = r => [
         ...(providerFor(r.type) ? [{key:"plugin",label:"管理反代插件"}] : []),
         ...(r.source === "data" && !r.plugin_blocked ? [{key:"edit",label:bind.value && !r.models.includes(bind.value) ? "绑定型号" : "编辑渠道"}] : []),
         {key:"routing",label:"调整路由"},
-        ...((r.circuit && r.circuit.state !== "closed") ? [{key:"circuit-reset",label:"恢复熔断"}] : []),
+        ...((r.circuit && r.circuit.state !== "closed") ? [{key:"circuit-reset",label:"重置熔断"}] : []),
         {key:"models",label:"查看模型"},
         {key:"pool",label:"查看号池"},
         {key:"logs",label:"调用记录"},
@@ -3390,8 +3562,7 @@
               r.shared_key ? tag("info", "共享 Key") : null,
               providerFor(r.type) ? h("a",{href:adminLink("plugins",{provider:r.type}),class:"console-text-link"},"反代插件") : null,
               r.plugin_blocked ? tag("warning","插件未启用") : r.disabled ? tag("warning", "已下线") : null,
-              r.circuit && r.circuit.state === "open" ? tag("error", circuitText(r)) :
-                r.circuit && r.circuit.state === "half_open" ? tag("warning", circuitText(r)) : null,
+              circuitText(r) ? tag(r.circuit.state === "open" ? "error" : "warning", circuitText(r)) : null,
               r.kind === "generation" ? tag("default", "生成") : null,
               ["image","video","speech"].includes(r.type) ? tag("info", {image:"图片",video:"视频",speech:"语音"}[r.type]) : null,
               r.proxy ? tag("default", "转发") : null]),
@@ -3433,23 +3604,20 @@
       return Object.assign({ rows, editing, isNew, form, saving, save, openNew, filter, view, bind, scope, counts, delta,
         ...tableView("channels",cols,["name","act","disabled"]),source,kind,sources,kinds,typeLabels,reset,layout,adminLink,
         canTest,openTest,actions,runAction,setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,
-        keyDlg, keyText, importing, doImport, testDlg, testModel, testing, testResult,
+        keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, startHealth, lastHealth, closeTest,
         provider,providerFor,typeOptions,selectType,...picker,
-        singleKey,closeKeys,testStream,
-        doTest, nf, MONO, circuitEnabled, circuitBusy, toggleCircuit, circuitText,
-        healthDlg, healthBusy, healthResult, doHealthCheck,
+        singleKey,closeKeys,nf, MONO,
+        circuitEnabled, circuitBusy, toggleCircuit, circuitText,
         gptDlg, gptText, gptForce, gptBusy, gptResult, gptFiles, gptFileInput, gptError,
         openGPT, doGPTImport, readGPTFiles,
         gptAction: (action) => ({ imported: "新增", updated: "更新", skipped: "跳过", failed: "失败" }[action] || action),
-        testOpts: computed(() => ((testDlg.value || {}).models || []).map(
-          (m) => ({ label: m, value: m }))) }, s);
+      }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
 <AdminIntro title="渠道与资源" note="管理上游渠道、模型路由与账号库存。">
   <n-button tag="a" href="#/admin?tab=models" secondary>模型管理</n-button>
   <n-button v-if="rows.some(r=>r.name==='gpt')" secondary @click="openGPT">导入 GPT 账号</n-button>
-  <n-button secondary :loading="healthBusy" @click="doHealthCheck">批量测活</n-button>
   <span style="display:inline-flex;align-items:center;gap:6px">渠道熔断
     <n-switch :value="circuitEnabled" :loading="circuitBusy" aria-label="渠道熔断总开关" @update:value="toggleCircuit"/></span>
   <n-button type="primary" @click="openNew">新建兼容渠道</n-button>
@@ -3465,6 +3633,18 @@
     <n-select v-model:value="kind" clearable :options="kinds" placeholder="全部类型"/>
     <n-button secondary @click="reset" :disabled="!(filter||scope||source||kind)">重置</n-button>
     <n-button secondary @click="reload" :loading="loading">刷新</n-button>
+  </div>
+  <div class="probe-bar">
+    <div class="admin-segments" aria-label="测活范围">
+      <button :aria-pressed="healthScope==='first'" @click="healthScope='first'">每渠道 1 个</button>
+      <button :aria-pressed="healthScope==='all'" @click="healthScope='all'">全部模型</button>
+    </div>
+    <span>{{view.length===rows.length?'全部':'筛选内'}}上线渠道 · {{healthCount}} 次请求，消耗上游额度</span>
+    <n-button v-if="lastHealth" text type="primary" @click="testDlg=lastHealth">上次结果</n-button>
+    <n-button v-if="!healthCount && view.length" size="small" secondary @click="startHealth">查看跳过原因</n-button>
+    <n-button v-else size="small" type="primary" secondary :disabled="!healthCount || !!busyCh || !!testDlg" @click="startHealth">
+      <template #icon><Ic name="pulse" :size="17"/></template>一键测活
+    </n-button>
   </div>
   <div class="admin-split admin-list-meta">
     <div><b>{{view.length}} 个渠道</b><span>点击优先级与权重调整路由</span></div>
@@ -3484,6 +3664,7 @@
       <div class="admin-split"><b>{{r.name}}</b>
         <n-switch :value="!r.disabled" :aria-label="'切换渠道 '+r.name" :loading="busyCh===r.name" :disabled="!!busyCh||r.plugin_blocked" @update:value="v=>setOn(r,v)"/></div>
       <p>{{r.source==='data'?'控制台创建':'内置渠道'}} · {{typeLabels[r.type]||r.type}} {{r.shared_key?' · 共享 Key':''}} {{r.plugin_blocked?' · 插件未启用':r.disabled?' · 已下线':''}}</p>
+      <p v-if="circuitText(r)"><n-tag size="small" :type="r.circuit.state==='open'?'error':'warning'">{{circuitText(r)}}</n-tag></p>
       <div class="admin-split"><span>模型</span><a :href="adminLink('models',{channel:r.name})">{{r.models.length}} 个 · {{r.last_route.length}} 个唯一</a></div>
       <div class="admin-split"><span>可用账号</span><a :href="adminLink('pool',{channel:r.name})">{{r.proxy && !r.pool.total?'转发渠道':(r.pool.active||0)+' / '+(r.pool.total||0)}}</a></div>
       <div class="admin-split"><span>优先级 / 权重</span><button class="admin-identity" @click="openRoute(r)">{{r.priority}} / {{r.weight}} · 调整</button></div>
@@ -3602,7 +3783,7 @@
           <label v-if="!provider">额外请求头
             <n-input v-model:value="form.headers" type="textarea" :autosize="{minRows:1,maxRows:6}" placeholder="X-Title=bit-api"/>
           </label>
-          <label>参数覆盖 param_override <small>JSON 对象，转发前合并进请求体；不能覆盖 model/stream，max_tokens 类上限取最小</small>
+          <label>参数覆盖 <small>JSON 对象，输出上限取较小值。模型、流式开关和计费份数不可覆盖。</small>
             <n-input v-model:value="form.param_override" type="textarea" :autosize="{minRows:1,maxRows:6}"
               placeholder='{"max_tokens":8192,"temperature":0.7}'/>
           </label>
@@ -3695,55 +3876,7 @@
   </n-space></template>
 </n-modal>
 
-<n-modal :show="!!testDlg" preset="card" :title="'测试渠道 ' + (testDlg && testDlg.name)"
-  style="width:min(520px, calc(100vw - 32px))" :closable="!testing" :mask-closable="!testing" :close-on-esc="!testing" @update:show="(v) => { if (!v) testDlg = null; }">
-  <n-space vertical :size="12">
-    <n-select v-model:value="testModel" :options="testOpts" filterable :disabled="testing" @update:value="testResult=null"/>
-    <n-checkbox v-if="testDlg && providerFor(testDlg.type)" v-model:checked="testStream" :disabled="testing" @update:checked="testResult=null">测试流式响应（SSE）</n-checkbox>
-    <n-alert v-if="testResult" :type="testResult.ok ? 'success' : 'error'" :bordered="false"
-      :show-icon="false">
-      <template v-if="testResult.ok">
-        {{ testResult.elapsed_ms }} ms · 账号 {{ testResult.identity }}
-        <div :style="MONO" style="margin-top:6px;font-size:12.5px">{{ testResult.reply || '(空回复)' }}</div>
-        <div v-if="testResult.usage" style="opacity:.7;font-size:11.5px;margin-top:4px">
-          usage:{{ testResult.usage.prompt_tokens }} / {{ testResult.usage.completion_tokens }}</div>
-      </template>
-      <template v-else>
-        <div :style="MONO" style="font-size:12.5px;word-break:break-all">{{ testResult.error }}</div>
-      </template>
-    </n-alert>
-    <n-text depth="3" style="font-size:11.5px">
-      测试会向上游实际发送一次请求，可能消耗上游额度。收到 401、402 或 403 时，账号可能退出调度。
-    </n-text>
-  </n-space>
-  <template #footer><n-space justify="end">
-    <n-button v-if="testResult?.ok && testDlg && providerFor(testDlg.type)" tag="a" :href="adminLink('pricing',{model:testModel})">设置模型价格</n-button>
-    <n-button :disabled="testing" @click="testDlg = null">关闭</n-button>
-    <n-button type="primary" :loading="testing" @click="doTest">发送测试请求</n-button>
-  </n-space></template>
-</n-modal>
-
-<n-modal :show="healthDlg" preset="card" title="批量测活结果" style="width:min(640px, calc(100vw - 32px))"
-  :closable="!healthBusy" :mask-closable="!healthBusy" @update:show="(v) => { if (!v) healthDlg = false; }">
-  <n-space vertical :size="12">
-    <n-text v-if="healthBusy" depth="3">正在逐渠道测活（4 并发，每渠道首个模型，15 秒超时）…</n-text>
-    <n-alert v-else-if="healthResult && healthResult.error" type="error" :bordered="false">{{ healthResult.error }}</n-alert>
-    <template v-else-if="healthResult">
-      <n-text>共 {{ healthResult.total }} 个渠道：通过 {{ healthResult.passed }} · 失败 {{ healthResult.failed }} · 跳过 {{ healthResult.skipped }}（{{ healthResult.elapsed_ms }} ms）</n-text>
-      <div style="max-height:360px;overflow:auto" :style="MONO">
-        <div v-for="r in healthResult.results" :key="r.channel" style="font-size:12.5px;padding:3px 0">
-          {{ r.skipped ? "跳过" : r.ok ? "通过" : "失败" }} · {{ r.channel }} · {{ r.model }}
-          <span v-if="r.elapsed_ms != null">· {{ r.elapsed_ms }} ms</span>
-          <span v-if="r.circuit && r.circuit.state !== 'closed'" style="opacity:.75">· {{ r.circuit.state === 'open' ? '熔断中' : '熔断半开' }}</span>
-          <span v-if="!r.ok && r.error" style="opacity:.75">— {{ r.error }}</span>
-        </div>
-      </div>
-    </template>
-  </n-space>
-  <template #footer><n-space justify="end">
-    <n-button :disabled="healthBusy" @click="healthDlg = false">关闭</n-button>
-  </n-space></template>
-</n-modal>
+<ChannelTests v-if="testDlg" :plan="testDlg" :start-immediately="testDlg.bulk && !testDlg.batch" @close="closeTest"/>
 </Load>`,
   };
 
@@ -5189,6 +5322,7 @@
   };
 
   const ProviderConnection = {
+    components:{ChannelTests},
     props:["item","quick"], emits:["updated","started"],
     setup(props,{emit}){
       const item=computed(()=>props.item), methodId=ref(item.value.methods[0].id);
@@ -5299,6 +5433,18 @@
           if(g===generation) {reset();error.value=e.message;}
         }finally{if(g===generation)busy.value=false;}
       }
+      const testPlan = ref(null);
+      async function testChannel() {
+        testing.value = true;
+        error.value = "";
+        try {
+          const {channels} = await api("GET","/admin/channels");
+          const row = channels.find(c=>c.name===channel.value);
+          if (!row) throw Error("渠道已不存在");
+          testPlan.value = probePlan([row],"channel",true);
+        } catch(e) { error.value = e.message; }
+        finally { testing.value = false; }
+      }
       async function trial(){
         if(testing.value || !channel.value || !model.value)return;
         testing.value=true;reply.value="";error.value="";
@@ -5310,7 +5456,7 @@
         }catch(e){error.value=e.message;}finally{testing.value=false;}
       }
       return {method,methodId,options,fields,direct,customBase,inputs,key,code,manual,channel,choices,
-        current,available,model,models,reply,testing,trial,status,reconnect,editing,edit,waiting,busy,error,
+        current,available,model,models,reply,testing,trial,testPlan,testChannel,status,reconnect,editing,edit,waiting,busy,error,
         submit,cancel,adminLink};
     },
     template:`
@@ -5365,6 +5511,8 @@
       <n-select filterable v-model:value="model" :options="models" :disabled="testing" aria-label="试用模型"/>
       <n-button type="primary" :disabled="!model||!item.active" :loading="testing" @click="trial">立即试用</n-button>
     </div>
+    <n-button v-if="models.length>1" text type="primary" :disabled="testing || !item.active" @click="testChannel">批量测试</n-button>
+    <ChannelTests v-if="testPlan" :plan="testPlan" @close="testPlan=null"/>
     <small>发送一条测试消息，可能消耗上游额度。</small>
     <div v-if="reply" class="connect-answer" role="status">{{reply}}</div>
     <div><n-button text type="primary" :disabled="testing" v-if="current.offline" @click="edit(channel)">重新授权</n-button>

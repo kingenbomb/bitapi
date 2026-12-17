@@ -1,7 +1,7 @@
 //! Account probes share network and concurrency limits with gateway requests.
 //! They do not create wallet reservations or bill users.
 use super::*;
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
 
 fn update_result(c: &Connection, r: &Route, error: &str, status: &str) -> Result<()> {
     // Native credentials rotate during a probe. Match their stable owner, while
@@ -36,9 +36,74 @@ pub(super) async fn rejected(app: &App, r: &Route, code: u16) {
     }
 }
 
+// A streamed probe must contain a reply and terminate cleanly. A 200 status or
+// the first delta alone would also mark a broken connection as healthy.
+const PROBE_LIMIT: usize = 256 * 1024;
+
+async fn chat_events(res: reqwest::Response) -> Result<Value> {
+    let invalid = || Error::upstream("流式响应中断或格式异常");
+    let mut chunks = res.bytes_stream();
+    let mut events = Events::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut usage = Value::Null;
+    let mut finished = false;
+    let mut bytes = 0;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| invalid())?;
+        bytes += chunk.len();
+        if bytes > PROBE_LIMIT {
+            return Err(invalid());
+        }
+        for &byte in chunk.iter() {
+            let Some(event) = events.push(byte)? else {
+                continue;
+            };
+            if event.trim() == "[DONE]" {
+                finished = true;
+                break;
+            }
+            let mut frame: Value = serde_json::from_str(&event).map_err(|_| invalid())?;
+            if !frame["error"].is_null() || !frame["choices"].is_array() {
+                return Err(invalid());
+            }
+            let choice = &frame["choices"][0];
+            if choice["finish_reason"] == "error" {
+                return Err(invalid());
+            }
+            let delta = &choice["delta"];
+            content.push_str(text(&delta["content"]));
+            reasoning.push_str(text(&delta["reasoning_content"]));
+            if frame["usage"].is_object() {
+                usage = frame["usage"].take();
+            }
+        }
+        if finished {
+            return Ok(
+                json!({"choices":[{"message":{"content":content,"reasoning_content":reasoning}}],"usage":usage}),
+            );
+        }
+    }
+    Err(invalid())
+}
+
 pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result<Value> {
-    let mut input = json!({"model":r.mapped,"messages":[{"role":"user","content":prompt}],"max_tokens":max,"stream":false});
+    probe(app, r, prompt, max, "auto", false).await
+}
+
+async fn probe(
+    app: &App,
+    r: &Route,
+    prompt: &str,
+    max: i64,
+    endpoint: &str,
+    stream: bool,
+) -> Result<Value> {
+    let responses = endpoint == "responses" || endpoint == "auto" && r.responses_upstream;
+    let mut input = json!({"model":r.mapped,"messages":[{"role":"user","content":prompt}],"max_tokens":max,"stream":stream});
     channels::apply_param_override(&mut input, &r.param_override);
+    // Account tests always send the fixed diagnostic prompt.
+    input["messages"] = json!([{"role":"user","content":prompt}]);
     let response = if r.provider == "gpt" {
         match super::codex::start(app, r, &input, None, false, None).await {
             Ok(response) => response,
@@ -56,79 +121,39 @@ pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result
     } else if r.provider.starts_with("mp-") || r.provider == "anthropic-messages" {
         super::plugin(app, r, &input).await?
     } else {
-        // Responses-only upstream: same translation as live traffic
-        // (param_override already merged into the chat-shaped input).
-        let payload = if r.responses_upstream {
-            super::codex::responses_request(&input)?
-        } else {
-            input.clone()
-        };
-        let request = channels::with_headers(
-            proxies::client(app, &r.proxy)?
-                .post(&r.url)
-                .bearer_auth(&r.secret)
-                .timeout(Duration::from_secs(r.timeout.min(30)))
-                .json(&payload),
-            &r.headers,
-        )?;
-        match request.send().await {
-            Ok(res) if res.status().is_success() => res,
-            Ok(res) => {
-                let status = res.status().as_u16();
-                let raw = read_response_limit(res, 64 * 1024)
-                    .await
-                    .unwrap_or_default();
-                if !input["stream"].as_bool().unwrap_or(false)
-                    && super::stream_required(status, &raw)
-                {
-                    input["stream"] = json!(true);
-                    input["stream_options"] = json!({"include_usage":true});
-                    let retry = channels::with_headers(
-                        proxies::client(app, &r.proxy)?
-                            .post(&r.url)
-                            .bearer_auth(&r.secret)
-                            .timeout(Duration::from_secs(r.timeout.min(30)))
-                            .json(&input),
-                        &r.headers,
-                    )?;
-                    match retry.send().await {
-                        Ok(res) if res.status().is_success() => {
-                            let value = super::codex::collect_chat(res).await?;
-                            return Ok(
-                                json!({"ok":true,"reply":value["choices"][0]["message"]["content"],"usage":value["usage"]}),
-                            );
-                        }
-                        Ok(res) => {
-                            return Ok(
-                                json!({"ok":false,"error_code":res.status().as_u16(),"error":format!("上游返回 HTTP {}",res.status().as_u16())}),
-                            );
-                        }
-                        Err(_) => return Ok(json!({"ok":false,"error":"上游无法连接或超时"})),
-                    }
-                }
-                return Ok(
-                    json!({"ok":false,"error_code":status,"error":format!("上游返回 HTTP {status}")}),
-                );
+        let base = r.base.trim_end_matches('/');
+        let (url, payload) = match endpoint {
+            "responses" => {
+                let mut payload = super::codex::responses_request(&input)?;
+                payload["input"] = json!(prompt);
+                payload["stream"] = json!(stream);
+                (format!("{base}/responses"), payload)
             }
-            Err(_) => return Ok(json!({"ok":false,"error":"上游无法连接或超时"})),
-        }
+            "chat" => (format!("{base}/chat/completions"), input),
+            _ if responses => (r.url.clone(), super::codex::responses_request(&input)?),
+            _ => (r.url.clone(), input),
+        };
+        compatible_request(app, r, &url, payload, None, !responses, PROBE_LIMIT).await?
     };
-    let data = if r.responses_upstream
-        && r.provider != "gpt"
-        && !r.provider.starts_with("mp-")
-        && r.provider != "anthropic-messages"
-    {
-        // Forced-stream upstream: collect the terminal event, then map back
-        // to chat shape so reply/usage extraction below is shared.
-        super::codex::collect_limit(response, 256 * 1024)
-            .await
-            .and_then(|v| super::codex::completion(&v))
-            .unwrap_or_default()
+    if !response.status().is_success() {
+        let code = response.status().as_u16();
+        return Ok(json!({"ok":false,"error_code":code,"error":format!("上游返回 HTTP {code}")}));
+    }
+    let data = if responses || (stream && r.provider == "gpt") {
+        if stream
+            && !response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream"))
+        {
+            return Ok(json!({"ok":false,"error":"上游未返回流式响应"}));
+        }
+        super::codex::completion(&super::codex::collect_limit(response, PROBE_LIMIT).await?)?
+    } else if stream {
+        chat_events(response).await?
     } else {
-        read_response_limit(response, 256 * 1024)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        serde_json::from_slice::<Value>(&read_response_limit(response, PROBE_LIMIT).await?)
             .unwrap_or_default()
     };
     let msg = &data["choices"][0]["message"];
@@ -143,6 +168,9 @@ pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result
     };
     if reply.trim().is_empty() {
         reply = text(&msg["reasoning_content"]).to_owned();
+        if reply.trim().is_empty() {
+            reply = text(&msg["reasoning"]).to_owned();
+        }
     }
     if reply.trim().is_empty() || !data["error"].is_null() {
         return Ok(json!({"ok":false,"error":"上游响应无有效内容"}));
@@ -160,6 +188,14 @@ pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result
     Ok(json!({"ok":true,"reply":reply,"usage":usage}))
 }
 
+fn first_test_model(ch: &Value) -> Option<&str> {
+    ch["models"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|m| channels::chat_model(ch, m) && !channels::has(&ch["paused_models"], m))
+}
+
 async fn select(
     app: &App,
     channel: Option<String>,
@@ -168,27 +204,39 @@ async fn select(
     requested: String,
 ) -> Result<(Route, String, Permit)> {
     let worker = app.clone();
+    let online_only = b["online_only"] == true;
+    let override_endpoint = !matches!(text(&b["endpoint"]), "" | "auto");
     let selection = json!({"versions":b["versions"],"pool_kind":b["pool_kind"]});
     app.db
         .run(move |c| {
             let snapshot = c.unchecked_transaction()?;
             let c = &*snapshot;
-            let ch = if let Some(id) = aid {
-                pool::batch::checked(c, id, &selection)?;
-                pool::test_channel(c, id)?
+            let mut ch = if let Some(id) = aid {
+                pool::test_channel(c, id, &selection)?
             } else {
                 channels::load(c)?
                     .into_iter()
                     .find(|v| Some(text(&v["name"])) == channel.as_deref())
                     .ok_or_else(Error::missing)?
             };
+            if override_endpoint
+                && (aid.is_some()
+                    || ch["type"] != "openai"
+                    || ch["private"] == true
+                    || int(&ch["shared_key"]) != 0)
+            {
+                return Err(Error::bad("此渠道仅支持自动检测"));
+            }
+            if ch["plugin_blocked"] == true {
+                return Err(Error::bad("渠道插件未启用"));
+            }
+            if online_only && ch["disabled"] == true {
+                return Err(Error::bad("渠道已下线"));
+            }
+            // Only an explicit admin test may probe an offline channel.
+            ch["disabled"] = json!(false);
             let model = if requested.is_empty() {
-                ch["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .find(|m| channels::chat_model(&ch, m))
+                first_test_model(&ch)
                     .ok_or_else(|| Error::bad("该渠道没有对话模型"))?
                     .to_owned()
             } else {
@@ -197,8 +245,11 @@ async fn select(
             if !channels::has(&ch["models"], &model) || !channels::chat_model(&ch, &model) {
                 return Err(Error::bad("该渠道不支持此模型"));
             }
+            if channels::has(&ch["paused_models"], &model) {
+                return Err(Error::bad("该模型已暂停"));
+            }
             let mut options =
-                routes(c, None, &model, "chat", Some(text(&ch["name"])), aid)?.into_iter();
+                routes(c, RouteFor::AdminTest(aid), &model, "chat", [ch])?.into_iter();
             let (r, guard) = choose(&worker, &mut options)?;
             snapshot.commit()?;
             Ok((r, model, guard))
@@ -212,9 +263,15 @@ pub(crate) async fn manual(
     aid: Option<i64>,
     b: &Value,
 ) -> Result<Value> {
-    if b["stream"] == true {
-        return Err(Error::bad("兼容渠道只支持非流式测试"));
+    let stream = b["stream"] == true;
+    if aid.is_some() && stream {
+        return Err(Error::bad("账号测试只支持非流式"));
     }
+    let endpoint = match b.get("endpoint") {
+        None | Some(Value::Null) => "auto",
+        Some(Value::String(v)) if matches!(v.as_str(), "auto" | "chat" | "responses") => v,
+        _ => return Err(Error::bad("不支持的测试端点")),
+    };
     let requested = text(&b["model"]).trim().to_owned();
     let prompt = if aid.is_some() {
         "hi"
@@ -228,7 +285,20 @@ pub(crate) async fn manual(
     }
     let (r, model, _guard) = select(app, channel, aid, b, requested).await?;
     let start = Instant::now();
-    let mut report = ping(app, &r, prompt, if aid.is_some() { 256 } else { 32 }).await?;
+    let max = if aid.is_some() { 256 } else { 32 };
+    let mut report = match tokio::time::timeout(
+        Duration::from_secs(30),
+        probe(app, &r, prompt, max, endpoint, stream),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) if matches!(e.0.as_u16(), 401..=403 | 429) => {
+            json!({"ok":false,"error_code":e.0.as_u16(),"error":format!("上游返回 HTTP {}",e.0.as_u16())})
+        }
+        Ok(Err(e)) => json!({"ok":false,"error":e.1}),
+        Err(_) => json!({"ok":false,"error":"测试超时（30 秒）"}),
+    };
     report["elapsed_ms"] = json!(start.elapsed().as_millis() as i64);
     report["model"] = json!(model);
     report["channel"] = json!(r.name);
@@ -255,7 +325,7 @@ pub(crate) async fn due(app: &App) -> Result<()> {
     let plans=app.db.run(|c|write(c,|tx|{
         let at=now();
         let plans=rows(tx,"SELECT p.account_id,p.model,p.interval_seconds FROM pool_test_plans p JOIN accounts a ON a.id=p.account_id
-            JOIN channels ch ON ch.name=a.channel WHERE p.enabled=1 AND p.next_run<=? AND ch.type='openai' AND ch.shared_key=0
+            WHERE p.enabled=1 AND p.next_run<=?
             ORDER BY p.next_run LIMIT 20",[at])?;
         for p in &plans{
             tx.execute("UPDATE pool_test_plans SET next_run=? WHERE account_id=?",params![at+int(&p["interval_seconds"]).max(300),int(&p["account_id"])])?;
@@ -267,10 +337,11 @@ pub(crate) async fn due(app: &App) -> Result<()> {
     }
     let worker = app.clone();
     tokio::spawn(async move {
-        stream::iter(plans).for_each_concurrent(3,|p|{
+        stream::iter(plans).for_each_concurrent(3,|mut p|{
             let app=worker.clone();
             async move {
                 let aid=int(&p["account_id"]);
+                p["online_only"]=json!(true);
                 let report=manual(&app,None,Some(aid),&p).await.unwrap_or_else(|e|json!({"ok":false,"error":e.1}));
                 if let Err(e)=app.db.run(move|c|{
                     c.execute("UPDATE pool_test_plans SET last_run=?,last_result=? WHERE account_id=? AND model=? AND enabled=1",
@@ -354,7 +425,7 @@ pub(crate) async fn image(app: &App, id: i64, b: &Value) -> Result<Response> {
         .into_response())
 }
 
-/// Batch health check: every chat channel's first model, 4 concurrent,
+/// Batch health check: every channel's first eligible chat model, 4 concurrent,
 /// 15s per channel. Results never echo keys or account identity; the reply
 /// snippet is already secret-redacted by ping(). Disabled / non-chat
 /// channels are reported as skipped instead of being probed. Circuit-open
@@ -365,14 +436,17 @@ pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
     let targets = app
         .db
         .run(|c| {
+            let circuits = channels::circuits(c)?;
             Ok(channels::load(c)?
                 .into_iter()
                 .map(|ch| {
+                    let name = text(&ch["name"]);
+                    let model = first_test_model(&ch).unwrap_or_default();
                     (
-                        text(&ch["name"]).to_owned(),
-                        text(&ch["models"][0]).to_owned(),
-                        ch["kind"] == "chat" && ch["disabled"] == false,
-                        ch["circuit"].clone(),
+                        name.to_owned(),
+                        model.to_owned(),
+                        ch["disabled"] == false,
+                        channels::circuit_view(&circuits[name], now()),
                     )
                 })
                 .collect::<Vec<_>>())
@@ -385,10 +459,10 @@ pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
             async move {
                 if !eligible || model.is_empty() {
                     return json!({"channel":name,"model":model,"ok":false,"skipped":true,
-                        "error":if model.is_empty() {"渠道未配置模型"} else {"渠道已下线或非对话渠道，跳过"},
+                        "error":if model.is_empty() {"无可测试的对话模型"} else {"渠道已下线或非对话渠道，跳过"},
                         "circuit":circuit});
                 }
-                let body = json!({"model":model});
+                let body = json!({"model":model,"online_only":true});
                 let report = tokio::time::timeout(
                     Duration::from_secs(15),
                     manual(&app, Some(name.clone()), None, &body),

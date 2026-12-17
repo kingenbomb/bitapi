@@ -45,11 +45,6 @@ impl Db {
                 Ok(())
             })?;
         } else {
-            // Compatible additive migration: channels.param_override (nullable JSON).
-            let cols = rows(&c, "PRAGMA table_info(channels)", [])?;
-            if !cols.is_empty() && !cols.iter().any(|r| r["name"] == "param_override") {
-                c.execute("ALTER TABLE channels ADD COLUMN param_override TEXT", [])?;
-            }
             // Do not try to upgrade unknown or incomplete legacy schemas.
             #[cfg(feature = "indexed-usage")]
             c.prepare("SELECT request_id FROM usage_logs")?;
@@ -65,6 +60,11 @@ impl Db {
                 "SELECT secret,identity,proxy_id FROM accounts",
             ] {
                 c.prepare(sql)?;
+            }
+            // Compatible additive migration: channels.param_override (nullable JSON).
+            let cols = rows(&c, "PRAGMA table_info(channels)", [])?;
+            if !cols.iter().any(|r| r["name"] == "param_override") {
+                c.execute("ALTER TABLE channels ADD COLUMN param_override TEXT", [])?;
             }
         }
         Ok(Self {
@@ -210,9 +210,8 @@ mod tests {
 
     #[test]
     fn existing_db_gains_param_override_column() {
-        let path =
-            std::env::temp_dir().join(format!("bitapi-migration-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.db");
         // Fresh DB from schema.sql already has the column; drop it to
         // simulate a pre-feature database, then reopen to run migration.
         {
@@ -228,7 +227,5 @@ mod tests {
             .startup(|c| rows(c, "PRAGMA table_info(channels)", []))
             .unwrap();
         assert!(cols.iter().any(|r| r["name"] == "param_override"));
-        drop(db);
-        let _ = std::fs::remove_file(&path);
     }
 }

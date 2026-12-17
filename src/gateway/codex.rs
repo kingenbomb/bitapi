@@ -105,6 +105,24 @@ fn input(body: &Value) -> Result<Value> {
     }
     Ok(result)
 }
+// Keep native Responses input items and tools intact when both ends use
+// Responses. Only normalize the output cap and transport flags.
+pub(super) fn raw_responses_request(mut body: Value) -> Value {
+    let fields = body.as_object_mut().expect("validated Responses request");
+    let mut cap = fields.get("max_output_tokens").and_then(Value::as_u64);
+    for alias in ["max_tokens", "max_completion_tokens"] {
+        if let Some(n) = fields.remove(alias).and_then(|v| v.as_u64()) {
+            cap = Some(cap.map_or(n, |m| m.min(n)));
+        }
+    }
+    if let Some(n) = cap {
+        body["max_output_tokens"] = json!(n);
+    }
+    body["stream"] = json!(true);
+    body["store"] = json!(false);
+    body
+}
+
 /// Chat-shaped body (param_override already merged) -> Responses-shaped body
 /// for a plain openai channel whose chat_path ends in /responses
 /// (responses-only upstreams such as jarvisai). Reuses the native input()
@@ -413,7 +431,70 @@ pub(super) async fn start(
         .unwrap()
         .into())
 }
-pub(super) async fn collect_chat(res: reqwest::Response) -> Result<Value> {
+// A provider can interleave choices and reuse a tool index across them.
+// Append in place so long responses do not recopy the entire reply per token.
+#[derive(Default)]
+struct ChatChoice {
+    message: Value,
+    tools: std::collections::BTreeMap<u64, Value>,
+    finish: Value,
+}
+
+fn append(field: &mut Value, part: &Value) -> Result<()> {
+    if part.is_null() {
+        return Ok(());
+    }
+    let s = part.as_str().ok_or_else(invalid)?;
+    if let Value::String(buf) = field {
+        buf.push_str(s);
+    } else {
+        *field = json!(s);
+    }
+    Ok(())
+}
+
+impl ChatChoice {
+    fn feed(&mut self, choice: &Value) -> Result<()> {
+        if !self.finish.is_null() || choice["finish_reason"] == "error" {
+            return Err(invalid());
+        }
+        let delta = &choice["delta"];
+        for key in ["content", "reasoning_content", "reasoning", "refusal"] {
+            if !delta[key].is_null() {
+                append(&mut self.message[key], &delta[key])?;
+            }
+        }
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = call["index"].as_u64().ok_or_else(invalid)?;
+            let tool = self
+                .tools
+                .entry(index)
+                .or_insert_with(|| json!({"index":index,"type":"function"}));
+            append(&mut tool["id"], &call["id"])?;
+            for key in ["name", "arguments"] {
+                append(&mut tool["function"][key], &call["function"][key])?;
+            }
+        }
+        self.finish = choice["finish_reason"].clone();
+        Ok(())
+    }
+    fn complete(mut self, index: u64) -> Result<Value> {
+        if !self.finish.is_string() || self.message.is_null() && self.tools.is_empty() {
+            return Err(invalid());
+        }
+        self.message["role"] = json!("assistant");
+        if !self.tools.is_empty() {
+            self.message["tool_calls"] = Value::Array(self.tools.into_values().collect());
+        }
+        Ok(json!({"index":index,"message":self.message,"finish_reason":self.finish}))
+    }
+}
+
+pub(super) async fn collect_chat(
+    res: reqwest::Response,
+    limit: usize,
+    expected: u64,
+) -> Result<Value> {
     if !res
         .headers()
         .get(header::CONTENT_TYPE)
@@ -422,86 +503,61 @@ pub(super) async fn collect_chat(res: reqwest::Response) -> Result<Value> {
     {
         return Err(invalid());
     }
-    let mut output = json!({"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":null}]});
-    let mut tools: std::collections::BTreeMap<u64, Value> = Default::default();
+    let mut output = json!({"object":"chat.completion"});
+    let mut choices = std::collections::BTreeMap::<u64, ChatChoice>::new();
     let mut src = res.bytes_stream();
     let mut parser = Events::default();
-    let mut done = false;
     let mut total = 0usize;
     while let Some(chunk) = src.next().await {
         let chunk = chunk.map_err(|_| invalid())?;
         total = total.saturating_add(chunk.len());
-        if total > 64 * 1024 * 1024 {
+        if total > limit {
             return Err(invalid());
         }
         for &byte in chunk.iter() {
-            if let Some(data) = parser.push(byte)? {
-                if data.trim() == "[DONE]" {
-                    done = true;
-                    break;
-                }
-                let v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
-                if !v["error"].is_null() {
+            let Some(data) = parser.push(byte)? else {
+                continue;
+            };
+            if data.trim() == "[DONE]" {
+                if output["id"].is_null() || choices.is_empty() || choices.len() as u64 != expected
+                {
                     return Err(invalid());
                 }
-                for key in ["id", "model", "created"] {
-                    if v.get(key).is_some() {
-                        output[key] = v[key].clone();
-                    }
-                }
-                if v["usage"].is_object() {
-                    output["usage"] = v["usage"].clone();
-                }
-                for choice in v["choices"].as_array().into_iter().flatten() {
-                    let delta = &choice["delta"];
-                    let message = &mut output["choices"][0]["message"];
-                    if let Some(s) = delta["content"].as_str() {
-                        let current = message["content"].as_str().unwrap_or("").to_owned();
-                        message["content"] = json!(current + s);
-                    }
-                    for key in ["reasoning_content", "reasoning"] {
-                        if let Some(s) = delta[key].as_str() {
-                            let current = message[key].as_str().unwrap_or("").to_owned();
-                            message[key] = json!(current + s);
-                        }
-                    }
-                    for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                        let i = call["index"].as_u64().ok_or_else(invalid)?;
-                        let t = tools.entry(i).or_insert_with(|| json!({"index":i,"id":"","type":"function","function":{"name":"","arguments":""}}));
-                        for key in ["id"] {
-                            if let Some(s) = call[key].as_str() {
-                                let cur = t[key].as_str().unwrap_or("").to_owned();
-                                t[key] = json!(cur + s);
-                            }
-                        }
-                        for key in ["name", "arguments"] {
-                            if let Some(s) = call["function"][key].as_str() {
-                                let cur = t["function"][key].as_str().unwrap_or("").to_owned();
-                                t["function"][key] = json!(cur + s);
-                            }
-                        }
-                    }
-                    if !choice["finish_reason"].is_null() {
-                        output["choices"][0]["finish_reason"] = choice["finish_reason"].clone();
-                    }
+                output["choices"] = Value::Array(
+                    choices
+                        .into_iter()
+                        .map(|(i, c)| c.complete(i))
+                        .collect::<Result<_>>()?,
+                );
+                return Ok(output);
+            }
+            let mut v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
+            if !v["error"].is_null() {
+                return Err(invalid());
+            }
+            for key in [
+                "id",
+                "model",
+                "created",
+                "system_fingerprint",
+                "service_tier",
+                "usage",
+            ] {
+                if !v[key].is_null() {
+                    output[key] = v[key].take();
                 }
             }
+            for choice in v["choices"].as_array().into_iter().flatten() {
+                let index = match choice.get("index") {
+                    None if expected == 1 => 0,
+                    Some(i) => i.as_u64().filter(|i| *i < expected).ok_or_else(invalid)?,
+                    _ => return Err(invalid()),
+                };
+                choices.entry(index).or_default().feed(choice)?;
+            }
         }
-        if done {
-            break;
-        }
     }
-    if !done {
-        return Err(invalid());
-    }
-    if !tools.is_empty() {
-        output["choices"][0]["message"]["tool_calls"] =
-            json!(tools.into_values().collect::<Vec<_>>());
-    }
-    if output["id"].is_null() || output["choices"][0]["finish_reason"].is_null() {
-        return Err(invalid());
-    }
-    Ok(output)
+    Err(invalid())
 }
 
 pub(super) async fn collect(res: reqwest::Response) -> Result<Value> {
