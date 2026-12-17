@@ -205,23 +205,27 @@
       max-width:calc(100vw - 34px); }
   }
 </style>
-<link rel="stylesheet" href="/static/portal-console.css?v=channel-tests-1">
+<link rel="stylesheet" href="/static/portal-console.css?v=playground-2">
 <link rel="stylesheet" href="/static/ui/theme.css?v=console-1">
 <link rel="stylesheet" href="/static/ui/console.css?v=console-1">
 <link rel="stylesheet" href="/static/ui/sections.css?v=console-1">
 <link rel="stylesheet" href="/static/ui/logs.css?v=console-1">
+<link rel="stylesheet" href="/static/ui/playground.css?v=playground-2">
 </head>
 <body>
 <div id="app"></div>
 <!-- /portal 从根路径提供,资源必须写绝对路径:相对路径会被解析成 /portal/... 而 404。 -->
 <script src="/static/vue.global.prod.js"></script>
 <script src="/static/naive-ui.prod.js"></script>
-<script src="/static/portal-shared.js?v=console-1"></script>
+<script src="/static/portal-shared.js?v=playground-2"></script>
 <!-- portal-extension -->
-<script src="/static/ui/shared.js?v=console-1"></script>
+<script src="/static/ui/shared.js?v=playground-2"></script>
 <script src="/static/ui/logs.js?v=console-1"></script>
+<script src="/static/ui/chat-history.js?v=playground-2"></script>
+<script src="/static/ui/turn-bill.js?v=playground-2"></script>
+<script src="/static/ui/image-references.js?v=playground-2"></script>
 <template id="portal-modules">
-  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=console-1"></script>
+  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=playground-2"></script>
   <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=console-1"></script>
   <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=gpt-reset-direct-2"></script>
   <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=console-1"></script>

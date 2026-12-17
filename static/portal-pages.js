@@ -17,16 +17,14 @@
   const dash = (v) => (v == null ? "—" : v);
   const routeParams = () => new URLSearchParams(location.hash.split("?")[1] || "");
   const tryModel = (model, keyId) => "#/playground" + qs({ model, api_key_id: keyId });
-  const usageLink = (id) => "#/usage" + qs({ request_id: id });
+  const { usageLink } = P.UI;
   const guideLink = (model) => "/" + qs({ model }) + "#hookup";
   const pxCell = (v) => (v == null ? "—" : "$" + Number(v).toFixed(4));
 
   const MONO_ATTR = { style: MONO };
 
   const { Load, useFetch, when, rangeOptions, since, listStart } = P;
-  /* 官方品牌图标要在模板里用,包一层组件;和 Ic 对 ICONS 的关系一样。 */
-  const PIcon = { props: ["model", "size"],
-    render() { return provIcon(this.model, this.size); } };
+  const { PIcon } = P.UI.components;
 
   /* 等间隔日序列。相邻两段斜率异号时取水平切线，转折处不会插出负用量。 */
   function usagePath(values, ceiling) {
@@ -3434,74 +3432,8 @@
     }
   }
 
-  const TurnBillCard = {
-    components: { Ic, PIcon },
-    props: { turn: Object, bill: Object, sheet: Boolean },
-    emits: ["copy", "close"],
-    setup(props, { emit }) {
-      return { nf, kf, usageLink, onCopy: (v, m) => emit("copy", v, m), onClose: () => emit("close") };
-    },
-    template: `<div v-if="turn && bill" :class="['studio-bill-card', {'is-sheet': sheet}]">
-      <div class="studio-bill-head">
-        <div class="studio-bill-model">
-          <PIcon :model="turn.model" :size="19"/>
-          <div>
-            <strong>{{ turn.model }}</strong>
-            <div class="studio-bill-tags">
-              <span :class="['studio-bill-badge', bill.settled ? 'is-settled' : 'is-est']">{{ bill.badge }}</span>
-              <span v-if="bill.ratio!=null && bill.ratio!==1" class="studio-bill-tag">倍率 ×{{ bill.ratio }}</span>
-              <span v-if="bill.tier" class="studio-bill-tag">{{ bill.tier }}</span>
-            </div>
-          </div>
-        </div>
-        <div class="studio-bill-total">
-          <strong>{{ bill.costText }}</strong>
-          <small v-if="bill.listText">标价 {{ bill.listText }}</small>
-          <small v-else-if="bill.loading">同步结算中…</small>
-        </div>
-      </div>
-      <div v-if="bill.segs.length" class="studio-bill-viz">
-        <div class="studio-bill-bar">
-          <span v-for="seg in bill.segs" :key="seg.key" :class="seg.cls" :style="{width: Math.max(3, seg.pct) + '%'}" :title="seg.label + ': ' + nf(seg.tokens)"/>
-        </div>
-        <div class="studio-bill-legend">
-          <span v-for="seg in bill.segs" :key="seg.key"><i :class="seg.cls"/>{{ seg.label }} {{ kf(seg.tokens) }}</span>
-        </div>
-      </div>
-      <div class="studio-bill-table-wrap">
-        <table class="studio-bill-table">
-          <thead><tr><th>计费项</th><th>单价</th><th>用量</th><th>小计</th></tr></thead>
-          <tbody>
-            <tr v-for="row in bill.rows" :key="row.label">
-              <td>{{ row.label }}</td><td>{{ row.unit }}</td><td>{{ row.tokens }}</td><td>{{ row.sub }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="studio-bill-metrics">
-        <span>首字 {{ bill.frt == null ? '—' : bill.frt + ' ms' }}</span>
-        <span>耗时 {{ bill.ms == null ? '—' : (bill.ms / 1000).toFixed(2) + ' s' }}</span>
-        <span v-if="bill.tps">{{ bill.tps.toFixed(1) }} tok/s</span>
-      </div>
-      <div v-if="bill.ctxPct != null" class="studio-bill-ctx">
-        <div class="studio-bill-ctx-line">
-          <span>本轮上下文占用</span>
-          <span>{{ kf(bill.ctxTok) }} / {{ kf(bill.ctxMax) }} ({{ bill.ctxPct.toFixed(1) }}%)</span>
-        </div>
-        <div class="studio-bill-ctx-track"><i :style="{width: bill.ctxPct + '%'}"/></div>
-      </div>
-      <div class="studio-bill-foot">
-        <button v-if="turn.rid" type="button" class="studio-bill-rid" :title="turn.rid" @click="onCopy(turn.rid,'已复制请求 ID')">
-          <Ic name="copy" :size="13"/>{{ turn.rid.length > 18 ? turn.rid.slice(0, 18) + '…' : turn.rid }}
-        </button>
-        <a v-if="turn.rid && turn.teamId && $site.features.teams!==false" class="console-text-link" :href="'#/orgs?team='+turn.teamId" @click="onClose">团队用量 ↗</a>
-        <a v-else-if="turn.rid" class="console-text-link" :href="usageLink(turn.rid)" @click="onClose">完整账单 ↗</a>
-      </div>
-    </div>`,
-  };
-
   const Playground = {
-    components: { Load, SectionHead, Ic, PIcon, TurnBillCard },
+    components: { Load, SectionHead, Ic, PIcon },
     setup() {
       const models = ref([]);
       const requested = routeParams().get("model");
@@ -3555,207 +3487,12 @@
       const busy = ref(false);
       let abort = null;
 
-      /* 本地历史对话管理：按项目/账号隔离保存在 localStorage，支持多标签页合并写与配额保护。 */
-      const MAX_SESSIONS = 50;
-      const sessions = ref([]);
-      const activeId = ref(null);
-      const historyOpen = ref(false);
-      const historySearch = ref("");
-      const renamingId = ref(null);
-      const renameDraft = ref("");
-      const storageKey = computed(() => project.value?.id ? "bitapi_playground_sessions_v1_" + project.value.id : null);
-      let historyReady = false, quotaWarned = false;
-
-      const cloneTurns = (list) => (list || []).map((t) => ({
-        role: t.role, text: t.text || "", reasoning: t.reasoning || "",
-        rid: t.rid || "", model: t.model || "", teamId: t.teamId,
-        frt: t.frt ?? null, ms: t.ms ?? null, usage: t.usage || null,
-        bill: t.bill || null, err: t.err || "",
-      }));
-      const readStoredSessions = () => {
-        const key = storageKey.value;
-        if (!key) return [];
-        try {
-          const raw = localStorage.getItem(key);
-          const parsed = raw ? JSON.parse(raw) : [];
-          return Array.isArray(parsed)
-            ? parsed.filter((x) => x && typeof x.id === "string" && Array.isArray(x.turns))
-                .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-                .slice(0, MAX_SESSIONS)
-            : [];
-        } catch (e) {
-          return [];
-        }
-      };
-      const writeStoredSessions = (nextList) => {
-        const key = storageKey.value;
-        if (!historyReady || !key) return false;
-        let list = nextList.slice(0, MAX_SESSIONS);
-        if (!list.length) {
-          try { localStorage.removeItem(key); } catch (e) {}
-          sessions.value = [];
-          return true;
-        }
-        while (list.length) {
-          try {
-            localStorage.setItem(key, JSON.stringify(list));
-            sessions.value = list;
-            return true;
-          } catch (e) {
-            const isQuota = e && (e.name === "QuotaExceededError" || e.code === 22 || e.code === 1014);
-            if (!isQuota || list.length <= 1) {
-              if (isQuota && !quotaWarned) {
-                quotaWarned = true;
-                msg.warning("本地存储空间不足，当前过长对话未能保存到本地历史");
-              }
-              return false;
-            }
-            list = list.slice(0, -1);
-          }
-        }
-        return false;
-      };
-      const loadSessions = () => {
-        historyReady = true;
-        sessions.value = readStoredSessions();
-      };
-      const onStorageSync = (e) => {
-        if (!historyReady || !storageKey.value || e.key !== storageKey.value) return;
-        sessions.value = readStoredSessions();
-      };
-      if (typeof window !== "undefined") window.addEventListener("storage", onStorageSync);
-      const defaultTitle = (list) => {
-        const first = (list || []).find((t) => t.role === "user" && t.text?.trim());
-        if (!first) return "未命名对话";
-        const clean = first.text.trim().replace(/\s+/g, " ");
-        return clean.length > 28 ? clean.slice(0, 28) + "…" : clean;
-      };
-      const syncCurrentSession = () => {
-        if (!historyReady || !storageKey.value || !turns.value.length) return;
-        const now = Date.now();
-        const latest = readStoredSessions();
-        const idx = activeId.value ? latest.findIndex((x) => x.id === activeId.value) : -1;
-        let nextItem;
-        if (idx === -1) {
-          const id = activeId.value || ("s_" + now + "_" + Math.random().toString(36).slice(2, 8));
-          activeId.value = id;
-          nextItem = {
-            id,
-            title: defaultTitle(turns.value),
-            customTitle: false,
-            model: model.value,
-            temperature: temperature.value,
-            maxTokens: maxTokens.value,
-            updatedAt: now,
-            turns: cloneTurns(turns.value),
-          };
-        } else {
-          const item = latest[idx];
-          nextItem = {
-            ...item,
-            title: item.customTitle ? item.title : defaultTitle(turns.value),
-            model: model.value || item.model,
-            temperature: temperature.value,
-            maxTokens: maxTokens.value,
-            updatedAt: now,
-            turns: cloneTurns(turns.value),
-          };
-          latest.splice(idx, 1);
-        }
-        latest.unshift(nextItem);
-        writeStoredSessions(latest);
-      };
-      const selectSession = (item) => {
-        if (busy.value || !item) return;
-        activeId.value = item.id;
-        turns.value = cloneTurns(item.turns);
-        if (item.model && models.value.some((m) => m.model === item.model) && allowed(item.model)) {
-          model.value = item.model;
-        }
-        temperature.value = item.temperature ?? null;
-        maxTokens.value = item.maxTokens ?? null;
-        draft.value = "";
-        editing.value = null;
-        renamingId.value = null;
-        historyOpen.value = false;
-        follow = true;
-        scrollToLatest();
-      };
-      const startRename = (item) => {
-        renamingId.value = item.id;
-        renameDraft.value = item.title || "";
-      };
-      const cancelRename = () => {
-        renamingId.value = null;
-        renameDraft.value = "";
-      };
-      const commitRename = (item) => {
-        const next = renameDraft.value.trim();
-        if (next) {
-          const latest = readStoredSessions();
-          const target = latest.find((x) => x.id === item.id);
-          if (target) {
-            target.title = next.slice(0, 60);
-            target.customTitle = true;
-            writeStoredSessions(latest);
-          }
-        }
-        cancelRename();
-      };
-      const removeSession = (id) => {
-        if (busy.value) return;
-        const latest = readStoredSessions().filter((x) => x.id !== id);
-        writeStoredSessions(latest);
-        if (activeId.value === id) {
-          activeId.value = null;
-          turns.value = [];
-          draft.value = "";
-          editing.value = null;
-        }
-        if (renamingId.value === id) cancelRename();
-      };
-      const clearAllSessions = () => {
-        if (busy.value) return;
-        writeStoredSessions([]);
-        activeId.value = null;
-        turns.value = [];
-        draft.value = "";
-        editing.value = null;
-        cancelRename();
-        msg.success("已清空历史对话");
-      };
-      const filteredSessions = computed(() => {
-        const q = historySearch.value.trim().toLowerCase();
-        if (!q) return sessions.value;
-        return sessions.value.filter((s) =>
-          (s.title || "").toLowerCase().includes(q)
-          || (s.model || "").toLowerCase().includes(q)
-          || (s.turns || []).some((t) => (t.text || "").toLowerCase().includes(q))
-        );
-      });
-      const formatRelTime = (ts) => {
-        if (!ts) return "";
-        const diff = Math.max(0, Date.now() - ts);
-        if (diff < 60000) return "刚刚";
-        if (diff < 3600000) return Math.floor(diff / 60000) + " 分钟前";
-        if (diff < 86400000) return Math.floor(diff / 3600000) + " 小时前";
-        const d = new Date(ts);
-        const pad = (n) => String(n).padStart(2, "0");
-        return pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
-      };
-
       const s = useFetch(() => Promise.all([api("GET", modelUrl), api("GET", "/keys"),api("GET","/subscriptions")]), ([r, info, subscriptions]) => {
         plans.value = subscriptions.items.filter(s=>s.state==="active");
-        project.value = info.project;
         personal = r;
         keys.value = info.keys.filter(k => (!k.team || window.BitSite.features.teams!==false) && k.status === "active" && !k.expired && !k.quota_exhausted);
         if(!teamKey.value) showCatalog(personal);
-        if (!historyReady) {
-          loadSessions();
-          if (!requested && !routeParams().get("api_key_id") && !turns.value.length && sessions.value.length) {
-            selectSession(sessions.value[0]);
-          }
-        }
+        project.value = info.project;
       });
       watch(teamKey,async k=>{
         const version=++catalogVersion;
@@ -3803,223 +3540,19 @@
         editing.value = index;
         Vue.nextTick(() => composer.value?.focus());
       };
-      const clear = () => {
-        if (busy.value) return;
-        activeId.value = null;
-        turns.value = [];
-        historyOpen.value = false;
-        fill("");
-      };
       const edit = index => fill(turns.value[index].text, index);
-      /* 单轮 Token 账单：优先取服务端 /api/usage 真实结算快照，未落库或团队账单时降级本地估算。 */
-      const billLoading = reactive({});
-      const billSheetTurn = ref(null);
-      const billTimers = new Set();
-      let disposed = false;
-      const scheduleBill = (fn, ms) => {
-        const id = setTimeout(() => {
-          billTimers.delete(id);
-          if (!disposed) fn();
-        }, ms);
-        billTimers.add(id);
-      };
-      const mobileMq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia("(max-width: 640px)") : null;
-      const mobileView = ref(mobileMq ? mobileMq.matches : false);
-      const onMobileChange = (e) => { mobileView.value = e.matches; };
-      if (mobileMq) {
-        if (mobileMq.addEventListener) mobileMq.addEventListener("change", onMobileChange);
-        else if (mobileMq.addListener) mobileMq.addListener(onMobileChange);
-      }
-      const openBillSheet = (turn) => {
-        billSheetTurn.value = turn;
-        fetchTurnBill(turn, false, activeId.value);
-      };
-      const modelMap = computed(() => new Map(models.value.map((m) => [m.model, m])));
-      const fmtBillUsd = (v) => {
-        if (v == null || !Number.isFinite(Number(v))) return "—";
-        const n = Number(v);
-        if (n === 0) return "$0";
-        if (n >= 0.01) return "$" + n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
-        return "$" + n.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
-      };
-      const fmtUnitPx = (v) => (v == null || !Number.isFinite(Number(v))) ? "—" : "$" + Number(v).toFixed(4).replace(/\.?0+$/, "") + " / M";
-      const fetchTurnBill = async (turn, retry = true, sessionId = activeId.value) => {
-        if (disposed || !turn || !turn.rid || turn.teamId || turn.bill || billLoading[turn.rid]) return;
-        const rid = turn.rid;
-        billLoading[rid] = true;
-        try {
-          const r = await api("GET", "/usage" + qs({ request_id: rid, limit: 1 }));
-          if (disposed) return;
-          const row = r?.recent?.[0];
-          if (row) {
-            const u = normUsage(row);
-            const billData = {
-              settled: true,
-              mode: u.mode,
-              free: u.free,
-              perReq: u.perReq,
-              ratio: u.ratio,
-              tier: u.tier,
-              i: u.i,
-              o: u.o,
-              ctx: u.ctx,
-              cacheRead: u.cacheRead,
-              cacheWrite: u.cacheWrite,
-              px: u.px,
-              perPrice: u.perPrice,
-              units: u.units,
-              list: u.list,
-              cost: u.cost,
-              ms: u.ms,
-              frt: u.frt,
-            };
-            turn.bill = billData;
-            if (sessionId && storageKey.value) {
-              const latest = readStoredSessions();
-              const sess = latest.find((x) => x.id === sessionId);
-              if (sess && Array.isArray(sess.turns)) {
-                const target = sess.turns.find((x) => x.rid === rid);
-                if (target) {
-                  target.bill = billData;
-                  writeStoredSessions(latest);
-                }
-              }
-            }
-          } else if (retry) {
-            scheduleBill(() => fetchTurnBill(turn, false, sessionId), 600);
-          }
-        } catch (e) {
-          /* 静默降级为本地估算 */
-        } finally {
-          billLoading[rid] = false;
-        }
-      };
-      const billOf = (t) => {
-        if (!t || t.role !== "assistant") return null;
-        const m = modelMap.value.get(t.model);
-        const ctxMax = Number(m?.context_length || m?.max_context || 0) || null;
-        const b = t.bill;
-        let settled = false, mode = m?.billing_mode || "per_token", free = false, perReq = false;
-        let ratio = multiplier.value || 1, tier = null;
-        let iTok = 0, oTok = 0, crTok = 0, cwTok = 0, ctxTok = 0;
-        let px = null, perPrice = null, units = null, listCost = null, actualCost = null;
-        let frt = t.frt, ms = t.ms;
-        if (b && b.settled) {
-          settled = true;
-          mode = b.mode || "per_token";
-          free = !!b.free;
-          perReq = !!b.perReq;
-          ratio = b.ratio ?? 1;
-          tier = b.tier || null;
-          iTok = Number(b.i || 0);
-          oTok = Number(b.o || 0);
-          crTok = Number(b.cacheRead || 0);
-          cwTok = Number(b.cacheWrite || 0);
-          ctxTok = b.ctx != null ? Number(b.ctx) : (iTok + crTok + cwTok + oTok);
-          px = b.px || null;
-          perPrice = b.perPrice;
-          units = b.units;
-          listCost = Number(b.list || 0);
-          actualCost = Number(b.cost || 0);
-          if (b.frt != null) frt = b.frt;
-          if (b.ms != null) ms = b.ms;
-        } else {
-          const u = t.usage || {};
-          const promptTotal = Number(u.prompt_tokens || 0);
-          crTok = Number(u.prompt_tokens_details?.cached_tokens || u.cache_read_input_tokens || 0);
-          cwTok = Number(u.cache_creation_input_tokens || 0);
-          iTok = Math.max(0, promptTotal - crTok - cwTok);
-          oTok = Number(u.completion_tokens || 0);
-          ctxTok = promptTotal + oTok;
-          free = mode === "free";
-          perReq = mode === "per_request";
-          if (perReq && m?.per_request_price != null) {
-            perPrice = Number(m.per_request_price);
-            units = 1;
-            listCost = perPrice;
-            actualCost = free ? 0 : perPrice * ratio;
-          } else if (!perReq && m && (m.input_price != null || m.output_price != null)) {
-            px = { i: m.input_price, o: m.output_price, cr: m.cache_read_price, cw: m.cache_write_price };
-            const raw = (iTok * (Number(px.i) || 0) + oTok * (Number(px.o) || 0)
-              + crTok * (Number(px.cr ?? px.i) || 0) + cwTok * (Number(px.cw ?? px.i) || 0)) / 1e6;
-            listCost = raw;
-            actualCost = free ? 0 : raw * ratio;
-          }
-        }
-        const totalSeg = Math.max(1, iTok + crTok + cwTok + oTok);
-        const segs = [
-          { key: "in", label: "输入", tokens: iTok, pct: (iTok / totalSeg) * 100, cls: "is-in" },
-          { key: "cr", label: "缓存读", tokens: crTok, pct: (crTok / totalSeg) * 100, cls: "is-cr" },
-          { key: "cw", label: "缓存写", tokens: cwTok, pct: (cwTok / totalSeg) * 100, cls: "is-cw" },
-          { key: "out", label: "输出", tokens: oTok, pct: (oTok / totalSeg) * 100, cls: "is-out" },
-        ].filter((s) => s.tokens > 0);
-        const rows = [];
-        if (perReq) {
-          rows.push({
-            label: "按次计费",
-            unit: perPrice != null ? fmtBillUsd(perPrice) + " / 次" : "—",
-            tokens: (units || 1) + " 次",
-            sub: listCost != null ? fmtBillUsd(listCost) : "—",
-          });
-        } else {
-          if (iTok > 0 || !segs.length) {
-            const p = px?.i;
-            rows.push({
-              label: crTok > 0 || cwTok > 0 ? "输入 · 未命中" : "输入",
-              unit: fmtUnitPx(p),
-              tokens: nf(iTok),
-              sub: p != null ? fmtBillUsd((iTok * Number(p)) / 1e6) : "—",
-            });
-          }
-          if (crTok > 0) {
-            const p = px?.cr ?? px?.i;
-            rows.push({
-              label: "输入 · 缓存读",
-              unit: fmtUnitPx(p),
-              tokens: nf(crTok),
-              sub: p != null ? fmtBillUsd((crTok * Number(p)) / 1e6) : "—",
-            });
-          }
-          if (cwTok > 0) {
-            const p = px?.cw ?? px?.i;
-            rows.push({
-              label: "输入 · 缓存写",
-              unit: fmtUnitPx(p),
-              tokens: nf(cwTok),
-              sub: p != null ? fmtBillUsd((cwTok * Number(p)) / 1e6) : "—",
-            });
-          }
-          if (oTok > 0 || !segs.length) {
-            const p = px?.o;
-            rows.push({
-              label: "输出",
-              unit: fmtUnitPx(p),
-              tokens: nf(oTok),
-              sub: p != null ? fmtBillUsd((oTok * Number(p)) / 1e6) : "—",
-            });
-          }
-        }
-        const tps = oTok > 0 && ms > 0 ? (oTok / (ms / 1000)) : null;
-        const ctxPct = ctxMax && ctxTok > 0 ? Math.min(100, (ctxTok / ctxMax) * 100) : null;
-        const badge = free ? "免费" : (settled ? "实付" : "估算");
-        const shortCost = free ? "免费" : (actualCost != null ? fmtBillUsd(actualCost) : (oTok || iTok ? kf(iTok + crTok + cwTok + oTok) + " tok" : "账单"));
-        return {
-          settled, mode, free, perReq, ratio, tier, badge, shortCost,
-          costText: free ? "免费" : fmtBillUsd(actualCost),
-          listText: listCost != null && actualCost != null && Math.abs(listCost - actualCost) > 1e-8 ? fmtBillUsd(listCost) : "",
-          segs, rows, iTok, oTok, crTok, cwTok, ctxTok, ctxMax, ctxPct,
-          frt, ms, tps, loading: !!(t.rid && billLoading[t.rid]),
-        };
-      };
-      const turnBills = computed(() => turns.value.map((t) =>
-        (t.role === "assistant" && t.ms != null && (t.usage || t.rid || t.bill)) ? billOf(t) : null
-      ));
-      const sheetBill = computed(() => billSheetTurn.value ? billOf(billSheetTurn.value) : null);
+      const history = P.UI.useChatHistory({
+        project, key, teamKey, missingKey, models, model, temperature, maxTokens, allowed,
+        turns, draft, editing, busy, stop, scrollToLatest: () => { follow = true; scrollToLatest(); },
+        resume: !requested && !routeParams().get("api_key_id"),
+      });
+      const bills = P.UI.useTurnBills({turns, models, multiplier, history});
 
       const send = async () => {
         const text = draft.value.trim();
         if (!text || busy.value) return;
         if (!canSend.value) return msg.warning("请选择可用的密钥和模型");
+        if (!history.refresh()) return msg.warning("这段对话已删除，请开启新对话");
         // 编辑只改变新一轮的上下文，原请求的扣费和记录由服务端保留。
         if (editing.value != null) turns.value.splice(editing.value);
         editing.value = null;
@@ -4028,14 +3561,14 @@
         turns.value.push({ role: "user", text: text });
         /* 整段历史一起发:体验的是多轮对话,只发最后一句就不是同一件事。
            历史越长 input token 越多、花费也越多 —— 和真接进去一模一样。 */
-        const history = turns.value
+        const messages = turns.value
           .filter((t) => t.role === "user" || t.text)
           .map((t) => ({ role: t.role, content: t.text }));
         const cur = reactive({ role: "assistant", text: "", reasoning: "", rid: "", model: model.value,
                                teamId:teamKey.value?.team_id,
                                frt: null, ms: null, usage: null, bill: null, err: "" });
         turns.value.push(cur);
-        syncCurrentSession();
+        const saved = history.save();
         scrollToLatest();
         busy.value = true;
         abort = new AbortController();
@@ -4045,7 +3578,7 @@
             method: "POST", signal: abort.signal,
             headers: { "Content-Type": "application/json",
                        ...P.authHeaders() }, credentials: "same-origin",
-            body: JSON.stringify({ model: model.value, messages: history, project_id: project.value.id,
+            body: JSON.stringify({ model: model.value, messages, project_id: project.value.id,
               api_key_id: key.value === "session" || key.value.startsWith("sub:") ? undefined : Number(key.value),
               subscription_id: key.value.startsWith("sub:") ? planId.value : undefined,
               temperature: temperature.value ?? undefined, max_tokens: maxTokens.value ?? undefined }),
@@ -4067,35 +3600,20 @@
           cur.err = e.name === "AbortError" ? "已停止" : (e.message || String(e));
         } finally {
           cur.ms = Date.now() - t0;
-          syncCurrentSession();
+          if (saved) history.save(saved);
           scrollToLatest();
           busy.value = false;
           abort = null;
           /* 这一轮的钱已经扣了,让顶栏余额跟着变,否则要刷新才看得到。 */
           window.dispatchEvent(new Event("bitapi:me-changed"));
-          const sid = activeId.value;
-          if (cur.rid && !cur.teamId) scheduleBill(() => fetchTurnBill(cur, true, sid), 200);
+          if (cur.rid && !cur.teamId) bills.scheduleBill(() => bills.fetchTurnBill(cur, true, saved), 200);
         }
       };
 
-      onUnmounted(() => {
-        disposed = true;
-        stop();
-        billTimers.forEach((id) => clearTimeout(id));
-        billTimers.clear();
-        if (typeof window !== "undefined") window.removeEventListener("storage", onStorageSync);
-        if (mobileMq) {
-          if (mobileMq.removeEventListener) mobileMq.removeEventListener("change", onMobileChange);
-          else if (mobileMq.removeListener) mobileMq.removeListener(onMobileChange);
-        }
-      });
+      onUnmounted(stop);
       return Object.assign({ models, model, opts, renderOpt, turns, draft,
         composer, conversation, tuning, editing, edit, fill, checkScroll,
-        sessions, activeId, historyOpen, historySearch, filteredSessions,
-        renamingId, renameDraft, selectSession, startRename, cancelRename, commitRename,
-        removeSession, clearAllSessions, formatRelTime, turnBills, sheetBill, fetchTurnBill,
-        billSheetTurn, mobileView, openBillSheet,
-        busy, send, stop, clear, MONO, SUBSTY, kf, nf, go, copy, usageLink, guideLink,
+        history, ...bills, busy, send, stop, clear:history.clear, MONO, SUBSTY, kf, nf, go, copy, usageLink, guideLink,
         key, keyOpts, selectedPlan, planId, teamKey, switching, modelProblem, missingKey, requested, canSend, policy, multiplier, temperature, maxTokens,
         suggestion: computed(() => replacement.value && allowed(replacement.value) ? replacement.value : null),
         keysLink: computed(() => "#/keys" + qs({ model: model.value || requested })),
@@ -4112,11 +3630,11 @@
 <div class="studio">
   <header class="studio-top">
     <h1>在线体验</h1>
-    <n-button quaternary size="small" @click="historyOpen=true">
+    <n-button quaternary size="small" @click="history.historyOpen=true">
       <template #icon><Ic name="chat" :size="16"/></template>历史对话
     </n-button>
     <n-button quaternary size="small" @click="go('#/usage')"><template #icon><Ic name="clock" :size="16"/></template>调用日志</n-button>
-    <n-button secondary size="small" :disabled="busy || !(turns.length || draft || activeId)" @click="clear">
+    <n-button secondary size="small" :disabled="busy || !(turns.length || draft || history.activeId)" @click="clear">
       <template #icon><Ic name="compose" :size="16"/></template>新对话</n-button>
   </header>
   <section ref="conversation" class="studio-transcript" aria-label="对话内容" @scroll="checkScroll">
@@ -4153,7 +3671,7 @@
               <Ic name="coins" :size="14"/><span>{{ turnBills[i].shortCost }}</span>
             </button>
             <n-popover v-else trigger="click" placement="top" :show-arrow="false"
-              style="padding:0; border-radius:18px; max-width:calc(100vw - 24px)" @update:show="v => v && fetchTurnBill(t, false, activeId)">
+              style="padding:0; border-radius:18px; max-width:calc(100vw - 24px)" @update:show="v => v && fetchTurnBill(t, false)">
               <template #trigger>
                 <button type="button" class="studio-bill-trigger" title="查看本轮 Token 与费用账单" aria-label="查看本轮 Token 与费用账单">
                   <Ic name="coins" :size="14"/><span>{{ turnBills[i].shortCost }}</span>
@@ -4203,53 +3721,7 @@
       <span v-if="turns.length">多轮对话包含历史消息</span>
     </div>
   </div>
-  <n-drawer v-model:show="historyOpen" placement="left" width="min(340px,100vw)">
-    <n-drawer-content title="历史对话" closable>
-      <div class="studio-history-bar">
-        <n-button type="primary" secondary size="small" :disabled="busy" @click="clear">
-          <template #icon><Ic name="compose" :size="15"/></template>新对话
-        </n-button>
-        <n-popconfirm v-if="sessions.length" @positive-click="clearAllSessions">
-          <template #trigger><n-button quaternary size="small" type="error" :disabled="busy">清空全部</n-button></template>
-          确定清空全部 {{sessions.length}} 条历史对话？此操作仅清除浏览器本地记录，不影响服务端用量记录。
-        </n-popconfirm>
-      </div>
-      <n-input v-if="sessions.length" v-model:value="historySearch" size="small" clearable placeholder="搜索历史对话…" class="studio-history-search">
-        <template #prefix><Ic name="search" :size="14"/></template>
-      </n-input>
-      <div v-if="!filteredSessions.length" class="studio-history-empty">
-        {{ sessions.length ? '没有匹配的历史对话' : '暂无历史对话，发送消息后会自动保存在本地。' }}
-      </div>
-      <ul v-else class="studio-history-list">
-        <li v-for="item in filteredSessions" :key="item.id" :class="['studio-history-item', {'is-active': item.id === activeId}]">
-          <div v-if="renamingId === item.id" class="studio-history-rename">
-            <n-input v-model:value="renameDraft" size="small" maxlength="60" placeholder="输入对话标题"
-              @keyup.enter="commitRename(item)" @keyup.esc="cancelRename"/>
-            <button type="button" title="保存" aria-label="保存" @click="commitRename(item)"><Ic name="check" :size="15"/></button>
-            <button type="button" title="取消" aria-label="取消" @click="cancelRename"><Ic name="circleX" :size="15"/></button>
-          </div>
-          <template v-else>
-            <button type="button" class="studio-history-main" :disabled="busy" @click="selectSession(item)">
-              <span class="studio-history-title">{{ item.title || '未命名对话' }}</span>
-              <span class="studio-history-meta">
-                <span v-if="item.model">{{ item.model }}</span>
-                <span>{{ Math.max(1, Math.ceil((item.turns?.length || 0) / 2)) }} 轮</span>
-                <time>{{ formatRelTime(item.updatedAt) }}</time>
-              </span>
-            </button>
-            <div class="studio-history-ops">
-              <button type="button" title="重命名" aria-label="重命名" :disabled="busy" @click.stop="startRename(item)"><Ic name="pencil" :size="14"/></button>
-              <n-popconfirm @positive-click="removeSession(item.id)">
-                <template #trigger><button type="button" title="删除" aria-label="删除" :disabled="busy" @click.stop><Ic name="trash" :size="14"/></button></template>
-                删除这条历史对话？
-              </n-popconfirm>
-            </div>
-          </template>
-        </li>
-      </ul>
-      <p class="studio-history-note">历史对话保存在当前浏览器本地，最多保留 50 条。</p>
-    </n-drawer-content>
-  </n-drawer>
+  <ChatHistory :history="history" :busy="busy"/>
   <n-modal :show="!!billSheetTurn" preset="card" title="本轮 Token 账单" style="width:min(420px,94vw)"
     @update:show="v => { if (!v) billSheetTurn = null; }">
     <TurnBillCard :turn="billSheetTurn" :bill="sheetBill" :sheet="true" @copy="copy" @close="billSheetTurn = null"/>
@@ -4336,100 +3808,7 @@
       const busy=ref(false), result=ref(null), problem=ref(""), spec=ref(null), voice=ref("alloy"), n=ref(1);
       const prompt=ref(""), ratio=ref("1:1"), resolution=ref("1K"), custom=ref(""), format=ref("png");
       const picker=ref(false), lookup=ref(""), candidate=ref("session");
-      const refs=ref([]), refInput=ref(null), dragging=ref(false), refLoading=ref(false);
-      let refEpoch=0;
-      const MAX_REFS=4, MAX_REF_BYTES=5*1024*1024, MAX_TOTAL_REF_BYTES=8*1024*1024;
-      const ALLOWED_MIMES=new Set(["image/png","image/jpeg","image/webp","image/gif"]);
-      const isEdit=computed(()=>kind.value==="image"&&refs.value.length>0);
-      const readDataUrl=file=>new Promise((resolve,reject)=>{
-        const r=new FileReader();
-        r.onload=()=>resolve(String(r.result||""));
-        r.onerror=()=>reject(new Error("读取图片失败"));
-        r.readAsDataURL(file);
-      });
-      const addRefFiles=async(files)=>{
-        if(busy.value||kind.value!=="image") return 0;
-        const list=Array.from(files||[]);
-        if(!list.length) return 0;
-        const epoch=refEpoch;
-        let added=0;
-        for(const f of list){
-          if(epoch!==refEpoch||busy.value||kind.value!=="image") break;
-          if(refs.value.length>=MAX_REFS){ msg.warning("最多支持 "+MAX_REFS+" 张参考图片"); break; }
-          const mime=(f.type||"").toLowerCase();
-          if(!ALLOWED_MIMES.has(mime)){ msg.warning("仅支持 PNG、JPEG、WEBP 或 GIF 图片"); continue; }
-          if(f.size>MAX_REF_BYTES){ msg.warning((f.name||"图片")+" 超过 5MB 限制"); continue; }
-          const curTotal=refs.value.reduce((s,x)=>s+x.size,0);
-          if(curTotal+f.size>MAX_TOTAL_REF_BYTES){ msg.warning("参考图片总大小不能超过 8MB"); continue; }
-          try{
-            const preview=await readDataUrl(f);
-            if(epoch!==refEpoch||busy.value||kind.value!=="image") break;
-            if(refs.value.length>=MAX_REFS){ msg.warning("最多支持 "+MAX_REFS+" 张参考图片"); break; }
-            const liveTotal=refs.value.reduce((s,x)=>s+x.size,0);
-            if(liveTotal+f.size>MAX_TOTAL_REF_BYTES){ msg.warning("参考图片总大小不能超过 8MB"); continue; }
-            const idx=preview.indexOf(",");
-            if(idx<0) continue;
-            refs.value.push({
-              id:"ref_"+Date.now()+"_"+Math.random().toString(36).slice(2,8),
-              name:f.name||("ref-"+(refs.value.length+1)+"."+(mime.split("/")[1]||"png")),
-              mime, data:preview.slice(idx+1), preview, size:f.size
-            });
-            added+=1;
-          }catch(e){ msg.error(e.message||"读取图片失败"); }
-        }
-        return added;
-      };
-      const onPickRef=e=>{ addRefFiles(e.target?.files); if(e.target) e.target.value=""; };
-      const onDropRef=e=>{ dragging.value=false; addRefFiles(e.dataTransfer?.files); };
-      const onDragLeaveRef=e=>{ if(!e.currentTarget?.contains(e.relatedTarget)) dragging.value=false; };
-      const onPasteRef=e=>{
-        if(kind.value!=="image"||busy.value) return;
-        const files=Array.from(e.clipboardData?.items||[])
-          .filter(it=>it.kind==="file"&&it.type.startsWith("image/"))
-          .map(it=>it.getAsFile()).filter(Boolean);
-        if(files.length){ e.preventDefault(); addRefFiles(files); }
-      };
-      const removeRef=id=>{ refs.value=refs.value.filter(x=>x.id!==id); };
-      const clearRefs=()=>{ refEpoch+=1; refs.value=[]; };
-      const useAsRef=async(url)=>{
-        if(busy.value||refLoading.value||kind.value!=="image"||!url) return;
-        if(refs.value.length>=MAX_REFS){ msg.warning("最多支持 "+MAX_REFS+" 张参考图片"); return; }
-        const epoch=refEpoch;
-        refLoading.value=true;
-        try{
-          if(url.startsWith("data:image/")){
-            const idx=url.indexOf(",");
-            const meta=idx>0?url.slice(5,idx):"";
-            const b64=idx>0?url.slice(idx+1):"";
-            const mime=(meta.split(";")[0]||"").toLowerCase();
-            if(!ALLOWED_MIMES.has(mime)||!b64){ msg.warning("该图片格式不支持作为参考图"); return; }
-            const approx=Math.floor(b64.length*0.75);
-            const total=refs.value.reduce((s,x)=>s+x.size,0);
-            if(approx>MAX_REF_BYTES||total+approx>MAX_TOTAL_REF_BYTES){ msg.warning("图片过大，无法作为参考图"); return; }
-            refs.value.push({
-              id:"ref_"+Date.now()+"_"+Math.random().toString(36).slice(2,8),
-              name:"generated-"+(refs.value.length+1)+"."+(mime.split("/")[1]||"png"),
-              mime, data:b64, preview:url, size:approx
-            });
-            msg.success("已添加到参考图片");
-            return;
-          }
-          const res=await fetch(url,{referrerPolicy:"no-referrer",credentials:url.startsWith("/")?"same-origin":"omit"});
-          if(!res.ok) throw new Error("获取图片失败");
-          const len=Number(res.headers.get("content-length")||0);
-          if(len>MAX_REF_BYTES){ msg.warning("该图片超过 5MB 限制，无法作为参考图"); return; }
-          const blob=await res.blob();
-          if(epoch!==refEpoch||busy.value||kind.value!=="image") return;
-          const mime=(blob.type||"image/png").toLowerCase();
-          const file=new File([blob],"generated-"+(refs.value.length+1)+"."+(mime.split("/")[1]||"png"),{type:mime});
-          const added=await addRefFiles([file]);
-          if(added>0) msg.success("已添加到参考图片");
-        }catch(e){
-          msg.error("该外链图片不支持直接复用，请保存后手动上传");
-        }finally{
-          refLoading.value=false;
-        }
-      };
+      const images = P.UI.useImageReferences(kind, busy);
       const examples=[
         "窗边的一株橄榄树，白色陶盆，午后斜阳在米色墙面留下清晰叶影，胶片摄影。",
         "一只穿蓝色雨衣的小狐狸撑着透明伞，雨后街巷倒映橘色灯光，水彩童书插画。",
@@ -4444,14 +3823,14 @@
       const plan=computed(()=>subs.value.find(s=>s.id===payment.value));
       const targets=computed(()=>(groups.value.find(g=>g.key===candidate.value)?.rows||[])
         .filter(r=>(r.model+" "+(r.title||"")).toLowerCase().includes(lookup.value.trim().toLowerCase())));
-      const fetch=useFetch(async()=>{
+      const mediaData=useFetch(async()=>{
         const [media,subscriptions]=await Promise.all([api("GET","/media/models"),api("GET","/subscriptions")]);
         catalog.value=media.items;
         subs.value=subscriptions.items.filter(s=>s.state==="active");
         if (!model.value) model.value=chosen.value.rows[0]?.model||null;
       });
       watch(kind,()=>{ payment.value="session"; model.value=all.value[0]?.model||null;
-        result.value=null; prompt.value=""; problem.value=""; spec.value=null; n.value=1; refEpoch+=1; refs.value=[]; });
+        result.value=null; prompt.value=""; problem.value=""; spec.value=null; n.value=1; });
       watch([model,payment],()=>{ n.value=1; spec.value=null; problem.value=""; });
       const openPicker=show=>{picker.value=show; if(show){lookup.value="";candidate.value=payment.value;}};
       const choose=r=>{payment.value=candidate.value;model.value=r.model;picker.value=false;};
@@ -4486,7 +3865,7 @@
       };
       const invalidSize=computed(()=>kind.value==="image" && ratio.value==="自定义" && !/^[1-9][0-9]{1,4}x[1-9][0-9]{1,4}$/.test(dimension.value));
       const send=async()=>{
-        if(busy.value||!selected.value||!prompt.value.trim()||invalidSize.value) return;
+        if(busy.value||images.loading||!selected.value||!prompt.value.trim()||invalidSize.value) return;
         const k=kind.value;
         const body={kind:k,model:model.value,prompt:prompt.value.trim(),n:n.value};
         if(plan.value) body.subscription_id=plan.value.id;
@@ -4494,7 +3873,7 @@
         if(k==="speech") body.voice=voice.value.trim();
         if(k==="image"&&dimension.value) body.size=dimension.value;
         if(k==="image"&&formats.value.includes(format.value)) body.output_format=format.value;
-        if(k==="image"&&refs.value.length) body.images=refs.value.map(r=>({filename:r.name,mime:r.mime,data:r.data}));
+        if(images.isEdit) body.images=images.payload();
         busy.value=true;problem.value="";
         try {
           const r=await api("POST","/playground/media",body);
@@ -4504,8 +3883,8 @@
       };
       return {kind, namesByKind, groups, chosen, payment, candidate, targets, selectGroup:k=>{candidate.value=k;lookup.value="";},
         picker,lookup,openPicker,choose,model,plan,selected,price,prompt,n,countLimit,voice,spec,examples,format,formats,
-        refs,refInput,dragging,refLoading,isEdit,MAX_REFS,onPickRef,onDropRef,onDragLeaveRef,onPasteRef,removeRef,clearRefs,useAsRef,
-        ratio,resolution,dimension,invalidSize,custom,send,result,busy,problem,copy,...fetch};
+        images,
+        ratio,resolution,dimension,invalidSize,custom,send,result,busy,problem,copy,...mediaData};
     },
     template:listStart + `<div class="ops-media">
       <section class="art-panel">
@@ -4562,50 +3941,21 @@
             <n-select v-model:value="spec" :disabled="busy || !selected?.video_specs?.length" clearable placeholder="使用上游默认规格"
               :options="(selected?.video_specs||[]).map(value=>({value,label:value.replace('@',' · ')+' 秒'}))"/></div>
           <div class="art-field" v-if="kind==='speech'"><b>音色 ID</b><n-input v-model:value="voice" :disabled="busy" placeholder="alloy"/></div>
-          <div v-if="kind==='image'" class="art-field">
-            <div class="art-line">
-              <b>参考图片（可选，图生图）</b>
-              <div>
-                <span>{{refs.length}} / {{MAX_REFS}}</span>
-                <button v-if="refs.length" type="button" :disabled="busy" @click="clearRefs">清空</button>
-              </div>
-            </div>
-            <input ref="refInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" @change="onPickRef"/>
-            <div class="art-dropzone" :class="{'is-drag':dragging,'is-disabled':busy}"
-              @click="!busy && refInput?.click()"
-              @keydown.enter.prevent="!busy && refInput?.click()"
-              @keydown.space.prevent="!busy && refInput?.click()"
-              @dragover.prevent="!busy && (dragging=true)"
-              @dragleave.prevent="onDragLeaveRef"
-              @drop.prevent="onDropRef"
-              @paste="onPasteRef"
-              :tabindex="busy ? -1 : 0" :aria-disabled="busy ? 'true' : 'false'" role="button" aria-label="上传参考图片">
-              <Ic name="image" :size="18"/>
-              <span>点击选择、拖拽或粘贴参考图片（PNG/JPEG/WEBP/GIF，单张 ≤ 5MB）</span>
-            </div>
-            <div v-if="refs.length" class="art-ref-grid">
-              <div v-for="r in refs" :key="r.id" class="art-ref-card">
-                <img :src="r.preview" :alt="r.name"/>
-                <button type="button" class="art-ref-del" :disabled="busy" title="移除参考图" aria-label="移除参考图" @click.stop="removeRef(r.id)">
-                  <Ic name="circleX" :size="16"/>
-                </button>
-              </div>
-            </div>
-          </div>
+          <ImageReferences v-if="kind==='image'" :images="images"/>
           <div class="art-field">
             <div class="art-line"><b>{{kind==='speech'?'合成文本':'提示词'}}</b>
               <div v-if="kind==='image'"><button type="button" v-for="(text,i) in examples" :key="i" :disabled="busy" @click="prompt=text">示例 {{i+1}}</button></div></div>
             <n-input type="textarea" v-model:value="prompt" :disabled="busy" :autosize="{minRows:5,maxRows:12}"
-              :maxlength="12000" show-count @paste="onPasteRef"
-              :placeholder="kind === 'speech' ? '输入需要朗读的内容' : isEdit ? '描述希望基于参考图片进行的修改、风格或内容' : '描述主体、环境和风格'"/>
+              :maxlength="12000" show-count @paste="images.onPaste"
+              :placeholder="kind === 'speech' ? '输入需要朗读的内容' : images.isEdit ? '描述希望基于参考图片进行的修改、风格或内容' : '描述主体、环境和风格'"/>
           </div>
           <div v-if="selected" class="art-help">{{plan?'订阅 #'+plan.id:'当前账号'}} · {{price}}
             <span v-if="plan"> · {{plan.overage?'超额整次按量扣余额':'超额停止'}}</span>
             <span v-else-if="selected.billing_mode!=='free'"> · {{ selected.policy==='quota'?'套餐额度':selected.policy==='free'?'当前分组不扣费':'分组倍率 ×'+selected.multiplier }}</span>
           </div>
           <n-alert v-if="problem" type="error">{{ problem }}</n-alert>
-          <n-button block type="primary" :loading="busy" @click="send" :disabled="!selected || !prompt.trim() || !n || invalidSize || (kind==='speech' && !voice.trim())">
-            {{busy?'正在生成':isEdit?'图生图生成':'生成'+(kind==='image'?'图片':namesByKind[kind])}}</n-button>
+          <n-button block type="primary" :loading="busy" @click="send" :disabled="images.loading || !selected || !prompt.trim() || !n || invalidSize || (kind==='speech' && !voice.trim())">
+            {{busy?'正在生成':images.loading?'读取参考图…':images.isEdit?'编辑图片':'生成'+(kind==='image'?'图片':namesByKind[kind])}}</n-button>
         </div>
       </section>
       <section class="art-panel">
@@ -4623,7 +3973,7 @@
                 <audio v-else :src="url" controls/>
                 <div class="art-result-actions">
                   <a :href="url" :download="'output-'+(i+1)" target="_blank" rel="noopener noreferrer" class="console-text-link">保存结果 ↗</a>
-                  <button v-if="result.kind==='image'" type="button" class="art-use-ref" :disabled="busy || refLoading || refs.length>=MAX_REFS" @click="useAsRef(url)">{{refLoading?'加载中…':'作为参考图'}}</button>
+                  <button v-if="result.kind==='image'" type="button" class="art-use-ref" :disabled="images.locked || images.refs.length>=images.MAX_REFS" @click="images.useAsRef(url)">作为参考图</button>
                 </div>
               </template>
             </div>

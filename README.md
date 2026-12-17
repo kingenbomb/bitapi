@@ -126,6 +126,7 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
 | `POST /v1/responses` | GPT 渠道可走原生路径，其他兼容渠道采用无状态转换。 |
 | `POST /v1/messages`、`POST /v1/messages/count_tokens` | Anthropic 消息、图片、工具块及本地 Token 估算。 |
 | `POST /v1/embeddings` | 文本向量化，需要支持向量的上游。 |
+| `POST /v1/images/edits` | 用参考图片和可选蒙版编辑图片，使用 multipart 表单。 |
 | `POST /v1/images/generations`、`POST /v1/videos/generations` | 图片与视频生成，模型和规格由渠道提供。 |
 | `POST /v1/audio/speech`、`POST /v1/audio/transcriptions` | 语音合成与音频转录。转录使用 multipart 表单。 |
 

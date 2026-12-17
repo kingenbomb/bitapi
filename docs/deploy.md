@@ -82,7 +82,7 @@ sudo journalctl -u bit-api.service -n 50
 
 ## nginx
 
-[反代样板](../deploy/nginx.conf.example) 放在 `http` 上下文内，替换域名、证书与端口。保留 WebSocket 升级头、长超时和 `proxy_buffering off`。检查 `/pay/notify/` 路径可由支付平台访问。请求体上限默认 12 MiB，音频转录默认 26 MiB，可分别配置 `BITAPI_MAX_REQUEST_BYTES` 和 `BITAPI_MAX_AUDIO_BYTES`。反代也需允许对应大小。
+[反代样板](../deploy/nginx.conf.example) 放在 `http` 上下文内，替换域名、证书与端口。保留 WebSocket 升级头、长超时和 `proxy_buffering off`。检查 `/pay/notify/` 路径可由支付平台访问。请求体上限默认 12 MiB，音频转录和图片编辑的 multipart 表单默认 26 MiB，可分别配置 `BITAPI_MAX_REQUEST_BYTES` 和 `BITAPI_MAX_AUDIO_BYTES`。反代也需允许对应大小。
 
 服务默认使用直连 IP。仅当源站只能被可信反代访问、反代覆盖来源请求头时启用 `BITAPI_TRUST_PROXY_HEADERS=true`。服务取 `X-Forwarded-For` 最后一跳，未提供时读取 `X-Real-IP`。
 

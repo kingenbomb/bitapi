@@ -61,11 +61,13 @@
 
 | 类型 | 追加到基础地址的路径 | 接收结果 |
 | --- | --- | --- |
-| `image` | `/images/generations` | JSON 中的 `data` 数组，每项提供 `url` 或 `b64_json`。支持上游返回真实 usage。 |
+| `image` | `/images/generations`、`/images/edits` | JSON 中的 `data` 数组，每项提供 `url` 或 `b64_json`。支持上游返回真实 usage。 |
 | `video` | `/videos/generations` | 同样的同步 JSON 形状。仅返回任务 ID 的异步上游需要独立适配。 |
 | `speech` | `/audio/speech` | 非空 `audio/*` 响应。请求中的 `input` 是合成文本，`voice` 指定音色。 |
 
 视频的 `video_specs` 接收形如 `["1280x720@5","1920x1080@10"]` 的组合，每个组合在该渠道全部视频模型上生效。体验页选择组合后分别传入 `size` 和整数 `seconds`。留空沿用上游默认。视频、语音配置 `per_request` 或显式 `free`。图片未提供 token 用量时建议按份计价，按成功返回的图片或视频数量结算，语音每次一份。
+
+`POST /v1/images/edits` 使用 `multipart/form-data`，提交 `model`、`prompt`、1 至 4 张 `image` 或 `image[]`，可带一张 `mask`。支持 PNG、JPEG、WebP 和 GIF，每张最多 10 MiB。渠道需支持 `/images/edits`。游乐场通过 JSON 的 `images` 数组传 Base64 图片或 `{filename, data}`，非空时使用编辑接口。
 
 登录后 `GET /api/media/models` 获取允许使用的型号和价格。`POST /api/playground/media` 接收 `kind`、`model`、`prompt`，以及可选的 `n`、`size`、`video_spec` 或 `voice`。与正式接口共用分组准入、并发、报价及用量结算。返回的 `request_id` 可在「调用日志 → 密钥与请求 ID」检索。浏览器只保留当前页的结果，离开前请保存文件。同步渠道提交后超时不会自动换号重发，请先核对上游任务及调用记录。媒体专用渠道跳过自动生成巡检。
 
@@ -77,4 +79,4 @@
 
 ## 本地检查
 
-`cargo test --locked --test rust_gateway` 使用模拟上游验证渠道、模型权限、参数覆盖与结算、并发预占、熔断恢复、批量测活、流式协议、音频和插件调用。`node --test tests/server_e2e.cjs` 验证管理端配置渠道、用户创建密钥并实际调用的完整路径。
+`cargo test --locked --test rust_gateway` 使用模拟上游验证渠道、模型权限、参数覆盖与结算、并发预占、熔断恢复、批量测活、流式协议、音频和插件调用。`node --test tests/server_e2e.cjs` 验证管理端配置渠道、用户创建密钥并实际调用的完整路径。同时覆盖图片编辑的文件转发、无效输入和重复请求结算。
