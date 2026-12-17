@@ -25,6 +25,10 @@ module.exports = function verifyAssets(root, tracked) {
     check(file);
     if (!/\.(html|css|js)$/.test(file)) continue;
     const source = read(file);
+    if (['home.html', 'mcp.html', 'portal.html'].includes(file)) {
+      const styles = [...source.matchAll(/<link\b[^>]*\bhref="(\/static\/ui\/[^"?]+\.css)(?:\?[^"]*)?"/g)];
+      assert.equal(styles[0]?.[1], '/static/ui/theme.css', file + ' must load the shared theme before page styles');
+    }
     if (file.endsWith('.js')) new vm.Script(source, { filename: file });
     for (const [, asset] of source.matchAll(/["'(]\/(static\/[\w./@-]+|portal-app\.js)(?=[?#"')])/g)) {
       check(asset);
