@@ -25,6 +25,7 @@ static IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 
 pub struct Pg {
     pub(super) client: Client,
+    pub(super) privacy: bool,
     pub(super) changes: Cell<u64>,
     pub(super) last_id: Cell<i64>,
     pub(super) in_transaction: Cell<bool>,
@@ -81,6 +82,7 @@ impl Pg {
             SET lock_timeout='5s'; SET statement_timeout='30s'; SET idle_in_transaction_session_timeout='60s'"))?;
         Ok(Self {
             client,
+            privacy: false,
             changes: Cell::new(0),
             last_id: Cell::new(0),
             in_transaction: Cell::new(false),
@@ -98,7 +100,10 @@ impl Pg {
         // Preserve BEGIN IMMEDIATE's ordering for multi-statement decisions,
         // including idempotent callbacks. Acquire before the first snapshot.
         // Plain statements and stable read snapshots remain independent.
-        self.batch(if write {
+        self.batch(if write && self.privacy {
+            // A business transaction may consult the vault through another session.
+            "BEGIN; SELECT pg_advisory_xact_lock(186699102,2)"
+        } else if write {
             "BEGIN; SELECT pg_advisory_xact_lock(186699102,1)"
         } else {
             "BEGIN ISOLATION LEVEL REPEATABLE READ"

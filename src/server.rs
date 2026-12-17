@@ -10,7 +10,8 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
     };
     let mut args = std::env::args_os().skip(1);
     if let Some(command) = args.next() {
-        anyhow::ensure!(command == "--import-sqlite", "未知参数");
+        let privacy = command == "--import-privacy-sqlite";
+        anyhow::ensure!(privacy || command == "--import-sqlite", "未知参数");
         let source = args.next().map(std::path::PathBuf::from);
         anyhow::ensure!(args.next().is_none(), "仅接受一个 SQLite 文件路径");
         return crate::storage::import::run(
@@ -18,6 +19,7 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
             postgres
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("需要 BITAPI_POSTGRES_URL"))?,
+            privacy,
         );
     }
     let config = Config::from_env()?;

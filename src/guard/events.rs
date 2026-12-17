@@ -35,7 +35,7 @@ fn filter(input: &Value, ids: &[Value]) -> Result<(String, Vec<Sql>)> {
             .ok_or_else(|| Error::bad("筛选条件无效"))?;
         if k == "q" {
             sql.push_str(
-                " AND (instr(rid,?) OR instr(digest,?) OR instr(model,?) OR instr(meta,?))",
+                " AND (instr(rid,?)>0 OR instr(digest,?)>0 OR instr(model,?)>0 OR instr(meta,?)>0)",
             );
             args.extend(vec![Sql::Text(value.into()); 4]);
         } else {

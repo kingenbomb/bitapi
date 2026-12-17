@@ -165,7 +165,7 @@ pub(crate) fn handle(
                 h["snapshot"] = decode(&h["snapshot"], Value::Null)
             }
             app.vault.run(|v|{
-                let clause="FROM inspection WHERE expires>?1 AND (?2=0 OR group_id=?2) AND (?3='' OR rid=?3 OR instr(model,?3) OR instr(flag,?3))";
+                let clause="FROM inspection WHERE expires>?1 AND (?2=0 OR group_id=?2) AND (?3='' OR rid=?3 OR instr(model,?3)>0 OR instr(flag,?3)>0)";
                 let t=now();
                 let total=scalar(v,&format!("SELECT count(*) {clause}"),params![t,gid,q])?;
                 let items=rows(v,&format!("SELECT * {clause} ORDER BY id DESC LIMIT 20 OFFSET ?4"),params![t,gid,q,offset])?;

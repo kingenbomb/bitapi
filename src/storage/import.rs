@@ -8,9 +8,9 @@ use futures_util::SinkExt;
 use rusqlite::{Connection as Source, OpenFlags};
 use std::collections::BTreeSet;
 
-fn tables(c: &Source) -> anyhow::Result<BTreeSet<String>> {
-    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('usage_daily','usage_totals')")?;
-    Ok(s.query_map([], |r| r.get(0))?
+fn tables(c: &Source, privacy: bool) -> anyhow::Result<BTreeSet<String>> {
+    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? OR name NOT IN ('usage_daily','usage_totals'))")?;
+    Ok(s.query_map([privacy], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 fn columns(c: &Source, t: &str) -> anyhow::Result<Vec<(String, String, i64)>> {
@@ -147,14 +147,14 @@ fn copy(src: &Source, base: &Source, dst: &Connection, table: &str) -> anyhow::R
         let high:i64=src.query_row(&format!("SELECT max(coalesce(max(id),0),coalesce((SELECT seq FROM sqlite_sequence WHERE name=?),0)) FROM {table}"),[table],|r|r.get(0))?;
         if high > 0 {
             dst.execute_batch(&format!(
-                "SELECT setval(pg_get_serial_sequence('bitapi.{table}','id'),{high},true)"
+                "SELECT setval(pg_get_serial_sequence('{table}','id'),{high},true)"
             ))?;
         }
     }
     Ok(count)
 }
 
-pub(crate) fn run(path: &Path, url: &str) -> anyhow::Result<()> {
+pub(crate) fn run(path: &Path, url: &str, privacy: bool) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     ensure!(
         path.is_absolute() && path.is_file(),
@@ -162,20 +162,45 @@ pub(crate) fn run(path: &Path, url: &str) -> anyhow::Result<()> {
     );
     let mut src = Source::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let snapshot = src.transaction()?;
-    let base = schema::definitions()?;
-    let names = tables(&base)?;
-    let actual = tables(&snapshot)?;
+    let base = if privacy {
+        ensure!(
+            snapshot.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 3,
+            "隐私库版本不匹配"
+        );
+        let base = Source::open_in_memory()?;
+        base.execute_batch(schema::PRIVACY)?;
+        base
+    } else {
+        schema::definitions()?
+    };
+    let names = tables(&base, privacy)?;
+    let actual = tables(&snapshot, privacy)?;
     ensure!(
         names == actual,
         "源库与当前版本表集合不一致，缺少 {} 张表，未知 {} 张表",
         names.difference(&actual).count(),
         actual.difference(&names).count()
     );
-    let dst = Connection::postgres(url)?;
-    ensure!(!schema::exists(&dst)?, "目标已存在 bitapi schema，拒绝覆盖");
+    let dst = if privacy {
+        let dst = Connection::postgres_privacy(url)?;
+        ensure!(schema::exists(&dst)?, "请先导入主库");
+        ensure!(
+            !schema::privacy_exists(&dst)?,
+            "目标已存在 bitapi_privacy，拒绝覆盖"
+        );
+        dst
+    } else {
+        let dst = Connection::postgres(url)?;
+        ensure!(!schema::exists(&dst)?, "目标已存在 bitapi schema，拒绝覆盖");
+        dst
+    };
     let tx = dst.write_transaction()?;
     tx.execute_batch("SET LOCAL statement_timeout=0")?;
-    schema::create(&tx)?;
+    if privacy {
+        schema::create_privacy(&tx)?;
+    } else {
+        schema::create(&tx)?;
+    }
     tx.execute_batch("SET CONSTRAINTS ALL DEFERRED")?;
     let mut total = 0;
     for table in &names {
@@ -183,6 +208,11 @@ pub(crate) fn run(path: &Path, url: &str) -> anyhow::Result<()> {
             copy(&snapshot, &base, &tx, table).with_context(|| format!("导入表 {table} 失败"))?;
     }
     tx.execute_batch("SET CONSTRAINTS ALL IMMEDIATE")?;
+    if privacy {
+        tx.commit()?;
+        println!("已核验并导入 {} 张隐私表，共 {total} 行", names.len());
+        return Ok(());
+    }
     Db::install_reports(&tx)?;
     for name in names
         .iter()

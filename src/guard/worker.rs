@@ -184,7 +184,7 @@ fn take(app: &App, c: &Connection, running: usize) -> Result<Option<Job>> {
             }
             let Some(item)=verification::cipher(app,CIPHER).decrypt(text(&r["payload"])).ok()
                 .and_then(|v|serde_json::from_slice::<Value>(&v).ok()).filter(|i|i["owner"]==r["owner"]) else{
-                tx.execute("UPDATE guard_queue SET state='failed',payload=X'' WHERE id=?",[id])?;
+                tx.execute("UPDATE guard_queue SET state='failed',payload=? WHERE id=?",params![&[] as &[u8],id])?;
                 app.guard.count("failed");
                 continue
             };
@@ -204,8 +204,8 @@ async fn process(app: App, job: Job) -> Result<()> {
             let failed=tries>=2;
             let state=if failed{"failed"}else{"retry"};
             app.vault.run(|v|{
-                v.execute("UPDATE guard_queue SET state=?,tries=tries+1,after_at=?,payload=CASE WHEN ? THEN X'' ELSE payload END WHERE id=?",
-                    params![state,now()+3,failed,id])?;
+                v.execute("UPDATE guard_queue SET state=?,tries=tries+1,after_at=?,payload=CASE WHEN ? THEN ? ELSE payload END WHERE id=?",
+                    params![state,now()+3,failed,&[] as &[u8],id])?;
                 Ok(())
             })?;
             if failed{app.guard.count("failed")}

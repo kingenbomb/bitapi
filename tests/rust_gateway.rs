@@ -98,6 +98,7 @@ struct TestSite {
     client: Client,
     mock: Mock,
     _dir: tempfile::TempDir,
+    postgres: Option<url::Url>,
 }
 async fn value(r: reqwest::Response) -> Value {
     let status = r.status();
@@ -140,7 +141,12 @@ async fn offline_postgres_import_is_atomic_and_keeps_history() {
         tx.execute("UPDATE users SET display_name='invalid'||char(0)||'text'",[])?;
         Ok(())
     })).await.unwrap();
-    let import = || {
+    let privacy = dir.path().join("temp.db.privacy.sqlite3");
+    let vault = rusqlite::Connection::open(&privacy).unwrap();
+    vault.execute_batch("INSERT INTO guard_queue(owner,revision,expires,state,payload) VALUES('test',1,9999999999,'queued',X'FF000A');
+        UPDATE sqlite_sequence SET seq=45 WHERE name='guard_queue';").unwrap();
+    drop(vault);
+    let import = |private: bool| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_bit-api"));
         cmd.env_clear().current_dir(dir.path());
         for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
@@ -149,12 +155,16 @@ async fn offline_postgres_import_is_atomic_and_keeps_history() {
             }
         }
         cmd.env("BITAPI_POSTGRES_URL", target.as_str())
-            .arg("--import-sqlite")
-            .arg(&path)
+            .arg(if private {
+                "--import-privacy-sqlite"
+            } else {
+                "--import-sqlite"
+            })
+            .arg(if private { &privacy } else { &path })
             .output()
             .unwrap()
     };
-    let failed = import();
+    let failed = import(false);
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("NUL"));
     source
@@ -166,16 +176,34 @@ async fn offline_postgres_import_is_atomic_and_keeps_history() {
         .await
         .unwrap();
     drop(source);
-    let copied = import();
+    let copied = import(false);
     assert!(
         copied.status.success(),
         "{}",
         String::from_utf8_lossy(&copied.stderr)
     );
-    let refused = import();
+    let refused = import(false);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("拒绝覆盖"));
+    assert!(App::open_postgres(config(dir.path()), target.as_str()).is_err());
+    let copied = import(true);
+    assert!(
+        copied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    assert!(!import(true).status.success());
     let app = App::open_postgres(config(dir.path()), target.as_str()).unwrap();
+    let vault = bit_api::storage::Connection::postgres_privacy(target.as_str()).unwrap();
+    assert_eq!(
+        vault
+            .query_row("SELECT payload FROM guard_queue", [], |r| r
+                .get::<Vec<u8>>(0))
+            .unwrap(),
+        [255, 0, 10]
+    );
+    vault.execute("INSERT INTO guard_queue(owner,revision,expires,state,payload) SELECT owner,revision,expires,state,payload FROM guard_queue",[]).unwrap();
+    assert_eq!(vault.last_insert_rowid(), 46);
     app.db.run(|c|{
         assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,2);
         assert_eq!(db::scalar(c,"SELECT count(*) FROM usage_logs WHERE actual_cost IS NULL",[])?,1);
@@ -202,11 +230,24 @@ async fn offline_postgres_import_is_atomic_and_keeps_history() {
 }
 
 impl TestSite {
+    fn vault(&self) -> bit_api::storage::Connection {
+        use bit_api::storage::Connection;
+        match &self.postgres {
+            Some(url) => Connection::postgres_privacy(url.as_str()).unwrap(),
+            None => Connection::open(self._dir.path().join("temp.db.privacy.sqlite3")).unwrap(),
+        }
+    }
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path());
-        let app = if let Ok(url) = std::env::var("BITAPI_PG_TEST_URL") {
-            App::open_postgres(cfg, test_database(&url).await.as_str()).unwrap()
+        let postgres = match std::env::var("BITAPI_PG_TEST_URL") {
+            Ok(url) => Some(test_database(&url).await),
+            Err(_) => None,
+        };
+        let app = if let Some(url) = &postgres {
+            let app = App::open_postgres(cfg, url.as_str()).unwrap();
+            assert!(!dir.path().join("temp.db.privacy.sqlite3").exists());
+            app
         } else {
             App::open(cfg).unwrap()
         };
@@ -265,6 +306,7 @@ impl TestSite {
             client,
             mock,
             _dir: dir,
+            postgres,
         };
         let channel = json!({"name":"demo","type":"openai","base_url":format!("{upstream}/v1"),"api_key":"fake-upstream","models":["local"],"model_map":{"local":"upstream"}});
         s.post("admin/channels", channel).await;
@@ -3705,8 +3747,7 @@ async fn local_inspection_is_metadata_only_and_purge_has_separate_scope() {
 #[tokio::test]
 async fn media_links_check_registry_and_expire() {
     let s = TestSite::new().await;
-    let vault =
-        bit_api::storage::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    let vault = s.vault();
     let name = "g7_abcdefghijklmnopqrstuvwxyz1.png";
     let folder = s._dir.path().join("media");
     std::fs::create_dir_all(&folder).unwrap();
@@ -4488,13 +4529,12 @@ async fn privacy_export_owner_encryption_and_cleanup_scope() {
             && !contents.contains("private input text")
             && !contents.contains("password_hash")
     );
-    let vault =
-        bit_api::storage::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    let vault = s.vault();
     assert_eq!(
         db::scalar(
             &vault,
-            "SELECT count(*) FROM jobs WHERE substr(payload,1,2)=X'504B' OR downloads<>1",
-            []
+            "SELECT count(*) FROM jobs WHERE substr(payload,1,2)=? OR downloads<>1",
+            [b"PK".as_slice()]
         )
         .unwrap(),
         0
@@ -4591,8 +4631,7 @@ async fn guard_respects_retention_and_blocks_before_debit() {
     let state = s.get(endpoint).await;
     assert_eq!(state["runtime"]["queue"]["queued"], 1);
     assert_eq!(state["runtime"]["metrics"]["dropped"], 1);
-    let vault =
-        bit_api::storage::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    let vault = s.vault();
     assert_eq!(
         db::scalar(
             &vault,
@@ -4613,7 +4652,7 @@ async fn guard_respects_retention_and_blocks_before_debit() {
     value(s.call("skip", "private", false, 2).send().await.unwrap()).await;
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
     let insert = |rid: &str| {
-        vault.execute("INSERT INTO guard_events(owner,at,expires,uid,endpoint,model,rid,digest,decision,risk,meta,prompt) VALUES('different-owner',1,?,1,'chat','local',?,'hash','flag','high','{}',X'00')",rusqlite::params![bit_api::now()+600,rid]).unwrap()
+        vault.execute("INSERT INTO guard_events(owner,at,expires,uid,endpoint,model,rid,digest,decision,risk,meta,prompt) VALUES('different-owner',1,?,1,'chat','local',?,'hash','flag','high','{}',?)",rusqlite::params![bit_api::now()+600,rid,&[0u8][..]]).unwrap()
     };
     insert("one");
     let first = s.get("admin/site/prompt-audit/events?q=one").await;

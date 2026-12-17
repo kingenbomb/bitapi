@@ -329,7 +329,7 @@ impl App {
             std::sync::atomic::Ordering::Release,
         );
         Ok(Self {
-            vault: Arc::new(privacy::Vault::open(&cfg.path)?),
+            vault: Arc::new(privacy::Vault::open(&cfg.path, postgres, reuse)?),
             guard: Default::default(),
             db,
             cfg: Arc::new(cfg),

@@ -89,6 +89,12 @@ pub(crate) fn statement(sql: &str) -> String {
         })
         .into_owned();
     for (from, to) in [
+        (
+            "created DESC,rowid DESC",
+            "created DESC,insertion_order DESC",
+        ),
+        ("CAST(payload AS TEXT)", "convert_from(payload,'UTF8')"),
+        ("CAST(prompt AS TEXT)", "convert_from(prompt,'UTF8')"),
         ("$2 IS NOT NULL", "$2::text IS NOT NULL"),
         (" INDEXED BY ix_ledger_window", ""),
         (

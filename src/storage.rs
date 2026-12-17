@@ -1,5 +1,5 @@
 //! One synchronous session per blocking job. SQL parameters are always bound by
-//! the driver. The separate, machine-local privacy store always uses SQLite.
+//! the driver. Privacy data uses a separate connection on the same driver.
 use crate::{Error, Result};
 use futures_util::TryStreamExt;
 use rusqlite::{
@@ -71,6 +71,12 @@ impl Connection {
     }
     pub(crate) fn postgres(url: &str) -> Result<Self> {
         Ok(Self(Driver::Postgres(Box::new(Pg::connect(url)?))))
+    }
+    pub fn postgres_privacy(url: &str) -> Result<Self> {
+        let mut pg = Pg::connect(url)?;
+        pg.batch("SET search_path TO bitapi_privacy, bitapi")?;
+        pg.privacy = true;
+        Ok(Self(Driver::Postgres(Box::new(pg))))
     }
     pub fn is_postgres(&self) -> bool {
         matches!(self.0, Driver::Postgres(_))

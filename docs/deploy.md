@@ -12,13 +12,14 @@ Rust 进程通过 Axum 提供控制台、管理后台与 API。主库支持 Post
 
 指定 `BITAPI_DB_DRIVER=postgres` 和 `BITAPI_POSTGRES_URL`。连接配置应由运行环境注入，使用明确的库名和回环 IP 或 Unix 套接字，例如 `host=/run/postgresql dbname=bitapi user=bitapi`。驱动仅直连本机。远程集群需经本机已认证的加密代理。容器内的 `127.0.0.1` 指向容器本身，可挂载 PostgreSQL 套接字。应用账号需有专用库的建 schema 权限。驱动配置冲突或连接失败时启动会终止。
 
-空站点初次启动会创建 `bitapi` schema。`BITAPI_DB` 继续作为密钥、隐私库和其他本地文件的路径基准，保留持久化卷。既有站点保留原路径和密钥，设置 `BITAPI_REQUIRE_EXISTING_DB=1`，防止误连空库。未配置 PostgreSQL 时仍沿用 SQLite。
+空站点初次启动会创建 `bitapi` 和 `bitapi_privacy` 两个架构。`BITAPI_DB` 继续作为密钥、插件和其他本地文件的路径基准，保留持久化卷。既有站点保留原路径和密钥，设置 `BITAPI_REQUIRE_EXISTING_DB=1`，防止误连空库。未配置 PostgreSQL 时仍沿用 SQLite。
 
 ### 从 SQLite 离线导入
 
 1. 先隔离演练。正式切换需要停写并确认源库、目标库和可恢复的副本。使用同一版本和发行版的二进制及一致性快照，确保目标库没有 `bitapi` schema。不要提前启动空站点。
 2. 在注入上述 PostgreSQL 配置的环境执行 `bit-api --import-sqlite /absolute/path/bitapi.db`。该命令只读源文件，不启动 HTTP、上游或支付任务。按原值复制业务表，逐列回读比对，恢复主键序列并从原始日志重建报表。表集合或字段不兼容、约束冲突或回读不一致会中止事务。预留建索引、WAL 和回读时间。
-3. 使用原密钥、当前隐私库和已导入的主库启动单实例。开放流量前核对管理员登录、密钥、订单、余额、未结预占和调用统计。尚无新写入时可停进程、撤去 PostgreSQL 配置并恢复原 SQLite 实例。产生新写入后，先核对增量流水和订单，再决定恢复方案。两个主库之间没有双写。
+3. 停服后执行 `bit-api --import-privacy-sqlite /absolute/path/bitapi.db.privacy.sqlite3`。该命令要求主库已就绪和版本 3 的隐私快照，逐字段确认后提交，拒绝覆盖已有的 `bitapi_privacy`。主库已在 PostgreSQL、隐私库仍为 SQLite 的站点只需这一步。旧文件存在或要求使用既有站点时，缺少隐私架构会中止启动。
+4. 使用原密钥、当前隐私库和已导入的主库启动单实例。开放流量前核对管理员登录、密钥、订单、余额、未结预占和调用统计。尚无新写入时可停进程、撤去 PostgreSQL 配置并恢复原 SQLite 实例。产生新写入后，先核对增量流水和订单，再决定恢复方案。两个主库之间没有双写。
 
 ## 首次初始化
 

@@ -1,5 +1,5 @@
 //! The privacy store must not roll back with a business database restore.
-use crate::storage::Connection;
+use crate::storage::{Connection, schema};
 use crate::{db::*, *};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
@@ -9,20 +9,34 @@ pub(crate) mod inspection;
 pub(crate) mod media;
 pub mod package;
 
-pub struct Vault(Mutex<Connection>);
+pub struct Vault(Mutex<Connection>, Option<String>);
 impl Vault {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, postgres: Option<&str>, reuse: bool) -> anyhow::Result<Self> {
         let mut name = path.as_os_str().to_os_string();
         name.push(".privacy.sqlite3");
-        let c = Connection::open(Path::new(&name))?;
-        c.busy_timeout(Duration::from_secs(8))?;
-        c.execute_batch("PRAGMA secure_delete=ON;")?;
-        if scalar(&c, "PRAGMA user_version", [])? < 3 {
-            write(&c, |tx| {
-                tx.execute_batch(include_str!("privacy.sql"))?;
-                Ok(())
-            })?;
-        }
+        let path = Path::new(&name);
+        let c = if let Some(url) = postgres {
+            let c = Connection::postgres_privacy(url)?;
+            if !schema::privacy_exists(&c)? {
+                anyhow::ensure!(
+                    !reuse && !path.try_exists()?,
+                    "缺少 PostgreSQL 隐私库，请停服后使用 --import-privacy-sqlite 导入"
+                );
+                write(&c, schema::create_privacy)?;
+            }
+            c
+        } else {
+            let c = Connection::open(path)?;
+            c.busy_timeout(Duration::from_secs(8))?;
+            c.execute_batch("PRAGMA secure_delete=ON;")?;
+            if scalar(&c, "PRAGMA user_version", [])? < 3 {
+                write(&c, |tx| {
+                    tx.execute_batch(schema::PRIVACY)?;
+                    Ok(())
+                })?;
+            }
+            c
+        };
         c.execute(
             "UPDATE guard_queue SET state='retry' WHERE state='processing'",
             [],
@@ -31,10 +45,15 @@ impl Vault {
             "UPDATE jobs SET state='failed' WHERE state IN ('queued','building')",
             [],
         )?;
-        Ok(Self(Mutex::new(c)))
+        Ok(Self(Mutex::new(c), postgres.map(str::to_owned)))
     }
     pub fn run<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let c = self.0.lock().map_err(|_| Error::internal())?;
+        let mut c = self.0.lock().map_err(|_| Error::internal())?;
+        if let Some(url) = &self.1
+            && !c.is_autocommit()
+        {
+            *c = Connection::postgres_privacy(url)?;
+        }
         f(&c)
     }
     pub fn maintain(&self, app: &App) -> Result<()> {
