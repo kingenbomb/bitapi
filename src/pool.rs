@@ -1,5 +1,6 @@
+use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::params;
 use std::collections::BTreeMap;
 pub(crate) mod batch;
 pub(crate) mod legacy;
@@ -12,8 +13,8 @@ fn native_parent(row: &Value, secret: &Value) -> bool {
 }
 mod transfer;
 
-const USAGE:&str="count(*) requests,coalesce(sum(output_tokens+coalesce(json_extract(CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END,'$.total_ctx'),input_tokens)),0) tokens,
-    count(account_cost) costed,coalesce(sum(account_cost),0) cost,coalesce(sum(actual_cost),0) user_cost,coalesce(sum(cost),0) standard_cost";
+const USAGE:&str="coalesce(sum(requests),0) requests,coalesce(sum(pool_tokens),0) tokens,
+    coalesce(sum(costed),0) costed,coalesce(sum(account_cost),0) cost,coalesce(sum(actual_cost),0) user_cost,coalesce(sum(cost),0) standard_cost";
 const TYPE:&str="coalesce(nullif(account_type,''),CASE WHEN channel='gpt' OR json_extract(secret,'$.refresh_token') IS NOT NULL THEN 'oauth'
     WHEN json_extract(secret,'$.api_key') IS NOT NULL THEN 'apikey' WHEN json_extract(secret,'$.password') IS NOT NULL THEN 'password' ELSE 'token' END)";
 const FIELDS: [&str; 17] = [
@@ -48,7 +49,7 @@ pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
         }
         let spent = one(
             c,
-            "SELECT sum(account_cost) cost FROM usage_logs WHERE upstream_account_id=? AND id>? AND created_at>=?",
+            "SELECT sum(account_cost) cost FROM usage_logs WHERE upstream_account_id=? AND id>? AND created_at>=? AND account_cost IS NOT NULL",
             params![int(&v["id"]), int(&v["quota_reset_log_id"]), since],
         )?;
         if num(&spent["cost"]) >= limit {
@@ -58,12 +59,13 @@ pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
     Ok(false)
 }
 fn windows(c: &Connection, ids: &[i64], start: i64) -> Result<HashMap<i64, Value>> {
+    let source = reports::daily::window(None, start, None);
     let data = rows(
         c,
         &format!(
-            "SELECT upstream_account_id,{USAGE} FROM usage_logs WHERE upstream_account_id IN (SELECT value FROM json_each(?)) AND created_at>=? GROUP BY upstream_account_id"
+            "SELECT upstream_account_id,{USAGE} FROM {source} WHERE upstream_account_id IN (SELECT value FROM json_each(?)) AND first_at>=0 GROUP BY upstream_account_id"
         ),
-        params![json!(ids).to_string(), start],
+        [json!(ids).to_string()],
     )?;
     Ok(data
         .into_iter()
@@ -168,7 +170,7 @@ fn query(c: &Connection, cx: &Call, field: Option<i64>) -> Result<(String, Vec<V
     }
     let s = cx.query("q").trim();
     if !s.is_empty() {
-        w.push_str(" AND (instr(lower(name),lower(?)) OR instr(lower(identity),lower(?)) OR id=? OR instr(lower(json_extract(meta,'$.note')),lower(?)))");
+        w.push_str(" AND (instr(lower(name),lower(?))>0 OR instr(lower(identity),lower(?))>0 OR CAST(id AS TEXT)=? OR instr(lower(json_extract(meta,'$.note')),lower(?))>0)");
         p.extend(vec![json!(s); 4]);
     }
     let sql=format!("WITH base AS (SELECT accounts.*,{TYPE} kind,coalesce(json_extract(meta,'$.admin_paused'),0) paused,
@@ -555,28 +557,28 @@ fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
 }
 fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
     let periods = |start| {
+        let source = reports::daily::window(None, start, None);
         one(
             c,
-            &format!(
-                "SELECT {USAGE} FROM usage_logs WHERE upstream_account_id=? AND created_at>=?"
-            ),
-            params![id, start],
+            &format!("SELECT {USAGE} FROM {source} WHERE upstream_account_id=?"),
+            [id],
         )
     };
     let since = now() - days * 86400;
+    let source = reports::daily::window(None, since, None);
     let series = rows(
         c,
         &format!(
-            "SELECT date(created_at,'unixepoch','+8 hours') day,{USAGE} FROM usage_logs WHERE upstream_account_id=? AND created_at>=? GROUP BY day ORDER BY day"
+            "SELECT date(day,'unixepoch','+8 hours') AS day,{USAGE} FROM {source} WHERE upstream_account_id=? GROUP BY day ORDER BY day"
         ),
-        params![id, since],
+        [id],
     )?;
     let models = rows(
         c,
         &format!(
-            "SELECT model,{USAGE} FROM usage_logs WHERE upstream_account_id=? AND created_at>=? GROUP BY model ORDER BY requests DESC"
+            "SELECT model,{USAGE} FROM {source} WHERE upstream_account_id=? GROUP BY model ORDER BY requests DESC"
         ),
-        params![id, since],
+        [id],
     )?;
     let recent = rows(
         c,

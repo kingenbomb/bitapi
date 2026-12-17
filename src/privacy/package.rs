@@ -79,8 +79,13 @@ fn contents(app: &App, c: &Connection, uid: i64, media: &[Value]) -> Result<(Vec
         entry(&mut zip, &format!("{name}.jsonl"))?;
         let mut stmt = tx.prepare(sql)?;
         let mut count = 0;
-        for row in stmt.query_map([uid], db::row)? {
-            append(&mut zip, format!("{}\n", row?).as_bytes(), &mut size)?;
+        let mut data = stmt.query([uid])?;
+        while let Some(row) = data.next_row()? {
+            append(
+                &mut zip,
+                format!("{}\n", db::row(&row)?).as_bytes(),
+                &mut size,
+            )?;
             count += 1;
         }
         counts[name] = json!(count);

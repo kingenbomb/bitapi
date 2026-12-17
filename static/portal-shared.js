@@ -1332,11 +1332,10 @@
     template: `
 <section class="overview-metrics" :aria-label="label">
   <article v-for="m in items" :key="m.label" :class="m.tone && 'is-'+m.tone">
+    <button v-if="m.select" type="button" class="metric-action" :aria-pressed="m.selected"
+        :aria-label="m.label+' '+m.value" @click="m.select()"></button>
     <header><Ic :name="m.icon" :size="17"/><span>{{m.label}}</span>
-      <n-popover v-if="m.hint" trigger="click" style="max-width:min(320px,85vw)">
-        <template #trigger><button type="button" :aria-label="m.label+'统计说明'" class="overview-hint"><Ic name="info" :size="14"/></button></template>
-        {{m.hint}}
-      </n-popover>
+      <InfoTip v-if="m.hint" :label="m.label+'统计说明'" :text="m.hint"/>
     </header>
     <component :is="m.href?'a':'div'" :href="m.href" class="overview-value" :title="m.title||m.value" :aria-label="m.href?m.label+' '+m.value:undefined">
       <MetricValue :value="m.value" :animate="m.animate"/>

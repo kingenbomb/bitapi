@@ -1,10 +1,11 @@
-//! OpenAI-compatible forwarding. Never keep a SQLite connection across network I/O.
+//! OpenAI-compatible forwarding. Never keep a database connection across network I/O.
 use crate::protocol::{Bridge, Wire};
 mod codex;
 pub(crate) mod diagnostics;
 pub(crate) mod responses;
 
 pub(crate) mod socket;
+use crate::storage::Connection;
 use crate::{
     db::*,
     wallet::{Identity, Outcome, Ticket},
@@ -13,7 +14,7 @@ use crate::{
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use std::{cmp::Reverse, time::Instant};
 use tokio::sync::mpsc;
 
@@ -150,7 +151,7 @@ fn routes(
             rows(c,"SELECT id,identity,group_ids,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
             coalesce(nullif(json_extract(secret,'$.api_key'),''),case when ?6 then token end) api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta WHEN ?8 AND ?5=1 THEN meta END routing_meta,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
             AND ((?3 IS NULL AND status='active') OR id=?3)
-            AND (coalesce(proxy_id,0)=0 OR proxy IS NOT NULL AND proxy!='') AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
+            AND (coalesce(proxy_id,0)=0 OR EXISTS(SELECT 1 FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1 AND p.url!='')) AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
             AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR ?4)
             AND coalesce(json_extract(meta,'$.shared_key'),0)=?5 AND (?5=0 OR coalesce(proxy_id,0)=0)
             AND temp_until<=?2 AND upstream_until<=?2 AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?2)
@@ -826,7 +827,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     // to hand the connection back and resume after a remote classification.
     let prep = app
         .db
-        .run(move |c| {
+        .reserve(move |c| {
             let who = Identity::load(c, &q, &worker)?;
             if let Some((expected, _)) = &scope {
                 responses::check(&q, &who, expected)?;
@@ -835,10 +836,14 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                 return Err(Error::forbidden("没有该模型的访问权限"));
             }
             let check = guard::prepare(&worker, c, &who, &q, &rid)?;
+            let payer = if who.team.is_null() { who.uid } else { 0 };
             let reserve = move |c: &Connection| {
                 let mut empty = false;
-                let result = write(c, |tx| {
+                let result = db::wallet_write(c, payer, |tx| {
                     let who = Identity::load(tx, &q, &worker)?;
+                    if tx.is_postgres() && payer > 0 && (payer != who.uid || !who.team.is_null()) {
+                        return Err(Error::conflict("密钥所属账户已改变"));
+                    }
                     let model = required(&q.body, "model")?;
                     if !who.allows(model) {
                         return Err(Error::forbidden("没有该模型的访问权限"));
@@ -940,7 +945,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         futures_util::future::Either::Left(ready) => ready,
         futures_util::future::Either::Right((job, reserve)) => {
             guard::inspect(&app, job).await?;
-            app.db.run(reserve).await?
+            app.db.reserve(reserve).await?
         }
     };
     let started = Instant::now();

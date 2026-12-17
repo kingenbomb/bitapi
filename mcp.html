@@ -8,6 +8,7 @@
   <link rel="icon" type="image/png" href="/static/bit-api-icon-32.png">
   <link rel="stylesheet" href="/static/portal-console.css">
   <link rel="stylesheet" href="/static/mcp-guide.css">
+  <link rel="stylesheet" href="/static/ui/guide.css?v=console-1">
   <script src="/static/mcp-guide.js" defer></script>
 </head>
 <body>
@@ -149,7 +150,7 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
         <dl class="usage-list">
           <div><dt>本站 MCP 费用</dt><dd>当前工具调用记录为免费用量，不扣 bit-api 余额。AI 模型的对话费用仍由你使用的客户端或模型服务另行计算。</dd></div>
           <div><dt>请求频率</dt><dd>默认每位用户每分钟最多 <strong>60 次 MCP 请求</strong>，同一用户的多把密钥共用额度。初始化、读取工具列表等协议请求也计入，实际限制以服务返回提示为准。</dd></div>
-          <div><dt>查看用量</dt><dd>到 <a href="/portal#/usage">控制台 → 使用记录</a> 查看调用；工具名如 <code>search</code>、<code>fetch_content</code> 会显示在模型字段中。调用记录本身不代表抓取成功，应以工具返回结果为准。</dd></div>
+          <div><dt>查看用量</dt><dd>到 <a href="/portal#/usage">控制台 → 调用日志</a> 查看调用；工具名如 <code>search</code>、<code>fetch_content</code> 会显示在模型字段中。调用记录本身不代表抓取成功，应以工具返回结果为准。</dd></div>
           <div><dt>上游可用性</dt><dd>工具仍受 TinyFish 的配额及目标网站限制。自动化、远程浏览器和监控等功能会消耗上游服务额度，本站免费不代表上游无限量。</dd></div>
         </dl>
       </section>

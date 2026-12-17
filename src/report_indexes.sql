@@ -1,0 +1,19 @@
+-- Directory versions use the most recent approval for one target.
+CREATE INDEX IF NOT EXISTS ix_review_target ON staff_requests(target_id, id) WHERE state='approved';
+CREATE INDEX IF NOT EXISTS ix_review_queue ON staff_requests((state='pending') DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_review_actor ON staff_requests(actor_id, (state='pending') DESC, id DESC);
+
+-- Keep page ordering independent of the timestamp (legacy data may arrive out of order).
+CREATE INDEX IF NOT EXISTS ix_usage_user_page ON usage_logs(user_id, id);
+CREATE INDEX IF NOT EXISTS ix_usage_model_page ON usage_logs(model, id);
+CREATE INDEX IF NOT EXISTS ix_usage_account_spend ON usage_logs(upstream_account_id,created_at,id,account_cost)
+    WHERE account_cost IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_ledger_user_page ON credit_ledger(user_id, id);
+CREATE INDEX IF NOT EXISTS ix_ledger_window ON credit_ledger(created_at, reason, amount);
+CREATE INDEX IF NOT EXISTS ix_holds_user_page ON wallet_holds(user_id, id);
+CREATE INDEX IF NOT EXISTS ix_holds_created ON wallet_holds(user_id, created_at, reserved);
+CREATE INDEX IF NOT EXISTS ix_holds_settled ON wallet_holds(user_id, settled_at, paid);
+CREATE INDEX IF NOT EXISTS ix_holds_released ON wallet_holds(user_id, released_at, released);
+CREATE INDEX IF NOT EXISTS ix_holds_active ON wallet_holds(user_id, created_at)
+    WHERE state IN ('held','pending') AND released_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_orders_completed ON orders(completed_at) WHERE status='completed';

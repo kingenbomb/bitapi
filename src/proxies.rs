@@ -1,6 +1,7 @@
 //! Proxy credentials stay on the server, including for the dependency export.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Instant};
 use url::Url;

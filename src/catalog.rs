@@ -1,5 +1,6 @@
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use std::{cmp::Reverse, collections::BTreeMap};
 
 pub fn groups(c: &Connection) -> Result<Vec<Value>> {

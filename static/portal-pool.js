@@ -748,11 +748,16 @@
       <small>{{ kind==='account' ? 'OAuth · 密码 · 会话账号' : 'API Key 凭据' }}</small>
     </button>
   </div>
-  <div class="pool-status-strip">
-    <button :class="{active:!filters.status}" @click="filters.status=null"><span>{{filters.pool_kind==='key'?'全部 Key':'全部账号'}}</span><strong>{{ nf(counts.total) }}</strong></button>
-    <button v-for="s in ['active','unchecked','cooldown','exhausted','dead','paused']" :key="s" :class="{active:filters.status===s}" @click="setFilterStatus(s)"><span>{{ s==='active'?'正常':STATUS[s] }}</span><strong>{{ nf(counts[s]) }}</strong></button>
-    <div class="pool-sync"><span class="pool-live-dot"></span>可调度 {{ nf(counts.schedulable) }} · {{ updatedAt ? '更新于 '+clock(updatedAt) : '正在读取' }}</div>
-  </div>
+
+  <MetricSection class="pool-metrics" label="账号状态" :items="[
+    {label:filters.pool_kind==='key'?'全部 Key':'全部账号',icon:'layers',value:nf(counts.total),selected:!filters.status,select:()=>filters.status=null},
+    ...['active','unchecked','cooldown','exhausted','dead','paused'].map((s,i)=>({
+      label:s==='active'?'正常':STATUS[s],icon:['circleCheck','search','clock','gauge','circleX','ban'][i],value:nf(counts[s]),
+      selected:filters.status===s,select:()=>setFilterStatus(s)
+    }))
+  ]">
+    <span class="pool-sync"><span class="pool-live-dot"></span>可调度 {{nf(counts.schedulable)}} · {{updatedAt?'更新于 '+clock(updatedAt):'正在读取'}}</span>
+  </MetricSection>
   <n-alert v-if="error" type="error" :show-icon="false" style="margin-bottom:12px">{{ error }} <n-button text @click="reload">重试</n-button></n-alert>
   <div class="pool-table-surface">
     <div class="pool-filters">
@@ -775,7 +780,7 @@
         <n-select v-model:value="autoSecs" size="small" style="width:142px" :options="[{label:'不自动刷新',value:0},...[5,10,15,30,60].map(n=>({label:n+' 秒自动刷新',value:n}))]"/>
         <n-text v-if="autoSecs" depth="3" style="font-size:11px">{{ countdown }}s</n-text>
         <div class="admin-segments"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button><button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
-        <n-popover v-if="layout==='list'" trigger="click" placement="bottom-end"><template #trigger><n-button size="small" secondary>显示列</n-button></template>
+        <n-popover v-if="layout==='list'" trigger="click" placement="bottom-end"><template #trigger><ColumnButton/></template>
           <div class="pool-column-picker"><n-checkbox v-for="col in columnOptions" :key="col.key" :checked="!hidden.includes(col.key)" @update:checked="v=>changeColumn(col.key,v)">{{ col.title }}</n-checkbox></div>
         </n-popover>
       </n-space>
@@ -817,11 +822,11 @@
     </div>
     <n-data-table v-else remote :columns="columns" :data="rows" :loading="loading" :bordered="false" size="small" :row-key="r=>r.id"
       :scroll-x="scrollWidth" :checked-row-keys="selected" @update:checked-row-keys="v=>{selected=v;allResults=false}" @update:sorter="updateSort"/>
-    <div class="pool-table-footer"><n-text depth="3">账号倍率用于账号成本统计，用户扣费沿用用户分组规则。</n-text>
+    <div class="pool-table-footer"><InfoTip label="号池统计说明">逐号用量从 {{clock(summary.tracking_since)}} 起记录。今天有 {{nf(summary.unassigned_today)}} 条日志未归属账号。最后使用与巡检时间分别记录。账号倍率仅用于账号成本统计，用户扣费按分组规则计算。</InfoTip>
       <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="total" :page-slot="5" show-size-picker :page-sizes="[20,50,100,200]"/>
     </div>
   </div>
-  <p class="pool-stat-note">逐号用量从 {{ clock(summary.tracking_since) }} 开始记录。今日全站另有 {{ nf(summary.unassigned_today) }} 条未归属账号的日志，不计入任何账号。最后使用与巡检时间分别记录。</p>
+
 
   <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : filters.pool_kind==='key'?'新建 Key':'新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
     <n-alert v-if="editor.error" type="error" :show-icon="false" style="margin-bottom:16px">{{ editor.error }}</n-alert>

@@ -29,7 +29,7 @@
         h("div", { class: "console-hero-copy" }, [
           props.eyebrow ? h("div", { class: "console-eyebrow" }, props.eyebrow) : null,
           h("h1", { class: "console-hero-title" }, h(P.PageTitle, { text: props.title })),
-          props.note ? h("p", { class: "console-hero-note" }, props.note) : null,
+          props.note ? h(P.UI.components.InfoTip, { label:props.title+"说明", text:props.note }) : null,
         ]),
         slots.default ? h("div", { class: "console-hero-actions" }, slots.default()) : null,
       ]);
@@ -489,7 +489,7 @@
           mail: [c.mail_enabled===false ? "已暂停" : c.mail_configured ? "已配置" : "待配置", c.mail_configured ? c.smtp_host : "用于邮箱验证和找回密码", !c.mail_configured],
           channels: [routes.filter(r => !r.disabled).length + " / " + routes.length + " 已启用", "查看渠道开关与模型范围",
             !routes.some(r => !r.disabled), "channels"],
-          system: [backupStale.value ? (b.latest ? "自动备份逾期" : "尚无备份") : b.interval ? "自动备份已开启" : "自动备份已关闭",
+          system: b.external ? ["PostgreSQL", "备份由数据库管理员管理", false, "backup"] : [backupStale.value ? (b.latest ? "自动备份逾期" : "尚无备份") : b.interval ? "自动备份已开启" : "自动备份已关闭",
             b.latest ? "上次备份 · " + relTime(b.latest.mtime) : b.interval ? "已设定自动备份周期" : "暂无备份记录", backupStale.value, "backup"],
         };
         return sections.slice(1).map(n => {
@@ -519,7 +519,7 @@
 <div>
   <div class="admin-settings-content">
     <section v-if="section==='overview'" class="admin-overview">
-      <header class="admin-split"><div><h2>当前生效配置</h2><span>显示已保存的状态，选择一项可查看与修改。</span></div>
+      <header class="admin-split"><div><h2>当前生效配置</h2></div>
         <n-tag size="small" :bordered="false" :type="status.some(s=>s.warn)?'warning':'success'">
           {{status.some(s=>s.warn)?status.filter(s=>s.warn).length+' 项待检查':'配置已读取'}}</n-tag></header>
       <a v-for="n in status.filter(t=>matches.some(m=>m.target===t.target))" :key="n.key" :href="'#/'+n.target" class="admin-status-row">
@@ -541,7 +541,7 @@
       <div v-for="[title,keys] in featureGroups" :key="title" class="config-block">
         <h3>{{title}}</h3>
         <div v-for="k in keys.filter(k=>k in features)" :key="k" class="config-toggle">
-          <div><strong>{{flags[k][0]}}</strong><p>{{flags[k][1]}}</p></div>
+          <div class="heading-line"><strong>{{flags[k][0]}}</strong><InfoTip :label="flags[k][0]+'说明'">{{flags[k][1]}}</InfoTip></div>
           <n-switch :aria-label="flags[k][0]" v-model:value="features[k]"
             :disabled="(k==='public_ranking' && !features.home)||(k==='prices_login' && !features.model_prices)"
             @update:value="v=>{if(k==='home' && !v) features.public_ranking=false}"/>
@@ -569,7 +569,7 @@
       </div>
       <p class="config-note">在 Cloudflare 中添加当前站点域名。开启登录验证时，系统会先在当前域名完成一次测试。</p>
       <div v-for="[key,label,note] in scenes" :key="key" class="config-toggle">
-        <div><strong>{{label}}</strong><p>{{note}}</p></div>
+        <div class="heading-line"><strong>{{label}}</strong><InfoTip :label="label+'说明'">{{note}}</InfoTip></div>
         <n-switch v-model:value="verify[key]" :aria-label="label+'人机验证'"/>
       </div>
     </n-card>
@@ -587,7 +587,7 @@
     <n-card size="small" title="短信服务">
       <template #header-extra><n-button size="small" secondary :loading="testing==='sms'" @click="testDraft('sms')">模拟发送</n-button></template>
       <div class="config-toggle">
-        <div><strong>注册时验证手机号</strong><p>邮箱注册需要短信验证码，已有账号登录不受影响。</p></div>
+        <div class="heading-line"><strong>注册时验证手机号</strong><InfoTip label="注册时验证手机号说明">邮箱注册需要短信验证码，已有账号登录不受影响。</InfoTip></div>
         <n-switch v-model:value="sms.sms_enabled" aria-label="注册时验证手机号"/>
       </div>
       <div class="config-block">
@@ -610,7 +610,7 @@
           <label v-if="sms.sms_provider==='twilio'" class="config-wide">短信正文<n-input type="textarea" :rows="2" v-model:value="sms.sms_text" placeholder="必含 {code}，可用 {minutes} 表示有效期"/></label>
         </div>
         <div v-if="templateSms" class="config-toggle">
-          <div><strong>模板包含有效期</strong><p>{{sms.sms_provider==='tencent'?'按顺序传入验证码和有效分钟数。':'使用 code 和 min 两个模板变量。'}}关闭时只传验证码。</p></div>
+          <div class="heading-line"><strong>模板包含有效期</strong><InfoTip label="模板包含有效期说明">{{sms.sms_provider==='tencent'?'按顺序传入验证码和有效分钟数。':'使用 code 和 min 两个模板变量。'}}关闭时只传验证码。</InfoTip></div>
           <n-switch v-model:value="sms.sms_include_minutes" aria-label="模板包含有效期"/>
         </div>
         <p v-if="sms.sms_provider==='webhook'" class="config-note">向公网 HTTPS 地址发送 JSON，字段为 phone、code、expires_in、sign 和 template。网关需返回 {"success":true}。</p>
@@ -620,11 +620,11 @@
   </section>
 
   <section v-show="section === 'registration'" class="console-page-stack">
-    <n-card size="small" title="注册登录设置">
-      <div class="config-toggle"><div><strong>开放新用户注册</strong><p>关闭后停止发送注册验证码，已有账号仍可登录和找回密码。</p></div>
+    <n-card size="small" title="注册方式">
+      <div class="config-toggle"><div class="heading-line"><strong>开放新用户注册</strong><InfoTip label="开放新用户注册说明">关闭后停止发送注册验证码，已有账号仍可登录和找回密码。</InfoTip></div>
         <n-switch aria-label="开放新用户注册" :value="!form.registration_closed" @update:value="v=>form.registration_closed=!v"/></div>
       ${Ext.registrationSettings || ''}
-      <div v-if="inviteEnabled(cfg)" class="config-toggle"><div><strong>邀请码注册</strong><p>新用户需要一次性注册邀请码。推广码只用于绑定邀请人。</p></div>
+      <div v-if="inviteEnabled(cfg)" class="config-toggle"><div class="heading-line"><strong>邀请码注册</strong><InfoTip label="邀请码注册说明">新用户需要一次性注册邀请码。推广码只用于绑定邀请人。</InfoTip></div>
         <n-switch aria-label="邀请码注册" :disabled="form.registration_closed" v-model:value="form.require_invite"/></div>
       <n-form-item label="邮箱注册白名单" label-placement="top" :show-feedback="false">
         <n-select multiple filterable tag clearable :options="[]" v-model:value="form.email_domains" placeholder="输入域名后按回车添加"/>
@@ -632,11 +632,11 @@
       <p class="config-note">留空允许所有域名。QQ 和 Gmail 只允许主邮箱。</p>
     </n-card>
     <n-card size="small" title="登录与安全">
-      <div class="config-toggle"><div><strong>邮箱登录与找回密码</strong><p>通过邮箱和密码登录。注册验证和找回密码需要邮件服务。</p></div>
+      <div class="config-toggle"><div class="heading-line"><strong>邮箱登录与找回密码</strong><InfoTip label="邮箱登录与找回密码说明">通过邮箱和密码登录。注册验证和找回密码需要邮件服务。</InfoTip></div>
         <a class="console-text-link" href="#/admin?tab=settings&section=mail">{{cfg.mail_configured?'已配置':'配置邮件'}} ↗</a></div>
-      <div class="config-toggle"><div><strong>注册短信验证</strong><p>新用户完成邮箱验证后，还需验证手机号。</p></div>
+      <div class="config-toggle"><div class="heading-line"><strong>注册短信验证</strong><InfoTip label="注册短信验证说明">新用户完成邮箱验证后，还需验证手机号。</InfoTip></div>
         <a class="console-text-link" href="#/admin?tab=settings&section=sms">{{cfg.sms_enabled?'已开启':'设置短信'}} ↗</a></div>
-      <div class="config-toggle"><div><strong>人机验证</strong><p>分别控制登录、注册、发送验证码和找回密码。</p></div>
+      <div class="config-toggle"><div class="heading-line"><strong>人机验证</strong><InfoTip label="人机验证说明">分别控制登录、注册、发送验证码和找回密码。</InfoTip></div>
         <a class="console-text-link" href="#/admin?tab=settings&section=verification">设置验证 ↗</a></div>
     </n-card>
   </section>
@@ -671,7 +671,7 @@
   </section>
 
   <section v-show="section === 'system'" class="console-page-stack">
-    <n-card v-if="'backup_interval' in cfg" size="small" title="自动备份">
+    <n-card v-if="'backup_interval' in cfg && !backup.external && !pending.backup && !errors.backup" size="small" title="自动备份">
       <template #header-extra><n-switch aria-label="自动备份" :value="system.backup_interval>0"
         @update:value="v=>system.backup_interval=v?(cfg.backup_interval||86400):0"/></template>
       <div class="config-fields">
@@ -725,7 +725,10 @@
           <n-text v-if="!(cfg.plugins || []).length" depth="3">无</n-text>
         </n-space>
       </n-descriptions-item>
-      <n-descriptions-item v-if="!errors.backup && !pending.backup" label="库备份">
+      <n-descriptions-item v-if="backup.external" label="主库备份">
+        PostgreSQL · 请在数据库服务中配置备份或使用 pg_dump
+      </n-descriptions-item>
+      <n-descriptions-item v-else-if="!errors.backup && !pending.backup" label="库备份">
         <n-space :size="6" align="center" wrap>
           <n-tag size="small" round :bordered="false"
             :type="backupStale ? 'error' : (backup.latest ? 'success' : 'default')">
@@ -744,7 +747,7 @@
         </n-text>
       </n-descriptions-item>
     </n-descriptions>
-    <n-text depth="3" style="font-size:11.5px;display:block;margin-top:12px">
+    <n-text v-if="!backup.external" depth="3" style="font-size:11.5px;display:block;margin-top:12px">
       {{edits.system.length ? '请先保存备份设置，再执行手动备份。' : '手动备份使用当前已保存的保留份数。'}}
     </n-text>
   </n-card></section>
@@ -828,7 +831,7 @@
     <n-card size="small" title="支付渠道">
       <div v-for="p in paymentChannels" :key="p.id" class="merchant-settings">
         <div class="config-toggle">
-          <div><strong>{{p.name}}</strong><p>{{p.note}}</p></div>
+          <div class="heading-line"><strong>{{p.name}}</strong><InfoTip :label="p.name+'说明'">{{p.note}}</InfoTip></div>
           <n-space align="center">
             <n-button size="small" secondary @click="merchant=merchant===p.id?'':p.id">{{merchant===p.id?'收起':'配置'}}</n-button>
             <n-switch :aria-label="'启用'+p.name" :value="pay.payment_providers.includes(p.id)" @update:value="v=>toggleProvider(p.id,v)"/>
@@ -1320,11 +1323,13 @@
   <n-button secondary tag="a" href="#/admin?tab=channels">管理渠道</n-button>
   <n-button type="primary" @click="edit(null)">新增模型</n-button>
 </AdminIntro>
-<div class="console-resource-strip">
-  <div v-for="item in [['全部型号',data.models.length],['分组可见',counts.listed],['待定价',counts.unpriced],['缺少路由',(counts.offline||0)+(counts.unbound||0)]]" :key="item[0]" class="console-inline-stat">
-    <strong class="console-inline-stat-value">{{ item[1] || 0 }}</strong><span class="console-inline-stat-label">{{ item[0] }}</span>
-  </div>
-</div>
+
+<MetricSection label="模型管理统计" :items="[
+  {label:'全部型号',icon:'cube',value:data.models.length},
+  {label:'分组可见',icon:'eye',value:counts.listed || 0},
+  {label:'待定价',icon:'tag',value:counts.unpriced || 0},
+  {label:'缺少路由',icon:'network',value:(counts.offline||0)+(counts.unbound||0)}
+]"/>
 <n-card class="console-table-card" size="small">
   <div class="catalog-toolbar">
     <n-input v-model:value="q" clearable placeholder="搜索型号、展示名、供应商或渠道"/>
@@ -1784,30 +1789,7 @@
 
   const PAGE = 20;
 
-  function tableView(name, all, fixed, defaults = []) {
-    const key = "bitapi_admin_columns_" + name;
-    const optional = all.filter(c => !fixed.includes(c.key));
-    const savedColumns = ref(null);
-    const hidden = computed(() => savedColumns.value ?? Vue.unref(defaults));
-    try {
-      const saved = JSON.parse(localStorage.getItem(key));
-      if (Array.isArray(saved)) savedColumns.value = saved.filter(k => optional.some(c => c.key === k));
-    } catch (_) {}
-    watch(savedColumns, v => { try { if(v) localStorage.setItem(key, JSON.stringify(v)); else localStorage.removeItem(key); } catch (_) {} });
-    const shown = computed(() => all.filter(c => !hidden.value.includes(c.key)));
-    const picker = computed(() => [
-      ...optional.map(c => ({key:c.key, label:c.title,
-        icon:() => hidden.value.includes(c.key) ? null : ic("check",15)})),
-      {type:"divider",key:"line"}, {key:"reset",label:"恢复默认列"},
-    ]);
-    const toggle = k => {
-      savedColumns.value = k === "reset" ? null : hidden.value.includes(k) ?
-        hidden.value.filter(t => t !== k) : [...hidden.value,k];
-    };
-    const width = computed(() => shown.value.reduce((n,c) => n + (c.width || c.minWidth || 100),0));
-    return { cols:shown, columnOptions:picker, toggleColumn:toggle, tableWidth:width };
-  }
-
+  const { tableView } = P.UI;
   function useCompactList() {
     const mq = window.matchMedia("(max-width:760px)");
     const narrow = ref(mq.matches);
@@ -1863,9 +1845,7 @@
     template:`<div class="record-grid">
       <div class="admin-split admin-list-meta">
         <div><b>{{label}}</b><span>共 {{ nf(total || 0) }} 条</span></div>
-        <n-dropdown v-if="!compact" trigger="click" :options="grid.columnOptions" @select="grid.toggleColumn">
-          <n-button secondary size="small">显示列</n-button>
-        </n-dropdown>
+        <ColumnPicker :compact="compact" :options="grid.columnOptions" @select="grid.toggleColumn"/>
       </div>
       <n-empty v-if="!items?.length" style="padding:36px 0" description="暂无匹配记录"/>
       <div class="admin-mobile-list" v-else-if="compact">
@@ -1939,8 +1919,12 @@
           <div class="record-actions"><n-button type="primary" attr-type="submit" :loading="loading">查询</n-button><n-button @click="reset">重置</n-button></div>
         </form>
         <Load :loading="loading" :error="error" :on-retry="reload">
-          <div class="admin-summary-mini"><div>总入账<b class="record-in">{{recordMoney(data.income)}}</b></div>
-            <div>总支出<b>{{recordMoney(data.expense)}}</b></div><div>净变动<b>{{recordAmount(data.net)}}</b></div></div>
+
+          <MetricSection label="流水汇总" :items="[
+            {label:'总入账',icon:'arrowDown',value:recordMoney(data.income),tone:'funds'},
+            {label:'总支出',icon:'arrowUp',value:recordMoney(data.expense)},
+            {label:'净变动',icon:'coins',value:recordAmount(data.net)}
+          ]"/>
           <RecordGrid label="账户明细" :grid="grid" :items="data.entries" :total="data.total" :page="page" :small="!!userId" @jump="jump">
             <template #default="{row:r}">
               <div class="admin-split"><b>#{{r.id}} · {{reasonOf(r.reason)[1]}}</b><b :class="r.amount<0?'record-out':'record-in'">{{recordAmount(r.amount)}}</b></div>
@@ -2210,13 +2194,12 @@
   <a href="#/admin?tab=groups" class="admin-link-btn">管理分组 ↗</a>
   <n-button secondary :loading="loading" @click="reload">刷新</n-button>
 </AdminIntro>
-<div class="maas-kpis maas-users">
-  <button v-for="[key,label] in segments" :key="key" @click="segment(key)"
-    :aria-pressed="key==='total'?!filtered:key==='verified'?filters.verified==='yes':filters.scope===key">
-    <span>{{label}}</span><strong>{{overview[key]!=null?nf(overview[key]):'—'}}</strong>
-    <small>{{key==='total'?'启用 '+nf(overview.enabled||0)+' 人':key==='verified'?'全站累计':'近 '+days+' 天'}}</small>
-  </button>
-</div>
+
+<MetricSection label="用户统计" :items="segments.map(([key,label],i)=>({
+  label,icon:['users','user','pulse','mail'][i],value:overview[key]!=null?nf(overview[key]):'—',
+  sub:key==='total'?'启用 '+nf(overview.enabled||0)+' 人':key==='verified'?'全站累计':'近 '+days+' 天',
+  selected:key==='total'?!filtered:key==='verified'?filters.verified==='yes':filters.scope===key,select:()=>segment(key)
+}))"/>
 <div ref="directory" class="admin-surface admin-list user-directory">
   <div class="admin-filter-grid">
     <n-input v-model:value="q" clearable placeholder="用户名、邮箱、邀请码或 #用户ID" @keyup.enter="refresh"/>
@@ -2236,7 +2219,7 @@
   </div>
   <div class="admin-split admin-list-meta">
     <b>共 {{nf(total)}} 位用户</b>
-    <n-dropdown v-if="!compact" :options="columnOptions" scrollable placement="bottom-end" trigger="click" @select="toggleColumn"><n-button secondary size="small">显示列</n-button></n-dropdown>
+    <ColumnPicker :compact="compact" :options="columnOptions" @select="toggleColumn"/>
   </div>
   <Load :loading="loading" :error="error" :on-retry="reload">
     <div v-if="compact && rows.length" class="admin-mobile-list">
@@ -2431,10 +2414,13 @@
           <div class="record-actions"><n-button type="primary" attr-type="submit" :loading="loading">查询</n-button><n-button @click="reset">重置</n-button></div>
         </form>
         <Load :loading="loading" :error="error" :on-retry="reload">
-          <div class="admin-summary-mini"><div v-if="form.source==='order'">订单内部码<b>{{nf(data.total)}}</b></div>
-            <div v-else>{{invite?'未使用且未过期':'可兑换'}}<b>{{nf(data.usable)}}</b></div>
-            <div>{{invite?'已用于注册':'已兑换'}}<b>{{nf(data.used)}}{{invite?'':' · '+recordMoney(data.used_value)}}</b></div>
-            <div>已过期 / 已作废<b>{{nf(data.expired)}} / {{nf(data.disabled)}}</b></div></div>
+
+          <MetricSection label="凭证统计" :items="[
+            form.source==='order'?{label:'订单内部码',icon:'doc',value:nf(data.total)}:
+              {label:invite?'未使用且未过期':'可兑换',icon:'ticket',value:nf(data.usable)},
+            {label:invite?'已用于注册':'已兑换',icon:'circleCheck',value:nf(data.used),sub:invite?'':recordMoney(data.used_value)},
+            {label:'已过期 / 已作废',icon:'ban',value:nf(data.expired)+' / '+nf(data.disabled)}
+          ]"/>
           <RecordGrid :label="invite?'注册凭证':'兑换记录'" :grid="grid" :items="data.codes" :total="data.total" :page="page" @jump="jump">
             <template #default="{row:r}">
               <div class="admin-split"><b>{{mask(r.code)}} · #{{r.id}}</b><n-tag :type="state(r)[0]" size="small" :bordered="false">{{state(r)[1]}}</n-tag></div>
@@ -2857,10 +2843,11 @@
       <template #header-extra><a class="console-text-link" href="#/admin?tab=channels">管理渠道</a></template>
       <n-alert v-if="poolError" type="warning" :show-icon="false">渠道资源读取失败：{{ poolError }}。可刷新重试。</n-alert>
       <template v-else>
-        <div class="console-resource-strip">
-          <div class="console-inline-stat"><span class="console-inline-stat-value">{{ nf(pool.active) }} / {{ nf(pool.total) }}</span><span class="console-inline-stat-label">号池可用 / 总账号</span></div>
-          <div class="console-inline-stat"><span class="console-inline-stat-value">{{ pool.online }} / {{ poolChannels.length }}</span><span class="console-inline-stat-label">已上线 / 全部渠道</span></div>
-        </div>
+
+        <MetricSection label="渠道资源" :items="[
+          {label:'号池可用 / 总账号',icon:'users',value:nf(pool.active)+' / '+nf(pool.total),hint:'包含已下线渠道的号池。渠道与账号状态分别统计。'},
+          {label:'已上线 / 全部渠道',icon:'network',value:pool.online+' / '+poolChannels.length}
+        ]"/>
         <div class="admin-pool-list">
           <a v-for="channel in poolChannels.slice(0, 6)" :key="channel.name" class="admin-pool-row" :href="adminLink('channels',{channel:channel.name})">
             <div><strong>{{ channel.name }}</strong><small>{{ channel.disabled ? '已下线' : '已上线' }} · {{ (channel.models || []).length }} 个模型</small></div>
@@ -2868,7 +2855,7 @@
           </a>
         </div>
         <n-empty v-if="!poolChannels.length" description="尚未配置渠道" size="small"/>
-        <p class="console-section-note">账号可用数包含已下线渠道的号池；渠道是否上线与账号是否可用分别统计。</p>
+
       </template>
     </n-card>
 </div>
@@ -2881,7 +2868,7 @@
           <span :style="MONO" style="font-weight:650;white-space:nowrap">\${{ fmt(r[1]) }}</span>
         </div>
       </n-space>
-      <template #footer><n-text depth="3">每项均来自余额流水，可在「用户 → 余额流水」中逐笔核对。</n-text></template>
+      <template #header-extra><a class="console-text-link" href="#/admin?tab=ledger">余额流水 ↗</a></template>
     </n-card>
     <n-card size="small" title="渠道消耗 · 近 7 天">
       <div v-if="pieTotal" style="display:flex;align-items:center;gap:16px">
@@ -3623,10 +3610,12 @@
   <n-button type="primary" @click="openNew">新建兼容渠道</n-button>
 </AdminIntro>
 <n-alert v-if="bind" style="margin-bottom:14px" type="info" closable @close="bind=''">正在接入 {{bind}}。可选择已有渠道的「绑定型号」，也可新建兼容渠道。</n-alert>
+
+<MetricSection label="渠道状态" :items="counts.map((o,i)=>({
+  label:o.label,icon:['network','circleCheck','circleX','link','ban','alert'][i],value:o.count,
+  selected:scope===o.value,select:()=>scope=o.value
+}))"/>
 <div class="admin-surface admin-list">
-  <div class="admin-ch-scopes">
-    <button v-for="o in counts" :key="o.label" :aria-pressed="scope===o.value" @click="scope=o.value">{{o.label}} <b>{{o.count}}</b></button>
-  </div>
   <div class="admin-channel-filters">
     <n-input v-model:value="filter" clearable placeholder="搜索渠道、模型或上游地址"/>
     <n-select v-model:value="source" clearable :options="sources" placeholder="全部来源"/>
@@ -3647,9 +3636,9 @@
     </n-button>
   </div>
   <div class="admin-split admin-list-meta">
-    <div><b>{{view.length}} 个渠道</b><span>点击优先级与权重调整路由</span></div>
+    <div><b>{{view.length}} 个渠道</b><InfoTip label="渠道路由说明" text="点击优先级与权重调整路由。渠道下线保留账号和配置，删除渠道会同时清空其号池。"/></div>
     <div class="admin-split">
-      <n-dropdown v-if="layout==='list'" trigger="click" :options="columnOptions" @select="toggleColumn"><n-button secondary size="small">显示列</n-button></n-dropdown>
+      <ColumnPicker :compact="layout!=='list'" :options="columnOptions" @select="toggleColumn"/>
       <div class="admin-segments"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button>
         <button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
     </div>
@@ -3673,7 +3662,7 @@
           <n-dropdown trigger="click" :options="actions(r)" @select="k=>runAction(r,k)"><n-button text type="primary">管理 ▾</n-button></n-dropdown></n-space></div>
     </article>
   </div>
-  <div class="admin-pager">渠道开关控制对外路由。下线保留账号和配置，删除渠道会同时清空其号池。</div>
+
 </div>
 <n-modal :show="!!routing" preset="card" title="调整渠道路由" style="width:min(540px,calc(100vw - 28px))"
   :closable="!savingRoute" :mask-closable="false" :close-on-esc="!savingRoute" @update:show="v=>{if(!v)routing=null}">
@@ -4014,8 +4003,10 @@
       const sequence=["email","key","channel","model","group","mode","i","cost","ms","end","t","endpoint","request_id","ip","detail"];
       cols.sort((a,b)=>sequence.indexOf(a.key)-sequence.indexOf(b.key));
       const rowClass = r => !r.ok ? "row-err" : "";
-      return Object.assign({advanced,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,page,pageSize,f,chanOpts,channelError,rowClass,adminLink,
-        ...tableView("logs-maas",cols,["t","model","detail"],["ip"]),
+      const moreCount = computed(() => ["uid","email","keyId","client_ip","reason",...Object.keys(searchFields)]
+        .filter(key => f[key] != null && f[key] !== "").length);
+      return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,page,pageSize,f,chanOpts,channelError,rowClass,adminLink,
+        ...P.UI.adminColumns(cols),
         pending,ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
         detail, jump, resize, query, reset, exportCsv, exporting, nf, fmt, usd: P.usageAmount, MONO,
         absTime, END_TEXT, tpsOf,
@@ -4024,86 +4015,77 @@
       }, s);
     },
     template: `
-<AdminIntro title="调用记录" note="定位异常请求，核对用量与实扣费用。导出范围与已查询的条件一致，单次最多 10,000 条。">
-  <n-dropdown v-if="!compact" trigger="click" :options="columnOptions" @select="toggleColumn"><n-button secondary>显示列</n-button></n-dropdown>
-  <n-button secondary :loading="exporting" :disabled="loading || !!error || pending || !total" @click="exportCsv">导出 CSV</n-button>
-</AdminIntro>
-<div class="maas-kpis maas-users">
-  <div><span>筛选请求</span><strong>{{nf(total)}}</strong><small>异常 {{nf(totals.failed||0)}} 次</small></div>
-  <div><span>输入 / 输出 Token</span><strong>{{nf(totals.input_tokens||0)}} / {{nf(totals.output_tokens||0)}}</strong><small>含缓存共 {{nf(totals.tokens||0)}}</small></div>
-  <div><span>计量费用</span><strong>{{usd(totals.actual_cost||0)}}</strong><small>平均耗时 {{duration(totals.avg_ms||null)}}</small></div>
-  <div><span>全站缓存读取占比</span><strong>{{live.inputs&&live.reads!=null?(live.reads*100/live.inputs).toFixed(2)+'%':'—'}}</strong><small>累计读取 / 全部输入</small></div>
-</div>
-<div class="maas-record-meta maas-live">
-  <b>全站今日</b><span>余额计费 {{live.wallet!=null?usd(live.wallet):'—'}}</span><span>套餐消耗 {{live.plans!=null?usd(live.plans):'—'}}</span>
-  <span>近 5 分钟　{{live.rpm?.toFixed(1)??'—'}} RPM · {{live.tpm?.toFixed(1)??'—'}} TPM</span>
-  <n-checkbox v-model:checked="auto">自动刷新速率</n-checkbox><n-button text type="primary" @click="refreshMetrics();reload()">刷新</n-button>
-</div>
-<div class="admin-surface admin-list">
-  <div class="admin-split">
-    <div class="admin-segments" aria-label="快捷时间范围">
-      <button v-for="r in ranges" :key="r.h" :aria-pressed="preset===r.h" @click="selectRange(r.h)">{{r.label}}</button>
-    </div>
-    <n-space align="center">
-      <n-select aria-label="耗时筛选" style="width:176px" :value="threshold" :options="latency" @update:value="v=>{threshold=v;query()}"/>
-      <n-checkbox :checked="f.failed" @update:checked="v=>{f.failed=v;query()}">只看未正常结束</n-checkbox>
-    </n-space>
-  </div>
-  <div class="admin-log-grid" @keyup.enter="query">
-    <n-input v-model:value="f.keyword" clearable placeholder="用户、密钥名、模型或请求 ID"/>
-    <n-input v-model:value="f.rid" clearable placeholder="完整请求 ID"/>
-    <n-input v-model:value="f.model" clearable placeholder="多模型逗号分隔，或单个前缀 *"/>
-    <n-select :value="f.channel" filterable tag clearable :options="chanOpts" :placeholder="channelError?'输入渠道名':'全部渠道'" @update:value="v=>{f.channel=v;query()}"/>
-    <n-input v-model:value="f.keyId" clearable placeholder="密钥 ID"/>
-    <n-input v-model:value="f.email" clearable placeholder="完整用户邮箱" @update:value="v=>{if(v) f.uid=''}"/>
-    <n-input v-model:value="f.uid" clearable placeholder="用户 ID" @update:value="v=>{if(v) f.email=''}"/>
-    <n-date-picker :value="f.span" type="datetimerange" clearable class="admin-log-range" start-placeholder="开始时间" end-placeholder="结束时间"
-      @update:value="v=>{f.span=v;preset=v?null:0;query()}"/>
-    <n-button secondary @click="advanced=!advanced">{{advanced?'收起筛选':'更多筛选'}}</n-button>
-  </div>
-  <div v-show="advanced" class="maas-advanced" @keyup.enter="query">
-    <n-input clearable v-model:value="f.client_ip" placeholder="客户端 IP"/>
-    <n-select clearable v-model:value="f.reason" :disabled="f.failed" :options="Object.entries({...END_TEXT,error:'上游失败'}).map(([value,label])=>({value,label}))" placeholder="结束原因"/>
-    <template v-for="(label,k) in searchFields" :key="k">
-      <n-select v-if="choices[k]" clearable v-model:value="f[k]" :placeholder="label" :options="choices[k]"/>
-      <n-input-number v-else :min="k.endsWith('_id')?1:0" :precision="k.endsWith('_cost')?undefined:0" :show-button="false" clearable :placeholder="label" v-model:value="f[k]"/>
+<AdminIntro title="调用记录" note="定位异常请求，核对用量与实扣费用。导出范围与已查询的条件一致，单次最多 10,000 条。"/>
+<div class="console-page-stack usage-page">
+  <UsageSummary :totals="totals" :site="live" :error="error"/>
+  <RecordPanel ref="records" title="全站调用">
+    <template #tools><ColumnPicker :options="columnOptions" @select="toggleColumn"/></template>
+    <template #live>
+      <div class="console-live-metrics">
+        <MetricsPill label="今日余额计费" :value="live.wallet!=null?usd(live.wallet):'—'"/>
+        <MetricsPill label="今日套餐消耗" :value="live.plans!=null?usd(live.plans):'—'"/>
+        <MetricsPill label="RPM" tone="rpm" :value="live.rpm?.toFixed(1)??'—'" title="近 5 分钟平均每分钟请求数"/>
+        <MetricsPill label="TPM" tone="tpm" :value="live.tpm?.toFixed(1)??'—'" title="近 5 分钟平均每分钟 Token 数"/>
+      </div>
+      <div class="record-actions">
+        <n-checkbox v-model:checked="auto">自动刷新速率</n-checkbox>
+        <RefreshButton class="record-refresh" :loading="loading" @refresh="refreshMetrics();reload()"/>
+      </div>
     </template>
-  </div>
-  <div class="admin-split admin-list-meta">
-    <div class="admin-log-totals" v-if="!error"><b>{{nf(total)}} 条</b>
-      <span>计量费用 {{usd(totals.actual_cost)}}</span><span>{{nf(totals.tokens||0)}} Token</span>
-      <span :class="{'admin-error':totals.failed}">异常 {{nf(totals.failed||0)}} 次</span>
-      <span :title="'总耗时有效样本 '+nf(totals.duration_samples||0)+' 条'">平均耗时 {{duration(totals.avg_ms || null)}}</span>
-      <span :title="'仅统计实际记录的首字延迟，共 '+nf(totals.frt_samples||0)+' 条'">平均首字 {{duration(totals.frt_ms)}}</span>
-    </div>
-    <n-space align="center" :size="8">
-      <span v-if="pending" class="admin-warning" role="status">条件已修改，待查询</span>
-      <n-button v-if="!pending && f.rid.trim() && total===1 && rows[0]?.rid===f.rid.trim()" secondary @click="detail=rows[0]">查看这笔费用</n-button>
-      <n-button secondary @click="reset">重置</n-button><n-button type="primary" :loading="loading" @click="query">查询</n-button>
-    </n-space>
-  </div>
-  <Load :loading="loading" :error="error" :on-retry="reload">
-    <div v-if="compact && rows.length" class="admin-mobile-list">
-      <article v-for="r in rows" :key="r.id">
-        <div class="admin-split"><b>{{r.model}}</b><span :class="r.ok?'':'admin-error'">{{r.ok?'成功':'异常'}} · {{usd(r.cost)}}</span></div>
-        <small>{{r.email}} · {{r.channel}} · {{absTime(r.t)}}</small>
-        <div class="admin-split"><span>耗时 {{duration(r.ms||null)}} · {{r.fallbackFirst?'完整响应':'首字'}} {{duration(r.frt)}}</span>
-          <n-button secondary size="small" @click="detail=r">详情</n-button></div>
-      </article>
-    </div>
-    <n-data-table v-else-if="rows.length" class="usage-table" table-layout="fixed" :columns="cols" :data="rows" :bordered="false" size="small"
-      :row-class-name="rowClass" :scroll-x="tableWidth" :row-key="r=>r.id"/>
-    <n-empty v-else description="没有匹配的调用记录" style="padding:42px 0">
-      <template #extra><n-button @click="reset">清空筛选</n-button></template>
-    </n-empty>
-    <div v-if="total" class="admin-split admin-pager">
-      <span>点击客户可筛选该账户，打开详情查看本次计量。</span>
-      <n-pagination class="usage-pagination" :page="page" :page-size="pageSize" :item-count="total" :page-slot="5"
-        show-size-picker :page-sizes="[50,100,200,500]" @update:page="jump" @update:page-size="resize"/>
-    </div>
-  </Load>
+    <template #filters>
+      <div class="admin-split">
+        <div class="admin-segments" aria-label="快捷时间范围">
+          <button v-for="r in ranges" :key="r.h" :aria-pressed="preset===r.h" @click="selectRange(r.h)">{{r.label}}</button>
+        </div>
+        <div class="record-actions">
+          <n-select aria-label="耗时筛选" class="latency-filter" :value="threshold" :options="latency" @update:value="v=>{threshold=v;query()}"/>
+          <n-checkbox :checked="f.failed" @update:checked="v=>{f.failed=v;query()}">只看未正常结束</n-checkbox>
+        </div>
+      </div>
+      <div class="admin-query" @keyup.enter="query">
+        <FilterField label="关键词"><n-input v-model:value="f.keyword" clearable placeholder="用户、密钥、ID"/></FilterField>
+        <FilterField label="请求 ID"><LookupInput v-model:value="f.rid" placeholder="完整请求 ID" @search="pending && query()"/></FilterField>
+        <FilterField label="模型" title="多个模型用逗号分隔，前缀匹配可用 *"><n-input v-model:value="f.model" clearable placeholder="如 gpt-*"/></FilterField>
+        <FilterField label="渠道">
+          <n-select :value="f.channel" filterable tag clearable :options="chanOpts" :placeholder="channelError?'输入渠道名':'全部渠道'" @update:value="v=>{f.channel=v;query()}"/>
+        </FilterField>
+        <FilterField label="时间范围" class="period-field">
+          <n-date-picker :value="f.span" type="datetimerange" clearable start-placeholder="开始时间" end-placeholder="结束时间"
+            @update:value="v=>{f.span=v;preset=v?null:0;query()}"/>
+        </FilterField>
+        <n-button :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'收起筛选':'更多筛选'}}{{moreCount?' · '+moreCount:''}}</n-button>
+      </div>
+      <div v-show="advanced" class="maas-advanced" @keyup.enter="query">
+        <n-input v-model:value="f.keyId" clearable placeholder="密钥 ID"/>
+        <n-input v-model:value="f.email" clearable placeholder="完整用户邮箱" @update:value="v=>{if(v) f.uid=''}"/>
+        <n-input v-model:value="f.uid" clearable placeholder="用户 ID" @update:value="v=>{if(v) f.email=''}"/>
+        <n-input clearable v-model:value="f.client_ip" placeholder="客户端 IP"/>
+        <n-select clearable v-model:value="f.reason" :disabled="f.failed" :options="Object.entries({...END_TEXT,error:'上游失败'}).map(([value,label])=>({value,label}))" placeholder="结束原因"/>
+        <template v-for="(label,k) in searchFields" :key="k">
+          <n-select v-if="choices[k]" clearable v-model:value="f[k]" :placeholder="label" :options="choices[k]"/>
+          <n-input-number v-else :min="k.endsWith('_id')?1:0" :precision="k.endsWith('_cost')?undefined:0" :show-button="false" clearable :placeholder="label" v-model:value="f[k]"/>
+        </template>
+      </div>
+    </template>
+    <template #summary>
+      <div class="record-actions">
+        <span v-if="!error">共 <b>{{nf(total)}}</b> 次调用</span>
+        <n-tag v-if="!advanced && (f.uid || f.email || f.keyId)" size="small" closable
+          @close="f.uid=f.email=f.keyId='';query()">{{[f.uid?'用户 #'+f.uid:f.email,f.keyId?'密钥 #'+f.keyId:''].filter(Boolean).join(' · ')}}</n-tag>
+        <span v-if="!error" :class="{'admin-error':totals.failed}">异常 {{nf(totals.failed)}} 次</span>
+        <span v-if="!error" :title="'有效样本 '+nf(totals.frt_samples)+' 条'">平均首字 {{duration(totals.frt_ms)}}</span>
+        <span v-if="pending" class="admin-warning" role="status">条件已修改，待查询</span>
+        <n-button v-if="!pending && f.rid.trim() && total===1 && rows[0]?.rid===f.rid.trim()" @click="detail=rows[0]">查看这笔费用</n-button>
+      </div>
+      <QueryActions :loading="loading" :exporting="exporting" :export-disabled="loading || !!error || pending || !total"
+        @reset="reset" @query="query" @export="exportCsv"/>
+    </template>
+    <Load :loading="loading" :error="error" :on-retry="reload">
+      <UsageTable site :rows="rows" :cols="cols" :width="tableWidth" :row-class="rowClass" @detail="r=>detail=r" @reset="reset"/>
+      <RecordPager v-if="total" :total="total" :page="page" :size="pageSize" :sizes="[50,100,200,500]" @jump="jump" @resize="resize"/>
+    </Load>
+  </RecordPanel>
 </div>
-
 <n-drawer class="usage-drawer" :show="!!detail" width="min(440px, 100vw)" placement="right"
   @update:show="(v) => { if (!v) detail = null; }">
   <n-drawer-content v-if="detail" title="请求详情" closable>
@@ -4401,6 +4383,7 @@
         money,names,absTime,save,...fetch};
     },
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
+    <header class="console-page-heading"><h1>商品与收银</h1></header>
     <section v-if="d.versions" class="console-panel ops-panel">
       <div class="wallet-tabs"><button v-for="(label,key) in pages" :key="key" :aria-pressed="tab===key" @click="tab=key">{{label}}</button></div>
       <template v-if="tab==='service'||tab==='product'">
@@ -4561,10 +4544,12 @@
         <div class="record-actions"><n-button type="primary" attr-type="submit" :loading="loading">查询</n-button><n-button @click="clear">重置</n-button></div>
       </form>
       <Load :loading="loading" :error="error" :on-retry="reload">
-        <div class="admin-summary-mini" v-if="view==='orders'">
-          <div>订单额含未付<b>{{money(d.order_amount)}}</b></div>
-          <div>已付待履约<b>{{d.unfulfilled||0}}</b></div><div>已完成<b>{{d.completed||0}}</b></div>
-        </div>
+
+        <MetricSection label="订单统计" v-if="view==='orders'" :items="[
+          {label:'订单额含未付',icon:'coins',value:money(d.order_amount)},
+          {label:'已付待履约',icon:'clock',value:d.unfulfilled||0},
+          {label:'已完成',icon:'circleCheck',value:d.completed||0}
+        ]"/>
         <p class="console-section-note" v-else-if="view==='unmatched'">共 {{d.total||0}} 条异常 · {{d.unresolved||0}} 条待核对</p>
         <p v-else class="console-section-note">订阅主体 {{d.customers||0}} 个 · 授权自动续费 {{d.renewals||0}} 份
           <a v-if="!readonly" class="console-text-link" href="#/ops?tab=funds">申请赠送订阅 ↗</a></p>
@@ -6504,9 +6489,10 @@
     },
     template: listStart + `
 <div class="ops-stack">
-  <div v-if="metrics.length" class="ops-metrics">
-    <div v-for="m in metrics" :key="m[0]"><span>{{ m[0] }}</span><strong>{{ m[1] }}</strong></div>
-  </div>
+
+  <MetricSection v-if="metrics.length" label="统计" :items="metrics.map(([label,value])=>({
+    label,value,icon:({'请求':'pulse','异常结束':'alert','Token':'layers','平均耗时':'clock','平均首字':'bolt','待处理事件':'doc','实际费用':'coins'})[label]
+  }))"/>
   <section class="console-panel ops-panel">
     <ProxyPool v-if="tab==='proxies'&&d.can_manage" :items="rows" :selected="selected" @select="ids=>selected=ids"
       @refresh="search" @export="open('export')"/>
@@ -6528,9 +6514,9 @@
         <n-input v-if="filters.actor" v-model:value="filters.actor" clearable placeholder="操作者标识"/>
       </template>
       <template v-if="['staff','customers'].includes(tab)">
-        <n-input v-model:value="filters.q" clearable placeholder="邮箱、昵称或用户编号"/>
+        <LookupInput v-model:value="filters.q" placeholder="邮箱、昵称或用户编号" @search="search"/>
       </template>
-      <n-select v-if="tab==='finance'" v-model:value="filters.days" :options="rangeOptions"/>
+      <n-select v-if="tab==='finance'" :value="filters.days" :options="rangeOptions" @update:value="v=>{filters.days=v;search()}"/>
       <template v-if="tab==='terms'">
         <n-button type="primary" @click="open('terms',active)">发布新版本</n-button>
         <n-button v-if="active" @click="open('withdraw',active)">停用当前协议</n-button>
@@ -6540,8 +6526,7 @@
           @update:checked="v => selected = v ? rows.map(r => r.id) : []">全选</n-checkbox>
         <n-button :disabled="!selected.length" @click="open('export')">预览导出（{{ selected.length }}）</n-button>
       </template>
-      <n-button attr-type="submit" :loading="loading" :type="['staff','customers','audit','finance'].includes(tab)?'primary':'default'">
-        {{ ['staff','customers','audit','finance'].includes(tab) ? '查询' : '刷新' }}</n-button>
+      <n-button attr-type="submit" :loading="loading" :type="tab==='audit'?'primary':'default'">{{tab==='audit'?'查询':'刷新'}}</n-button>
       <n-button v-if="tab==='audit'" @click="clearAudit">重置</n-button>
     </form>
     <template v-if="tab==='staff'">

@@ -1,6 +1,7 @@
 //! Back up the SQLite snapshot including WAL changes. Rotate only this database's Rust snapshots.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -102,9 +103,10 @@ impl Store {
         }
         drop(opts.open(&temp).map_err(io)?);
         let saved = (|| -> Result<()> {
-            let mut dest = Connection::open_with_flags(&temp, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut dest =
+                rusqlite::Connection::open_with_flags(&temp, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             {
-                let backup = rusqlite::backup::Backup::new(c, &mut dest)?;
+                let backup = rusqlite::backup::Backup::new(c.local()?, &mut dest)?;
                 backup.run_to_completion(256, Duration::from_millis(2), None)?;
             }
             if dest.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? != "ok" {
@@ -136,6 +138,13 @@ impl Store {
     }
 }
 pub fn run(app: &App, c: &Connection, manual: bool) -> Result<Value> {
+    if c.is_postgres() {
+        return if manual {
+            Err(Error::bad("PostgreSQL 请使用 pg_dump 或托管备份"))
+        } else {
+            Ok(Value::Null)
+        };
+    }
     let store = Store::open(app, c)?;
     let _guard = match app.backup_lock.try_lock() {
         Ok(guard) => guard,
@@ -163,5 +172,10 @@ pub fn run(app: &App, c: &Connection, manual: bool) -> Result<Value> {
     })
 }
 pub fn status(app: &App, c: &Connection) -> Result<Value> {
+    if c.is_postgres() {
+        return Ok(
+            json!({"driver":"postgresql","external":true,"interval":0,"keep":0,"count":0,"total_size":0,"latest":null,"next_at":null}),
+        );
+    }
     Store::open(app, c)?.status()
 }

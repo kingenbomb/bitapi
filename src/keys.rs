@@ -1,6 +1,7 @@
+use crate::storage::Connection;
 use crate::{Call, Error, Result, auth, channels, db::*, int, now, num, portal, text};
 use ipnet::IpNet;
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
@@ -115,7 +116,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     for (since, dest) in [(0, &mut usage), (start, &mut today)] {
         for v in rows(
             c,
-            "SELECT api_key_id,count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(actual_cost) cost,sum(input_tokens+output_tokens) tokens FROM usage_logs WHERE api_key_id IN (SELECT id FROM api_keys WHERE user_id=?) AND created_at>=? GROUP BY api_key_id",
+            "SELECT api_key_id,sum(requests) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(actual_cost) cost,sum(raw_tokens) tokens FROM usage_daily WHERE api_key_id IN (SELECT id FROM api_keys WHERE user_id=?) AND first_at>=? GROUP BY api_key_id",
             params![uid, since],
         )? {
             let id = v["api_key_id"].to_string();

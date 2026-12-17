@@ -4,14 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f5f4ee">
+  <meta name="theme-color" content="#f7f8fb">
   <title>bit-api · 一个入口，无限种可能</title>
   <meta name="description" content="一个 API，连接多种模型。bit-api 兼容 OpenAI 与 Anthropic 协议，让你沿用熟悉的工具，探索模型、查看价格、开始创造。">
   <link rel="icon" type="image/png" sizes="32x32" href="/static/bit-api-icon-32.png">
   <link rel="apple-touch-icon" href="/static/bit-api-icon-180.png">
   <script src="/static/theme-init.js"></script>
   <link rel="stylesheet" href="/static/landing.css">
-  <script src="/static/landing.js" defer></script>
+  <link rel="stylesheet" href="/static/ui/theme.css?v=console-1">
+  <link rel="stylesheet" href="/static/ui/home.css?v=console-1">
+  <script src="/static/landing.js?v=console-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳到主要内容</a>
@@ -34,7 +36,7 @@
       </div>
       <div class="hero-art">
         <div class="art-caption"><span>THE POWER OF CONNECTION</span><span>001 — ∞</span></div>
-        <img class="orbit" src="/static/landing-orbit.png" width="1254" height="1254" fetchpriority="high" alt="两条橙色立体圆环相互连接，象征多个模型汇聚到一个入口">
+        <img class="orbit" src="/static/landing-orbit.png" width="1254" height="1254" fetchpriority="high" alt="两条立体圆环相互连接，象征多个模型汇聚到一个入口">
         <div class="orbit-sticker" aria-hidden="true">ONE<br>FOR ALL.<span>↗</span></div>
         <div class="endpoint-card"><div><span class="endpoint-label">YOUR NEXT STARTING POINT</span><code id="api-endpoint">/v1</code></div><button id="endpoint-copy" type="button" aria-label="复制 API 端点"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/></svg></button></div>
       </div>
@@ -71,7 +73,7 @@
           <li><span>02</span><div><a id="guide-key" href="/portal#/keys">获取 API 密钥 <span aria-hidden="true">↗</span></a>
             <p>将密钥保存在本地环境变量 BITAPI_KEY 中，选择协议并运行示例。</p></div></li>
           <li><span>03</span><div><a href="/portal#/usage">核对用量和费用 <span aria-hidden="true">↗</span></a>
-            <p>复制响应头 X-Request-Id 的值，在使用记录里查找对应的账单。</p></div></li>
+            <p>复制响应头 X-Request-Id 的值，在调用日志里查找对应的账单。</p></div></li>
         </ol>
         <details class="guide-help"><summary>其他接口和常见错误</summary>
           <p>使用 GET /v1/models 查询密钥可见的型号。图片与视频分别通过 POST /v1/images/generations 和 /v1/videos/generations 发送 model 和 prompt，语音和向量接口见项目 README。<a href="/mcp-guide">查看 MCP 接入指南 ↗</a></p>
@@ -94,7 +96,7 @@
       <h2 id="company-title">关于与联系</h2>
       <h3 id="company-name"></h3><p id="company-contact"></p>
     </section>
-    <section class="faq-section shell" aria-labelledby="faq-title"><div><p class="eyebrow">A FEW GOOD QUESTIONS</p><h2 id="faq-title">开始之前。</h2></div><div class="faq-list"><details><summary>可以继续使用现有的 SDK 吗？<span aria-hidden="true">+</span></summary><p>可以。使用 OpenAI 或 Anthropic SDK 时，替换 base_url、API 密钥和模型名称即可。具体功能支持以模型广场展示的能力为准。</p></details><details><summary>需要登录才能看模型和价格吗？<span aria-hidden="true">+</span></summary><p>不需要。访客可以直接进入模型广场，查看默认分组的模型与价格。登录后会展示你所在分组的实际可用范围和定价。</p></details><details><summary>调用费用如何查看？<span aria-hidden="true">+</span></summary><p>按 Token 计费的模型以美元 / 1M token 展示，部分渠道按次计费。实际消费取决于模型、分组倍率与计费策略，可在控制台的使用记录中查看。</p></details></div></section>
+    <section class="faq-section shell" aria-labelledby="faq-title"><div><p class="eyebrow">A FEW GOOD QUESTIONS</p><h2 id="faq-title">开始之前。</h2></div><div class="faq-list"><details><summary>可以继续使用现有的 SDK 吗？<span aria-hidden="true">+</span></summary><p>可以。使用 OpenAI 或 Anthropic SDK 时，替换 base_url、API 密钥和模型名称即可。具体功能支持以模型广场展示的能力为准。</p></details><details><summary>需要登录才能看模型和价格吗？<span aria-hidden="true">+</span></summary><p>不需要。访客可以直接进入模型广场，查看默认分组的模型与价格。登录后会展示你所在分组的实际可用范围和定价。</p></details><details><summary>调用费用如何查看？<span aria-hidden="true">+</span></summary><p>按 Token 计费的模型以美元 / 1M token 展示，部分渠道按次计费。实际消费取决于模型、分组倍率与计费策略，可在控制台的调用日志中查看。</p></details></div></section>
 
     <section class="final-cta"><div class="shell cta-inner"><div><p class="eyebrow">LESS SETUP. MORE WHAT'S NEXT.</p><h2>好想法，<br>现在就接通。</h2></div><a href="/portal#/register" class="cta-link"><span class="cta-circle" aria-hidden="true">↗</span><span>开始你的下一次创造</span></a></div></section>
   </main>

@@ -1,6 +1,7 @@
 //! The privacy store must not roll back with a business database restore.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 mod cleanup;

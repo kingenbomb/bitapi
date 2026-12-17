@@ -1,5 +1,6 @@
+use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::params;
 
 fn yes(v: &Value) -> bool {
     v == true || v == 1
@@ -150,7 +151,7 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     }
     let q = cx.query("q").trim();
     if !q.is_empty() {
-        filters.push("(instr(lower(email),lower(?)) OR instr(lower(display_name),lower(?)) OR aff_code=upper(?) OR id IN (SELECT owner FROM referral_codes WHERE active=1 AND code=upper(?)) OR id=?)");
+        filters.push("(instr(lower(email),lower(?))>0 OR instr(lower(display_name),lower(?))>0 OR aff_code=upper(?) OR id IN (SELECT owner FROM referral_codes WHERE active=1 AND code=upper(?)) OR id=?)");
         p.extend(vec![json!(q); 4]);
         p.push(json!(
             q.trim_start_matches('#').parse::<i64>().unwrap_or(-1)
@@ -196,10 +197,11 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     let mut details = json!({});
     if activity {
         let ids = users.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
-        for mut row in rows(&tx,"WITH page AS (SELECT * FROM users WHERE id IN (SELECT value FROM json_each(?1))),
-         activity AS (SELECT user_id,count(*) requests,
-         sum(coalesce(json_extract(CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END,'$.end_reason'),'done')='done') succeeded,
-         sum(input_tokens) input,sum(output_tokens) output,sum(actual_cost) cost FROM usage_logs WHERE user_id IN (SELECT id FROM page) AND created_at>=?2 GROUP BY user_id)
+        let source = reports::daily::window(None, since, None);
+        for mut row in rows(&tx,&format!("WITH page AS (SELECT * FROM users WHERE id IN (SELECT value FROM json_each(?1))),
+         activity AS (SELECT user_id,sum(requests) requests,
+         sum(requests) FILTER (WHERE reason='done') succeeded,
+         sum(input_tokens) input,sum(output_tokens) output,sum(actual_cost) cost FROM {source} WHERE user_id IN (SELECT id FROM page) GROUP BY user_id)
          SELECT u.id,s.issued_at login_at,s.login_network,lim.rpm,lim.concurrent,g.concurrency_limit,g.id effective_group_id,
          coalesce(l.requests,0) requests,coalesce(l.succeeded,0) succeeded,coalesce(l.input,0) input,coalesce(l.output,0) output,coalesce(l.cost,0) cost,
          (SELECT count(*) FROM api_keys WHERE user_id=u.id) keys,
@@ -207,11 +209,11 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
          (SELECT coalesce(sum(amount),0) FROM credit_ledger WHERE user_id=u.id AND reason='affiliate') rewards,
          (SELECT group_concat(t.name,'、') FROM team_members m JOIN teams t ON m.team_id=t.id WHERE m.user_id=u.id AND m.ended IS NULL) teams,
          (SELECT max(created_at) FROM usage_logs WHERE user_id=u.id) last_call,
-         (SELECT created_at FROM usage_logs WHERE user_id=u.id AND coalesce(json_extract(CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END,'$.end_reason'),'done')='done' ORDER BY created_at DESC LIMIT 1) last_success
+         (SELECT last_at FROM usage_totals WHERE user_id=u.id AND reason='done') last_success
          FROM page u LEFT JOIN activity l ON u.id=l.user_id LEFT JOIN signup_limits lim ON u.id=lim.user_id
          LEFT JOIN personal_sessions s ON s.sid=(SELECT sid FROM personal_sessions WHERE user_id=u.id ORDER BY issued_at DESC,rowid DESC LIMIT 1)
-         LEFT JOIN groups g ON g.id=CASE WHEN u.plan_group_id IS NOT NULL AND (u.plan_expires_at=0 OR u.plan_expires_at>?3) THEN u.plan_group_id ELSE u.group_id END",
-         params![json!(ids).to_string(),since,at])?{
+         LEFT JOIN groups g ON g.id=CASE WHEN u.plan_group_id IS NOT NULL AND (u.plan_expires_at=0 OR u.plan_expires_at>?2) THEN u.plan_group_id ELSE u.group_id END"),
+         params![json!(ids).to_string(),at])?{
             let id=row["id"].to_string();
             row["concurrency"]=json!([int(&row["concurrent"]),int(&row["concurrency_limit"])].into_iter().filter(|n|*n>0).min().unwrap_or(0));
             details[id]=row;
@@ -229,7 +231,7 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         if activity {
             result["overview"]=one(&tx,"SELECT count(*) total,count(CASE WHEN created_at>=?1 THEN 1 END) created,
             count(CASE WHEN email_verified_at>0 THEN 1 END) verified,count(CASE WHEN status='active' THEN 1 END) enabled,
-            (SELECT count(distinct l.user_id) FROM usage_logs l JOIN users u ON u.id=l.user_id WHERE l.created_at>=?1) used FROM users",[since])?;
+            (SELECT count(distinct l.user_id) FROM usage_totals l JOIN users u ON u.id=l.user_id WHERE l.last_at>=?1) used FROM users",[since])?;
         }
     }
     tx.commit()?;
@@ -351,20 +353,20 @@ pub(crate) fn sources(c: &Connection, cx: &Call, user: &Value) -> Result<Value> 
     let request_key = usage_id_sql!("", "");
     let sql=format!("WITH work AS (
         SELECT 1 kind_order,'case' source,id,title,state,user_id,assignee FROM service_cases x WHERE x.user_id IS NOT ?1
-        AND (({tickets} AND x.kind='ticket') OR ({care} AND x.kind IN ('refund','invoice','dispute','complaint','chargeback','difference')))
+        AND (({tickets}=1 AND x.kind='ticket') OR ({care}=1 AND x.kind IN ('refund','invoice','dispute','complaint','chargeback','difference')))
         AND NOT EXISTS(SELECT 1 FROM org_members m WHERE m.org_id=-x.user_id AND m.user_id=?1 AND m.ended IS NULL)
         AND CASE WHEN ?2='' THEN x.state NOT IN ('closed','rejected','refunded','issued','red','corrected','won','lost','explained')
-            ELSE CAST(x.id AS TEXT)=?2 OR order_no=?2 OR request_id=?2 OR external_ref=?2 OR ({care} AND kind<>'ticket' AND (
+            ELSE CAST(x.id AS TEXT)=?2 OR order_no=?2 OR request_id=?2 OR external_ref=?2 OR ({care}=1 AND kind<>'ticket' AND (
                 id IN (SELECT case_id FROM service_locks l JOIN orders o ON l.order_id=o.id WHERE o.out_trade_no=?2 OR l.execution=?2 OR o.payment_trade_no=?2 OR l.receipt=?2)
                 OR id IN (SELECT case_id FROM service_invoices WHERE document=?2 OR red_document=?2)
                 OR order_no IN (SELECT out_trade_no FROM orders WHERE payment_trade_no=?2))) END
-        UNION ALL SELECT 2,'receipt',id,out_trade_no,reason,NULL,NULL FROM payment_checks WHERE {finances} AND reason<>'matched' AND CASE WHEN ?2='' THEN reviewer IS NULL ELSE out_trade_no=?2 OR trade_no=?2 END
-        UNION ALL SELECT 3,'order',id,out_trade_no,status,user_id,NULL FROM orders WHERE {finances} AND CASE WHEN ?2='' THEN status IN ('paid','recharging') ELSE out_trade_no=?2 OR payment_trade_no=?2 END
-        UNION ALL SELECT 4,'renewal',s.id,p.business_key,r.result,s.user_id,NULL FROM subscription_renewals r JOIN subscription_periods p ON p.id=r.period_id JOIN customer_subscriptions s ON p.subscription_id=s.id WHERE {finances} AND CASE WHEN ?2='' THEN r.result<>'completed' AND p.id=s.current_period ELSE p.business_key=?2 END
-        UNION ALL SELECT 5,'fund',id,action,state,user_id,NULL FROM wallet_changes WHERE {funds} AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END
-        UNION ALL SELECT 6,'usage',id,model,'settled',user_id,NULL FROM usage_logs WHERE {traces} AND ?2<>'' AND ({request_key})=?2
-        UNION ALL SELECT 7,'incident',id,model,state,NULL,owner FROM service_incidents WHERE {incidents} AND CASE WHEN ?2='' THEN closed_at IS NULL ELSE CAST(id AS TEXT)=?2 END
-        UNION ALL SELECT 8,'request',id,action,state,target_id,actor_id FROM staff_requests WHERE {requests} AND ({review} OR actor_id=?1) AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END)");
+        UNION ALL SELECT 2,'receipt',id,out_trade_no,reason,NULL,NULL FROM payment_checks WHERE {finances}=1 AND reason<>'matched' AND CASE WHEN ?2='' THEN reviewer IS NULL ELSE out_trade_no=?2 OR trade_no=?2 END
+        UNION ALL SELECT 3,'order',id,out_trade_no,status,user_id,NULL FROM orders WHERE {finances}=1 AND CASE WHEN ?2='' THEN status IN ('paid','recharging') ELSE out_trade_no=?2 OR payment_trade_no=?2 END
+        UNION ALL SELECT 4,'renewal',s.id,p.business_key,r.result,s.user_id,NULL FROM subscription_renewals r JOIN subscription_periods p ON p.id=r.period_id JOIN customer_subscriptions s ON p.subscription_id=s.id WHERE {finances}=1 AND CASE WHEN ?2='' THEN r.result<>'completed' AND p.id=s.current_period ELSE p.business_key=?2 END
+        UNION ALL SELECT 5,'fund',id,action,state,user_id,NULL FROM wallet_changes WHERE {funds}=1 AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END
+        UNION ALL SELECT 6,'usage',id,model,'settled',user_id,NULL FROM usage_logs WHERE {traces}=1 AND ?2<>'' AND ({request_key})=?2
+        UNION ALL SELECT 7,'incident',id,model,state,NULL,owner FROM service_incidents WHERE {incidents}=1 AND CASE WHEN ?2='' THEN closed_at IS NULL ELSE CAST(id AS TEXT)=?2 END
+        UNION ALL SELECT 8,'request',id,action,state,target_id,actor_id FROM staff_requests WHERE {requests}=1 AND ({review}=1 OR actor_id=?1) AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END)");
     let total = scalar(
         &tx,
         &format!("{sql} SELECT count(*) FROM work"),

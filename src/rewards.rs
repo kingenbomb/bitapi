@@ -1,6 +1,7 @@
+use crate::storage::Connection;
 use crate::{db::*, *};
 use rand::{Rng, rngs::OsRng};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 pub fn range(c: &Connection) -> Result<(i64, i64)> {
     let get = |k: &str, v: f64| -> Result<i64> {
         Ok((num(&setting(c, k, json!(v))?) * 10000.).round_ties_even() as i64)
@@ -172,7 +173,7 @@ fn records(c: &Connection, cx: &Call) -> Result<Value> {
     }
     let q = cx.query("q").trim();
     if !q.is_empty() {
-        sql.push_str(" AND (instr(upper(x.code),upper(?)) OR instr(x.notes,?) OR instr(lower(x.used_email),lower(?)) OR cast(x.id AS TEXT)=? OR x.out_trade_no=?)");
+        sql.push_str(" AND (instr(upper(x.code),upper(?))>0 OR instr(x.notes,?)>0 OR instr(lower(x.used_email),lower(?))>0 OR cast(x.id AS TEXT)=? OR x.out_trade_no=?)");
         for _ in 0..5 {
             args.push(q.to_owned().into());
         }
@@ -180,13 +181,13 @@ fn records(c: &Connection, cx: &Call) -> Result<Value> {
     let tx = c.unchecked_transaction()?;
     let mut result=one(&tx,&format!("SELECT count(*) total,count(*) FILTER(WHERE state='usable') usable,count(*) FILTER(WHERE state='used') used,
       count(*) FILTER(WHERE state='expired') expired,count(*) FILTER(WHERE state='disabled') disabled,coalesce(sum(value) FILTER(WHERE state='used'),0) used_value{sql}"),
-      rusqlite::params_from_iter(args.iter()))?;
+      crate::storage::params_from_iter(args.iter()))?;
     args.push(cx.n("limit", 100).clamp(1, 500).into());
     args.push(cx.page().1.into());
     result["codes"]=json!(rows(&tx,&format!("SELECT x.*,l.id ledger_id FROM (SELECT x.*{sql} ORDER BY x.id DESC LIMIT ? OFFSET ?) x
         LEFT JOIN credit_ledger l ON x.type='balance' AND x.status='used' AND l.user_id=x.used_by AND
         ((NOT x.internal AND l.reason='redeem' AND l.idem_key='redeem:'||x.code) OR (x.out_trade_no IS NOT NULL AND l.reason='recharge' AND l.idem_key='recharge:'||x.out_trade_no))
-        ORDER BY x.id DESC"),rusqlite::params_from_iter(args.iter()))?);
+        ORDER BY x.id DESC"),crate::storage::params_from_iter(args.iter()))?);
     tx.commit()?;
     Ok(result)
 }

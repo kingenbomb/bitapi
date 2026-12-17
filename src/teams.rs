@@ -1,7 +1,8 @@
 //! Team membership is distinct from a platform staff assignment. Team API keys
 //! belong to the caller, but the billing principal can be the owner.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -174,7 +175,7 @@ fn usage(c: &Connection, cx: &Call, m: &Value) -> Result<Value> {
     let since = reports::today() - (cx.n("days", 7).clamp(1, 90) - 1) * 86400;
     let exclude = matches!(cx.query("exclude_owner"), "1" | "true");
     let member = (m["owner_id"] != m["user_id"]).then_some(int(&m["member_id"]));
-    let data=rows(c,"SELECT date(a.at,'unixepoch','+8 hours') day,l.model,m.id,count(*) requests,sum(l.input_tokens) input_tokens,sum(l.output_tokens) output_tokens,sum(l.actual_cost) cost
+    let data=rows(c,"SELECT date(a.at,'unixepoch','+8 hours') AS day,l.model,m.id,count(*) requests,sum(l.input_tokens) input_tokens,sum(l.output_tokens) output_tokens,sum(l.actual_cost) cost
         FROM team_members m JOIN team_calls a ON a.member_id=m.id JOIN wallet_holds h ON a.hold_id=h.id JOIN usage_logs l ON h.usage_id=l.id JOIN teams t ON t.id=m.team_id
         WHERE m.team_id=?1 AND a.at BETWEEN ?2 AND ?3 AND (?4=0 OR m.user_id<>t.owner_id) AND (?5 IS NULL OR m.id=?5)
         GROUP BY day,l.model,m.id ORDER BY day",params![int(&m["team_id"]),since,now(),exclude,member])?;

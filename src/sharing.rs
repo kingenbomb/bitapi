@@ -1,7 +1,8 @@
 //! A donated key is probed without a write lock. Recheck the channel and policy
 //! under the same transaction that inserts the account and any reward.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use std::collections::BTreeSet;
 
 pub fn defaults() -> Value {

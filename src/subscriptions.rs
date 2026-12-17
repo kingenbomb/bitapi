@@ -1,6 +1,7 @@
 //! Subscription coverage is decided inside the same write transaction as the wallet hold.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use time::{Date, Month, OffsetDateTime, UtcOffset};
 
 pub(super) const CURRENT:&str="SELECT s.id,s.user_id,s.family,s.auto_renew,s.overage,s.current_period,

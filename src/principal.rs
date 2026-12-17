@@ -1,7 +1,7 @@
 //! Reconstruct unused paid principal from settled ledger entries, never by
 //! applying current prices to historical requests.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::Connection;
 use rust_decimal::{Decimal as Money, prelude::ToPrimitive};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
@@ -175,8 +175,8 @@ pub fn facts(c: &Connection, uid: i64) -> Result<Value> {
         LEFT JOIN usage_adjustments a ON l.id=a.ledger_id WHERE l.user_id=? ORDER BY l.id",
     )?;
     let mut cursor = stmt.query([uid])?;
-    while let Some(row) = cursor.next()? {
-        let money = |i: usize| -> Result<Money> { dec(&json!(row.get::<_, Option<f64>>(i)?)) };
+    while let Some(row) = cursor.next_row()? {
+        let money = |i: usize| -> Result<Money> { dec(&json!(row.get::<Option<f64>>(i)?)) };
         let ledger: i64 = row.get(0)?;
         let mut n = money(1)?;
         let after = money(3)?;
@@ -188,13 +188,11 @@ pub fn facts(c: &Connection, uid: i64) -> Result<Value> {
             book.change(*oid, -*extra);
         } else if n < ZERO
             && !matches!(
-                row.get::<_, String>(2)?.as_str(),
+                row.get::<String>(2)?.as_str(),
                 "grant_expiry" | "refund" | "chargeback"
             )
         {
-            let usage = row
-                .get::<_, Option<i64>>(5)?
-                .filter(|i| corrected.contains(i));
+            let usage = row.get::<Option<i64>>(5)?.filter(|i| corrected.contains(i));
             let mut spend = -n - money(4)?;
             while spend > ZERO
                 && let Some(&(_, oid)) = book.active.first()
@@ -206,7 +204,7 @@ pub fn facts(c: &Connection, uid: i64) -> Result<Value> {
                     corrections.entry(id).or_default().push((oid, part));
                 }
             }
-        } else if let Some(id) = row.get::<_, Option<i64>>(6)?
+        } else if let Some(id) = row.get::<Option<i64>>(6)?
             && let Some(values) = corrections.remove(&id)
         {
             for (oid, part) in values {

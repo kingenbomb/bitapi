@@ -1,9 +1,10 @@
 //! Registration challenge delivery. Previews construct a signed request locally
 //! but never execute it or return the credential to the browser.
+use crate::storage::Connection;
 use crate::{db::*, *};
 use hmac::{Hmac, Mac};
 use rand::{Rng, rngs::OsRng};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, macros::format_description};
 
@@ -264,7 +265,7 @@ pub async fn challenge(app: &App, cx: Arc<Call>) -> Result<Value> {
         if scalar(tx,"SELECT count(*) FROM registration_sms WHERE phone_hash=? AND created_at>?",params![key,at-cooldown])?>0{return Err(Error::limited());}
         registration::limit(&worker,&cx,"sms",&key,15,5)?;
         tx.execute("DELETE FROM registration_sms WHERE expires_at<=? AND created_at<=?",params![at,at-cooldown])?;
-        tx.execute("INSERT OR REPLACE INTO registration_sms(phone_hash,proof,created_at,expires_at) VALUES(?,?,?,?)",
+        tx.execute("INSERT INTO registration_sms(phone_hash,proof,created_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(phone_hash) DO UPDATE SET proof=excluded.proof,created_at=excluded.created_at,expires_at=excluded.expires_at,attempts=0,sent=0",
             params![key,token,at,at+60*int(&cfg["sms_minutes"])])?;
         Ok((cfg,number,key,token,code))
     })).await?;
@@ -277,7 +278,7 @@ pub async fn challenge(app: &App, cx: Arc<Call>) -> Result<Value> {
             } else {
                 "DELETE FROM registration_sms WHERE phone_hash=? AND proof=?"
             };
-            Ok(c.execute(sql, params![key, token])?)
+            c.execute(sql, params![key, token])
         })
         .await?;
     if !sent || updated != 1 {

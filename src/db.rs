@@ -1,48 +1,92 @@
-//! SQLite is accessed off the async executor. Only the owner of a write transaction commits.
+//! Database connections are accessed off the async executor. Only the owner of a write transaction commits.
+use crate::storage::{Connection, Params};
 use crate::{Error, Result, now};
-use rusqlite::{Connection, Params, params, types::ValueRef};
+use rusqlite::{params, types::ValueRef};
 use serde_json::{Map, Value, json};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+
+#[cfg(feature = "indexed-usage")]
+pub(crate) const INDEXED_USAGE:&str="ALTER TABLE usage_logs ADD COLUMN request_id TEXT;
+                    DROP INDEX idx_usage_request_user;
+                    CREATE INDEX idx_usage_request_user ON usage_logs((coalesce(nullif(request_id,''),CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)), user_id);
+                    CREATE UNIQUE INDEX ix_usage_idempotency ON usage_logs(user_id,request_id) WHERE request_id IS NOT NULL;";
+
+type PendingReports = HashMap<String, Weak<OnceCell<Result<Value>>>>;
+const DB_SLOTS: usize = 8;
+const REPORT_SLOTS: usize = 3;
+const REPORT_CAPACITY: usize = 128;
+const BOOKING_CAPACITY: usize = 128;
 
 #[derive(Clone)]
 pub struct Db {
-    path: Arc<PathBuf>,
+    target: Arc<Target>,
     pool: Arc<Mutex<Vec<Connection>>>,
     slots: Arc<Semaphore>,
+    portal: Arc<Semaphore>,
+    reports: Arc<Semaphore>,
+    report_queue: Arc<Semaphore>,
+    pending: Arc<Mutex<PendingReports>>,
+    bookings: Arc<Semaphore>,
+    booking_queue: Arc<Semaphore>,
 }
-fn connect(path: &Path) -> Result<Connection> {
+enum Target {
+    Local(PathBuf),
+    Postgres(String),
+}
+fn connect(target: &Target) -> Result<Connection> {
+    let path = match target {
+        Target::Local(path) => path,
+        Target::Postgres(url) => return Connection::postgres(url),
+    };
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(10))?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
-    conn.set_prepared_statement_cache_capacity(72);
     Ok(conn)
 }
 impl Db {
     pub fn open(path: &Path, group: &str) -> Result<Self> {
-        let c = connect(path)?;
-        let objects: i64 = c.query_row(
+        Self::open_target(Target::Local(path.into()), group, false)
+    }
+    pub(crate) fn postgres(url: &str, group: &str, require_existing: bool) -> Result<Self> {
+        Self::open_target(Target::Postgres(url.into()), group, require_existing)
+    }
+    fn open_target(target: Target, group: &str, require_existing: bool) -> Result<Self> {
+        let c = connect(&target)?;
+        let empty = if c.is_postgres() {
+            !crate::storage::schema::exists(&c)?
+        } else {
+            let objects: i64 = c.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
             [],
             |r| r.get(0),
         )?;
-        if objects == 0 {
-            c.execute_batch("PRAGMA journal_mode=WAL;")?;
+            objects == 0
+        };
+        if empty {
+            if require_existing {
+                return Err(Error::bad("未找到既有 bitapi 数据库，请先执行离线导入"));
+            }
+            if !c.is_postgres() {
+                c.execute_batch("PRAGMA journal_mode=WAL;")?;
+            }
             write(&c, |tx| {
-                tx.execute_batch(include_str!("schema.sql"))?;
-                #[cfg(feature="indexed-usage")]
-                tx.execute_batch("ALTER TABLE usage_logs ADD COLUMN request_id TEXT;
-                    DROP INDEX idx_usage_request_user;
-                    CREATE INDEX idx_usage_request_user ON usage_logs((coalesce(nullif(request_id,''),CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)), user_id);
-                    CREATE UNIQUE INDEX ix_usage_idempotency ON usage_logs(user_id,request_id) WHERE request_id IS NOT NULL;")?;
-                tx.execute_batch(crate::edition::current().schema)?;
+                if c.is_postgres() {
+                    crate::storage::schema::create(tx)?;
+                } else {
+                    tx.execute_batch(include_str!("schema.sql"))?;
+                    #[cfg(feature = "indexed-usage")]
+                    tx.execute_batch(INDEXED_USAGE)?;
+                    tx.execute_batch(crate::edition::current().schema)?;
+                }
                 tx.execute("INSERT INTO groups(name,supported_models,billing_policy,concurrency_limit,is_default,created_at) VALUES(?,'[\"*\"]','free',20,1,?)",params![group,now()])?;
                 put_setting(tx, "pool_usage_tracking_since", &json!(now()))?;
-                Ok(())
+                Self::install_reports(tx)
             })?;
         } else {
             // Do not try to upgrade unknown or incomplete legacy schemas.
@@ -62,20 +106,135 @@ impl Db {
                 c.prepare(sql)?;
             }
             // Compatible additive migration: channels.param_override (nullable JSON).
-            let cols = rows(&c, "PRAGMA table_info(channels)", [])?;
+            let cols = rows(
+                &c,
+                if c.is_postgres() {
+                    "SELECT column_name AS name FROM information_schema.columns WHERE table_schema='bitapi' AND table_name='channels'"
+                } else {
+                    "PRAGMA table_info(channels)"
+                },
+                [],
+            )?;
             if !cols.iter().any(|r| r["name"] == "param_override") {
                 c.execute("ALTER TABLE channels ADD COLUMN param_override TEXT", [])?;
             }
+            write(&c, Self::install_reports)?;
         }
+        let writers = if c.is_postgres() {
+            DB_SLOTS - REPORT_SLOTS - 1
+        } else {
+            1
+        };
         Ok(Self {
-            path: Arc::new(path.into()),
+            target: Arc::new(target),
             pool: Arc::new(Mutex::new(vec![c])),
-            slots: Arc::new(Semaphore::new(8)),
+            slots: Arc::new(Semaphore::new(DB_SLOTS)),
+            portal: Arc::new(Semaphore::new(256)),
+            reports: Arc::new(Semaphore::new(REPORT_SLOTS)),
+            report_queue: Arc::new(Semaphore::new(REPORT_CAPACITY)),
+            pending: Default::default(),
+            bookings: Arc::new(Semaphore::new(writers)),
+            booking_queue: Arc::new(Semaphore::new(BOOKING_CAPACITY)),
         })
+    }
+    pub(crate) fn install_reports(c: &Connection) -> Result<()> {
+        c.execute_batch(include_str!("report_indexes.sql"))?;
+        crate::reports::daily::install(c)
     }
     pub(crate) fn startup<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let pool = self.pool.lock().map_err(|_| Error::internal())?;
         f(pool.first().ok_or_else(Error::internal)?)
+    }
+    pub(crate) fn admit_portal(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.portal.try_acquire().map_err(|_| Error::limited())
+    }
+    // Acquire before taking a connection. The guard must outlive HTTP cancellation
+    // if the blocking task is already running.
+    async fn limited<T: Send + 'static>(
+        &self,
+        lane: &Arc<Semaphore>,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (guard, slot) = tokio::time::timeout(Duration::from_secs(1), async {
+            let guard = lane.clone().acquire_owned().await?;
+            let slot = self.slots.clone().acquire_owned().await?;
+            Ok::<_, tokio::sync::AcquireError>((guard, slot))
+        })
+        .await
+        .map_err(|_| Error::limited())?
+        .map_err(|_| Error::internal())?;
+        self.execute(slot, move |c| {
+            let _guard = guard;
+            f(c)
+        })
+        .await
+    }
+    pub(crate) async fn report<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _seat = self
+            .report_queue
+            .try_acquire()
+            .map_err(|_| Error::limited())?;
+        self.limited(&self.reports, f).await
+    }
+    // Share only concurrent, independently authorized reads. No completed
+    // result is reused, even if a previous reader is still serializing it.
+    pub(crate) async fn shared_report(
+        &self,
+        key: String,
+        f: impl FnOnce(&Connection) -> Result<Value> + Send + 'static,
+    ) -> Result<Value> {
+        let _seat = self
+            .report_queue
+            .try_acquire()
+            .map_err(|_| Error::limited())?;
+        let cell = {
+            let mut map = self.pending.lock().map_err(|_| Error::internal())?;
+            map.retain(|_, w| w.strong_count() > 0);
+            let entry = map.entry(key).or_default();
+            if let Some(cell) = entry.upgrade().filter(|c| c.get().is_none()) {
+                cell
+            } else {
+                let cell = Arc::new(OnceCell::new());
+                *entry = Arc::downgrade(&cell);
+                cell
+            }
+        };
+        cell.get_or_init(|| self.limited(&self.reports, f)).await;
+        match Arc::try_unwrap(cell) {
+            Ok(cell) => cell.into_inner().unwrap(),
+            Err(cell) => cell.get().unwrap().clone(),
+        }
+    }
+    pub(crate) async fn reserve<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _seat = self
+            .booking_queue
+            .try_acquire()
+            .map_err(|_| Error::limited())?;
+        self.limited(&self.bookings, f).await
+    }
+    // An upstream response has already consumed resources. Never reject its
+    // settlement because the admission queue for new requests is full.
+    pub(crate) async fn settle<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let guard = self
+            .bookings
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::internal())?;
+        self.run(move |c| {
+            let _guard = guard;
+            f(c)
+        })
+        .await
     }
     pub async fn run<T: Send + 'static>(
         &self,
@@ -87,15 +246,28 @@ impl Db {
             .acquire_owned()
             .await
             .map_err(|_| Error::internal())?;
+        self.execute(permit, f).await
+    }
+    async fn execute<T: Send + 'static>(
+        &self,
+        permit: OwnedSemaphorePermit,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let db = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let conn = db.pool.lock().map_err(|_| Error::internal())?.pop();
             let c = match conn {
                 Some(c) => c,
-                None => connect(&db.path)?,
+                None => connect(&db.target)?,
             };
+            let before = c.total_changes();
             let result = f(&c);
+            // After an acknowledged write a new reader must not join an
+            // older snapshot, even while earlier readers are still running.
+            if c.total_changes() != before {
+                db.pending.lock().map_err(|_| Error::internal())?.clear();
+            }
             if c.is_autocommit() {
                 db.pool.lock().map_err(|_| Error::internal())?.push(c);
             }
@@ -106,14 +278,26 @@ impl Db {
     }
 }
 pub fn write<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    commit_write(c.write_transaction()?, f)
+}
+pub(crate) fn wallet_write<T>(
+    c: &Connection,
+    uid: i64,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    commit_write(c.wallet_transaction(uid)?, f)
+}
+fn commit_write<T>(
+    tx: crate::storage::Transaction<'_>,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     let out = f(&tx)?;
     tx.commit()?;
     Ok(out)
 }
-pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+pub(crate) fn row(r: &crate::storage::Row<'_>) -> Result<Value> {
     let mut out = Map::new();
-    for (i, col) in r.as_ref().column_names().iter().enumerate() {
+    for (i, col) in r.column_names().iter().enumerate() {
         let v = match r.get_ref(i)? {
             ValueRef::Null => Value::Null,
             ValueRef::Integer(v) => json!(v),
@@ -124,7 +308,8 @@ pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
                     i,
                     col.to_string(),
                     rusqlite::types::Type::Blob,
-                ));
+                )
+                .into());
             }
         };
         out.insert(col.to_string(), v);
@@ -133,20 +318,18 @@ pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 pub fn rows(c: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut stmt = c.prepare_cached(sql)?;
-    let values = stmt
-        .query_map(args, row)?
-        .collect::<rusqlite::Result<Vec<Value>>>()?;
+    let mut data = stmt.query(args)?;
+    let mut values = Vec::new();
+    while let Some(r) = data.next_row()? {
+        values.push(row(&r)?);
+    }
     Ok(values)
 }
 pub fn one(c: &Connection, sql: &str, args: impl Params) -> Result<Value> {
-    use rusqlite::OptionalExtension;
-    Ok(c.prepare_cached(sql)?
-        .query_row(args, row)
-        .optional()?
-        .unwrap_or(Value::Null))
+    Ok(c.query_optional(sql, args, row)?.unwrap_or(Value::Null))
 }
 pub fn scalar(c: &Connection, sql: &str, args: impl Params) -> Result<i64> {
-    Ok(c.prepare_cached(sql)?.query_row(args, |r| r.get(0))?)
+    c.prepare_cached(sql)?.query_row(args, |r| r.get(0))
 }
 pub fn decode(v: &Value, default: Value) -> Value {
     match v {
@@ -207,6 +390,64 @@ pub fn bind(v: &Value) -> rusqlite::types::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reports_share_only_in_flight_work_and_cannot_starve_settlement() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("load.db"), "free")?;
+        let reports = db.reports.try_acquire_many(REPORT_SLOTS as u32).unwrap();
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = |db: Db| {
+            let count = executions.clone();
+            tokio::spawn(async move {
+                db.shared_report("same".into(), move |_| {
+                    Ok(json!(
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+                    ))
+                })
+                .await
+            })
+        };
+        let a = task(db.clone());
+        let b = task(db.clone());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while db.report_queue.available_permits() > REPORT_CAPACITY - 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.slots.available_permits(), DB_SLOTS);
+        let full = db
+            .report_queue
+            .try_acquire_many((REPORT_CAPACITY - 2) as u32)
+            .unwrap();
+        assert_eq!(
+            db.report(|_| Ok(())).await.unwrap_err().0,
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        let admissions = db
+            .booking_queue
+            .try_acquire_many(BOOKING_CAPACITY as u32)
+            .unwrap();
+        assert_eq!(
+            db.reserve(|_| Ok(())).await.unwrap_err().0,
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        db.settle(|c| {
+            c.execute("INSERT INTO wallet_preferences VALUES(1,1)", [])?;
+            Ok(())
+        })
+        .await?;
+        drop((full, admissions, reports));
+        assert_eq!(a.await.unwrap()?, json!(1));
+        assert_eq!(b.await.unwrap()?, json!(1));
+        assert_eq!(
+            db.shared_report("same".into(), |_| Ok(json!(2))).await?,
+            json!(2)
+        );
+        Ok(())
+    }
 
     #[test]
     fn existing_db_gains_param_override_column() {

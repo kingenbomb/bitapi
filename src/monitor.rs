@@ -1,6 +1,7 @@
+use crate::storage::Connection;
 use crate::{db::*, *};
 use futures_util::StreamExt;
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) mod incidents;
 
@@ -233,13 +234,13 @@ fn read(c: &Connection, pair: &Pair, at: i64) -> Result<Sample> {
         .parse::<i64>()
         .unwrap_or(10000);
     let mut points = vec![];
-    while let Some(r) = data.next()? {
+    while let Some(r) = data.next_row()? {
         let ms = r
-            .get::<_, Option<i64>>(2)?
+            .get::<Option<i64>>(2)?
             .filter(|s| *s > 0)
             .or(r.get(3)?)
             .unwrap_or_default();
-        let grade = if r.get::<_, i64>(1)? != 1 {
+        let grade = if r.get::<i64>(1)? != 1 {
             0
         } else if ms > slow {
             2
@@ -305,7 +306,7 @@ pub fn market(app: &App, c: &Connection, cfg: &Value) -> Result<Arc<Value>> {
                 best = r;
             }
             let mut data = stmt.query(params![slow, pair.0, name, since, at])?;
-            while let Some(row) = data.next()? {
+            while let Some(row) = data.next_row()? {
                 let grade: usize = row.get(1)?;
                 let entry = samples.entry(row.get(0)?).or_default();
                 *entry = (*entry).max(grade);

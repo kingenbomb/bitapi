@@ -2,7 +2,7 @@
 //! operation has finished. No request body, upstream error body or mail address.
 use super::*;
 use crate::db::{one, rows};
-use rusqlite::Connection;
+use crate::storage::Connection;
 use tokio::sync::Semaphore;
 use url::Url;
 

@@ -1,10 +1,11 @@
 //! SMTP runs on the blocking executor, outside DB write transactions.
+use crate::storage::Connection;
 use crate::{db::*, *};
 use lettre::{
     Address, Message, SmtpTransport, Transport, message::Mailbox,
     transport::smtp::authentication::Credentials,
 };
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 fn templates() -> Value {

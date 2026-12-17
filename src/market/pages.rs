@@ -90,10 +90,14 @@ fn summary(c: &Connection) -> Result<Value> {
     let mut out = json!({});
     for (key, days) in [("today", 0), ("7d", 6), ("30d", 29)] {
         let since = (now() + 28800) / 86400 * 86400 - 28800 - days * 86400;
-        let models=rows(c,"SELECT model,count(*) calls,sum(coalesce(json_extract(snap,'$.end_reason'),'done')<>'done') errors,
-     sum(coalesce(json_extract(snap,'$.total_ctx'),input_tokens,0)) input,sum(coalesce(output_tokens,0)) output,
-     sum(coalesce(json_extract(snap,'$.cache_read_tokens'),0)) cacheRead,sum(coalesce(actual_cost,0)) cost
-     FROM (SELECT *,CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot END snap FROM usage_logs WHERE created_at>=?) GROUP BY model ORDER BY calls DESC",[since])?;
+        let models = rows(
+            c,
+            "SELECT model,sum(requests) calls,sum(CASE WHEN reason<>'done' THEN requests ELSE 0 END) errors,
+     sum(coalesce(inputs,0)) input,sum(coalesce(output_tokens,0)) output,
+     sum(coalesce(rd,0)) cacheRead,sum(coalesce(actual_cost,0)) cost
+     FROM usage_daily WHERE day>=? GROUP BY model ORDER BY calls DESC",
+            [since],
+        )?;
         let stamp = time::OffsetDateTime::from_unix_timestamp(since)
             .map_err(|_| invalid())?
             .to_offset(time::UtcOffset::from_hms(8, 0, 0).unwrap())

@@ -69,7 +69,7 @@ fn store(app: &App, owner: &str, data: &[u8], ttl: i64) -> Result<String> {
             params![name, owner, now().saturating_add(ttl), data.len()],
         ) {
             let _ = std::fs::remove_file(file);
-            return Err(e.into());
+            return Err(e);
         }
         Ok(name)
     })

@@ -1,6 +1,8 @@
+use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::params;
 use time::{Duration as Span, OffsetDateTime};
+pub(crate) mod daily;
 const DAY: i64 = 86400;
 pub fn today() -> i64 {
     (now() + 28800) / DAY * DAY - 28800
@@ -67,17 +69,20 @@ fn scope(uid: Option<i64>, start: i64) -> (String, Vec<Value>) {
 }
 const SNAP: &str =
     "(CASE WHEN json_valid(l.pricing_snapshot) THEN l.pricing_snapshot ELSE '{}' END)";
-fn aggregate(c: &Connection, w: &str, p: &[Value]) -> Result<Value> {
-    let sql=format!("WITH data AS MATERIALIZED (SELECT user_id,input_tokens,output_tokens,cost,actual_cost,duration_ms,created_at,
-        coalesce(json_extract({SNAP},'$.end_reason'),'done') reason,json_extract({SNAP},'$.total_ctx') total_ctx,
-        max(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)-input_tokens,0) cache,
-        json_extract({SNAP},'$.frt_ms') frt,json_extract({SNAP},'$.tier') tier FROM usage_logs l WHERE {w})
-        SELECT count(*) requests,count(distinct user_id) users,coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,
-        coalesce(sum(cache),0) cache_tokens,count(total_ctx) cache_rows,coalesce(sum(input_tokens+output_tokens+cache),0) tokens,
-        coalesce(sum(cost),0) cost,coalesce(sum(actual_cost),0) actual_cost,coalesce(avg(nullif(duration_ms,0)),0) avg_ms,
-        avg(frt) frt_ms,count(frt) frt_samples,count(nullif(duration_ms,0)) duration_samples,count(nullif(duration_ms,0)) duration_rows,
-        coalesce(sum(duration_ms),0) duration_ms,min(created_at) first_at,max(created_at) last_at,coalesce(sum(tier='long'),0) long,
-        coalesce(sum(reason<>'done'),0) failed,(SELECT json_group_object(reason,n) FROM (SELECT reason,count(*) n FROM data GROUP BY reason)) end_reasons FROM data");
+fn aggregate(c: &Connection, source: &str, p: &[Value]) -> Result<Value> {
+    let materialization = if c.is_postgres() {
+        "MATERIALIZED"
+    } else {
+        "NOT MATERIALIZED"
+    };
+    let sql=format!("WITH data AS {materialization} (SELECT user_id,requests,input_tokens,output_tokens,tokens,cost,actual_cost,
+        duration_ms,duration_samples,first_at,last_at,reason,reported,cache,frt,frt_samples,long FROM {source})
+        SELECT coalesce(sum(requests),0) requests,count(distinct user_id) users,coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,
+        coalesce(sum(cache),0) cache_tokens,coalesce(sum(reported),0) cache_rows,coalesce(sum(tokens),0) tokens,
+        coalesce(sum(cost),0) cost,coalesce(sum(actual_cost),0) actual_cost,coalesce(1.0*sum(duration_ms)/nullif(sum(duration_samples),0),0) avg_ms,
+        1.0*sum(frt)/nullif(sum(frt_samples),0) frt_ms,coalesce(sum(frt_samples),0) frt_samples,coalesce(sum(duration_samples),0) duration_samples,coalesce(sum(duration_samples),0) duration_rows,
+        coalesce(sum(duration_ms),0) duration_ms,min(first_at) first_at,max(last_at) last_at,coalesce(sum(long),0) long,
+        coalesce(sum(requests) FILTER(WHERE reason<>'done'),0) failed,(SELECT json_group_object(reason,n) FROM (SELECT reason,sum(requests) n FROM data GROUP BY reason)) end_reasons FROM data");
     let mut r = one(c, &sql, params_from_iter(p.iter().map(bind)))?;
     r["end_reasons"] = decode(&r["end_reasons"], json!({}));
     Ok(r)
@@ -89,25 +94,25 @@ fn split(
     key: &str,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let (w, p) = scope(uid, start);
+    let source = daily::breakdown(uid, start);
     let extra = if key == "user_id" {
         ",(SELECT email FROM users WHERE id=l.user_id) email,(SELECT display_name FROM users WHERE id=l.user_id) display_name,(SELECT status FROM users WHERE id=l.user_id) status"
     } else {
         ""
     };
-    let sql=format!("SELECT l.{key} key,l.{key},count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
-        sum(input_tokens+output_tokens) tokens,sum(cost) cost,sum(actual_cost) actual_cost{extra} FROM usage_logs l WHERE {w}
+    let sql=format!("SELECT l.{key} key,l.{key},sum(requests) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
+        sum(raw_tokens) tokens,sum(cost) cost,sum(actual_cost) actual_cost{extra} FROM {source} l
         GROUP BY l.{key} ORDER BY actual_cost DESC,requests DESC LIMIT {limit}");
-    rows(c, &sql, params_from_iter(p.iter().map(bind)))
+    rows(c, &sql, [])
 }
 fn series(c: &Connection, uid: Option<i64>, days: i64) -> Result<Vec<Value>> {
     let start = today() - (days - 1) * DAY;
-    let (w, p) = scope(uid, start);
-    let sql=format!("SELECT date(created_at,'unixepoch','+8 hours') date,count(*) requests,count(distinct user_id) users,sum(input_tokens) input_tokens,
-        sum(output_tokens) output_tokens,sum(input_tokens+output_tokens) tokens,sum(actual_cost) cost,sum(actual_cost) actual_cost,
-        sum(max(0,coalesce(json_extract({SNAP},'$.total_ctx')-input_tokens,0))) cache_tokens FROM usage_logs l WHERE {w} GROUP BY date");
+    let source = daily::window(uid, start, None);
+    let sql=format!("SELECT date(day,'unixepoch','+8 hours') date,sum(requests) requests,count(distinct user_id) users,sum(input_tokens) input_tokens,
+        sum(output_tokens) output_tokens,sum(raw_tokens) tokens,sum(actual_cost) cost,sum(actual_cost) actual_cost,
+        coalesce(sum(cache),0) cache_tokens FROM {source} GROUP BY day");
     let mut items = HashMap::new();
-    for v in rows(c, &sql, params_from_iter(p.iter().map(bind)))? {
+    for v in rows(c, &sql, [])? {
         items.insert(text(&v["date"]).to_owned(), v);
     }
     Ok((0..days).map(|i|{
@@ -123,14 +128,14 @@ fn series(c: &Connection, uid: Option<i64>, days: i64) -> Result<Vec<Value>> {
 fn top_models(c: &Connection, uid: i64) -> Result<Vec<Value>> {
     // Personal overview includes upstream cache tokens and counts all dates.
     // The separate usage page groups the selected time range by request count.
-    rows(c,&format!("WITH per_model AS (
-        SELECT coalesce(nullif(model,''),'—') model,count(*) requests,
-        coalesce(sum(input_tokens+output_tokens+max(0,coalesce(json_extract({SNAP},'$.total_ctx')-input_tokens,0))),0) tokens,
-        coalesce(sum(actual_cost),0) cost FROM usage_logs l WHERE user_id=? AND created_at>=0 GROUP BY model),
+    rows(c,"WITH per_model AS (
+        SELECT coalesce(nullif(model,''),'—') model,sum(requests) requests,
+        coalesce(sum(tokens),0) tokens,
+        coalesce(sum(actual_cost),0) cost FROM usage_daily WHERE user_id=? AND first_at>=0 GROUP BY model),
         ranked AS (SELECT *,row_number() OVER (ORDER BY tokens DESC,model) seq FROM per_model)
         SELECT CASE WHEN min(seq)>6 THEN '其他 '||count(*)||' 个' ELSE min(model) END model,
         sum(requests) requests,sum(tokens) tokens,sum(cost) cost
-        FROM ranked GROUP BY min(seq,7) ORDER BY min(seq)"),[uid])
+        FROM ranked GROUP BY CASE WHEN seq<7 THEN seq ELSE 7 END ORDER BY min(seq)",[uid])
 }
 pub fn overview(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
@@ -140,10 +145,8 @@ pub fn overview(c: &Connection, u: &Value) -> Result<Value> {
         "SELECT count(*) total,coalesce(sum(status='active' AND (expires_at=0 OR expires_at>?) AND (quota=0 OR used_quota<quota)),0) active FROM api_keys WHERE user_id=?",
         params![now(), uid],
     )?;
-    for (key, start) in [("today", today()), ("total", 0)] {
-        let (w, p) = scope(Some(uid), start);
-        out[key] = aggregate(c, &w, &p)?;
-    }
+    out["today"] = aggregate(c, &daily::window(Some(uid), today(), None), &[])?;
+    out["total"] = aggregate(c, "usage_totals WHERE user_id=?", &[json!(uid)])?;
     let t = &out["total"];
     let span = if int(&t["first_at"]) == 0 || int(&t["last_at"]) == 0 {
         0.
@@ -185,6 +188,8 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         w.push_str(" AND l.created_at<?");
         p.push(json!(until));
     }
+    let scope_params = p.len();
+    let scope_len = w.len();
     if admin && !cx.query("email").is_empty() {
         w.push_str(" AND l.user_id IN (SELECT id FROM users WHERE lower(email)=lower(?))");
         p.push(json!(cx.query("email")));
@@ -193,9 +198,12 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     if let Some(prefix) = model.strip_suffix('*') {
         w.push_str(" AND instr(lower(l.model),lower(?))=1");
         p.push(json!(prefix));
-    } else if !model.is_empty() {
+    } else if model.contains(',') {
         w.push_str(" AND l.model IN (SELECT value FROM json_each(?))");
         p.push(json!(model.split(',').map(str::trim).collect::<Vec<_>>()));
+    } else if !model.is_empty() {
+        w.push_str(" AND l.model=?");
+        p.push(json!(model.trim()));
     }
     let reason = format!("coalesce(json_extract({SNAP},'$.end_reason'),'done')");
     match cx.query("end_reason") {
@@ -206,17 +214,13 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
             p.push(json!(s));
         }
     }
+    // Only dimensions in the daily key can be filtered after aggregation.
+    // New filters default to examining individual logs.
+    let mut by_day = true;
     for (k, expr) in [
         ("channel", "l.channel"),
         ("mode", "l.billing_mode"),
-        (
-            "request_id",
-            if cfg!(feature = "indexed-usage") {
-                "coalesce(nullif(l.request_id,''),json_extract(@,'$.request_id'))"
-            } else {
-                "json_extract(@,'$.request_id')"
-            },
-        ),
+        ("request_id", usage_id_sql!("", "")),
         ("policy", "json_extract(@,'$.policy')"),
         ("effort", "json_extract(@,'$.reasoning_effort')"),
         ("resolution", "json_extract(@,'$.resolution')"),
@@ -226,6 +230,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         if s.is_empty() {
             continue;
         }
+        by_day &= k == "channel";
         w.push_str(&format!(" AND {}=?", expr.replace('@', SNAP)));
         p.push(json!(s));
     }
@@ -262,33 +267,57 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
                 .filter(Value::is_number)
                 .ok_or_else(|| Error::bad("数值筛选不正确"))?,
         };
+        by_day &= matches!(k, "user_id" | "api_key_id" | "account_id");
         w.push_str(&format!(" AND {}?", expr.replace('@', SNAP)));
         p.push(n);
     }
     let keyword = cx.query("keyword").trim();
     if admin && !keyword.is_empty() {
-        let request_key = if cfg!(feature = "indexed-usage") {
-            format!("coalesce(nullif(l.request_id,''),json_extract({SNAP},'$.request_id'))")
-        } else {
-            format!("json_extract({SNAP},'$.request_id')")
-        };
-        w.push_str(&format!(" AND (instr(lower(l.model),lower(?)) OR instr({request_key},?) OR l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?)) OR instr(lower(display_name),lower(?))) OR l.api_key_id IN (SELECT id FROM api_keys WHERE instr(lower(name),lower(?))))"));
+        by_day = false;
+        let request_key = usage_id_sql!("", "");
+        w.push_str(&format!(" AND (instr(lower(l.model),lower(?))>0 OR instr({request_key},?)>0 OR l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?))>0 OR instr(lower(display_name),lower(?))>0) OR l.api_key_id IN (SELECT id FROM api_keys WHERE instr(lower(name),lower(?))>0))"));
         p.extend(vec![json!(keyword); 5]);
     }
     let tx = c.unchecked_transaction()?;
     let mut totals = if exporting {
         Value::Null
+    } else if since <= 0 && until <= 0 && w.len() == scope_len {
+        aggregate(&tx, &format!("usage_totals l WHERE {w}"), &p)?
+    } else if by_day {
+        let source = daily::window(uid, since, (until > 0).then_some(until));
+        let filter = w[scope_len..].replace(&reason, "l.reason");
+        aggregate(
+            &tx,
+            &format!("{source} l WHERE 1=1{filter}"),
+            &p[scope_params..],
+        )?
+    } else if tx.is_postgres() {
+        let filter = w.replace("l.created_at", "l.first_at");
+        aggregate(&tx, &format!("usage_samples l WHERE {filter}"), &p)?
     } else {
-        aggregate(&tx, &w, &p)?
+        aggregate(
+            &tx,
+            &format!("usage_samples WHERE id IN (SELECT l.id FROM usage_logs l WHERE {w})"),
+            &p,
+        )?
     };
     p.push(json!(limit));
     p.push(json!(offset));
     let columns = if admin { ",u.email,u.display_name" } else { "" };
-    let sql=format!("SELECT l.*,k.name key_name{columns},entry.id ledger_id,entry.amount ledger_amount FROM usage_logs l
+    // Drive lookups from this page. A reordered join scans the entire log a
+    // second time just to satisfy ORDER BY, even with LIMIT 1.
+    let sql=format!("WITH page AS MATERIALIZED (
+        SELECT l.id FROM usage_logs l WHERE {w} ORDER BY l.id DESC LIMIT ? OFFSET ?)
+        SELECT l.*,k.name key_name{columns},entry.id ledger_id,entry.amount ledger_amount FROM page p
+        CROSS JOIN usage_logs l
         LEFT JOIN users u ON l.user_id=u.id LEFT JOIN api_keys k ON l.api_key_id=k.id AND l.user_id=k.user_id
         LEFT JOIN credit_ledger entry ON entry.idem_key=json_extract({SNAP},'$.ledger_key') AND entry.user_id=l.user_id AND entry.reason='usage'
-        WHERE {w} ORDER BY l.id DESC LIMIT ? OFFSET ?");
-    let mut logs = rows(&tx, &sql, params_from_iter(p.iter().map(bind)))?;
+        WHERE p.id=l.id ORDER BY p.id DESC");
+    let mut logs = if !exporting && offset >= int(&totals["requests"]) {
+        Vec::new()
+    } else {
+        rows(&tx, &sql, params_from_iter(p.iter().map(bind)))?
+    };
     for row in &mut logs {
         let mut snap = decode(&row["pricing_snapshot"], Value::Null);
         if cfg!(feature = "indexed-usage")
@@ -327,20 +356,23 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     let mut data =
         json!({"total":totals["requests"],"limit":limit,"offset":offset,"totals":totals});
     if admin {
-        data["logs"] = json!(logs);
+        data["logs"] = Value::Array(logs);
     } else {
-        let mut summary=one(&tx,"SELECT count(*) requests,coalesce(sum(input_tokens),0) input_tokens,
-            coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(cost),0) cost FROM usage_logs WHERE user_id=? AND created_at>=?",params![uid,default])?;
+        let source = daily::window(uid, default, None);
+        let mut summary=one(&tx,&format!("SELECT coalesce(sum(requests),0) requests,coalesce(sum(input_tokens),0) input_tokens,
+            coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(cost),0) cost FROM {source} WHERE first_at>=0"),[])?;
         summary["by_model"] = json!(rows(
             &tx,
-            "SELECT model,count(*) reqs,coalesce(sum(input_tokens+output_tokens),0) tokens
-            FROM usage_logs WHERE user_id=? AND created_at>=? GROUP BY model ORDER BY reqs DESC",
-            params![uid, default]
+            &format!(
+                "SELECT model,sum(requests) reqs,coalesce(sum(raw_tokens),0) tokens
+            FROM {source} WHERE first_at>=0 GROUP BY model ORDER BY reqs DESC"
+            ),
+            []
         )?);
         data["since"] = json!(since);
         data["until"] = json!((until > 0).then_some(until));
         data["range"] = json!(span);
-        data["recent"] = json!(logs);
+        data["recent"] = Value::Array(logs);
         data["summary"] = summary;
     }
     tx.commit()?;
@@ -358,11 +390,11 @@ pub fn live(c: &Connection, uid: Option<i64>) -> Result<Value> {
         ),
         params_from_iter(p.iter().map(bind)),
     )?;
-    let (w, p) = scope(uid, today());
+    let source = daily::window(uid, today(), None);
     d["today_cost"] = one(
         c,
-        &format!("SELECT coalesce(sum(actual_cost),0) n FROM usage_logs l WHERE {w}"),
-        params_from_iter(p.iter().map(bind)),
+        &format!("SELECT coalesce(sum(actual_cost),0) n FROM {source}"),
+        [],
     )?["n"]
         .clone();
     d["as_of"] = json!(at);
@@ -383,12 +415,11 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         params![today(), week, month],
     )?;
     for (key, start) in [("today", today()), ("week", week), ("month", month)] {
-        let (w, p) = scope(None, start);
-        let totals = aggregate(&tx, &w, &p)?;
+        let totals = aggregate(&tx, &daily::window(None, start, None), &[])?;
         let mut ledger = json!({});
         for r in rows(
             &tx,
-            "SELECT reason,count(*) count,sum(amount) amount FROM credit_ledger WHERE created_at>=? GROUP BY reason",
+            "SELECT reason,count(*) count,sum(amount) amount FROM credit_ledger INDEXED BY ix_ledger_window WHERE created_at>=? GROUP BY reason",
             [start],
         )? {
             let k = text(&r["reason"]).to_string();
@@ -408,7 +439,7 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         windows[key] = json!({"usage":totals,"orders":orders,"ledger":ledger,"recharge":amt("recharge"),"redeem":amt("redeem"),
             "consumed":-amt("usage"),"plans":-amt("plan"),"giveaway":amt("checkin")+amt("signup")+amt("affiliate")+amt("admin").max(0.)});
     }
-    let total = aggregate(&tx, "1=1", &[])?;
+    let total = aggregate(&tx, "usage_totals", &[])?;
     let balances = one(
         &tx,
         "SELECT count(*) users,coalesce(sum(max(balance,0)),0) owed,coalesce(sum(min(balance,0)),0) overdrawn FROM users",
@@ -446,19 +477,24 @@ pub(crate) fn ranking(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Val
     let at = now();
     let since = if days == 0 { 0 } else { at - days * DAY };
     let offset = (page - 1) * size;
-    let sql=format!("WITH v AS (
+    let source = daily::window(None, since, Some(at + 1));
+    let sql=format!("WITH totals AS (
+        SELECT user_id,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
+        sum(reported) cache_rows,sum(cache) cache_tokens,sum(requests) requests FROM {source}
+        WHERE first_at>=0 GROUP BY user_id
+        ), v AS (
         SELECT u.id uid,coalesce(nullif(u.display_name,''),substr(u.email,1,instr(u.email,'@')-1)) nickname,
-        coalesce(sum(l.input_tokens),0) input_tokens,coalesce(sum(l.output_tokens),0) output_tokens,
-        count(json_extract({SNAP},'$.total_ctx')) cache_rows,coalesce(sum(max(json_extract({SNAP},'$.total_ctx')-l.input_tokens,0)),0) cache_tokens,
-        count(l.id) requests FROM users u LEFT JOIN usage_logs l ON l.user_id=u.id AND l.created_at BETWEEN ?1 AND ?2
-        WHERE u.status='active' GROUP BY u.id), scores AS (
+        coalesce(l.input_tokens,0) input_tokens,coalesce(l.output_tokens,0) output_tokens,
+        coalesce(l.cache_rows,0) cache_rows,coalesce(l.cache_tokens,0) cache_tokens,
+        coalesce(l.requests,0) requests FROM users u LEFT JOIN totals l ON l.user_id=u.id
+        WHERE u.status='active'), scores AS (
             SELECT *,input_tokens+output_tokens total_tokens FROM v
         ), by_rank AS (
             SELECT *,rank() OVER(ORDER BY {metric} DESC) rank,
             row_number() OVER(ORDER BY {metric} DESC,uid) position,
             count(*) OVER() n,sum(total_tokens) OVER() tokens FROM scores
-        ) SELECT * FROM by_rank WHERE position BETWEEN ?3 AND ?4 OR uid=?5 OR position=1 ORDER BY position");
-    let found = rows(c, &sql, params![since, at, offset + 1, offset + size, uid])?;
+        ) SELECT * FROM by_rank WHERE position BETWEEN ?1 AND ?2 OR uid=?3 OR position=1 ORDER BY position");
+    let found = rows(c, &sql, params![offset + 1, offset + size, uid])?;
     let (n, total) = found
         .first()
         .map(|r| (int(&r["n"]), int(&r["tokens"])))
@@ -515,9 +551,12 @@ pub(crate) fn metrics(c: &Connection, cx: &Call) -> Result<Value> {
         [now()],
     )?;
     if cx.query("light") != "true" {
-        let f=one(c,&format!("SELECT coalesce(sum(CASE WHEN created_at>=?1 AND json_extract({SNAP},'$.policy')='balance' THEN actual_cost END),0) wallet,
-            coalesce(sum(CASE WHEN created_at>=?1 AND json_extract({SNAP},'$.policy')='subscription' THEN actual_cost END),0) plans,
-            sum(json_extract({SNAP},'$.cache_read_tokens')) reads,sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)) inputs FROM usage_logs l"),[today()])?;
+        let f = one(
+            c,
+            "SELECT * FROM (SELECT coalesce(sum(wallet),0) wallet,coalesce(sum(plans),0) plans
+            FROM usage_daily WHERE day>=?1) CROSS JOIN (SELECT sum(rd) reads,sum(inputs) inputs FROM usage_totals)",
+            [today()],
+        )?;
         pace.as_object_mut()
             .unwrap()
             .extend(f.as_object().unwrap().clone());
@@ -568,9 +607,9 @@ pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         "day" => (at + 28800) / DAY * DAY - 28800,
         _ => return Err(Error::bad("时间范围无效")),
     };
-    let (mut w, mut p) = scope(uid, since);
-    w.push_str(" AND l.created_at<?");
-    p.push(json!(at));
+    let source = daily::window(uid, since, Some(at));
+    let mut w = String::from("1=1");
+    let mut p = Vec::new();
     let model = cx.query("model");
     if !model.is_empty() && !cx.models.is_empty() {
         return Err(Error::bad("请只用一种模型筛选方式"));
@@ -587,16 +626,15 @@ pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         p.push(json!(cx.models));
     }
     let day = if trend {
-        "date(created_at,'unixepoch','+8 hours')"
+        "date(day,'unixepoch','+8 hours')"
     } else {
         "NULL"
     };
-    let sql=format!("WITH samples AS (SELECT coalesce(nullif(model,''),'未记录模型') model,{day} date,input_tokens,output_tokens,actual_cost,cost,
-        max(json_extract({SNAP},'$.total_ctx')-input_tokens,0) cache,json_extract({SNAP},'$.cache_read_tokens') rd,
-        CASE WHEN json_extract({SNAP},'$.cache_usage_version')>0 OR json_extract({SNAP},'$.cache_write_tokens')<>0 THEN json_extract({SNAP},'$.cache_write_tokens') END wr FROM usage_logs l WHERE {w})
-        SELECT model,date,count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache) cache_tokens,count(cache) cache_rows,
-        sum(rd) cache_read_tokens,count(rd) cache_read_rows,sum(wr) cache_write_tokens,count(wr) cache_write_rows,sum(actual_cost) actual_cost,sum(cost) cost
-        FROM samples GROUP BY model,date ORDER BY coalesce(sum(cache),0) DESC,requests DESC,model");
+    let sql=format!("SELECT coalesce(nullif(l.model,''),'未记录模型') model,{day} date,sum(requests) requests,
+        sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache) cache_tokens,sum(cache_rows) cache_rows,
+        sum(rd) cache_read_tokens,sum(rd_rows) cache_read_rows,sum(wr) cache_write_tokens,sum(wr_rows) cache_write_rows,
+        sum(actual_cost) actual_cost,sum(cost) cost FROM {source} l WHERE {w}
+        GROUP BY coalesce(nullif(l.model,''),'未记录模型'),date ORDER BY coalesce(sum(cache),0) DESC,requests DESC,model");
     let items = rows(c, &sql, params_from_iter(p.iter().map(bind)))?;
     let mut response =
         json!({"summary":cache_summary(&items),"range":span,"since":since,"until":at,"as_of":at});

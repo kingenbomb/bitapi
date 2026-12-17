@@ -1,5 +1,6 @@
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 pub fn current(c: &Connection) -> Result<Value> {
     let mut value = portal::site(c)?;

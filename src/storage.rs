@@ -1,0 +1,270 @@
+//! One synchronous session per blocking job. SQL parameters are always bound by
+//! the driver. The separate, machine-local privacy store always uses SQLite.
+use crate::{Error, Result};
+use futures_util::TryStreamExt;
+use rusqlite::{
+    ToSql,
+    types::{FromSql, ToSqlOutput, Value, ValueRef},
+};
+use std::{ops::Deref, path::Path, time::Duration};
+pub(crate) mod dialect;
+pub(crate) mod import;
+mod postgres;
+pub(crate) mod schema;
+use postgres::Pg;
+
+pub trait Params {
+    fn values(self) -> Result<Vec<Value>>;
+}
+
+fn value(p: impl ToSql) -> Result<Value> {
+    match p.to_sql()? {
+        ToSqlOutput::Borrowed(v) => Ok(v.into()),
+        ToSqlOutput::Owned(v) => Ok(v),
+        _ => Err(Error::internal()),
+    }
+}
+
+impl Params for &[&dyn ToSql] {
+    fn values(self) -> Result<Vec<Value>> {
+        self.iter().map(value).collect()
+    }
+}
+impl Params for [(); 0] {
+    fn values(self) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+}
+macro_rules! arrays {
+    ($($n:literal),*) => {$(
+        impl<T:ToSql> Params for [T;$n] {
+            fn values(self) -> Result<Vec<Value>> { self.into_iter().map(value).collect() }
+        }
+    )*};
+}
+arrays!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+pub fn params_from_iter<T: ToSql>(items: impl IntoIterator<Item = T>) -> impl Params {
+    struct Values(Result<Vec<Value>>);
+    impl Params for Values {
+        fn values(self) -> Result<Vec<Value>> {
+            self.0
+        }
+    }
+    Values(items.into_iter().map(value).collect())
+}
+
+enum Driver {
+    Local(rusqlite::Connection),
+    Postgres(Box<Pg>),
+}
+pub struct Connection(Driver);
+
+impl Connection {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let c = rusqlite::Connection::open(path)?;
+        c.set_prepared_statement_cache_capacity(72);
+        Ok(Self(Driver::Local(c)))
+    }
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        Self::open(":memory:")
+    }
+    pub(crate) fn postgres(url: &str) -> Result<Self> {
+        Ok(Self(Driver::Postgres(Box::new(Pg::connect(url)?))))
+    }
+    pub fn is_postgres(&self) -> bool {
+        matches!(self.0, Driver::Postgres(_))
+    }
+    pub(crate) fn local(&self) -> Result<&rusqlite::Connection> {
+        match &self.0 {
+            Driver::Local(c) => Ok(c),
+            _ => Err(Error::bad("此操作仅支持 SQLite")),
+        }
+    }
+    pub fn busy_timeout(&self, d: Duration) -> Result<()> {
+        Ok(self.local()?.busy_timeout(d)?)
+    }
+    pub fn is_autocommit(&self) -> bool {
+        match &self.0 {
+            Driver::Local(c) => c.is_autocommit(),
+            Driver::Postgres(p) => !p.in_transaction.get() && !p.client.is_closed(),
+        }
+    }
+    pub fn total_changes(&self) -> u64 {
+        match &self.0 {
+            Driver::Local(c) => c.total_changes(),
+            Driver::Postgres(p) => p.changes.get(),
+        }
+    }
+    pub fn last_insert_rowid(&self) -> i64 {
+        match &self.0 {
+            Driver::Local(c) => c.last_insert_rowid(),
+            Driver::Postgres(p) => p.last_id.get(),
+        }
+    }
+    pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        match &self.0 {
+            Driver::Local(c) => Ok(c.execute_batch(sql)?),
+            Driver::Postgres(p) => p.batch(sql),
+        }
+    }
+    pub fn execute(&self, sql: &str, args: impl Params) -> Result<usize> {
+        self.prepare_cached(sql)?.execute(args)
+    }
+    pub fn prepare_cached(&self, sql: &str) -> Result<Statement<'_>> {
+        match &self.0 {
+            Driver::Local(c) => Ok(Statement::Local(c.prepare_cached(sql)?)),
+            Driver::Postgres(p) => Ok(Statement::Postgres(p, p.prepare(sql)?)),
+        }
+    }
+    pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
+        self.prepare_cached(sql)
+    }
+    pub fn query_row<T>(
+        &self,
+        sql: &str,
+        args: impl Params,
+        f: impl FnOnce(&Row) -> Result<T>,
+    ) -> Result<T> {
+        self.prepare_cached(sql)?.query_row(args, f)
+    }
+    pub fn query_optional<T>(
+        &self,
+        sql: &str,
+        args: impl Params,
+        f: impl FnOnce(&Row) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let mut statement = self.prepare_cached(sql)?;
+        let mut rows = statement.query(args)?;
+        rows.next_row()?.as_ref().map(f).transpose()
+    }
+    pub fn unchecked_transaction(&self) -> Result<Transaction<'_>> {
+        self.begin(false)
+    }
+    pub fn write_transaction(&self) -> Result<Transaction<'_>> {
+        self.begin(true)
+    }
+    pub(crate) fn wallet_transaction(&self, uid: i64) -> Result<Transaction<'_>> {
+        match &self.0 {
+            Driver::Postgres(p) if uid > 0 => {
+                p.begin_wallet(uid)?;
+                Ok(Transaction {
+                    connection: self,
+                    active: true,
+                })
+            }
+            _ => self.write_transaction(),
+        }
+    }
+    fn begin(&self, write: bool) -> Result<Transaction<'_>> {
+        match &self.0 {
+            Driver::Local(c) => c.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?,
+            Driver::Postgres(p) => p.begin(write)?,
+        }
+        Ok(Transaction {
+            connection: self,
+            active: true,
+        })
+    }
+}
+
+pub struct Transaction<'a> {
+    connection: &'a Connection,
+    active: bool,
+}
+impl Deref for Transaction<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.connection
+    }
+}
+impl Transaction<'_> {
+    fn finish(&mut self, commit: bool) -> Result<()> {
+        let sql = if commit { "COMMIT" } else { "ROLLBACK" };
+        match &self.connection.0 {
+            Driver::Local(c) => c.execute_batch(sql)?,
+            Driver::Postgres(p) => p.finish(commit)?,
+        }
+        self.active = false;
+        Ok(())
+    }
+    pub fn commit(mut self) -> Result<()> {
+        self.finish(true)
+    }
+    pub fn rollback(mut self) -> Result<()> {
+        self.finish(false)
+    }
+}
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.finish(false);
+        }
+    }
+}
+
+pub enum Statement<'a> {
+    Local(rusqlite::CachedStatement<'a>),
+    Postgres(&'a Pg, tokio_postgres::Statement),
+}
+impl Statement<'_> {
+    pub fn execute(&mut self, args: impl Params) -> Result<usize> {
+        let values = args.values()?;
+        match self {
+            Self::Local(s) => Ok(s.execute(rusqlite::params_from_iter(values))?),
+            Self::Postgres(p, s) => p.execute(s, &values),
+        }
+    }
+    pub fn query(&mut self, args: impl Params) -> Result<Rows<'_>> {
+        let values = args.values()?;
+        match self {
+            Self::Local(s) => Ok(Rows::Local(s.query(rusqlite::params_from_iter(values))?)),
+            Self::Postgres(p, s) => Ok(Rows::Postgres(Box::pin(p.stream(s, &values)?))),
+        }
+    }
+    pub fn query_row<T>(
+        &mut self,
+        args: impl Params,
+        f: impl FnOnce(&Row) -> Result<T>,
+    ) -> Result<T> {
+        let mut rows = self.query(args)?;
+        let r = rows.next_row()?.ok_or_else(Error::internal)?;
+        f(&r)
+    }
+}
+
+pub enum Rows<'a> {
+    Local(rusqlite::Rows<'a>),
+    Postgres(std::pin::Pin<Box<tokio_postgres::RowStream>>),
+}
+impl Rows<'_> {
+    pub fn next_row(&mut self) -> Result<Option<Row<'_>>> {
+        match self {
+            Self::Local(r) => Ok(r.next()?.map(Row::Local)),
+            Self::Postgres(r) => futures_executor::block_on(r.try_next())?
+                .map(postgres::row)
+                .transpose(),
+        }
+    }
+}
+pub enum Row<'a> {
+    Local(&'a rusqlite::Row<'a>),
+    Postgres(tokio_postgres::Row, Vec<Value>),
+}
+impl Row<'_> {
+    pub fn column_names(&self) -> Vec<&str> {
+        match self {
+            Self::Local(r) => r.as_ref().column_names(),
+            Self::Postgres(r, _) => r.columns().iter().map(|c| c.name()).collect(),
+        }
+    }
+    pub fn get_ref(&self, i: usize) -> Result<ValueRef<'_>> {
+        match self {
+            Self::Local(r) => Ok(r.get_ref(i)?),
+            Self::Postgres(_, values) => Ok(values.get(i).ok_or_else(Error::internal)?.into()),
+        }
+    }
+    pub fn get<T: FromSql>(&self, i: usize) -> Result<T> {
+        T::column_result(self.get_ref(i)?).map_err(|_| Error::internal())
+    }
+}

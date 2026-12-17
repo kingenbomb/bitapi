@@ -1,6 +1,7 @@
 use crate::market;
+use crate::storage::Connection;
 use crate::{App, Call, Error, Result, db::*, int, now, required, text};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::{
@@ -220,7 +221,8 @@ pub fn circuit_next(state: &Value, success: bool, at: i64) -> Value {
     }
 }
 /// Claim only after the account route has actually been selected. The caller
-/// holds the SQLite write transaction, so checking and persisting is atomic.
+/// holds a write transaction. Independent PostgreSQL wallet writers must also
+/// serialize probe claims on the shared channel configuration row.
 pub(crate) fn claim_probe(c: &Connection, name: &str) -> Result<(bool, Option<String>)> {
     if !circuit_enabled(c)? {
         return Ok((true, None));
@@ -231,6 +233,19 @@ pub(crate) fn claim_probe(c: &Connection, name: &str) -> Result<(bool, Option<St
         CircuitGate::Allow => Ok((true, None)),
         CircuitGate::Block => Ok((false, None)),
         CircuitGate::Probe => {
+            if c.is_postgres() {
+                let current = one(
+                    c,
+                    "SELECT value FROM settings WHERE key='channel_circuits' FOR UPDATE",
+                    [],
+                )?;
+                all = decode(&current["value"], json!({}));
+                match circuit_gate(&all[name], at) {
+                    CircuitGate::Allow => return Ok((true, None)),
+                    CircuitGate::Block => return Ok((false, None)),
+                    CircuitGate::Probe => {}
+                }
+            }
             let token = format!("{at}-{}", rand::random::<u128>());
             all[name]["probe_claimed_at"] = json!(at);
             all[name]["probe_token"] = json!(token);
@@ -634,8 +649,8 @@ fn import(c: &Connection, name: &str, key: &str) -> Result<usize> {
         return Err(Error::bad("请填写单个有效的上游 API Key"));
     }
     let id = key_identity(name, key);
-    Ok(c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?) ON CONFLICT(channel,identity) DO NOTHING",
-        params![name,id,json!({"api_key":key}).to_string(),now(),now()])?)
+    c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?) ON CONFLICT(channel,identity) DO NOTHING",
+        params![name,id,json!({"api_key":key}).to_string(),now(),now()])
 }
 pub fn key_identity(name: &str, key: &str) -> String {
     let name = crate::edition::current()

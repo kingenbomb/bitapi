@@ -1,5 +1,6 @@
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 pub fn project(uid: i64) -> Value {
     json!({"id":format!("personal-{uid}"),"name":"默认项目","workspace":"个人空间","owner_id":uid})

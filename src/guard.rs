@@ -2,12 +2,13 @@
 mod events;
 mod scan;
 mod worker;
+use crate::storage::Connection;
 use crate::{
     db::*,
     privacy::{self, identity, zero},
     *,
 };
-use rusqlite::{Connection, params};
+use rusqlite::params;
 pub use scan::probe;
 use serde::{Deserialize, Serialize};
 use url::Url;

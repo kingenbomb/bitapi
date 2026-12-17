@@ -1,0 +1,252 @@
+/* 侧栏、个人工作空间和后台共用同一套布局。 */
+.console-shell {
+  --ui-gutter:clamp(26px, 2.9vw, 56px);
+  --ui-bar:60px;
+  background:var(--console-canvas);
+}
+.console-main .console-content {
+  max-width:2120px;
+  padding:28px var(--ui-gutter) 48px;
+}
+.console-shell .console-topbar, .console-sidebar .brand {
+  min-height:var(--ui-bar,60px);
+  border-color:var(--console-line);
+  background:var(--console-surface);
+}
+.console-shell .console-topbar { padding:7px var(--ui-gutter); }
+.console-sidebar .brand { height:var(--ui-bar,60px); font-size:19px; letter-spacing:0; }
+.console-sidebar .brandmark { width:30px; height:30px; border-radius:8px; }
+.console-breadcrumb strong { color:var(--console-ink); }
+.console-search-trigger { background:var(--console-surface); }
+.console-sidebar:not(.is-collapsed) .console-navigation { padding-inline:10px 4px; }
+.console-sidebar:not(.is-collapsed) .n-menu .n-menu-item-group-title {
+  padding:23px 12px 8px!important;
+  font-size:12px; font-weight:400; line-height:20px; letter-spacing:0;
+}
+.console-sidebar:not(.is-collapsed) .n-menu .n-menu-item-group:first-child .n-menu-item-group-title { padding-top:16px!important; }
+.console-navigation .n-menu-item-content-header { font-weight:400; font-size:14px; }
+.console-navigation .n-menu-item-content--selected .n-menu-item-content-header { font-weight:650; }
+.console-navigation .n-menu-item-content__icon > svg { width:18px; height:18px; }
+.console-navigation .console-nav-marker .n-menu-item-content::after { display:none; }
+.console-sidebar-foot { padding:12px; }
+.console-workspace-switch { border:var(--ui-panel); margin:14px 14px 0; }
+.console-workspace-switch button { font-size:13px; }
+.console-endpoint-copy { font-weight:500; font-size:13px; }
+.console-endpoint-host small { font-size:12px; }
+.console-fold-anchor .console-fold { color:var(--console-muted); }
+.console-page-stack, .workspace-dash, .console-workspace-grid, .ops-stack {
+  --gap:var(--ui-space); --inset:var(--ui-inset); gap:var(--ui-space);
+}
+.console-shell .console-content :is(h1,header.console-hero .console-hero-title) {
+  margin:0; font-size:var(--console-heading); font-weight:700; line-height:1.35;
+  letter-spacing:-.025em; color:var(--console-ink);
+}
+.console-shell .console-content .team-actions h1 { margin-right:auto; }
+.console-content .studio-top { flex-wrap:wrap; }
+.console-content :is(.console-page-heading,header.console-hero) { margin-bottom:calc(var(--ui-space) + 5px); }
+.console-content :is(.console-page-heading p,header.console-hero .console-hero-note,.dash-heading p) {
+  font-size:13px; margin-top:7px; line-height:1.65; color:var(--console-muted);
+}
+.console-section-title,.console-content .n-card-header__main,.dash-head h2,.record-heading h2,
+.al-head h2,.ops-panel h3,.team-panel h2 { font-size:17px; font-weight:650; color:var(--console-ink); letter-spacing:0; }
+.console-section-note { font-size:13px; }
+.console-content :is(.console-panel,.console-table-card,.console-action-card,.dash-panel,.rank-sheet,
+  .admin-records,.admin-surface,.admin-config-nav,.art-panel,.ops-panel,.team-panel,.pool-table-surface,
+  .market-filters,.market-card,.plugin-card,.magpie-market,.sale-products > article,.console-hero:not(header),
+  .studio-compose,.record-panel,.n-card,.dashboard-tasks) {
+  border:var(--ui-panel); border-radius:var(--console-radius);
+  background:var(--console-surface); box-shadow:var(--console-shadow);
+}
+.console-content :is(.n-card .n-card,.ops-panel .ops-panel) { border-radius:12px; box-shadow:none; }
+.console-content :is(.console-panel:not(.n-card),.console-table-card:not(.n-card),.admin-list,
+  .console-panel-body,.console-panel-header) { padding:var(--ui-inset); }
+.console-content :is(.console-section-heading,.al-head,.pool-table-toolbar) {
+  gap:12px; flex-wrap:wrap;
+}
+.console-table-card > .console-section-heading,.admin-records .al-head {
+  padding-bottom:var(--ui-inset); border-bottom:var(--ui-panel); margin-bottom:var(--ui-inset);
+}
+.console-table-card > .console-section-heading { margin-inline:calc(-1 * var(--ui-inset)); padding-inline:var(--ui-inset); }
+.console-content .record-panel .n-data-table-wrapper { border-radius:0; }
+.record-panel .n-data-table__pagination { padding:0 var(--ui-inset) var(--ui-inset); }
+.record-panel .n-pagination { max-width:100%; flex-wrap:wrap; gap:8px 0; }
+.record-stacked .n-data-table-thead { display:none; }
+.record-fields { display:grid; gap:8px; margin:0; }
+.record-fields > div { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.record-fields dt { color:var(--console-muted); flex-shrink:0; }
+.record-fields dd { margin:0; overflow-wrap:anywhere; text-align:right; color:var(--console-ink); }
+.record-fields > div:first-child dd { font-weight:650; font-size:15px; }
+.record-fields > div:last-child { border-top:var(--ui-panel); padding-top:10px; margin-top:3px; }
+.record-fields .n-button.n-button--tiny-type { padding:0; width:34px; min-height:34px; }
+.console-content .al-head { margin-bottom:0; padding:var(--ui-inset); }
+.console-content .al-toolbar { padding:var(--ui-inset); }
+.console-content .n-card > .n-card-header { padding:var(--ui-inset); gap:10px; flex-wrap:wrap; }
+.console-content .n-card > .n-card__content { padding:var(--ui-inset); }
+.console-content .n-card > .n-card-header + .n-card__content { padding-top:4px; }
+.console-content .n-card--content-segmented > .n-card-header + .n-card__content { padding-top:var(--ui-inset); }
+.console-content :is(.console-toolbar,.record-search,.admin-filter-grid,.pool-filters) { gap:12px; }
+.console-content .console-toolbar > .n-input { min-width:0; }
+.console-content :is(.market-card,.console-action-card,.plugin-card):hover { border-color:color-mix(in srgb,var(--console-accent) 42%,var(--console-line)); }
+.console-content :is(.n-input,.n-base-selection,.n-button) { font-family:var(--console-font); }
+.console-content .n-button--primary-type:not(.n-button--disabled) { box-shadow:none; }
+.console-content .n-button--default-type:not(.n-button--disabled,.n-button--quaternary,.n-button--text) { color:var(--console-ink); }
+.console-content .n-tag:not(.n-tag--round) { border-radius:5px; font-weight:500; }
+.console-content .n-tag:not(.n-tag--checkable) .n-tag__border { border-color:transparent; }
+.console-content .console-text-link { font-size:13px; }
+.console-content :is(.admin-segments,.dash-segments) { border-radius:var(--ui-control-radius); }
+.console-content .n-data-table .n-data-table-th, .console-content :is(.al-table,.rank-list) th {
+  background:var(--console-soft); color:var(--console-ink); font-size:13px;
+  font-weight:600; line-height:1.6; padding-block:16px; border-color:var(--console-line);
+}
+.console-content .n-data-table .n-data-table-th:not(:last-child)::after {
+  content:""; position:absolute; top:25%; right:0; bottom:25%; width:1px;
+  background:var(--console-line); pointer-events:none;
+}
+.console-content .n-data-table .n-data-table-td,.console-content :is(.al-table,.rank-list) td {
+  color:var(--console-secondary); border-color:var(--console-rule); padding-block:15px; font-size:13px;
+}
+.console-content .n-data-table .n-data-table-wrapper { border-radius:10px; }
+.console-content .n-data-table :is(.n-data-table-th,.n-data-table-td):first-child { padding-left:14px; }
+.console-content .n-data-table .n-data-table-td strong { color:var(--console-ink); }
+.n-card.n-modal,.n-dialog,.n-drawer { color:var(--console-ink); font-family:var(--console-font); }
+.n-card.n-modal,.n-dialog { border-radius:var(--console-radius); border:var(--ui-panel); }
+.n-drawer .n-drawer-header { border-color:var(--console-line); }
+.n-drawer .n-drawer-header__main { font-weight:650; }
+.n-drawer .n-drawer-body-content-wrapper { overflow-wrap:anywhere; }
+
+/* 首行摘要只保留指标名称、数值与图标的位置约定，口径说明可聚焦。 */
+.console-content .overview-metrics {
+  min-width:0; padding:0; gap:var(--ui-space); overflow:visible;
+  border:0; border-radius:0; box-shadow:none; background:transparent;
+}
+.console-content .overview-metrics article {
+  min-width:0; padding:var(--ui-inset); background:var(--console-surface);
+  border:var(--ui-panel); border-radius:var(--console-radius); box-shadow:var(--console-shadow);
+}
+.overview-metrics article { display:flex; flex-direction:column; justify-content:center; }
+.overview-metrics header,.console-inline-stat-label {
+  font-size:13px; color:var(--console-secondary); line-height:20px; font-weight:400;
+}
+.overview-metrics article header { gap:5px; }
+.console-content .overview-metrics article header > svg {
+  order:1; margin-left:auto; width:19px; height:19px; color:var(--console-secondary);
+}
+.overview-metrics .info-tip { margin:-5px 0 -5px -4px; }
+.console-content .overview-value, .console-inline-stat-value {
+  font-size:clamp(21px,13cqi,28px); line-height:1.27; font-weight:700; color:var(--console-ink);
+  font-variant-numeric:tabular-nums; letter-spacing:0; margin:12px 0 3px;
+}
+.console-content .overview-value:is(a):hover { color:var(--console-accent); }
+.console-content .overview-metrics .is-danger .overview-value { color:var(--console-negative); }
+.overview-value .console-number { letter-spacing:-.015em; }
+.overview-value .console-number:has(.console-number-display > :nth-child(11)) { font-size:clamp(15px,10.5cqi,1em); }
+.overview-value .console-number:has(.console-number-display > :nth-child(14)) { font-size:clamp(13px,8cqi,1em); }
+.overview-value :is(.console-number-prefix,.console-number-unit) {
+  font:inherit; letter-spacing:inherit; opacity:1; margin:0;
+}
+.overview-value .console-number-digits { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+.overview-value .console-number-display { text-align:left; }
+.overview-caption { color:var(--console-muted); line-height:1.55; margin-top:3px; }
+.console-live-metrics { gap:8px; }
+.console-live-metric {
+  height:auto; min-height:29px; gap:7px; padding:4px 10px; background:var(--console-soft);
+  font-size:13px; border-radius:16px; line-height:18px; white-space:normal; overflow-wrap:anywhere;
+}
+.console-live-metric::before { background:var(--console-accent); }
+.console-live-metrics .console-live-metric.rpm::before { background:var(--console-positive); }
+.console-live-metrics .console-live-metric.tpm::before { background:var(--console-warning); }
+.record-panel { position:relative; min-width:0; container:records / inline-size; }
+.record-heading,.record-live,.record-summary,.record-pager,.query-actions {
+  display:flex; flex-wrap:wrap; align-items:center; gap:10px; justify-content:space-between;
+}
+.record-heading,.record-live,.record-filters,.record-summary,.record-pager { padding-inline:var(--ui-inset); }
+.record-heading,.record-live { border-bottom:var(--ui-panel); }
+.record-heading { min-height:72px; padding-block:16px; }
+.record-heading h2 { margin:0; line-height:1.5; }
+.column-picker.n-button { width:38px; padding:0; }
+.record-live { padding-block:14px; }
+.record-filters { padding-top:16px; }
+.record-summary { min-height:50px; padding-block:12px 16px; color:var(--console-secondary); font-size:13px; }
+.record-summary b { color:var(--console-accent); margin:0 5px; }
+.record-pager { padding-block:16px; border-top:var(--ui-panel); color:var(--console-muted); font-size:12px; }
+.query-actions { gap:8px; justify-content:flex-end; }
+.filter-field { min-width:0; display:flex; flex-direction:column; gap:7px; }
+.filter-field > span:first-child { font-size:13px; line-height:18px; color:var(--console-secondary); }
+.filter-field .n-date-picker { width:100%; }
+
+/* 个人登录、找回密码、初始化和社区回调共用身份页。 */
+.authwrap { background:var(--console-canvas); --auth-blue:#415bb8; }
+.authwrap .auth-scene { background:var(--console-surface); color:var(--console-ink); border-right:var(--ui-panel); }
+.authwrap .auth-scene::before,.authwrap .auth-scene::after { display:none; }
+.authwrap .authbrand,.authwrap .auth-caption { color:var(--console-ink); }
+html:not(.dark) .auth-sky { filter:brightness(.58) saturate(1.75); }
+.authwrap .auth-theme { background:var(--console-surface); border:var(--ui-panel); color:var(--console-secondary); }
+.auth-panel .authcard {
+  width:min(100%,466px); padding:clamp(24px,3vw,38px); box-sizing:border-box;
+  background:var(--console-surface); box-shadow:var(--console-shadow); border:var(--ui-panel); border-radius:var(--console-radius);
+}
+.authcard h1 { font-size:var(--console-heading); }
+.authcard .auth-submit { box-shadow:none; }
+.authcard .auth-submit.n-button--default-type {
+  --n-color:var(--console-surface)!important; --n-color-hover:var(--console-soft)!important;
+  --n-color-focus:var(--console-soft)!important; --n-color-pressed:var(--console-soft)!important;
+  --n-text-color:var(--console-ink)!important; --n-text-color-hover:var(--console-accent)!important;
+  --n-text-color-focus:var(--console-accent)!important; --n-text-color-pressed:var(--console-accent)!important;
+  --n-border:var(--ui-panel)!important;
+}
+@media (max-width:1100px) {
+  .console-shell { --ui-gutter:22px; }
+  .console-search-trigger span { margin-right:4px; }
+  .console-content .overview-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:860px) {
+  .console-shell { --ui-gutter:16px; --ui-bar:56px; }
+  .console-main .console-content { padding-top:20px; }
+  .console-shell .console-topbar { padding:5px 12px; }
+  .console-content :is(.console-page-heading,header.console-hero) { margin-bottom:16px; }
+  .console-content .n-card > .n-card-header { padding:var(--ui-inset); }
+  .record-heading { min-height:57px; padding-block:13px; }
+  .record-live .record-refresh { position:absolute; right:var(--ui-inset); top:9px; min-height:38px; }
+  .record-pager { justify-content:center; }
+  .authwrap .auth-scene { border:0; border-bottom:var(--ui-panel); height:82px; }
+  .authwrap .auth-panel { padding:24px var(--ui-inset); }
+}
+/* 区间弹层挂在 body 下，窄屏上日历上下排列，保留起止时间和确认按钮。 */
+@media (max-width:660px) {
+  .v-binder-follower-content:has(> .n-date-panel:is(.n-date-panel--datetimerange,.n-date-panel--daterange)) {
+    position:fixed; top:50%; left:50%; transform:translate(-50%,-50%)!important;
+  }
+  .v-binder-follower-content .n-date-panel:is(.n-date-panel--datetimerange,.n-date-panel--daterange) {
+    grid-template:"header" auto "left-calendar" auto "right-calendar" auto "footer" auto "action" auto / minmax(0,1fr);
+    width:min(346px,100vw - 24px); max-height:calc(100dvh - 32px); overflow:auto;
+    overscroll-behavior:contain; border:var(--ui-panel); border-radius:12px;
+  }
+  .n-date-panel .n-date-panel__vertical-divider { display:none; }
+  .n-date-panel .n-date-panel-calendar { justify-content:center; }
+  .n-date-panel .n-date-panel-calendar--end { border-top:var(--ui-panel); }
+  .n-date-panel:is(.n-date-panel--datetimerange,.n-date-panel--daterange) .n-date-panel-header {
+    display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px;
+  }
+  .n-date-panel:is(.n-date-panel--datetimerange,.n-date-panel--daterange) .n-date-panel-header > * {
+    margin:0; min-width:0; width:100%;
+  }
+  .n-date-panel .n-date-panel-actions {
+    position:sticky; bottom:0; z-index:1; background:var(--console-surface);
+  }
+  .n-date-panel .n-date-panel-actions .n-button { min-height:36px; padding-inline:16px; }
+}
+@media (max-width:600px) {
+  .console-shell { --ui-gutter:12px; }
+  .console-shell .console-topbar { padding-inline:8px; }
+  .console-content .overview-metrics header { font-size:12px; }
+  .console-content .overview-metrics article { padding:14px; }
+  .console-content .overview-metrics article header > svg { width:16px; height:16px; }
+  .console-content .overview-value { font-size:clamp(17px,14cqi,22px); }
+  .console-content .overview-value small { font-size:11px; }
+  .console-content .overview-metrics .overview-caption { font-size:11.5px; }
+  .record-pager .n-pagination { justify-content:center; }
+  .auth-panel .authcard { padding:24px 20px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .console-shell *, .authwrap * { transition:none!important; animation:none!important; }
+}

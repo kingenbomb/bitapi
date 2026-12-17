@@ -92,10 +92,8 @@
   ];
   const pagesByKey = new Map(NAV.map(n => [n.key, n]));
   // 这里只定义顶栏顺序，标题和访问条件都从当前工作区的可见页面继承。
-  const personalTop = ["dashboard", "plaza", "subscriptions", "playground", "media", "leaderboard"];
-  const adminTop = ["models", "channels", "pool", "logs"].map(tab => "admin?tab=" + tab);
-  const compactTop = { plaza:"模型", subscriptions:"订阅套餐", playground:"体验", media:"生图",
-    "admin?tab=models":"模型", "admin?tab=channels":"渠道", "admin?tab=pool":"号池" };
+  P.UI.groupNavigation(NAV);
+  const personalTop = [], adminTop = [], compactTop = {};
   const destinations = new Map(NAV.filter(n => n.fields).map(n => [n.key, n.fields]));
   destinations.set("ops", ["tab", "model", "channel", "user_id", "request_id"]);
   destinations.set("admin", ["tab", "section", "user_id", "uid"]);
@@ -1598,7 +1596,7 @@ ${Ext.callbackView || ''}
     </header>
     <main class="console-content" :data-page="isAdmin ? adminTab : path">
       <div v-if="!isAdmin && !['dashboard','playground','plaza','leaderboard','media','orgs'].includes(path)" class="console-page-heading">
-        <h1><PageTitle :text="meta.title" :key="path + (pageProps.tab || '')"/></h1><p>{{ meta.sub }}</p>
+        <h1><PageTitle :text="meta.title" :key="path + (pageProps.tab || '')"/></h1>
       </div>
     <n-spin v-if="loadingSite || ((isOps || path === 'admin' || path === 'share') && !me && authed && checkingIdentity)"/>
     <n-result v-else-if="denied" status="403" title="没有权限"
@@ -1619,7 +1617,7 @@ ${Ext.callbackView || ''}
 
   const app = createApp(location.pathname === "/setup" ? SetupWizard : App);
   app.config.globalProperties.$site = window.BitSite;
-  app.use(naive).component("MetricValue", P.MetricValue)
+  app.use(naive).use(P.UI).component("MetricValue", P.MetricValue)
     // 收银台由钱包、订单通过 ref 调用。Vue 异步组件会将 ref 交给实际收银台。
     .component("Checkout", Vue.defineAsyncComponent(() => loadModule("pages").then(() => window.BitCommerce.Checkout)))
     .component("ReferralPanel", commerce("ReferralPanel"))

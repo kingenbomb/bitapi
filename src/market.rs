@@ -1,7 +1,8 @@
 //! Admin-only extension marketplace. Search and preview never execute package code.
+use crate::storage::Connection;
 use crate::{db::*, *};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256, Sha512};
 use std::path::{Component, Path};
 use tokio::sync::Mutex as AsyncMutex;

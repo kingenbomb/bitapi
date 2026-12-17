@@ -1,6 +1,7 @@
 //! Platform positions are independent of a customer's team membership.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 const PROFILES: &[(&str, &[&str])] = &[
@@ -45,6 +46,9 @@ pub fn access(c: &Connection, uid: i64) -> Result<Value> {
         "SELECT profiles,denied,revision FROM staff_access WHERE user_id=?",
         [uid],
     )?;
+    Ok(access_fields(&row))
+}
+fn access_fields(row: &Value) -> Value {
     let profiles = decode(&row["profiles"], json!([]));
     let denied = decode(&row["denied"], json!([]));
     let mut available = BTreeSet::new();
@@ -58,9 +62,7 @@ pub fn access(c: &Connection, uid: i64) -> Result<Value> {
             );
         }
     }
-    Ok(
-        json!({"profiles":profiles,"denied":denied,"capabilities":available,"revision":int(&row["revision"])}),
-    )
+    json!({"profiles":profiles,"denied":denied,"capabilities":available,"revision":int(&row["revision"])})
 }
 pub fn permissions(c: &Connection, user: &Value) -> Result<Value> {
     if user["role"] == "admin" {
@@ -131,85 +133,120 @@ fn assign(c: &Connection, uid: i64, actor: i64, b: &Value) -> Result<Value> {
     )?;
     Ok(json!({"ok":true}))
 }
+fn reviewer(c: &Connection, actor: i64) -> Result<Value> {
+    one(
+        c,
+        "SELECT role,status,coalesce(a.revision,0) revision FROM users u
+        LEFT JOIN staff_access a ON a.user_id=u.id WHERE u.id=?",
+        [actor],
+    )
+}
 fn version(c: &Connection, uid: i64, actor: i64) -> Result<String> {
     let user = one(
         c,
-        "SELECT id,status,role,group_id FROM users WHERE id=?",
+        "SELECT u.id,status,role,group_id,coalesce(a.revision,0) revision,
+            (SELECT max(id) FROM staff_requests WHERE target_id=u.id AND state='approved') prior
+            FROM users u LEFT JOIN staff_access a ON a.user_id=u.id WHERE u.id=?",
         [uid],
     )?;
     if user.is_null() {
         return Err(Error::missing());
     }
-    let source = one(c, "SELECT role,status FROM users WHERE id=?", [actor])?;
     let ids = rows(
         c,
-        "SELECT id,status,expires_at FROM api_keys WHERE user_id=? ORDER BY id",
+        "SELECT id,status,expires_at FROM api_keys WHERE user_id=? ORDER BY id DESC",
         [uid],
     )?;
-    let ids: Vec<_> = ids
+    Ok(version_of(&user, &reviewer(c, actor)?, &ids))
+}
+fn version_of(user: &Value, source: &Value, keys: &[Value]) -> String {
+    let ids: Vec<_> = keys
         .iter()
+        .rev()
         .map(|r| json!([r["id"], r["status"], r["expires_at"]]))
         .collect();
-    let prior = one(
-        c,
-        "SELECT max(id) prior FROM staff_requests WHERE target_id=? AND state='approved'",
-        [uid],
-    )?;
     // Legacy hashes use json.dumps with a space after every comma. These arrays
     // contain only numeric identifiers and fixed ASCII status or role names.
     let data = json!([
-        [uid, user["status"], user["role"], user["group_id"]],
+        [user["id"], user["status"], user["role"], user["group_id"]],
         [source["role"], source["status"]],
         ids,
-        prior["prior"],
-        access(c, actor)?["revision"],
-        access(c, uid)?["revision"]
+        user["prior"],
+        source["revision"],
+        user["revision"]
     ]);
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(data.to_string().replace(',', ", "))
-    ))
+    format!("{:x}", Sha256::digest(data.to_string().replace(',', ", ")))
 }
 fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value> {
     let q = cx.query("q").trim();
     let team = staff && matches!(cx.query("team_only"), "true" | "1");
-    let filter=" FROM users u WHERE (?1='' OR instr(lower(email),lower(?1)) OR instr(lower(display_name),lower(?1))
+    let filter=" FROM users u WHERE (?1='' OR instr(lower(email),lower(?1))>0 OR instr(lower(display_name),lower(?1))>0
         OR aff_code=upper(?1) OR cast(id AS TEXT)=ltrim(?1,'#') OR id IN (SELECT owner FROM referral_codes WHERE active=1 AND code=upper(?1)))
         AND (?2=0 OR role='admin' OR EXISTS(SELECT 1 FROM staff_access a WHERE a.user_id=u.id AND json_array_length(a.profiles)>0))";
     let tx = c.unchecked_transaction()?;
-    let total = scalar(&tx, &format!("SELECT count(*){filter}"), params![q, team])?;
+    let total = if q.is_empty() && !team {
+        scalar(&tx, "SELECT count(*) FROM users", [])?
+    } else {
+        scalar(&tx, &format!("SELECT count(*){filter}"), params![q, team])?
+    };
+    let fields = if staff {
+        "a.denied"
+    } else {
+        "s.group_id signup_group,s.limits signup_limits,g.id effective_id,g.concurrency_limit,
+         (SELECT max(id) FROM staff_requests WHERE target_id=p.id AND state='approved') prior"
+    };
+    let joins = if staff {
+        ""
+    } else {
+        "LEFT JOIN signup_defaults s ON s.user_id=p.id LEFT JOIN groups g ON g.id=p.effective_group"
+    };
     let list = rows(
         &tx,
         &format!(
-            "SELECT id,email,status,role,group_id,plan_group_id,plan_expires_at{filter} ORDER BY id DESC LIMIT 30 OFFSET ?3"
+            "WITH page AS (SELECT u.id,email,status,role,group_id,CASE WHEN plan_group_id IS NOT NULL
+             AND (coalesce(plan_expires_at,0)=0 OR plan_expires_at>?4) THEN plan_group_id ELSE group_id END effective_group
+             {filter} ORDER BY u.id DESC LIMIT 30 OFFSET ?3)
+             SELECT p.*,a.profiles,coalesce(a.revision,0) revision,{fields}
+             FROM page p LEFT JOIN staff_access a ON a.user_id=p.id {joins} ORDER BY p.id DESC"
         ),
-        params![q, team, cx.page().1],
+        params![q, team, cx.page().1,now()],
     )?;
+    let mut by_owner = HashMap::<i64, Vec<Value>>::new();
+    let source = if staff {
+        Value::Null
+    } else {
+        let ids: Vec<_> = list.iter().map(|u| int(&u["id"])).collect();
+        for mut key in rows(&tx,"SELECT user_id,id,status,expires_at,created_at,quota>0 has_quota,
+                allowed_models IS NOT NULL AND allowed_models!='[]' restrict_models,allowed_ips IS NOT NULL AND allowed_ips!='[]' restrict_ips
+                FROM api_keys WHERE user_id IN (SELECT value FROM json_each(?)) ORDER BY user_id,id DESC",
+                [json!(ids).to_string()])? {
+            let owner = int(&key["user_id"]);
+            key.as_object_mut().unwrap().remove("user_id");
+            by_owner.entry(owner).or_default().push(key);
+        }
+        reviewer(&tx, actor)?
+    };
     let mut items = vec![];
     for u in list {
         let uid = int(&u["id"]);
-        let mut a = access(&tx, uid)?;
         if staff {
+            let mut a = access_fields(&u);
             for k in ["id", "email", "status", "role"] {
                 a[k] = u[k].clone();
             }
             items.push(a);
         } else {
-            let keys=rows(&tx,"SELECT id,status,expires_at,created_at,quota>0 has_quota,
-                allowed_models IS NOT NULL AND allowed_models!='[]' restrict_models,allowed_ips IS NOT NULL AND allowed_ips!='[]' restrict_ips
-                FROM api_keys WHERE user_id=? ORDER BY id DESC",[uid])?;
-            let signup = one(
-                &tx,
-                "SELECT group_id,limits FROM signup_defaults WHERE user_id=?",
-                [uid],
-            )?;
+            let keys = by_owner.remove(&uid).unwrap_or_default();
+            let version = version_of(&u, &source, &keys);
             let mail = text(&u["email"]);
             let (local, domain) = mail.split_once('@').unwrap_or(("", ""));
-            let group = group(&tx, &u)?;
+            if u["effective_id"].is_null() {
+                return Err(Error::forbidden("用户分组不存在"));
+            }
             items.push(json!({"id":uid,"email":format!("{}***@{}",local.chars().take(2).collect::<String>(),domain),
-                "concurrency":group["concurrency_limit"],"group_id":group["id"],"status":u["status"],"keys":keys,
-                "signup_group":signup["group_id"],"signup_limits":decode(&signup["limits"],Value::Null),
-                "eligible":u["role"]=="user"&&a["profiles"]==json!([])&&uid!=actor,"version":version(&tx,uid,actor)?}));
+                "concurrency":u["concurrency_limit"],"group_id":u["effective_id"],"status":u["status"],"keys":keys,
+                "signup_group":u["signup_group"],"signup_limits":decode(&u["signup_limits"],Value::Null),
+                "eligible":u["role"]=="user"&&decode(&u["profiles"],json!([]))==json!([])&&uid!=actor,"version":version}));
         }
     }
     tx.commit()?;
@@ -362,16 +399,27 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
         ("POST", ["requests"]) => write(c, |tx| submit(tx, u, b)),
         ("GET", ["requests"]) => {
             require(c, u, &["requests"])?;
-            let total = scalar(
-                c,
-                "SELECT count(*) FROM staff_requests WHERE ?1 OR actor_id=?2",
-                params![admin, uid],
-            )?;
+            let tx = c.unchecked_transaction()?;
+            let filter = if admin { "" } else { " WHERE actor_id=?2" };
+            let total = if admin {
+                scalar(&tx, "SELECT count(*) FROM staff_requests", [])?
+            } else {
+                scalar(
+                    &tx,
+                    "SELECT count(*) FROM staff_requests WHERE actor_id=?",
+                    [uid],
+                )?
+            };
             let items = rows(
-                c,
-                "SELECT * FROM staff_requests WHERE ?1 OR actor_id=?2 ORDER BY state='pending' DESC,id DESC LIMIT 30 OFFSET ?3",
-                params![admin, uid, cx.page().1],
+                &tx,
+                &format!(
+                    "SELECT * FROM staff_requests{filter} ORDER BY state='pending' DESC,id DESC LIMIT 30 OFFSET ?1"
+                ),
+                crate::storage::params_from_iter(
+                    std::iter::once(cx.page().1).chain((!admin).then_some(uid)),
+                ),
             )?;
+            tx.commit()?;
             Ok(json!({"items":items,"total":total,"review":admin,"me":uid}))
         }
         ("POST", ["requests", id, "decision"]) if admin => {

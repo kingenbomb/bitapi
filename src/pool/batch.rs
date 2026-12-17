@@ -77,7 +77,11 @@ pub(super) fn targets(
     if !(0..=i32::MAX as i64).contains(&offset) {
         return Err(Error::bad("分页参数无效"));
     }
-    let (offset, limit) = if paginated { (offset, 500) } else { (0, -1) };
+    let (offset, limit) = if paginated {
+        (offset, 500)
+    } else {
+        (0, i64::MAX)
+    };
     let (total, extent, items) = if !input["ids"].is_null() {
         let selected = ids(&input["ids"], 100000)?;
         let list = json!(selected).to_string();

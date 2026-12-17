@@ -105,10 +105,111 @@ async fn value(r: reqwest::Response) -> Value {
     assert!(status.is_success(), "{status}: {v}");
     v
 }
+// Destructive fixtures are confined to randomly named databases in a
+// disposable local PostgreSQL container. The server disappears with its tmpfs.
+async fn test_database(url: &str) -> url::Url {
+    let mut target = url::Url::parse(url).unwrap();
+    assert!(target.query().is_none() && target.fragment().is_none());
+    let config: tokio_postgres::Config = url.parse().unwrap();
+    assert!(matches!(config.get_hosts(),[tokio_postgres::config::Host::Tcp(h)] if h=="127.0.0.1"));
+    assert!(config.get_hostaddrs().is_empty());
+    assert_eq!(config.get_dbname(), Some("postgres"));
+    let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let name = format!("test_{:032x}", rand::random::<u128>());
+    client
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    target.set_path(&name);
+    target
+}
+
+#[tokio::test]
+#[ignore = "requires BITAPI_PG_TEST_URL on a disposable PostgreSQL 16+ server"]
+async fn offline_postgres_import_is_atomic_and_keeps_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = test_database(&std::env::var("BITAPI_PG_TEST_URL").unwrap()).await;
+    let path = config(dir.path()).path;
+    let source = App::open(config(dir.path())).unwrap();
+    source.db.run(|c|db::write(c,|tx|{
+        tx.execute("INSERT INTO case_files VALUES(77,'name','digest',3,X'FF000A')",[])?;
+        tx.execute("INSERT INTO usage_logs(user_id,model,input_tokens,output_tokens,actual_cost,created_at,pricing_snapshot)
+            VALUES(1,'x',5,7,0.0125,100,'legacy'),(1,'x',6,4,NULL,101,NULL)",[])?;
+        tx.execute("UPDATE sqlite_sequence SET seq=90 WHERE name='usage_logs'",[])?;
+        tx.execute("UPDATE users SET display_name='invalid'||char(0)||'text'",[])?;
+        Ok(())
+    })).await.unwrap();
+    let import = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_bit-api"));
+        cmd.env_clear().current_dir(dir.path());
+        for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("BITAPI_POSTGRES_URL", target.as_str())
+            .arg("--import-sqlite")
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let failed = import();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("NUL"));
+    source
+        .db
+        .run(|c| {
+            c.execute("UPDATE users SET display_name='中文'||char(9)||'ok'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(source);
+    let copied = import();
+    assert!(
+        copied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    let refused = import();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("拒绝覆盖"));
+    let app = App::open_postgres(config(dir.path()), target.as_str()).unwrap();
+    app.db.run(|c|{
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,2);
+        assert_eq!(db::scalar(c,"SELECT count(*) FROM usage_logs WHERE actual_cost IS NULL",[])?,1);
+        assert_eq!(db::one(c,"SELECT actual_cost FROM usage_logs WHERE id=1",[])?["actual_cost"],0.0125);
+        assert_eq!(c.query_row("SELECT content FROM case_files",[],|r|r.get::<Vec<u8>>(0))?,[255,0,10]);
+        c.execute("INSERT INTO usage_logs(user_id,model,input_tokens,output_tokens,created_at) VALUES(1,'x',1,1,110)",[])?;
+        assert_eq!(c.last_insert_rowid(),91);
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,3);
+        c.execute("UPDATE usage_logs SET model='changed' WHERE id=1",[])?;
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_daily WHERE model='changed'",[])?,1);
+        c.execute("DELETE FROM usage_logs WHERE id=91",[])?;
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,2);
+        Ok(())
+    }).await.unwrap();
+    let old =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        old.query_row("SELECT count(*) FROM usage_logs WHERE model='x'", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
 impl TestSite {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let app = App::open(config(dir.path())).unwrap();
+        let cfg = config(dir.path());
+        let app = if let Ok(url) = std::env::var("BITAPI_PG_TEST_URL") {
+            App::open_postgres(cfg, test_database(&url).await.as_str()).unwrap()
+        } else {
+            App::open(cfg).unwrap()
+        };
         let mock = Mock::default();
         let m = mock.clone();
         let upstream = spawn(
@@ -395,6 +496,15 @@ async fn login_channel_accounting_and_streams() {
             .is_none()
     );
     assert_eq!(s.get("admin/usage?end_reason=failed").await["total"], 2);
+    for (filter, total) in [
+        ("stream=true", 2),
+        ("request_id=a&stream=false&max_ms=60000&min_tokens=1", 1),
+        ("request_id=a&stream=true", 0),
+    ] {
+        let page = s.get(&format!("admin/usage?{filter}")).await;
+        assert_eq!(page["total"], total);
+        assert_eq!(page["logs"].as_array().unwrap().len(), total);
+    }
     close(&s.get("keys").await["keys"][0]["used_quota"], 0.60);
     let dash = s.get("admin/stats").await;
     close(&dash["windows"]["today"]["consumed"], 0.60);
@@ -451,7 +561,10 @@ async fn reservations_exclude_concurrent_spend_and_freeze_the_quote() {
 async fn failed_settlement_cannot_partially_debit() {
     let s = TestSite::new().await;
     s.app.db.run(|c|{
-        c.execute_batch("CREATE TRIGGER abort_log BEFORE INSERT ON usage_logs BEGIN SELECT RAISE(ABORT,'simulated'); END;")?;Ok(())
+        if c.is_postgres(){
+            c.execute_batch("CREATE FUNCTION fail_usage() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'simulated'; END $$;
+                CREATE TRIGGER abort_log BEFORE INSERT ON usage_logs FOR EACH ROW EXECUTE FUNCTION fail_usage()")?;
+        }else{c.execute_batch("CREATE TRIGGER abort_log BEFORE INSERT ON usage_logs BEGIN SELECT RAISE(ABORT,'simulated'); END;")?;}Ok(())
     }).await.unwrap();
     let response = s
         .call("rollback", "stream", true, 50)
@@ -483,7 +596,11 @@ async fn failed_settlement_cannot_partially_debit() {
     s.app
         .db
         .run(|c| {
-            c.execute_batch("DROP TRIGGER abort_log")?;
+            c.execute_batch(if c.is_postgres() {
+                "DROP TRIGGER abort_log ON usage_logs"
+            } else {
+                "DROP TRIGGER abort_log"
+            })?;
             Ok(())
         })
         .await
@@ -1275,6 +1392,20 @@ async fn email_invitation_recovery_and_backup_roundtrip() {
             .contains("only-a-test-secret")
     );
     assert_eq!(s.get("admin/site/mail").await["total"], 3);
+    if s.app.db.run(|c| Ok(c.is_postgres())).await.unwrap() {
+        let r = s
+            .client
+            .post(format!("{}/api/admin/backup", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(r.text().await.unwrap().contains("pg_dump"));
+        assert!(!s._dir.path().join("backups").exists());
+        return;
+    }
     let backup = s.post("admin/backup", json!({})).await;
     let p = s
         ._dir
@@ -1284,7 +1415,8 @@ async fn email_invitation_recovery_and_backup_roundtrip() {
     let db = rusqlite::Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .unwrap();
     assert_eq!(
-        db::scalar(&db, "SELECT count(*) FROM users", []).unwrap(),
+        db.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
         2
     );
     drop(db);
@@ -2444,7 +2576,7 @@ async fn channel_stream_retry_keeps_choices_separate_and_limits_health_reports()
         ([("content-type","text/event-stream")],format!("data: {part}\n\ndata: {usage}\n\n{done}")).into_response()
     }))).await;
     s.app.db.run(move |c| {
-        c.execute("UPDATE channels SET base_url=?,models=json_array('paused','local') WHERE name='demo'",[format!("{address}/v1")])?;
+        c.execute("UPDATE channels SET base_url=?,models='[\"paused\",\"local\"]' WHERE name='demo'",[format!("{address}/v1")])?;
         c.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at) VALUES('model','paused',1,'{}',?,?)",rusqlite::params![json!({"published":false}).to_string(),bit_api::now()])?;
         Ok(())
     }).await.unwrap();
@@ -2643,9 +2775,9 @@ async fn shared_endpoint_probes_keep_public_address_and_endpoint_checks() {
     s.app
         .db
         .run(|c| {
-            c.execute("UPDATE channels SET shared_key=1,models=json_array('other','local') WHERE name='demo'", [])?;
+            c.execute("UPDATE channels SET shared_key=1,models='[\"other\",\"local\"]' WHERE name='demo'", [])?;
             c.execute(
-                "UPDATE accounts SET meta=json_object('shared_by',9,'shared_key',1,'probe_model','local') WHERE id=1",
+                "UPDATE accounts SET meta='{\"shared_by\":9,\"shared_key\":1,\"probe_model\":\"local\"}' WHERE id=1",
                 [],
             )?;
             Ok(())
@@ -2657,7 +2789,7 @@ async fn shared_endpoint_probes_keep_public_address_and_endpoint_checks() {
         json!(["local"])
     );
     s.app.db.run(|c|{
-        c.execute("UPDATE accounts SET meta=json_set(meta,'$.verified_models',json_array('upstream')) WHERE id=1", [])?;
+        c.execute("UPDATE accounts SET meta=json_patch(meta,'{\"verified_models\":[\"upstream\"]}') WHERE id=1", [])?;
         Ok(())
     }).await.unwrap();
     assert_eq!(
@@ -3206,7 +3338,7 @@ async fn native_authorization_single_use_and_streaming() {
     assert!(!history.to_string().contains("mock-voucher"));
     // A prior full window is stale. A fresh usage read must cancel the auto action.
     s.app.db.run(move|c|{
-        c.execute("UPDATE accounts SET meta=json_set(meta,'$.gpt_settings.auto_reset',json('true'),'$.pool_upstream_usage.five_hour.utilization',100,'$.pool_upstream_usage.five_hour.reset_at',?) WHERE id=?",[bit_api::now()+3600,aid])?;
+        c.execute("UPDATE accounts SET meta=json_patch(meta,?) WHERE id=?",rusqlite::params![json!({"gpt_settings":{"auto_reset":true},"pool_upstream_usage":{"five_hour":{"utilization":100,"reset_at":bit_api::now()+3600}}}).to_string(),aid])?;
         Ok(())
     }).await.unwrap();
     s.app.maintain_accounts().await.unwrap();
@@ -3573,7 +3705,8 @@ async fn local_inspection_is_metadata_only_and_purge_has_separate_scope() {
 #[tokio::test]
 async fn media_links_check_registry_and_expire() {
     let s = TestSite::new().await;
-    let vault = rusqlite::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    let vault =
+        bit_api::storage::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
     let name = "g7_abcdefghijklmnopqrstuvwxyz1.png";
     let folder = s._dir.path().join("media");
     std::fs::create_dir_all(&folder).unwrap();
@@ -4355,7 +4488,8 @@ async fn privacy_export_owner_encryption_and_cleanup_scope() {
             && !contents.contains("private input text")
             && !contents.contains("password_hash")
     );
-    let vault = rusqlite::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    let vault =
+        bit_api::storage::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
     assert_eq!(
         db::scalar(
             &vault,
@@ -4457,7 +4591,8 @@ async fn guard_respects_retention_and_blocks_before_debit() {
     let state = s.get(endpoint).await;
     assert_eq!(state["runtime"]["queue"]["queued"], 1);
     assert_eq!(state["runtime"]["metrics"]["dropped"], 1);
-    let vault = rusqlite::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
+    let vault =
+        bit_api::storage::Connection::open(s._dir.path().join("temp.db.privacy.sqlite3")).unwrap();
     assert_eq!(
         db::scalar(
             &vault,

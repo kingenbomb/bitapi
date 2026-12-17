@@ -1,6 +1,7 @@
 //! Account statements never expose a raw quote, payment URL, API key or metering payload.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 fn summary(c: &Connection, uid: i64) -> Result<Value> {
     let mut s = wallet::funds(c, uid)?;
@@ -30,7 +31,7 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
         ("credit_ledger", "created_at", "amount", "net"),
     ] {
         let sql = format!(
-            "SELECT ({stamp}-?1)/86400 day,sum({field}) total FROM {tbl} WHERE user_id=?2 AND {stamp}>=?1 AND {stamp}<?3 GROUP BY 1"
+            "SELECT ({stamp}-?1)/86400 AS day,sum({field}) total FROM {tbl} WHERE user_id=?2 AND {stamp}>=?1 AND {stamp}<?3 GROUP BY 1"
         );
         for r in rows(c, &sql, params![start, uid, start + 7 * 86400])? {
             trend[int(&r["day"]) as usize][key] = r["total"].clone();
@@ -58,12 +59,20 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
     let offset = cx.n("offset", 0).max(0);
     wallet::expire(c, Some(uid))?;
     let tx = c.unchecked_transaction()?;
+    let hold_filter = if query.is_empty() {
+        "h.user_id=?1 AND ?2=''"
+    } else {
+        "h.user_id=?1 AND h.request_id=?2"
+    };
+    let holds = format!(
+        "wallet_holds h LEFT JOIN usage_logs u ON h.usage_id=u.id AND u.user_id=h.user_id WHERE {hold_filter}"
+    );
     let (mut cols,extra,mut from)=match view{
-        "holds"|"pending"=>(HOLD_COLUMNS,",h.recovered_by","wallet_holds h LEFT JOIN usage_logs u ON h.usage_id=u.id AND u.user_id=h.user_id WHERE h.user_id=?1 AND (?2='' OR h.request_id=?2)"),
+        "holds"|"pending"=>(HOLD_COLUMNS,",h.recovered_by",holds.as_str()),
         "changes"=>("id,action,amount,model,expires_at,reason,state,created_at,reviewed_at,ledger_id",",actor,reviewer,decision",
-            "wallet_changes WHERE user_id=?1 AND (?2='' OR id=?2)"),
+            "wallet_changes WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2)"),
         "grants"=>("g.id,g.amount,g.remaining,g.expires_at,g.model,g.reason,g.ledger_id,coalesce((SELECT sum(spent) FROM wallet_allocations WHERE grant_id=g.id),0) spent","",
-            "wallet_grants g WHERE user_id=?1 AND (?2='' OR id=?2)"),
+            "wallet_grants g WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2)"),
         "orders"=>("o.id,o.out_trade_no,o.provider,o.status,o.amount,o.created_at,o.expires_at,o.paid_at,o.completed_at,o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,
             q.kind,q.version_id,v.name,json_extract(q.terms,'$.seat_user_id') seat_user_id",",o.payment_trade_no",
             "orders o LEFT JOIN checkout_quotes q ON q.order_id=o.id LEFT JOIN sales_versions v ON v.id=q.version_id WHERE o.user_id=?1 AND (?2='' OR o.out_trade_no=?2)"),
@@ -84,7 +93,11 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
             params![uid, query],
         )
     };
-    let mut total = count(from, condition)?;
+    let mut total = if matches!(view, "holds" | "pending") {
+        count(&format!("wallet_holds h WHERE {hold_filter}"), condition)?
+    } else {
+        count(from, condition)?
+    };
     let legacy = total == 0 && view == "holds" && !query.is_empty();
     if legacy {
         from = usage_id_sql!("usage_logs WHERE user_id=?1 AND (", ")=?2");
@@ -204,7 +217,7 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     if !matches!(queue, "" | "all" | "pending" | "changes") {
         return Err(Error::bad("无效的队列"));
     }
-    let source="FROM users u WHERE (?1='' OR instr(lower(u.email),lower(?1)) OR instr(lower(u.display_name),lower(?1)) OR u.id=ltrim(?1,'#'))
+    let source="FROM users u WHERE (?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.display_name),lower(?1))>0 OR CAST(u.id AS TEXT)=ltrim(?1,'#'))
         AND (?2='' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.request_id=?2))
         AND (?3<>'pending' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.state='pending'))
         AND (?3<>'changes' OR EXISTS(SELECT 1 FROM wallet_changes x WHERE x.user_id=u.id AND x.state='pending'))";
@@ -240,9 +253,7 @@ pub fn orders(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
     Ok(json!({"orders":data}))
 }
 pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {
-    let mut tail = String::from(
-        " FROM credit_ledger l LEFT JOIN users u ON u.id=l.user_id LEFT JOIN organizations g ON g.id=-l.user_id AND l.user_id<0 WHERE 1=1",
-    );
+    let mut tail = String::from(" WHERE 1=1");
     let mut args = Vec::new();
     for (k, expr) in [
         ("user_id", "l.user_id="),
@@ -276,20 +287,22 @@ pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {
     });
     let q = cx.query("q").trim();
     if !q.is_empty() {
-        tail.push_str(" AND (CAST(l.id AS TEXT)=? OR instr(lower(u.email),lower(?)) OR instr(g.name,?) OR
+        tail.push_str(" AND (CAST(l.id AS TEXT)=? OR instr(lower(u.email),lower(?))>0 OR instr(g.name,?)>0 OR
             (CASE WHEN json_valid(l.meta) THEN json_extract(l.meta,'$.request_id')=? OR json_extract(l.meta,'$.out_trade_no')=? END)
             OR (l.reason='recharge' AND l.idem_key='recharge:'||?) OR (CASE WHEN json_valid(l.meta) THEN json_extract(l.meta,'$.order_id') END
             IN (SELECT id FROM orders WHERE out_trade_no=?)))");
         args.extend(vec![bind(&json!(q)); 7]);
     }
     let tx = c.unchecked_transaction()?;
+    let join = " LEFT JOIN users u ON u.id=l.user_id LEFT JOIN organizations g ON g.id=-l.user_id AND l.user_id<0";
+    let totals = if q.is_empty() { "" } else { join };
     let mut v=one(&tx,&format!("SELECT count(*) total,coalesce(sum(l.amount) FILTER (WHERE l.amount>0),0) income,
-        coalesce(sum(-l.amount) FILTER(WHERE l.amount<0),0) expense,coalesce(sum(l.amount),0) net{tail}"),rusqlite::params_from_iter(args.iter()))?;
+        coalesce(sum(-l.amount) FILTER(WHERE l.amount<0),0) expense,coalesce(sum(l.amount),0) net FROM credit_ledger l{totals}{tail}"),crate::storage::params_from_iter(args.iter()))?;
     args.extend([cx.n("limit", 20).clamp(1, 100).into(), cx.page().1.into()]);
     let mut entries=rows(&tx,&format!("SELECT x.*,r.id redeemed_id,o.out_trade_no linked FROM
-        (SELECT l.*,coalesce(u.email,g.name) account{tail} ORDER BY l.id DESC LIMIT ? OFFSET ?) x
+        (SELECT l.*,coalesce(u.email,g.name) account FROM credit_ledger l{join}{tail} ORDER BY l.id DESC LIMIT ? OFFSET ?) x
         LEFT JOIN redeem_codes r ON x.reason='redeem' AND x.idem_key LIKE 'redeem:%' AND r.code=substr(x.idem_key,8) AND r.used_by=x.user_id
-        LEFT JOIN orders o ON o.id=CASE WHEN json_valid(x.meta) THEN json_extract(x.meta,'$.order_id') END ORDER BY x.id DESC"),rusqlite::params_from_iter(args.iter()))?;
+        LEFT JOIN orders o ON o.id=CASE WHEN json_valid(x.meta) THEN json_extract(x.meta,'$.order_id') END ORDER BY x.id DESC"),crate::storage::params_from_iter(args.iter()))?;
     for r in &mut entries {
         let meta = decode(&r["meta"], Value::Null);
         let mut refs = json!({});
@@ -435,13 +448,13 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
     let mut out = one(
         &tx,
         &format!("SELECT count(*) total,{stats}{query}"),
-        rusqlite::params_from_iter(args.iter()),
+        crate::storage::params_from_iter(args.iter()),
     )?;
     args.push(cx.page().1.into());
     let mut items = rows(
         &tx,
         &format!("SELECT x.*{query} ORDER BY x.id DESC LIMIT 20 OFFSET ?"),
-        rusqlite::params_from_iter(args.iter()),
+        crate::storage::params_from_iter(args.iter()),
     )?;
     if subs {
         for v in &mut items {

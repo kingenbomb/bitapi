@@ -1,5 +1,6 @@
+use crate::storage::Connection;
 use crate::{Call, Error, Result, db::*, int, now, num, required, text};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
@@ -447,7 +448,7 @@ fn save(c: &Connection, b: &Value, uid: i64) -> Result<i64> {
                 "INSERT INTO model_pricing({},updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 fields.join(",")
             ),
-            rusqlite::params_from_iter(values.iter().map(bind)),
+            crate::storage::params_from_iter(values.iter().map(bind)),
         )?;
         c.last_insert_rowid()
     } else {
@@ -455,7 +456,7 @@ fn save(c: &Connection, b: &Value, uid: i64) -> Result<i64> {
         let sets = fields.map(|n| format!("{n}=?")).join(",");
         c.execute(
             &format!("UPDATE model_pricing SET {sets},updated_at=? WHERE id=?"),
-            rusqlite::params_from_iter(values.iter().map(bind)),
+            crate::storage::params_from_iter(values.iter().map(bind)),
         )?;
         int(&before["id"])
     };

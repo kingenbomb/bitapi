@@ -1,7 +1,7 @@
+use crate::storage::Connection;
 use crate::{db::*, *};
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use fernet::Fernet;
-use rusqlite::Connection;
 
 const SCENES: [&str; 4] = [
     "turnstile_login",

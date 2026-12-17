@@ -1,9 +1,10 @@
-//! A reservation and its final debit each have one SQLite transaction owner.
+//! A reservation and its final debit each have one transaction owner.
+use crate::storage::Connection;
 use crate::{db::*, pricing::Usage, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-// Keep the SQLite REAL schema, but add ledger deltas as decimal values.
+// Keep the existing floating-point representation, but add ledger deltas as decimal values.
 // Binary tails such as 0.7 + 0.2 must not lose a unit when refunds round down.
 fn money(value: f64) -> Result<Decimal> {
     value
@@ -26,21 +27,19 @@ pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
         (SELECT coalesce(sum(CASE action WHEN 'freeze' THEN amount ELSE -amount END),0) FROM wallet_changes
           WHERE user_id=?1 AND state='approved' AND action IN ('freeze','unfreeze')) manual,
         (SELECT coalesce(sum(locked),0) FROM service_locks WHERE user_id=?1 AND state='locked') after_sales
-        FROM users WHERE id=?1",[uid])?;
+        ,h.amount AS held,h.gift AS gift_reserved FROM users
+        CROSS JOIN (SELECT sum(reserved) amount,sum(gift_reserved) gift FROM wallet_holds
+            WHERE user_id=?1 AND state IN ('held','pending') AND released_at IS NULL) h
+        WHERE id=?1",[uid])?;
     if f.is_null() {
         return Err(Error::missing());
     }
-    let held = one(
-        c,
-        "SELECT sum(reserved) amount,sum(gift_reserved) gift FROM wallet_holds WHERE user_id=? AND state IN ('held','pending') AND released_at IS NULL",
-        [uid],
-    )?;
     let gifts = num(&f["gifts"]);
     let cash = money(num(&f["balance"]))? - money(gifts)?;
     let manual = num(&f["manual"]).max(0.);
     let frozen = money(manual)? + money(num(&f["after_sales"]))?;
-    let reserved = num(&held["amount"]);
-    let gift_reserved = num(&held["gift"]);
+    let reserved = num(&f["held"]);
+    let gift_reserved = num(&f["gift_reserved"]);
     Ok(
         json!({"balance":f["balance"],"total_spent":f["total_spent"],"frozen":real(frozen)?,"manual_frozen":manual,
         "after_sales":f["after_sales"],"gifts":gifts,"debt":real((frozen-cash).max(Decimal::ZERO))?,"cash":real(cash)?,"reserved":reserved,
@@ -58,15 +57,17 @@ pub fn credit(
     if c.is_autocommit() || !amount.is_finite() {
         return Err(Error::internal());
     }
-    let before: f64 = c.query_row("SELECT balance FROM users WHERE id=?", [uid], |r| r.get(0))?;
+    let before: f64 = c
+        .prepare_cached("SELECT balance FROM users WHERE id=?")?
+        .query_row([uid], |r| r.get(0))?;
     let after = real(
         money(before)?
             .checked_add(money(amount)?)
             .ok_or_else(Error::internal)?,
     )?;
-    let changed = c.execute(
+    let changed = c.prepare_cached(
         "INSERT INTO credit_ledger(user_id,amount,reason,idem_key,meta,balance_after,created_at)
-        VALUES(?,?,?,?,?,?,?)",
+        VALUES(?,?,?,?,?,?,?)")?.execute(
         params![uid, amount, reason, idem, meta.to_string(), after, now()],
     )?;
     if changed != 1 {
@@ -74,10 +75,8 @@ pub fn credit(
     }
     let id = c.last_insert_rowid();
     let spent = if reason == "usage" { -amount } else { 0. };
-    c.execute(
-        "UPDATE users SET balance=?,total_spent=total_spent+? WHERE id=?",
-        params![after, spent, uid],
-    )?;
+    c.prepare_cached("UPDATE users SET balance=?,total_spent=total_spent+? WHERE id=?")?
+        .execute(params![after, spent, uid])?;
     Ok(id)
 }
 
@@ -99,6 +98,9 @@ pub struct Identity {
 }
 impl Identity {
     pub fn load(c: &Connection, cx: &Call, app: &App) -> Result<Self> {
+        const KEY: &str = "SELECT k.*, t.key_id AS team_key, s.subscription_id AS selected_plan
+            FROM api_keys k LEFT JOIN team_keys t ON t.key_id=k.id
+            LEFT JOIN subscription_keys s ON s.key_id=k.id AND s.user_id=k.user_id";
         let raw = cx.bearer();
         let mut key = if let Some(uid) = cx.session_uid {
             if !cx.body["subscription_id"].is_null()
@@ -114,7 +116,9 @@ impl Identity {
             if let Some(id) = cx.body.get("api_key_id").filter(|v| !v.is_null()) {
                 let k = one(
                     c,
-                    "SELECT * FROM api_keys WHERE id=? AND user_id=? AND status='active' AND (expires_at=0 OR expires_at>?)",
+                    &format!(
+                        "{KEY} WHERE k.id=? AND k.user_id=? AND k.status='active' AND (k.expires_at=0 OR k.expires_at>?)"
+                    ),
                     params![int(id), uid, now()],
                 )?;
                 if k.is_null() {
@@ -141,7 +145,9 @@ impl Identity {
             }
             one(
                 c,
-                "SELECT k.* FROM api_keys k WHERE k.key=? AND k.status='active' AND (k.expires_at=0 OR k.expires_at>?)",
+                &format!(
+                    "{KEY} WHERE k.key=? AND k.status='active' AND (k.expires_at=0 OR k.expires_at>?)"
+                ),
                 params![raw, now()],
             )?
         };
@@ -150,13 +156,7 @@ impl Identity {
         }
         let kid = int(&key["id"]);
         let holder = int(&key["user_id"]);
-        let team = if kid > 0
-            && scalar(
-                c,
-                "SELECT EXISTS(SELECT 1 FROM team_keys WHERE key_id=?)",
-                [kid],
-            )? != 0
-        {
+        let team = if kid > 0 && !key["team_key"].is_null() {
             teams::context(c, kid, holder)?
         } else {
             Value::Null
@@ -180,15 +180,14 @@ impl Identity {
         let selected = if !team.is_null() {
             team["seat_id"].as_i64()
         } else if kid != 0 {
-            one(
-                c,
-                "SELECT subscription_id FROM subscription_keys WHERE key_id=? AND user_id=?",
-                params![kid, uid],
-            )?["subscription_id"]
-                .as_i64()
+            key["selected_plan"].as_i64()
         } else {
             cx.body["subscription_id"].as_i64()
         };
+        if let Some(key) = key.as_object_mut() {
+            key.remove("team_key");
+            key.remove("selected_plan");
+        }
         let plan = if let Some(sid) = selected {
             subscriptions::current(c, uid, sid, now())?
         } else {
@@ -452,8 +451,8 @@ impl Ticket {
             }
         }
         let quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team});
-        c.execute("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,input_estimate,output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'held')",params![uid,rid,(kid>0).then_some(kid),name,policy,quote.to_string(),at,input,max,units,estimate,reserved,reserved-left,if kid>0{estimate}else{0.}])?;
+        c.prepare_cached("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,input_estimate,output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'held')")?.execute(params![uid,rid,(kid>0).then_some(kid),name,policy,quote.to_string(),at,input,max,units,estimate,reserved,reserved-left,if kid>0{estimate}else{0.}])?;
         let id = c.last_insert_rowid();
         if !subscription.is_null() {
             c.execute("INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source) VALUES(?,?,?,?,?)",
@@ -531,13 +530,13 @@ impl Ticket {
             return Ok(0.);
         }
         let t = self.clone();
-        db.run(move|c|{
+        db.settle(move|c|{
             let usage=t.meter(out)?;
             // Persist a retryable metering event before changing any financial projection.
-            if c.execute("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held' AND released_at IS NULL",params![usage.to_string(),t.id])?!=1{
+            if c.prepare_cached("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held' AND released_at IS NULL")?.execute(params![usage.to_string(),t.id])?!=1{
                 return Err(Error::conflict("预占状态已改变"))
             }
-            write(c,|tx|t.finish(tx,&usage))?;
+            wallet_write(c,if t.team.is_null(){t.uid}else{0},|tx|t.finish(tx,&usage))?;
             Ok(if usage["pricing_snapshot"]["policy"]=="balance" {num(&usage["actual_cost"])} else {0.})
         }).await
     }
@@ -668,10 +667,10 @@ impl Ticket {
             ("INSERT INTO usage_logs(user_id,api_key_id,channel,model,input_tokens,output_tokens,cost,actual_cost,billing_mode,
              pricing_snapshot,token_source,stream,duration_ms,created_at,upstream_account_id,account_cost) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",None)
         };
-        c.execute(
-            sql,
-            rusqlite::params_from_iter(values.iter().copied().chain(extra)),
-        )?;
+        c.prepare_cached(sql)?
+            .execute(crate::storage::params_from_iter(
+                values.iter().copied().chain(extra),
+            ))?;
         let log_id = c.last_insert_rowid();
         if amount > 0. {
             referrals::reward(c, self.uid, log_id, amount)?;
@@ -702,17 +701,15 @@ impl Ticket {
         {
             return Err(Error::conflict("团队成员记录不存在"));
         }
-        c.execute(
-            "UPDATE accounts SET last_used_at=? WHERE id=?",
-            params![at, int(&log["upstream_account_id"])],
-        )?;
+        c.prepare_cached("UPDATE accounts SET last_used_at=? WHERE id=?")?
+            .execute(params![at, int(&log["upstream_account_id"])])?;
         let debt = if amount > 0. {
             num(&funds(c, self.uid)?["debt"])
         } else {
             0.
         };
-        if c.execute("UPDATE wallet_holds SET state='settled',usage_id=?,paid=?,gift_used=?,debt=?,settled_at=?,released=max(0,reserved-?),released_at=?,
-            release_reason=?,payload=NULL WHERE id=? AND state='pending'",params![log_id,amount,gift,debt,at,amount,at,if amount>0.{"settlement"}else{"no_charge"},self.id])?!=1{return Err(Error::conflict("结算状态已改变"))}
+        if c.prepare_cached("UPDATE wallet_holds SET state='settled',usage_id=?,paid=?,gift_used=?,debt=?,settled_at=?,released=max(0,reserved-?),released_at=?,
+            release_reason=?,payload=NULL WHERE id=? AND state='pending'")?.execute(params![log_id,amount,gift,debt,at,amount,at,if amount>0.{"settlement"}else{"no_charge"},self.id])?!=1{return Err(Error::conflict("结算状态已改变"))}
         Ok(())
     }
 }

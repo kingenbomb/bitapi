@@ -8,7 +8,7 @@
     themeButton.textContent = dark ? "☀" : "◐";
     themeButton.setAttribute("aria-pressed", String(dark));
     themeButton.setAttribute("aria-label", dark ? "切换浅色模式" : "切换深色模式");
-    document.querySelector('meta[name="theme-color"]').content = dark ? "#1e221d" : "#f5f4ee";
+    document.querySelector('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue("--console-canvas").trim();
   }
   themeButton.addEventListener("click", function () {
     var dark = root.classList.toggle("dark");

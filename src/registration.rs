@@ -1,7 +1,8 @@
 //! Verification proofs, invitations and registration defaults are consumed together.
+use crate::storage::Connection;
 use crate::{db::*, *};
 use rand::{Rng, rngs::OsRng};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 pub fn policy(c: &Connection) -> Result<Value> {

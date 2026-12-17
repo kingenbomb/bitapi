@@ -1,3 +1,4 @@
+use crate::storage::Connection;
 use crate::{App, Call, Config, Error, Result, db::*, int, now, required, text};
 use axum::{
     Json,
@@ -7,7 +8,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{fs::OpenOptions, io::Write};

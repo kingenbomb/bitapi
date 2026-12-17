@@ -1,6 +1,7 @@
 //! Registration freezes fixed rewards. Consumption uses the rule at settlement.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 pub(crate) fn terms(c: &Connection, owner: i64) -> Result<Value> {
     let r=one(c,"SELECT r.id,r.trigger,r.rate,t.spec FROM referral_rules r LEFT JOIN referral_terms t ON t.revision=r.id
@@ -402,7 +403,7 @@ fn users(c: &Connection, cx: &Call) -> Result<Value> {
     let filter=" FROM users u LEFT JOIN referral_rules r ON r.id=(SELECT max(id) FROM referral_rules WHERE owner=u.id)
         LEFT JOIN referral_terms t ON t.revision=r.id LEFT JOIN referral_codes code ON code.owner=u.id AND code.active=1
         WHERE (?1=0 OR u.id=?1) AND (?2=0 OR r.id IS NOT NULL AND coalesce(t.spec,'')<>'{}')
-        AND (?3='' OR instr(lower(u.email),lower(?3)) OR instr(lower(u.display_name),lower(?3)) OR u.aff_code=upper(?3)
+        AND (?3='' OR instr(lower(u.email),lower(?3))>0 OR instr(lower(u.display_name),lower(?3))>0 OR u.aff_code=upper(?3)
         OR code.code=upper(?3) OR cast(u.id AS TEXT)=ltrim(?3,'#'))";
     let total = scalar(
         c,

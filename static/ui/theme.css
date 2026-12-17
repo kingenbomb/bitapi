@@ -1,0 +1,60 @@
+/* 首页、指南、控制台以及 Naive UI 从这里取色。 */
+:root {
+  --console-font:"Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --console-canvas:#f7f8fb;
+  --console-surface:#fff;
+  --console-soft:#f6f8fb;
+  --console-line:#dfe5f0;
+  --console-rule:#e9edf4;
+  --console-ink:#20293c;
+  --console-secondary:#58657e;
+  --console-muted:#636f88;
+  --console-faint:#8994ac;
+  --console-accent:#415bb8;
+  --console-accent-hover:#516dce;
+  --console-accent-pressed:#354da3;
+  --console-accent-soft:#ecf1fe;
+  --console-hero:var(--console-accent-soft);
+  --console-positive:#287858;
+  --console-negative:#bb4252;
+  --console-warning:#9d6415;
+  --console-signal:#4166c4;
+  --console-series-requests:var(--console-accent);
+  --console-series-tokens:#7761c5;
+  --console-series-cost:var(--console-positive);
+  --console-graph-blue:#526dcc;
+  --console-shadow:0 2px 6px #26395803,0 6px 20px #26395804;
+  --console-radius:16px;
+  --console-heading:clamp(27px,2.05vw,34px);
+  --ui-control-radius:8px;
+  --ui-space:clamp(16px,1.25vw,22px);
+  --ui-inset:clamp(18px,1.4vw,26px);
+  --ui-panel:1px solid var(--console-line);
+}
+html.dark {
+  --console-canvas:#101522;
+  --console-surface:#192132;
+  --console-soft:#212b40;
+  --console-line:#344158;
+  --console-rule:#2c374b;
+  --console-ink:#ebf0fc;
+  --console-secondary:#c1cbe1;
+  --console-muted:#a6b3ce;
+  --console-faint:#8997b5;
+  --console-accent:#a0b6ff;
+  --console-accent-hover:#bed0ff;
+  --console-accent-pressed:#8da8ff;
+  --console-accent-soft:#28375a;
+  --console-hero:var(--console-accent-soft);
+  --console-positive:#73d4b1;
+  --console-negative:#ff96a9;
+  --console-warning:#ecc07b;
+  --console-signal:#93b7ff;
+  --console-shadow:none;
+}
+@media (max-width:860px) {
+  :root { --console-radius:13px; --console-heading:25px; --ui-inset:16px; --ui-space:14px; }
+}
+@media (max-width:540px) {
+  :root { --ui-inset:14px; --ui-space:12px; }
+}

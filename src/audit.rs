@@ -1,6 +1,7 @@
 //! Persist pending actions before dispatch and retain only display-safe field changes.
+use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::params;
 const ACCOUNT: &[&str] = &[
     "role",
     "group_id",
@@ -189,16 +190,16 @@ pub fn list(c: &Connection, cx: &Call, summary: bool) -> Result<Value> {
     if summary {
         let q = cx.query("q").trim();
         if !q.is_empty() {
-            filter.push_str(" AND (instr(CASE WHEN instr(action,'/api/admin/codes/')>0 THEN substr(action,1,instr(action,'/api/admin/codes/')+16) ELSE action END,?1)
-                OR instr(actor,?1) OR cast(id AS TEXT)=?1 OR instr(lower(actor_email),lower(?1)) OR instr(request_id,?1) OR instr(event,?1) OR instr(ip,?1))");
+            filter.push_str(" AND (instr(CASE WHEN instr(action,'/api/admin/codes/')>0 THEN substr(action,1,instr(action,'/api/admin/codes/')+16) ELSE action END,?1)>0
+                OR instr(actor,?1)>0 OR cast(id AS TEXT)=?1 OR instr(lower(actor_email),lower(?1))>0 OR instr(request_id,?1)>0 OR instr(event,?1)>0 OR instr(ip,?1)>0)");
             args.push(json!(q));
         }
         for (k, sql) in [
             ("actor", "actor=?"),
             ("ip", "ip=?"),
             ("auth_type", "auth_type=?"),
-            ("email", "instr(lower(actor_email),lower(?))"),
-            ("event", "instr(lower(event),lower(?))"),
+            ("email", "instr(lower(actor_email),lower(?))>0"),
+            ("event", "instr(lower(event),lower(?))>0"),
             ("method", "substr(action,1,instr(action,' ')-1)=?"),
             ("since", "at>=?"),
             ("until", "at<?"),

@@ -1,7 +1,8 @@
 //! A change request records the statement it was based on. Approval checks
 //! it again under the write lock before touching funds or subscription rights.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 fn can_apply(c: &Connection, actor: i64) -> Result<()> {

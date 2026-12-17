@@ -1,9 +1,9 @@
 //! Native additions are linked by the distribution's binary, never loaded from
 //! untrusted settings. Registration is immutable after the first App is opened.
+use crate::storage::Connection;
 use crate::{App, Call, Result};
 use axum::response::Response;
 use futures_util::future::BoxFuture;
-use rusqlite::Connection;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 

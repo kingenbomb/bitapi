@@ -3,8 +3,9 @@
 use crate::{db::*, *};
 mod finance;
 pub(crate) mod invoice;
+use crate::storage::Connection;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 const PERSONAL: [&str; 4] = ["ticket", "refund", "dispute", "invoice"];
@@ -267,7 +268,7 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
     }
     let owner = cx.query("owner");
     let mut clause = String::from(
-        " FROM service_cases s WHERE s.kind IN (SELECT value FROM json_each(?1)) AND ((s.user_id>0 AND (s.user_id=?2)<>?3) OR (?3 AND s.kind='difference' AND s.user_id IS NULL))",
+        " FROM service_cases s WHERE s.kind IN (SELECT value FROM json_each(?1)) AND ((s.user_id>0 AND (s.user_id=?2)<>(?3=1)) OR (?3=1 AND s.kind='difference' AND s.user_id IS NULL))",
     );
     let mut args = vec![json!(access.kinds), json!(actor), json!(staff)];
     if staff {
@@ -313,7 +314,7 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
     }
     let q = cx.query("q").trim();
     if !q.is_empty() {
-        clause.push_str(" AND (CAST(s.id AS TEXT)=? OR instr(lower(s.title),lower(?)) OR s.order_no=? OR s.request_id=? OR s.external_ref=?
+        clause.push_str(" AND (CAST(s.id AS TEXT)=? OR instr(lower(s.title),lower(?))>0 OR s.order_no=? OR s.request_id=? OR s.external_ref=?
         OR EXISTS(SELECT 1 FROM service_locks l JOIN orders o ON o.id=l.order_id WHERE l.case_id=s.id AND (o.out_trade_no=? OR l.execution=?))
         OR EXISTS(SELECT 1 FROM service_invoices i WHERE i.case_id=s.id AND (i.document=? OR i.red_document=?)))");
         args.extend(vec![json!(q); 9]);
@@ -325,7 +326,7 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
     let total = scalar(
         c,
         &format!("SELECT count(*) {clause}"),
-        rusqlite::params_from_iter(args.iter().map(bind)),
+        crate::storage::params_from_iter(args.iter().map(bind)),
     )?;
     let extra = if staff {
         ",s.assignee,s.priority,s.user_id,s.external_ref,s.revision,s.creator,json_extract(s.evidence,'$.batch') batch"
@@ -333,11 +334,15 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
         ""
     };
     let sql=format!("SELECT s.id,s.kind,s.title,s.category,s.order_no,s.request_id,{state} state,s.created_at,s.updated_at{extra},
-        EXISTS(SELECT 1 FROM case_events e WHERE e.case_id=s.id AND (?3 OR e.private=0) AND e.actor<>?2 AND e.id>
+        EXISTS(SELECT 1 FROM case_events e WHERE e.case_id=s.id AND (?3=1 OR e.private=0) AND e.actor<>?2 AND e.id>
         coalesce((SELECT last_event FROM case_views v WHERE v.case_id=s.id AND v.user_id=?2 AND v.staff=?3),0)) unread
         {clause} ORDER BY s.id DESC LIMIT 20 OFFSET ?");
     args.push(json!(cx.page().1));
-    let mut items = rows(c, &sql, rusqlite::params_from_iter(args.iter().map(bind)))?;
+    let mut items = rows(
+        c,
+        &sql,
+        crate::storage::params_from_iter(args.iter().map(bind)),
+    )?;
     if staff {
         for item in &mut items {
             item["primary"] = json!(
@@ -516,8 +521,8 @@ fn upload(c: &Connection, eid: i64, v: &Value) -> Result<()> {
 pub fn download(c: &Connection, cx: &Call, uid: i64, cid: i64, eid: i64) -> Result<Response> {
     let action = format!("download:{eid}");
     checked(c, uid, yes(cx.query("staff")), cid, &action, |tx, a, _| {
-        let (name,body)=tx.query_row("SELECT f.name,f.content FROM case_files f JOIN case_events e ON e.id=f.event_id WHERE e.case_id=? AND e.id=? AND (? OR e.private=0)",
-            params![cid,eid,a.staff],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).optional()?.ok_or_else(denied)?;
+        let (name,body)=tx.query_optional("SELECT f.name,f.content FROM case_files f JOIN case_events e ON e.id=f.event_id WHERE e.case_id=? AND e.id=? AND (? OR e.private=0)",
+            params![cid,eid,a.staff],|r|Ok((r.get::<String>(0)?,r.get::<Vec<u8>>(1)?)))?.ok_or_else(denied)?;
         audit(tx, uid, a.staff, cid, &action, "ok")?;
         let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
         Ok((

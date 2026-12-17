@@ -1,6 +1,7 @@
 //! A quote freezes the merchant and currency. Notifications and queries share a single settlement path.
+use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
 use std::str::FromStr;
 pub(crate) mod wire;

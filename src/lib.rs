@@ -39,6 +39,7 @@ mod portal;
 mod pricing;
 mod principal;
 mod privacy;
+pub mod storage;
 
 mod protocol;
 mod proxies;
@@ -105,7 +106,7 @@ pub fn opt(name: &str, default: &str) -> String {
         .or_else(|_| std::env::var(format!("POOLGATE_{name}")))
         .unwrap_or_else(|_| default.to_owned())
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Error(pub StatusCode, pub String, Option<Box<Value>>);
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
@@ -277,9 +278,15 @@ impl App {
             Ok(())
         }).await
     }
-    pub fn open(mut cfg: Config) -> anyhow::Result<Self> {
+    pub fn open(cfg: Config) -> anyhow::Result<Self> {
+        Self::open_target(cfg, None)
+    }
+    pub fn open_postgres(cfg: Config, url: &str) -> anyhow::Result<Self> {
+        Self::open_target(cfg, Some(url))
+    }
+    fn open_target(mut cfg: Config, postgres: Option<&str>) -> anyhow::Result<Self> {
         let reuse = opt("REQUIRE_EXISTING_DB", "") == "1";
-        if reuse {
+        if reuse && postgres.is_none() {
             anyhow::ensure!(
                 cfg.path.is_absolute()
                     && cfg.path.is_file()
@@ -290,7 +297,14 @@ impl App {
         if let Some(p) = cfg.path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let db = db::Db::open(&cfg.path, &cfg.group)?;
+        let db = match postgres {
+            Some(url) => db::Db::postgres(
+                url,
+                &cfg.group,
+                reuse || (cfg.path.try_exists()? && cfg.path.metadata()?.len() > 0),
+            )?,
+            None => db::Db::open(&cfg.path, &cfg.group)?,
+        };
         let fresh = db.startup(auth::pending)?;
         anyhow::ensure!(!reuse || !fresh, "既有站点没有初始化数据，拒绝创建新账号");
         auth::secrets(&mut cfg, fresh)?;
@@ -562,6 +576,9 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
     if app.pending() && !matches!(call.path.as_str(), "/api/setup" | "/api/setup/status") {
         return Err(Error::conflict("请先完成初始化"));
     }
+    // Bound portal admission before auth queues a database task. Provider
+    // callbacks, the gateway and already admitted settlements are independent.
+    let _portal = app.db.admit_portal()?;
     let cx = Arc::new(call);
     let (work, app2) = (cx.clone(), app.clone());
     let user = app
@@ -644,7 +661,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         )
     {
         let uid = (cx.path == "/api/usage/export.csv").then(|| int(&user["id"]));
-        return app.db.run(move |c| reports::export(c, &cx, uid)).await;
+        return app.db.report(move |c| reports::export(c, &cx, uid)).await;
     }
     if cx.method == "POST"
         && matches!(
@@ -808,9 +825,46 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         }
         _ => {
             let (call, app2, u) = (cx.clone(), app.clone(), user.clone());
-            app.db
-                .run(move |c| portal::handle(&app2, c, &call, &u))
-                .await
+            let handle = move |c: &crate::storage::Connection| portal::handle(&app2, c, &call, &u);
+            match (cx.method.as_str(), cx.path.as_str()) {
+                (
+                    "GET",
+                    "/api/overview"
+                    | "/api/usage"
+                    | "/api/admin/usage"
+                    | "/api/admin/stats"
+                    | "/api/admin/usage/metrics"
+                    | "/api/usage/cache"
+                    | "/api/usage/cache/trend"
+                    | "/api/admin/usage/cache"
+                    | "/api/admin/usage/cache/trend"
+                    | "/api/leaderboard"
+                    | "/api/site/ranking",
+                ) => {
+                    let mut query = cx.q.iter().collect::<Vec<_>>();
+                    query.sort_unstable();
+                    let key = json!([user["id"], cx.path, query, cx.models]).to_string();
+                    app.db.shared_report(key, handle).await
+                }
+                (
+                    "GET",
+                    "/api/wallet"
+                    | "/api/admin/ledger/records"
+                    | "/api/admin/audit"
+                    | "/api/ops/audit"
+                    | "/api/admin/users"
+                    | "/api/ops/desk/sources"
+                    | "/api/ops/commerce"
+                    | "/api/ops/finance",
+                ) => app.db.report(handle).await,
+                ("GET", p)
+                    if p.starts_with("/api/ops/funds/")
+                        || p.starts_with("/api/admin/pool/accounts") =>
+                {
+                    app.db.report(handle).await
+                }
+                _ => app.db.run(handle).await,
+            }
         }
     };
     if let Some(id) = audit_id {

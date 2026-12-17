@@ -176,7 +176,7 @@ pub(super) fn import(c: &Connection, input: &Value, preview: bool) -> Result<Val
     }
     let mut result = json!({"total":entries.len(),"imported":0,"updated":0,"skipped":0,"failed":0,"preview":preview});
     let mut items = Vec::with_capacity(entries.len());
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = c.write_transaction()?;
     for (i, item) in entries.into_iter().enumerate() {
         tx.execute_batch("SAVEPOINT transfer_item")?;
         let (action, message) = match import_one(&tx, input, item, &proxies) {

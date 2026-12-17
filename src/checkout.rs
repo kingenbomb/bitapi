@@ -1,6 +1,7 @@
 //! Immutable catalog versions, short-lived quotes and idempotent wallet checkout.
+use crate::storage::Connection;
 use crate::{db::*, subscriptions as plans, *};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -10,7 +11,7 @@ pub(super) fn catalog(c: &Connection, admin: bool) -> Result<Vec<Value>> {
     let filter = if admin {
         ""
     } else {
-        " WHERE v.kind='product' AND l.enabled AND v.id=l.version_id AND json_extract(v.spec,'$.service.effective_at')<=unixepoch()"
+        " WHERE v.kind='product' AND l.enabled=1 AND v.id=l.version_id AND json_extract(v.spec,'$.service.effective_at')<=unixepoch()"
     };
     let mut versions = rows(
         c,

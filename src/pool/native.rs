@@ -292,7 +292,7 @@ pub(crate) fn import(app: &App, c: &Connection, b: &Value, preview: bool) -> Res
     if raw.is_empty() || raw.len() > 1000 {
         return Err(Error::bad("请提供 1 到 1000 个账号"));
     }
-    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = c.write_transaction()?;
     let mut result = json!({"total":raw.len(),"imported":0,"updated":0,"failed":0,"skipped":0,"warnings":[],"preview":preview});
     let mut items = vec![];
     for (i, v) in raw.iter().enumerate() {
