@@ -1253,7 +1253,7 @@
   };
 
   const Models = {
-    components: { Load, AdminIntro, CatalogHistory },
+    components: { Load, AdminIntro, CatalogHistory, Ic: P.Ic },
     setup() {
       const params = adminParams(), q = ref(params.get("model") || params.get("channel") || "");
       const gid = ref(Number(params.get("group_id")) || null), state = ref(null), page = ref(1);
@@ -1349,8 +1349,10 @@
       <a v-else :href="adminLink('channels',{bind:r.model})">接入渠道 ↗</a>
       <div class="catalog-meta">{{ r.routes.slice(0,3).map(a=>a.name).join(' · ') }}</div></div>
     <div><b>{{ rateText(r.price,group.rate_multiplier) }}</b><div class="catalog-meta">{{ source(r.price) }}</div></div>
-    <n-space :size="6"><n-button size="small" secondary @click="edit(r)">管理</n-button>
-      <n-button size="small" text type="primary" tag="a" :href="priceLink(r,gid)">定价</n-button></n-space>
+    <div class="catalog-actions">
+      <button class="catalog-action" type="button" :aria-label="'管理 ' + r.model" @click="edit(r)"><Ic name="sliders" :size="16"/>管理</button>
+      <a class="catalog-action" :aria-label="'定价 ' + r.model" :href="priceLink(r,gid)"><Ic name="tag" :size="16"/>定价</a>
+    </div>
   </div>
   <n-empty v-if="!rows.length" description="没有匹配的模型" style="padding:36px 0"/>
   <n-pagination v-if="filtered.length>20" v-model:page="page" :item-count="filtered.length" :page-size="20" :page-slot="5"/>

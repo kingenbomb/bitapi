@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const verifyAssets = require('./support/assets.cjs');
+const verifyPlaza = require('./support/plaza.cjs');
 const root = path.resolve(__dirname, '..');
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
@@ -14,6 +15,8 @@ test('public pages, lazy modules and their assets ship together', () => {
   const tracked = new Set(git('ls-files', '-z'));
   verifyAssets(root, tracked);
 });
+
+test('plaza combines channel filters with other facets without duplicating models', () => verifyPlaza(root));
 
 test('homepage routing controls share the SDK picker and each have a signal path', () => {
   const home = read('home.html');

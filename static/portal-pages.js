@@ -2991,7 +2991,10 @@
       const s = useFetch(() => api("GET", "/models").then((r) => {
         d.value = r;
         if(!r.show_status) filters.health=[];
+        const available = new Set(r.data.flatMap(m=>m.channels || []));
+        filters.channel = filters.channel.filter(c=>available.has(c));
         if(r.price_access!=="visible"){
+          filters.mode=[];
           compare.value=false;selection.value=[];estimates.value=[];detail.value=null;sort.value="featured";
         }
       }));
@@ -3001,7 +3004,7 @@
           : props.requestedView === "table" ? "table" : "card",
         set: next => { location.hash = next === "card" ? "#/plaza" : "#/plaza?view=" + next; },
       });
-      const filters = reactive({vendor:[], kind:[], mode:[], health:[]});
+      const filters = reactive({channel:[], vendor:[], kind:[], mode:[], health:[]});
       const expanded = ref(false);
       const healthText = {ok:"正常", slow:"偏慢", failed:"故障", empty:"无可用账号",
         stale:"检测已过期", unknown:"待检测", none:"未监测", paused:"已暂停"};
@@ -3016,28 +3019,42 @@
         const health = r.service?.status || (!r.chat ? "none" : r.status?.ok == null ? "unknown"
           : r.status.ok === -1 ? "empty" : r.status.ok !== 1 ? "failed"
           : (r.status.ttft_ms || r.status.latency_ms || 0) > 10000 ? "slow" : "ok");
-        const info = {vendor:[p.n], kind:[...kinds], mode:[r.billing_mode], health:[health]};
+        const channels = r.channels || [];
+        const info = {channel:channels, vendor:[p.n], kind:[...kinds], mode:[r.billing_mode], health:[health]};
         const words = [r.model, p.n, r.title, r.description, ...info.kind.map(k=>kindNames[k]),
           ...r.variants.flatMap(v => [v.model,v.title])].filter(Boolean).join(" ").toLowerCase();
         return { ...r, p, health, info, words, status:r.status || (r.chat && d.value.show_status ? {days:d.value.status_days, through:d.value.status_through} : null) };
       }));
+      const query = computed(()=>q.value.trim().toLowerCase());
+      const pathMatches = (r,c) => (c+"/"+r.model).toLowerCase().includes(query.value);
+      const channelFor = r => {
+        const channels = r.info.channel.filter(c => !filters.channel.length || filters.channel.includes(c));
+        return channels.find(c=>pathMatches(r,c)) || channels[0];
+      };
+      const modelPath = r => {
+        const channel = channelFor(r);
+        return channel ? channel + "/" + r.model : r.model;
+      };
       const timing = ms => !ms ? "—" : ms < 1000 ? ms + " ms" : (ms/1000).toFixed(2)+" s";
       const canShowHealth = computed(()=>d.value.show_status===true);
-      const match = (r, skip) => (!q.value || r.words.includes(q.value.trim().toLowerCase())) &&
+      const match = (r, skip) => (r.words.includes(query.value) || r.info.channel.some(c =>
+        (skip==="channel" || !filters.channel.length || filters.channel.includes(c)) && pathMatches(r,c))) &&
         Object.entries(filters).every(([k, chosen])=>k===skip || !chosen.length || chosen.some(v=>r.info[k].includes(v)));
       const facets = computed(() => [
-        ["vendor","供应商"],["kind","模型类型",kindNames],["mode","计费方式",MODE],["health","服务状态",healthText]
-      ].filter(([id]) => id!=="health" || canShowHealth.value).map(([id,title,labels])=>{
+        ["channel","渠道"],["vendor","供应商"],["kind","模型类型",kindNames],["mode","计费方式",MODE],["health","服务状态",healthText]
+      ].filter(([id]) => (id!=="health" || canShowHealth.value) && (id!=="mode" || showPrices.value)).map(([id,title,labels])=>{
         const entries = new Map();
         for (const r of rows.value) {
           const hit = match(r,id);
           for (const value of r.info[id]) {
             if (!entries.has(value)) entries.set(value, {value,label:labels?.[value] || (value==="mixed"?"混合计费":value),icon:id==="vendor"?r.p:null,count:0});
-            if (hit) entries.get(value).count++;
+            if (hit && (id!=="channel" || r.words.includes(query.value) || pathMatches(r,value))) entries.get(value).count++;
           }
         }
-        return {id,title,options:[...entries.values()]};
-      }));
+        const options = [...entries.values()];
+        if (id==="channel") options.sort((a,b)=>a.value.localeCompare(b.value));
+        return {id,title,options};
+      }).filter(f=>f.options.length));
       const filterCount = computed(()=>Object.values(filters).reduce((n,v)=>n+v.length,0));
       const toggle = (id,v) => {
         const list = filters[id], i = list.indexOf(v);
@@ -3109,11 +3126,11 @@
       /* 表格列。排序统一交给工具条那个 sort,列头不再挂 sorter ——
          两套排序入口摆在一起,用户点了列头就再也说不清当前按什么排的。 */
       const cols = [
-        { title: "模型", key: "model", minWidth: 175, render: (r) =>
+        { title: "渠道/模型", key: "model", minWidth: 210, render: (r) =>
             h("div", { style: { display: "flex", alignItems: "center",
               gap: "7px" } }, [provIcon(r.p, 17),
-              h("span", { style: Object.assign({ fontSize: "12.5px",
-                fontWeight: 600 }, MONO) }, r.title ? r.title + " · " + r.model : r.model), r.featured ? tag("success","推荐") : null, r.shared_key ? tag("info", "共享 Key") : null]) },
+              h("span", { class:"market-model-cell", title:r.info.channel.join("、") },
+                [modelPath(r), r.title ? h("small",r.title) : null]), r.featured ? tag("success","推荐") : null, r.shared_key ? tag("info", "共享 Key") : null]) },
         { title: "供应商", key: "vendor", width: 92,
           render: (r) => r.p.n },
         { title: "状态", key: "status", width: 198, render: r =>
@@ -3144,7 +3161,7 @@
       return Object.assign({ d, q, view, sort, detail, list, reset, expanded, filters, facets, filterCount, toggle,
         healthText, timing, noticeText, kindNames, canShowHealth, absTime, visibleCols, tableWidth,
         compare, compareWith, usage, fields, choices, selection, estimate, estimates, amount, pending,
-        showPrices,unitPrice,priceRows, callable, rowProps, tryModel, guideLink,
+        showPrices,unitPrice,priceRows, callable, rowProps, tryModel, guideLink, channelFor, modelPath,
         mediaLink:(r,name) => "#/media"+qs({kind:r.media[name],model:name}),
         MODE, MODE_TAG, SRC_TEXT, SORT_OPTS, MONO, fmt, copy, priceBrief, go,
         total: computed(() => rows.value.length) }, s);
@@ -3161,7 +3178,7 @@
     </div>
   </header>
   <div class="market-query">
-    <n-input v-model:value="q" clearable placeholder="搜索模型、供应商、类型或规格" :input-props="{'aria-label':'搜索模型'}">
+    <n-input v-model:value="q" clearable placeholder="搜索渠道、模型、供应商或规格" :input-props="{'aria-label':'搜索模型'}">
       <template #prefix><Ic name="search" :size="18"/></template>
     </n-input>
     <n-button class="market-mobile-filter" :aria-expanded="expanded" @click="expanded=!expanded">
@@ -3171,7 +3188,7 @@
   <div class="market-layout">
     <aside class="market-filters" :class="{'is-expanded':expanded}">
       <header><strong>筛选条件</strong><button type="button" @click="reset" :disabled="!q&&!filterCount&&sort==='featured'">重置</button></header>
-      <details v-for="f in facets" :key="f.id" open>
+      <details v-for="f in facets" :key="f.id" :data-filter="f.id" open>
         <summary>{{f.title}}<Ic name="chevronDown" :size="14"/></summary>
         <button v-for="o in f.options" :key="o.value" class="market-option" type="button" :aria-pressed="filters[f.id].includes(o.value)"
           :disabled="!o.count && !filters[f.id].includes(o.value)" @click="toggle(f.id,o.value)">
@@ -3204,7 +3221,7 @@
       <div v-else-if="view==='health' && canShowHealth" class="market-monitor-list">
         <article v-for="r in list" :key="r.model">
           <ModelStatus :status="r.status" :state="r.health" :label="healthText[r.health]">
-            <button @click="detail=r" type="button" :aria-label="'查看 '+r.model+' 监测详情'">{{r.title||r.model}} API 服务<Ic name="info" :size="15"/></button>
+            <button @click="detail=r" type="button" :aria-label="'查看 '+modelPath(r)+' 监测详情'">{{modelPath(r)}} API 服务<Ic name="info" :size="15"/></button>
           </ModelStatus>
         </article>
       </div>
@@ -3212,8 +3229,11 @@
         <article class="market-card" v-for="r in list" :key="r.model">
           <div class="market-identity">
             <span class="market-logo"><PIcon :model="r.p" :size="24"/></span>
-            <button type="button" @click="detail=r" :title="r.model"><b>{{r.title || r.model}}</b><small>{{r.p.n}}{{r.title?' · '+r.model:''}}</small></button>
-            <button v-if="!r.variants.length" class="market-copy" type="button" @click="copy(r.model,'已复制模型名')" :aria-label="'复制名称 '+r.model" title="复制名称"><Ic name="copy" :size="16"/></button>
+            <button type="button" @click="detail=r" :title="modelPath(r)">
+              <b><span v-if="channelFor(r)" class="market-channel">{{channelFor(r)}}<i>/</i></span>{{r.model}}</b>
+              <small>{{r.p.n}}<template v-if="r.info.channel.length>1"> · {{r.info.channel.length}} 个渠道</template>{{r.title?' · '+r.title:''}}</small>
+            </button>
+            <button v-if="!r.variants.length" class="market-copy" type="button" @click="copy(r.model,'已复制模型 ID')" :aria-label="'复制模型 ID '+r.model" title="复制调用所用的模型 ID"><Ic name="copy" :size="16"/></button>
           </div>
           <p v-if="r.description" :title="r.description">{{r.description}}</p>
           <div class="market-tags">
@@ -3239,7 +3259,7 @@
             <button type="button" @click="detail=r" :aria-label="'查看 '+r.model+' 详情'">查看详情</button>
             <button v-if="showPrices&&!r.variants.length" type="button" @click="compareWith(r)">试算</button>
             <n-button v-if="r.variants.length" type="primary" secondary size="small" @click="detail=r">选择规格</n-button>
-            <n-button v-else-if="r.chat && $site.features.playground!==false" type="primary" secondary size="small" @click="go(tryModel(r.model))">{{d.guest?'登录试用':'试调'}}<Ic name="arrowUpRight" :size="14"/></n-button>
+            <n-button v-else-if="r.chat && $site.features.playground!==false" type="primary" secondary size="small" @click="go(tryModel(r.model))">{{d.guest?'登录试用':'试调'}}</n-button>
             <n-button v-if="r.media?.[r.model] && $site.features.media!==false" type="primary" secondary size="small" @click="go(mediaLink(r,r.model))">{{d.guest?'登录生成':'生成'}}</n-button>
           </footer>
         </article>
@@ -3275,7 +3295,7 @@
 <n-drawer :show="!!detail" width="min(500px, 100vw)" placement="right"
   @update:show="v => { if (!v) detail = null }">
   <n-drawer-content v-if="detail" closable :native-scrollbar="false"
-    :title="detail.model">
+    :title="modelPath(detail)">
     <n-space align="center" :size="9" style="margin:-4px 0 2px">
       <PIcon :model="detail.model" :size="18"/>
       <n-text depth="3" style="font-size:12.5px">
@@ -3285,9 +3305,13 @@
         {{ MODE[detail.billing_mode] || '混合计费' }}</n-tag>
     </n-space>
 
+    <div v-if="detail.info.channel.length" class="market-channels">
+      <span>渠道</span><b v-for="c in detail.info.channel" :key="c">{{c}}</b>
+      <small>渠道用于筛选，调用时由网关自动路由。复制模型 ID 即可接入。</small>
+    </div>
     <n-divider style="margin:16px 0 14px"/>
     <div v-if="canShowHealth" class="market-detail">
-      <div><b>{{detail.model}} · API 服务</b></div>
+      <div><b>{{modelPath(detail)}} · API 服务</b></div>
       <ModelStatus :status="detail.status" :state="detail.health" :label="healthText[detail.health]"/>
       <p v-if="detail.status?.days">近 {{detail.status.days}} 天 · 绿为正常，黄为偏慢，橙为部分异常，红为不可用，灰为未检测。按有记录的分钟统计，多渠道任一可用即为成功。</p>
       <p v-if="detail.status?.checked_at">最近检测 {{absTime(detail.status.checked_at)}} · 首字 {{timing(detail.status.ttft_ms)}} · 耗时 {{timing(detail.status.latency_ms)}}</p>
@@ -3343,7 +3367,7 @@
 
     <n-divider style="margin:18px 0 14px"/>
     <div v-if="detail.chat && !detail.variants.length" class="project-links">
-      <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(detail.model)">查看接入代码 ↗</a>
+      <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(detail.model)">查看接入代码</a>
     </div>
     <SectionHead icon="cube" title="怎么调用"
       :sub="detail.variants.length

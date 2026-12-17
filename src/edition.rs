@@ -108,6 +108,10 @@ pub(crate) fn payment(name: &str) -> Option<&'static dyn Payment> {
 }
 
 pub trait Channels: Sync {
+    /// Public identifier for an enabled route in the model catalog.
+    fn catalog_name<'a>(&self, name: &'a str) -> &'a str {
+        name
+    }
     fn mount(&self, db: &Connection, out: &mut Vec<Value>) -> Result<()>;
     fn registered(&self, name: &str) -> bool;
     fn normalize<'a>(&self, name: &'a str) -> &'a str;

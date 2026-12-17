@@ -93,6 +93,32 @@ function fixture(t) {
 
 module.exports = { fixture };
 
+test('catalog lists only enabled channels and preserves callable model IDs', async t => {
+  const { start, listen } = fixture(t);
+  const port = await listen(http.createServer((req, res) => res.end('{"data":[]}')));
+  const login = {email:'catalog@example.org', password:'catalog-fixture'};
+  const {api} = await start({AUTO_SETUP:'true', ADMIN_EMAIL:login.email, ADMIN_PASSWORD:login.password});
+  const {token} = await api('/api/login', login);
+  for (const name of ['south','north','paused','offline']) {
+    await api('/api/admin/channels', {name, type:'openai', models:['chat-1'],
+      base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-key',model_map:{'chat-1':'internal-alias'}},token);
+  }
+  await api('/api/admin/pricing',{model_pattern:'chat-1',billing_mode:'token',input_price:1,output_price:2},token);
+  await api('/api/admin/channels/offline/switch',{disabled:true},token,200,'PATCH');
+  await api('/api/admin/models',{model:'chat-1',revision:0,published:true,display_order:0,disabled_channels:['paused']},token,200,'PUT');
+  for (const user of [null,token]) {
+    const {data} = await api('/api/models', null, user);
+    assert.equal(data.length,1);
+    assert.equal(data[0].model,'chat-1');
+    assert.deepEqual(data[0].channels,['north','south']);
+    assert.doesNotMatch(JSON.stringify(data),/internal-alias|127\.0\.0\.1|fixture-key|"routes"/);
+  }
+  for (const name of ['north','south']) {
+    await api('/api/admin/channels/'+name+'/switch',{disabled:true},token,200,'PATCH');
+  }
+  assert.deepEqual((await api('/api/models')).data,[]);
+});
+
 test('setup wizard is single-use and a restart preserves the existing administrator', async t => {
   const { start } = fixture(t);
   const site = await start();

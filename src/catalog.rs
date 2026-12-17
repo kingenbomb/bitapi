@@ -167,15 +167,25 @@ pub fn public(
         if m["state"] != "listed" {
             continue;
         }
-        let chat = m["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["active"] == true && r["chat"] == true);
         if team.is_some_and(|id| !id.allows(text(&m["model"]))) {
             continue;
         }
-        let mut d = json!({"model":m["model"],"chat":chat,"shared_key":m["routes"].as_array().unwrap().iter().any(|r|r["shared_key"]==true),"variants":[],"kind":m["routes"][0]["kind"]});
+        let routes = m["routes"].as_array().unwrap();
+        let active = routes.iter().filter(|r| r["active"] == true);
+        let chat = active.clone().any(|r| r["chat"] == true);
+        // Expose only public identifiers, never routing order, weights or account data.
+        let channels: std::collections::BTreeSet<_> = active
+            .map(|route| {
+                let name = text(&route["name"]);
+                edition::current()
+                    .channels
+                    .map_or(name, |ext| ext.catalog_name(name))
+            })
+            .collect();
+        let mut d = json!({
+            "model":m["model"], "channels":channels, "chat":chat, "variants":[],
+            "shared_key":routes.iter().any(|r|r["shared_key"]==true), "kind":routes[0]["kind"]
+        });
         if let Some(v) = &state {
             d["status"] = v[text(&m["model"])].clone();
         }
