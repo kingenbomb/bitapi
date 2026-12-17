@@ -105,7 +105,8 @@ async fn probe(
     // Account tests always send the fixed diagnostic prompt.
     input["messages"] = json!([{"role":"user","content":prompt}]);
     let response = if r.provider == "gpt" {
-        match super::codex::start(app, r, &input, None, false, None).await {
+        let session_id = super::codex_cache_session(r, "admin-diagnostic");
+        match super::codex::start(app, r, &input, None, false, &session_id, None).await {
             Ok(response) => response,
             Err(e) if matches!(e.0.as_u16(), 401..=403 | 429) => {
                 return Ok(json!({"ok":false,"error_code":e.0.as_u16(),"error":e.1}));
@@ -357,7 +358,8 @@ pub(crate) async fn due(app: &App) -> Result<()> {
 async fn generate(app: &App, r: &Route, prompt: &str) -> Result<Vec<Value>> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let payload = json!({"input":prompt,"tools":[{"type":"image_generation","quality":"low","output_format":"png"}],"tool_choice":{"type":"image_generation"}});
-    let res = codex::start(app, r, &json!({}), Some(&payload), false, None).await?;
+    let session_id = super::codex_cache_session(r, "admin-image-diagnostic");
+    let res = codex::start(app, r, &json!({}), Some(&payload), false, &session_id, None).await?;
     let result: Value = serde_json::from_slice(&read_response(res).await?)
         .map_err(|_| Error::upstream("生图响应无效"))?;
     let mut images = Vec::new();

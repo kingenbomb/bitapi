@@ -322,6 +322,7 @@ pub(super) async fn start(
     body: &Value,
     raw: Option<&Value>,
     compact: bool,
+    session_id: &str,
     ws: Option<&socket::Session>,
 ) -> Result<reqwest::Response> {
     let mut payload = if let Some(v) = raw {
@@ -394,9 +395,11 @@ pub(super) async fn start(
         "responses"
     };
     let mut res = if let Some(session) = ws {
-        session.create(app, r, payload).await?
+        session.create(app, r, payload, session_id).await?
     } else {
-        let req = pool::native::request(app, r.aid, reqwest::Method::POST, path).await?;
+        let req = pool::native::request(app, r.aid, reqwest::Method::POST, path)
+            .await?
+            .header("session_id", session_id);
         channels::with_headers(req, &r.policy["header_overrides"])?
             .timeout(Duration::from_secs(r.timeout))
             .json(&payload)
@@ -568,7 +571,7 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|s| s.to_str().ok())
-        .is_some_and(|s| s.starts_with("text/event-stream"))
+        .is_none_or(|s| s.starts_with("text/event-stream"))
     {
         let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
             .map_err(|_| invalid())?;

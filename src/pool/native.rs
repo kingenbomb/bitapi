@@ -527,9 +527,11 @@ pub(crate) async fn socket_request(
     app: &App,
     id: i64,
     headers: &Value,
+    session_id: &str,
 ) -> Result<(reqwest::RequestBuilder, [u8; 32])> {
     let (auth, p) = authorize(app, id, false).await?;
-    let req = authorized(app, &auth, &p, reqwest::Method::GET, "responses")?;
+    let req = authorized(app, &auth, &p, reqwest::Method::GET, "responses")?
+        .header("session_id", session_id);
     let mut key = Sha256::new();
     key.update(id.to_be_bytes());
     for v in [
@@ -552,9 +554,16 @@ fn authorized(
     path: &str,
 ) -> Result<reqwest::RequestBuilder> {
     let url = endpoint(&format!("{}/{path}", base()))?;
+    let version = opt("GPT_CLIENT_VERSION", "0.177.4");
     let mut req = proxies::client(app, p)?
         .request(method, url)
-        .bearer_auth(required(auth, "access_token")?);
+        .bearer_auth(required(auth, "access_token")?)
+        .header("originator", "codex_cli_rs")
+        .header("version", &version)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("codex_cli_rs/{version} (Ubuntu 22.4.0; x86_64) xterm-256color"),
+        );
     if let Some(account) = auth["account_id"].as_str().filter(|s| !s.is_empty()) {
         req = req.header("chatgpt-account-id", account);
     }
@@ -728,7 +737,7 @@ pub(crate) fn visible(meta: &Value) -> Vec<String> {
     }
     set.into_iter().collect()
 }
-pub(super) fn rebuild(c: &Connection) -> Result<()> {
+pub(crate) fn rebuild(c: &Connection) -> Result<()> {
     let mut all = std::collections::BTreeSet::new();
     for row in rows(
         c,
@@ -736,6 +745,16 @@ pub(super) fn rebuild(c: &Connection) -> Result<()> {
         [edition::current().legacy_accounts],
     )? {
         all.extend(visible(&decode(&row["meta"], json!({}))));
+    }
+    if edition::current().legacy_accounts
+        && !all.is_empty()
+        && scalar(c, "SELECT count(*) FROM channels WHERE name='gpt'", [])? == 0
+    {
+        let at = now();
+        c.execute(
+            "INSERT INTO channels(name,type,base_url,chat_path,models,headers,model_map,created_at,updated_at) VALUES('gpt','gpt',?,'/responses',?,'{}','{}',?,?)",
+            params![base(), json!(all).to_string(), at, at],
+        )?;
     }
     c.execute(
         "UPDATE channels SET models=?,updated_at=? WHERE name='gpt' AND type='gpt'",

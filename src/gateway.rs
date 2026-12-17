@@ -724,6 +724,59 @@ async fn compatible_request(
         .into())
 }
 
+fn cache_session_key(call: &Call, body: &Value) -> String {
+    body["prompt_cache_key"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            ["session_id", "x-session-id", "x-codex-session-id"]
+                .iter()
+                .map(|name| call.header(name))
+                .find(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            ["authorization", "x-api-key"]
+                .iter()
+                .map(|name| call.header(name))
+                .find(|value| !value.is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}:{}", call.session_uid.unwrap_or_default(), call.ip))
+}
+
+fn codex_cache_session(route: &Route, session: &str) -> String {
+    use sha2::Digest;
+
+    let mut digest = sha2::Sha256::new();
+    digest.update(route.aid.to_be_bytes());
+    digest.update([0]);
+    digest.update(session.as_bytes());
+    hex::encode(digest.finalize())
+}
+
+fn codex_affinity(route: &Route, session: &str) -> u64 {
+    use sha2::Digest;
+
+    let mut digest = sha2::Sha256::new();
+    digest.update(session.as_bytes());
+    digest.update([0]);
+    digest.update(route.aid.to_be_bytes());
+    u64::from_be_bytes(digest.finalize()[..8].try_into().unwrap())
+}
+
+fn prefer_gpt_session(choices: &mut [Route], session: &str) {
+    let mut gpt = choices
+        .iter()
+        .filter(|route| route.provider == "gpt")
+        .cloned()
+        .collect::<Vec<_>>();
+    gpt.sort_by_key(|route| std::cmp::Reverse(codex_affinity(route, session)));
+    let mut preferred = gpt.into_iter();
+    for route in choices.iter_mut().filter(|route| route.provider == "gpt") {
+        *route = preferred.next().unwrap();
+    }
+}
+
 async fn send_attempt(
     app: &App,
     route: &Route,
@@ -747,12 +800,14 @@ async fn send_attempt(
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
         }
+        let session_id = codex_cache_session(route, &cache_session_key(cx, &attempt));
         return codex::start(
             app,
             route,
             &attempt,
             (wire == Wire::Responses || kind == "compact").then_some(&cx.body),
             kind == "compact",
+            &session_id,
             cx.upstream_ws.as_ref(),
         )
         .await;
@@ -930,6 +985,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     if int(&q.body["n"]) > 1 {
                         choices.retain(|r| !r.responses_upstream);
                     }
+                    let cache_session = cache_session_key(&q, &q.body);
+                    prefer_gpt_session(&mut choices, &cache_session);
                     let mut options = choices.into_iter();
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)?;
@@ -1083,7 +1140,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                 .body(reqwest::Body::from(codex::frame(&event)))
                 .unwrap()
                 .into();
-        } else if !mime.starts_with("text/event-stream") {
+        } else if !mime.is_empty() && !mime.starts_with("text/event-stream") {
             ctx.finish("error").await?;
             return Err(Error::upstream("上游未返回事件流"));
         }

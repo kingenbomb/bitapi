@@ -2696,7 +2696,8 @@ html.dark .channel-model-list { color-scheme:dark; }
 .al-tools {flex-wrap:wrap;gap:8px}
 .al-tools .n-upload {width:auto;display:inline-flex}
 .al-table {width:100%;table-layout:fixed;border-spacing:0;border-collapse:collapse;font-size:14px;text-align:left}
-.al-table :is(th,td) {padding:15px 10px;vertical-align:middle;line-height:1.55;overflow-wrap:anywhere}
+.al-table :is(th,td) {padding:10px;vertical-align:top;line-height:1.55;overflow-wrap:anywhere}
+.al-table th {vertical-align:middle}
 .al-table :is(th,td):first-child {padding-left:22px}
 .al-table :is(th,td):last-child {padding-right:16px}
 .al-table th {

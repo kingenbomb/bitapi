@@ -177,7 +177,7 @@ fn query(c: &Connection, cx: &Call, field: Option<i64>) -> Result<(String, Vec<V
         account_expires_at>0 AND account_expires_at<=?1 expired FROM accounts),
         list AS (SELECT *,CASE WHEN kind='apikey' THEN 'key' ELSE 'account' END pool_kind,
         status='active' AND paused=0 AND temp_until<=?1 AND upstream_until<=?1 AND (auto_pause_on_expired=0 OR NOT expired) AND
-        kind='apikey' AND (coalesce(proxy_id,0)=0 OR proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!='')) AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND coalesce(json_extract(meta,'$.shared_key'),0)=coalesce((SELECT shared_key FROM channels WHERE name=base.channel),0) AND channel IN (SELECT value FROM json_each(?2)) ready FROM base)
+        (kind='apikey' OR channel='gpt') AND (coalesce(proxy_id,0)=0 OR proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!='')) AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND coalesce(json_extract(meta,'$.shared_key'),0)=coalesce((SELECT shared_key FROM channels WHERE name=base.channel),0) AND channel IN (SELECT value FROM json_each(?2)) ready FROM base)
         SELECT * FROM list WHERE {w}");
     Ok((sql, p))
 }
@@ -289,7 +289,7 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
         item["paused"] = json!(row["paused"] == 1);
         item["expired"] = json!(row["expired"] == 1);
         item["schedulable"] =
-            json!(row["ready"] == 1 && !over_limit(c, &row)? && item["has_api_key"] == true);
+            json!(row["ready"] == 1 && !over_limit(c, &row)? && (item["has_api_key"] == true || row["channel"] == "gpt"));
         let label = if item["paused"] == true {
             "已停用"
         } else if int(&row["temp_until"]) > at {
