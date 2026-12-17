@@ -27,6 +27,7 @@ pub mod db;
 mod funds;
 mod gateway;
 mod guard;
+mod image_edit;
 mod keys;
 mod mail;
 mod market;
@@ -378,6 +379,7 @@ pub struct Call {
     models: Vec<String>,
     session_uid: Option<i64>,
     audio: Option<audio::Upload>,
+    image_edit: Option<image_edit::Upload>,
     upstream_ws: Option<gateway::socket::Session>,
 }
 impl Call {
@@ -503,6 +505,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         models,
         session_uid: None,
         audio: None,
+        image_edit: None,
         upstream_ws: None,
     };
     if call.method == "GET"
@@ -518,9 +521,15 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         parts.headers = call.headers.clone();
         return audio::submit(&app, call, Request::from_parts(parts, body)).await;
     }
-    let raw = to_bytes(body, app.max_request_bytes)
-        .await
-        .map_err(|_| Error::new(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大".into()))?;
+    if call.method == "POST" && call.path == "/v1/images/edits" {
+        parts.headers = call.headers.clone();
+        return image_edit::submit(&app, call, Request::from_parts(parts, body)).await;
+    }
+    let mut raw = Some(
+        to_bytes(body, app.max_request_bytes)
+            .await
+            .map_err(|_| Error::new(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大".into()))?,
+    );
     if let Some(login) = edition::current().login
         && call.method == "GET"
         && call.path == login.callback_path()
@@ -529,20 +538,21 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         return login.callback(&app, &call).await;
     }
     if call.path == "/mcp" || call.path.starts_with("/mcp/") || call.path == "/admin/mcp/keys" {
-        return mcp::handle(&app, call, raw).await;
+        return mcp::handle(&app, call, raw.take().unwrap_or_default()).await;
     }
     if call.path.starts_with("/pay/notify/") {
         let query = parts.uri.query().unwrap_or("");
-        if !query.is_empty() && !raw.is_empty() {
+        let body_bytes = raw.take().unwrap_or_default();
+        if !query.is_empty() && !body_bytes.is_empty() {
             return Err(Error::bad("请勿混用两种通知参数"));
         }
         return payment::callback(
             &app,
             &call,
-            if raw.is_empty() {
+            if body_bytes.is_empty() {
                 query.as_bytes()
             } else {
-                &raw
+                &body_bytes
             },
         )
         .await;
@@ -550,8 +560,14 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
     if call.path.starts_with("/pay/return/") && call.method == "GET" {
         return Ok(Redirect::to("/portal#/wallet").into_response());
     }
-    if !raw.is_empty() && call.path != "/api/admin/plugins/magpie/upload" {
-        call.body = serde_json::from_slice(&raw).map_err(|_| Error::bad("无效的 JSON"))?;
+    if call.path != "/api/admin/plugins/magpie/upload"
+        && !call
+            .path
+            .starts_with("/api/admin/plugins/magpie/fingerprint/api/")
+        && let Some(body_bytes) = raw.take()
+        && !body_bytes.is_empty()
+    {
+        call.body = serde_json::from_slice(&body_bytes).map_err(|_| Error::bad("无效的 JSON"))?;
     }
     if call.path == "/invite" && call.method == "GET" {
         let code = call.query("ref").trim().to_uppercase();
@@ -697,7 +713,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
     };
     let result = match (cx.method.as_str(), cx.path.as_str()) {
         ("POST", "/api/admin/plugins/magpie/upload") => {
-            market::upload::preview(&app, int(&user["id"]), raw).await
+            market::upload::preview(&app, int(&user["id"]), raw.take().unwrap_or_default()).await
         }
         (_, p)
             if p.starts_with("/api/admin/plugins/magpie/fingerprint/api/")
@@ -718,7 +734,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                     &app,
                     &cx,
                     p.trim_start_matches("/api/admin/plugins/magpie/fingerprint/api/"),
-                    raw,
+                    raw.take().unwrap_or_default(),
                 )
                 .await
             };

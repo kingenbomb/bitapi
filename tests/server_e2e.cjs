@@ -273,3 +273,61 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   assert.equal((await api('/api/referrals', null, admin)).available, 0);
   assert.equal(await balance(), 25);
 });
+
+test('image edits preserve files, charge once and never fall back to generation on bad input', async t => {
+  const {start, listen} = fixture(t);
+  const seen = [];
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWXkAAAAASUVORK5CYII=', 'base64');
+  const upstream = await listen(http.createServer(async (req, res) => {
+    const data = await new Request('http://127.0.0.1/', {
+      method: 'POST', headers: req.headers, body:req, duplex:'half',
+    }).formData();
+    const files = await Promise.all([...data.values()].filter(v => typeof v !== 'string')
+      .map(async file => Buffer.from(await file.arrayBuffer())));
+    seen.push({path:req.url, model:data.get('model'), prompt:data.get('prompt'),
+      count:data.getAll('image[]').length, single:data.has('image'), mask:data.has('mask'), files});
+    res.writeHead(200, {'content-type':'application/json'});
+    res.end(JSON.stringify({data:[{b64_json:png.toString('base64')}]}));
+  }));
+  const login = {email:'edits@example.org',password:'image-test-only'};
+  const {root,api} = await start({AUTO_SETUP:'true', ADMIN_EMAIL:login.email, ADMIN_PASSWORD:login.password,
+    BITAPI_PAYMENT_PROVIDERS:'mock', BITAPI_MEDIA_TTL:'0'});
+  const {token} = await api('/api/login',login);
+  const group = await api('/api/admin/groups',{name:'images',billing_policy:'balance',rate_multiplier:1,
+    supported_models:['*'],concurrency_limit:0},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
+  const model = 'local-image';
+  await api('/api/admin/channels',{name:'test-edits',type:'image',api_key:'test-key',
+    base_url:'http://127.0.0.1:'+upstream+'/v1',models:[model]},token);
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  const {key} = await api('/api/keys',{name:'image-test',quota:2,allowed_models:[model]},token);
+  const request = () => {
+    const body = new FormData();
+    body.append('prompt','masked');
+    body.append('model',model);
+    for (const name of ['image[]','image[]','mask']) body.append(name,new Blob([png]),'fixture.png');
+    return fetch(root+'/v1/images/edits', {method:'POST', body,
+      headers:{Authorization:'Bearer '+key,'X-Request-ID':'edit-1'},signal:AbortSignal.timeout(15000)});
+  };
+  const first = await request();
+  assert.equal(first.status,200,await first.text());
+  assert.equal((await request()).status,409);
+  const body = {kind:'image',model,prompt:'single',images:[{filename:'sample.png',data:png.toString('base64')}]};
+  const result = await api('/api/playground/media',body,token);
+  assert.equal(result.data.length,1);
+  assert.ok(result.request_id);
+  for (const images of ['bad', ['bm90LXBuZw=='], Array(5).fill(body.images[0])]) {
+    await api('/api/playground/media',{...body,images},token,400);
+  }
+  assert.deepEqual(seen, [
+    {path:'/v1/images/edits',model,prompt:'masked',count:2,single:false,mask:true,files:[png,png,png]},
+    {path:'/v1/images/edits',model,prompt:'single',count:0,single:true,mask:false,files:[png]},
+  ]);
+  assert.equal((await api('/api/billing',null,token)).balance,3);
+  for (const rid of ['edit-1',result.request_id]) {
+    const usage = await api('/api/usage?request_id='+rid,null,token);
+    assert.equal(usage.total,1);
+    assert.equal(usage.recent[0].actual_cost,1);
+  }
+});

@@ -1820,7 +1820,7 @@ a.dash-row:hover b { color:var(--console-accent); }
 }
 @media(max-width:600px) {
   .studio { min-height:445px; }
-  .studio-top { gap:6px; }
+  .studio-top { gap:6px; flex-wrap:wrap; }
   .studio-top h1 { font-size:18px; }
   .studio-prompts { gap:6px; }
   .studio-prompts button { padding:9px; font-size:12px; min-height:42px; }

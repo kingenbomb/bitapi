@@ -240,9 +240,12 @@
     :label="item.key==='today_cost'?'今日用量':item.label" :value="value(item)"/>
 </div>`;
 
+  /* 官方品牌图标要在模板里用,包一层组件;和 Ic 对 ICONS 的关系一样。 */
+  const PIcon = { props: ["model", "size"],
+    render() { return P.provIcon(this.model, this.size); } };
   P.UI = {
     groupNavigation, tableView, responsiveColumns, stackedColumns,
-    components:{ MetricGrid:P.OverviewMetrics, MetricSection, InfoTip, ActionMenu, LookupInput, RecordPanel, FilterField,
+    components:{ PIcon, MetricGrid:P.OverviewMetrics, MetricSection, InfoTip, ActionMenu, LookupInput, RecordPanel, FilterField,
       QueryActions, ColumnPicker, ColumnButton, RefreshButton, RecordPager, MetricsPill },
     install(app) {
       for (const [name, component] of Object.entries(P.UI.components)) app.component(name, component);

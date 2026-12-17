@@ -839,6 +839,22 @@
       tokenSource: ({ estimate: "估算", upstream: "上游实测", per_request: "按次" })[row.token_source] || row.token_source || null,
     };
   }
+  // Use only the prices and TTL breakdown frozen at settlement.
+  function cacheWriteParts(r) {
+    const total = r.cacheWrite;
+    if (!(total > 0)) return [];
+    const base = r.px?.cw ?? r.px?.i;
+    const a = r.cacheWrite30m, b = r.cacheWrite12h, other = r.cacheWriteUnclassified;
+    if (r.cacheWriteTTLValid === true && [a,b,other].every(n => Number.isSafeInteger(n) && n >= 0)
+      && a + b + other === total) {
+      return [
+        {label:"写入 · 30 分钟", tokens:a, price:r.px?.cw30},
+        {label:"写入 · 12 小时", tokens:b, price:r.px?.cw12},
+        {label:"写入 · 未分档", tokens:other, price:base},
+      ].filter(part => part.tokens > 0);
+    }
+    return [{label:"输入 · 缓存写", tokens:total, price:base}];
+  }
   const tpsOf = (r) => (r.ms > 0 && r.o > 0 ? Math.round(r.o / (r.ms / 1000)) : 0);
   const kindOf = (r) => (!r.ok ? ["失败", C.err]
     : r.free ? ["免费", sem("success")] : ["消耗", null]);
@@ -921,9 +937,7 @@
       ]), { class: "usage-token-hint", tip: [tipRow("输入", nf(r.i), CT.in), tipRow("输出", nf(r.o), CT.out),
         tipRow("缓存读取", read, CT.cr),
         tipRow("缓存写入", write, CT.cw),
-        r.cacheWrite30m == null ? null : tipRow("写入 · 30 分钟", nf(r.cacheWrite30m), CT.cw),
-        r.cacheWrite12h == null ? null : tipRow("写入 · 12 小时", nf(r.cacheWrite12h), CT.cw),
-        r.cacheWriteUnclassified ? tipRow("写入 · 未分档", nf(r.cacheWriteUnclassified), CT.cw) : null,
+        ...(r.cacheWriteTTLValid ? cacheWriteParts(r).map(part => tipRow(part.label, nf(part.tokens), CT.cw)) : []),
         r.cacheWriteTTLValid === false ? h("div", { class: "usage-tip-note" },
           "上游写入分档不完整或与合计不符，按合计和基础写入价结算。") : null,
         r.ctx == null ? null : tipRow("判定 ctx", nf(r.ctx) +
@@ -1714,7 +1728,7 @@
     BarChart: BarChart, Donut: Donut, Avatar: Avatar,
     shrinkAvatar: shrinkAvatar, AVATAR_MAX: AVATAR_MAX,
     elapsedLv: elapsedLv, frtLv: frtLv, tpsOf: tpsOf, kindOf: kindOf,
-    normUsage: normUsage, usageAmount: usageAmount, END_TEXT: END_TEXT, EXPIRY_PRESETS: EXPIRY_PRESETS,
+    normUsage: normUsage, cacheWriteParts, usageAmount: usageAmount, END_TEXT: END_TEXT, EXPIRY_PRESETS: EXPIRY_PRESETS,
     usageColumns: usageColumns, usageHint: usageHint,
     CCSWITCH_APPS: CCSWITCH_APPS, ccServerAddress: ccServerAddress,
     buildCCSwitchURL: buildCCSwitchURL, ccLoadModels: ccLoadModels,

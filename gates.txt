@@ -10,5 +10,6 @@ node --test tests/*.cjs
 # tests/assets.cjs 核对静态引用、Git 跟踪、模块关系及构建入口。
 # tests/portal_pool_runtime.cjs、tests/model_cache_chart_runtime.cjs、
 # tests/usage_cache_runtime.cjs 回放 Vue 组件、用量和缓存费用。
+# tests/playground_runtime.cjs 验证本机历史隔离、跨标签删除、参考图读取和分档费用。
 # tests/server_e2e.cjs 在临时目录拉起实际二进制、模拟邮件和上游，验证初始化与计费。
 # 指定 BITAPI_TEST_BIN 可改测 cargo build --release --locked 生成的可执行文件。
