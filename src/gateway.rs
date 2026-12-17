@@ -657,6 +657,11 @@ fn stream_required(status: u16, body: &[u8]) -> bool {
         || message.contains("streaming is required")
 }
 
+enum Upload<'a> {
+    Audio(&'a audio::Upload),
+    ImageEdit(&'a image_edit::Upload),
+}
+
 // Share the exact transport and bounded stream-required retry with admin
 // probes. A different HTTP status is handled by the ordinary routing path.
 async fn compatible_request(
@@ -664,7 +669,7 @@ async fn compatible_request(
     route: &Route,
     url: &str,
     mut payload: Value,
-    audio: Option<&audio::Upload>,
+    upload: Option<Upload<'_>>,
     allow_stream_retry: bool,
     limit: usize,
 ) -> Result<reqwest::Response> {
@@ -674,10 +679,10 @@ async fn compatible_request(
             .post(url)
             .bearer_auth(&route.secret)
             .timeout(Duration::from_secs(route.timeout));
-        let req = if let Some(audio) = audio {
-            req.multipart(audio.form(&route.mapped)?)
-        } else {
-            req.json(body)
+        let req = match &upload {
+            Some(Upload::Audio(audio)) => req.multipart(audio.form(&route.mapped)?),
+            Some(Upload::ImageEdit(edit)) => req.multipart(edit.form(&route.mapped, body)?),
+            None => req.json(body),
         };
         channels::with_headers(req, &route.headers)
     };
@@ -723,11 +728,15 @@ async fn send_attempt(
     app: &App,
     route: &Route,
     cx: &Call,
+    image_edit: Option<&image_edit::Upload>,
     wire: Wire,
     kind: &str,
     mut attempt: Value,
 ) -> Result<reqwest::Response> {
     if route.provider.starts_with("site-") {
+        if image_edit.is_some() {
+            return Err(Error::bad("当前上游渠道不支持图生图"));
+        }
         return edition::current()
             .channels
             .ok_or_else(Error::missing)?
@@ -735,6 +744,9 @@ async fn send_attempt(
             .await;
     }
     if route.provider == "gpt" {
+        if image_edit.is_some() {
+            return Err(Error::bad("当前上游渠道不支持图生图"));
+        }
         return codex::start(
             app,
             route,
@@ -746,6 +758,9 @@ async fn send_attempt(
         .await;
     }
     if route.provider.starts_with("mp-") || route.provider == "anthropic-messages" {
+        if image_edit.is_some() {
+            return Err(Error::bad("当前上游渠道不支持图生图"));
+        }
         return plugin(app, route, &attempt).await;
     }
     if route.responses_upstream {
@@ -755,12 +770,22 @@ async fn send_attempt(
             codex::responses_request(&attempt)?
         };
     }
+    let url = if image_edit.is_some() {
+        image_edit::edit_url(&route.url, &route.base)
+    } else {
+        route.url.clone()
+    };
+    let upload = cx
+        .audio
+        .as_ref()
+        .map(Upload::Audio)
+        .or_else(|| image_edit.map(Upload::ImageEdit));
     compatible_request(
         app,
         route,
-        &route.url,
+        &url,
         attempt,
-        cx.audio.as_ref(),
+        upload,
         kind == "chat" && !route.responses_upstream,
         64 * 1024 * 1024,
     )
@@ -820,6 +845,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     {
         return Err(Error::bad("messages 不能为空"));
     }
+    let image_edit = cx.image_edit.take();
+    let is_image_edit = image_edit.is_some();
     let cx = Arc::new(cx);
     let q = cx.clone();
     let worker = app.clone();
@@ -856,6 +883,12 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                         channels::load(tx)?,
                     )
                     .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
+                    if is_image_edit {
+                        choices.retain(|r| matches!(r.provider.as_str(), "openai" | "image"));
+                        if choices.is_empty() {
+                            return Err(Error::bad("该模型暂无支持图生图的渠道"));
+                        }
+                    }
                     let image_tool = q.body["tools"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|t| t["type"] == "image_generation"));
@@ -968,14 +1001,15 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         }
         attempt["model"] = json!(route.mapped);
         channels::apply_param_override(&mut attempt, &route.param_override);
-        let (status, error) = match send_attempt(&app, &route, &cx, wire, kind, attempt).await {
-            Ok(r) if r.status().is_success() => break Ok(r),
-            Ok(r) => (
-                r.status().as_u16(),
-                Error::upstream(format!("上游返回 HTTP {}", r.status().as_u16())),
-            ),
-            Err(e) => (e.0.as_u16(), e),
-        };
+        let (status, error) =
+            match send_attempt(&app, &route, &cx, image_edit.as_ref(), wire, kind, attempt).await {
+                Ok(r) if r.status().is_success() => break Ok(r),
+                Ok(r) => (
+                    r.status().as_u16(),
+                    Error::upstream(format!("上游返回 HTTP {}", r.status().as_u16())),
+                ),
+                Err(e) => (e.0.as_u16(), e),
+            };
         diagnostics::rejected(&app, &route, status).await;
         if matches!(status, 401..=403 | 429)
             && kind == "chat"
@@ -991,6 +1025,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         upstream_failure = status >= 500;
         break Err(error);
     };
+    drop(image_edit);
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {
@@ -1238,7 +1273,7 @@ pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
             }
             "embeddings"
         }
-        ("POST", "/v1/images/generations") => "image",
+        ("POST", "/v1/images/generations" | "/v1/images/edits") => "image",
         ("POST", "/v1/audio/speech") => "speech",
         ("POST", "/v1/audio/transcriptions") => "transcription",
         ("POST", "/v1/videos/generations") => "video",
@@ -1324,7 +1359,12 @@ pub(crate) async fn playground(app: &App, mut cx: Call, user: Value) -> Result<R
                 if let Some(size) = body["size"].as_str() {
                     payload["size"] = json!(size);
                 }
-                "/v1/images/generations"
+                if let Some(upload) = image_edit::from_playground(body)? {
+                    cx.image_edit = Some(upload);
+                    "/v1/images/edits"
+                } else {
+                    "/v1/images/generations"
+                }
             } else {
                 if let Some(spec) = body["video_spec"].as_str() {
                     if !channels::has(&item["video_specs"], spec) {
