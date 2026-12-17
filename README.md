@@ -1,71 +1,56 @@
-<p align="center">
-  <img src="static/bit-api-icon-180.png" width="76" height="76" alt="bit-api">
-</p>
 <h1 align="center">bit-api</h1>
-<p align="center"><strong>可自托管的 AI 模型网关与管理控制台</strong></p>
-<p align="center">Rust · Axum · PostgreSQL / SQLite · Vue · MIT</p>
+<p align="center"><strong>一个 API，连接多种模型</strong></p>
+<p align="center">自托管 AI 网关与团队控制台 · Rust / Axum · Vue · SQLite / PostgreSQL</p>
 <p align="center">
-  <a href="#运行界面">运行界面</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#接入第一个模型">接入模型</a> ·
-  <a href="#api-接入">API 接入</a> ·
-  <a href="#插件商城">插件商城</a> ·
-  <a href="#生产部署">生产部署</a> ·
-  <a href="#文档导航">文档</a>
+  <a href="#启动服务">启动服务</a> ·
+  <a href="#接入上游">接入上游</a> ·
+  <a href="#发送第一条请求">发送第一条请求</a> ·
+  <a href="#接口与能力">接口与能力</a> ·
+  <a href="#部署与运维">部署与运维</a>
 </p>
 
-bit-api 把多个上游模型服务接到一个 API 地址。管理员维护渠道、账号、价格和访问权限，用户在模型广场选型，用自己的密钥调用模型，再按请求号核对费用。切换同一模型背后的供应商时，客户端可以继续使用原来的地址和模型名。
+[![bit-api 首页，选择模型后可直接查看接入示例](docs/images/home.png)](docs/images/home.png)
 
-**已有站点账号？** 前往「API 密钥」创建密钥，按 [API 接入](#api-接入) 配置客户端。自行部署可免 SMTP 创建管理员。调用模型前，请准备有权使用的上游凭据。
+bit-api 把多家模型服务接到同一个地址。应用使用 OpenAI 或 Anthropic 兼容接口，团队成员各用自己的密钥。管理员可以在后台更换上游、分配额度、调整价格，客户端沿用原来的模型名和地址。
 
-| 使用场景 | 在 bit-api 中可以做什么 |
-| --- | --- |
-| 选择模型 | 在模型广场按供应商、能力、价格和状态筛选，比较费用，再到在线体验或生图游乐场试用。 |
-| 接入应用 | 使用 OpenAI 或 Anthropic 兼容接口，按密钥限制模型、额度、有效期和来源 IP。 |
-| 分配团队用量 | 邀请成员，签发团队密钥，分配额度或为成员购买订阅席位。 |
-| 运营服务 | 配置多渠道路由和账号池，发布分组价与套餐，管理充值、兑换、邀请返利和售后。 |
-| 排查异常 | 从管理仪表盘进入调用记录，按请求号查看实际渠道、首字延迟、用量来源和结算结果。 |
+**已经有账号？** 在控制台创建一把用户密钥，直接看[调用示例](#发送第一条请求)。自己搭建时，请先准备至少一个有权使用的上游账号或 API Key。
 
-## 运行界面
-
-[![工作台概览，展示个人用量、余额和最近七天的 Token 趋势](docs/images/dashboard.png)](docs/images/dashboard.png)
-
-| 管理仪表盘 | 模型广场 | 首次初始化 |
+| 模型广场 | 个人工作台 | 管理仪表盘 |
 | :---: | :---: | :---: |
-| [![全站请求、活跃用户与渠道资源](docs/images/admin.png)](docs/images/admin.png) | [![按厂商筛选模型，比较单价和可用性](docs/images/plaza.png)](docs/images/plaza.png) | [![通过网页向导创建管理员](docs/images/setup.png)](docs/images/setup.png) |
+| [![按厂商和能力选择模型](docs/images/plaza.png)](docs/images/plaza.png) | [![查看个人余额、用量和趋势](docs/images/dashboard.png)](docs/images/dashboard.png) | [![查看请求、活跃用户和渠道资源](docs/images/admin.png)](docs/images/admin.png) |
+| 对比价格与可用性，在线试调 | 管理密钥、套餐和团队额度 | 跟踪上游状态，按请求核对费用 |
 
-截图来自本地运行的演示实例，点击可查看原图。
+## 启动服务
 
-## 快速开始
-
-**首次创建管理员无需 SMTP。** Docker 默认自动建号，直接运行默认打开网页向导。已有用户的数据库会保留原账号、密码和权限。
-
-### Docker 自动初始化
-
-镜像包含 Rust 服务和插件运行环境。Linux 首次部署时请先给容器用户 UID `10001` 授予挂载目录 `./data` 的写权限，见[部署指南](docs/deploy.md)。
+首次创建管理员无需 SMTP。以下两种方式任选一种，默认使用 SQLite。已有数据库会保留原有账号和密码。
 
 ```bash
 git clone https://github.com/kingenbomb/bitapi.git
 cd bitapi
-# Linux 新安装，在首次启动前设置数据目录属主
+```
+
+### 用 Docker Compose 部署
+
+在 Linux 新安装时，先让容器用户能写入数据目录。镜像包含网关、控制台和插件运行环境。
+
+```bash
 sudo chown 10001:10001 ./data
 docker compose up -d --build --wait
 docker compose logs bit-api | grep 'admin password'
 ```
 
-打开[控制台](http://127.0.0.1:8080/portal#/login)，使用 `admin@example.com` 和日志中的随机密码登录。PowerShell 用 `docker compose logs bit-api | Select-String 'admin password'` 查询。生成的密码只在创建时打印一次，请保管好启动日志，登录后及时改密。
+打开[本机控制台](http://127.0.0.1:8080/portal#/login)，用 `admin@example.com` 和日志中的随机密码登录，首次登录后改密。PowerShell 可用 `docker compose logs bit-api | Select-String 'admin password'` 查询。
 
-如需自定义，首次启动前将 [`.env.example`](.env.example) 复制为 `.env`，按需修改以下变量。
+<details>
+<summary>自定义管理员，或找不到初始密码</summary>
 
-| 变量 | 默认行为 |
-| --- | --- |
-| `AUTO_SETUP` | Docker 默认为 `true`。设为 `false` 可改用网页向导。 |
-| `ADMIN_EMAIL` | 自动创建的管理员登录邮箱，默认 `admin@example.com`。 |
-| `ADMIN_PASSWORD` | 留空时随机生成，指定 8 至 128 位密码时不会打印密码。 |
+首次启动前可将 [`.env.example`](.env.example) 复制为 `.env`，设置 `ADMIN_EMAIL` 和 8 至 128 位的 `ADMIN_PASSWORD`。设为 `AUTO_SETUP=false` 可改用[网页向导](docs/images/setup.png)。
 
-首次启动会为未配置的 JWT 签名密钥、网关主密钥和号池管理密钥生成随机值，保存到数据库同目录的 `bitapi.db.secrets.json`。请将该文件和数据库一起备份。生产站点还需设置 `BITAPI_SITE_URL` 为实际的 HTTPS 地址。
+只有自动建号且未指定密码时，服务才会在创建账号时打印一次随机密码。请限制日志访问。重启容器或修改 `ADMIN_PASSWORD` 都不会重置已有账号。
 
-### 直接运行与网页向导
+</details>
+
+### 用 Rust 从源码运行
 
 安装稳定版 Rust 和本机 C/C++ 编译器，在仓库根目录运行以下命令。
 
@@ -73,46 +58,55 @@ docker compose logs bit-api | grep 'admin password'
 cargo run --release --locked
 ```
 
-打开[初始化向导](http://127.0.0.1:8181/setup)，输入终端显示的 `setup code`，创建管理员后进入[控制台](http://127.0.0.1:8181/portal)。默认数据库为 `data/bitapi-rust.db`。如需自动建号，启动前在进程环境中设置 `AUTO_SETUP=true`。二进制不会自行读取 `.env`。
+打开[初始化向导](http://127.0.0.1:8181/setup)，输入终端显示的 `setup code`，创建管理员后进入[控制台](http://127.0.0.1:8181/portal)。默认数据库为 `data/bitapi-rust.db`。
 
-网关和控制台直接由 Rust 提供，前端无需构建。运行商城第三方插件时还需要 [Node.js 24 和 Bun](docs/deploy.md#喜鹊插件运行环境)。旧版自定义渠道和事件脚本不能直接加载。已有实例请先阅读[升级与恢复](docs/deploy.md#升级与恢复)。
+Rust 直接提供 Vue 和 Naive UI 页面，前端无需单独构建。程序读取进程环境变量，启动时不会自行加载 `.env`。如需运行商城插件，另装 [Node.js 24 和 Bun](docs/deploy.md#喜鹊插件运行环境)。
 
-### 邮件与用户注册
+## 接入上游
 
-管理员登录后，可在「后台设置 → 邮件与通知」配置 SMTP 并测试发信。普通用户邮箱注册需要验证码，默认还需一次性注册邀请码。公开注册只会创建普通用户。找回密码和邮件通知也需要配置发信服务。
+以一个兼容 OpenAI 的对话服务为例。
 
-## 接入第一个模型
+1. 在管理后台的「渠道与资源」中选择「新建兼容渠道」，填写上游地址和 API Key。用「获取模型」选取模型，或手动填写模型名。需要统一对外名称时，在高级设置中配置映射。
+2. 点击「创建并导入 Key」，选一个模型做渠道测试。测试会向上游发请求，可能产生费用。
+3. 在「模型管理」切换到目标用户分组，确认模型已上架、渠道已绑定、分组有访问权。在「模型定价」预览价格后上线渠道。
+4. 回到「模型广场」试调。收到回答后，在个人「调用日志」找到刚才的请求。
 
-以一个 OpenAI 兼容的对话上游为例。
+> 新库的默认分组采用免费策略。给模型设定单价后，免费组仍然不会扣钱包余额。准备收费时，请先检查「用户分组」的计费策略。
 
-1. **选择模型。** 在「管理后台 → 渠道与资源 → 新建兼容渠道」填写上游地址和 API Key，点「获取模型」后勾选需要的模型。渠道名自动生成，可在创建前修改。也可以手动输入模型，在「高级设置」中设置映射。
-2. **创建并测试。** 点「创建并导入 Key」，选择模型进行渠道测试。测试可能消耗上游额度。更多 Key 可在渠道的「管理」菜单中导入。
-3. **检查访问与定价。** 在「模型管理」选择用户分组，确认模型已上架、绑定渠道、分组允许访问且有适用价格。在「模型定价」预览费用，确认后上线渠道。
-4. **用用户身份验证。** 进入「模型广场」选择模型，点击「试调」。收到回复后，到「调用日志」查看本次调用，再为应用创建用户密钥。
+<details>
+<summary>通过插件接入供应商</summary>
 
-> 新库默认分组采用免费策略。即使模型已配置单价，免费组的调用也不会扣用户钱包。收费前请检查「用户分组」中的计费策略，并在「余额流水」核对实际扣款。
+在「插件商城」中搜索目录，或输入 npm 包名、插件详情页链接或公开 GitHub 仓库地址。安装检查期间就可能执行第三方代码，请先核对来源、提交和依赖。
 
-## API 接入
+选择「安装并连接」，按供应商要求填写密钥、完成 OAuth 或设备码授权。同步模型并试用后，核对分组和价格，再手动上线新渠道。遇到「待适配」时请查看[插件兼容范围](docs/plugins.md)。
 
-在首页点选模型图标，点击「查看示例」即可在「快速接入」中复制请求代码，也可以手动选择对话模型。型号取自当前可见的模型目录。点选图标不会发起模型调用。
+</details>
 
-在「API 密钥」创建用户密钥。批量创建后可点「复制全部」，每行一把。OpenAI 兼容客户端点「复制 OpenAI 地址」即可得到带 /v1 的 Base URL。Anthropic 客户端使用「API 端点」旁的「复制」按钮获取站点根地址。
+## 发送第一条请求
 
-下文以 Docker 的 8080 端口为例。直接运行时改用 8181。以下 Bash 示例用 `BITAPI_BASE_URL` 保存**站点根地址**。先列出当前密钥可访问的模型，再选择一个支持对话的 `id`。
+在「API 密钥」创建**用户密钥**。首页点击模型图标，再点「查看示例」即可复制对应请求。切换图标本身不会调用上游。
+
+| 客户端 | 地址示例 | 鉴权 |
+| --- | --- | --- |
+| OpenAI 兼容客户端 | `http://127.0.0.1:8080/v1` | `Authorization: Bearer <用户密钥>` |
+| Anthropic 兼容客户端 | `http://127.0.0.1:8080` | `x-api-key: <用户密钥>` |
+
+以下 Bash 命令使用 Compose 的本机端口。源码运行请将端口改为 `8181`，已有站点请填写实际根地址。先查看这把密钥可以使用的模型。
 
 ```bash
 export BITAPI_BASE_URL='http://127.0.0.1:8080'
-read -rs -p 'API Key: ' BITAPI_USER_KEY
+read -r -s -p '用户密钥: ' BITAPI_KEY
 echo
+export BITAPI_KEY
 curl --fail-with-body "$BITAPI_BASE_URL/v1/models" \
-  -H "Authorization: Bearer $BITAPI_USER_KEY"
+  -H "Authorization: Bearer $BITAPI_KEY"
 ```
 
-把 `<MODEL_ID>` 换成上一步返回的模型 ID。`--include` 会显示响应头中的 `X-Request-Id`。
+将 `<MODEL_ID>` 替换为返回列表中支持对话的 `id`，发送一次流式请求。
 
 ```bash
-curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completions" \
-  -H "Authorization: Bearer $BITAPI_USER_KEY" \
+curl --fail-with-body --no-buffer --include "$BITAPI_BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $BITAPI_KEY" \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "<MODEL_ID>",
@@ -121,80 +115,49 @@ curl --fail-with-body --include --no-buffer "$BITAPI_BASE_URL/v1/chat/completion
   }'
 ```
 
-| 接口 | 能力与限制 |
-| --- | --- |
-| `GET /v1/models` | 按分组、密钥权限、模型发布状态和定价返回可见模型。 |
-| `POST /v1/chat/completions` | 对话、流式输出和工具调用。图片输入与工具能力取决于具体渠道。 |
-| `POST /v1/responses` | GPT 渠道可走原生路径，其他兼容渠道采用无状态转换。 |
-| `POST /v1/messages`、`POST /v1/messages/count_tokens` | Anthropic 消息、图片、工具块及本地 Token 估算。 |
-| `POST /v1/embeddings` | 文本向量化，需要支持向量的上游。 |
-| `POST /v1/images/edits` | 用参考图片和可选蒙版编辑图片，使用 multipart 表单。 |
-| `POST /v1/images/generations`、`POST /v1/videos/generations` | 图片与视频生成，模型和规格由渠道提供。 |
-| `POST /v1/audio/speech`、`POST /v1/audio/transcriptions` | 语音合成与音频转录。转录使用 multipart 表单。 |
+在响应头中找到 `X-Request-Id`，粘贴到个人「调用日志」或后台「调用记录」。同一条记录可以查到实际渠道、首字延迟、用量来源和结算结果。
 
-流式请求开始输出后，网关不会切换上游重放回答。客户端需读取流中的错误事件，不能仅凭 HTTP 200 或 `[DONE]` 判断成功。
+## 接口与能力
 
-### 按请求核对费用
+具体能力取决于模型和渠道。除模型列表使用 `GET` 外，下表其余接口均使用 `POST`。
 
-将 `X-Request-Id` 粘贴到个人「调用日志 → 密钥与请求 ID」或后台「调用记录」，停止输入后自动查询。先查实际渠道、结束原因和用量来源，再看价格快照与对应的余额流水。
-
-- **用量来源**　优先采用上游返回的数据。缺失时网关会标明估算来源。缓存读写和普通输入、输出可分别定价。
-- **预占与结算**　按次调用先锁定份数费用，Token 调用按输入和声明的输出上限估算。完成后按本次报价结算差额，余额不足时记录欠费。
-- **实际扣款**　以流水为准。免费、配额和订阅下的计量费用可能与钱包支出不同。未绑定订阅的个人密钥沿用原计费方式。
-- **重复请求**　同一用户的同一非空请求号只结算一次。客户端重新发送 HTTP 请求会生成新的请求号。
-
-个人查询使用 `GET /api/usage?request_id=REQ`，管理员使用 `GET /api/admin/usage?request_id=REQ`，可追加 `user_id`。相应的 `/export.csv` 使用相同筛选条件。这些接口使用控制台身份，与模型调用密钥分开。
-
-## 插件商城
-
-进入「管理后台 → 插件商城 → 安装插件」。支持从目录搜索、输入 npm 包名或详情页链接，也可以粘贴公开 GitHub 仓库地址。兼容喜鹊规范中的供应商、页面、中间件、智能体和工具插件，具体支持范围见[兼容说明](docs/plugins.md#目录与扩展)。
-
-1. 粘贴 `https://github.com/作者/仓库` 或 `作者/仓库`，核对来源、提交、版本和依赖。GitHub 仓库根目录需要 `package.json` 和可直接加载的入口。
-2. 单个新供应商可选「安装并连接」，按提示填写 API Key、完成 OAuth 登录或设备码确认。选择「仅安装」后可从「已安装」继续。
-3. 确认同步的模型，在商城「立即试用」。新建渠道默认下线，核对分组、定价和路由后再手动上线。
-
-**只安装可信代码。** 安装检查阶段就可能执行第三方代码。依赖专用桌面登录或传输协议的插件可能显示「待适配」。旧版安装记录可在详情中尝试「重新识别登录方式」。
-
-## 控制台常用入口
-
-| 要做的事 | 入口 | 操作要点 |
+| 用途 | 路径 | 接入提示 |
 | --- | --- | --- |
-| 管理团队 | `/portal#/orgs` | 新成员钱包额度默认为零。负责人可分配额度或购买成员席位。团队密钥优先使用有效席位，无席位时按成员额度使用负责人钱包。 |
-| 购买与绑定套餐 | `/portal#/subscriptions` | 为指定密钥绑定套餐，在线体验也可直接选用。 |
-| 设置邀请返利 | `/portal#/admin?tab=referrals` | 固定奖励、充值返利和消费分成可按邀请人设置。全站关闭优先。专属推广码用于新链接，默认码仍可用。 |
-| 监测模型状态 | `/portal#/admin?tab=monitor` | 配置监测开关、间隔和提示词，在模型广场查看可用率和每日状态。 |
-| 控制价格可见性 | `/portal#/admin?tab=settings&section=features` | 广场价格默认公开，可隐藏价格或仅向登录用户展示。 |
-| 管理站点 | `/portal#/admin?tab=settings` | 设置 API 端点、注册、短信、人机验证、签到、支付、邮件模板和备份。 |
-| 处理售后 | `/portal#/support` | 从请求、订单或流水发起工单。平台人员按岗位权限处理。 |
+| 查询模型 | `/v1/models` | 结果受分组、密钥、定价和渠道状态影响 |
+| 对话 | `/v1/chat/completions` | 支持流式输出，图片输入和工具调用依赖上游能力 |
+| Responses | `/v1/responses` | GPT 渠道可走原生路径，其他兼容渠道使用无状态转换 |
+| Anthropic 消息 | `/v1/messages`、`/v1/messages/count_tokens` | 支持消息、图片和工具块，计数接口提供本地估算 |
+| 向量 | `/v1/embeddings` | 需要支持向量的上游 |
+| 图片与视频 | `/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations` | 编辑图片时用 multipart 表单提交参考图和可选蒙版 |
+| 语音 | `/v1/audio/speech`、`/v1/audio/transcriptions` | 转录使用 multipart 表单 |
 
-## 生产部署
+流式请求开始输出后，网关不会切换上游重放回答。客户端需要处理流中的错误事件，仅凭 HTTP 200 或 `[DONE]` 无法确认成功。
 
-- **进程与反代**　每份数据库只运行一个服务进程。限流、调度和缓存使用进程内状态。公网使用 HTTPS，反代关闭 SSE 缓冲并保留 `X-Request-Id`。只有受信任反代能访问源站时，才开启 `BITAPI_TRUST_PROXY_HEADERS`。
-- **存储与恢复**　Compose 将 `./data` 挂载到 `/data`。升级前备份 SQLite、同级 `.secrets.json`、`.privacy.sqlite3`、`.magpie/`、环境配置及自定义插件。请在隔离副本上核对表结构和历史账单。
-- **访问范围**　`/health` 公开。`GET /api/setup/status` 公开返回是否待初始化。`POST /api/setup` 仅在待初始化时接受当前启动的安装码。官网、模型目录和价格按站点开关展示。内部 `BITAPI_API_KEY` 跳过用户计费和限流，请只给应用发放用户密钥。
-- **站点配置**　部分后台设置会覆盖环境默认值。上线前核对注册、默认分组、发信和支付开关，生产环境禁用 `mock` 支付。
+## 团队与费用
 
-[Docker Compose](docker-compose.yml) · [systemd 服务](deploy/bit-api.service) · [nginx 示例](deploy/nginx.conf.example) · [完整部署指南](docs/deploy.md)
+- **控制访问**　按用户分组开放模型，再为每把密钥设置模型范围、额度、有效期和来源 IP。广场可见但密钥查不到模型时，先用同一把密钥检查 `/v1/models`。
+- **分配额度**　在「团队」邀请成员。新成员钱包额度默认为零，负责人可以分配额度或购买订阅席位。团队密钥优先使用有效席位。
+- **核对账单**　网关优先记录上游用量，缺失时标明估算来源。预占金额会按本次报价结算，免费策略、配额和订阅都会影响实际支出。核对扣款请以「余额流水」为准。
 
-## 常见问题
+更多说明见[渠道与路由](docs/adapters.md)、[模型定价](docs/pricing.md)和[支付与订阅](docs/payments.md)。
 
-| 现象 | 排查顺序 |
+## 部署与运维
+
+| 项目 | 上线前确认 |
 | --- | --- |
-| 找不到 `admin password` | 检查是否使用了预设密码、网页向导或已有数据库。只有自动建号且密码留空时，首次启动日志才含随机密码。重启和修改 `ADMIN_PASSWORD` 都不会重置账号。 |
-| 普通用户收不到注册验证码 | 发码返回 `503` 时检查邮件开关、SMTP 主机和发件地址。返回 `502` 时检查端口、加密方式和授权码。 |
-| 广场看得到模型，密钥却查不到 | 用同一把密钥请求 `/v1/models`。核对用户分组、密钥限制、价格和渠道状态。GPT 号池还需有账号实际发现该模型。 |
-| 插件已安装，应用仍无法调用 | 查看供应商是否启用、账号是否完成授权、模型是否已同步，以及新渠道是否仍处于下线状态。 |
-| 接口有响应，个人记录里却查不到 | 确认应用使用的是用户密钥。若刚中断流式生成，等待网关完成用量收集后按请求号刷新。 |
+| 进程与网络 | 每份数据库运行一个服务进程。设置 `BITAPI_SITE_URL`，对外启用 HTTPS，反代关闭 SSE 缓冲并保留请求号。仅在源站只能由受信任反代访问时信任代理头。 |
+| 数据与恢复 | Compose 将 `./data` 挂载到 `/data`。备份数据库、同级 `.secrets.json`、`.privacy.sqlite3`、`.magpie/`、配置和自定义插件，升级前在隔离副本上验证恢复。 |
+| PostgreSQL | 支持 PostgreSQL 16 及以上版本。设置 `BITAPI_DB_DRIVER=postgres` 和 `BITAPI_POSTGRES_URL`，保留本地持久卷。已有 SQLite 站点按[离线导入指南](docs/deploy.md#从-sqlite-离线导入)迁移。 |
+| 注册与支付 | 普通用户邮箱注册需要 SMTP 验证码，默认还需邀请码。上线前检查发信、注册、分组与价格，禁用模拟支付。 |
+| 访问边界 | `/health` 和 `GET /api/setup/status` 公开。`POST /api/setup` 仅在待初始化时接受本次启动的安装码。内部 `BITAPI_API_KEY` 跳过用户计费和限流，请只向应用发放用户密钥。 |
+
+[部署指南](docs/deploy.md) · [运维手册](docs/operations.md) · [Compose](docker-compose.yml) · [systemd](deploy/bit-api.service) · [nginx](deploy/nginx.conf.example)
 
 ## 开发与测试
 
-控制台复用 [主题变量](static/ui/theme.css) 和 [Vue 组件](static/ui/shared.js)。指标区用 MetricSection，记录区用 RecordPanel，只读搜索用 LookupInput，按需查看的说明用 InfoTip。筛选、刷新、列选择和分页也从同一模块复用。个人和后台调用记录共用 [日志展示组件](static/ui/logs.js)。
+网关入口在 [src/lib.rs](src/lib.rs)，模型转发见 [gateway.rs](src/gateway.rs)。控制台复用 [Vue 组件](static/ui/shared.js)和[主题变量](static/ui/theme.css)。下游站点可通过 [Edition](src/edition.rs) 注册登录、支付和渠道扩展，再调用 `bit_api::serve`。
 
-公共网关、控制台和测试均在本仓库维护。下游站点可作为独立的 Rust 可执行包依赖本仓库，在启动时通过 [Edition](src/edition.rs) 注册登录、支付和渠道实现，再调用 `bit_api::serve`。默认构建不加载站点扩展。页面扩展由下游组装时在 `portal.html` 的 `<!-- portal-extension -->` 处插入受信任的脚本，向 `window.BitPortalExtension` 提供登录、资料和配置界面。
-
-`indexed-usage` 适用于已带独立 `usage_logs.request_id` 的旧库或全新安装。此选项不会自动转换已有数据库。
-
-使用稳定版 Rust、Node.js 24 和 Bun。以下命令与 [CI](.github/workflows/assurance.yml) 一致，测试使用临时数据库、模拟支付、邮件和模型服务。
+使用稳定版 Rust、Node.js 24 和 Bun 执行与 [CI](.github/workflows/assurance.yml) 相同的检查。测试使用临时数据库和模拟服务。
 
 ```bash
 cargo fmt --all -- --check
@@ -204,10 +167,6 @@ cargo build --locked
 node --test tests/*.cjs
 ```
 
-[HTTP 服务](src/lib.rs) · [模型转发](src/gateway.rs) · [钱包](src/wallet.rs) · [支付](src/payment.rs) · [插件](src/market.rs) · [集成测试](tests/rust_gateway.rs) · [端到端验证](tests/server_e2e.cjs) · [检查清单](gates.txt)
+[检查清单](gates.txt) · [集成测试](tests/rust_gateway.rs) · [端到端验证](tests/server_e2e.cjs) · [历史事件](docs/incidents/) · [MIT 许可证](LICENSE)
 
-## 文档导航
-
-[渠道接入](docs/adapters.md) · [模型定价](docs/pricing.md) · [支付与订阅](docs/payments.md) · [插件开发](docs/plugins.md) · [部署](docs/deploy.md) · [运维](docs/operations.md) · [历史事件](docs/incidents/)
-
-项目使用 [MIT 许可证](LICENSE)。请使用已获授权的上游服务和凭据。提交问题时，请移除日志中的密钥、Cookie、授权回调和个人信息。
+提交问题时，请附上复现步骤和已脱敏的请求号，移除密钥、Cookie、授权回调和个人信息。
