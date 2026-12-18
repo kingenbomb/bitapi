@@ -2944,7 +2944,7 @@
         <p v-for="(val,key) in r.price_rules.image">{{key}} · 每张 \${{val}}</p>
         <p v-for="t in r.price_rules.tiers">{{t.minimum}} – {{t.maximum??'不限'}} Token · 输入 \${{t.input_price}} / 输出 \${{t.output_price}}</p>
         <p v-for="(val,key) in r.price_rules.effort">{{key}} × {{val}}</p>
-        <p v-for="w in r.price_rules.windows">北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</p>
+        <p v-for="w in r.price_rules.windows">{{w.calendar==='cn_weekday'?'周一至周五（中国节假日除外）':'每天'}} · 北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</p>
       </details>
       <n-text v-if="hasLong" depth="3"
         style="font-size:11.5px;display:block;margin-top:10px">
@@ -3427,7 +3427,7 @@
       <p v-for="(v,k) in detail.price_rules.image">{{k}} · {{unitPrice(v)}} / 张</p>
       <p v-for="t in detail.price_rules.tiers">{{t.minimum}} – {{t.maximum??'不限'}} Token · 输入 {{unitPrice(t.input_price)}} / 输出 {{unitPrice(t.output_price)}} / 缓存读 {{unitPrice(t.cache_read_price??detail.cache_read_price)}} / 缓存写 {{unitPrice(t.cache_write_price??detail.cache_write_price)}}（每百万）</p>
       <p v-for="(v,k) in detail.price_rules.effort">思考等级 {{k}} × {{v}}</p>
-      <p v-for="w in detail.price_rules.windows">北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</p>
+      <p v-for="w in detail.price_rules.windows">{{w.calendar==='cn_weekday'?'周一至周五（中国节假日除外）':'每天'}} · 北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</p>
     </div>
     </template>
     <a v-else-if="d.price_access==='login'" href="#/login?next=plaza" class="console-text-link">登录查看价格</a>

@@ -4,6 +4,10 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
+use time::{
+    Date, OffsetDateTime, Time,
+    macros::{format_description, offset},
+};
 mod feed;
 
 static SEED: LazyLock<Value> = LazyLock::new(|| {
@@ -266,6 +270,24 @@ impl Usage {
         }
     }
 }
+// 国办发明电〔2025〕7号、〔2026〕10号。周末调休上班也不计入周一至周五。
+// 未公布放假安排的年份不加收高峰倍率。
+fn cn_weekday(date: Date) -> bool {
+    if date.weekday().number_from_monday() > 5 {
+        return false;
+    }
+    let day = u16::from(date.month() as u8) * 100 + u16::from(date.day());
+    match date.year() {
+        2026 => {
+            !matches!(day, 101..=103 | 215..=223 | 404..=406 | 501..=505 | 619..=621 | 925..=927 | 1001..=1007)
+        }
+        2027 => {
+            !matches!(day, 101..=103 | 205..=213 | 403..=405 | 501..=505 | 609 | 915 | 1001..=1007)
+        }
+        _ => false,
+    }
+}
+
 pub fn freeze(mut p: Value, b: &Value, at: i64, endpoint: &str) -> Value {
     let mut dims = json!({"endpoint":endpoint});
     let rules = &p["price_rules"];
@@ -303,6 +325,12 @@ pub fn freeze(mut p: Value, b: &Value, at: i64, endpoint: &str) -> Value {
     let minute = (at + 28800).rem_euclid(86400) / 60;
     let clock = format!("{:02}:{:02}", minute / 60, minute % 60);
     for w in rules["windows"].as_array().into_iter().flatten() {
+        if w["calendar"] == "cn_weekday"
+            && !OffsetDateTime::from_unix_timestamp(at + 28800)
+                .is_ok_and(|local| cn_weekday(local.date()))
+        {
+            continue;
+        }
         let (start, end) = (text(&w["start"]), text(&w["end"]));
         if if start > end {
             clock.as_str() >= start || clock.as_str() < end
@@ -439,6 +467,9 @@ fn validate(c: &Connection, b: &Value) -> Result<Value> {
     }
     for w in rules["windows"].as_array().into_iter().flatten() {
         if w["multiplier"].as_f64().is_none_or(|x| x < 0.)
+            || !(w["calendar"].is_null()
+                || w["calendar"] == "cn_weekday"
+                || w["calendar"] == "daily")
             || text(&w["start"]) >= "24:00"
             || text(&w["end"]) > "24:00"
             || w["start"] == w["end"]
@@ -569,6 +600,27 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
     })
 }
 
+fn preview_time(b: &Value) -> Result<i64> {
+    let zone = offset!(+8);
+    let local = OffsetDateTime::now_utc().to_offset(zone);
+    let date = if let Some(day) = b["date"].as_str() {
+        Date::parse(day, format_description!("[year]-[month]-[day]"))
+            .map_err(|_| Error::bad("日期无效"))?
+    } else {
+        local.date()
+    };
+    let time = if let Some(clock) = b["clock"].as_str() {
+        let (h, m) = clock
+            .split_once(':')
+            .ok_or_else(|| Error::bad("时间无效"))?;
+        Time::from_hms(h.parse().unwrap_or(255), m.parse().unwrap_or(255), 0)
+            .map_err(|_| Error::bad("时间无效"))?
+    } else {
+        local.time()
+    };
+    Ok(date.with_time(time).assume_offset(zone).unix_timestamp())
+}
+
 fn preview(c: &Connection, b: &Value) -> Result<Value> {
     let rule = validate(c, &b["rule"])?;
     let old = list(c)?;
@@ -592,19 +644,7 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
     if !pattern.contains('*') {
         names.insert(pattern.into());
     }
-    let at = if let Some(clock) = b["clock"].as_str() {
-        let (h, m) = clock
-            .split_once(':')
-            .ok_or_else(|| Error::bad("时间无效"))?;
-        let h = h.parse::<i64>().unwrap_or(-1);
-        let m = m.parse::<i64>().unwrap_or(-1);
-        if !(0..24).contains(&h) || !(0..60).contains(&m) {
-            return Err(Error::bad("时间无效"));
-        }
-        (h * 60 + m) * 60 - 28800
-    } else {
-        now()
-    };
+    let at = preview_time(b)?;
     let u = sample(b)?;
     let mut impacts = vec![];
     for g in crate::catalog::groups(c)? {
@@ -663,6 +703,51 @@ pub fn sample(b: &Value) -> Result<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peak_prices_follow_beijing_dates_and_leave_daily_windows_unchanged() {
+        let mut p = json!({"billing_mode":"token","input_price":0.15,"cache_read_price":0.003,
+        "output_price":0.60,"price_rules":{"windows":[
+            {"calendar":"cn_weekday","start":"09:00","end":"12:00","multiplier":2},
+            {"calendar":"cn_weekday","start":"14:00","end":"18:00","multiplier":2}
+        ]}});
+        let amount = |p: &Value, date: &str, clock: &str| {
+            let at = preview_time(&json!({"date":date,"clock":clock})).unwrap();
+            let frozen = freeze(p.clone(), &json!({}), at, "");
+            let usage = Usage {
+                input: 1_000_000,
+                read: 1_000_000,
+                output: 1_000_000,
+                ..Usage::default()
+            };
+            cost(&frozen, usage, 0.1).unwrap().1
+        };
+        for clock in ["09:00", "11:59", "14:00", "17:59"] {
+            assert!((amount(&p, "2026-12-18", clock) - 0.1506).abs() < 1e-10);
+        }
+        for clock in ["08:59", "12:00", "13:59", "18:00"] {
+            assert!((amount(&p, "2026-12-18", clock) - 0.0753).abs() < 1e-10);
+        }
+        for date in [
+            "2026-10-07",
+            "2026-10-10",
+            "2026-12-19",
+            "2027-01-01",
+            "2027-02-12",
+            "2027-02-14",
+            "2027-09-15",
+            "2028-01-03",
+        ] {
+            assert!((amount(&p, date, "10:30") - 0.0753).abs() < 1e-10);
+        }
+        assert!((amount(&p, "2027-02-15", "10:30") - 0.1506).abs() < 1e-10);
+        p["price_rules"]["windows"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("calendar");
+        assert!((amount(&p, "2027-01-01", "10:30") - 0.1506).abs() < 1e-10);
+        assert!(preview_time(&json!({"date":"2027-02-29"})).is_err());
+    }
+
     #[test]
     fn rate_precedence_matches_legacy_store_and_preview() {
         let mut rows = vec![

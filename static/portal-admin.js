@@ -1494,7 +1494,17 @@
       const groups = ref([]);
       const p = reactive(NEW_PRICE());
       const params = adminParams(), version = ref(""), preview = ref(null), history = ref(false);
-      const sample = reactive({ size:null,effort:null,clock:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1 });
+      const sample = reactive({ size:null,effort:null,date:null,clock:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1 });
+      const flash1214 = computed(() => /^(?:deepseek\/)?deepseek-v4\.1-flash-1214(?:-free)?$/i.test(p.model_pattern.trim()));
+      const applyFlashPrices = () => {
+        Object.assign(p, NEW_PRICE(), {
+          model_pattern:p.model_pattern, group_id:p.group_id, notes:p.notes,
+          input_price:0.15, output_price:0.60, cache_read_price:0.003, cache_write_price:0.15,
+        });
+        p.price_rules.windows = [["09:00","12:00"],["14:00","18:00"]].map(([start,end]) =>
+          ({start,end,multiplier:2,calendar:"cn_weekday"}));
+        msg.success("已填入闲时单价和两个高峰时段，预览并确认后生效");
+      };
       const levels=["none","minimal","low","medium","high","xhigh","max"];
       const resolutions=["1K","2K","4K"];
       const selectOpts=list=>list.map(value=>({label:value,value}));
@@ -1525,7 +1535,7 @@
           else if(r.long_threshold)tags.push("长档 > "+nf(r.long_threshold));
           if(Object.keys(rules.effort||{}).length)tags.push("思考倍率");
         }
-        if(rules.windows?.length)tags.push(rules.windows.length+" 个时段");
+        if(rules.windows?.length)tags.push(rules.windows.length+" 个时段"+(rules.windows.some(w=>w.calendar==="cn_weekday")?" · 含节假日排除":""));
         return tags.join(" · ")||"基础价";
       };
       const samples = { in_tok: "普通输入", out_tok: "输出", cache_read: "缓存读", cache_write: "缓存写", units: "按次数量" };
@@ -1652,7 +1662,7 @@
         finally { busy.save = false; }
       };
       const quote = v => !v ? "缺价 · 无法调用" : [
-        MODE[v.mode], v.tier==="context"?"区间 "+v.context_min+"–"+(v.context_max??"不限"):v.tier==="long"?"长档":v.resolution, v.effort_multiplier!=null?"思考 ×"+v.effort_multiplier:"",v.time_multiplier!=null?"时段 ×"+v.time_multiplier:"", "$" + Number(v.amount.toPrecision(9)),
+        MODE[v.mode], v.tier==="context"?"区间 "+v.context_min+"–"+(v.context_max??"不限"):v.tier==="long"?"长档":v.mode==="per_request"?v.resolution:"", v.effort_multiplier!=null?"思考 ×"+v.effort_multiplier:"",v.time_multiplier!=null?"时段 ×"+v.time_multiplier:"", "$" + Number(v.amount.toPrecision(9)),
         v.pattern || v.source].filter(Boolean).join(" · ");
       const importList = (list, label) => dlg.warning({
         title: "合并导入定价", content: "将逐条校验 " + list.length + " 条价格，同名同分组规则会被覆盖。无效行跳过，其他规则保留。",
@@ -1733,7 +1743,7 @@
         ])),
       ];
       return Object.assign({ levels, resolutions, selectOpts, addTier, rows, filters, searchText, initialQuery,
-        cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules,
+        cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
         gopts, longCount, save, exportJson, seed, pick, sample, samples, preview, history, confirm, quote, POLICY, rateText,
         MODE_OPTS, nf, fmt, MONO,
         reset: () => { Object.assign(p, NEW_PRICE()); msg.info("已清空表单"); } }, s);
@@ -1773,7 +1783,10 @@
     <small>分组价优先于全局价，精确型号优先于前缀。同名同分组的规则将被覆盖。</small>
   </section>
   <section class="ae-block" v-if="p.billing_mode==='token'">
-    <h3>基础价格 <small>美元 / 百万 Token</small></h3>
+    <div class="admin-split"><h3>基础价格 <small>美元 / 百万 Token</small></h3>
+      <n-button v-if="flash1214" type="primary" secondary size="small" @click="applyFlashPrices">填入 Flash 1214 官方峰谷价</n-button>
+    </div>
+    <small v-if="flash1214">按 <a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank" rel="noopener noreferrer">DeepSeek 2026 年 12 月报价</a> 替换本表单单价和规则。缓存写按未命中输入价计。周一至周五 09–12 点、14–18 点 ×2，中国节假日除外。</small>
     <div class="ae-grid ae-four">
       <label v-for="r in rates" :key="r.key">{{ r.label }}
         <n-input-number v-model:value="p[r.key]" :min="0" :step="r.step" :show-button="false"><template #prefix>$</template></n-input-number>
@@ -1826,9 +1839,12 @@
     <div class="admin-split"><h3>时段倍率</h3><n-button type="primary" secondary size="small" :disabled="p.price_rules.windows.length>=48"
       @click="p.price_rules.windows.push({start:'00:00',end:'08:00',multiplier:1})">＋ 添加时段</n-button></div>
     <p>北京时间，包含开始时刻，不含结束时刻。可跨午夜，与分组和思考倍率相乘。</p>
+    <p v-if="p.price_rules.windows.some(w=>w.calendar==='cn_weekday')">节假日按 2026、2027 年国务院放假安排排除。周末调休上班和未收录年份均不应用该时段倍率。</p>
     <div class="maas-fields" v-for="(w,i) in p.price_rules.windows" :key="i">
       <label>开始时间<input type="time" v-model="w.start"/></label><label>结束时间<input type="time" v-model="w.end"/></label>
       <label>倍率<n-input-number :min="0" :max="1000" :step="0.1" v-model:value="w.multiplier"/></label>
+      <label style="flex-basis:190px">适用日期<n-select :value="w.calendar||'daily'" @update:value="v=>w.calendar=v"
+        :options="[{label:'每天',value:'daily'},{label:'周一至周五，节假日除外',value:'cn_weekday'}]"/></label>
       <n-button text type="error" @click="p.price_rules.windows.splice(i,1)">移除</n-button>
     </div>
   </div>
@@ -1837,8 +1853,10 @@
     <div class="maas-fields">
       <label>分辨率<n-select v-model:value="sample.size" clearable placeholder="默认单价" :options="selectOpts(resolutions)"/></label>
       <label>思考等级<n-select v-model:value="sample.effort" clearable placeholder="未指定" :options="selectOpts(levels)"/></label>
+      <label>北京日期<input type="date" :value="sample.date" @change="sample.date=$event.target.value||null"/></label>
       <label>北京时间<input type="time" :value="sample.clock" @change="sample.clock=$event.target.value||null"/></label>
     </div>
+    <small>日期或时间留空时，使用当前的北京日期或时间。</small>
     <div class="maas-fields"><label v-for="(text,k) in samples" :key="k">{{ text }}
       <n-input-number v-model:value="sample[k]" :precision="0" :min="k==='units'?1:0" :clearable="false"/></label></div>
   </n-collapse-item></n-collapse>
@@ -1852,6 +1870,11 @@
   <section class="ae-block ae-preview" v-if="preview">
     <h3>{{ preview.rule.model_pattern }} · {{ gname(preview.rule.group_id) || '全局' }}</h3>
     <div class="admin-impact">{{ preview.previous ? rateText(preview.previous) : '新增规则' }} → {{ preview.id ? '删除并重新匹配' : rateText(preview.rule) }}</div>
+    <template v-if="!preview.id">
+      <p v-if="preview.rule.billing_mode==='token'">每百万 Token 缓存读 \${{preview.rule.cache_read_price}}，缓存写 \${{preview.rule.cache_write_price}}</p>
+      <div v-for="w in preview.rule.price_rules.windows" class="catalog-meta">{{w.calendar==='cn_weekday'?'周一至周五（中国节假日除外）':'每天'}} · 北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</div>
+    </template>
+    <p v-if="sample.date||sample.clock">试算时刻 · 北京时间 {{sample.date||'今天'}} {{sample.clock||'当前时间'}}</p>
     <p>共影响 {{ preview.impacts.length }} 项授权组合。试算包含分组倍率，只有余额扣费分组会扣款。历史账单保持原价。</p>
     <div class="catalog-scroll">
       <div class="catalog-impact" v-for="item in preview.impacts" :key="item.group.id+'-'+item.model">

@@ -2881,7 +2881,7 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .maas-fields>.n-select {flex:1 1 128px}
 .maas-fields button.n-button--text-type {align-self:end;min-height:34px}
 .maas-fields label,.maas-editor label {font-size:12px;gap:6px;flex-direction:column;color:var(--console-secondary);font-weight:550}
-.maas-fields input[type=time] {font:inherit;min-height:35px;box-sizing:border-box;border:1px solid var(--console-line);background:var(--console-surface);color:var(--console-ink);padding:6px 10px;border-radius:8px}
+.maas-fields input[type=time],.maas-fields input[type=date] {font:inherit;min-width:0;min-height:35px;box-sizing:border-box;border:1px solid var(--console-line);background:var(--console-surface);color:var(--console-ink);padding:6px 10px;border-radius:8px}
 .maas-fields .n-input-number,.maas-fields .n-input {width:100%}
 .maas-inline-rule {margin-top:16px;border-top:1px solid var(--console-line);padding-top:15px;color:var(--console-ink)}
 .maas-inline-rule {font-size:13px}
