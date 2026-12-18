@@ -523,10 +523,24 @@ pub(crate) async fn request(
     authorized(app, &auth, &p, method, path)
 }
 
+pub(crate) fn session_headers(
+    req: reqwest::RequestBuilder,
+    headers: &Value,
+    session_id: &str,
+) -> Result<reqwest::RequestBuilder> {
+    // Do not allow a legacy override to append a second, unscoped session.
+    let mut headers = headers.clone();
+    if let Some(values) = headers.as_object_mut() {
+        values.retain(|name, _| !name.eq_ignore_ascii_case("session_id"));
+    }
+    Ok(channels::with_headers(req, &headers)?.header("session_id", session_id))
+}
+
 pub(crate) async fn socket_request(
     app: &App,
     id: i64,
     headers: &Value,
+    session_id: &str,
 ) -> Result<(reqwest::RequestBuilder, [u8; 32])> {
     let (auth, p) = authorize(app, id, false).await?;
     let req = authorized(app, &auth, &p, reqwest::Method::GET, "responses")?;
@@ -536,12 +550,26 @@ pub(crate) async fn socket_request(
         &p,
         text(&auth["access_token"]),
         text(&auth["account_id"]),
+        session_id,
         &headers.to_string(),
     ] {
         key.update(v.as_bytes());
         key.update([0]);
     }
-    Ok((channels::with_headers(req, headers)?, key.finalize().into()))
+    Ok((
+        session_headers(req, headers, session_id)?,
+        key.finalize().into(),
+    ))
+}
+
+fn client_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let version = opt("GPT_CLIENT_VERSION", "0.177.4");
+    req.header("originator", "codex_cli_rs")
+        .header("version", &version)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("codex_cli_rs/{version}"),
+        )
 }
 
 fn authorized(
@@ -552,8 +580,7 @@ fn authorized(
     path: &str,
 ) -> Result<reqwest::RequestBuilder> {
     let url = endpoint(&format!("{}/{path}", base()))?;
-    let mut req = proxies::client(app, p)?
-        .request(method, url)
+    let mut req = client_headers(proxies::client(app, p)?.request(method, url))
         .bearer_auth(required(auth, "access_token")?);
     if let Some(account) = auth["account_id"].as_str().filter(|s| !s.is_empty()) {
         req = req.header("chatgpt-account-id", account);
@@ -684,6 +711,7 @@ pub(super) fn policy(v: &Value) -> Result<Value> {
     let h = channels::headers(&v["header_overrides"])?;
     if h.as_object().unwrap().keys().any(|k| {
         k.eq_ignore_ascii_case("chatgpt-account-id")
+            || k.eq_ignore_ascii_case("session_id")
             || k.eq_ignore_ascii_case("cookie")
             || k.to_ascii_lowercase().starts_with("sec-websocket-")
     }) {

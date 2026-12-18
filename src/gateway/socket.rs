@@ -86,10 +86,16 @@ impl Session {
         app: &App,
         route: &Route,
         mut payload: Value,
+        session_id: &str,
     ) -> Result<reqwest::Response> {
         let keep = route.policy["ws_mode"] == "passthrough";
-        let (req, key) =
-            pool::native::socket_request(app, route.aid, &route.policy["header_overrides"]).await?;
+        let (req, key) = pool::native::socket_request(
+            app,
+            route.aid,
+            &route.policy["header_overrides"],
+            session_id,
+        )
+        .await?;
         let previous = self.0.lock().await.take();
         let mut socket = match previous {
             Some(idle) if keep && idle.key == key => idle.socket,

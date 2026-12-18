@@ -739,6 +739,36 @@ async fn translations_keep_tools_cache_counters_and_stream_terminators() {
 }
 
 #[tokio::test]
+async fn pool_quota_applies_to_detail_filter_and_summary() {
+    let s = TestSite::new().await;
+    value(
+        s.call("pool-quota", "hello", false, 50)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let account = "admin/pool/accounts/1";
+    value(
+        s.client
+            .patch(format!("{}/api/{account}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"quota_limit":0.001}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get(account).await["account"]["schedulable"], false);
+    assert_eq!(s.get("admin/pool?schedulable=true").await["total"], 0);
+    assert_eq!(s.get("admin/pool?schedulable=false").await["total"], 1);
+    assert_eq!(
+        s.get("admin/pool/summary").await["totals"]["schedulable"],
+        0
+    );
+}
+
+#[tokio::test]
 async fn pool_and_access_controls_are_enforced() {
     let s = TestSite::new().await;
     let pool = s.get("admin/pool?pool_kind=key").await;
@@ -3025,6 +3055,8 @@ async fn native_authorization_single_use_and_streaming() {
         let invite = posts.clone();
         let sessions = Arc::new(AtomicUsize::new(0));
         let connections = sessions.clone();
+        let cache_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = cache_keys.clone();
         let mock=spawn(Router::new()
         .route("/responses",axum::routing::get(move|ws:axum::extract::ws::WebSocketUpgrade,h:HeaderMap|{
             let id=connections.fetch_add(1,Ordering::SeqCst);
@@ -3032,12 +3064,15 @@ async fn native_authorization_single_use_and_streaming() {
                 assert_eq!(h["authorization"],"Bearer fixture-renewed");
                 assert_eq!(h["chatgpt-account-id"],"demo-id");
                 assert_eq!(h["openai-beta"],"responses_websockets=2026-02-06");
+                let session=h["session_id"].to_str().unwrap().to_owned();
+                assert_eq!(session.len(),64);
                 ws.on_upgrade(move|mut stream|async move {
                     use axum::extract::ws::Message;
                     let mut turn=0;
                     while let Some(Ok(Message::Text(raw)))=stream.recv().await{
                         let payload:Value=serde_json::from_str(&raw).unwrap();
                         assert_eq!(payload["type"],"response.create");
+                        if id>=3 { assert_eq!(payload["prompt_cache_key"], session); }
                         assert_eq!(payload["model"],"local");
                         assert_eq!(payload["tools"][0]["name"],"store__lookup");
                         assert!(payload.get("metadata").is_none());
@@ -3106,9 +3141,16 @@ async fn native_authorization_single_use_and_streaming() {
         })).route("/models",axum::routing::get(|h:HeaderMap|async move{
             assert_eq!(h["authorization"],"Bearer fixture-renewed");
             Json(json!({"models":[{"slug":"local"}]}))
-        })).route("/responses",post(|h:HeaderMap,Json(body):Json<Value>|async move{
+        })).route("/responses",post(move|h:HeaderMap,Json(body):Json<Value>|{
+            let observed=observed.clone();
+            async move{
             assert_eq!(h["authorization"],"Bearer fixture-renewed");
             assert_eq!(h["chatgpt-account-id"],"demo-id");
+            if let Some(cache)=body["prompt_cache_key"].as_str(){
+                assert_eq!(cache,h["session_id"].to_str().unwrap());
+                assert_eq!(cache.len(),64);
+                observed.lock().unwrap().push(cache.to_owned());
+            }
             assert_eq!(body["model"],"local");
             assert_eq!(body["store"],false);
             assert_eq!(body["stream"],true);
@@ -3119,7 +3161,7 @@ async fn native_authorization_single_use_and_streaming() {
             json!({"type":"response.completed","response":{"id":"resp_preview","status":"completed","model":"internal","output":output,"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}})]
                   .into_iter().map(|v|format!("data: {v}\n\n")).collect::<String>();
             ([("Content-Type","text/event-stream")],data)
-        }))).await;
+        }}))).await;
         let result = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -3145,7 +3187,11 @@ async fn native_authorization_single_use_and_streaming() {
         );
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
         assert_eq!(posts.load(Ordering::SeqCst), 2);
-        assert_eq!(sessions.load(Ordering::SeqCst), 3);
+        assert_eq!(sessions.load(Ordering::SeqCst), 5);
+        let keys = cache_keys.lock().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], keys[1]);
+        assert_ne!(keys[1], keys[2]);
         return;
     }
     assert!(
@@ -3192,6 +3238,13 @@ async fn native_authorization_single_use_and_streaming() {
             .is_client_error()
     );
     let aid = reply["account"]["id"].as_i64().unwrap();
+    let ready = s.get("admin/pool?channel=gpt&schedulable=true").await;
+    assert_eq!(ready["total"], 1, "{ready}");
+    assert_eq!(ready["accounts"][0]["schedulable"], true);
+    assert_eq!(
+        s.get("admin/pool/summary?channel=gpt").await["totals"]["schedulable"],
+        1
+    );
     let request = |stream: bool| {
         s.client.post(format!("{}/v1/responses",s.root)).bearer_auth(&s.key)
         .json(&json!({"model":"local","input":"hello","max_output_tokens":12,"tools":[{"type":"web_search"}],"stream":stream})).send()
@@ -3247,6 +3300,22 @@ async fn native_authorization_single_use_and_streaming() {
     assert_eq!(tests["history"][0]["ok"], true);
     assert!(!tests.to_string().contains("iVBOR"));
     close(&s.get("me").await["balance"], 0.92);
+    let other = s
+        .post(
+            "keys",
+            json!({"name":"separate","allowed_models":["local"]}),
+        )
+        .await;
+    for key in [
+        s.key.as_str(),
+        s.key.as_str(),
+        other["key"].as_str().unwrap(),
+    ] {
+        let result=value(s.client.post(format!("{}/v1/responses",s.root)).bearer_auth(key)
+            .json(&json!({"model":"local","input":"fixture","prompt_cache_key":"shared-client-hint","max_output_tokens":12}))
+            .send().await.unwrap()).await;
+        assert_eq!(result["status"], "completed");
+    }
     value(s.client.patch(format!("{}/api/admin/pool/accounts/{aid}",s.root)).bearer_auth(&s.admin)
         .json(&json!({"gpt_settings":{"image_tool":"disabled","model_mapping":{"local-alias":"local"}}})).send().await.unwrap()).await;
     assert_eq!(image().await.unwrap().status(), 400);
@@ -3294,10 +3363,13 @@ async fn native_authorization_single_use_and_streaming() {
         .await;
     assert_eq!(shadow["account"]["parent_account_id"], aid);
     assert_eq!(shadow["account"]["models"], json!(["local-spark"]));
+    let spark = format!("admin/pool/accounts/{}", shadow["account"]["id"]);
+    assert_eq!(s.get(&spark).await["account"]["schedulable"], true);
     assert_eq!(
         s.post(&format!("{target}/action/recover"), json!({})).await["account"]["status"],
         "unchecked"
     );
+    assert_eq!(s.get(&spark).await["account"]["schedulable"], false);
     let probe = s
         .post(&format!("{target}/test"), json!({"model":"local"}))
         .await;
@@ -3394,6 +3466,16 @@ async fn native_authorization_single_use_and_streaming() {
             .contains("恢复")
     );
     verify_native_ws(&s, aid).await;
+    s.app
+        .db
+        .run(move |c| {
+            c.execute("UPDATE accounts SET secret='{}' WHERE id=?", [aid])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(s.get(&target).await["account"]["schedulable"], false);
+    assert_eq!(s.get(&spark).await["account"]["schedulable"], false);
 }
 
 async fn verify_native_ws(s: &TestSite, aid: i64) {
@@ -3410,14 +3492,22 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
     );
     let (mut socket, _) = connect_async(req).await.unwrap();
     let before = s.get("me").await["balance"].as_f64().unwrap();
-    for (mode, expected) in [
-        ("passthrough", ["resp_0_1", "resp_0_2"]),
-        ("ctx_pool", ["resp_1_1", "resp_2_1"]),
+    for (mode, expected, hints) in [
+        ("passthrough", ["resp_0_1", "resp_0_2"], [None, None]),
+        ("ctx_pool", ["resp_1_1", "resp_2_1"], [None, None]),
+        (
+            "passthrough",
+            ["resp_3_1", "resp_4_1"],
+            [Some("first"), Some("second")],
+        ),
     ] {
         value(s.client.patch(format!("{}/api/admin/pool/accounts/{aid}",s.root)).bearer_auth(&s.admin)
             .json(&json!({"gpt_settings":{"ws_mode":mode,"flatten_namespaces":true,"passthrough":false}})).send().await.unwrap()).await;
-        for expected_id in expected {
-            let outbound = json!({"type":"response.create","model":"local","input":"hello","metadata":{"note":"local"},"max_output_tokens":12,"tools":[{"type":"namespace","name":"store","tools":[{"type":"function","name":"lookup"}]}]});
+        for (expected_id, hint) in expected.into_iter().zip(hints) {
+            let mut outbound = json!({"type":"response.create","model":"local","input":"hello","metadata":{"note":"local"},"max_output_tokens":12,"tools":[{"type":"namespace","name":"store","tools":[{"type":"function","name":"lookup"}]}]});
+            if let Some(key) = hint {
+                outbound["prompt_cache_key"] = json!(key);
+            }
             socket
                 .send(Message::Text(outbound.to_string().into()))
                 .await
@@ -3434,8 +3524,11 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
             assert_eq!(result["output"][0]["namespace"], "store");
             assert_eq!(result["output"][0]["name"], "lookup");
         }
+        if mode == "ctx_pool" {
+            close(&s.get("me").await["balance"], before - 0.08);
+        }
     }
-    close(&s.get("me").await["balance"], before - 0.08);
+    close(&s.get("me").await["balance"], before - 0.12);
 }
 
 #[tokio::test]

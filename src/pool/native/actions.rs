@@ -43,9 +43,7 @@ impl Client {
     }
     fn request(&self, path: &str, method: reqwest::Method) -> Result<reqwest::RequestBuilder> {
         let url = endpoint(&format!("{}/{path}", backend()))?;
-        let mut req = self
-            .http
-            .request(method, url)
+        let mut req = client_headers(self.http.request(method, url))
             .bearer_auth(required(&self.auth, "access_token")?)
             .timeout(Duration::from_secs(25));
         if !text(&self.auth["account_id"]).is_empty() {
