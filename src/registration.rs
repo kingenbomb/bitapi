@@ -397,7 +397,7 @@ pub fn create(
     let group_name = setting(tx, "default_group", json!(app.cfg.group))?;
     let mut group = one(
         tx,
-        "SELECT id,concurrency_limit,daily_limit,weekly_limit,monthly_limit,limit_unit FROM groups WHERE name=? AND status='active'",
+        "SELECT id,concurrency_limit,daily_limit,weekly_limit,monthly_limit,limit_unit FROM groups WHERE name=? AND status='active' AND key_access<>'exclusive'",
         [text(&group_name)],
     )?;
     if group.is_null() {

@@ -69,7 +69,10 @@ fn copy(src: &Source, base: &Source, dst: &Connection, table: &str) -> anyhow::R
             anyhow::ensure!(
                 matches!(
                     (table, name.as_str()),
-                    ("channels", "param_override") | ("usage_logs", "request_id")
+                    ("channels", "param_override")
+                        | ("usage_logs", "request_id")
+                        | ("groups", "key_access" | "key_user_ids")
+                        | ("api_keys", "route_group_id")
                 ),
                 "缺少字段 {name}"
             );

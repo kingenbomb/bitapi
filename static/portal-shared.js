@@ -1494,10 +1494,10 @@
         const step = rows.length > 1 ? (right-left) / (rows.length - 1) : right-left;
         const tickStep = Math.max(1, Math.ceil((rows.length - 1) / Math.max(2, Math.floor((right-left) / 120))));
         rows.forEach((row, index) => {
-          const x = left + index * step;
+          const x = rows.length===1 ? (left+right)/2 : left + index * step;
           items.push({ row, x, hitX: Math.max(left, x-step/2),
             hitWidth: rows.length === 1 ? right-left : Math.min(right, x+step/2)-Math.max(left, x-step/2) });
-          if (index % tickStep === 0 || index === rows.length - 1)
+          if (index===0 || index===rows.length-1 || index%tickStep===0 && index+tickStep*.65<rows.length-1)
             ticks.push({ x, text: row.date, anchor: index === 0 ? "start" : index === rows.length-1 ? "end" : "middle" });
         });
         const visible = metricDefs.filter(metric => !hiddenMetrics.value.includes(metric.key));
@@ -1524,9 +1524,59 @@
           rateTicks: [0,20,40,60,80,100].map(value => ({ value, y: bottom - value / 100 * (bottom-top) })) };
       });
       const focusedPoint = computed(() => plot.value.items.find(point => point.row.date === focusedDay.value?.date));
-      const tooltipStyle = computed(() => ({
-        left: "clamp(8px, " + ((focusedPoint.value?.x || 64) / plot.value.width * 100) + "%, calc(100% - 268px))",
+      // The same measured samples drive both the common axes and the tracks.
+      // Each track spans all selected models; absent counters break the path.
+      const layout=ref("tracks"), pinned=ref(false);
+      watch([trend,layout],()=>{pinned.value=false;});
+      const dayIndex=computed(()=>trendRows.value.indexOf(focusedDay.value));
+      const trackX=(i,n)=>n<2?50:2+i/(n-1)*96;
+      const cursorX=computed(()=>trackX(dayIndex.value,trendRows.value.length));
+      const dates=computed(()=>{
+        const n=trendRows.value.length;
+        const count=Math.min(n,Math.max(2,Math.min(9,Math.floor((chartWidth.value-140)/93))));
+        return Array.from({length:count},(_,k)=>{
+          const i=count===1?0:Math.round(k*(n-1)/(count-1));
+          const date=trendRows.value[i].date;
+          return {x:trackX(i,n),date,label:date.slice(5)};
+        });
+      });
+      const tracks=computed(()=>metricDefs.map(metric=>{
+        const days=trendRows.value;
+        const series=chartSeries.value.map(s=>({
+          label:s.label,dash:s.dash,values:days.map(day=>metricValue(s.byDate.get(day.date),metric))
+        }));
+        let peak=null;
+        for(const s of series)for(const v of s.values)if(v!=null)peak=Math.max(peak??0,v);
+        const ceiling=metric.percent?100:peak||1;
+        for(const line of series){
+          line.points=[];line.paths=[];
+          let segment=[];
+          const flush=()=>{
+            if(!segment.length)return;
+            const d="M"+segment.map(p=>(p.x*10)+","+p.y).join(" L");
+            line.paths.push({d,area:d+" L"+(segment.at(-1).x*10)+",54 H"+(segment[0].x*10)+" Z"});
+            segment=[];
+          };
+          line.values.forEach((v,i)=>{
+            if(v==null){line.points.push(null);flush();return;}
+            const point={x:trackX(i,days.length),y:54-46*v/ceiling};
+            line.points.push(point);segment.push(point);
+          });
+          flush();
+          // Dense views only need persistent markers at isolated samples.
+          line.marks=line.points.filter((p,i)=>p && (days.length<=32 || !line.points[i-1] && !line.points[i+1]));
+        }
+        return {...metric,series,peak,hidden:hiddenMetrics.value.includes(metric.key)};
       }));
+      const inspectDay=(e,lock=false)=>{
+        if(!lock && (pinned.value || e.pointerType!=="mouse" && !e.buttons))return;
+        const {left,width}=e.currentTarget.getBoundingClientRect();
+        const ratio=((e.clientX-left)/width-.02)/.96;
+        const index=Math.round(Math.min(1,Math.max(0,ratio))*(trendRows.value.length-1));
+        if(lock)pinned.value=!pinned.value || index!==dayIndex.value;
+        activeDate.value=trendRows.value[index].date;
+      };
+      const resetCursor=()=>{pinned.value=false;activeDate.value=null;};
       const selectTrend = row => {
         if (!trendModels.value.includes(row.model)) trendModels.value = [...trendModels.value, row.model];
         trendRoot.value?.scrollIntoView({ block: "start" });
@@ -1562,8 +1612,9 @@
       ];
       return { range, search, models, summary, loading, error, label, load, columns, rate, nf, kf,
         trendModels, trend, trendError, trendLoading, trendRoot, trendOptions, trendCaption, chartSeries, focusedModels, focusedDay, focusedPoint,
-        activeDate, plot, moveDay, dayTip, loadTrend, trendTime, pagination,
-        metricDefs, hiddenMetrics, toggleMetric, metricText, tooltipStyle, money };
+        activeDate, plot, moveDay, dayTip, loadTrend, trendTime, pagination, trendRows,
+        layout, tracks, dates, cursorX, dayIndex, pinned, inspectDay, resetCursor,
+        metricDefs, hiddenMetrics, toggleMetric, metricText, money };
     },
     template: `
 <n-card class="model-cache-panel console-table-card" size="small" :title="dashboard ? 'Token 使用趋势' : '模型缓存使用'">
@@ -1587,7 +1638,19 @@
     <div v-else-if="loading || trendLoading" class="model-cache-trend-loading"><n-spin size="small"/>正在读取按天趋势</div>
     <n-alert v-else-if="trendError" type="error" :show-icon="false">{{ trendError }} <n-button text @click="loadTrend">重试趋势</n-button></n-alert>
     <template v-else-if="trend && trend.summary.requests">
-      <div class="model-cache-trend-legend" aria-label="Token 使用趋势图例">
+      <div class="cache-view">
+        <div role="group" aria-label="缓存趋势视图">
+          <button type="button" :aria-pressed="layout==='tracks'" @click="layout='tracks'">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h4l2-2 3 4 3-2h4M2 10h2l2-2 3 4 3-2h6M2 16h7l2-2 3 4 2-2h2"/></svg>分轨
+          </button>
+          <button type="button" :aria-pressed="layout==='overlay'" @click="layout='overlay'">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 16 6-8 4 3 6-9M2 5l5 5 5-6 6 11"/></svg>叠加
+          </button>
+        </div>
+        <span v-if="layout==='tracks'">各轨独立刻度，命中率按 0–100% 显示</span>
+        <span v-else>左轴 Token，右轴命中率</span>
+      </div>
+      <div v-if="layout==='overlay'" class="model-cache-trend-legend" aria-label="Token 使用趋势图例">
         <button v-for="metric in metricDefs" :key="metric.key" type="button" :style="{'--metric-color':metric.color}"
           :aria-pressed="!hiddenMetrics.includes(metric.key)" :class="{'is-hidden':hiddenMetrics.includes(metric.key)}" @click="toggleMetric(metric.key)">
           <i></i>{{ metric.label }}
@@ -1598,11 +1661,58 @@
           <svg width="24" height="10" aria-hidden="true"><line x1="0" x2="24" y1="5" y2="5" stroke="currentColor" :stroke-dasharray="line.dash" stroke-width="2"/></svg>{{ line.label }}
         </span>
       </div>
-      <div v-if="plot.hasPoints" class="model-cache-trend-scroll">
-        <div class="model-cache-trend-canvas" @mouseleave="activeDate=null">
+      <div v-if="layout==='tracks'" class="cache-tape">
+        <div class="cache-switches" role="group" aria-label="Token 使用趋势图例">
+          <button v-for="track in tracks" :key="track.key" type="button" :aria-pressed="!track.hidden" :style="{'--signal':track.color}" @click="toggleMetric(track.key)">
+            <span><i></i>{{track.label}}</span>
+            <b :title="metricText(focusedDay,track,true)">{{!focusedDay.requests?'—':metricText(focusedDay,track)}}</b>
+          </button>
+        </div>
+        <div class="cache-recording" tabindex="0" role="slider" aria-label="缓存趋势日期" aria-valuemin="1" :aria-valuemax="trend.series.length"
+          :aria-valuenow="dayIndex+1" :aria-valuetext="dayTip(focusedDay)"
+          @pointermove="inspectDay($event)" @click="inspectDay($event,true)" @keydown.esc.prevent="resetCursor"
+          @keydown.left.prevent="moveDay(-1)" @keydown.right.prevent="moveDay(1)"
+          @keydown.home.prevent="activeDate=trend.series[0].date" @keydown.end.prevent="activeDate=trend.series.at(-1).date">
+          <i v-for="d in dates" :key="d.date" class="cache-tick" :style="{left:d.x+'%'}"></i>
+          <div v-for="track in tracks" :key="track.key" class="cache-track" :style="{'--signal':track.color}">
+            <small v-if="track.hidden">已隐藏</small>
+            <small v-else-if="track.peak==null">未提供</small>
+            <template v-else>
+              <svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true">
+                <defs>
+                  <linearGradient :id="'level-'+track.key" x1="0" y1="0" x2="0" y2="1">
+                    <stop stop-color="currentColor" stop-opacity=".31"/>
+                    <stop offset="1" stop-color="currentColor" stop-opacity=".025"/>
+                  </linearGradient>
+                </defs>
+                <g v-for="line in track.series" :key="line.label">
+                  <template v-for="(path,i) in line.paths" :key="i">
+                    <path v-if="track.series.length===1" :d="path.area" :fill="'url(#level-'+track.key+')'"/>
+                    <path :d="path.d" fill="none" stroke="currentColor" :stroke-dasharray="line.dash" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+                  </template>
+                </g>
+              </svg>
+              <template v-for="line in track.series" :key="line.label">
+                <i class="track-sample" v-for="p in line.marks" :key="p.x" :style="{left:p.x+'%',top:p.y/60*100+'%'}"></i>
+                <i v-if="line.points[dayIndex]" class="track-head" :style="{left:cursorX+'%',top:line.points[dayIndex].y/60*100+'%'}"></i>
+              </template>
+            </template>
+          </div>
+          <i class="cache-playhead" :class="{'is-pinned':pinned}" :style="{left:cursorX+'%'}"></i>
+          <time class="cache-flag" :style="{left:'clamp(18px,'+cursorX+'%,100% - 18px)'}">{{focusedDay.date.slice(5)}}</time>
+          <div class="cache-scale"><span v-for="d in dates" :key="d.date" :style="{left:d.x+'%'}">{{d.label}}</span></div>
+        </div>
+        <div class="cache-peaks">
+          <div v-for="track in tracks" :key="track.key"><small>{{chartSeries.length>1?"单线峰值":"峰值"}}</small>
+            <strong>{{track.peak==null?'—':track.percent?track.peak.toFixed(1)+'%':kf(track.peak)}}</strong>
+          </div>
+        </div>
+      </div>
+      <div v-else-if="plot.hasPoints" class="model-cache-trend-scroll">
+        <div class="model-cache-trend-canvas">
           <svg :viewBox="'0 0 '+plot.width+' 264'" class="model-cache-trend-svg" role="img" tabindex="0"
             :aria-label="label + trendCaption + 'Token 使用趋势，左轴 Token，右轴命中率；左右方向键逐日查看。' + (focusedDay ? dayTip(focusedDay) : '')"
-            @focus="activeDate=focusedDay?.date" @blur="activeDate=null" @keydown.esc="activeDate=null"
+            @focus="activeDate=focusedDay?.date" @keydown.esc="resetCursor"
             @keydown.left.prevent="moveDay(-1)" @keydown.right.prevent="moveDay(1)">
             <g v-for="tick in plot.tokenTicks" :key="tick.value">
               <line :x1="plot.left" :x2="plot.right" :y1="tick.y" :y2="tick.y" class="model-cache-trend-grid"/>
@@ -1613,26 +1723,41 @@
               <path v-for="(path,index) in line.paths" :key="index" :d="path" class="model-cache-trend-line" :stroke="line.color" :stroke-dasharray="line.dash"/>
               <circle v-for="point in line.points" :key="point.date" :cx="point.x" :cy="point.y" r="3.5" class="model-cache-trend-dot" :stroke="line.color"/>
             </g>
-            <line v-if="activeDate && focusedPoint" :x1="focusedPoint.x" :x2="focusedPoint.x" :y1="plot.top" :y2="plot.bottom" class="model-cache-trend-cursor"/>
+            <line v-if="focusedPoint" :x1="focusedPoint.x" :x2="focusedPoint.x" :y1="plot.top" :y2="plot.bottom" class="model-cache-trend-cursor"/>
             <rect v-for="point in plot.items" :key="point.row.date" :x="point.hitX" :y="plot.top" :width="point.hitWidth" :height="plot.bottom-plot.top" fill="transparent"
               :aria-label="dayTip(point.row)" @mouseenter="activeDate=point.row.date" @click="activeDate=point.row.date"/>
             <text v-for="tick in plot.ticks" :key="tick.text" :x="tick.x" y="248" :text-anchor="tick.anchor" class="model-cache-trend-axis">{{ tick.text }}</text>
           </svg>
-          <div v-if="activeDate && focusedDay" class="model-cache-trend-tooltip" :style="tooltipStyle" role="status" aria-live="polite">
-            <strong class="model-cache-tip-date">{{ focusedDay.date }}</strong>
-            <div v-for="item in focusedModels" :key="item.model ?? 'all'" class="model-cache-tip-group">
-              <strong v-if="trendModels.length" class="model-cache-tip-model">{{ item.label }}</strong>
-              <template v-if="item.row?.requests">
-                <div v-for="metric in metricDefs" :key="metric.key" class="model-cache-tip-row">
-                  <span><i :style="{background:metric.color}"></i>{{ metric.label }}</span><b>{{ metricText(item.row,metric) }}</b>
-                </div>
-                <div class="model-cache-tip-cost">Actual: {{ money(item.row.actual_cost) }} | Standard: {{ money(item.row.cost) }}</div>
-              </template><span v-else>当天无请求</span>
-            </div>
-          </div>
         </div>
       </div>
-      <n-empty v-else description="暂无已启用的指标，请点击图例显示" size="small"/>
+      <n-empty v-else description="当前指标没有可显示的数值，请切换图例" size="small"/>
+      <div class="cache-readout">
+        <div class="cache-transport">
+          <button type="button" :disabled="dayIndex===0" @click="moveDay(-1)" aria-label="上一个统计日">‹</button>
+          <time>{{focusedDay.date}}</time>
+          <button type="button" :disabled="dayIndex===trendRows.length-1" @click="moveDay(1)" aria-label="下一个统计日">›</button>
+          <button v-if="pinned && layout==='tracks'" type="button" class="cache-unpin" @click="resetCursor">取消锁定</button>
+          <span v-if="!focusedDay.requests">当天无请求</span>
+          <template v-else>
+            <span>{{nf(focusedDay.requests)}} 次请求</span>
+            <span>计量费用 <b>{{money(focusedDay.actual_cost)}}</b></span><span>原价 <b>{{money(focusedDay.cost)}}</b></span>
+          </template>
+        </div>
+        <div v-if="chartSeries.length>1 || layout==='overlay'" class="cache-detail-grid" tabindex="0" aria-label="逐日模型用量">
+          <table>
+            <thead><tr><th>模型</th><th v-for="m in metricDefs" :key="m.key">{{m.label}}</th><th>计量费用</th><th>原价</th></tr></thead>
+            <tbody><tr v-for="item in focusedModels" :key="item.label">
+              <th>{{item.label}}</th>
+              <template v-if="item.row?.requests">
+                <td v-for="m in metricDefs" :key="m.key" :title="metricText(item.row,m,true)">{{metricText(item.row,m)}}</td>
+                <td>{{money(item.row.actual_cost)}}</td><td>{{money(item.row.cost)}}</td>
+              </template>
+              <td v-else colspan="7">当天无请求</td>
+            </tr></tbody>
+          </table>
+        </div>
+      </div>
+      <p class="console-section-note model-cache-trend-note"><template v-if="layout==='tracks'">点选日期可锁定，</template>方向键逐日查看，点击指标可隐藏。命中率按缓存读取 ÷ 总输入计算，* 表示部分请求有记录。<template v-if="chartSeries.length>1">各模型共用同一指标刻度，汇总值仅包含已选模型。</template></p>
     </template>
     <div v-else-if="trend && !loading" class="overview-empty">
       <svg width="62" height="46" viewBox="0 0 62 46" aria-hidden="true" fill="none">
@@ -1644,7 +1769,6 @@
       <a v-if="dashboard && $site.features.playground!==false && !trendModels.length" class="console-text-link" href="#/playground">在线体验 ↗</a>
       <n-button v-if="trendModels.length" text type="primary" @click="trendModels=[]">查看全部模型</n-button>
     </div>
-    <p v-if="trend?.summary.requests" class="console-section-note model-cache-trend-note">左轴为 Token，右轴为缓存命中率（缓存读取 ÷ 总输入）。点击图例切换指标，悬停或用方向键查看明细。</p>
   </section>
   <details v-if="!error" class="overview-cache-detail" :open="!dashboard">
     <summary>模型缓存明细 <span v-if="summary">{{nf(summary.requests)}} 次请求 · 缓存率 {{ rate(summary) }}</span></summary>

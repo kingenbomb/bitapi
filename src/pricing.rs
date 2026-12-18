@@ -52,6 +52,51 @@ pub fn list(c: &Connection) -> Result<Vec<Value>> {
     }
     Ok(rows)
 }
+pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
+    let groups = crate::catalog::groups(c)?;
+    let group = groups
+        .iter()
+        .find(|g| match b["group_id"].as_i64() {
+            Some(id) => g["id"] == id,
+            None => g["is_default"] == 1,
+        })
+        .ok_or_else(|| Error::bad("请选择有效分组"))?;
+    let gid = int(&group["id"]);
+    let policies = crate::channels::policies(c)?;
+    let mut catalog = std::collections::BTreeSet::new();
+    for ch in crate::channels::load(c)? {
+        catalog.extend(crate::keys::list_values(&ch["models"])?);
+    }
+    catalog.extend(policies.as_object().unwrap().keys().cloned());
+    let rules = list(c)?;
+    for rule in rules.iter().chain(SEED["pricing"].as_array().unwrap()) {
+        let id = text(&rule["model_pattern"]);
+        if (rule["group_id"].is_null() || rule["group_id"] == gid)
+            && crate::channels::valid_model(id)
+        {
+            catalog.insert(id.to_owned());
+        }
+    }
+    let mut names = catalog.clone();
+    let requested = crate::keys::list_values(&b["models"])?;
+    if requested.len() > 1000 {
+        return Err(Error::bad("每次最多预览 1000 个模型"));
+    }
+    names.extend(
+        requested
+            .into_iter()
+            .filter(|s| crate::channels::valid_model(s)),
+    );
+    let mut options = Vec::with_capacity(names.len());
+    for id in names {
+        let p = rate(c, &rules, &id, gid)?;
+        options.push(json!({"id":id,"known":catalog.contains(&id),"published":policies[&id]["published"]!=false,
+            "allowed":group["status"]=="active" && crate::keys::matches_name(&group["supported_models"],&id),
+            "price":if p.is_null() { Value::Null } else { json!({"source":p["source"],"pattern":p["model_pattern"],
+            "billing_mode":p["billing_mode"],"input_price":p["input_price"],"output_price":p["output_price"],"per_request_price":p["per_request_price"]}) }}));
+    }
+    Ok(json!({"options":options,"group":crate::catalog::info(group)}))
+}
 fn version(rows: &[Value]) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(rows).expect("JSON")))
 }

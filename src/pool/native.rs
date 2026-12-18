@@ -277,6 +277,19 @@ pub(crate) fn import(app: &App, c: &Connection, b: &Value, preview: bool) -> Res
         if s.is_empty() {
             continue;
         }
+        // The GPT import form also accepts one access token per line. As with
+        // JSON input, normalized() must find an account identity in the data.
+        if !s.starts_with(['{', '[', '"']) {
+            for line in s.lines().map(str::trim).filter(|v| !v.is_empty()) {
+                if line.split('.').count() != 3 {
+                    return Err(Error::bad(
+                        "请提供 JSON 凭据文件或每行一个带账号身份的访问令牌",
+                    ));
+                }
+                raw.push(json!({"access_token":line}));
+            }
+            continue;
+        }
         for entry in serde_json::Deserializer::from_str(s).into_iter::<Value>() {
             let obj = entry.map_err(|_| Error::bad("请选择 JSON 凭据文件或逐行 JSON"))?;
             if let Some(list) = obj.as_array().or_else(|| obj["accounts"].as_array()) {
@@ -295,9 +308,15 @@ pub(crate) fn import(app: &App, c: &Connection, b: &Value, preview: bool) -> Res
     let tx = c.write_transaction()?;
     let mut result = json!({"total":raw.len(),"imported":0,"updated":0,"failed":0,"skipped":0,"warnings":[],"preview":preview});
     let mut items = vec![];
-    for (i, v) in raw.iter().enumerate() {
+    for (i, mut v) in raw.into_iter().enumerate() {
+        if v["accessToken"].is_string() && v["access_token"].is_null() {
+            v["access_token"] = v["accessToken"].take();
+            if v["email"].is_null() && v["user"]["email"].is_string() {
+                v["email"] = v["user"]["email"].clone();
+            }
+        }
         tx.execute_batch("SAVEPOINT native_import")?;
-        let (id, action, msg) = match save(app, &tx, v, None, b["update_existing"] == true) {
+        let (id, action, msg) = match save(app, &tx, &v, None, b["update_existing"] == true) {
             Ok((id, a)) => (Some(id), a, ""),
             Err(e) if e.0.is_client_error() => {
                 tx.execute_batch("ROLLBACK TO native_import")?;
@@ -306,6 +325,9 @@ pub(crate) fn import(app: &App, c: &Connection, b: &Value, preview: bool) -> Res
             Err(e) => return Err(e),
         };
         tx.execute_batch("RELEASE native_import")?;
+        if action == "imported" && b["setup_models"] == true {
+            tx.execute("UPDATE accounts SET status='unchecked' WHERE id=?", [id])?;
+        }
         result[action] = json!(int(&result[action]) + 1);
         items.push(json!({"index":i+1,"account_id":id,"action":action,"message":msg}));
     }
@@ -437,6 +459,9 @@ pub(crate) async fn finish(app: &App, cx: &Call, actor: i64) -> Result<Value> {
                     return Err(Error::conflict("授权期间代理已变化"));
                 }
                 let (id, action) = save(&worker, tx, &v, Some(&flow), flow.account.is_some())?;
+                if action == "imported" && call.body["setup_models"] == true {
+                    tx.execute("UPDATE accounts SET status='unchecked' WHERE id=?", [id])?;
+                }
                 rebuild(tx)?;
                 let mut out = list(&worker, tx, &call, Some(id))?;
                 out["action"] = json!(action);
@@ -626,6 +651,9 @@ pub(super) async fn sync(app: &App, id: i64, action: &str, cx: &Call) -> Result<
             .collect();
         if ids.is_empty() {
             return Err(Error::upstream("未获取到可用模型"));
+        }
+        if cx.body["preview"] == true {
+            return Ok(json!({"upstream_models":ids,"source":"upstream"}));
         }
         let keep = json!({"models":ids,"checked_at":now()});
         let result = app
@@ -867,12 +895,13 @@ pub(crate) async fn pat(app: &App, b: &Value) -> Result<Value> {
         return Ok(json!({"identity":data}));
     }
     data["access_token"] = json!(token);
+    let setup = b["setup_models"] == true;
     let worker = app.clone();
     app.db.run(move |c|write(c,|tx|{
         if proxy(tx,pid)?!=p{return Err(Error::conflict("代理已变化，请重试"))}
         let (id,action)=save(&worker,tx,&data,None,false)?;
         if action=="imported"{
-            tx.execute("UPDATE accounts SET proxy_id=? WHERE id=?",params![pid,id])?;
+            tx.execute("UPDATE accounts SET proxy_id=?,status=? WHERE id=?",params![pid,if setup {"unchecked"} else {"active"},id])?;
             rebuild(tx)?;
         }
         Ok(json!({"items":[{"account_id":id,"index":1,"action":action}],"total":1,"imported":i64::from(action=="imported"),"skipped":i64::from(action=="skipped"),"failed":0,"updated":0}))

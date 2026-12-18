@@ -137,6 +137,26 @@ fn top_models(c: &Connection, uid: i64) -> Result<Vec<Value>> {
         sum(requests) requests,sum(tokens) tokens,sum(cost) cost
         FROM ranked GROUP BY CASE WHEN seq<7 THEN seq ELSE 7 END ORDER BY min(seq)",[uid])
 }
+// Keep latest_call as a timestamp for existing clients. Resolve only that
+// instant, using the same user scope and request ID as the usage log.
+fn latest_call_detail(c: &Connection, uid: Option<i64>, at: &Value) -> Result<Value> {
+    let Some(at) = at.as_i64() else {
+        return Ok(Value::Null);
+    };
+    let (scope, mut args) = scope(uid, 0);
+    args.push(json!(at));
+    let request_id = usage_id_sql!("", "");
+    one(
+        c,
+        &format!(
+            "SELECT l.user_id,l.model,l.created_at,l.actual_cost,{request_id} request_id,
+            json_extract({SNAP},'$.end_reason') end_reason FROM usage_logs l
+            WHERE {scope} AND l.created_at=? ORDER BY l.id DESC LIMIT 1"
+        ),
+        params_from_iter(args.iter().map(bind)),
+    )
+}
+
 pub fn overview(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
     let mut out = billing(c, u)?;
@@ -159,6 +179,7 @@ pub fn overview(c: &Connection, u: &Value) -> Result<Value> {
     out["project"] = portal::project(uid);
     out["checkin"] = rewards::status(c, uid, false)?;
     out["latest_call"] = out["total"]["last_at"].clone();
+    out["latest_call_detail"] = latest_call_detail(c, Some(uid), &out["latest_call"])?;
     out["series"] = json!(series(c, Some(uid), 14)?);
     out["by_model"] = json!(top_models(c, uid)?);
     Ok(out)
@@ -445,7 +466,8 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         "SELECT count(*) users,coalesce(sum(max(balance,0)),0) owed,coalesce(sum(min(balance,0)),0) overdrawn FROM users",
         [],
     )?;
-    let out = json!({"generated_at":at,"windows":windows,"users":users,"latest_call":total["last_at"],"total_usage":total,"balances":balances,
+    let latest = latest_call_detail(&tx, None, &total["last_at"])?;
+    let out = json!({"generated_at":at,"windows":windows,"users":users,"latest_call":total["last_at"],"latest_call_detail":latest,"total_usage":total,"balances":balances,
         "series":series(&tx,None,days)?,"by_channel":split(&tx,None,week,"channel",20)?,"by_model":split(&tx,None,week,"model",12)?,"top_users":split(&tx,None,week,"user_id",10)?});
     tx.commit()?;
     Ok(out)

@@ -319,7 +319,7 @@
         ["subscriptions","订阅套餐","ticket","gold",o.value.group || "未分配分组"],
       ].filter(([k])=>k!=="playground" || window.BitSite.features.playground!==false));
       return Object.assign({ policyName: computed(() => POLICY[policy.value] || policy.value),
-        metrics, links, updated, trendPanel, refreshAll:()=>{s.reload(); trendPanel.value?.load();}, recent, absTime, END_TEXT, byModel, cols, quota, o, policy, last: computed(() => o.value.latest_call), usageLink, usageAmount: P.usageAmount,
+        metrics, links, updated, trendPanel, refreshAll:()=>{s.reload(); trendPanel.value?.load();}, recent, absTime, END_TEXT, byModel, cols, quota, o, policy, last: computed(() => o.value.latest_call_detail), usageLink, usageAmount: P.usageAmount,
         checkin, checkingIn, doCheckin,
         planRows, models, keys, nf, kf, fmt, MONO,
         go: P.go }, s);
@@ -363,7 +363,7 @@
       </div>
       <div v-else-if="last" class="dash-blank">
         <strong>今天还没有调用</strong>
-        <a class="dash-link" :href="usageLink(last.request_id)">最近一次 · {{last.model}} · {{usageAmount(last.actual_cost)}} · {{last.end_reason && last.end_reason!=='done'?'检查异常':'查看明细'}} ↗</a>
+        <a class="dash-link" :href="usageLink(last.request_id)">最近一次 · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}} · {{last.end_reason && last.end_reason!=='done'?'检查异常':'查看明细'}} ↗</a>
       </div>
       <div v-else class="dash-blank">
         <i class="dash-badge"><Ic name="terminal" :size="21"/></i>
@@ -506,15 +506,23 @@
       const requested = routeParams().get("model");
       const owner = ref("");
       const grp = reactive({ name: "", models: [] }), scopes=ref({});
-      const scopeFor=r=>r?.team?(scopes.value[r.team_id]||{name:"—",models:[]}):grp;
-      const groupOpts = computed(() => {
-        const name = dr.scopeName || grp.name || "未分配";
-        return [{ label: name, value: name }];
-      });
+      const routeGroups=ref([]);
+      const scopeFor=r=>r?.team?(scopes.value[r.team_id]||{name:"—",models:[]}):
+        r?.route_group_id?(routeGroups.value.find(g=>g.id===r.route_group_id)||{name:"分组不可用",models:[]}):grp;
+      const groupOpts=computed(()=>[{label:"跟随账号 · "+grp.name,value:0},...routeGroups.value.map(g=>({
+        label:g.name+" · "+(g.key_access==="exclusive"?"专属":"公开")+" · "+(POLICY[g.policy]||g.policy)+" ×"+g.rate_multiplier,value:g.id
+      }))]);
+      const setGroup=id=>{
+        dr.gid=id;
+        const target=scopeFor({route_group_id:id});
+        dr.scopeName=target.name;
+        dr.opts=target.models.map(value=>({label:value,value}));
+      };
       const stats = ref({ total: 0, active: 0, cost_today: 0, cost_all: 0 });
       const s = useFetch(() => api("GET", "/keys"+qs({team_id:props.teamId})).then((r) => {
         rows.value = r.keys||[];
         scopes.value=r.team_scopes||{};
+        routeGroups.value=r.route_groups||[];
         owner.value = r.owner;
         grp.name = r.group || "";
         grp.models = r.available_models || [];
@@ -559,7 +567,7 @@
         }).catch((e) => msg.error(e.message));
       }
 
-      const RESET = { id: 0, name: "", count: 1, exp: null, unlimited: true,
+      const RESET = { id: 0, gid:0,team:false,name: "", count: 1, exp: null, unlimited: true,
         quota: 0, models: [], ipText: "", adv: false, opts: [],
         loading: false, saving: false };
       const keyModelOpts = row => scopeFor(row).models.map((m) => ({ label: m, value: m }));
@@ -572,7 +580,7 @@
       function openEdit(row) {
         const q = row.quota || 0;
         Object.assign(dr, RESET, { show: true, mode: "edit", id: row.id,
-          name: row.name || "",
+          name: row.name || "",gid:row.route_group_id || 0,team:!!row.team,
           exp: row.expires_at ? row.expires_at * 1000 : null,
           unlimited: !q, quota: q,
           models: (row.allowed_models || []).slice(),
@@ -584,7 +592,9 @@
       function save() {
         const ips = dr.ipText.split(/[\n,;，；\s]+/)
           .map((x) => x.trim()).filter(Boolean);
+        if(dr.gid && !routeGroups.value.some(g=>g.id===dr.gid))return msg.warning("请重新选择密钥分组");
         const body = { name: dr.name,
+          ...(!props.teamId&&!dr.team?{route_group_id:dr.gid||null}:{}),
           quota: dr.unlimited ? 0 : (Number(dr.quota) || 0),
           allowed_models: dr.models, allowed_ips: ips };
         dr.saving = true;
@@ -678,12 +688,8 @@
          告诉他;其余两种是被动失效。两边各写一套的话,一把既禁用又额度耗尽的
          密钥列里写「已禁用」、筛「额度耗尽」却搜得出来,用户会以为筛错了。 */
       const effStatus = (r) => (r.status === "compromised" ? "compromised" : r.status !== "active" ? "disabled"
-        : r.expired ? "expired" : r.quota_exhausted ? "exhausted" : "active");
+        : r.group_revoked ? "revoked" : r.expired ? "expired" : r.quota_exhausted ? "exhausted" : "active");
 
-      /* 十列顺序照用户指定。分组/可用模型每行同值(密钥不覆盖分组),
-         照样列出以便和 new-api 的形态对齐,表尾注明来源。
-         列宽逐列压到「内容刚好放得下」,合计 1112px:1440 视口 + 展开侧栏时
-         正好不横向滚动。名称与操作仍两端钉住,窄屏滚动时认得出行、点得到按钮。 */
       const cols = [
         { title: "名称", key: "name", width: 112, fixed: "left",
           ellipsis: { tooltip: true },
@@ -691,7 +697,7 @@
         { title: "状态", key: "status", width: 86, render: (r) => {
             if (r.status === "compromised") return tag("error","已失陷");
             const k = effStatus(r);
-            return k === "exhausted" ? tag("warning", "额度耗尽")
+            return k === "revoked" ? tag("error","未授权") : k === "exhausted" ? tag("warning", "额度耗尽")
               : tag(st(k)[0], st(k)[1]); } },
         /* 表头写「剩余 / 总额度」而不是「剩余额度 / 总额度」:后者在 126px 下
            会折成两行,把整行表头顶高。 */
@@ -699,7 +705,7 @@
         { title: "计费", key: "subscription_id", width: 98, render: r =>
             r.team && window.BitSite.features.teams===false ? "团队 · "+r.team :
             r.team&&!r.team_id ? "已退出 · "+r.team :
-            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:"原分组 ↗") },
+            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"原分组 ↗") },
         { title: "分组", key: "group", width: 84, render: r =>
             (scopeFor(r).name ? tag("info", scopeFor(r).name) : muted("未分配")) },
         /* 只显示脱敏串,完整明文点复制按钮时按 id 单取。
@@ -746,7 +752,7 @@
             return h(naive.NSpace, { size: 0, wrap: false, justify: "center" },
               () => [
                 ...(r.status === "compromised" ? [] : [
-                off && !r.expired && !r.quota_exhausted && window.BitSite.features.playground!==false &&
+                off && !r.group_revoked && !r.expired && !r.quota_exhausted && window.BitSite.features.playground!==false &&
                   (!r.team || window.BitSite.features.teams!==false)
                   ? btn("bolt", "用这把密钥试调", undefined, () => go(tryModel(requested, r.id))) : null,
                 btn("link", "导入到 CC Switch", undefined, () => openCC(r)),
@@ -775,7 +781,7 @@
       const statusOpts = [{ label: "全部状态", value: "" },
         { label: "启用", value: "active" }, { label: "已禁用", value: "disabled" },
         { label: "已过期", value: "expired" },
-        { label: "额度耗尽", value: "exhausted" }, { label:"已失陷", value:"compromised" }];
+        {label:"分组未授权",value:"revoked"},{ label: "额度耗尽", value: "exhausted" }, { label:"已失陷", value:"compromised" }];
       const EXP_QUICK = [["永不", 0], ["1 小时", 3600], ["1 天", 86400],
         ["1 个月", 30 * 86400], ["1 年", 365 * 86400]];
 
@@ -801,7 +807,7 @@
       return Object.assign({ rows, view, created, dr, narrow:P.narrow, stacked:P.UI.stackedColumns(cols),
         ...P.UI.responsiveColumns("keys", cols, ["name","status","key_masked","act"],
           ["created_at","last_used_at","group","expires_at","allowed_ips","allowed_models","subscription_id"]), save, openCreate, owner, requested, tryModel, guideLink,
-        cc, ccFields, fireCC, copy, grp, groupOpts, q, fstatus, statusOpts, cards,
+        cc, ccFields, fireCC, copy, grp, groupOpts, setGroup, q, fstatus, statusOpts, cards,
         setExp, EXP_QUICK, MONO, endpoint, endpointChoice, endpointOptions:P.endpointOptions,
         copyEndpoint: () => copy(endpoint.value, "已复制 API 端点"),
         pagination: computed(() => ({ pageSize: 20, itemCount: view.value.length,
@@ -845,7 +851,7 @@
 </section>
 <MetricGrid v-if="!teamId" :items="cards" label="密钥统计"/>
 <RecordPanel ref="records" :title="teamId?'团队密钥':'我的密钥'"
-  :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人钱包计费。':'可单独限制额度、模型和 IP。密钥所属分组固定，模型留空时跟随分组白名单。密钥只显示首尾片段，复制时获取完整值。'">
+  :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人钱包计费。':'可单独限制额度、模型和 IP。可选公开或已授权的专属分组，模型留空时跟随分组。密钥只显示首尾片段，复制时获取完整值。'">
   <template #tools>
     <div class="record-actions">
       <ColumnPicker :options="columnOptions" @select="toggleColumn"/>
@@ -882,7 +888,7 @@
     <div class="key-fields">
   <SectionHead icon="key" title="基本信息" color="#415bb8">
     <template #extra>
-      <n-tag size="small" :bordered="false">分组 · {{groupOpts[0].label}}</n-tag>
+      <n-tag size="small" :bordered="false">分组 · {{dr.scopeName}}</n-tag>
     </template>
   </SectionHead>
   <div class="key-identity">
@@ -894,6 +900,11 @@
     </FilterField>
   </div>
   <span v-if="dr.mode==='create' && dr.count>1">将批量创建 {{dr.count}} 把密钥，名称自动添加随机后缀。</span>
+  <FilterField v-if="!teamId && !dr.team && (groupOpts.length>1 || dr.gid)" label="密钥分组">
+    <n-select :value="dr.gid" filterable :options="groupOpts" aria-label="密钥分组" @update:value="setGroup"/>
+    <span v-if="dr.gid && !groupOpts.some(o=>o.value===dr.gid)">原分组已停用或授权已撤销，请重新选择。</span>
+    <span v-else>可选 {{dr.opts.length}} 个模型。切换分组会保留这把密钥的模型限制。</span>
+  </FilterField>
   <FilterField label="过期时间">
     <n-date-picker v-model:value="dr.exp" type="datetime" clearable placeholder="永不过期"/>
     <div class="key-lifetime">
@@ -3467,7 +3478,8 @@
       const keys = ref([]);
       const key = ref(routeParams().get("api_key_id") || "session");
       const plans = ref([]);
-      const teamKey=computed(()=>keys.value.find(k=>k.team_id&&String(k.id)===key.value));
+      const scopedKey=computed(()=>keys.value.find(k=>(k.team_id||k.route_group_id)&&String(k.id)===key.value));
+      const teamKey=computed(()=>scopedKey.value?.team_id?scopedKey.value:null);
       const seat=ref(null),modelProblem=ref(""),switching=ref(false);
       const planId=computed(()=>teamKey.value?seat.value:key.value.startsWith("sub:")?Number(key.value.slice(4)):
         keys.value.find(k=>String(k.id)===key.value)?.subscription_id);
@@ -3514,16 +3526,16 @@
       const s = useFetch(() => Promise.all([api("GET", modelUrl), api("GET", "/keys"),api("GET","/subscriptions")]), ([r, info, subscriptions]) => {
         plans.value = subscriptions.items.filter(s=>s.state==="active");
         personal = r;
-        keys.value = info.keys.filter(k => (!k.team || window.BitSite.features.teams!==false) && k.status === "active" && !k.expired && !k.quota_exhausted);
-        if(!teamKey.value) showCatalog(personal);
+        keys.value = info.keys.filter(k => (!k.team || window.BitSite.features.teams!==false) && k.status === "active" && !k.expired && !k.quota_exhausted && !k.group_revoked);
+        if(!scopedKey.value) showCatalog(personal);
         project.value = info.project;
       });
-      watch(teamKey,async k=>{
+      watch(scopedKey,async k=>{
         const version=++catalogVersion;
         modelProblem.value=""; switching.value=!!k;
         if(!k){showCatalog(personal);return;}
         try{
-          const data=await api("GET","/models"+qs({team_key_id:k.id,previous_model:requested}));
+          const data=await api("GET","/models"+qs({[k.team_id?"team_key_id":"api_key_id"]:k.id,previous_model:requested}));
           if(version===catalogVersion) showCatalog(data);
         }catch(e){
           if(version===catalogVersion){modelProblem.value=e.message;models.value=[];model.value="";seat.value=null;}

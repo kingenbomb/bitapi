@@ -44,15 +44,6 @@
   .uinfo { line-height:1.2; }
   .uname { font-size:12.5px; font-weight:600; }
   .urole { font-size:10.5px; opacity:.55; margin-top:1px; }
-  /* 环形图图例:整行可悬浮出明细,所以要有 hover 反馈,否则看不出能交互。 */
-  .legrow { display:flex; align-items:center; gap:7px; font-size:11.5px;
-    padding:2px 5px; margin:0 -5px; border-radius:6px; cursor:default;
-    transition:background .12s; }
-  .legrow:hover { background:rgba(127,127,127,.1); }
-  /* 色点描边:供应商色里有 Moonshot 的 #0f172a 这种近黑色,深色主题下
-     纯色圆点会糊进背景。半透明白描边在两套主题下都能把边界拉出来。 */
-  .legdot { width:8px; height:8px; border-radius:50%; flex:0 0 auto;
-    box-shadow:0 0 0 1px rgba(127,127,127,.45); }
   /* 个人资料页的身份横幅:一层中性淡底。原先是品牌色三段渐变,那是纯装饰 ——
      横幅要表达的是「这块归你」,一层比页面深一点的底就够,不需要色相。 */
   .hero { background-color:rgba(127,127,127,.06); }
@@ -205,7 +196,7 @@
       max-width:calc(100vw - 34px); }
   }
 </style>
-<link rel="stylesheet" href="/static/portal-console.css?v=playground-2">
+<link rel="stylesheet" href="/static/portal-console.css?v=dashboard-views-1">
 <link rel="stylesheet" href="/static/ui/theme.css?v=console-1">
 <link rel="stylesheet" href="/static/ui/console.css?v=console-1">
 <link rel="stylesheet" href="/static/ui/sections.css?v=console-1">
@@ -217,7 +208,7 @@
 <!-- /portal 从根路径提供,资源必须写绝对路径:相对路径会被解析成 /portal/... 而 404。 -->
 <script src="/static/vue.global.prod.js"></script>
 <script src="/static/naive-ui.prod.js"></script>
-<script src="/static/portal-shared.js?v=playground-2"></script>
+<script src="/static/portal-shared.js?v=dashboard-views-1"></script>
 <!-- portal-extension -->
 <script src="/static/ui/shared.js?v=playground-2"></script>
 <script src="/static/ui/logs.js?v=console-1"></script>
@@ -225,10 +216,10 @@
 <script src="/static/ui/turn-bill.js?v=playground-2"></script>
 <script src="/static/ui/image-references.js?v=playground-2"></script>
 <template id="portal-modules">
-  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=playground-2"></script>
-  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=console-1"></script>
-  <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=gpt-reset-direct-2"></script>
-  <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=console-1"></script>
+  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=dashboard-views-1"></script>
+  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=dashboard-views-1"></script>
+  <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=model-routes-1"></script>
+  <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=model-routes-1"></script>
 </template>
 <script src="/portal-app.js?v=console-1"></script>
 </body>

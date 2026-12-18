@@ -49,7 +49,7 @@ fn import(c: &Connection, b: &Value) -> Result<Value> {
     }
     let mut n = 0;
     for key in &keys {
-        let id = channels::key_identity(name, key);
+        let id = channels::import_identity(c, name, key, false)?;
         if scalar(
             c,
             "SELECT count(*) FROM accounts WHERE channel=? AND identity=?",
@@ -160,12 +160,12 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
         _ => Err(Error::missing()),
     }
 }
-async fn detect(app: &App, id: i64) -> Result<Value> {
+async fn detect(app: &App, id: i64, preview: bool) -> Result<Value> {
     let row=app.db.run(move|c|{
-       let row=one(c,"SELECT a.channel,a.identity,a.secret,a.updated_at,ch.base_url,ch.headers,ch.models,ch.model_map,
+       let row=one(c,"SELECT a.channel,a.identity,a.secret,a.updated_at,json_extract(a.meta,'$.model_routes') routes,ch.base_url,ch.headers,ch.models,ch.model_map,
        p.url AS proxy,a.proxy_id FROM accounts a JOIN channels ch ON a.channel=ch.name LEFT JOIN pool_proxies p ON p.id=a.proxy_id AND p.enabled=1
        WHERE a.id=? AND ch.type IN ('openai','image','speech','video') AND ch.shared_key=0
-       AND coalesce(json_extract(a.meta,'$.shared_by'),0)=0 AND coalesce(json_extract(a.meta,'$.admin_paused'),0)=0",[id])?;
+       AND coalesce(json_extract(a.meta,'$.shared_by'),0)=0 AND (? OR coalesce(json_extract(a.meta,'$.admin_paused'),0)=0)",params![id,preview])?;
        if row.is_null()||int(&row["proxy_id"])>0&&row["proxy"].is_null(){return Err(Error::conflict("账号或代理暂不可用"))}
        Ok(row)
     }).await?;
@@ -180,8 +180,21 @@ async fn detect(app: &App, id: i64) -> Result<Value> {
         false,
     )
     .await?;
-    let map = decode(&row["model_map"], json!({}));
-    let available = decode(&row["models"], json!([]))
+    if preview {
+        return Ok(json!({"upstream_models":result["models"],"source":"upstream"}));
+    }
+    let map = decode(&row["routes"], decode(&row["model_map"], json!({})));
+    let configured = if row["routes"].is_null() {
+        decode(&row["models"], json!([]))
+    } else {
+        json!(
+            map.as_object()
+                .ok_or_else(Error::internal)?
+                .keys()
+                .collect::<Vec<_>>()
+        )
+    };
+    let available = configured
         .as_array()
         .into_iter()
         .flatten()
@@ -205,7 +218,12 @@ pub(crate) async fn probe(app: &App, id: i64, action: &str, cx: &Call) -> Result
     if !matches!(action, "sync" | "models/detect") {
         return Err(Error::missing());
     }
-    let models = detect(app, id).await?;
+    let models = detect(
+        app,
+        id,
+        action == "models/detect" && cx.body["preview"] == true,
+    )
+    .await?;
     if action == "models/detect" {
         return Ok(models);
     }
@@ -223,7 +241,7 @@ pub(crate) async fn scan(app: &App, name: &str) -> Result<Value> {
     }).await?;
     let total = ids.len();
     let ok = stream::iter(ids)
-        .map(|row| detect(app, int(&row["id"])))
+        .map(|row| detect(app, int(&row["id"]), false))
         .buffer_unordered(4)
         .filter(|r| std::future::ready(r.is_ok()))
         .count()

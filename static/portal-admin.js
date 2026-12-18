@@ -7,7 +7,7 @@
   const Ext = window.BitPortalExtension || {};
   const { api, qs, download, msg, dlg, copy, nf, kf, usd, fmt, MONO, absTime,
     relTime, st, POLICY, MODE, tag, money, reasonOf, modelChip, StatCard, Pills,
-    BarChart, Donut, C, CT, stack, box, ic, tipRow, wrapTip,
+    C, CT, stack, box, ic, tipRow, wrapTip,
     tpsOf, normUsage, usageColumns, END_TEXT, prov, BASE,
     planDur, planKind } = P;
   const { Load, useFetch } = window.BitPortal;
@@ -106,7 +106,7 @@
 
   // 编辑器统一处理关闭、保存状态和可滚动的表单区域。
   const AdminEditor = {
-    props: ["show", "title", "busy", "action", "wide", "cancel", "danger"],
+    props: ["show", "title", "busy", "action", "wide", "cancel", "danger", "disabled"],
     emits: ["update:show", "submit"],
     template: `
 <n-modal :show="show" preset="card" :title="title" :bordered="false" :class="['admin-editor',{'ae-wide':wide}]"
@@ -116,7 +116,7 @@
     <div class="ae-actions">
       <slot name="extra"/>
       <n-button :disabled="busy" @click="$emit('update:show',false)">{{ cancel || '取消' }}</n-button>
-      <n-button :type="danger ? 'error' : 'primary'" :loading="busy" @click="$emit('submit')">{{ action }}</n-button>
+      <n-button :type="danger ? 'error' : 'primary'" :loading="busy" :disabled="disabled" @click="$emit('submit')">{{ action }}</n-button>
     </div>
   </template>
 </n-modal>`,
@@ -289,7 +289,7 @@
       };
       const s = useFetch(() => getSettings().then(c => sync(c)));
       Vue.onMounted(() => Object.keys(extra).forEach(loadExtra));
-      const gopts = computed(() => groups.value.map(g => ({ label: g.name, value: g.name })));
+      const gopts = computed(() => groups.value.filter(g=>g.key_access!=="exclusive").map(g => ({ label: g.name, value: g.name })));
       const merchant=ref("");
       const paymentChannels=[
         {id:"alipay",name:"支付宝",note:"当面付 · RSA2 扫码支付",fields:["alipay_app_id","alipay_seller_id","alipay_private_key","alipay_public_key"]},
@@ -956,7 +956,7 @@
   const DUR_PRESETS = [["小时卡", 1], ["6 小时", 6], ["天卡", 24], ["3 天", 72],
     ["周卡", 168], ["月卡", 720], ["不限时", 0]];
 
-  const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, models: ["*"],
+  const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, models: ["*"], key_access:"assigned",key_user_ids:[],account_ids:[],
     billing_policy: "free", concurrency_limit: 0, daily_limit: 0, weekly_limit: 0,
     monthly_limit: 0, limit_unit: "requests", is_default: 0,
     listed: 0, price: 0, duration_hours: 24, notes: "" });
@@ -969,6 +969,48 @@
       const show = ref(false);
       const busy = ref(false);
       const g = reactive(NEW_GROUP());
+      const modes=[{label:"按用户或套餐分配",value:"assigned"},{label:"公开分组",value:"public"},{label:"专属分组",value:"exclusive"}];
+      const params=adminParams(), focus=Number(params.get("account")), target=Number(params.get("user"));
+      let initial=true, revision=0;
+      const bound=ref([]), linking=ref(false), readError=ref("");
+      const lookup=(field,path,kind,label)=>{
+        const options=ref([]),loading=ref(false);
+        let seq=0;
+        const merge=items=>{
+          const map=new Map(options.value.filter(o=>g[field].includes(o.value)).map(o=>[o.value,o]));
+          for(const row of items)map.set(row.id,{value:row.id,label:label(row),disabled:!!row.shared_key});
+          for(const value of g[field])if(!map.has(value))map.set(value,{value,label:"#"+value});
+          options.value=[...map.values()];
+        };
+        const search=async term=>{
+          const token=++seq;
+          loading.value=true;
+          try{
+            const query=term?.trim();
+            const id=kind==="users"?P.userLookup(query||""):null;
+            const r=await api("GET",path+qs({q:id?null:query,user_id:id,limit:40}));
+            if(seq===token)merge(r[kind]);
+          }catch(e){if(seq===token)msg.error(e.message);}
+          finally{if(seq===token)loading.value=false;}
+        };
+        return reactive({options,loading,search,reset:items=>{++seq;options.value=[];merge(items);}});
+      };
+      const accounts=lookup("account_ids","/admin/pool","accounts",a=>(a.name||a.identity)+" · "+a.channel+" #"+a.id);
+      const users=lookup("key_user_ids","/admin/users","users",u=>u.email+" #"+u.id);
+      const readBindings=async row=>{
+        const token=++revision;
+        linking.value=true;readError.value="";
+        try{
+          const r=row?await api("GET","/admin/groups/"+row.id+"/bindings"):{accounts:[],users:[]};
+          if(token!==revision)return;
+          bound.value=r.accounts.map(a=>a.id);
+          g.account_ids=[...new Set([...bound.value,...(focus && !row?[focus]:[])])];
+          accounts.reset(r.accounts);users.reset(r.users);
+          void accounts.search(focus?String(focus):"");
+          void users.search(target?"#"+target:"");
+        }catch(e){if(token===revision)readError.value=e.message;}
+        finally{if(token===revision)linking.value=false;}
+      };
       /* null = 新建,否则是正在改的那一行。一套表单两用,免得建组和改组
          两份几乎一样的字段各写一遍、加字段时漏掉一边。 */
       const editing = ref(null);
@@ -977,6 +1019,12 @@
       ]).then((r) => {
         rows.value = r[0].groups || [];
         chans.value = r[1].channels || [];
+        if(initial) {
+          initial=false;
+          const edit=rows.value.find(row=>row.id===Number(params.get("edit")));
+          if(edit)openEdit(edit);
+          else if(focus || target)openNew();
+        }
       }));
 
       /* 可用模型的下拉:按渠道分组,每组顶上是「整个渠道」的通配(由服务端从
@@ -1004,13 +1052,16 @@
 
       const openNew = () => {
         Object.assign(g, NEW_GROUP());
+        if(target){g.key_access="exclusive";g.key_user_ids=[target];}
         editing.value = null;
         show.value = true;
+        void readBindings(null);
       };
       const openEdit = (row) => {
         Object.assign(g, NEW_GROUP(), {
           name: row.name,
-          rate_multiplier: row.rate_multiplier || 1,
+          key_access:row.key_access, key_user_ids:[...row.key_user_ids],
+          rate_multiplier: row.rate_multiplier ?? 1,
           models: (row.supported_models || []).slice(),
           billing_policy: row.billing_policy || "free",
           concurrency_limit: row.concurrency_limit || 0,
@@ -1026,11 +1077,16 @@
         });
         editing.value = row;
         show.value = true;
+        void readBindings(row);
       };
 
       const submit = () => {
+        if(linking.value || readError.value || busy.value)return;
         const body = {
-          rate_multiplier: Number(g.rate_multiplier) || 1,
+          rate_multiplier: Number(g.rate_multiplier ?? 1),
+          key_access:g.key_access,key_user_ids:g.key_access==="exclusive"?g.key_user_ids:[],
+          expected_key_user_ids:editing.value?.key_user_ids||[],
+          account_ids:g.account_ids,expected_account_ids:bound.value,
           supported_models: (g.models || []).map((x) => String(x).trim())
             .filter(Boolean),
           billing_policy: g.billing_policy,
@@ -1076,6 +1132,7 @@
       });
 
       const filters = [
+        { key:"key_access",placeholder:"分组类型",options:modes,read:r=>r.key_access },
         { key: "billing_policy", placeholder: "计费策略", options: POLICY_OPTS, read: r => r.billing_policy || "free" },
         { key: "listed", placeholder: "上架状态", options: [{label:"已上架",value:1},{label:"未上架",value:0}],
           read: r => r.listed ? 1 : 0 },
@@ -1097,6 +1154,7 @@
         { title: "分组", key: "name", cell: "al-main", render: r => pair([
           h("strong", { title: r.name }, r.name),
           r.is_default ? h("span", { class: "al-mark" }, "默认") : null,
+          r.key_access!=="assigned" ? h("span",{class:"al-mark"},r.key_access==="exclusive"?"专属 · "+r.key_user_ids.length+" 人":"公开") : null,
           r.status !== "active" ? statusDot("停用", "negative") : null,
         ], "#" + r.id + " · 倍率 ×" + r.rate_multiplier) },
         { title: "计费策略", key: "billing_policy", width: "135px",
@@ -1106,7 +1164,7 @@
         { title: "上架售卖", key: "listed", width: "17%",
           render: r => h("div", { class: "al-sale" }, [
             h(naive.NSwitch, { size: "small", value: !!r.listed, "aria-label": r.name + " 上架售卖",
-              onUpdateValue: v => patch(r, { listed: v ? 1 : 0 }, v ? "已上架，用户端可购" : "已下架") }),
+              disabled:r.key_access!=="assigned",onUpdateValue: v => patch(r, { listed: v ? 1 : 0 }, v ? "已上架，用户端可购" : "已下架") }),
             r.listed ? pair("$" + Number(r.price || 0).toFixed(2), planKind(r.duration_hours) + " · " + planDur(r.duration_hours))
               : h("span", { class: "al-subtle" }, "未上架"),
           ]) },
@@ -1117,18 +1175,20 @@
           render: r => r.concurrency_limit ? nf(r.concurrency_limit) : "不限" },
         { title: "可用模型", key: "supported_models", width: "18%", render: models },
         actionCol(r => rowActions(r.name, () => openEdit(r), [
-          !r.is_default && { label: "设为默认", icon: "circleCheck", run: () => patch(r, { is_default: 1 }, "已设为默认分组") },
+          { label:"模型与分组价",icon:"tag",run:()=>{location.hash=adminLink("models",{group_id:r.id});} },
+          !r.is_default && r.key_access!=="exclusive" && { label: "设为默认", icon: "circleCheck", run: () => patch(r, { is_default: 1 }, "已设为默认分组") },
           { label: r.status === "active" ? "停用" : "启用", icon: r.status === "active" ? "ban" : "check",
             run: () => patch(r, { status: r.status === "active" ? "disabled" : "active" }) },
           !r.is_default && { label: "删除", icon: "trash", danger: true, run: () => del(r) },
         ])),
       ];
       return Object.assign({ rows, cols, filters, searchText, show, busy, g, editing, submit,
-        openNew, modelOpts, DUR_PRESETS, POLICY_OPTS, planDur, planKind }, s);
+        openNew, modelOpts, DUR_PRESETS, POLICY_OPTS, planDur, planKind,modes,accounts,users,linking,readError,readBindings,bound,focus }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<AdminIntro title="用户分组">
+<AdminIntro title="用户分组" note="绑定上游账号、设置模型范围与分组倍率。公开组可由用户自选，专属组只向授权用户开放。">
+  <n-button secondary tag="a" href="#/admin?tab=pool">号池管理</n-button>
   <n-button type="primary" @click="openNew">＋ 新建分组</n-button>
 </AdminIntro>
 <AdminList title="当前分组" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
@@ -1138,13 +1198,32 @@
     <span>默认分组 <b>{{ rows.find(r => r.is_default)?.name || '—' }}</b></span>
   </template>
 </AdminList>
-<AdminEditor v-model:show="show" :title="editing ? '编辑分组' : '新建分组'"
-  :busy="busy" :action="editing ? '保存修改' : '创建分组'" @submit="submit">
+<AdminEditor v-model:show="show" :wide="true" :title="editing ? '编辑分组 · '+editing.name : focus?'新建分组并绑定账号 #'+focus:'新建分组'"
+  :busy="busy" :disabled="linking || !!readError" :action="editing ? '保存修改' : '创建分组'" @submit="submit">
   <section class="ae-block">
     <h3>基本信息</h3>
     <div class="ae-grid">
       <label>分组名<n-input v-model:value="g.name" :disabled="!!editing" placeholder="创建后不可修改"/></label>
       <label>计费策略<n-select v-model:value="g.billing_policy" :options="POLICY_OPTS"/></label>
+      <label class="ae-full">密钥访问方式
+        <n-select v-model:value="g.key_access" aria-label="密钥访问方式" :options="modes.map(o=>({...o,disabled:g.listed && o.value!=='assigned'||!!g.is_default && o.value==='exclusive'}))"/>
+        <small v-if="g.key_access==='assigned'">沿用用户分配和套餐规则，创建密钥时不能主动切换到该组。</small>
+        <small v-if="g.key_access==='public'" class="ae-warn">所有用户都能将个人密钥切换到此组，请核对计费策略和模型范围。</small>
+        <small v-if="g.key_access==='exclusive'">仅授权用户可以选择此组。撤销后，已绑定的密钥也会停止访问。</small>
+      </label>
+      <p v-if="readError" class="channel-model-error ae-full">{{readError}} <button class="channel-action" @click="readBindings(editing)">重试</button></p>
+      <label v-if="g.key_access==='exclusive'" class="ae-full">专属用户 · {{g.key_user_ids.length}} 人
+        <n-select v-model:value="g.key_user_ids" multiple clearable filterable remote :loading="users.loading || linking" :disabled="linking || !!readError"
+          :options="users.options" @search="users.search" aria-label="专属用户" placeholder="搜索邮箱、昵称或用户编号" max-tag-count="responsive"/>
+        <small v-if="!g.key_user_ids.length" class="ae-warn">尚未授权用户，当前无人可以选用。</small>
+      </label>
+      <label class="ae-full">绑定上游账号 · {{g.account_ids.length}} 个
+        <n-select v-model:value="g.account_ids" multiple clearable filterable remote :loading="accounts.loading || linking" :disabled="linking || !!readError"
+          :options="accounts.options" @search="accounts.search" aria-label="绑定上游账号" placeholder="搜索账号名称、标识或编号" max-tag-count="responsive"/>
+        <small>{{g.key_access==='exclusive'?'专属组只使用明确绑定的账号。':'普通分组还可使用未限制分组的账号。'}}可用模型跟随账号映射，同时受下方白名单限制。</small>
+        <small v-if="g.account_ids.some(id=>!bound.includes(id))" class="ae-warn">未限定分组的账号绑定后，只向指定分组提供服务。</small>
+        <small v-if="bound.some(id=>!g.account_ids.includes(id))" class="ae-warn">移除账号最后一个分组会暂停该账号的调度，避免向其他分组开放。</small>
+      </label>
       <label class="ae-full">可用模型
         <!-- 分组下拉关闭虚拟滚动，避免带分组标题的旧选项重叠。 -->
         <n-select v-model:value="g.models" multiple filterable tag
@@ -1152,7 +1231,7 @@
           placeholder="按渠道选择模型，或输入 gpt-* 后回车"/>
         <small :class="{'ae-warn':!g.models?.length}">* 匹配全部模型，留空将禁止该组调用。</small>
       </label>
-      <n-checkbox class="ae-full" :checked="!!g.is_default" @update:checked="v => g.is_default = v ? 1 : 0">
+      <n-checkbox class="ae-full" :disabled="g.key_access==='exclusive'" :checked="!!g.is_default" @update:checked="v => g.is_default = v ? 1 : 0">
         设为默认分组<span class="ae-muted">（注册分组由站点设置指定）</span>
       </n-checkbox>
     </div>
@@ -1173,7 +1252,7 @@
     <small v-if="g.billing_policy!=='quota'">日、周、月限额仅在「额度限额」策略下生效。</small>
   </section>
   <section class="ae-block">
-    <h3>上架售卖<n-switch aria-label="上架售卖" :value="!!g.listed" @update:value="v => g.listed = v ? 1 : 0"/></h3>
+    <h3>上架售卖<n-switch aria-label="上架售卖" :disabled="g.key_access!=='assigned'" :value="!!g.listed" @update:value="v => g.listed = v ? 1 : 0"/></h3>
     <template v-if="g.listed">
       <div class="ae-grid">
         <label>售价（美元）<n-input-number v-model:value="g.price" :min="0" :precision="2">
@@ -1320,7 +1399,8 @@
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
 <AdminIntro title="模型管理" note="按用户分组检查模型能否展示，查看可用渠道和倍率后的输入、输出单价。">
-  <n-button secondary tag="a" href="#/admin?tab=channels">管理渠道</n-button>
+  <n-button secondary tag="a" href="#/admin?tab=channels&connect=1">接入上游渠道</n-button>
+  <n-button secondary tag="a" href="#/admin?tab=pricing">模型定价</n-button>
   <n-button type="primary" @click="edit(null)">新增模型</n-button>
 </AdminIntro>
 
@@ -1338,7 +1418,7 @@
     <n-button secondary @click="reload">刷新</n-button>
   </div>
   <div class="catalog-context"><span>{{ group.name }} · {{ POLICY[group.policy] }} · ×{{ group.rate_multiplier }} · {{ filtered.length }} 项</span>
-    <a href="#/admin?tab=groups">调整分组授权 ↗</a></div>
+    <a :href="adminLink('groups',{edit:gid})">调整分组授权 ↗</a></div>
   <div class="catalog-row catalog-head"><span>型号与展示名</span><span>分组状态</span><span>渠道 · 优先级顺序</span><span>折算单价 · 美元</span><span>操作</span></div>
   <div class="catalog-row" v-for="r in rows" :key="r.model">
     <div><strong>{{ r.title || r.model }}</strong><span v-if="r.featured" class="catalog-pin">推荐</span>
@@ -1977,7 +2057,44 @@
       const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"}];
       const pageSize = ref(PAGE), admins = ref(0), actor = ref(null), cur = ref(null);
       const userTask = ref("profile");
-      const pw = ref(""), busy = reactive({pw:false});
+      const pw = ref(""), busy = reactive({pw:false,grant:false});
+      const exclusive=ref([]),reading=ref(false),grantError=ref("");
+      let grantSeq=0;
+      const readGrants=async()=>{
+        const token=++grantSeq;
+        exclusive.value=[];grantError.value="";
+        if(!cur.value)return;
+        reading.value=true;
+        try{
+          const r=await api("GET","/admin/groups");
+          if(token===grantSeq)exclusive.value=r.groups.filter(g=>g.key_access==="exclusive");
+        }catch(e){if(token===grantSeq)grantError.value=e.message;}
+        finally{if(token===grantSeq)reading.value=false;}
+      };
+      watch(()=>cur.value?.id,readGrants);
+      const grants=computed(()=>exclusive.value.filter(g=>g.key_user_ids.includes(cur.value?.id)).map(g=>g.id));
+      const grantOptions=computed(()=>exclusive.value.map(g=>({value:g.id,label:g.name+(g.status==="active"?"":" · 停用"),
+        disabled:g.status!=="active" && !grants.value.includes(g.id)})));
+      const changeGrant=ids=>{
+        const user=cur.value, granting=ids.length>grants.value.length;
+        const group=exclusive.value.find(g=>ids.includes(g.id)!==grants.value.includes(g.id));
+        if(!group || busy.grant)return;
+        const key_user_ids=granting?[...group.key_user_ids,user.id]:group.key_user_ids.filter(id=>id!==user.id);
+        dlg.warning({
+          title:(granting?"授权":"撤销")+"专属分组 · "+group.name,
+          content:user.email+(granting?" 将能通过个人密钥使用此组的模型和定价。":" 绑定此组的个人密钥将停止访问。"),
+          positiveText:granting?"确认授权":"确认撤销",negativeText:"取消",
+          onPositiveClick:async()=>{
+            busy.grant=true;
+            try{
+              await api("PATCH","/admin/groups/"+group.id,{key_user_ids,expected_key_user_ids:group.key_user_ids});
+              group.key_user_ids=key_user_ids;
+              msg.success(granting?"已授权":"已撤销");
+            }catch(e){msg.error(e.message);await readGrants();}
+            finally{busy.grant=false;}
+          }
+        });
+      };
       const filtered = computed(() => !!(q.value?.trim() || Object.values(filters).some(v=>v!=null)));
       const s = useFetch(() => {
         const term = (q.value || "").trim();
@@ -2187,7 +2304,7 @@
       const jump = n => { page.value = n; s.reload(); };
       const resize = n => { pageSize.value = n; refresh(); };
       return {overview,segments,segment,days,userSort,scopes,advanced,moreCount,rows,total,page,q,cur,userTask,openUser,closeDetails,protectedAdmin,
-        pw,busy,actor,UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
+        pw,busy,actor,grants,grantOptions,grantError,reading,changeGrant,readGrants,UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
         nameOf,groupOf,copy,patch,security,verification,compact:useCompactList(),pageSize,resize,refresh,fmt,nf,absTime,MONO,...tableView("users-directory",cols,["name","act"],defaultHidden),...s };
     },
     template: `
@@ -2288,6 +2405,12 @@
         <h3>分组与调用</h3>
         <div><span>默认分组</span><n-select style="width:min(210px,60%)" :options="gopts" :value="cur.group_id" @update:value="v=>patch(cur,{group_id:v})"/></div>
         <div><span>生效分组</span><b>{{groupOf(cur)}}</b></div>
+        <div><span>专属分组</span>
+          <button v-if="grantError" type="button" class="channel-action" @click="readGrants">{{grantError}} · 重试</button>
+          <n-select v-else-if="reading || grantOptions.length" style="width:68%" multiple filterable max-tag-count="responsive"
+            :loading="reading" :disabled="busy.grant || reading" :options="grantOptions" :value="grants" @update:value="changeGrant" aria-label="用户专属分组" placeholder="选择授权分组"/>
+          <a v-else :href="adminLink('groups',{user:cur.id})" class="console-text-link">新建专属分组 ↗</a>
+        </div>
         <div v-if="cur.plan_group_id"><span>订阅分组</span><b>{{gname(cur.plan_group_id)}} · {{cur.plan_expires_at?absTime(cur.plan_expires_at)+' 到期':'长期'}}</b></div>
         <template v-if="cur.activity">
           <div><span>个人密钥数量</span><b>{{cur.activity.keys}}</b></div>
@@ -2667,8 +2790,338 @@
 
   /* ---------------- tab 0 看板 ---------------- */
 
+  // Each track has its own starting bearing. Sweep and list bars both use
+  // the same denominator across every page of the seven-day ranking.
+  const ChannelSpend = {
+    props:["items"],
+    components:{Ic:P.Ic},
+    setup(props) {
+      const colors=["#15b5a2","#8566f4","#f49c32","#ec699c","#408ff2"];
+      const starts=[235,4,155,286,68];
+      const size=colors.length;
+      const page=ref(0), selected=ref(0), hover=ref(0);
+      const totals=computed(()=>props.items.reduce((sum,r)=>({
+        actual_cost:sum.actual_cost+(r.actual_cost||0),
+        requests:sum.requests+(r.requests||0),tokens:sum.tokens+(r.tokens||0)
+      }),{actual_cost:0,requests:0,tokens:0}));
+      const pages=computed(()=>Math.ceil(props.items.length/size));
+      const amount=n=>n>0 && n<.000001?"<$0.000001":"$"+fmt(n), compact=n=>n>=100000?"$"+kf(n):amount(n);
+      const percent=share=>share===0?"0%":share<.001?"<0.1%":share>.999 && share<1?">99.9%":Number((share*100).toFixed(1))+"%";
+      const point=(r,deg)=>[r*Math.sin(deg*Math.PI/180),-r*Math.cos(deg*Math.PI/180)];
+      const ticks=Array.from({length:72},(_,i)=>({angle:i*5,major:i%6===0}));
+      const ring=(i,share)=>{
+        const r=122-i*13,start=starts[i],sweep=360*share;
+        const count=Math.ceil(sweep/3)||1;
+        const inner=[],outer=[];
+        for(let j=0;j<=count;j++){
+          const t=j/count, angle=start+t*sweep, width=.3+4.2*t;
+          outer.push(point(r+width,angle));
+          inner.push(point(r-width,angle));
+        }
+        return {r,head:point(r,start+sweep),tail:"M"+outer.concat(inner.reverse()).join("L")+"Z"};
+      };
+      const rows=computed(()=>props.items.map((row,index)=>{
+        const i=index%size,share=totals.value.actual_cost?row.actual_cost/totals.value.actual_cost:0;
+        return {...row,rank:index+1,name:row.key||"未记录渠道",share,percent:percent(share),color:colors[i],...ring(i,share)};
+      }));
+      const visible=computed(()=>rows.value.slice(page.value*size,(page.value+1)*size));
+      const spare=computed(()=>colors.map((_,i)=>122-i*13).slice(visible.value.length));
+      const active=computed(()=>rows.value[(hover.value||selected.value)-1]);
+      const detail=computed(()=>active.value||totals.value);
+      const label=computed(()=>active.value?.name || (rows.value.length===20?"前 20 名合计":"实扣合计"));
+      const display=computed(()=>compact(detail.value.actual_cost));
+      const select=rank=>{selected.value=rank;hover.value=0;if(rank)page.value=Math.floor((rank-1)/size);};
+      const toggle=rank=>select(selected.value===rank?0:rank);
+      const browse=step=>{select(0);page.value+=step;};
+      const stepBy=n=>{
+        const count=rows.value.length+1;
+        select(((selected.value+n)%count+count)%count);
+      };
+      let drag=null;
+      watch(()=>props.items,()=>{drag=null;page.value=0;select(0);});
+      const angle=e=>{
+        const b=e.currentTarget.getBoundingClientRect();
+        return Math.atan2(e.clientY-b.top-b.height/2,e.clientX-b.left-b.width/2)*180/Math.PI;
+      };
+      const rankOf=e=>Number(e.target.closest("[data-orbit]")?.dataset.orbit)||0;
+      const grab=e=>{
+        if(!e.isPrimary || e.button!==0)return;
+        drag={pointer:e.pointerId,angle:angle(e),delta:0,moved:false,rank:rankOf(e)};
+        e.currentTarget.setPointerCapture(e.pointerId);
+        e.currentTarget.focus({preventScroll:true});
+      };
+      const turn=e=>{
+        if(!drag){if(e.pointerType==="mouse")hover.value=rankOf(e);return;}
+        if(e.pointerId!==drag.pointer)return;
+        const next=angle(e);
+        drag.delta+=(next-drag.angle+540)%360-180;
+        drag.angle=next;
+        const steps=Math.trunc(drag.delta/32);
+        if(steps){drag.moved=true;drag.delta-=steps*32;stepBy(steps);}
+      };
+      const release=e=>{
+        if(drag?.pointer!==e.pointerId)return;
+        if(!drag.moved)toggle(drag.rank);
+        drag=null;
+      };
+      return {page,pages,rows,visible,spare,active,selected,hover,totals,detail,display,label,ticks,
+        grab,turn,release,cancel:()=>{drag=null;hover.value=0;},toggle,select,browse,stepBy,
+        amount,compact,priceText,adminLink,nf,kf};
+    },
+    template:`
+    <n-card size="small" title="渠道消耗 · 近 7 天" class="channel-spend">
+      <template #header-extra>
+        <div v-if="pages>1 && totals.actual_cost" class="comet-pages">
+          <button type="button" aria-label="上一页渠道" :disabled="page===0" @click="browse(-1)"><Ic name="chevronRight" :size="16"/></button>
+          <span>{{page+1}} / {{pages}}</span>
+          <button type="button" aria-label="下一页渠道" :disabled="page+1===pages" @click="browse(1)"><Ic name="chevronRight" :size="16"/></button>
+        </div>
+        <small v-else-if="totals.actual_cost" class="comet-count">{{rows.length}} 个渠道</small>
+      </template>
+      <div class="comet-layout" v-if="totals.actual_cost">
+        <div class="comet-body">
+          <div class="comet-dial" tabindex="0" role="slider" aria-label="渠道消耗旋钮" aria-valuemin="0" :aria-valuemax="rows.length"
+            :aria-valuenow="selected" :aria-valuetext="selected?rows[selected-1].name+' '+amount(rows[selected-1].actual_cost):'合计 '+amount(totals.actual_cost)" title="拖动或按方向键切换渠道，点击中心查看合计"
+            @pointerdown="grab" @pointermove="turn" @pointerup="release" @pointercancel="cancel" @pointerleave="hover=0"
+            @keydown.left.prevent="stepBy(-1)" @keydown.down.prevent="stepBy(-1)" @keydown.right.prevent="stepBy(1)"
+            @keydown.up.prevent="stepBy(1)" @keydown.home.prevent="page=0;select(0)" @keydown.end.prevent="select(rows.length)" @keydown.esc="select(0)">
+            <svg viewBox="-140 -140 280 280" aria-hidden="true">
+              <g class="comet-ticks">
+                <line v-for="tick in ticks" :key="tick.angle" :transform="'rotate('+tick.angle+')'" x1="0" x2="0" y1="-136" :y2="tick.major?-129:-133" :class="{major:tick.major}"/>
+              </g>
+              <circle v-for="radius in spare" :key="'spare-'+radius" :r="radius" class="comet-spare" fill="none"/>
+              <g v-for="(p,i) in visible" :key="p.rank" :data-orbit="p.rank" class="comet-orbit"
+                :class="{'is-current':active===p,'is-dim':active && active!==p}" :style="{'--comet':p.color,'--delay':(i*65)+'ms'}">
+                <circle :r="p.r" class="comet-track" fill="none"/>
+                <circle :r="p.r" stroke="transparent" stroke-width="13" fill="none"/>
+                <g v-if="p.share" class="comet-trail">
+                  <defs>
+                    <radialGradient :id="'comet-tail-'+i" gradientUnits="userSpaceOnUse" :cx="p.head[0]" :cy="p.head[1]" :r="p.r*2">
+                      <stop stop-color="currentColor"/>
+                      <stop offset=".6" stop-color="currentColor" stop-opacity=".88"/>
+                      <stop offset="1" stop-color="currentColor" stop-opacity=".32"/>
+                    </radialGradient>
+                  </defs>
+                  <path :d="p.tail" :fill="'url(#comet-tail-'+i+')'"/>
+                  <g :transform="'translate('+p.head.join(' ')+')'">
+                    <circle r="10" fill="currentColor" opacity=".17" class="comet-halo"/>
+                    <circle r="6.2" fill="currentColor" class="comet-head"/>
+                    <circle r="3" fill="white"/>
+                  </g>
+                </g>
+              </g>
+            </svg>
+            <div class="comet-core" :style="{'--comet':active?.color || 'var(--console-accent)'}">
+              <i :style="{transform:'rotate('+(active?(active.rank-1)*360/rows.length+16:0)+'deg)'}"></i>
+              <small>{{label}}</small>
+              <strong :class="{long:display.length>8}">{{display}}</strong>
+              <span v-if="active">{{active.percent}}</span>
+              <span v-else>{{rows.length}} 个渠道</span>
+            </div>
+          </div>
+          <div class="comet-ranking" role="group" aria-label="渠道实扣排行">
+            <button v-for="p in visible" type="button" :key="p.rank" :style="{'--comet':p.color}"
+              :class="{'is-current':active===p}" :aria-pressed="selected===p.rank" :title="p.name+' · '+priceText(p.actual_cost)+' · '+nf(p.requests)+' 次 · '+nf(p.tokens)+' Token'"
+              @pointerenter="e=>{if(e.pointerType==='mouse')hover=p.rank}" @pointerleave="hover=0" @click="toggle(p.rank)">
+              <i>{{String(p.rank).padStart(2,'0')}}</i>
+              <b>{{p.name}}</b><strong>{{p.percent}}</strong>
+              <span class="comet-meter"><span :style="{width:p.share*100+'%'}"></span></span>
+              <small>{{compact(p.actual_cost)}}</small>
+            </button>
+            <small v-if="visible.every(p=>!p.share)" class="comet-count">本页渠道均无实扣</small>
+          </div>
+        </div>
+        <div class="comet-detail" :style="{'--comet':active?.color || 'var(--console-accent)'}">
+          <div class="comet-detail-name">
+            <button v-if="active" type="button" @click="select(0)" aria-label="返回实扣合计">×</button>
+            <Ic v-else name="network" :size="16"/><b :title="label">{{active?label:rows.length===20?'实扣前 20 名':'全部渠道'}}</b>
+          </div>
+          <span :title="nf(detail.requests)+' 次请求'"><b>{{kf(detail.requests)}}</b> 次请求</span>
+          <span :title="nf(detail.tokens)+' Token'"><b>{{kf(detail.tokens)}}</b> Token</span>
+          <a class="console-text-link" :href="adminLink('logs',{channel:active?.key,hours:168})" :aria-label="'查看'+label+'调用记录'">记录<Ic name="arrowUpRight" :size="13"/></a>
+        </div>
+      </div>
+      <n-empty v-else description="近 7 天没有实扣" size="small" class="comet-empty"/>
+    </n-card>`
+  };
+
+  const DailyTrend = {
+    props:["series","days"],
+    emits:["update:days"],
+    components:{Ic:P.Ic},
+    setup(props) {
+      const metrics=[
+        {key:"requests",label:"请求",unit:"次",color:"#536fea",tip:"#36d9d2"},
+        {key:"tokens",label:"Token",unit:"Token",color:"#8960e6",tip:"#e38cfa"},
+        {key:"cost",label:"实扣",unit:"",color:"#178f99",tip:"#5cdc99"},
+        {key:"users",label:"活跃用户",unit:"人",color:"#e36d4c",tip:"#ffbe50"}
+      ];
+      const metric=ref(metrics[0]),index=ref(0),playing=ref(false);
+      const n=computed(()=>props.series.length);
+      const format=(value,short=false)=>metric.value.key==="cost"?"$"+(short && value>=10000?kf(value):fmt(value)):short?kf(value):nf(value);
+      const chart=computed(()=>{
+        const values=props.series.map(r=>r[metric.value.key]);
+        const peak=Math.max(0,...values),peakDay=values.indexOf(peak);
+        const sum=values.reduce((a,b)=>a+b,0);
+        const days=props.series.map((row,i)=>({
+          date:row.date,label:row.label,v:values[i],height:peak?values[i]/peak*100:0,x:(i+.5)*100/n.value
+        }));
+        const ticks=n.value<=5 ? days : Array.from({length:5},(_,i)=>days[Math.round(i*(n.value-1)/4)]);
+        return {days,peak,peakDay,sum,ticks};
+      });
+      const selected=computed(()=>chart.value.days[index.value]);
+      let timer;
+      const stop=()=>{clearInterval(timer);playing.value=false;};
+      const seek=i=>{stop();index.value=Math.max(0,Math.min(i,n.value-1));};
+      const play=()=>{
+        if(playing.value)return stop();
+        if(index.value>=n.value-1)index.value=0;
+        playing.value=true;
+        timer=setInterval(()=>{
+          index.value++;
+          if(index.value>=n.value-1)stop();
+        },Math.max(150,Math.min(820,10600/n.value)));
+      };
+      const inspect=e=>{
+        if(e.type==="pointermove" && (playing.value || (e.pointerType!=="mouse" && !e.buttons)))return;
+        const {left,width}=e.currentTarget.getBoundingClientRect();
+        seek(Math.floor((e.clientX-left)/width*n.value));
+      };
+      watch(()=>props.series,()=>seek(n.value-1),{immediate:true,flush:"sync"});
+      Vue.onUnmounted(stop);
+      return {metrics,metric,chart,selected,index,playing,n,format,play,seek,inspect};
+    },
+    template:`
+    <n-card size="small" :title="'近 '+days+' 天趋势'" class="daily-trend">
+      <template #header-extra>
+        <n-radio-group :value="days" @update:value="v=>$emit('update:days',v)" size="small" aria-label="趋势时间范围">
+          <n-radio-button v-for="d in [7,14,30,90]" :value="d" :key="d">{{d}} 天</n-radio-button>
+        </n-radio-group>
+      </template>
+      <div class="daily-meter" :style="{'--wave':metric.color,'--tip':metric.tip}">
+        <div class="meter-metrics" role="group" aria-label="趋势指标">
+          <button type="button" v-for="m in metrics" :key="m.key" :aria-pressed="metric.key===m.key" @click="metric=m">{{m.label}}</button>
+        </div>
+        <template v-if="selected">
+          <div class="meter-summary">
+            <div><span>{{metric.key==='users'?'累计活跃人次':metric.label+'合计'}}</span><strong>{{format(chart.sum)}}</strong></div>
+            <button type="button" v-if="chart.peak" @click="seek(chart.peakDay)" title="定位峰值日期">
+              <span>峰值 {{chart.days[chart.peakDay].label}}</span><b>{{format(chart.peak,true)}}</b>
+            </button>
+          </div>
+          <div class="meter-stage">
+            <div class="meter-grid" role="slider" aria-label="按北京时间逐日查看趋势" tabindex="0"
+              aria-valuemin="1" :aria-valuemax="n" :aria-valuenow="index+1" :aria-valuetext="selected.date+' '+format(selected.v)+' '+metric.unit"
+              @pointermove="inspect" @pointerdown="inspect" @keydown.left.prevent="seek(index-1)" @keydown.right.prevent="seek(index+1)"
+              @keydown.home.prevent="seek(0)" @keydown.end.prevent="seek(n-1)" @keydown.space.prevent="play">
+              <div class="meter-guide" :style="{left:selected.x+'%',width:100/n+'%'}"></div>
+              <div class="meter-bar" v-for="(d,i) in chart.days" :key="d.date" :class="{'is-current':index===i,'is-ahead':playing && i>index}">
+                <i :style="{height:d.height+'%'}"></i>
+              </div>
+              <span v-if="!chart.peak" class="meter-empty">此时段{{metric.label}}为 0</span>
+            </div>
+            <div class="meter-dates"><span v-for="t in chart.ticks" :key="t.date" :style="{left:t.x+'%'}">{{t.label}}</span></div>
+          </div>
+          <div class="meter-transport">
+            <button type="button" class="meter-play" :disabled="n<2" :aria-label="playing?'暂停播放':'逐日播放'" @click="play">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor" aria-hidden="true"><path :d="playing?'M6 4h4v16H6zM14 4h4v16h-4z':'M6 3.5 21 12 6 20.5Z'"/></svg>
+            </button>
+            <button type="button" :disabled="!index" aria-label="前一天" @click="seek(index-1)"><Ic name="chevronRight" :size="16"/></button>
+            <time>{{selected.date}}</time>
+            <button type="button" :disabled="index+1>=n" aria-label="后一天" @click="seek(index+1)"><Ic name="chevronRight" :size="16"/></button>
+            <strong>{{format(selected.v)}} <small>{{metric.unit}}</small></strong>
+          </div>
+        </template>
+        <n-empty v-else description="暂无趋势记录"/>
+      </div>
+    </n-card>`
+  };
+
+  const BalanceFlow = {
+    props:["month"],
+    setup(props) {
+      const picked=ref("recharge"),preview=ref(null);
+      const rows=computed(()=>{
+        const m=props.month,orders=m.orders||{};
+        const got=[];
+        if(orders.received_cny!=null)got.push("¥"+fmt(orders.received_cny));
+        if(orders.received_mao!=null)got.push(nf(orders.received_mao)+" 毛");
+        const receipt="已完成 "+nf(orders.count)+" 笔订单"+(got.length?"，实收 "+got.join(" / "):"");
+        return [
+          {id:"recharge",name:"充值到账",amount:m.recharge,info:receipt,y:16,path:"M28 16 C40 16 34 43 48 43",color:"#18aa8f"},
+          {id:"redeem",name:"兑换码入账",amount:m.redeem,info:"包括自售和赠送的兑换码。",y:50,path:"M28 50 H48",color:"#308cdf"},
+          {id:"promo",name:"营销赠出",amount:m.giveaway,info:"签到、注册赠额、返佣和手工加额。",y:84,path:"M28 84 C40 84 34 57 48 57",color:"#916af2"},
+          {id:"usage",name:"消费扣款",amount:m.consumed,info:"调用时实际从用户余额中扣除的金额。",out:true,y:30,path:"M52 45 C65 45 60 30 72 30",color:"#ed8850"},
+          {id:"plan",name:"套餐售出",amount:m.plans,info:"用户用余额购买时长卡的金额。",out:true,y:70,path:"M52 55 C65 55 60 70 72 70",color:"#e06391"}
+        ];
+      });
+      const current=computed(()=>rows.value.find(r=>r.id===(preview.value || picked.value)));
+      const inspect=id=>{picked.value=id;preview.value=null;};
+      const money=v=>v==null?"—":"$"+fmt(v);
+      return {rows,current,picked,preview,inspect,money,adminLink};
+    },
+    template:`
+    <n-card size="small" title="资金流向 · 近 30 天" class="balance-flow">
+      <template #header-extra><a class="console-text-link" href="#/admin?tab=ledger">余额流水 ↗</a></template>
+      <section class="flow-map" aria-label="用户余额变动">
+        <div class="flow-labels"><span>余额入账</span><span>余额支出</span></div>
+        <div class="flow-routing">
+          <svg class="flow-lines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <g v-for="r in rows" :key="r.id" :style="{color:r.color}" :class="{'is-selected':current.id===r.id,'is-idle':!r.amount}"
+              @pointerenter="preview=r.id" @pointerleave="preview=null" @click="inspect(r.id)">
+              <path :d="r.path" class="flow-pipe"/>
+              <path v-if="r.amount" :d="r.path" pathLength="100" class="flow-spark" :class="{'is-reverse':r.amount<0}"/>
+              <path :d="r.path" stroke="transparent" stroke-width="18" fill="none"/>
+            </g>
+          </svg>
+          <div class="flow-wallet">
+            <svg viewBox="0 0 112 116" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="purse-front" x1=".1" y1="0" x2=".8" y2="1">
+                  <stop stop-color="#819aff"/><stop offset=".57" stop-color="#576cee"/><stop offset="1" stop-color="#4149c6"/>
+                </linearGradient>
+                <linearGradient id="purse-gold" x1="0" y1="0" x2="1" y2="1">
+                  <stop stop-color="#fff5ad"/><stop offset=".52" stop-color="#ffd24d"/><stop offset="1" stop-color="#ff992e"/>
+                </linearGradient>
+              </defs>
+              <ellipse cx="55" cy="103" rx="40" ry="5" fill="#454a9940"/>
+              <path d="M14 49Q14 42 22 39L78 24Q91 21 91 31V79L14 84Z" fill="#3438af"/>
+              <path d="M23 46 80 32M24 52 82 38" stroke="#97a8ff" stroke-width="3" stroke-linecap="round"/>
+              <g class="flow-coin">
+                <circle cx="55" cy="30" r="22" fill="#e78221"/>
+                <circle cx="55" cy="27" r="22" fill="url(#purse-gold)" stroke="#ffc04c"/>
+                <circle cx="55" cy="27" r="17" stroke="#fff4ae" stroke-width="2"/>
+                <path d="M60 20q-12 -4 -11 3c1 5 13 2 12 8q-1 6-12 3m6-18v22" stroke="#bb6a17" stroke-width="3.2" stroke-linecap="round"/>
+                <path d="m23 16 2.5 6.5L32 25l-6.5 2-2.5 7-2.5-7L14 25l6.5-2.5ZM85 4l1.7 4.3L91 10l-4.3 1.7L85 16l-1.7-4.3L79 10l4.3-1.7Z" fill="#ffbd32"/>
+              </g>
+              <rect x="13" y="43" width="84" height="57" rx="11" fill="#313ca6"/>
+              <rect x="13" y="41" width="84" height="55" rx="11" fill="url(#purse-front)" stroke="#8f9ffe" stroke-width="1.5"/>
+              <rect x="19" y="47" width="72" height="43" rx="6" stroke="#ffffff77" stroke-dasharray="3 3"/>
+              <path d="M89 58H77a12 12 0 1 0 0 24h20q5 0 5-5V61q0-4-5-4Z" fill="#323ea9"/>
+              <rect x="66" y="57" width="36" height="22" rx="9" fill="#cad9ff" stroke="#e1eaff" stroke-width="1.5"/>
+              <circle cx="78" cy="68" r="5" fill="#5262db"/><circle cx="77" cy="67" r="2" fill="#95acff"/>
+            </svg>
+            <b>用户余额</b>
+          </div>
+          <button v-for="r in rows" type="button" :key="r.id" :style="{top:r.y+'%','--flow':r.color}"
+            :class="{'is-out':r.out,'is-current':current.id===r.id}" :aria-pressed="picked===r.id"
+            @pointerenter="e=>{if(e.pointerType==='mouse')preview=r.id}" @pointerleave="preview=null"
+            @focus="preview=r.id" @blur="preview=null" @click="inspect(r.id)">
+            <span>{{r.name}}</span><strong>{{money(r.amount)}}</strong>
+          </button>
+        </div>
+        <div class="flow-caption" :style="{'--flow':current.color}" aria-live="polite">
+          <div><b>{{current.name}}</b><strong>{{money(current.amount)}}</strong>
+            <a v-if="current.id!=='promo'" class="console-text-link" :href="adminLink('ledger',{reason:current.id})">同类流水 ↗</a>
+          </div>
+          <span>{{current.info}}</span>
+        </div>
+      </section>
+    </n-card>`
+  };
+
   const Stats = {
-    components: { Load, BarChart, Donut, Ic: P.Ic, OverviewMetrics: P.OverviewMetrics, ModelCachePanel: P.ModelCachePanel },
+    components: { Load, DailyTrend, BalanceFlow, ChannelSpend, Ic: P.Ic, OverviewMetrics: P.OverviewMetrics, ModelCachePanel: P.ModelCachePanel },
     setup() {
       const d = ref({});
       const days = ref(14);
@@ -2731,40 +3184,10 @@
         ];
       });
 
-      const metric = ref("requests");
-      const METRICS = [{ label: "请求", value: "requests" },
-        { label: "Token", value: "tokens" }, { label: "实扣", value: "cost" },
-        { label: "活跃用户", value: "users" }];
-      const METRIC_COLOR = { requests: "var(--console-series-requests)", tokens: "var(--console-series-tokens)",
-        cost: "var(--console-series-cost)", users: "var(--console-series-requests)" };
-      const bars = computed(() => (d.value.series || []).map((x) => {
-        const v = x[metric.value] || 0;
-        return { label: x.label, value: v,
-          text: metric.value === "cost" ? "$" + fmt(v)
-            : metric.value === "tokens" ? nf(v) + " tok"
-            : metric.value === "users" ? nf(v) + " 人" : nf(v) + " 次" };
-      }));
-      const barSum = computed(() => bars.value.reduce((a, x) => a + x.value, 0));
-
-      const PALETTE = ["#5b8a6b", "#7d6da6", "#4d7fa0", "#97882f", "#a8613c",
-        "#5b80b5", "#bf4038", "#94a3b8"];
-      const pie = computed(() => (d.value.by_channel || []).map((r, i) => ({
-        label: r.key || "—", value: r.actual_cost || 0,
-        text: usd(r.actual_cost || 0), color: PALETTE[i % PALETTE.length],
-        requests: r.requests, tokens: r.tokens })));
-      const pieTotal = computed(() => pie.value.reduce((a, x) => a + x.value, 0));
-
-      /* 30 天钱的去向。每一行都能在流水里按 reason 对回去 —— 看板不造新口径。 */
-      const moneyRows = computed(() => {
-        const m = w("month");
-        return [
-          ["充值到账", m.recharge || 0, "recharge", "已完成订单 " + ((m.orders || {}).count || 0) + " 笔 · 实收 ¥" + (m.orders?.received_cny==null?"—":fmt(m.orders.received_cny)) + (m.orders?.received_mao==null?"":" / "+nf(m.orders.received_mao)+" 毛")],
-          ["兑换码入账", m.redeem || 0, "redeem", "含自售与赠送的码"],
-          ["套餐售出", m.plans || 0, "plan", "用户用余额买时长卡"],
-          ["消费扣款", m.consumed || 0, "usage", "余额策略下真实扣掉的"],
-          ["营销赠出", m.giveaway || 0, "promo", "签到 + 注册赠额 + 返佣 + 手工加额"],
-        ];
-      });
+      const last=computed(()=>d.value.latest_call_detail);
+      const lastLink=computed(()=>adminLink("logs",last.value?{
+        user_id:last.value.user_id,...(last.value.request_id?{request_id:last.value.request_id}:{})
+      }:{}));
 
       const aggCols = (label) => [
         { title: label, key: "key", minWidth: 200, render: (r) =>
@@ -2789,11 +3212,8 @@
               (r.status && r.status !== "active" ? " · 已禁用" : "")) },
       ].concat(aggCols("").slice(1));
 
-      return Object.assign({ d, days, cards, pending, cachePanel, refreshDashboard:()=>{s.reload();cachePanel.value?.load();}, metric, METRICS, METRIC_COLOR, bars, poolChannels, poolError, pool, updatedAt,
-        barSum, pie, pieTotal, moneyRows, users, aggCols, userCols, nf, kf, fmt, adminLink,
-        MONO, absTime, reasonOf, tag, usageAmount: P.usageAmount,
-        lastLink: computed(() => "#/admin" + qs({ tab: "logs",
-          request_id: d.value.latest_call?.request_id, user_id: d.value.latest_call?.user_id })) }, s);
+      return Object.assign({ d, days, cards, pending, cachePanel, refreshDashboard:()=>{s.reload();cachePanel.value?.load();}, poolChannels, poolError, pool, updatedAt,
+        month:computed(()=>w("month")),aggCols,userCols,nf,adminLink,MONO,absTime,usageAmount:P.usageAmount,last,lastLink },s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
@@ -2806,41 +3226,55 @@
   </div>
 </header>
 <OverviewMetrics :items="cards" label="全站经营与调用"/>
-<div class="dashboard-tasks">
-  <a href="#/ops?tab=desk&amp;kind=sources">
-    <Ic name="doc" :size="17"/><b>待处理事项</b>
-    <span>{{pending.error?'加载失败':nf(pending.total)+' 项'+(pending.unavailable?.length?' · 部分来源不可用':'')}}</span>
-    <Ic name="chevronRight" :size="15"/>
+<nav class="dashboard-tasks" aria-label="管理快捷入口">
+  <a class="desk-queue" href="#/ops?tab=desk&amp;kind=sources">
+    <svg class="desk-art" viewBox="0 0 76 60" aria-hidden="true">
+      <path d="M10 34 18 15h39l9 19v14H10Z" fill="#cc7121"/>
+      <g class="desk-paper" stroke-linejoin="round">
+        <rect x="23" y="7" width="34" height="35" rx="4" transform="rotate(9 40 24)" fill="#ffda88" stroke="#eca444"/>
+        <g transform="rotate(-8 35 27)"><rect x="17" y="11" width="34" height="31" rx="4" fill="#fff8e6" stroke="#e3a543"/>
+          <path d="M24 19h20M24 24h13M24 29h17" stroke="#e6a951" stroke-width="2.5" stroke-linecap="round"/></g>
+      </g>
+      <path d="M10 33h16l5 6h14l5-6h16v15q0 5-5 5H15q-5 0-5-5Z" fill="#f6a736"/>
+      <path d="M11 34h14l5 6h16l5-6h14" fill="none" stroke="#ffd571" stroke-width="2"/>
+      <path d="M32 46h12" stroke="white" stroke-linecap="round" stroke-width="2.5"/>
+      <circle v-if="pending.total" cx="59" cy="14" r="6" fill="#fb7253" stroke="var(--console-surface)" stroke-width="2"/>
+    </svg>
+    <div><b>待处理事项</b><span>{{pending.error?'加载失败':nf(pending.total)+' 项'+(pending.unavailable?.length?' · 部分来源不可用':'')}}</span></div>
+    <Ic name="arrowUpRight" :size="15"/>
   </a>
-  <a :href="d.latest_call ? lastLink : '#/admin?tab=logs'">
-    <Ic name="stream" :size="17"/><b>最近调用</b>
-    <span>{{d.latest_call?'用户 #'+d.latest_call.user_id+' · '+d.latest_call.model+' · '+usageAmount(d.latest_call.actual_cost):'暂无调用记录'}}</span>
-    <Ic name="chevronRight" :size="15"/>
+  <a class="desk-recent" :href="lastLink" :title="last?.request_id || '查看调用记录'">
+    <svg class="desk-art" viewBox="0 0 76 60" aria-hidden="true" fill="none" stroke="currentColor">
+      <path d="M7 30H69M7 17H69M7 43H69M14 10V50M26 10V50M38 10V50M50 10V50M62 10V50" opacity=".16" stroke-dasharray="2 2"/>
+      <g stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 32h12l5-8 7 16 8-30 9 38 7-22 4 6h13" opacity=".85"/>
+        <path d="M4 32h12l5-8 7 16 8-30 9 38 7-22 4 6h13" class="desk-trace" pathLength="100"/>
+      </g>
+      <circle cx="68" cy="32" r="6.5" fill="currentColor" opacity=".16"/><circle cx="68" cy="32" r="3.4" stroke="none" fill="currentColor"/>
+    </svg>
+    <div><b>最近调用 <time v-if="last" :title="absTime(last.created_at)">{{absTime(last.created_at).slice(5)}}</time></b>
+      <span v-if="last">{{last.user_id>0?'用户 #'+last.user_id:last.user_id<0?'历史主体 #'+(-last.user_id):'未记录用户'}} · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}}</span>
+      <span v-else>暂无调用记录</span>
+    </div>
+    <Ic name="arrowUpRight" :size="15"/>
   </a>
-  <a href="#/admin?tab=monitor"><Ic name="pulse" :size="17"/><b>模型监测</b><span>查看配置</span><Ic name="chevronRight" :size="15"/></a>
-</div>
-<div class="console-workspace-grid">
-    <n-card size="small" :title="'近 ' + days + ' 天趋势'">
-      <div class="console-toolbar">
-        <n-space align="center" :size="10" wrap>
-          <n-radio-group v-model:value="days" size="small">
-            <n-radio-button :value="7">7 天</n-radio-button>
-            <n-radio-button :value="14">14 天</n-radio-button>
-            <n-radio-button :value="30">30 天</n-radio-button>
-            <n-radio-button :value="90">90 天</n-radio-button>
-          </n-radio-group>
-          <n-radio-group v-model:value="metric" size="small">
-            <n-radio-button v-for="m in METRICS" :key="m.value" :value="m.value">
-              {{ m.label }}</n-radio-button>
-          </n-radio-group>
-        </n-space>
-      </div>
-      <BarChart :items="bars" :color="METRIC_COLOR[metric]" :height="210"/>
-      <n-text depth="3" style="font-size:11.5px;display:block;margin-top:10px">
-        合计 <n-text :style="MONO">{{ metric === 'cost' ? '$' + fmt(barSum) : nf(barSum) }}</n-text>
-        · 按本地日历日分桶。
-      </n-text>
-    </n-card>
+  <a class="desk-radar" href="#/admin?tab=monitor">
+    <svg class="desk-art" viewBox="0 0 76 60" aria-hidden="true" fill="none" stroke="currentColor">
+      <g transform="translate(38 30)">
+        <circle r="24" fill="currentColor" fill-opacity=".06" stroke-opacity=".55"/>
+        <path d="M-26 0H26M0-26V26" stroke-opacity=".26"/>
+        <circle r="16" stroke-opacity=".35"/><circle r="8" stroke-opacity=".42"/>
+        <g class="desk-scan"><path d="M0 0V-24a24 24 0 0 1 22 14Z" fill="currentColor" fill-opacity=".2" stroke="none"/>
+          <path d="M0 0 22-10" stroke-width="1.8" stroke-linecap="round"/></g>
+        <g fill="currentColor" stroke="none"><circle r="2.6"/><circle cx="-10" cy="8" r="2.6"/><circle cx="11" cy="-8" r="2.6"/></g>
+      </g>
+    </svg>
+    <div><b>模型监测</b><span>查看监测配置</span></div>
+    <Ic name="arrowUpRight" :size="15"/>
+  </a>
+</nav>
+<div class="console-workspace-grid admin-trend-pair">
+    <DailyTrend :series="d.series || []" v-model:days="days"/>
     <n-card size="small" title="渠道资源池">
       <template #header-extra><a class="console-text-link" href="#/admin?tab=channels">管理渠道</a></template>
       <n-alert v-if="poolError" type="warning" :show-icon="false">渠道资源读取失败：{{ poolError }}。可刷新重试。</n-alert>
@@ -2862,40 +3296,9 @@
     </n-card>
 </div>
 
-<div class="console-workspace-grid">
-    <n-card size="small" title="资金流向 · 近 30 天">
-      <n-space vertical :size="16">
-        <div v-for="r in moneyRows" :key="r[2]" class="admin-money-row">
-          <div><div style="font-weight:550">{{ r[0] }}</div><n-text depth="3">{{ r[3] }}</n-text></div>
-          <span :style="MONO" style="font-weight:650;white-space:nowrap">\${{ fmt(r[1]) }}</span>
-        </div>
-      </n-space>
-      <template #header-extra><a class="console-text-link" href="#/admin?tab=ledger">余额流水 ↗</a></template>
-    </n-card>
-    <n-card size="small" title="渠道消耗 · 近 7 天">
-      <div v-if="pieTotal" style="display:flex;align-items:center;gap:16px">
-        <Donut :items="pie" :center="'$' + fmt(pieTotal)" sub="实扣"/>
-        <n-space vertical :size="6" style="flex:1;min-width:0">
-          <n-tooltip v-for="p in pie" :key="p.label" placement="left">
-            <template #trigger>
-              <div class="legrow">
-                <span class="legdot" :style="{background:p.color}"></span>
-                <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
-                  white-space:nowrap">{{ p.label }}</span>
-                <span :style="MONO" style="opacity:.6">
-                  {{ Math.round(p.value / pieTotal * 100) }}%</span>
-              </div>
-            </template>
-            <div style="font-size:11.5px">
-              <div :style="MONO">{{ p.label }}</div>
-              <div style="opacity:.75;margin-top:3px">
-                {{ nf(p.requests) }} 次 · {{ kf(p.tokens) }} tok · {{ p.text }}</div>
-            </div>
-          </n-tooltip>
-        </n-space>
-      </div>
-      <n-empty v-else description="近 7 天没有实扣" size="small" style="padding:20px 0"/>
-    </n-card>
+<div class="console-workspace-grid admin-flow-pair">
+    <BalanceFlow :month="month"/>
+    <ChannelSpend :items="d.by_channel || []"/>
 </div>
 
     <ModelCachePanel ref="cachePanel" scope="site" default-range="week"/>
@@ -2929,7 +3332,7 @@
   const channelBase = (value) => {
     let base = value.trim().replace(/\/+$/, "");
     if (/^[\w.-]+\.[\w-]+(?::\d+)?(?:\/|$)/.test(base)) base = "https://" + base;
-    return base.replace(/\/(?:models|chat\/completions|images\/generations|videos\/generations|audio\/speech)$/, "");
+    return base.replace(/\/(?:models|responses|chat\/completions|images\/generations|videos\/generations|audio\/speech)$/, "");
   };
   const channelUrl = value => {
     try { return new URL(value); } catch { return null; }
@@ -2947,101 +3350,333 @@
     return name;
   }
 
-  function useChannelModels(form, editing, isNew, provider, rows) {
-    const discoveryKey = ref(""), discovering = ref(false), discoveryError = ref("");
-    const fetched = ref(null), modelSearch = ref(""), manual = ref(false), limit = ref(80);
-    const selected = computed(() => new Set(form.models.split(/[\n,，]/).map(x=>x.trim()).filter(Boolean)));
-    const available = computed(() => [...new Set([...(fetched.value ?? provider.value?.models ?? []),
-      ...(editing.value?.models || []), ...selected.value])]);
-    const matches = computed(() => {
-      const query = modelSearch.value.trim().toLowerCase();
-      return available.value.filter(m => m.toLowerCase().includes(query));
-    });
-    const allChecked = computed(() => matches.value.length > 0 && matches.value.every(m => selected.value.has(m)));
-    // Only discard choices made from the previous source. Keep saved, bound and manually entered IDs.
-    const pendingChoices = new Set();
-    const choose = (models, checked) => {
-      const next = new Set(selected.value);
-      for (const model of models) {
-        if (checked && !next.has(model)) pendingChoices.add(model);
-        if (checked) next.add(model);
-        else next.delete(model);
-      }
-      form.models = [...next].join("\n");
-    };
-    const enterModels = value => {
-      pendingChoices.clear();
-      form.models = value;
-    };
-    const reserved = computed(() => new Set(rows.value.flatMap(r => [r.name,...r.models])));
-    const suggested = computed(() => isNew.value ? suggestChannelName(form.base_url, reserved.value, selected.value) : "");
-    watch(suggested, (value, old) => {
-      if (isNew.value && (!form.name || form.name === old)) form.name = value;
-    });
-    const normalizeBase = () => {
-      if (isNew.value && !provider.value) form.base_url = channelBase(form.base_url);
-    };
-    const fromPool = computed(() => !isNew.value && !provider.value && !editing.value?.shared_key &&
-      !!editing.value?.pool?.active && form.base_url.trim() === editing.value.config?.base_url &&
-      form.headers === kvText(editing.value.config?.headers) && !discoveryKey.value.trim());
+  const groupOptions = groups => groups.map(g => ({ value:g.id, disabled:g.status==="disabled",
+    label:g.name + (g.key_access==="exclusive"?" · 专属":g.key_access==="public"?" · 公开":"") + (g.status==="disabled"?" · 停用":"") }));
+  const modelPairs = (models, mapping={}) => models.map(model => ({
+    model, upstream:Object.hasOwn(mapping,model) ? mapping[model] : model
+  }));
+  const toRoutes = pairs => Object.fromEntries(pairs.map(p=>[p.model,p.upstream]));
+  const routeProblem = pairs => {
+    const seen = new Set();
+    for (const {model,upstream} of pairs) {
+      if (!model || !upstream) return "请补全或移除空白映射";
+      if ([model,upstream].some(s=>/[\s*,]/.test(s) || [...s].length>256)) return "模型 ID 不能包含空格、星号或逗号，最多 256 个字符";
+      if (seen.has(model.toLowerCase())) return "对外模型重复 · "+model;
+      seen.add(model.toLowerCase());
+    }
+    return pairs.length>1000 ? "每次最多选择 1000 个模型" : "";
+  };
+  // All entry points use the same mapping direction. Pricing follows the public
+  // model, including group overrides and wildcard rules, without copying a rule.
+  const ModelBindings = {
+    props:["value","available","groups","groupIds","loading","error","disabled","canFetch"],
+    emits:["update:value","fetch"],
+    setup(props,{emit}) {
+      const options=ref([]), group=ref(null), preview=ref(null), priceError=ref(""), page=ref(1);
+      const typed=ref(""), manual=ref(false), search=ref("");
+      const upstream = computed(()=>[...new Set([...props.available,...props.value.map(p=>p.upstream).filter(Boolean)])]);
+      const choices = computed(()=>upstream.value.map(value=>({value,label:value})));
+      const selected = computed(()=>[...new Set(props.value.map(p=>p.upstream).filter(Boolean))]);
+      const targets = computed(()=>new Map(options.value.map(o=>[o.id,o])));
+      const known = computed(()=>new Map(options.value.filter(o=>o.known).map(o=>[o.id.toLowerCase(),o])));
+      const price = o => rateText(o?.price,group.value?.rate_multiplier);
+      const publicOpts = computed(()=>options.value.filter(o=>o.known).map(o=>({
+        value:o.id,label:o.id+" · "+(o.published?price(o):"已下架"),disabled:!o.published
+      })));
+      const groupOpts=computed(()=>groupOptions(props.groups.filter(g=>!props.groupIds?.length || props.groupIds.includes(g.id))));
+      watch(()=>props.groupIds?.join(","),()=>{
+        preview.value=props.groupIds?.[0] || props.groups.find(g=>g.is_default)?.id || null;
+      },{immediate:true});
+      let seq=0,timer;
+      const refresh = async token => {
+        try {
+          const result=await api("POST","/admin/models/options",{group_id:preview.value,models:props.value.map(p=>p.model).filter(Boolean).slice(0,1000)});
+          if (token!==seq) return;
+          options.value=result.options; group.value=result.group; priceError.value="";
+        } catch(e) {if(token===seq)priceError.value=e.message;}
+      };
+      watch([preview,()=>JSON.stringify(props.value.map(p=>p.model))],([gid],prior)=>{
+        const token=++seq;
+        if(gid!==prior?.[0]) { options.value=[]; group.value=null; }
+        clearTimeout(timer);
+        timer=setTimeout(()=>refresh(token),prior?180:0);
+      },{immediate:true});
+      Vue.onUnmounted(()=>{++seq;clearTimeout(timer);});
+      const match = id => known.value.get(id.toLowerCase());
+      const suggestion = p => p.model===p.upstream && p.upstream.includes("/") &&
+        !targets.value.get(p.model)?.price && match(p.upstream.split("/").pop())?.published ?
+        match(p.upstream.split("/").pop()).id : "";
+      const publish = list => {page.value=Math.min(page.value,Math.ceil(list.length/10)||1);emit("update:value",list);};
+      const add = list => {
+        const incoming=[...new Set(list)].filter(id=>!selected.value.includes(id));
+        const next=[...props.value,...incoming.map(upstream=>({upstream,model:match(upstream)?.id||upstream}))];
+        publish(next);
+        if(incoming.length)page.value=Math.floor(props.value.length/10)+1;
+      };
+      const pick = ids => {
+        const keep=new Set(ids);
+        if(ids.some(id=>!selected.value.includes(id))) add(ids);
+        else publish(props.value.filter(p=>!p.upstream||keep.has(p.upstream)));
+      };
+      const change = (p,fields) => publish(props.value.map(v=>v===p?{...v,...fields}:v));
+      const setUpstream=(p,id)=>change(p,{upstream:id,model:p.model && p.model!==p.upstream?p.model:match(id)?.id||id});
+      const addRow=()=>{publish([...props.value,{model:"",upstream:""}]);page.value=Math.floor(props.value.length/10)+1;};
+      const enter=()=>{
+        const entries=typed.value.split(/[\n,，]/).map(s=>s.trim()).filter(Boolean);
+        if(!entries.length)return;
+        const next=entries.map(v=>{const i=v.indexOf("=");
+          return i<0 ? {model:match(v)?.id||v,upstream:v} : {model:v.slice(0,i).trim(),upstream:v.slice(i+1).trim()};});
+        publish([...props.value,...next]); typed.value="";manual.value=false;
+      };
+      const missing = computed(()=>props.value.filter(p=>p.model && targets.value.has(p.model) && !targets.value.get(p.model)?.price));
+      const matches = computed(()=>props.available.filter(id=>id.toLowerCase().includes(search.value.toLowerCase())));
+      const problem = computed(()=>routeProblem(props.value));
+      const visible = computed(()=>props.value.slice((page.value-1)*10,page.value*10));
+      watch(()=>props.value.length,n=>{if((page.value-1)*10>=n)page.value=1;});
+      const source = p=>({group:"分组价",global:"全局价",builtin:"内置价",litellm:"参考价"})[p?.source]||"定价";
+      return {choices,selected,publicOpts,known,groupOpts,preview,group,page,typed,manual,search,priceError,price,targets,visible,
+        pick,add,change,setUpstream,addRow,enter,missing,matches,problem,suggestion,source,adminLink,
+        remove:p=>publish(props.value.filter(row=>row!==p)),retry:()=>refresh(++seq)};
+    },
+    template: `
+    <div class="route-picker">
+      <div class="route-fetch">
+        <n-select multiple filterable clearable tag max-tag-count="responsive" :value="selected" :options="choices" :disabled="disabled"
+          aria-label="批量选择上游模型" placeholder="选择上游模型，或输入 ID 后回车" @search="v=>search=v" @update:value="pick"/>
+        <n-button secondary type="primary" :disabled="disabled || !canFetch" :loading="loading" @click="$emit('fetch')">拉取模型</n-button>
+      </div>
+      <div class="route-tools">
+        <small aria-live="polite">{{loading?'正在拉取…':'上游 '+available.length+' 个 · 已选 '+value.length+' 项'}}</small>
+        <button class="channel-action" type="button" :disabled="disabled || !matches.length" @click="add(matches)">{{ search?'添加匹配项':'全选' }}</button>
+        <button class="channel-action" type="button" :disabled="disabled" @click="manual=!manual">手动输入</button>
+        <button class="channel-action" type="button" :disabled="disabled" @click="addRow">＋ 添加映射</button>
+      </div>
+      <p v-if="error" role="alert" class="channel-model-error">{{error}} · 可手动添加映射</p>
+      <div v-if="manual" class="route-fetch">
+        <n-input v-model:value="typed" type="textarea" :autosize="{minRows:2,maxRows:6}" aria-label="手动输入模型" placeholder="每行填上游 ID，或填 对外 ID=上游 ID"/>
+        <n-button secondary :disabled="!typed.trim() || disabled" @click="enter">添加</n-button>
+      </div>
+      <div v-if="value.length" class="route-preview">
+        <span>预览分组价</span>
+        <n-select size="small" filterable :value="preview || group?.id" :options="groupOpts" aria-label="预览定价分组" @update:value="v=>preview=v"/>
+        <small v-if="group">{{group.policy==='free'?'免费组 · 仅供参考':'倍率 ×'+group.rate_multiplier}}</small>
+        <button type="button" class="channel-action" :disabled="disabled" @click="retry">刷新价格</button>
+      </div>
+      <p v-if="priceError" class="channel-model-error" role="alert">定价读取失败 · {{priceError}} <button type="button" class="channel-action" @click="retry">重试</button></p>
+      <div v-if="value.length" class="route-entry route-head"><span>实际上游模型</span><span>对外模型与定价</span></div>
+      <div v-for="(r,index) in visible" :key="(page-1)*10+index" class="route-entry">
+        <div><n-select filterable tag :options="choices" :disabled="disabled" :value="r.upstream || null" placeholder="选择或输入上游 ID"
+          :aria-label="'上游模型 '+(index+1)" @update:value="id=>setUpstream(r,id)"/>
+          <small v-if="available.length && r.upstream && !available.includes(r.upstream)" class="ae-warn">本次列表未返回</small>
+        </div>
+        <span class="route-arrow" aria-hidden="true">→</span>
+        <div>
+          <n-select filterable tag :disabled="disabled" :value="r.model || null" :options="publicOpts" placeholder="复用已有定价，或输入新 ID"
+            :aria-label="'对外模型 '+(index+1)" @update:value="model=>change(r,{model})"/>
+          <div class="route-price" v-if="targets.has(r.model)">
+            <small v-if="!targets.get(r.model).published" class="ae-warn">已下架</small>
+            <small v-else-if="!targets.get(r.model).allowed" class="ae-warn">分组未授权</small>
+            <small v-if="targets.get(r.model).price" :title="targets.get(r.model).price.pattern">{{source(targets.get(r.model).price)}} · {{price(targets.get(r.model))}}</small>
+            <a v-else class="console-text-link" target="_blank" rel="noopener" :href="adminLink('pricing',{model:r.model,group_id:group.id})">待定价 · 设置价格 ↗</a>
+            <button v-if="suggestion(r)" type="button" class="channel-action" @click="change(r,{model:suggestion(r)})">使用 {{suggestion(r)}}</button>
+          </div>
+        </div>
+        <n-button text :disabled="disabled" :aria-label="'移除映射 '+(index+1)" @click="remove(r)">移除</n-button>
+      </div>
+      <n-pagination v-if="value.length>10" size="small" v-model:page="page" :page-size="10" :item-count="value.length" :page-slot="5"/>
+      <p v-if="problem" role="alert" class="channel-model-error">{{problem}}</p>
+      <small v-else-if="missing.length" class="ae-warn">{{missing.length}} 项缺少价格，定价前无法在模型广场展示。</small>
+      <small v-else-if="value.length">调用与计价使用对外模型 ID，修改映射不会覆盖已有单价。</small>
+    </div>`
+  };
 
-    let seq = 0;
-    const invalidate = (resetChoices = true) => {
-      seq++;
-      if (resetChoices && pendingChoices.size) {
-        choose(pendingChoices, false);
-        pendingChoices.clear();
-      }
-      discovering.value = false;
-      discoveryError.value = modelSearch.value = "";
-      fetched.value = null;
-      limit.value = 80;
-    };
-    watch(editing, () => {
-      pendingChoices.clear();
-      discoveryKey.value = "";
-      manual.value = false;
-      invalidate();
-    }, { flush:"sync" });
-    watch(() => form.base_url, (to, from) => {
-      const origin = channelUrl(from)?.origin;
-      if (origin && origin !== channelUrl(to)?.origin) discoveryKey.value = "";
-    }, { flush:"sync" });
-    watch(() => form.type, () => { discoveryKey.value = ""; }, {flush:"sync"});
-    watch([() => form.type, () => form.base_url, discoveryKey], () => invalidate(), {flush:"sync"});
-    watch(() => form.headers, () => invalidate(false), {flush:"sync"});
-    watch(modelSearch, () => { limit.value = 80; });
-    const discover = async () => {
-      if (discovering.value || !form.base_url.trim()) return;
-      normalizeBase();
-      const token = ++seq;
-      const key = discoveryKey.value.trim();
-      const plugin = provider.value;
-      const path = plugin ? "/admin/plugins/providers/" + encodeURIComponent(plugin.id) + "/models" : "/admin/channels/discover";
-      const body = fromPool.value ? {channel:editing.value.name} : {base_url:form.base_url.trim(), api_key:key};
-      if (!plugin && !fromPool.value) Object.assign(body, {headers:form.headers, try_v1:isNew.value});
-      discovering.value = true;
-      discoveryError.value = "";
+  function discovery(request, auto, reset) {
+    const loading=ref(false), error=ref(""), available=ref([]), base=ref("");
+    let seq=0,timer;
+    function clear() {
+      ++seq;clearTimeout(timer);loading.value=false;error.value="";available.value=[];base.value="";
+    }
+    const fetchModels=async()=>{
+      clear();
+      const token=seq; loading.value=true;
       try {
-        const result = await api("POST", path, body, {timeout:30000});
-        if (token !== seq) return;
-        if (isNew.value && !plugin) form.base_url = result.base_url;
-        modelSearch.value = "";
-        if (result.models.length) {
-          fetched.value = result.models;
-          manual.value = false;
-        } else {
-          fetched.value = null;
-          discoveryError.value = "没有可用模型，可手动输入。";
-        }
-      } catch (e) {
-        if (token === seq) discoveryError.value = e.message.includes("超时") ? "获取模型超时，请重试或手动输入" : e.message;
-      } finally {
-        if (token === seq) discovering.value = false;
-      }
+        const result=await request();
+        if(token!==seq || !result)return;
+        base.value=result.base_url||"";
+        available.value=result.upstream_models || result.models || [];
+        if(!available.value.length)error.value="上游未返回可用模型";
+      } catch(e) {
+        if(token===seq)error.value=e.message;
+      } finally { if(token===seq)loading.value=false; }
     };
-    return { discoveryKey, discovering, discoveryError, fromPool, normalizeBase, discover,
-      matches, selected, available, allChecked, modelSearch, manual, choose, enterModels, limit, suggested };
+    watch(auto,ready=>{
+      clear(); reset?.();
+      if(ready)timer=setTimeout(fetchModels,550);
+    },{immediate:true,flush:"sync"});
+    Vue.onUnmounted(clear);
+    return {available,base,loading,error,fetchModels,clear};
+  }
+  const KeyModels = {
+    props:["channel","secret","groups","groupIds","disabled","value"],
+    emits:["update:value"],components:{ModelBindings},
+    setup(props,{emit}) {
+      const key=computed(()=>{
+        const raw=props.secret.trim();
+        try { return raw.startsWith("{")?JSON.parse(raw).api_key?.trim()||"":raw; }
+        catch{return "";}
+      });
+      const ready=computed(()=>key.value && !/[\s,]/.test(key.value) && props.channel?.name);
+      const fetcher=discovery(()=>api("POST","/admin/channels/discover",{channel:props.channel.name,api_key:key.value}),
+        ()=>ready.value && [key.value,props.channel.name],()=>emit("update:value",[]));
+      return {...fetcher,ready};
+    },
+    template:`<div class="key-models">
+      <b>此 Key 的可用模型</b>
+      <ModelBindings :value="value" @update:value="v=>$emit('update:value',v)" :available="available" :can-fetch="!!ready"
+        :groups="groups" :group-ids="groupIds" :disabled="disabled" :loading="loading" :error="error" @fetch="fetchModels"/>
+      <small v-if="!value.length">未单独选择时，沿用渠道默认的 {{channel.default_models?.length || 0}} 个模型。</small>
+    </div>`
+  };
+  const importedIds = result => [...new Set(result.account_ids || (result.items||[])
+    .filter(i=>["imported","updated"].includes(i.action)).map(i=>i.account_id).filter(Boolean))];
+  const AccountSetup = {
+    props:["ids"],emits:["close","saved"],components:{ModelBindings,AdminEditor},
+    setup(props,{emit}) {
+      const row=ref(null), opts=ref({groups:[],channels:[]}), pos=ref(0), pairs=ref([]), error=ref(""), groupIds=ref([]);
+      const saving=ref(false), loading=ref(false), inherit=ref(false), activate=ref(false);
+      const previous=ref(null),changed=ref(false);
+      const reusable=computed(()=>previous.value?.length && previous.value.every(p=>fetcher.available.value.includes(p.upstream)));
+      const path=()=>"/admin/pool/accounts/"+props.ids[pos.value];
+      const ch=computed(()=>opts.value.channels.find(c=>c.name===row.value?.channel));
+      const defaults=computed(()=>modelPairs(ch.value?.default_models||[],ch.value?.model_map));
+      const groups=computed(()=>groupOptions(opts.value.groups));
+      const fetcher=discovery(()=>api("POST",path()+"/models/detect",{preview:true},{timeout:32000}),()=>false);
+      let seq=0;
+      const read=async()=>{
+        const token=++seq;
+        fetcher.clear();row.value=null;error.value="";loading.value=true;
+        try {
+          const [r,o]=await Promise.all([api("GET",path()),api("GET","/admin/pool/options")]);
+          if(token!==seq)return;
+          row.value=r.account;opts.value=o;
+          const a=row.value;
+          groupIds.value=[...(a.group_ids||[])];
+          activate.value=a.status==="unchecked" && !a.paused;
+          const gpt=a.channel==="gpt";
+          inherit.value=!gpt && !a.model_routes;
+          changed.value=false;
+          pairs.value=gpt?modelPairs(a.models,a.gpt_settings?.model_mapping):inherit.value?defaults.value:modelPairs(a.models,a.model_routes);
+          if(a.status==="unchecked" && (inherit.value || (gpt && !a.gpt_settings?.model_whitelist?.length))){
+            pairs.value=[];inherit.value=false;changed.value=true;
+          }
+          if(a.can_map_models)void fetcher.fetchModels();
+          else error.value="该渠道使用独立授权或共享凭据，请在对应渠道管理模型。";
+        }catch(e){if(token===seq)error.value=e.message;}
+        finally{if(token===seq)loading.value=false;}
+      };
+      const refreshGroups=async()=>{
+        const a=row.value;
+        if(!a || loading.value)return;
+        loading.value=true;
+        try{
+          const [r,o]=await Promise.all([api("GET",path()),api("GET","/admin/pool/options")]);
+          if(row.value!==a)return;
+          const current=r.account.group_ids;
+          const keep=groupIds.value.filter(id=>current.includes(id) || !a.group_ids.includes(id));
+          groupIds.value=[...keep,...current.filter(id=>!a.group_ids.includes(id) && !keep.includes(id))];
+          a.group_ids=current;
+          a.paused=r.account.paused;
+          opts.value=o;error.value="";
+          msg.success("已刷新分组和账号绑定");
+        }catch(e){msg.error(e.message);}
+        finally{if(row.value===a)loading.value=false;}
+      };
+      Vue.onMounted(read);Vue.onUnmounted(()=>{++seq;});
+      const next=()=>{if(pos.value+1===props.ids.length)emit("close");else {++pos.value;void read();}};
+      const save=async()=>{
+        if(saving.value||loading.value||fetcher.loading.value||!row.value?.can_map_models)return;
+        if(!pairs.value.length || routeProblem(pairs.value))return msg.warning(routeProblem(pairs.value)||"请选择可用模型");
+        const a=row.value,body={group_ids:groupIds.value,expected_group_ids:a.group_ids};
+        if(a.channel==="gpt" && changed.value){
+          body.gpt_settings={...a.gpt_settings,model_whitelist:pairs.value.map(p=>p.model),model_mapping:toRoutes(pairs.value)};
+        } else if(a.channel!=="gpt" && changed.value)body.model_routes=inherit.value?null:toRoutes(pairs.value);
+        if(a.status==="unchecked" && activate.value)body.status="active";
+        saving.value=true; error.value="";
+        try {
+          await api("PATCH",path(),body);previous.value=pairs.value;emit("saved",a.id);msg.success("已保存 "+pairs.value.length+" 项模型映射与分组");next();
+        } catch(e){error.value=e.message;}
+        finally{saving.value=false;}
+      };
+      return {row,pos,pairs,error,groupIds,groups,saving,loading,inherit,activate,defaults,
+        ...{available:fetcher.available,detecting:fetcher.loading,detectError:fetcher.error,fetchModels:fetcher.fetchModels},
+        opts,next,read,refreshGroups,save,adminLink,routeProblem,previous,reusable,changed,update:v=>{pairs.value=v;inherit.value=false;changed.value=true;}};
+    },
+    template:`<AdminEditor :show="true" :wide="true" :title="'模型与分组'+(ids.length>1?' · '+(pos+1)+' / '+ids.length:'')" :busy="saving"
+      :action="ids.length>pos+1?'保存并继续':'保存设置'" :disabled="loading||detecting||!row?.can_map_models||!pairs.length||!!routeProblem(pairs)" @submit="save" @update:show="$emit('close')">
+      <n-spin v-if="loading" size="small"/>
+      <p class="channel-model-error" role="alert" v-if="error">{{error}} <button class="channel-action" @click="read">重新读取</button></p>
+      <div v-if="row" class="channel-editor connect-form">
+        <section class="connect-part"><h3>上游账号</h3><div>
+          <strong>{{row.name || row.identity}} · {{row.channel}}</strong>
+          <label>允许的用户分组<n-select multiple clearable filterable v-model:value="groupIds" :options="groups" :disabled="saving" placeholder="不限普通分组"/></label>
+          <small>专属分组需要明确绑定。<a class="console-text-link" :href="adminLink('groups',{account:row.id})" target="_blank" rel="noopener">新建分组并绑定 ↗</a>　<button type="button" class="channel-action" :disabled="loading || saving" @click="refreshGroups">刷新分组</button></small>
+          <n-checkbox v-if="row.status==='unchecked' && !row.paused" v-model:checked="activate">保存后启用调度，未保存时保持待检</n-checkbox>
+          <small v-if="row.paused">账号已暂停，保存设置会保留暂停状态。</small>
+        </div></section>
+        <section v-if="row.can_map_models" class="connect-part"><h3>模型映射</h3><div>
+          <button v-if="reusable" class="channel-action" type="button" @click="update(previous)">沿用上一个账号的 {{previous.length}} 项映射</button>
+          <div v-if="row.channel!=='gpt'" class="channel-row">
+            <small>{{inherit?'跟随渠道默认模型，修改后仅对此 Key 生效':pairs.length?'此 Key 使用独立映射':'请选择模型或使用渠道默认设置'}}</small>
+            <button v-if="!inherit" class="channel-action" type="button" @click="pairs=defaults;inherit=true;changed=true">使用渠道默认</button>
+          </div>
+          <ModelBindings :key="row.id" :value="pairs" @update:value="update" :available="available" :can-fetch="true" :loading="detecting"
+            :groups="opts.groups" :group-ids="groupIds" :disabled="saving" :error="detectError" @fetch="fetchModels"/>
+        </div></section>
+      </div>
+      <template #extra><n-button v-if="pos+1<ids.length" :disabled="saving" text @click="next">跳过此账号</n-button></template>
+    </AdminEditor>`
+  };
+
+  function useChannelModels(form, editing, isNew, provider, rows) {
+    const discoveryKey=ref(""), pairs=ref([]);
+    const selected=computed(()=>new Set(pairs.value.map(r=>r.model).filter(Boolean)));
+    const reserved=computed(()=>new Set(rows.value.flatMap(r=>[r.name,...r.models])));
+    const suggested=computed(()=>isNew.value ? suggestChannelName(form.base_url,reserved.value,selected.value):"");
+    watch(suggested,(value,old)=>{ if(isNew.value && (!form.name||form.name===old))form.name=value; });
+    const normalizeBase=()=>{
+      if(!isNew.value || provider.value)return;
+      const addr=form.base_url.trim().replace(/\/+$/,"");
+      if(form.type==="openai" && /\/(responses|chat\/completions)$/.test(addr))
+        form.chat_path=addr.endsWith("/responses")?"/responses":"/chat/completions";
+      form.base_url=channelBase(addr);
+    };
+    const fromPool=computed(()=>!isNew.value && !provider.value && !editing.value?.shared_key &&
+      !!editing.value?.pool?.active && form.base_url.trim()===editing.value.config?.base_url &&
+      form.headers===kvText(editing.value.config?.headers) && !discoveryKey.value.trim());
+    watch(()=>form.base_url,(to,from)=>{
+      const origin=channelUrl(channelBase(from))?.origin;
+      if(origin && origin!==channelUrl(channelBase(to))?.origin)discoveryKey.value="";
+    },{flush:"sync"});
+    watch(()=>form.type,()=>{discoveryKey.value="";},{flush:"sync"});
+    const address=computed(()=>isNew.value&&!provider.value?channelBase(form.base_url):form.base_url.trim());
+    const canFetch=computed(()=>!!address.value && (!provider.value||!!discoveryKey.value.trim()));
+    const picker=discovery(async()=>{
+      const plugin=provider.value;
+      const path=plugin?"/admin/plugins/providers/"+encodeURIComponent(plugin.id)+"/models":"/admin/channels/discover";
+      const body=fromPool.value?{channel:editing.value.name}:{base_url:address.value,api_key:discoveryKey.value.trim()};
+      if(!plugin && !fromPool.value)Object.assign(body,{headers:form.headers,try_v1:isNew.value});
+      return api("POST",path,body,{timeout:30000});
+    },()=>editing.value && canFetch.value && (fromPool.value || discoveryKey.value.trim()) &&
+      [address.value,form.type,form.headers,discoveryKey.value,fromPool.value],()=>{
+        if(editing.value)pairs.value=pairs.value.filter(p=>!p.fetched);
+      });
+    watch(editing,()=>{discoveryKey.value="";},{flush:"sync"});
+    const updatePairs=list=>{
+      pairs.value=list.map(p=>({...p,fetched:p.fetched ?? picker.available.value.includes(p.upstream)}));
+    };
+    const available=computed(()=>picker.available.value.length?picker.available.value:provider.value?.models||[]);
+    return {pairs,selected,suggested,discoveryKey,normalizeBase,fromPool,canFetch,available,updatePairs,
+      finalBase:()=>isNew.value && !provider.value && picker.base.value || address.value,discover:picker.fetchModels,discovering:picker.loading,discoveryError:picker.error};
   }
 
   // A plan is a snapshot of the visible channels. Only explicit channel tests
@@ -3232,7 +3867,7 @@
   };
 
   const Channels = {
-    components: { Load, AdminIntro, ChannelTests, Ic:P.Ic },
+    components: { Load, AdminIntro, ChannelTests, ModelBindings, AccountSetup, KeyModels, Ic:P.Ic },
     setup() {
       const rows = ref([]), params = adminParams(), bind = ref(params.get("bind") || "");
       const filter = ref(params.get("channel") || params.get("model") || ""), scope = ref(null);
@@ -3271,7 +3906,19 @@
       const form = reactive(blankChannel());
       const provider = computed(()=>providerFor(form.type));
       const picker = useChannelModels(form, editing, isNew, provider, rows);
-      const {discoveryKey, discovering, selected} = picker;
+      const {discoveryKey, discovering, selected, pairs} = picker;
+      const groups=ref([]), setupIds=ref([]), keyPairs=ref([]), keyGroups=ref([]);
+      const account=reactive({}), freshAccount=()=>({name:"",group_ids:[],concurrency:0,base_rpm:0,priority:50,paused:false});
+      const groupOpts=computed(()=>groupOptions(groups.value));
+      const refreshGroups=async()=>{
+        try{groups.value=(await api("GET","/admin/groups")).groups;msg.success("已刷新分组");}
+        catch(e){msg.error(e.message);}
+      };
+      const keyChannel=computed(()=>rows.value.find(r=>r.name===keyDlg.value));
+      const fastKeys=computed(()=>keyChannel.value?.source==="data" && !keyChannel.value?.shared_key &&
+        ["openai","image","speech","video"].includes(keyChannel.value.type));
+      const manyKeys=computed(()=>keyText.value.trim().split(/[\n,]/).filter(s=>s.trim()).length>1);
+      let connect=params.get("connect")==="1";
       const singleKey = ref(false);
       const selectType = type => {
         const previous = provider.value;
@@ -3337,7 +3984,9 @@
         if (plan.batch) s.reload();
       }
 
-      const s = useFetch(() => api("GET", "/admin/channels"),r => {
+      const s = useFetch(() => Promise.all([api("GET","/admin/channels"),api("GET","/admin/groups")]),([r,g]) => {
+        groups.value=g.groups;
+        if(connect){connect=false;openNew();}
         rows.value = r.channels || [];
         circuitEnabled.value = r.circuit_enabled !== false;
         providers.value=r.providers||[];
@@ -3351,26 +4000,28 @@
       });
 
       const openNew = () => {
-        Object.assign(form, blankChannel(), { models: bind.value });
+        Object.assign(form, blankChannel());
+        Object.assign(account,freshAccount());
+        pairs.value=modelPairs(bind.value?[bind.value]:[]);
         isNew.value = true;
         editing.value = {};
       };
       const openEdit = (r) => {
         const c = r.config || {};
         Object.assign(form, { type: r.type || "openai", video_specs:(c.video_specs || []).join(", "), name: r.name, base_url: c.base_url || "",
-          chat_path: c.chat_path || "/chat/completions", models: (r.models || []).join("\n"),
-          model_map: kvText(c.model_map), headers: kvText(c.headers),
+          chat_path: c.chat_path || "/chat/completions", headers: kvText(c.headers),
           param_override: c.param_override && Object.keys(c.param_override).length ? JSON.stringify(c.param_override, null, 2) : "",
           timeout: c.timeout || 0, key_concurrency: c.key_concurrency || 0,
           notes: c.notes || "" });
-        if (bind.value && !r.models.includes(bind.value)) form.models += "\n" + bind.value;
+        pairs.value=modelPairs(c.default_models||r.models,c.model_map||{}).map(p=>({...p,fetched:false}));
+        if (bind.value && !selected.value.has(bind.value)) pairs.value.push({model:bind.value,upstream:bind.value});
         isNew.value = false;
         editing.value = r;
       };
       const delta = computed(() => {
         if (isNew.value) return "";
         const names = [...selected.value];
-        const before = new Set(editing.value?.models || []);
+        const before = new Set(editing.value?.config?.default_models || editing.value?.models || []);
         const removed = [...before].filter(m=>!selected.value.has(m));
         const added = names.filter(m=>!before.has(m));
         return [added.length ? "新增 " + added.join("、") : "",
@@ -3379,16 +4030,20 @@
       const save = () => {
         if (saving.value || discovering.value) return;
         picker.normalizeBase();
+        if (!pairs.value.length || routeProblem(pairs.value)) return msg.warning(routeProblem(pairs.value)||"请选择可用模型");
         const pluginCreate = isNew.value && provider.value;
         const pendingKey = isNew.value ? discoveryKey.value.trim() : "";
-        const body = { type: form.type, base_url: form.base_url.trim(), chat_path: form.chat_path.trim(),
-          models: [...selected.value], model_map: form.model_map, headers: form.headers,
+        const body = { type: form.type, base_url: picker.finalBase(), chat_path: form.chat_path.trim(),
+          models: [...selected.value], model_map: toRoutes(pairs.value.filter(p=>p.model!==p.upstream)), headers: form.headers,
           param_override: form.param_override,
           timeout: Number(form.timeout) || 0,
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
         if (form.type === "video") body.video_specs = form.video_specs.split(/[，,\s]+/).filter(Boolean);
         if (isNew.value) body.name = form.name.trim() || picker.suggested.value;
-        if (pendingKey && !pluginCreate) body.api_key = pendingKey;
+        if (pendingKey && !pluginCreate) {
+          body.api_key=pendingKey;
+          body.account={...account,name:account.name.trim(),concurrency:account.concurrency??0,base_rpm:account.base_rpm??0,priority:account.priority??50};
+        }
         saving.value = true;
         (isNew.value ? api("POST", "/admin/channels", body)
           : api("PATCH", "/admin/channels/" + form.name, body))
@@ -3414,16 +4069,22 @@
           .catch((e) => msg.error(e.message)),
       });
       const setOn = (r, on) => switchChannel(r, on, busyCh, s.reload);
-      const openKeys = (r,key="") => { keyDlg.value = r.name; keyText.value=key; singleKey.value=!!key; };
+      const openKeys = (r,key="") => { keyPairs.value=[];keyGroups.value=[];keyDlg.value = r.name; keyText.value=key; singleKey.value=!!key; };
       const closeKeys = () => { keyDlg.value=null; keyText.value=""; singleKey.value=false; };
       const doImport = () => {
         if (!keyText.value.trim()) return msg.warning("贴几把 key 进来,一行一把");
+        if(!manyKeys.value && routeProblem(keyPairs.value))return msg.warning(routeProblem(keyPairs.value));
+        const body={key:keyText.value};
+        if(fastKeys.value && manyKeys.value)body.setup_models=true;
+        if(fastKeys.value)body.account={group_ids:keyGroups.value,
+          ...(!manyKeys.value && keyPairs.value.length?{model_routes:toRoutes(keyPairs.value)}:{})};
         importing.value = true;
-        api("POST", "/admin/channels/" + keyDlg.value + "/keys", { key: keyText.value })
+        api("POST", "/admin/channels/" + keyDlg.value + "/keys", body)
           .then(async (x) => {
             msg.success("导入 " + x.imported + " 把,跳过重复 " + x.skipped + " 把;号池现有 "
               + (x.pool.active || 0) + " 把可用");
             const name=keyDlg.value;
+            if(fastKeys.value && manyKeys.value)setupIds.value=importedIds(x);
             closeKeys();
             await s.reload();
             const row=rows.value.find(r=>r.name===name);
@@ -3462,10 +4123,12 @@
         gptResult.value = null;
         gptError.value = "";
         api("POST", "/admin/gpt/import",
-            { content: gptText.value, contents: gptFiles.value.map((f) => f.content),
-              force: gptForce.value })
+            { setup_models:true, content: gptText.value, contents: gptFiles.value.map((f) => f.content),
+              update_existing:gptForce.value })
           .then((x) => {
             gptResult.value = x;
+            setupIds.value=importedIds(x);
+            if(setupIds.value.length && !x.failed)gptDlg.value=false;
             const bits = [];
             if (x.imported) bits.push("新增 " + x.imported);
             if (x.updated) bits.push("更新 " + x.updated);
@@ -3595,7 +4258,7 @@
         canTest,openTest,actions,runAction,setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,
         keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, startHealth, lastHealth, closeTest,
         provider,providerFor,typeOptions,selectType,...picker,
-        singleKey,closeKeys,nf, MONO,
+        singleKey,closeKeys,nf, MONO,groups,groupOpts,refreshGroups,account,keyPairs,keyGroups,keyChannel,fastKeys,manyKeys,setupIds,routeProblem,
         circuitEnabled, circuitBusy, toggleCircuit, circuitText,
         gptDlg, gptText, gptForce, gptBusy, gptResult, gptFiles, gptFileInput, gptError,
         openGPT, doGPTImport, readGPTFiles,
@@ -3604,14 +4267,15 @@
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<AdminIntro title="渠道与资源" note="管理上游渠道、模型路由与账号库存。">
+<AdminIntro title="渠道与资源" note="设置上游地址、协议和默认模型。单个账号的模型、分组与限额可在号池调整。">
+  <n-button tag="a" href="#/admin?tab=pool" secondary>号池管理</n-button>
   <n-button tag="a" href="#/admin?tab=models" secondary>模型管理</n-button>
   <n-button v-if="rows.some(r=>r.name==='gpt')" secondary @click="openGPT">导入 GPT 账号</n-button>
   <span style="display:inline-flex;align-items:center;gap:6px">渠道熔断
     <n-switch :value="circuitEnabled" :loading="circuitBusy" aria-label="渠道熔断总开关" @update:value="toggleCircuit"/></span>
-  <n-button type="primary" @click="openNew">新建兼容渠道</n-button>
+  <n-button type="primary" @click="openNew">接入上游渠道</n-button>
 </AdminIntro>
-<n-alert v-if="bind" style="margin-bottom:14px" type="info" closable @close="bind=''">正在接入 {{bind}}。可选择已有渠道的「绑定型号」，也可新建兼容渠道。</n-alert>
+<n-alert v-if="bind" style="margin-bottom:14px" type="info" closable @close="bind=''">正在接入 {{bind}}。可选择已有渠道的「绑定型号」，也可点击「接入上游渠道」。</n-alert>
 
 <MetricSection label="渠道状态" :items="counts.map((o,i)=>({
   label:o.label,icon:['network','circleCheck','circleX','link','ban','alert'][i],value:o.count,
@@ -3646,7 +4310,7 @@
     </div>
   </div>
   <n-empty v-if="!view.length" style="padding:42px 0" :description="rows.length?'没有匹配的渠道':'尚未接入渠道'">
-    <template #extra><n-button v-if="rows.length" @click="reset">清空筛选</n-button><n-button v-else @click="openNew">新建兼容渠道</n-button></template>
+    <template #extra><n-button v-if="rows.length" @click="reset">清空筛选</n-button><n-button v-else @click="openNew">接入上游渠道</n-button></template>
   </n-empty>
   <n-data-table v-else-if="layout==='list'" :columns="cols" :data="view" size="small" :bordered="false"
     :single-line="true" :scroll-x="tableWidth" :row-key="r=>r.name"/>
@@ -3690,86 +4354,71 @@
     <n-button type="primary" :disabled="!routeChanged" :loading="savingRoute" @click="saveRouting">保存路由</n-button></n-space></template>
 </n-modal>
 
-<n-drawer :show="!!editing" width="min(560px, 100vw)" placement="right" :auto-focus="false"
-  @update:show="(v) => { if (!v && !saving) editing = null; }">
-  <n-drawer-content v-if="editing" :title="isNew ? provider ? '新建反代渠道' : '新建兼容渠道' : '编辑渠道 ' + form.name"
-    :closable="!saving" :native-scrollbar="false">
-    <div class="channel-editor">
-      <div class="channel-kind" :class="{'channel-kind-new':isNew}">
-        <label>上游接口
+<n-modal :show="!!editing" preset="card" :title="isNew ? provider ? '新建反代渠道' : '接入上游渠道' : '编辑渠道 · '+form.name"
+  class="admin-editor ae-wide" :closable="!saving" :mask-closable="false" :close-on-esc="!saving"
+  @update:show="v=>{if(!v && !saving)editing=null}">
+  <div class="channel-editor connect-form" v-if="editing">
+    <section class="connect-part">
+      <h3>上游账号</h3>
+      <div class="ae-grid">
+        <label v-if="isNew">渠道名称
+          <n-input v-model:value="form.name" :placeholder="suggested || '按地址自动生成'" :disabled="saving" :maxlength="32"
+            :input-props="{'aria-label':'渠道名',autocomplete:'off'}"/>
+        </label>
+        <label :class="{'ae-full':!isNew}">接口类型
           <n-select :value="form.type" :disabled="!!editing.shared_key || (!isNew && !!provider) || saving"
             :options="typeOptions.map(o=>({...o,disabled:o.disabled||(!isNew && !!providerFor(o.value))}))" @update:value="selectType"/>
         </label>
-        <label v-if="isNew">渠道名
-          <n-input v-model:value="form.name" :placeholder="suggested || '自动生成'" :disabled="saving" :maxlength="32"
-            :input-props="{'aria-label':'渠道名',autocomplete:'off'}"/>
+        <div v-if="provider" class="admin-plugin-state ae-full">
+          <b>{{provider.name}}</b>
+          <p>{{isNew?'默认下线，导入 Key 并测试后手动上线。':'上游地址和协议已锁定。'}}</p>
+          <p v-if="provider.package">{{provider.package}} 可读取此渠道的 Key 和消息。</p>
+        </div>
+        <label class="ae-full">上游 API 地址
+          <n-input v-model:value="form.base_url" :disabled="saving || (!!provider && (!isNew || !!(provider.package&&provider.base_url&&!provider.custom_url)))"
+            :input-props="{'aria-label':'上游地址',inputmode:'url',autocomplete:'off',autocapitalize:'off',spellcheck:false}"
+            placeholder="https://api.example.com/v1" @blur="normalizeBase"/>
         </label>
-      </div>
-      <div v-if="provider" class="admin-plugin-state">
-        <b>{{provider.name}}</b>
-        <p>{{isNew?'默认下线，导入 Key 并测试后手动上线。':'上游地址和协议已锁定。'}}</p>
-        <p v-if="provider.package">{{provider.package}} 可读取此渠道的 Key 和消息。</p>
-      </div>
-      <label>上游地址
-        <n-input v-model:value="form.base_url" :disabled="saving || (!!provider && (!isNew || !!(provider.package&&provider.base_url&&!provider.custom_url)))"
-          :input-props="{'aria-label':'上游地址',inputmode:'url',autocomplete:'off',autocapitalize:'off',spellcheck:false}"
-          placeholder="https://api.example.com/v1" @blur="normalizeBase"/>
-      </label>
-      <div>
-        <div class="channel-row">
-          <label for="channel-api-key">API Key</label>
-          <small v-if="!isNew">{{fromPool ? '使用号池 Key' : '仅用于获取模型'}}</small>
-          <small v-else-if="!provider">{{discoveryKey.trim() ? '创建时导入号池' : '可稍后导入'}}</small>
-        </div>
-        <div class="channel-discover">
-          <n-input type="password" v-model:value="discoveryKey" :disabled="saving"
-            :placeholder="fromPool ? '使用已有 Key' : isNew ? '输入上游 API Key' : '输入临时 Key'"
-            :input-props="{id:'channel-api-key','aria-label':'上游 API Key',autocomplete:'off',autocapitalize:'off',spellcheck:false}"
+        <label v-if="form.type==='openai'">对话协议
+          <n-select v-model:value="form.chat_path" filterable tag :disabled="saving" aria-label="对话协议"
+            :options="[{label:'Chat Completions',value:'/chat/completions'},{label:'Responses',value:'/responses'}]"/>
+        </label>
+        <label :class="{'ae-full':form.type!=='openai'}">上游 API Key
+          <n-input type="password" v-model:value="discoveryKey" :disabled="saving" show-password-on="click"
+            :placeholder="fromPool ? '使用号池已有 Key' : isNew ? '填入后自动拉取模型' : '输入临时 Key'"
+            :input-props="{id:'channel-api-key','aria-label':'上游 API Key',autocomplete:'new-password',autocapitalize:'off',spellcheck:false}"
             @keydown.enter.prevent="discover"/>
-          <n-button secondary type="primary" :loading="discovering" :disabled="saving || !form.base_url.trim() || (!!provider && !discoveryKey.trim())" @click="discover">
-            {{discovering ? '获取中' : '获取模型'}}
-          </n-button>
-        </div>
-        <div v-if="discoveryError" class="channel-model-error" role="alert">{{discoveryError}}</div>
+        </label>
+        <small class="ae-full">{{isNew?(provider?'创建后需确认导入 Key':'填写 Key 后会自动拉取模型，保存时一并导入号池。也可手动设置模型，稍后导入 Key。'):
+          '编辑渠道只改变默认映射。临时 Key 仅用于拉取模型，已单独设置的账号保留原映射。'}}</small>
       </div>
-      <section class="channel-models" aria-label="选择模型">
-        <div class="channel-row">
-          <span>模型 <small aria-live="polite">{{selected.size ? '已选 '+selected.size+' 个' : ''}}</small></span>
-          <button type="button" class="channel-action" @click="manual=!manual">{{manual?'返回选择':'手动输入'}}</button>
-        </div>
-        <n-input v-if="manual" :value="form.models" @update:value="enterModels" type="textarea" :autosize="{minRows:3,maxRows:8}"
-          placeholder="每行一个模型 ID，也可用逗号分隔" :input-props="{'aria-label':'手动输入模型'}"/>
-        <div v-else-if="available.length" class="channel-model-picker">
-          <div class="channel-row channel-model-tools">
-            <input v-model="modelSearch" type="search" aria-label="搜索模型" :placeholder="'搜索 '+available.length+' 个模型'" autocomplete="off"/>
-            <button type="button" class="channel-action" :disabled="!matches.length" @click="choose(matches,!allChecked)">
-              {{allChecked ? '取消全选' : '全选'}}{{modelSearch ? ' ('+matches.length+')' : ''}}
-            </button>
-          </div>
-          <div class="channel-model-list" :key="modelSearch">
-            <label v-for="model in matches.slice(0,limit)" :key="model" :class="{'is-selected':selected.has(model)}">
-              <input type="checkbox" :checked="selected.has(model)" @change="choose([model],$event.target.checked)"/>
-              <span>{{model}}</span>
-            </label>
-            <button v-if="matches.length>limit" type="button" class="channel-action" @click="limit+=80">显示更多</button>
-            <div v-if="!matches.length" class="channel-empty">没有匹配的模型</div>
-          </div>
-        </div>
-        <div v-else class="channel-empty" role="status">{{discovering ? '正在获取模型…' : '获取模型后在这里勾选'}}</div>
-      </section>
-      <div v-if="delta" class="admin-impact">{{ delta }}</div>
+    </section>
+    <section class="connect-part">
+      <h3>模型映射</h3>
+      <div>
+        <ModelBindings :value="pairs" @update:value="updatePairs" :groups="groups" :group-ids="isNew&&!provider?account.group_ids:[]"
+          :available="available" :error="discoveryError" :loading="discovering" :can-fetch="canFetch" :disabled="saving" @fetch="discover"/>
+        <div v-if="delta" class="admin-impact">{{ delta }}</div>
+      </div>
+    </section>
+    <section v-if="isNew && discoveryKey.trim() && !provider" class="connect-part">
+      <h3>分组与调度</h3>
+      <div class="ae-grid">
+        <label>账号名称<n-input v-model:value="account.name" placeholder="选填，默认使用账号标识"/></label>
+        <label>允许的用户分组<n-select v-model:value="account.group_ids" multiple filterable clearable :options="groupOpts" placeholder="不限普通分组" aria-label="允许的用户分组"/></label>
+        <small class="ae-full">专属分组需明确绑定。<a href="#/admin?tab=groups" class="console-text-link" target="_blank" rel="noopener">管理分组 ↗</a>　<button type="button" class="channel-action" :disabled="saving" @click="refreshGroups">刷新分组</button></small>
+        <label>账号共享并发上限<n-input-number v-model:value="account.concurrency" :min="0" :max="10000" :precision="0"/></label>
+        <label>每分钟请求上限（RPM）<n-input-number v-model:value="account.base_rpm" :min="0" :max="100000" :precision="0"/></label>
+        <small class="ae-full">此账号下的所有模型共用上限。0 表示不额外限制。</small>
+        <label>账号优先级（越小越优先）<n-input-number v-model:value="account.priority" :min="0" :max="100000" :precision="0"/></label>
+        <n-checkbox v-model:checked="account.paused">接入后暂停调度</n-checkbox>
+      </div>
+    </section>
       <details class="channel-advanced">
         <summary>高级设置</summary>
         <div class="channel-options">
-          <label v-if="form.type === 'openai'">对话路径
-            <n-input v-model:value="form.chat_path" placeholder="/chat/completions"/>
-          </label>
           <label v-if="form.type === 'video'">视频规格（宽x高@秒数）
             <n-input v-model:value="form.video_specs" placeholder="1280x720@5, 1920x1080@10"/>
-          </label>
-          <label>模型映射 <small>对外名 = 上游名</small>
-            <n-input v-model:value="form.model_map" type="textarea" :autosize="{minRows:2,maxRows:8}"
-              placeholder="gpt-4.1-mini=gpt-4.1-mini-2025-04-14"/>
           </label>
           <label v-if="!provider">额外请求头
             <n-input v-model:value="form.headers" type="textarea" :autosize="{minRows:1,maxRows:6}" placeholder="X-Title=bit-api"/>
@@ -3793,21 +4442,25 @@
     </div>
     <template #footer><n-space justify="end">
       <n-button :disabled="saving" @click="editing = null">取消</n-button>
-      <n-button type="primary" :loading="saving" :disabled="discovering || !form.base_url.trim() || !selected.size || (isNew && !form.name.trim() && !suggested)" @click="save">
-        {{ !isNew ? '保存' : provider || discoveryKey.trim() ? '创建并导入 Key' : '创建渠道' }}
+      <n-button type="primary" :loading="saving" :disabled="discovering || !!routeProblem(pairs) || !form.base_url.trim() || !selected.size || (isNew && !form.name.trim() && !suggested)" @click="save">
+        {{ !isNew ? '保存' : provider || discoveryKey.trim() ? '保存接入' : '创建渠道' }}
       </n-button>
     </n-space></template>
-  </n-drawer-content>
-</n-drawer>
-
-<n-modal :show="!!keyDlg" preset="card" :title="'导入 key → ' + keyDlg" style="width:min(520px, calc(100vw - 32px))"
-  @update:show="(v) => { if (!v && !importing) closeKeys(); }">
+</n-modal>
+<AccountSetup v-if="setupIds.length" :ids="setupIds" @close="setupIds=[]" @saved="reload()"/>
+<n-modal :show="!!keyDlg" preset="card" :title="'导入 Key · ' + keyDlg" class="admin-editor ae-wide"
+  :mask-closable="false" :closable="!importing" @update:show="v=>{if(!v && !importing)closeKeys()}">
   <template v-if="singleKey">
     <p>确认将刚才填写的上游 Key 导入此渠道的号池。取消后仍保留已创建的渠道。</p>
     <n-input v-model:value="keyText" type="password" :input-props="{'aria-label':'待导入的 Key', autocomplete:'off'}"/>
   </template>
   <n-input v-else v-model:value="keyText" type="textarea" :autosize="{minRows:5,maxRows:14}"
     placeholder="一行一把,也可逗号分隔;重复的会跳过" :style="MONO"/>
+  <div class="channel-editor connect-form" v-if="fastKeys">
+    <label>允许的用户分组<n-select v-model:value="keyGroups" multiple clearable filterable :options="groupOpts" placeholder="不限普通分组"/></label>
+    <p v-if="manyKeys">导入后逐个拉取新 Key 的模型，确认每把 Key 的映射与分组。重复项保持原配置。</p>
+    <KeyModels v-else :channel="keyChannel" :secret="keyText" :groups="groups" :group-ids="keyGroups" :disabled="importing" v-model:value="keyPairs"/>
+  </div>
   <template #footer><n-space justify="end">
     <n-button :disabled="importing" @click="closeKeys">取消</n-button>
     <n-button type="primary" :loading="importing" @click="doImport">导入</n-button>
@@ -6188,7 +6841,7 @@
   window.BitPortalAdmin = { recordDate, payAmount, Trade, Admin: Admin, Settings: Settings, Groups: Groups,
     Pricing: Pricing, Users: Users, Invites: Invites, Codes: Codes,
     Announcements: Announcements, Stats: Stats, Logs: Logs, Channels: Channels,
-    AdminIntro: AdminIntro };
+    AdminIntro, ModelBindings, AccountSetup, KeyModels, importedIds, toRoutes, routeProblem };
 })();
 
 

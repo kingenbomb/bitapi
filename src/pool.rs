@@ -13,6 +13,69 @@ fn native_parent(row: &Value, secret: &Value) -> bool {
 }
 mod transfer;
 
+pub(crate) fn permits(group: &Value, ids: &Value) -> bool {
+    ids.as_array().is_some_and(|list| {
+        list.contains(&group["id"]) || (list.is_empty() && group["key_access"] != "exclusive")
+    })
+}
+
+fn account_models(ch: &Value, meta: &Value) -> Value {
+    if ch["type"] == "gpt" {
+        json!(native::visible(meta))
+    } else if let Some(routes) = meta["model_routes"].as_object() {
+        json!(routes.keys().collect::<Vec<_>>())
+    } else {
+        ch.get("default_models").unwrap_or(&ch["models"]).clone()
+    }
+}
+
+// A single pass over configured account scopes serves all key choices and
+// catalog groups. Load and transient cooldowns do not change membership.
+#[derive(Default)]
+pub(crate) struct ModelAccess(BTreeMap<String, Vec<(Value, std::collections::BTreeSet<String>)>>);
+
+impl ModelAccess {
+    pub(crate) fn load(c: &Connection, channels: &[Value]) -> Result<Self> {
+        let mut access = Self::default();
+        let accounts = rows(c, "SELECT DISTINCT channel,group_ids,json_extract(meta,'$.model_routes') routes,
+            CASE WHEN channel='gpt' THEN meta END native_meta,
+            CASE WHEN status='unchecked' OR coalesce(json_extract(meta,'$.admin_paused'),0)<>0 THEN 1 ELSE 0 END pending
+            FROM accounts", [])?;
+        for row in accounts {
+            let name = text(&row["channel"]);
+            let Some(ch) = channels.iter().find(|ch| ch["name"] == name) else {
+                continue;
+            };
+            let scopes = access.0.entry(name.into()).or_default();
+            if row["pending"] == 1 {
+                continue;
+            }
+            let meta = if ch["type"] == "gpt" {
+                decode(&row["native_meta"], json!({}))
+            } else {
+                json!({"model_routes":decode(&row["routes"],Value::Null)})
+            };
+            let ids = decode(&row["group_ids"], Value::Null);
+            let names = keys::list_values(&account_models(ch, &meta))?;
+            if let Some((_, models)) = scopes.iter_mut().find(|(groups, _)| groups == &ids) {
+                models.extend(names);
+            } else {
+                scopes.push((ids, names.into_iter().collect()));
+            }
+        }
+        Ok(access)
+    }
+
+    pub(crate) fn allows(&self, group: &Value, channel: &str, model: &str) -> bool {
+        match self.0.get(channel) {
+            None => group["key_access"] != "exclusive",
+            Some(entries) => entries
+                .iter()
+                .any(|(ids, models)| permits(group, ids) && models.contains(model)),
+        }
+    }
+}
+
 const USAGE:&str="coalesce(sum(requests),0) requests,coalesce(sum(pool_tokens),0) tokens,
     coalesce(sum(costed),0) costed,coalesce(sum(account_cost),0) cost,coalesce(sum(actual_cost),0) user_cost,coalesce(sum(cost),0) standard_cost";
 const TYPE:&str="coalesce(nullif(account_type,''),CASE WHEN channel='gpt' OR json_extract(secret,'$.refresh_token') IS NOT NULL THEN 'oauth'
@@ -89,6 +152,8 @@ fn options(c: &Connection) -> Result<Value> {
         channels.insert(
             name.to_owned(),
             json!({"name":name,"loaded":ch["disabled"]==false,"models":ch["models"],
+            "default_models":ch.get("default_models").unwrap_or(&ch["models"]),"model_map":ch["model_map"],
+            "discoverable":ch["private"]!=true && int(&ch["shared_key"])==0 && matches!(text(&ch["type"]),"openai"|"image"|"video"|"speech"),
             "capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"can_proxy":int(&ch["shared_key"])==0,"pool_kinds":[if ch["stateless_keys"]==false{"account"}else{"key"}]}),
         );
     }
@@ -112,7 +177,7 @@ fn options(c: &Connection) -> Result<Value> {
         }
     }
     Ok(
-        json!({"channels":channels.into_values().collect::<Vec<_>>(),"groups":rows(c,"SELECT id,name FROM groups ORDER BY id",[])?,
+        json!({"channels":channels.into_values().collect::<Vec<_>>(),"groups":rows(c,"SELECT id,name,key_access,status FROM groups ORDER BY id",[])?,
         "proxies":rows(c,"SELECT id,name,enabled FROM pool_proxies ORDER BY id",[])?}),
     )
 }
@@ -347,7 +412,14 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
         item["can_proxy"] =
             json!(ch.is_some_and(|r| int(&r["shared_key"]) == 0) && row["kind"] == "apikey");
         item["capabilities"] = ch.map(|v| json!([v["kind"]])).unwrap_or(json!([]));
-        item["models"] = ch.map(|v| v["models"].clone()).unwrap_or(json!([]));
+        item["models"] = ch.map(|v| account_models(v, &meta)).unwrap_or(json!([]));
+        item["model_routes"] = meta["model_routes"].clone();
+        item["can_map_models"] = json!(ch.is_some_and(|v| int(&v["shared_key"]) == 0
+            && meta["shared_by"].is_null()
+            && (v["type"] == "gpt" && !meta["parent_account_id"].is_i64()
+                || v["private"] != true
+                    && matches!(text(&v["type"]), "openai" | "image" | "speech" | "video")
+                    && sec["api_key"].is_string())));
         let gpt = row["channel"] == "gpt" && native_parent(&row, &sec);
         if gpt || meta["parent_account_id"].is_i64() {
             item["can_usage"] = json!(true);
@@ -376,7 +448,6 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
             .find(|v| !text(v).trim().is_empty())
             .cloned()
             .unwrap_or_default();
-            item["models"] = json!(native::visible(&meta));
             item["auth_mode"] = sec.get("auth_mode").cloned().unwrap_or(json!("oauth"));
             for k in [
                 "gpt_profile",
@@ -423,7 +494,7 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
     Ok(json!({"accounts":accounts,"total":total,"limit":limit,"offset":offset,"generated_at":at}))
 }
 
-fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
+pub(crate) fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
     let mut row = if let Some(id) = existing {
         let row = one(c, "SELECT * FROM accounts WHERE id=?", [id])?;
         if row.is_null() {
@@ -432,7 +503,22 @@ fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
         row
     } else {
         let ch = required(b, "channel")?;
-        let identity = required(b, "identity")?;
+        let key = required(&b["credentials"], "api_key")?;
+        let generated;
+        let identity = if b["identity"] == "" {
+            generated = channels::import_identity(c, ch, key, true)?;
+            if scalar(
+                c,
+                "SELECT count(*) FROM accounts WHERE channel=? AND identity=?",
+                params![ch, generated],
+            )? > 0
+            {
+                return Err(Error::conflict("该 Key 已在号池中，请编辑已有账号"));
+            }
+            generated.as_str()
+        } else {
+            required(b, "identity")?
+        };
         if identity.len() > 300
             || !channels::load(c)?
                 .iter()
@@ -445,8 +531,7 @@ fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
         {
             return Err(Error::bad("无效的渠道或标识"));
         }
-        let key = required(&b["credentials"], "api_key")?;
-        if identity.contains(key) {
+        if identity.contains(key) || text(&b["name"]).contains(key) {
             return Err(Error::bad("账号标识不可包含凭据"));
         }
         c.execute("INSERT INTO accounts(channel,identity,secret,meta,account_type,status,created_at,updated_at) VALUES(?,?,'{}','{}','apikey','unchecked',?,?)",params![ch,identity,now(),now()])?;
@@ -457,6 +542,11 @@ fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
         )?
     };
     let aid = int(&row["id"]);
+    if let Some(before) = b.get("expected_group_ids")
+        && before != &decode(&row["group_ids"], json!([]))
+    {
+        return Err(Error::conflict("账号的分组已变化，请重新读取后再保存"));
+    }
     let mut sec = decode(&row["secret"], json!({}));
     let mut meta = decode(&row["meta"], json!({}));
     let native = row["channel"] == "gpt"
@@ -488,6 +578,42 @@ fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i64> {
     }
     if let Some(note) = b["note"].as_str() {
         meta["note"] = json!(note);
+    }
+    if let Some(routes) = b.get("model_routes") {
+        if native
+            || !sec["api_key"].is_string()
+            || scalar(
+                c,
+                "SELECT count(*) FROM channels WHERE name=? AND shared_key=0 AND type IN ('openai','image','speech','video')",
+                [text(&row["channel"])],
+            )? == 0
+        {
+            return Err(Error::bad("仅兼容渠道的独立 Key 支持模型映射"));
+        }
+        if routes.is_null() {
+            meta.as_object_mut().unwrap().remove("model_routes");
+        } else {
+            let map = routes
+                .as_object()
+                .ok_or_else(|| Error::bad("请检查模型映射"))?;
+            let mut names = std::collections::HashSet::new();
+            if map.is_empty()
+                || map.len() > 1000
+                || map.iter().any(|(k, v)| {
+                    !channels::valid_model(k)
+                        || !channels::valid_model(text(v))
+                        || !names.insert(k.to_lowercase())
+                })
+                || rows(c, "SELECT name FROM channels", [])?
+                    .iter()
+                    .any(|r| map.contains_key(text(&r["name"])))
+            {
+                return Err(Error::bad(
+                    "请设置 1 至 1000 项有效映射，对外模型不能重复或与渠道同名",
+                ));
+            }
+            meta["model_routes"] = routes.clone();
+        }
     }
     if native && b["gpt_settings"].is_object() {
         meta["gpt_settings"] = native::policy(&b["gpt_settings"])?;
@@ -650,9 +776,7 @@ pub(crate) fn test_channel(c: &Connection, aid: i64, selection: &Value) -> Resul
         return Err(Error::bad("渠道插件未启用"));
     }
     let meta = decode(&acct["meta"], json!({}));
-    if ch["type"] == "gpt" {
-        ch["models"] = json!(native::visible(&meta));
-    }
+    ch["models"] = account_models(&ch, &meta);
     ch["models"] = test_models(&ch, &ch["models"], &meta);
     Ok(ch)
 }

@@ -188,7 +188,7 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
                 if val.is_string()
                     && scalar(
                         c,
-                        "SELECT count(*) FROM groups WHERE status='active' AND name=?",
+                        "SELECT count(*) FROM groups WHERE status='active' AND name=? AND key_access<>'exclusive'",
                         [text(val)],
                     )? == 1 => {}
             "signup_rpm" | "signup_concurrency" if val.is_u64() && val.is_i64() => {}

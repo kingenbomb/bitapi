@@ -197,6 +197,14 @@ impl Identity {
         if group["status"] != "active" {
             return Err(Error::forbidden("用户分组已停用"));
         }
+        let group = if let Some(gid) = key["route_group_id"].as_i64() {
+            if !team.is_null() {
+                return Err(Error::forbidden("团队密钥不可切换分组"));
+            }
+            keys::selected_group(c, holder, gid)?
+        } else {
+            group
+        };
         for field in ["allowed_models", "allowed_ips"] {
             let v = &key[field];
             let list = if v.is_null() || v == "" {

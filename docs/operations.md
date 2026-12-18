@@ -43,6 +43,8 @@
 
 对应端点：`GET /api/admin/stats?days=14`、`GET /api/admin/usage`、`GET /api/admin/usage/export.csv`、`GET /api/admin/users?q=`。
 
+`GET /api/admin/stats` 返回全站最近调用，`GET /api/overview` 仅返回当前用户的最近调用。`latest_call` 保留原时间戳，`latest_call_detail` 提供用户编号、模型、调用时间、计量费用、请求号和结束原因。同秒有多条时取日志编号最大的一条，查不到明细时返回 `null`。从管理仪表盘点「最近调用」会按用户及已有请求号打开调用记录。
+
 ### 批量导入价格
 
 `POST /api/admin/pricing/import` 按原顺序合并价格。校验失败、分组不存在或仅大小写不同的冲突行会列在 `skipped` 中。同名同组的后续行仅覆盖指定字段。有效行和价格变更历史在同一事务中提交，成功后刷新价格缓存。写入异常时整批回滚，可核对历史后重新导入。

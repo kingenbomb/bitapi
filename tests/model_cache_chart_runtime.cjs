@@ -38,8 +38,28 @@ assert.equal(view.metricText({ ...day, cache_tokens: null }, view.metricDefs[4])
 assert.equal(view.metricText({ ...day, total_input_tokens: 100 }, view.metricDefs[4]), "未提供");
 assert.equal(view.money(null), "未提供");
 assert.equal(view.money(0), "$0.0000");
+assert.equal(view.layout.value, "tracks");
+const [inputs, outputs, writes, reads, hits] = view.tracks.value;
+assert.equal(inputs.series[0].paths.length, 2);
+assert.equal(outputs.series[0].points[0].y, inputs.series[0].points[0].y,
+  "each token track scales to its own peak");
+assert.equal(writes.series[0].points[0].y, 54);
+assert.equal(writes.series[0].points[2], null);
+assert.equal(reads.peak, 119300);
+assert.equal(hits.series[0].points[0].y, 54 - 46 * (119300 / 202580 * 100) / 100);
+assert.equal(view.dayIndex.value, 2);
+const pointer = x => ({pointerType:"mouse", clientX:x, currentTarget:{getBoundingClientRect:()=>({left:0,width:100})}});
+view.inspectDay(pointer(50), true);
+view.inspectDay(pointer(100));
+assert.equal(view.dayIndex.value, 1, "a pinned day stays selected even if no data was recorded");
+view.moveDay(-1);
+assert.equal(view.dayIndex.value, 0);
+view.resetCursor();
+assert.equal(view.pinned.value, false);
+assert.equal(view.dayIndex.value, 2);
 view.toggleMetric("cache_read_tokens");
 assert.equal(view.plot.value.lines.length, 4);
+assert.equal(view.tracks.value[3].hidden, true);
 view.toggleMetric("cache_read_tokens");
 view.trend.value = { ...view.trend.value, model_series: [
   { model: "model-a", series: [day, gap, partial], summary: { requests: 2 } },
@@ -47,6 +67,8 @@ view.trend.value = { ...view.trend.value, model_series: [
 plot = view.plot.value;
 assert.equal(plot.lines.length, 10);
 assert.notEqual(plot.lines[0].dash, plot.lines[5].dash);
+const lines = view.tracks.value[0].series;
+assert.notEqual(lines[0].dash, lines[1].dash);
 view.trendRoot.value = {};
 for (const mount of mounted) if (mount !== view.load) mount();
 resize([{ contentRect: { width: 420 } }]);
@@ -55,6 +77,10 @@ assert.equal(plot.width, 420);
 assert.equal(plot.right, 356);
 assert(plot.items.every(point => point.x >= plot.left && point.x <= plot.right));
 assert.equal(view.metricText(day, view.metricDefs[4]), "58.9%", "resizing must not change the data");
+view.trend.value = { series:[day], summary:{ requests:1 } };
+assert.equal(view.cursorX.value, 50);
+assert.equal(view.plot.value.items[0].x, 210);
+assert.equal(view.tracks.value[2].series[0].marks.length, 1);
 // Compile the actual Vue template to catch invalid directives and nesting.
 const compiler = vm.createContext({ console });
 vm.runInContext(fs.readFileSync(path.join(root, "static/vue.global.prod.js"), "utf8"), compiler);

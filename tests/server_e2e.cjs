@@ -261,6 +261,13 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   assert.equal((await send(credential, 'once', 200)).choices[0].message.content, 'ok');
   await send(credential, 'once', 409);
   assert.equal(await balance(), 24);
+  const stats = await api('/api/admin/stats?days=14', null, admin);
+  const latest = stats.latest_call_detail;
+  assert.equal(typeof stats.latest_call, 'number');
+  assert.equal(latest.created_at, stats.latest_call);
+  assert.deepEqual([latest.user_id, latest.model, latest.actual_cost, latest.request_id], [id, 'local', 1, 'once']);
+  assert.equal((await api('/api/overview', null, admin)).latest_call_detail, null);
+  assert.deepEqual((await api('/api/overview', null, buyer)).latest_call_detail, latest);
   await api(user + '/balance', {amount: -25, notes: 'too much'}, admin, 400);
   assert.equal((await api(user + '/balance', {amount: -24, notes: 'fixture'}, admin)).balance, 0);
   const empty = (await send(credential, 'empty', 402)).detail;

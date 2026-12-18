@@ -1,6 +1,5 @@
 //! Administrative account transfer. Preview exercises the identical writes inside a rolled-back transaction.
 use super::*;
-use sha2::{Digest, Sha256};
 use url::Url;
 
 fn nested(
@@ -71,7 +70,7 @@ fn import_one(
     input: &Value,
     mut v: Value,
     proxies: &BTreeMap<String, Value>,
-) -> Result<&'static str> {
+) -> Result<(&'static str, Option<i64>)> {
     if v.is_string() {
         v = json!({"api_key":v})
     }
@@ -104,8 +103,10 @@ fn import_one(
         .into_iter()
         .map(text)
         .find(|x| !x.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("key-{}", &hex::encode(Sha256::digest(key.as_bytes()))[..24]));
+        .map_or_else(
+            || channels::import_identity(c, &ch, &key, true),
+            |id| Ok(id.to_owned()),
+        )?;
     let previous = one(
         c,
         "SELECT id,account_type,secret,meta FROM accounts WHERE channel=? AND identity=?",
@@ -114,7 +115,7 @@ fn import_one(
     let id = previous["id"].as_i64();
     if id.is_some() {
         if input["update_existing"] != true {
-            return Ok("skipped");
+            return Ok(("skipped", None));
         }
         if !decode(&previous["secret"], json!({}))["api_key"].is_string()
             || !matches!(text(&previous["account_type"]), "" | "apikey")
@@ -139,8 +140,11 @@ fn import_one(
                 .ok_or_else(|| Error::bad("文件中缺少关联的代理"))?
         )?);
     }
-    save(c, &v, id)?;
-    Ok(if id.is_some() { "updated" } else { "imported" })
+    if id.is_none() && input["setup_models"] == true {
+        v["status"] = json!("unchecked");
+    }
+    let aid = save(c, &v, id)?;
+    Ok((if id.is_some() { "updated" } else { "imported" }, Some(aid)))
 }
 pub(super) fn import(c: &Connection, input: &Value, preview: bool) -> Result<Value> {
     let mut entries = vec![];
@@ -176,25 +180,30 @@ pub(super) fn import(c: &Connection, input: &Value, preview: bool) -> Result<Val
     }
     let mut result = json!({"total":entries.len(),"imported":0,"updated":0,"skipped":0,"failed":0,"preview":preview});
     let mut items = Vec::with_capacity(entries.len());
+    let mut account_ids = Vec::new();
     let tx = c.write_transaction()?;
     for (i, item) in entries.into_iter().enumerate() {
         tx.execute_batch("SAVEPOINT transfer_item")?;
-        let (action, message) = match import_one(&tx, input, item, &proxies) {
-            Ok(k) => (k, String::new()),
+        let (action, aid, message) = match import_one(&tx, input, item, &proxies) {
+            Ok((k, id)) => (k, id, String::new()),
             Err(e) if e.0.is_client_error() => {
                 tx.execute_batch("ROLLBACK TO transfer_item")?;
-                ("failed", e.1)
+                ("failed", None, e.1)
             }
             Err(e) => return Err(e),
         };
         tx.execute_batch("RELEASE transfer_item")?;
         result[action] = json!(int(&result[action]) + 1);
         items.push(json!({"index":i+1,"action":action,"message":message}));
+        if let Some(id) = aid {
+            account_ids.push(id);
+        }
     }
     if preview {
         tx.rollback()?
     } else {
-        tx.commit()?
+        tx.commit()?;
+        result["account_ids"] = json!(account_ids);
     }
     result["items"] = json!(items);
     Ok(result)
@@ -230,6 +239,9 @@ pub(super) fn export(c: &Connection, cx: &Call) -> Result<Value> {
             }
         }
         entry["group_ids"] = decode(&member["group_ids"], json!([]));
+        if meta["model_routes"].is_object() {
+            entry["model_routes"] = meta["model_routes"].clone();
+        }
         if let Some(pid) = member["proxy_id"].as_i64() {
             let key = format!("pool:{pid}");
             entry["proxy_key"] = json!(key);

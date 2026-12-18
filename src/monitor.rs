@@ -339,11 +339,16 @@ pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
     let cfg = config(c)?;
     let labels = targets(c)?;
     let g = group(c, u)?;
+    let access = pool::ModelAccess::load(c, &channels::load(c)?)?;
     let data = market(app, c, &cfg)?;
     let mut summary = json!({"ok":0,"slow":0,"fail":0,"pending":0});
     let mut items = vec![];
-    for (name, channels) in labels {
-        if data[&name].is_null() || !keys::matches_name(&g["supported_models"], &name) {
+    for (name, mut channels) in labels {
+        channels.retain(|ch| access.allows(&g, ch, &name));
+        if channels.is_empty()
+            || data[&name].is_null()
+            || !keys::matches_name(&g["supported_models"], &name)
+        {
             continue;
         }
         let mut r = data[&name].clone();

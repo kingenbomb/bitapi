@@ -148,7 +148,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["keys", tail @ ..]) => keys::handle(c, cx, u, tail),
         (_, ["admin", "channels", tail @ ..]) => channels::handle(c, cx, tail),
         (_, ["admin", "pricing", tail @ ..]) => pricing::handle(c, cx, uid, tail),
-        (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail),
+        (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail, &app.cfg.group),
         (_, ["admin", "users", tail @ ..]) => admin::users(c, cx, tail, uid),
         (_, ["admin", "proxy-pool", tail @ ..]) => proxies::handle(c, cx, tail),
 
@@ -161,11 +161,20 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("GET", ["model-status"]) => monitor::user(app, c, u),
         (_, ["admin", "model-status", tail @ ..]) => monitor::handle(app, c, cx, uid, tail),
         ("GET", ["admin", "models"]) => catalog::inventory(c, cx.n("group_id", 0)),
+        ("POST", ["admin", "models", "options"]) => pricing::targets(c, &cx.body),
         ("PUT", ["admin", "models"]) => catalog::publish(c, &cx.body, uid),
         ("GET", ["models"]) => {
-            let team = if cx.q.contains_key("team_key_id") {
-                let kid = cx.n("team_key_id", 0);
-                teams::context(c, kid, uid)?;
+            let team = if cx.q.contains_key("team_key_id") || cx.q.contains_key("api_key_id") {
+                if u.is_null() {
+                    return Err(Error::unauthorized());
+                }
+                let kid = if cx.q.contains_key("team_key_id") {
+                    let kid = cx.n("team_key_id", 0);
+                    teams::context(c, kid, uid)?;
+                    kid
+                } else {
+                    cx.n("api_key_id", 0)
+                };
                 let mut call = cx.clone();
                 call.session_uid = Some(uid);
                 call.body = json!({"api_key_id":kid});

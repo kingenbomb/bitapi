@@ -35,17 +35,27 @@ pub fn matches_name(list: &Value, model: &str) -> bool {
     })
 }
 pub fn available(c: &Connection, g: &Value) -> Result<BTreeSet<String>> {
+    let channels = channels::load(c)?;
+    let access = crate::pool::ModelAccess::load(c, &channels)?;
+    available_in(&channels, &access, g)
+}
+fn available_in(
+    channels: &[Value],
+    access: &crate::pool::ModelAccess,
+    g: &Value,
+) -> Result<BTreeSet<String>> {
     let mut set = BTreeSet::new();
     if g["status"] != "active" {
         return Ok(set);
     }
-    for ch in channels::load(c)? {
+    for ch in channels {
         if ch["disabled"] == true {
             continue;
         }
         for name in list_values(&ch["models"])? {
             if !channels::has(&ch["paused_models"], &name)
                 && matches_name(&g["supported_models"], &name)
+                && access.allows(g, text(&ch["name"]), &name)
             {
                 set.insert(name);
             }
@@ -57,6 +67,39 @@ pub fn network(s: &str) -> Result<IpNet> {
     s.parse()
         .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
         .map_err(|_| Error::bad("无效的 IP 或 CIDR"))
+}
+fn selectable(g: &Value, uid: i64) -> bool {
+    g["status"] == "active"
+        && g["listed"] != 1
+        && (g["key_access"] == "public"
+            || g["key_access"] == "exclusive"
+                && decode(&g["key_user_ids"], Value::Null)
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!(uid))))
+}
+
+pub(crate) fn selected_group(c: &Connection, uid: i64, gid: i64) -> Result<Value> {
+    let mut g = one(c, "SELECT * FROM groups WHERE id=?", [gid])?;
+    if !selectable(&g, uid) {
+        return Err(Error::forbidden(
+            "密钥所属分组已停用或未授权，请重新选择分组",
+        ));
+    }
+    g.as_object_mut().unwrap().remove("key_user_ids");
+    g["supported_models"] = decode(&g["supported_models"], json!([]));
+    Ok(g)
+}
+
+fn binding(c: &Connection, uid: i64, v: &Value, team: bool) -> Result<Option<i64>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    if team {
+        return Err(Error::bad("团队密钥跟随团队计费分组"));
+    }
+    let gid = v.as_i64().ok_or_else(|| Error::bad("请选择有效的分组"))?;
+    selected_group(c, uid, gid)?;
+    Ok(Some(gid))
 }
 fn fields(b: &Value, rec: &Value) -> Result<Value> {
     let val = |k: &str| {
@@ -89,6 +132,18 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     let mut g = group(c, u)?;
     let team = cx.n("team_id", 0);
     let mut scopes = json!({});
+    let channels = channels::load(c)?;
+    let access = crate::pool::ModelAccess::load(c, &channels)?;
+    let prices = crate::pricing::list(c)?;
+    let models = |group: &Value| -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for name in available_in(&channels, &access, group)? {
+            if !crate::pricing::rate(c, &prices, &name, int(&group["id"]))?.is_null() {
+                names.push(name)
+            }
+        }
+        Ok(names)
+    };
     if portal::site(c)?["features"]["teams"] == true {
         for payer in rows(c,"SELECT m.team_id,u.group_id,u.plan_group_id,u.plan_expires_at
            FROM team_members m JOIN teams t ON t.id=m.team_id JOIN users u ON u.id=CASE WHEN EXISTS(
@@ -96,12 +151,24 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
            WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1) THEN m.user_id ELSE t.owner_id END
            WHERE m.user_id=?2 AND m.ended IS NULL AND t.dissolved IS NULL AND u.status='active' AND (?3=0 OR t.id=?3)",params![now(),uid,team])?{
             let grp=group(c,&payer)?;
-            scopes[payer["team_id"].to_string()]=json!({"name":grp["name"],"models":available(c,&grp)?});
+            scopes[payer["team_id"].to_string()]=json!({"name":grp["name"],"models":models(&grp)?});
             if team==int(&payer["team_id"]){g=grp;}
         }
     }
     if cx.q.contains_key("team_id") && scopes.get(team.to_string()).is_none() {
         return Err(Error::forbidden("团队不可用"));
+    }
+    let mut choices = Vec::new();
+    if team == 0 {
+        for group in crate::catalog::groups(c)?
+            .iter()
+            .filter(|v| selectable(v, uid))
+        {
+            let mut item = crate::catalog::info(group);
+            item["key_access"] = group["key_access"].clone();
+            item["models"] = json!(models(group)?);
+            choices.push(item);
+        }
     }
     let keys=rows(c,"SELECT k.*,t.name team,CASE WHEN m.ended IS NULL THEN t.id END team_id,b.subscription_id
        FROM api_keys k LEFT JOIN subscription_keys b ON b.key_id=k.id AND b.user_id=k.user_id
@@ -141,7 +208,15 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         k["expired"] = json!(int(&k["expires_at"]) > 0 && int(&k["expires_at"]) <= now());
         k["quota_exhausted"] =
             json!(num(&k["quota"]) > 0. && num(&k["used_quota"]) >= num(&k["quota"]));
-        if k["status"] == "active" && k["expired"] == false && k["quota_exhausted"] == false {
+        k["group_revoked"] = json!(
+            !k["route_group_id"].is_null()
+                && !choices.iter().any(|v| v["id"] == k["route_group_id"])
+        );
+        if k["status"] == "active"
+            && k["expired"] == false
+            && k["quota_exhausted"] == false
+            && k["group_revoked"] == false
+        {
             active += 1;
         }
         for field in ["allowed_ips", "allowed_models"] {
@@ -151,13 +226,14 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     }
     Ok(
         json!({"stats":{"total":out.len(),"active":active,"cost_today":cost_today,"cost_all":total},"keys":out,
-      "available_models":available(c,&g)?,"group":g["name"],"group_models":g["supported_models"],"owner":u["email"],
-      "project":portal::project(uid),"team_scopes":scopes}),
+      "available_models":models(&g)?,"group":g["name"],"group_models":g["supported_models"],"owner":u["email"],
+      "project":portal::project(uid),"team_scopes":scopes,"route_groups":choices}),
     )
 }
 pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Result<Value> {
     let count = b["count"].as_i64().unwrap_or(1);
     let v = fields(b, &Value::Null)?;
+    let group = binding(c, uid, &b["route_group_id"], member.is_some())?;
     let expires = int(&v["expires_at"]);
     if !(1..=50).contains(&count) || expires != 0 && expires < now() {
         return Err(Error::bad("数量或有效期不正确"));
@@ -170,8 +246,8 @@ pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Resul
         }
         let prefix = if member.is_some() { "sk-team-" } else { "sk-" };
         let key = format!("{prefix}{}", auth::random_hex::<32>());
-        c.execute("INSERT INTO api_keys(user_id,key,name,quota,expires_at,allowed_models,allowed_ips,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            params![uid,key,name,num(&v["quota"]),expires,v["allowed_models"].to_string(),v["allowed_ips"].to_string(),now()])?;
+        c.execute("INSERT INTO api_keys(user_id,key,name,quota,expires_at,allowed_models,allowed_ips,created_at,route_group_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![uid,key,name,num(&v["quota"]),expires,v["allowed_models"].to_string(),v["allowed_ips"].to_string(),now(),group])?;
         let id = c.last_insert_rowid();
         if let Some(mid) = member {
             c.execute(
@@ -246,8 +322,12 @@ pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Res
                 if !matches!(text(status), "active" | "disabled") {
                     return Err(Error::bad("密钥状态无效"));
                 }
-                tx.execute("UPDATE api_keys SET name=?,status=?,expires_at=?,quota=?,allowed_models=?,allowed_ips=? WHERE id=? AND user_id=?",
-                    params![text(&v["name"]),text(status),int(&v["expires_at"]),num(&v["quota"]),v["allowed_models"].to_string(),v["allowed_ips"].to_string(),id,uid])?;
+                let group = match cx.body.get("route_group_id") {
+                    Some(gid) => binding(tx, uid, gid, text(&rec["key"]).starts_with("sk-team-"))?,
+                    None => rec["route_group_id"].as_i64(),
+                };
+                tx.execute("UPDATE api_keys SET name=?,status=?,expires_at=?,quota=?,allowed_models=?,allowed_ips=?,route_group_id=? WHERE id=? AND user_id=?",
+                    params![text(&v["name"]),text(status),int(&v["expires_at"]),num(&v["quota"]),v["allowed_models"].to_string(),v["allowed_ips"].to_string(),group,id,uid])?;
                 event(tx, uid, "修改密钥", &id.to_string())?;
             }
             _ => return Err(Error::missing()),

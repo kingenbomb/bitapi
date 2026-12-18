@@ -151,7 +151,7 @@ fn routes(
         let accounts = if let Some(list) = injected {
             list
         } else {
-            rows(c,"SELECT id,identity,priority,group_ids,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
+            rows(c,"SELECT id,identity,priority,group_ids,json_extract(meta,'$.model_routes') model_routes,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
             coalesce(nullif(json_extract(secret,'$.api_key'),''),case when ?6 then token end) api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta WHEN ?8 AND ?5=1 THEN meta END routing_meta,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
             AND ((?3 IS NULL AND status='active') OR id=?3)
             AND (coalesce(proxy_id,0)=0 OR EXISTS(SELECT 1 FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1 AND p.url!='')) AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
@@ -177,11 +177,7 @@ fn routes(
                 continue;
             }
             let groups = decode(&account["group_ids"], Value::Null);
-            if group.is_some_and(|g| {
-                !groups
-                    .as_array()
-                    .is_some_and(|a| a.is_empty() || a.contains(g))
-            }) {
+            if group.is_some_and(|g| !pool::permits(g, &groups)) {
                 continue;
             }
             let sealed = account["magpie"].is_string();
@@ -189,6 +185,17 @@ fn routes(
             let native = ch["type"] == "gpt";
             let mut policy = Value::Null;
             let mut mapped = ch["model_map"][model].as_str().unwrap_or(model).to_owned();
+            if !account["model_routes"].is_null() {
+                let routes = decode(&account["model_routes"], Value::Null);
+                let Some(target) = routes[model].as_str() else {
+                    continue;
+                };
+                mapped = target.to_string();
+            } else if ch["default_models"].is_array()
+                && !channels::has(&ch["default_models"], model)
+            {
+                continue;
+            }
             if native {
                 if !account["routing_meta"].is_string()
                     || ch["name"] != "gpt"
@@ -922,7 +929,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     }
                     let mut choices = routes(
                         tx,
-                        RouteFor::User(&who.group["id"]),
+                        RouteFor::User(&who.group),
                         model,
                         kind,
                         channels::load(tx)?,

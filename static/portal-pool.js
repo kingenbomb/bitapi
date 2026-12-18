@@ -7,7 +7,7 @@
   const { api, qs, msg, nf, usd, MONO, C, stack, tag, absTime, relTime, BarChart, ic, Ic, usageHint } = P;
   const { Load } = window.BitPortalPages;
   const naive = window.naive;
-  const AdminIntro = window.BitPortalAdmin.AdminIntro;
+  const {AdminIntro, AccountSetup, KeyModels, importedIds, toRoutes, routeProblem} = window.BitPortalAdmin;
   const { Settings: GPTSettings, Operations: GPTOperations, PAT: GPTPAT } = window.BitPortalGPT;
   const root = "/admin/pool";
   const TYPE = { oauth: "OAuth", apikey: "API Key", password: "邮箱密码", token: "Token / Cookie" };
@@ -81,7 +81,7 @@
     paused: false, note: "", credentials: "" });
 
   const Pool = {
-    components: { Load, AdminIntro, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
+    components: { Load, AdminIntro, AccountSetup, KeyModels, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
     setup() {
       const rows = ref([]), total = ref(0), summary = ref({ totals: {}, channels: [] });
       const options = ref({ channels: [], groups: [], proxies: [] });
@@ -102,6 +102,14 @@
       const syncQueue = [], syncPending = new Map();
       let syncActive = 0;
       const editor = reactive({ show: false, id: null, sourceId: null, form: blankForm(), error: "", saving: false });
+      const setupIds=ref([]), keyPairs=ref([]);
+      const setupImported=result=>{ setupIds.value=importedIds(result); };
+      const syncMappings=async id=>{
+        delete modelCatalog[id];
+        await Promise.all([reload(),loadOptions()]);
+        if(detail.show && detail.row)detail.row=(await api("GET",root+"/accounts/"+detail.row.id)).account;
+      };
+      const importAccounts=()=>{transfer.channel=filters.channel || (filters.pool_kind==="account" && channelOptions.value.some(o=>o.value==="gpt")?"gpt":null);transfer.show=true;};
       const patShow = ref(false), editKey = ref(0), resetRow = ref(null);
       const detail = reactive({ show: false, row: null, tab: "info", loading: false, error: "", stats: null, history: [], plan: null });
       const test = reactive({ show: false, row: null, model: null, kind: "chat", prompt: "画一只坐在窗边的橘猫，柔和自然光，简洁插画风格，不要文字。", result: null, running: false, elapsed: 0, progress: "", error: "" });
@@ -227,9 +235,9 @@
         .map((c) => ({ label: c.name + (c.loaded ? "" : "（未加载）"), value: c.name })));
       const typeOptions = computed(() => Object.keys(TYPE).filter((key) => filters.pool_kind === "key" ? key === "apikey" : key !== "apikey")
         .map((key) => ({ label: TYPE[key], value: key })));
-      const groupOptions = computed(() => options.value.groups.map((g) => ({ label: g.name, value: g.id })));
+      const groupOptions = computed(() => options.value.groups.map(g=>({label:g.name+(g.key_access==="exclusive"?" · 专属":""),value:g.id})));
       const proxyOptions = computed(() => options.value.proxies.map((p) => ({ label: p.name + " · " + p.address, value: p.id, disabled: !p.enabled })));
-      const groupNames = (ids) => ids.length ? ids.map((id) => (options.value.groups.find((g) => g.id === id) || {}).name || "#" + id).join("、") : "全部分组";
+      const groupNames = (ids) => ids.length ? ids.map((id) => (options.value.groups.find((g) => g.id === id) || {}).name || "#" + id).join("、") : "不限普通分组";
       const selectedChannel = computed(() => options.value.channels.find((c) => c.name === editor.form.channel));
       watch(() => editor.form.channel, (channel) => {
         if (!editor.id) editor.form.account_type = filters.pool_kind === "key" ? "apikey" : channel === "gpt" ? "oauth" : "token";
@@ -387,6 +395,7 @@
         catch (e) { msg.error(e.message); } finally { busy.value = ""; }
       };
       const openEditor = (row) => {
+        keyPairs.value=[];
         editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
         editor.form = Object.assign(blankForm(), row || {}, { credentials: "" });
         editor.form.gpt_settings = JSON.parse(JSON.stringify(row?.gpt_settings || {})); editKey.value++;
@@ -411,9 +420,15 @@
             body.identity = editor.form.identity.trim();
             if (!body.name.trim()) body.name = body.identity;
             body.pool_kind = filters.pool_kind;
+            if(!editor.sourceId && selectedChannel.value?.discoverable && keyPairs.value.length){
+              if(routeProblem(keyPairs.value))throw Error(routeProblem(keyPairs.value));
+              body.model_routes=toRoutes(keyPairs.value);
+              body.status="active";
+            }
           }
           const path = editor.sourceId ? "/accounts/" + editor.sourceId + "/duplicate" : "/accounts" + (editor.id ? "/" + editor.id : "");
-          await api(editor.id ? "PATCH" : "POST", root + path, body);
+          const saved=await api(editor.id ? "PATCH" : "POST",root+path,body);
+          if(saved.account?.can_map_models && body.credentials && !body.model_routes)setupIds.value=[saved.account.id];
           editor.show = false; msg.success("账号已保存"); await reload();
           if (detail.show && detail.row?.id === editor.id) detail.row = (await api("GET", root + "/accounts/" + editor.id)).account;
         } catch (e) { editor.error = e.message; } finally { editor.saving = false; }
@@ -552,10 +567,11 @@
       const previewImport = async (apply = false) => {
         transfer.running = true; transfer.error = "";
         try {
-          transfer.result = await api("POST", root + (apply ? "/import" : "/import/preview"), { content: transfer.content, contents: transfer.contents, channel: transfer.channel, update_existing: transfer.update_existing, pool_kind: filters.pool_kind });
+          transfer.result = await api("POST", root + (apply ? "/import" : "/import/preview"), { setup_models:true,content: transfer.content, contents: transfer.contents, channel: transfer.channel, update_existing: transfer.update_existing, pool_kind: filters.pool_kind });
           if (apply) {
             const result = transfer.result;
             result.applied = true;
+            setupImported(result);
             const summary = "新增 " + result.imported + " · 更新 " + result.updated + " · 跳过 " + result.skipped + " · 失败 " + result.failed;
             if (!result.failed) {
               transfer.show = false;
@@ -613,8 +629,9 @@
       const finishOAuth = async () => {
         oauth.running = true; oauth.error = "";
         try {
-          const data = await api("POST", root + "/oauth/gpt/finish", { session_id: oauth.session_id, callback_url: oauth.callback_url });
+          const data = await api("POST", root + "/oauth/gpt/finish", { setup_models:true,session_id: oauth.session_id, callback_url: oauth.callback_url });
           oauth.show = false; oauth.callback_url = "";
+          if(data.action!=="skipped" && data.account?.id)setupIds.value=[data.account.id];
           msg.success(data.action === "skipped" ? "此账号已存在" : "授权凭据已保存"); await reload();
         } catch (e) { oauth.error = e.message; } finally { oauth.running = false; }
       };
@@ -675,7 +692,8 @@
           h("small", r.expires_at ? "凭据：" + clock(r.expires_at) : "凭据未提供到期")]) },
         { title: "创建时间", key: "created", width: 150, render: (r) => clock(r.created_at) },
         { title: "备注", key: "note", width: 170, ellipsis: { tooltip: true }, render: (r) => r.note || "—" },
-        { title: "操作", key: "actions", width: 164, fixed: "right", render: (r) => h(naive.NSpace, { size: 5, wrap: false }, () => [
+        { title: "操作", key: "actions", width: 234, fixed: "right", render: (r) => h(naive.NSpace, { size: 5, wrap: false }, () => [
+          r.can_map_models ? h(naive.NButton, { size:"tiny", secondary:true,type:"primary", onClick:()=>{setupIds.value=[r.id]} },()=>"模型 · "+r.models.length):null,
           h(naive.NButton, { size: "tiny", secondary: true, onClick: () => openEditor(r) }, () => "编辑"),
           h(naive.NButton, { size: "tiny", secondary: true, disabled: !canTest(r), onClick: () => openTest(r) }, () => "测试"),
           h(naive.NDropdown, { trigger: "click", options: menuOptions(r), onSelect: (key) => rowAction(key, r) }, () =>
@@ -716,7 +734,7 @@
       const expiryMillis = computed({ get: () => editor.form.account_expires_at ? editor.form.account_expires_at * 1000 : null,
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
-        patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
+        setupIds,keyPairs,syncMappings,setupImported,importAccounts,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
         autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, transfer, proxy, pausing,
         showGpt: computed(() => filters.pool_kind === "account" && (!filters.channel || filters.channel === "gpt") &&
           channelOptions.value.some(c => c.value === "gpt")),
@@ -733,14 +751,17 @@
   <AdminIntro title="号池管理" :note="filters.pool_kind==='account' ? '管理账号、调度与上游用量。点击名称可查看账号资料。' : '管理 API Key 的库存与调度。点击名称可查看用量和调用详情。'">
     <n-button secondary :loading="loading" @click="reload(true)">刷新</n-button>
     <n-button v-if="showGpt" secondary @click="queueVisibleSync(rows,true)">同步当前页 GPT 账号</n-button>
-    <n-button secondary @click="transfer.show=true">{{filters.pool_kind==='key'?'导入 Key':'导入账号'}}</n-button>
+    <n-button secondary tag="a" href="#/admin?tab=groups">用户分组</n-button>
+    <n-button secondary @click="importAccounts">{{filters.pool_kind==='key'?'导入 Key':'导入账号'}}</n-button>
     <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :loading="busy==='export'">导出</n-button></template>
       导出{{ selected.length ? '选中的 '+selected.length+' 个账号' : '当前筛选的全部账号' }}，文件包含访问凭据，请妥善保管。
     </n-popconfirm>
     <n-button secondary tag="a" href="#/ops?tab=proxies">代理池</n-button>
     <n-button v-if="showGpt" secondary @click="openOAuth()">GPT OAuth 授权</n-button>
     <n-button v-if="showGpt" secondary @click="patShow=true">Codex PAT</n-button>
-    <n-button type="primary" :disabled="!channelOptions.length" @click="openEditor(null)">{{filters.pool_kind==='key'?'新建 Key':'新建账号'}}</n-button>
+    <n-button v-if="filters.pool_kind==='key'" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建 Key</n-button>
+    <n-button v-else-if="!showGpt" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建账号</n-button>
+    <n-button type="primary" tag="a" href="#/admin?tab=channels&connect=1">接入上游渠道</n-button>
   </AdminIntro>
   <div class="pool-category-tabs" role="tablist" aria-label="池分类">
     <button v-for="kind in ['account','key']" :key="kind" role="tab" :aria-selected="filters.pool_kind===kind" :class="{active:filters.pool_kind===kind}" @click="switchPool(kind)">
@@ -802,7 +823,7 @@
         <n-button v-else-if="filters.pool_kind==='account' && summary.categories?.key" @click="switchPool('key')">查看 {{summary.categories.key}} 把 Key</n-button>
         <n-button v-else-if="filters.pool_kind==='key' && summary.categories?.account" @click="switchPool('account')">查看 {{summary.categories.account}} 个账号</n-button>
         <a v-else-if="!channelOptions.length" class="console-text-link" href="#/admin?tab=channels">先接入渠道 ↗</a>
-        <n-button v-else @click="transfer.show=true">批量导入</n-button>
+        <n-button v-else @click="importAccounts">批量导入</n-button>
       </template>
     </n-empty>
     <div v-else-if="layout==='cards' && rows.length" class="admin-channel-cards pool-cards">
@@ -817,7 +838,7 @@
         <div class="admin-split"><span>近 7 天</span><b>{{nf(r.week.requests)}} 次 · {{compact(r.week.tokens)}} Token</b></div>
         <div class="admin-split"><span>最后使用</span><span>{{r.last_used_at?relTime(r.last_used_at):'暂无记录'}}</span></div>
         <div class="admin-split"><n-button text type="primary" @click="openDetails(r)">详情</n-button>
-          <n-space><n-button text @click="openEditor(r)">编辑</n-button><n-button v-if="canTest(r)" text @click="openTest(r)">测试</n-button></n-space></div>
+          <n-space><n-button text type="primary" v-if="r.can_map_models" @click="setupIds=[r.id]">模型与分组 · {{r.models.length}}</n-button><n-button text @click="openEditor(r)">编辑</n-button><n-button v-if="canTest(r)" text @click="openTest(r)">测试</n-button></n-space></div>
       </article>
     </div>
     <n-data-table v-else remote :columns="columns" :data="rows" :loading="loading" :bordered="false" size="small" :row-key="r=>r.id"
@@ -833,12 +854,12 @@
     <n-form label-placement="top" :show-feedback="false" class="pool-form-grid">
       <n-form-item label="渠道"><n-select v-model:value="editor.form.channel" :options="channelOptions" :disabled="!!editor.id || !!editor.sourceId" placeholder="选择已有渠道"/></n-form-item>
       <n-form-item label="认证类型"><n-select v-model:value="editor.form.account_type" :options="editor.form.channel==='gpt' ? typeOptions.filter(o=>o.value==='oauth') : typeOptions"/></n-form-item>
-      <n-form-item label="账号标识"><n-input v-model:value="editor.form.identity" :disabled="!!editor.id" placeholder="邮箱或唯一标识"/></n-form-item>
+      <n-form-item label="账号标识"><n-input v-model:value="editor.form.identity" :disabled="!!editor.id" :placeholder="editor.sourceId?'请填写唯一标识':'留空按 Key 自动生成'"/></n-form-item>
       <n-form-item label="显示名称"><n-input v-model:value="editor.form.name" placeholder="便于识别的账号名称" maxlength="100"/></n-form-item>
       <n-form-item label="优先级（越小越优先）"><n-input-number v-model:value="editor.form.priority" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="最大并发（0 为不限）"><n-input-number v-model:value="editor.form.concurrency" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="账号计费倍率"><n-input-number v-model:value="editor.form.rate_multiplier" :min="0" :step="0.1"/></n-form-item>
-      <n-form-item label="允许的用户分组"><n-select v-model:value="editor.form.group_ids" multiple clearable :options="groupOptions" placeholder="不限分组"/></n-form-item>
+      <n-form-item label="允许的用户分组"><n-select v-model:value="editor.form.group_ids" multiple clearable :options="groupOptions" placeholder="不限普通分组"/></n-form-item>
       <n-form-item label="账号到期时间"><n-date-picker v-model:value="expiryMillis" type="datetime" clearable/></n-form-item>
       <n-form-item label="到期策略"><n-checkbox v-model:checked="editor.form.auto_pause_on_expired">到期自动暂停调度</n-checkbox></n-form-item>
       <n-form-item label="总成本额度（0 为不限）"><n-input-number v-model:value="editor.form.quota_limit" :min="0"/></n-form-item>
@@ -850,6 +871,8 @@
       <n-form-item label="调度开关"><n-checkbox v-model:checked="editor.form.paused">管理员停用调度</n-checkbox></n-form-item>
       <n-form-item label="备注" class="pool-span-2"><n-input v-model:value="editor.form.note" type="textarea" :autosize="{minRows:2,maxRows:4}" maxlength="2000"/></n-form-item>
       <n-form-item v-if="!editor.form.parent_account_id" :label="editor.id ? '更新凭据（留空保留现有凭据）' : editor.sourceId ? '访问凭据（留空复制来源账号的静态凭据）' : '访问凭据'" class="pool-span-2"><n-input v-model:value="editor.form.credentials" type="textarea" :autosize="{minRows:4,maxRows:9}" placeholder='粘贴 API Key、access_token，或完整 JSON 凭据对象；支持 Agent Identity' :input-props="{spellcheck:false,autocomplete:'off'}"/></n-form-item>
+      <KeyModels v-if="editor.show && !editor.id && !editor.sourceId && selectedChannel?.discoverable" class="pool-span-2"
+        :channel="selectedChannel" :secret="editor.form.credentials" v-model:value="keyPairs" :disabled="editor.saving" :groups="options.groups" :group-ids="editor.form.group_ids"/>
       <GPTSettings v-if="editor.form.channel==='gpt' && editor.id" :key="editKey" v-model:value="editor.form.gpt_settings" :shadow="editor.form.parent_account_id" class="pool-span-2"/>
     </n-form>
     <template #footer><n-space justify="end"><n-button :disabled="editor.saving" @click="editor.show=false">取消</n-button><n-button type="primary" :loading="editor.saving" @click="saveEditor">保存账号</n-button></n-space></template>
@@ -861,7 +884,7 @@
     <div v-if="batch.edit && !batch.results.length" class="pool-batch-fields">
       <p>只修改勾选的字段，其他设置保持原值。</p>
       <div v-for="key in ['priority','concurrency','rate_multiplier','quota_daily_limit']" :key="key"><n-checkbox v-model:checked="batchFields[key]">{{ {priority:'优先级',concurrency:'最大并发',rate_multiplier:'账号倍率',quota_daily_limit:'每日成本额度'}[key] }}</n-checkbox><n-input-number v-model:value="batchForm[key]" :disabled="!batchFields[key]" :min="0"/></div>
-      <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple :disabled="!batchFields.group_ids" :options="groupOptions" placeholder="不限分组"/></div>
+      <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple :disabled="!batchFields.group_ids" :options="groupOptions" placeholder="不限普通分组"/></div>
       <div><n-checkbox v-model:checked="batchFields.proxy_id">代理</n-checkbox><n-select v-model:value="batchForm.proxy_id" clearable :disabled="!batchFields.proxy_id" :options="proxyOptions" placeholder="直连"/></div>
       <div><n-checkbox v-model:checked="batchFields.note">备注</n-checkbox><n-input v-model:value="batchForm.note" :disabled="!batchFields.note"/></div>
     </div>
@@ -903,6 +926,7 @@
     <div v-if="detail.row" class="pool-detail-identity">
       <div class="pool-identity-mark"><Ic name="user" :size="23"/></div>
       <div class="pool-identity-copy"><h2>{{ detail.row.name }}</h2><div><span>#{{ detail.row.id }}</span><span>{{ detail.row.channel==='gpt' ? 'OpenAI' : detail.row.channel }} · {{ TYPE[detail.row.account_type] }}</span><n-tag size="small" :type="detail.row.schedulable ? 'success' : 'warning'" :bordered="false">{{ stateLabel(detail.row) }}</n-tag></div></div>
+      <n-button v-if="detail.row?.can_map_models" secondary type="primary" size="small" @click="setupIds=[detail.row.id]">模型与分组</n-button>
       <n-button secondary size="small" @click="openEditor(detail.row)"><template #icon><Ic name="pencil" :size="14"/></template>编辑</n-button>
     </div>
     <n-spin :show="detail.loading"><n-tabs v-model:value="detail.tab" type="line" animated>
@@ -981,9 +1005,10 @@
       </tr></tbody>
     </n-table>
   </n-modal>
-  <GPTPAT v-model:show="patShow" :proxies="proxyOptions" @saved="reload()"/>
+  <AccountSetup v-if="setupIds.length" :ids="setupIds" @close="setupIds=[]" @saved="syncMappings"/>
+  <GPTPAT v-model:show="patShow" :proxies="proxyOptions" @saved="r=>{setupImported(r);reload()}"/>
   <n-modal v-model:show="transfer.show" preset="card" :title="filters.pool_kind==='key'?'导入 Key':'导入账号'" class="pool-editor-modal" :mask-closable="!transfer.running" :close-on-esc="!transfer.running" :closable="!transfer.running">
-    <p class="pool-stat-note">接受 bit-api / sub2api 账号导出、Codex auth.json、JSON 数组或逐行 Key。GPT 另支持「邮箱----密码----二步验证密钥----access_token」，仅保存邮箱与 Token。原始凭据仅发送到本站。</p>
+    <p class="pool-stat-note">接受 bit-api / sub2api 账号导出、Codex auth.json、JSON 数组或逐行 Key。新导入的账号默认待检，确认后逐个拉取上游模型、绑定定价与分组。预览不会请求上游。</p>
     <n-space vertical :size="14"><n-select v-model:value="transfer.channel" :disabled="transfer.running" clearable :options="channelOptions" placeholder="自动识别渠道；裸 Key 需选择目标渠道"/>
       <input type="file" accept=".json,.jsonl,.txt" multiple :disabled="transfer.running" @change="readFiles" aria-label="选择账号导入文件"/>
       <n-space v-if="transfer.filenames.length"><n-tag v-for="(name,index) in transfer.filenames" :key="index" :closable="!transfer.running" @close="()=>{transfer.filenames.splice(index,1);transfer.contents=transfer.contents.filter((_,i)=>i!==index)}">{{ name }}</n-tag></n-space>

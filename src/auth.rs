@@ -128,7 +128,7 @@ pub fn setup(c: &Connection, email: &str, password: &str) -> Result<Value> {
         }
         let gid = scalar(
             tx,
-            "SELECT id FROM groups WHERE status='active' ORDER BY is_default DESC,id LIMIT 1",
+            "SELECT id FROM groups WHERE status='active' AND key_access<>'exclusive' ORDER BY is_default DESC,id LIMIT 1",
             [],
         )?;
         tx.execute("INSERT INTO users(email,password_hash,role,group_id,aff_code,created_at) VALUES(?,?,'admin',?,?,?)",

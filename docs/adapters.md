@@ -20,6 +20,11 @@
 
 账号与模型的实际可用性取决于上架状态、账号凭据、模型白名单、分组、并发和额度。账号资料与维护逻辑见 [账号池](../src/pool.rs) 和 [检测任务](../src/gateway/diagnostics.rs)。
 
+- 文件导入预览不访问上游。GPT 支持 Codex `auth.json`、带账号身份的会话 JSON 和逐行 JWT。确认导入 `POST /api/admin/pool/import` 时传 `setup_models:true` 让新增账号保持待检，普通 Key 返回 `account_ids`，GPT 返回每项的 `account_id`。通过 `POST /api/admin/pool/accounts/{id}/models/detect` 传 `{"preview":true}` 可在不覆盖清单的情况下读取 `upstream_models`。
+- `PATCH /api/admin/pool/accounts/{id}` 可同时设置 `group_ids` 和模型映射，待检账号传 `status:"active"` 启用。兼容渠道 Key 使用 `model_routes`（对外 ID 映射至上游 ID），传 `null` 恢复渠道默认。GPT 主账号用 `gpt_settings.model_whitelist` 和 `model_mapping`。按对外 ID 计价，通过 `POST /api/admin/models/options` 提交 `group_id` 与 `models` 读取已有价格。
+- 「用户分组」用 `key_access` 选择按用户或套餐分配（`assigned`）、公开（`public`）或专属（`exclusive`）。管理端从 `GET /api/admin/groups/{id}/bindings` 读账号和用户，保存分组时用 `account_ids`、`key_user_ids` 设置关联。专属组必须明确绑定账号和授权用户。账号未限定分组时只供普通组使用，从分组中移除账号的最后一个绑定会暂停该账号。
+- `GET /api/keys` 的 `route_groups` 给出个人密钥可选分组，创建或编辑密钥时传 `route_group_id`，置空恢复跟随用户。停用或撤销授权后已绑定密钥会停止访问。按密钥查看可用模型和价格用 `GET /api/models?api_key_id=…`。团队密钥仍跟随团队。
+
 ## 渠道批量测试与测活
 
 - 在「渠道与资源」点渠道右侧的「测试」，可以筛选、勾选或测试全部可测模型。勾选与筛选同时使用时只测交集。下线渠道可单独测试，测试后仍保持下线。
@@ -49,17 +54,17 @@
 
 ## 数据渠道（管理台建的 OpenAI 兼容上游）
 
-渠道名按上游域名生成。只填域名时自动补全 HTTPS，粘贴完整的对话或模型列表地址时会移除接口后缀。支持搜索、全选搜索结果和手动输入。路径、映射、额外请求头和并发限制在「高级设置」中。
+渠道名按上游域名生成。只填域名时自动补全 HTTPS，粘贴完整的对话或模型列表地址时会移除接口后缀。填写 Key 后自动拉取，支持搜索、全选和手动输入。「模型映射」选择对外 ID，「分组与调度」配置账号限制。
 
 - 管理员调用 `POST /api/admin/channels/discover`，传入 `base_url` 和可选的 `api_key`、`headers`。服务端只向公网 HTTPS 上游读取 `/models`，不跟随跳转。新建时用 `try_v1=true` 可让纯域名先试 `/v1/models`，遇到 404 或 405 再试 `/models`。响应为 `base_url` 和去重后的 `models`。获取列表不会导入凭据或发起推理。
 - 编辑时可以只传 `channel`，使用已保存的地址、请求头和号池中可直连的 Key。共享 Key、代理账号和反代插件不走这条路径。另填临时 Key 只用于本次获取。上游没有列表接口时可直接输入模型 ID。
-- `POST /api/admin/channels` 可携带单个 `api_key`，普通兼容渠道与首个账号在同一事务中创建。留空后仍可批量导入。反代插件继续单独确认导入，默认下线。
+- `POST /api/admin/channels` 可携带单个 `api_key` 和 `account` 设置，普通兼容渠道与首个账号在同一事务中创建。留空后仍可批量导入。反代插件继续单独确认导入，默认下线。
 
 配置和发现入口见 [channels.rs](../src/channels.rs)。`model_map` 的键为对外模型名，值为上游实际型号。密钥存入账号池，新增、编辑和发现模型是不同操作。若临时密钥只用于发现，保存渠道时还需提供可调用的账号。
 
 ## 同步媒体渠道
 
-在「渠道与资源 → 新建兼容渠道 → 上游接口」选择类型。基础地址包括版本前缀，接口路径由类型决定。先配置模型、映射和凭据，再给型号配置价格并核实分组权限。共享 Key 渠道保留原有对话协议。
+在「渠道与资源 → 接入上游渠道 → 接口类型」选择类型。基础地址包括版本前缀，接口路径由类型决定。先配置模型、映射和凭据，再给型号配置价格并核实分组权限。共享 Key 渠道保留原有对话协议。
 
 | 类型 | 追加到基础地址的路径 | 接收结果 |
 | --- | --- | --- |

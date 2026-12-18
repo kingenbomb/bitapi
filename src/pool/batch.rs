@@ -186,6 +186,9 @@ pub(super) fn duplicate(app: &App, c: &Connection, cx: &Call, aid: i64) -> Resul
         payload[k] = row[k].clone()
     }
     payload["group_ids"] = decode(&row["group_ids"], json!([]));
+    if meta["model_routes"].is_object() {
+        payload["model_routes"] = meta["model_routes"].clone();
+    }
     payload["account_type"] = json!("apikey");
     let source = if text(&row["name"]).is_empty() {
         text(&row["identity"])

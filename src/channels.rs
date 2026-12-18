@@ -409,14 +409,18 @@ pub(crate) async fn discover(app: &App, cx: &Call) -> Result<Value> {
     let b = &cx.body;
     let name = text(&b["channel"]).to_owned();
     let (addr, key, extra) = if !name.is_empty() {
-        if b.get("base_url").is_some()
-            || b.get("api_key").is_some()
-            || b.get("headers").is_some()
-            || b["try_v1"] == true
-        {
+        if b.get("base_url").is_some() || b.get("headers").is_some() || b["try_v1"] == true {
             return Err(Error::bad("使用号池密钥时不能覆盖上游地址或请求头"));
         }
-        app.db.run(move|c|{
+        if let Some(key) = b.get("api_key") {
+            let v=app.db.run(move|c|one(c,"SELECT base_url,headers FROM channels WHERE name=? AND shared_key=0 AND type IN ('openai','image','video','speech')",[name])).await?;
+            (
+                required(&v, "base_url")?.to_owned(),
+                text(key).trim().to_string(),
+                decode(&v["headers"], json!({})),
+            )
+        } else {
+            app.db.run(move|c|{
             let v=one(c,"SELECT ch.base_url,ch.headers,json_extract(a.secret,'$.api_key') AS api_key FROM channels ch JOIN accounts a ON a.channel=ch.name
                 WHERE ch.name=? AND ch.type IN ('openai','image','video','speech') AND ch.shared_key=0 AND a.status='active'
                 AND coalesce(a.proxy_id,0)=0 AND coalesce(json_extract(a.meta,'$.shared_by'),0)=0 AND coalesce(json_extract(a.meta,'$.admin_paused'),0)=0
@@ -424,6 +428,7 @@ pub(crate) async fn discover(app: &App, cx: &Call) -> Result<Value> {
                 ORDER BY a.priority,a.last_check,a.id LIMIT 1",params![name,now(),now(),now()])?;
             Ok((required(&v,"base_url")?.to_owned(),required(&v,"api_key")?.to_owned(),decode(&v["headers"],json!({}))))
         }).await?
+        }
     } else {
         (
             required(b, "base_url")?.to_string(),
@@ -493,6 +498,7 @@ pub(crate) async fn models(
         let mut seen = HashSet::new();
         let models: Vec<_> = items
             .iter()
+            .filter(|v| v["visibility"] != "hide" && v["supported_in_api"] != false)
             .map(|v| text(v.get("id").unwrap_or(v)))
             .filter(|m| {
                 valid_model(m)
@@ -538,6 +544,21 @@ pub fn chat_model(ch: &Value, model: &str) -> bool {
 }
 pub fn load(c: &Connection) -> Result<Vec<Value>> {
     let mut list = rows(c, "SELECT * FROM channels ORDER BY name", [])?;
+    // Include account-only aliases in the channel inventory, but never
+    // propagate them to a sibling key inheriting the channel defaults.
+    let mut extra = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for row in rows(
+        c,
+        "SELECT DISTINCT channel,json_extract(meta,'$.model_routes') routes FROM accounts WHERE json_extract(meta,'$.model_routes') IS NOT NULL",
+        [],
+    )? {
+        if let Some(routes) = decode(&row["routes"], Value::Null).as_object() {
+            extra
+                .entry(text(&row["channel"]).into())
+                .or_default()
+                .extend(routes.keys().cloned());
+        }
+    }
     if let Some(ext) = crate::edition::current().channels {
         ext.mount(c, &mut list)?;
     }
@@ -553,6 +574,14 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
         }
         for key in ["model_map", "headers", "param_override"] {
             item[key] = decode(&item[key], json!({}));
+        }
+        if let Some(mut aliases) = extra.remove(&name) {
+            item["default_models"] = item["models"].clone();
+            let models = item["models"].as_array_mut().ok_or_else(Error::internal)?;
+            for value in models.iter() {
+                aliases.remove(text(value));
+            }
+            models.extend(aliases.into_iter().map(Value::String));
         }
         item["priority"] = json!(int(&route["priority"]));
         item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
@@ -644,14 +673,68 @@ pub fn list(c: &Connection) -> Result<Value> {
     }
     Ok(json!({"channels":out,"providers":providers,"circuit_enabled":circuit_enabled(c)?}))
 }
-fn import(c: &Connection, name: &str, key: &str) -> Result<usize> {
+fn import(c: &Connection, name: &str, key: &str, settings: &Value) -> Result<Option<i64>> {
     if !key_valid(key) {
         return Err(Error::bad("请填写单个有效的上游 API Key"));
     }
-    let id = key_identity(name, key);
-    c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?) ON CONFLICT(channel,identity) DO NOTHING",
-        params![name,id,json!({"api_key":key}).to_string(),now(),now()])
+    let id = import_identity(c, name, key, false)?;
+    let count = c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?) ON CONFLICT(channel,identity) DO NOTHING",
+        params![name,id,json!({"api_key":key}).to_string(),now(),now()])?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let aid = c.last_insert_rowid();
+    if !settings.is_null() {
+        let fields = settings
+            .as_object()
+            .ok_or_else(|| Error::bad("请检查账号设置"))?;
+        if fields.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "name"
+                    | "group_ids"
+                    | "concurrency"
+                    | "base_rpm"
+                    | "priority"
+                    | "rate_multiplier"
+                    | "paused"
+                    | "model_routes"
+            )
+        }) || text(&settings["name"]).contains(key)
+        {
+            return Err(Error::bad("账号设置无效，名称不能包含密钥"));
+        }
+        crate::pool::save(c, settings, Some(aid))?;
+    }
+    Ok(Some(aid))
 }
+// Keep both historical naming conventions searchable. Reuse an existing
+// account across the two import screens without renaming or merging rows.
+pub(crate) fn import_identity(
+    c: &Connection,
+    name: &str,
+    key: &str,
+    from_pool: bool,
+) -> Result<String> {
+    let file_id = format!(
+        "key-{}",
+        &hex::encode(sha2::Sha256::digest(key.as_bytes()))[..24]
+    );
+    let channel_id = key_identity(name, key);
+    let (preferred, other) = if from_pool {
+        (file_id, channel_id)
+    } else {
+        (channel_id, file_id)
+    };
+    let row = one(
+        c,
+        "SELECT identity FROM accounts WHERE channel=?1 AND identity IN (?2,?3)
+        ORDER BY CASE WHEN identity=?2 THEN 0 ELSE 1 END LIMIT 1",
+        params![name, preferred, other],
+    )?;
+    Ok(row["identity"].as_str().map_or(preferred, str::to_owned))
+}
+
 pub fn key_identity(name: &str, key: &str) -> String {
     let name = crate::edition::current()
         .channels
@@ -758,7 +841,7 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         c.execute("INSERT INTO channels(name,type,base_url,chat_path,models,model_map,headers,param_override,timeout,key_concurrency,notes,video_specs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![name,typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),over.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),now()])?;
         if let Some(k) = b["api_key"].as_str().filter(|k| !k.is_empty())
-            && import(c, &name, k.trim())? != 1
+            && import(c, &name, k.trim(), &b["account"])?.is_none()
         {
             return Err(Error::conflict("密钥已存在"));
         }
@@ -831,17 +914,23 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
                 if keys.is_empty() {
                     return Err(Error::bad("请填写 API Key"));
                 }
-                let mut n = 0;
+                let mut ids = Vec::new();
                 for k in &keys {
-                    n += import(tx, name, k)?
+                    if let Some(id) = import(tx, name, k, &b["account"])? {
+                        if b["setup_models"] == true {
+                            tx.execute("UPDATE accounts SET status='unchecked' WHERE id=?", [id])?;
+                        }
+                        ids.push(id);
+                    }
                 }
+                let n = ids.len();
                 let pool = one(
                     tx,
                     "SELECT COUNT(*) total,SUM(status='active') active FROM accounts WHERE channel=?",
                     [*name],
                 )?;
                 Ok(
-                    json!({"ok":true,"channel":name,"imported":n,"skipped":keys.len()-n,"total":keys.len(),"pool":pool}),
+                    json!({"ok":true,"channel":name,"imported":n,"account_ids":ids,"skipped":keys.len()-n,"total":keys.len(),"pool":pool}),
                 )
             }
             ("POST", [name, "circuit", "reset"]) => {

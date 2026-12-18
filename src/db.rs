@@ -105,20 +105,48 @@ impl Db {
             ] {
                 c.prepare(sql)?;
             }
-            // Compatible additive migration: channels.param_override (nullable JSON).
-            let cols = rows(
-                &c,
-                if c.is_postgres() {
-                    "SELECT column_name AS name FROM information_schema.columns WHERE table_schema='bitapi' AND table_name='channels'"
-                } else {
-                    "PRAGMA table_info(channels)"
-                },
-                [],
-            )?;
-            if !cols.iter().any(|r| r["name"] == "param_override") {
-                c.execute("ALTER TABLE channels ADD COLUMN param_override TEXT", [])?;
-            }
-            write(&c, Self::install_reports)?;
+            write(&c, |tx| {
+                // Existing groups remain assignment-only and existing keys follow their owner.
+                for (table, columns) in [
+                    ("channels", &[("param_override", "TEXT")][..]),
+                    (
+                        "groups",
+                        &[
+                            ("key_access", "TEXT NOT NULL DEFAULT 'assigned'"),
+                            ("key_user_ids", "TEXT NOT NULL DEFAULT '[]'"),
+                        ][..],
+                    ),
+                    (
+                        "api_keys",
+                        &[(
+                            "route_group_id",
+                            if tx.is_postgres() {
+                                "BIGINT REFERENCES groups(id)"
+                            } else {
+                                "INTEGER REFERENCES groups(id)"
+                            },
+                        )][..],
+                    ),
+                ] {
+                    let sql = if tx.is_postgres() {
+                        format!(
+                            "SELECT column_name AS name FROM information_schema.columns WHERE table_schema='bitapi' AND table_name='{table}'"
+                        )
+                    } else {
+                        format!("PRAGMA table_info({table})")
+                    };
+                    let cols = rows(tx, &sql, [])?;
+                    for &(column, ty) in columns {
+                        if !cols.iter().any(|r| r["name"] == column) {
+                            tx.execute(
+                                &format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"),
+                                [],
+                            )?;
+                        }
+                    }
+                }
+                Self::install_reports(tx)
+            })?;
         }
         let writers = if c.is_postgres() {
             DB_SLOTS - REPORT_SLOTS - 1
@@ -368,6 +396,7 @@ pub fn group(c: &Connection, u: &Value) -> Result<Value> {
     if g.is_null() {
         return Err(Error::forbidden("用户分组不存在"));
     }
+    g.as_object_mut().unwrap().remove("key_user_ids");
     g["supported_models"] = decode(&g["supported_models"], json!([]));
     Ok(g)
 }

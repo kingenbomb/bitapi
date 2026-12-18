@@ -31,10 +31,14 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
     for name in policies.as_object().unwrap().keys() {
         routes.entry(name.clone()).or_default();
     }
-    for ch in channels::load(c)? {
+    let channels = channels::load(c)?;
+    let scoped = pool::ModelAccess::load(c, &channels)?;
+    for ch in channels {
         for name in keys::list_values(&ch["models"])? {
             let online = ch["disabled"] == false;
-            let active = online && !channels::has(&ch["paused_models"], &name);
+            let active = online
+                && !channels::has(&ch["paused_models"], &name)
+                && scoped.allows(g, text(&ch["name"]), &name);
             routes.entry(name.clone()).or_default().push(json!({"name":ch["name"],"online":online,"active":active,
                 "shared_key":int(&ch["shared_key"])!=0,"priority":ch["priority"],"weight":ch["weight"],"chat":channels::chat_model(&ch,&name),"kind":channels::model_kind(&ch,&name)}));
         }
@@ -50,7 +54,11 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
         let allowed: Vec<_> = groups
             .iter()
             .filter(|grp| {
-                grp["status"] == "active" && keys::matches_name(&grp["supported_models"], &name)
+                grp["status"] == "active"
+                    && keys::matches_name(&grp["supported_models"], &name)
+                    && (r.is_empty()
+                        || r.iter()
+                            .any(|route| scoped.allows(grp, text(&route["name"]), &name)))
             })
             .map(|v| int(&v["id"]))
             .collect();

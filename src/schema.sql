@@ -39,6 +39,7 @@ CREATE TABLE api_keys (
     used_quota    REAL DEFAULT 0,         -- 已消费(结算时累加,只增不减)
     allowed_models TEXT,                  -- JSON:密钥级模型白名单,空=跟随分组
     allowed_ips   TEXT,                   -- JSON:IP/CIDR 白名单,空=不限
+    route_group_id INTEGER REFERENCES groups(id), -- NULL follows the account or plan
     created_at    INTEGER,
     FOREIGN KEY(user_id) REFERENCES users(id)
 );
@@ -143,6 +144,8 @@ CREATE TABLE groups (
     name              TEXT NOT NULL UNIQUE,
     rate_multiplier   REAL DEFAULT 1.0,
     supported_models  TEXT,            -- JSON: ["kg-*","xxx-yyy",...] 支持前缀通配
+    key_access        TEXT NOT NULL DEFAULT 'assigned',
+    key_user_ids      TEXT NOT NULL DEFAULT '[]',
     billing_policy    TEXT DEFAULT 'free',  -- balance | quota | free
     concurrency_limit INTEGER DEFAULT 0,   -- 每用户同时处理的请求上限,0=不限
     daily_limit       INTEGER DEFAULT 0,   -- 日用量上限(单位 limit_unit),0=不限
