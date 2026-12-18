@@ -63,6 +63,7 @@ pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
     Ok(())
 }
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Route {
     provider: String,
     policy: Value,
@@ -82,6 +83,8 @@ pub struct Route {
     responses_upstream: bool,
     pub timeout: u64,
     pub aid: i64,
+    account_priority: i64,
+    codex_session: String,
     concurrency: i64,
     rpm: i64,
     multiplier: f64,
@@ -148,7 +151,7 @@ fn routes(
         let accounts = if let Some(list) = injected {
             list
         } else {
-            rows(c,"SELECT id,identity,group_ids,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
+            rows(c,"SELECT id,identity,priority,group_ids,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
             coalesce(nullif(json_extract(secret,'$.api_key'),''),case when ?6 then token end) api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta WHEN ?8 AND ?5=1 THEN meta END routing_meta,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
             AND ((?3 IS NULL AND status='active') OR id=?3)
             AND (coalesce(proxy_id,0)=0 OR EXISTS(SELECT 1 FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1 AND p.url!='')) AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
@@ -268,6 +271,8 @@ fn routes(
                         .ends_with("/responses"),
                 timeout,
                 aid: int(&account["id"]),
+                account_priority: int(&account["priority"]),
+                codex_session: String::new(),
                 concurrency: if limit > 0 {
                     limit
                 } else {
@@ -724,56 +729,42 @@ async fn compatible_request(
         .into())
 }
 
-fn cache_session_key(call: &Call, body: &Value) -> String {
-    body["prompt_cache_key"]
+fn cache_session_key(call: &Call, who: &Identity) -> String {
+    let hint = call.body["prompt_cache_key"]
         .as_str()
+        .map(str::trim)
         .filter(|value| !value.is_empty())
         .or_else(|| {
             ["session_id", "x-session-id", "x-codex-session-id"]
                 .iter()
-                .map(|name| call.header(name))
+                .map(|name| call.header(name).trim())
                 .find(|value| !value.is_empty())
         })
-        .or_else(|| {
-            ["authorization", "x-api-key"]
-                .iter()
-                .map(|name| call.header(name))
-                .find(|value| !value.is_empty())
-        })
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{}:{}", call.session_uid.unwrap_or_default(), call.ip))
+        .unwrap_or_default();
+    // Reuse the authenticated Responses scope even when the client supplies a shared hint.
+    privacy::digest(&format!("{}:{hint}", responses::scope(call, who)))
 }
 
 fn codex_cache_session(route: &Route, session: &str) -> String {
-    use sha2::Digest;
-
-    let mut digest = sha2::Sha256::new();
-    digest.update(route.aid.to_be_bytes());
-    digest.update([0]);
-    digest.update(session.as_bytes());
-    hex::encode(digest.finalize())
+    privacy::digest(&format!("{}:{session}", route.aid))
 }
 
-fn codex_affinity(route: &Route, session: &str) -> u64 {
-    use sha2::Digest;
-
-    let mut digest = sha2::Sha256::new();
-    digest.update(session.as_bytes());
-    digest.update([0]);
-    digest.update(route.aid.to_be_bytes());
-    u64::from_be_bytes(digest.finalize()[..8].try_into().unwrap())
-}
-
-fn prefer_gpt_session(choices: &mut [Route], session: &str) {
-    let mut gpt = choices
-        .iter()
-        .filter(|route| route.provider == "gpt")
-        .cloned()
-        .collect::<Vec<_>>();
-    gpt.sort_by_key(|route| std::cmp::Reverse(codex_affinity(route, session)));
-    let mut preferred = gpt.into_iter();
-    for route in choices.iter_mut().filter(|route| route.provider == "gpt") {
-        *route = preferred.next().unwrap();
+fn prefer_gpt_session(choices: &mut [Route], session: &str, preferred: Option<i64>) {
+    // routes() already orders channels and account priorities. Only break ties within a tier.
+    for tier in
+        choices.chunk_by_mut(|a, b| a.name == b.name && a.account_priority == b.account_priority)
+    {
+        if tier[0].provider != "gpt" {
+            continue;
+        }
+        for route in tier.iter_mut() {
+            route.codex_session = codex_cache_session(route, session);
+        }
+        tier.sort_by(|a, b| b.codex_session.cmp(&a.codex_session));
+    }
+    // A previous_response_id can only continue on its original account.
+    if let Some(id) = preferred {
+        choices.sort_by_key(|r| r.aid != id);
     }
 }
 
@@ -800,14 +791,13 @@ async fn send_attempt(
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
         }
-        let session_id = codex_cache_session(route, &cache_session_key(cx, &attempt));
         return codex::start(
             app,
             route,
             &attempt,
             (wire == Wire::Responses || kind == "compact").then_some(&cx.body),
             kind == "compact",
-            &session_id,
+            &route.codex_session,
             cx.upstream_ws.as_ref(),
         )
         .await;
@@ -976,17 +966,18 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                             return Err(e);
                         }
                     }
-                    if let Some((expected, preferred)) = &scope {
-                        responses::check(&q, &who, expected)?;
-                        if let Some(id) = preferred {
-                            choices.sort_by_key(|r| r.aid != *id);
-                        }
-                    }
                     if int(&q.body["n"]) > 1 {
                         choices.retain(|r| !r.responses_upstream);
                     }
-                    let cache_session = cache_session_key(&q, &q.body);
-                    prefer_gpt_session(&mut choices, &cache_session);
+                    let preferred = if let Some((expected, preferred)) = &scope {
+                        responses::check(&q, &who, expected)?;
+                        *preferred
+                    } else {
+                        None
+                    };
+                    if preferred.is_some() || choices.iter().any(|r| r.provider == "gpt") {
+                        prefer_gpt_session(&mut choices, &cache_session_key(&q, &who), preferred);
+                    }
                     let mut options = choices.into_iter();
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)?;
@@ -1113,6 +1104,16 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             return Err(e);
         }
     };
+    if ctx.ticket.stream {
+        res = match codex::identify(res, 64 * 1024 * 1024).await {
+            Ok(v) => v,
+            Err(e) => {
+                ctx.upstream_failure = true;
+                ctx.finish("error").await?;
+                return Err(e);
+            }
+        };
+    }
     let mime = res
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1120,7 +1121,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         .unwrap_or_default()
         .to_lowercase();
     if ctx.ticket.stream {
-        if upstream_responses && !mime.starts_with("text/event-stream") {
+        if native.is_some() && !mime.starts_with("text/event-stream") {
+            let names = res.extensions_mut().remove::<codex::Namespaces>();
             let v = match codex::collect(res).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -1140,7 +1142,10 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                 .body(reqwest::Body::from(codex::frame(&event)))
                 .unwrap()
                 .into();
-        } else if !mime.is_empty() && !mime.starts_with("text/event-stream") {
+            if let Some(names) = names {
+                res.extensions_mut().insert(names);
+            }
+        } else if !mime.starts_with("text/event-stream") {
             ctx.finish("error").await?;
             return Err(Error::upstream("上游未返回事件流"));
         }
@@ -1538,6 +1543,38 @@ pub(crate) async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_affinity_only_breaks_ties_and_preserves_continuations() {
+        let route = |name: &str, aid, account_priority| Route {
+            provider: name.into(),
+            name: name.into(),
+            aid,
+            account_priority,
+            ..Default::default()
+        };
+        let mut routes = [
+            route("openai", 7, 1),
+            route("gpt", 1, 1),
+            route("gpt", 2, 1),
+            route("gpt", 3, 2),
+            route("backup", 8, 1),
+        ];
+        let ids = |r: &[Route]| r.iter().map(|v| v.aid).collect::<Vec<_>>();
+        for hint in ["one", "two", "three", "four"] {
+            prefer_gpt_session(&mut routes, hint, None);
+            let first = ids(&routes);
+            assert_eq!((first[0], first[3], first[4]), (7, 3, 8));
+            assert!(routes[0].codex_session.is_empty());
+            assert_eq!(routes[1].codex_session.len(), 64);
+            routes.swap(1, 2);
+            prefer_gpt_session(&mut routes, hint, None);
+            assert_eq!(ids(&routes), first);
+        }
+        prefer_gpt_session(&mut routes, "four", Some(3));
+        assert_eq!(routes[0].aid, 3);
+        assert_eq!(routes[1].aid, 7);
+    }
 
     #[test]
     fn stream_required_detection_is_explicit_and_bounded_by_status() {

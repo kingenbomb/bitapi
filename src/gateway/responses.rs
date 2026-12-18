@@ -7,7 +7,7 @@ use axum::extract::{
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
-fn scope(cx: &Call, who: &Identity) -> String {
+pub(super) fn scope(cx: &Call, who: &Identity) -> String {
     privacy::digest(&format!(
         "{}:{}:{}:{}",
         who.uid,

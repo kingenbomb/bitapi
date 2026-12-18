@@ -523,6 +523,19 @@ pub(crate) async fn request(
     authorized(app, &auth, &p, method, path)
 }
 
+pub(crate) fn session_headers(
+    req: reqwest::RequestBuilder,
+    headers: &Value,
+    session_id: &str,
+) -> Result<reqwest::RequestBuilder> {
+    // Do not allow a legacy override to append a second, unscoped session.
+    let mut headers = headers.clone();
+    if let Some(values) = headers.as_object_mut() {
+        values.retain(|name, _| !name.eq_ignore_ascii_case("session_id"));
+    }
+    Ok(channels::with_headers(req, &headers)?.header("session_id", session_id))
+}
+
 pub(crate) async fn socket_request(
     app: &App,
     id: i64,
@@ -530,20 +543,33 @@ pub(crate) async fn socket_request(
     session_id: &str,
 ) -> Result<(reqwest::RequestBuilder, [u8; 32])> {
     let (auth, p) = authorize(app, id, false).await?;
-    let req = authorized(app, &auth, &p, reqwest::Method::GET, "responses")?
-        .header("session_id", session_id);
+    let req = authorized(app, &auth, &p, reqwest::Method::GET, "responses")?;
     let mut key = Sha256::new();
     key.update(id.to_be_bytes());
     for v in [
         &p,
         text(&auth["access_token"]),
         text(&auth["account_id"]),
+        session_id,
         &headers.to_string(),
     ] {
         key.update(v.as_bytes());
         key.update([0]);
     }
-    Ok((channels::with_headers(req, headers)?, key.finalize().into()))
+    Ok((
+        session_headers(req, headers, session_id)?,
+        key.finalize().into(),
+    ))
+}
+
+fn client_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let version = opt("GPT_CLIENT_VERSION", "0.177.4");
+    req.header("originator", "codex_cli_rs")
+        .header("version", &version)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("codex_cli_rs/{version}"),
+        )
 }
 
 fn authorized(
@@ -554,16 +580,8 @@ fn authorized(
     path: &str,
 ) -> Result<reqwest::RequestBuilder> {
     let url = endpoint(&format!("{}/{path}", base()))?;
-    let version = opt("GPT_CLIENT_VERSION", "0.177.4");
-    let mut req = proxies::client(app, p)?
-        .request(method, url)
-        .bearer_auth(required(auth, "access_token")?)
-        .header("originator", "codex_cli_rs")
-        .header("version", &version)
-        .header(
-            reqwest::header::USER_AGENT,
-            format!("codex_cli_rs/{version} (Ubuntu 22.4.0; x86_64) xterm-256color"),
-        );
+    let mut req = client_headers(proxies::client(app, p)?.request(method, url))
+        .bearer_auth(required(auth, "access_token")?);
     if let Some(account) = auth["account_id"].as_str().filter(|s| !s.is_empty()) {
         req = req.header("chatgpt-account-id", account);
     }
@@ -693,6 +711,7 @@ pub(super) fn policy(v: &Value) -> Result<Value> {
     let h = channels::headers(&v["header_overrides"])?;
     if h.as_object().unwrap().keys().any(|k| {
         k.eq_ignore_ascii_case("chatgpt-account-id")
+            || k.eq_ignore_ascii_case("session_id")
             || k.eq_ignore_ascii_case("cookie")
             || k.to_ascii_lowercase().starts_with("sec-websocket-")
     }) {
@@ -737,7 +756,7 @@ pub(crate) fn visible(meta: &Value) -> Vec<String> {
     }
     set.into_iter().collect()
 }
-pub(crate) fn rebuild(c: &Connection) -> Result<()> {
+pub(super) fn rebuild(c: &Connection) -> Result<()> {
     let mut all = std::collections::BTreeSet::new();
     for row in rows(
         c,
@@ -745,16 +764,6 @@ pub(crate) fn rebuild(c: &Connection) -> Result<()> {
         [edition::current().legacy_accounts],
     )? {
         all.extend(visible(&decode(&row["meta"], json!({}))));
-    }
-    if edition::current().legacy_accounts
-        && !all.is_empty()
-        && scalar(c, "SELECT count(*) FROM channels WHERE name='gpt'", [])? == 0
-    {
-        let at = now();
-        c.execute(
-            "INSERT INTO channels(name,type,base_url,chat_path,models,headers,model_map,created_at,updated_at) VALUES('gpt','gpt',?,'/responses',?,'{}','{}',?,?)",
-            params![base(), json!(all).to_string(), at, at],
-        )?;
     }
     c.execute(
         "UPDATE channels SET models=?,updated_at=? WHERE name='gpt' AND type='gpt'",

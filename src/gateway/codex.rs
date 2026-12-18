@@ -343,6 +343,9 @@ pub(super) async fn start(
         payload.as_object_mut().unwrap().remove(k);
     }
     payload["model"] = json!(r.mapped);
+    if payload["prompt_cache_key"].is_string() {
+        payload["prompt_cache_key"] = json!(session_id);
+    }
     if let Some(s) = payload["input"].as_str() {
         payload["input"] = json!([{"role":"user","content":[{"type":"input_text","text":s}]}])
     }
@@ -397,10 +400,8 @@ pub(super) async fn start(
     let mut res = if let Some(session) = ws {
         session.create(app, r, payload, session_id).await?
     } else {
-        let req = pool::native::request(app, r.aid, reqwest::Method::POST, path)
-            .await?
-            .header("session_id", session_id);
-        channels::with_headers(req, &r.policy["header_overrides"])?
+        let req = pool::native::request(app, r.aid, reqwest::Method::POST, path).await?;
+        pool::native::session_headers(req, &r.policy["header_overrides"], session_id)?
             .timeout(Duration::from_secs(r.timeout))
             .json(&payload)
             .send()
@@ -493,11 +494,65 @@ impl ChatChoice {
     }
 }
 
+// Some proxies omit Content-Type. Inspect only the start and replay the bytes
+// so a split SSE field or JSON object is still parsed by the normal decoder.
+pub(super) async fn identify(
+    mut res: reqwest::Response,
+    limit: usize,
+) -> Result<reqwest::Response> {
+    if res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|h| !h.is_empty())
+    {
+        return Ok(res);
+    }
+    let mut prefix = Vec::new();
+    let mime = loop {
+        let chunk = res
+            .chunk()
+            .await
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        if chunk.len() > limit.saturating_sub(prefix.len()) {
+            return Err(invalid());
+        }
+        prefix.extend_from_slice(&chunk);
+        let start = prefix.trim_ascii_start();
+        if start.starts_with(b"{") {
+            break "application/json";
+        }
+        if ["data:", "event:", ":", "id:", "retry:"]
+            .iter()
+            .any(|s| start.starts_with(s.as_bytes()))
+        {
+            break "text/event-stream";
+        }
+        if start.len() >= 6 || prefix.len() >= 4096 {
+            return Err(invalid());
+        }
+    };
+    let mut head = axum::http::Response::builder()
+        .status(res.status())
+        .version(res.version());
+    *head.headers_mut().unwrap() = std::mem::take(res.headers_mut());
+    head.headers_mut().unwrap().remove(header::CONTENT_TYPE);
+    *head.extensions_mut().unwrap() = std::mem::take(res.extensions_mut());
+    let stream = futures_util::stream::once(async move { Ok(Bytes::from(prefix)) })
+        .chain(res.bytes_stream());
+    Ok(head
+        .header(header::CONTENT_TYPE, mime)
+        .body(reqwest::Body::wrap_stream(stream))
+        .unwrap()
+        .into())
+}
+
 pub(super) async fn collect_chat(
     res: reqwest::Response,
     limit: usize,
     expected: u64,
 ) -> Result<Value> {
+    let res = identify(res, limit).await?;
     if !res
         .headers()
         .get(header::CONTENT_TYPE)
@@ -567,11 +622,12 @@ pub(super) async fn collect(res: reqwest::Response) -> Result<Value> {
     collect_limit(res, 64 * 1024 * 1024).await
 }
 pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Result<Value> {
+    let res = identify(res, limit).await?;
     if !res
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|s| s.to_str().ok())
-        .is_none_or(|s| s.starts_with("text/event-stream"))
+        .is_some_and(|s| s.starts_with("text/event-stream"))
     {
         let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
             .map_err(|_| invalid())?;
@@ -604,6 +660,27 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_content_type_preserves_json_and_split_sse_with_limits() {
+        let untyped = |body| axum::http::Response::new(body).into();
+        let reply = json!({"id":"ok","status":"completed","output":[]});
+        let json = || untyped(reqwest::Body::from(format!("  {reply}")));
+        assert_eq!(collect_limit(json(), 256).await.unwrap(), reply);
+        assert!(collect_limit(json(), 8).await.is_err());
+        let event = json!({"type":"response.completed","response":reply});
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"da")),
+            Ok(Bytes::from(format!("ta: {event}\n\n"))),
+        ]);
+        let sse = untyped(reqwest::Body::wrap_stream(chunks));
+        assert_eq!(collect_limit(sse, 256).await.unwrap(), reply);
+        assert!(
+            collect_limit(untyped(reqwest::Body::from("invalid")), 256)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn responses_request_translates_chat_shape() {

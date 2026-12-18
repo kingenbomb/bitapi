@@ -58,6 +58,8 @@ cargo build --release --locked
 
 Windows PowerShell 运行 `.\target\release\bit-api.exe`。手动运行时将变量导出至进程环境，程序不会自行读取 `.env`。用 `BITAPI_DB` 指定数据库，用 `BITAPI_HOST` 和 `BITAPI_PORT` 修改监听地址。更改地址后同步修改 `BITAPI_SITE_URL`。
 
+原生 GPT 请求默认使用客户端版本 `0.177.4`，可通过 `BITAPI_GPT_CLIENT_VERSION` 统一调整版本头和 User-Agent。上游会话标识由网关生成，账号的自定义请求头不能覆盖 `session_id`。无需新建渠道或迁移数据库。
+
 ## systemd
 
 在目标平台构建发行版，将程序放到 `/opt/bit-api/target/release/bit-api`。服务使用系统用户和组 `bitapi`。准备 `/opt/bit-api/data` 并让该用户可写，应用代码和静态资源只需可读。可选的 `/opt/bit-api/.env` 由 systemd 加载，限制文件权限。样板仅允许写入数据目录和独立临时目录。

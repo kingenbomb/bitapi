@@ -43,13 +43,8 @@ impl Client {
     }
     fn request(&self, path: &str, method: reqwest::Method) -> Result<reqwest::RequestBuilder> {
         let url = endpoint(&format!("{}/{path}", backend()))?;
-        let mut req = self
-            .http
-            .request(method, url)
+        let mut req = client_headers(self.http.request(method, url))
             .bearer_auth(required(&self.auth, "access_token")?)
-            .header("originator", "codex_cli_rs")
-            .header("version", opt("GPT_CLIENT_VERSION", "0.166.0"))
-            .header(reqwest::header::USER_AGENT, format!("codex_cli_rs/{}", opt("GPT_CLIENT_VERSION", "0.166.0")))
             .timeout(Duration::from_secs(25));
         if !text(&self.auth["account_id"]).is_empty() {
             req = req.header("chatgpt-account-id", text(&self.auth["account_id"]))

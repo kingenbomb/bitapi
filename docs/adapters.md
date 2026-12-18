@@ -10,7 +10,9 @@
 
 客户端可对 `/v1/responses` 和 `/backend-api/codex/responses` 使用 HTTP 或 WebSocket。原生工具仅路由到能保留其语义的渠道。开启工具命名空间展开后，服务会还原返回事件中的工具名，遇到同名冲突会拒绝请求。续接绑定调用身份，WebSocket 与 HTTP 共用计费。
 
-原生 GPT 的 WebSocket 默认关闭。在号池中编辑账号，选择「跨轮重连」可逐轮建立上游连接，选择「保持上游连接」只在同一客户端连接内复用。切换账号、凭据、代理或覆盖请求头时重新连接。网页专用生图和部分自定义传输选项不受支持。生图请使用支持该能力的兼容渠道。集成测试 `native_authorization_single_use_and_streaming` 使用本机模拟服务。
+原生 GPT 按用户、密钥和分组隔离会话。客户端可传 `prompt_cache_key`，或依次使用 `session_id`、`x-session-id`、`x-codex-session-id` 请求头。网关取首个非空值，结合授权范围和上游账号生成会话标识，未指定时按授权范围生成。相同会话优先复用同渠道、同优先级内的账号，`previous_response_id` 续聊优先使用原账号。上游是否命中提示缓存以实际用量为准。
+
+原生 GPT 的 WebSocket 默认关闭。在号池中编辑账号，选择「跨轮重连」可逐轮建立上游连接，选择「保持上游连接」只在同一客户端连接内复用。切换会话、账号、凭据、代理或覆盖请求头时重新连接。网页专用生图和部分自定义传输选项不受支持。生图请使用支持该能力的兼容渠道。运行 `cargo test --locked --test rust_gateway native_authorization_single_use_and_streaming` 可用本地模拟服务检查会话隔离、连接复用和扣费。
 
 ## 账号管理
 

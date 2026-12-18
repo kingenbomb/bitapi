@@ -30,6 +30,7 @@ fn version(row: &Value) -> String {
         "pool_kind",
         "paused",
         "expired",
+        "native_auth",
         "ready",
     ] {
         obj.as_object_mut().unwrap().remove(k);

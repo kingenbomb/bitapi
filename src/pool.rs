@@ -36,13 +36,16 @@ const FIELDS: [&str; 17] = [
     "status",
     "account_type",
 ];
-pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
-    for (field, since) in [
+fn quota_windows() -> [(&'static str, i64); 4] {
+    [
         ("quota_limit", 0),
         ("quota_daily_limit", reports::today()),
         ("quota_weekly_limit", now() - 7 * 86400),
         ("window_cost_limit", now() - 18000),
-    ] {
+    ]
+}
+pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
+    for (field, since) in quota_windows() {
         let limit = num(&v[field]);
         if limit <= 0. {
             continue;
@@ -114,12 +117,28 @@ fn options(c: &Connection) -> Result<Value> {
     )
 }
 fn query(c: &Connection, cx: &Call, field: Option<i64>) -> Result<(String, Vec<Value>)> {
-    let enabled: Vec<_> = channels::load(c)?
+    let channels = channels::load(c)?;
+    let native = channels
+        .iter()
+        .any(|ch| ch["name"] == "gpt" && ch["type"] == "gpt");
+    let enabled: Vec<_> = channels
         .into_iter()
         .filter(|ch| ch["disabled"] == false)
         .map(|ch| ch["name"].clone())
         .collect();
-    let mut p = vec![json!(now()), json!(enabled)];
+    let mut p = vec![
+        json!(now()),
+        json!(enabled),
+        json!(native),
+        json!(edition::current().legacy_accounts),
+    ];
+    // Apply the same limits before filtering and pagination as in the per-account view.
+    let mut limits = String::new();
+    for (field, since) in quota_windows() {
+        p.push(json!(since));
+        limits.push_str(&format!(" AND CASE WHEN base.{field}>0 THEN coalesce((SELECT sum(account_cost) FROM usage_logs
+            WHERE upstream_account_id=base.id AND id>coalesce(base.quota_reset_log_id,0) AND created_at>=?{} AND account_cost IS NOT NULL),0)<base.{field} ELSE TRUE END",p.len()));
+    }
     let mut w = String::from("1=1");
     if let Some(id) = field {
         w.push_str(" AND id=?");
@@ -174,10 +193,21 @@ fn query(c: &Connection, cx: &Call, field: Option<i64>) -> Result<(String, Vec<V
         p.extend(vec![json!(s); 4]);
     }
     let sql=format!("WITH base AS (SELECT accounts.*,{TYPE} kind,coalesce(json_extract(meta,'$.admin_paused'),0) paused,
-        account_expires_at>0 AND account_expires_at<=?1 expired FROM accounts),
+        account_expires_at>0 AND account_expires_at<=?1 expired,
+        channel='gpt' AND ?3=1 AND (coalesce(json_extract(secret,'$.native'),'')!='' OR
+            (?4=1 AND json_extract(secret,'$.native') IS NULL AND (coalesce(token,'')!='' OR
+             coalesce(json_extract(secret,'$.access_token'),'')!='' OR coalesce(json_extract(secret,'$.refresh_token'),'')!=''))) native_auth
+        FROM accounts),
         list AS (SELECT *,CASE WHEN kind='apikey' THEN 'key' ELSE 'account' END pool_kind,
         status='active' AND paused=0 AND temp_until<=?1 AND upstream_until<=?1 AND (auto_pause_on_expired=0 OR NOT expired) AND
-        (kind='apikey' OR channel='gpt') AND (coalesce(proxy_id,0)=0 OR proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!='')) AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND coalesce(json_extract(meta,'$.shared_key'),0)=coalesce((SELECT shared_key FROM channels WHERE name=base.channel),0) AND channel IN (SELECT value FROM json_each(?2)) ready FROM base)
+        CASE WHEN channel='gpt' AND ?3=1 THEN
+          CASE WHEN json_type(meta,'$.parent_account_id')='integer' THEN EXISTS (
+            SELECT 1 FROM base parent WHERE parent.id=json_extract(base.meta,'$.parent_account_id')
+            AND parent.native_auth AND parent.status='active' AND parent.paused=0 AND parent.temp_until<=?1
+            AND (parent.auto_pause_on_expired=0 OR NOT parent.expired))
+          ELSE native_auth END
+        ELSE kind='apikey' AND coalesce(json_extract(secret,'$.api_key'),'')!='' END AND
+        (coalesce(proxy_id,0)=0 OR proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!='')) AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND coalesce(json_extract(meta,'$.shared_key'),0)=coalesce((SELECT shared_key FROM channels WHERE name=base.channel),0) AND channel IN (SELECT value FROM json_each(?2)) {limits} ready FROM base)
         SELECT * FROM list WHERE {w}");
     Ok((sql, p))
 }
@@ -288,8 +318,7 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
             json!(sec["refreshable"] == true || !text(&sec["refresh_token"]).is_empty());
         item["paused"] = json!(row["paused"] == 1);
         item["expired"] = json!(row["expired"] == 1);
-        item["schedulable"] =
-            json!(row["ready"] == 1 && !over_limit(c, &row)? && (item["has_api_key"] == true || row["channel"] == "gpt"));
+        item["schedulable"] = json!(row["ready"] == 1);
         let label = if item["paused"] == true {
             "已停用"
         } else if int(&row["temp_until"]) > at {
