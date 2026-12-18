@@ -222,7 +222,9 @@ pub(super) async fn change(app: &App, b: &Value) -> Result<Value> {
     if !item["integrity"].is_string() || item["integrity"] != b["integrity"] {
         return Err(Error::conflict("版本已变更"));
     }
-    let next = match required(b, "action")? {
+    let action = required(b, "action")?;
+    let original = item.clone();
+    let next = match action {
         "enable" => {
             item["enabled"] = json!(true);
             if guard.as_mut().is_some_and(|v| v.worker.alive()) {
@@ -235,14 +237,30 @@ pub(super) async fn change(app: &App, b: &Value) -> Result<Value> {
             item["enabled"] = json!(false);
             None
         }
-        "uninstall" if item["enabled"] != true => {
+        "uninstall" | "delete" if action == "delete" || item["enabled"] != true => {
+            if action == "delete" {
+                lifecycle::confirm(b, FINGERPRINT)?;
+            }
             item = json!({});
             None
         }
         _ => return Err(Error::conflict("请检查插件状态")),
     };
     let saved = item.clone();
-    app.db.run(move |c| put_setting(c, PAGE, &saved)).await?;
+    let deleting = action == "delete";
+    app.db
+        .run(move |c| {
+            write(c, |tx| {
+                if setting(tx, PAGE, json!({}))? != original {
+                    return Err(Error::conflict("版本已变更"));
+                }
+                if deleting {
+                    lifecycle::delete(tx, &format!("package:{FINGERPRINT}"))?;
+                }
+                put_setting(tx, PAGE, &saved)
+            })
+        })
+        .await?;
     *guard = next;
     let mut result = extension(app, item);
     if result.is_object() {

@@ -4234,6 +4234,16 @@ async fn marketplace_upload_upgrade_and_run() {
     s.operate(up, "disable", json!({})).await;
     s.operate(up, "uninstall", json!({})).await;
     assert_eq!(s.get("admin/plugins").await["extensions"], json!([]));
+    let item = &s.install_local("tools", "3.0.0", script, false).await["extension"];
+    s.operate(item, "enable", json!({})).await;
+    value(s.magpie("extension",json!({"package":item["package"],"integrity":item["integrity"],"action":"delete","confirm":item["package"]})).await).await;
+    assert_eq!(s.get("admin/plugins").await["extensions"], json!([]));
+    assert_eq!(
+        s.upload(sample_bundle("tools", "4.0.0", script, true))
+            .await
+            .status(),
+        409
+    );
 }
 #[tokio::test]
 async fn marketplace_page_agent_middleware() {
@@ -4298,6 +4308,16 @@ async fn local_provider_upgrade_is_atomic_and_preserves_distinct_switches() {
         assert_eq!(row["update"]["history"][0]["previous"], "1.0.0");
         assert_eq!(row["update"]["history"].as_array().unwrap().len(), 2);
     }
+    let removed = &rows[1];
+    let id = removed["id"].as_str().unwrap();
+    s.post(
+        &format!("admin/plugins/providers/{id}"),
+        json!({"action":"delete","confirm":id,"integrity":removed["integrity"]}),
+    )
+    .await;
+    let replaced = s.install_local("provider", "3.0.0", &both, false).await;
+    assert_eq!(replaced["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(replaced["providers"][0]["id"], rows[0]["id"]);
 }
 
 #[tokio::test]

@@ -524,6 +524,9 @@ impl Ticket {
 
 pub struct Outcome {
     pub reason: &'static str,
+    pub user_agent: String,
+    pub upstream_endpoint: Option<String>,
+    pub upstream_request_id: Option<String>,
     pub channel: String,
     pub account: i64,
     pub multiplier: f64,
@@ -590,6 +593,15 @@ impl Ticket {
         snap["group_name"] = self.group["name"].clone();
         snap["end_reason"] = json!(out.reason);
         snap["client_ip"] = json!(self.ip.to_string());
+        if !out.user_agent.is_empty() {
+            snap["user_agent"] = json!(out.user_agent);
+        }
+        if let Some(path) = out.upstream_endpoint {
+            snap["upstream_endpoint"] = json!(path);
+        }
+        if let Some(id) = out.upstream_request_id {
+            snap["upstream_request_id"] = json!(id);
+        }
         if let Some(team) = self.team.as_object() {
             snap.as_object_mut().unwrap().extend(team.clone());
         } else {

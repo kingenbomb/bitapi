@@ -2331,6 +2331,8 @@ a.dash-row:hover b { color:var(--console-accent); }
 .plugin-card p { margin:0; }
 .plugin-card footer { margin-top:auto; padding-top:14px; border-top:1px solid var(--console-line); gap:8px; flex-wrap:wrap; }
 .plugin-card footer>span:first-child { margin-right:auto; }
+.plugin-delete { display:grid; gap:14px; line-height:1.65; overflow-wrap:anywhere; }
+.plugin-delete code { user-select:all; font-weight:600; color:var(--console-ink); }
 .plugin-info { overflow-wrap:anywhere; }
 .plugin-connect { display:grid; gap:12px; margin:12px 0 22px; }
 .plugin-connect .provider-heading { margin:0; }

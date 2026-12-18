@@ -83,19 +83,50 @@ html.dark .usage-badge.group { --tone:#c4acff; }
 .usage-table .usage-datum:nth-child(3) { color:var(--console-positive)!important; }
 .usage-table .usage-datum svg { width:13px; height:13px; }
 .usage-table .admin-identity { overflow-wrap:anywhere; text-align:left; }
-.usage-table .admin-latency { border-left:2px solid var(--console-signal); padding-left:7px; }
+.log-paths { display:grid; gap:5px; font-size:13px; color:var(--console-secondary); }
+.log-path { display:grid; grid-template-columns:auto minmax(0,1fr); gap:9px; }
+.log-path > span:first-child { color:var(--console-muted); }
+.log-id { display:flex; align-items:center; gap:6px; border:0; background:transparent; color:var(--console-secondary); max-width:100%;
+  font:12.5px/1.5 ui-monospace,Consolas,monospace; text-align:left; padding:0; cursor:pointer; overflow-wrap:anywhere; }
+.log-id span,.log-agent,.log-th > span:first-child { display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.log-id svg { flex:none; opacity:.65; }
+.log-id:hover { color:var(--console-accent); }
+.log-agent { font-size:13px; color:var(--console-secondary); }
+.log-agent-full { overflow-wrap:anywhere; }
+.log-th { position:relative; display:block; user-select:none; }
+.log-th > span:first-child { cursor:grab; }
+.log-resize { position:absolute; width:13px; top:50%; right:-16px; height:28px; transform:translateY(-50%); cursor:col-resize; touch-action:none; }
+.log-resize::before { content:""; display:block; width:2px; height:100%; border-radius:2px; margin:auto; background:var(--console-line); }
+.log-resize:is(:hover,:active,:focus-visible)::before { background:var(--console-accent); }
+.log-picker { padding:12px 10px; box-sizing:border-box; color:var(--console-ink); }
+.log-picker footer { display:flex; justify-content:flex-end; padding:12px 7px 0; }
+.log-picker header { display:flex; justify-content:space-between; align-items:center; padding:0 7px; }
+.log-picker p { color:var(--console-muted); font-size:12px; margin:4px 7px 12px; }
+.log-choices { max-height:min(60vh,510px,calc(100dvh - 230px)); overflow:auto; overscroll-behavior:contain; }
+.log-field { display:grid; align-items:center; grid-template-columns:15px 1fr 25px 25px 58px; gap:4px; padding:6px; border-radius:6px; font-size:13px; }
+.log-field:hover,.log-field:focus-within { background:color-mix(in srgb,var(--console-accent) 6%,transparent); }
+.log-field label { cursor:pointer; display:flex; align-items:center; gap:6px; }
+.log-handle { cursor:grab; color:var(--console-muted); font-size:17px; }
+.log-field button { border:0; background:none; font-size:16px; cursor:pointer; color:var(--console-secondary); border-radius:4px; }
+.log-field button:hover { background:var(--console-line); }
+.log-field input { accent-color:var(--console-accent); margin:0; }
+.log-field input[type=number] { box-sizing:border-box; width:100%; border-radius:6px; border:1px solid var(--console-line); background:var(--console-surface); color:inherit; padding:4px; text-align:center; font:inherit; }
+.log-field :disabled { opacity:.48; cursor:default; }
+.log-field.drop-target,.log-th.drop-target { box-shadow:inset 0 2px var(--console-accent); }
 .usage-page .usage-list { border-top:var(--ui-panel); }
 .usage-list article {
   display:grid; gap:8px; padding:var(--ui-inset); color:var(--console-secondary); font-size:13px;
   font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
 }
 .usage-list article + article { border-top:var(--ui-panel); }
-.usage-list article :is(header,footer,div) { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; }
-.usage-list article strong { flex:1; color:var(--console-ink); font-size:14px; }
-.usage-list article footer { justify-content:space-between; }
-.mobile-tokens span:first-child { color:var(--console-signal); }
-.mobile-tokens span:nth-child(2) { color:var(--console-positive); }
-.mobile-tokens span:last-child { color:var(--console-warning); }
+.usage-list .log-mobile-field { display:grid; align-items:center; grid-template-columns:85px minmax(0,1fr); gap:4px; }
+.usage-list .log-mobile-field > span { font-size:12px; color:var(--console-muted); }
+.usage-list .log-mobile-field .usage-date { white-space:normal; }
+.usage-list .usage-hint { min-height:26px; padding-block:0; }
+.usage-list .log-mobile-field > div { min-width:0; }
+@media (max-width:860px) {
+  .usage-page .record-live .record-refresh { position:static; }
+}
 @container usage (max-width:1050px) {
   .console-content .usage-summary { gap:12px; }
   .console-content .usage-summary article { padding:16px 13px; min-height:100px; }

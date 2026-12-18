@@ -99,6 +99,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         }
         ("POST" | "PUT", ["admin", "checkout", tail @ ..]) => payment::manage(c, cx, uid, tail),
         ("GET", ["admin", "plugins"]) => market::plugins(app, c, uid),
+        ("POST", ["admin", "plugins", "deployed"]) => market::lifecycle::change(app, c, &cx.body),
         ("POST", ["admin", "plugins", "shared-key"]) => sharing::update(c, &cx.body),
         ("GET", ["admin", "share", "contributions"]) => {
             sharing::contributions(c, cx.n("limit", 200))

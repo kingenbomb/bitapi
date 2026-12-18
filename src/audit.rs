@@ -84,7 +84,7 @@ fn snapshot(c: &Connection, path: &str) -> Result<Value> {
         _ => Ok(Value::Null),
     }
 }
-fn agent(raw: &str) -> String {
+pub(crate) fn agent(raw: &str) -> String {
     let prefix = raw.chars().take(300).collect::<String>();
     let lower = prefix.to_ascii_lowercase();
     if ["bearer ", "sk-", "key=", "key:"]

@@ -85,9 +85,9 @@ impl App {
         let Ok(permit) = self.alerts.slots.clone().try_acquire_owned() else {
             return;
         };
-        if !self.alerts.due(kind, key, now()) {
-            return;
-        }
+        let db = self.db.clone();
+        let alerts = self.alerts.clone();
+        let key = key.to_owned();
         let req = self
             .client
             .post(url.clone())
@@ -95,6 +95,14 @@ impl App {
             .timeout(Duration::from_secs(5));
         tokio::spawn(async move {
             let _permit = permit;
+            if !db
+                .run(|c| edition::plugin_enabled(c, "alert_webhook"))
+                .await
+                .unwrap_or(false)
+                || !alerts.due(kind, &key, now())
+            {
+                return;
+            }
             if !req.send().await.is_ok_and(|r| r.status().is_success()) {
                 eprintln!("Webhook delivery failed for {kind}")
             }

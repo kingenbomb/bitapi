@@ -10,7 +10,13 @@
 
 ## 后台插件商城
 
-管理员打开 `/portal#/admin?tab=plugins`。`GET /api/admin/plugins` 返回反代插件 `providers`、模型指纹检测 `pages`、已安装的扩展 `extensions`、共享 Key `shared`、部署插件 `deployed` 和奖励候选 `reward_channels`。插件目录按需联网读取。内置通知扩展只展示加载情况。
+管理员打开 `/portal#/admin?tab=plugins`。`GET /api/admin/plugins` 返回反代插件 `providers`、模型指纹检测 `pages`、已安装的扩展 `extensions`、共享 Key `shared`、部署插件 `deployed` 和奖励候选 `reward_channels`。插件目录按需联网读取。
+
+### 停用和永久删除
+
+- 停用会停止新调用，之后可启用。「删除」要求输入完整标识，确认后从本站移除并永久禁止同一标识恢复或再次安装。重启、升级或同包更新不会重新启用。已绑定渠道的供应商须先处理关联渠道。原有「卸载」只解除安装，仍允许重装。
+- 删除共享 Key 插件会清除奖励规则，已入池的 Key、历史贡献和账单保留。部署插件按站点持久化停用或删除状态，保留编译程序、部署配置和磁盘上的插件文件。迁移站点须保留 `settings` 中的 `plugin_lifecycle`。
+- 管理员调用 `POST /api/admin/plugins/deployed` 传 `id`、`action`（`enable`、`disable` 或 `delete`）。共享 Key、供应商、扩展和页面沿用各自状态接口。永久删除均传 `action=delete` 和 `confirm`，后者须匹配插件 ID，扩展和页面填包名。第三方插件还要传当前 `integrity`。删除后列表不再包含该项，已删的 `shared` 返回 `null`。
 
 管理员点「确认安装」后，弹窗显示当前步骤、已收字节、平均速度和用时。下载源提供总大小时还会显示百分比和预计剩余时间。刷新页面后可在商城继续查看自己的安装进度。国内下载镜像开关保存在当前浏览器，仅对插件主包生效。镜像未同步或内容不匹配时自动使用官方源。
 
@@ -54,7 +60,7 @@
 | `GET /api/admin/plugins/magpie` | 供应商目录 `entries`、扩展目录 `extensions`、自定义来源 `sources` 及运行环境。服务端缓存 15 分钟，`?refresh=true` 主动更新。 |
 | `GET /api/admin/plugins/magpie/search` | 传 `source=npm` 或 `source=github`、关键词或 GitHub 仓库链接 `q` 和页号 `page`（1–10），返回 `items`、`more` 和 `error`。 |
 | `POST /api/admin/plugins/magpie/sources` | 用 `urls` 数组更新自定义目录。 |
-| `POST /api/admin/plugins/magpie/extension` | 传 `package`、`integrity` 和 `action`。支持 `enable`、`disable`、`options`、`run`、`uninstall`，用 `data` 传入配置或参数，保存配置时 `gateway` 控制中间件接入。 |
+| `POST /api/admin/plugins/magpie/extension` | 传 `package`、`integrity` 和 `action`。支持 `enable`、`disable`、`options`、`run`、`uninstall`、`delete`，用 `data` 传入配置或参数，保存配置时 `gateway` 控制中间件接入。 |
 | `GET /api/admin/plugins/magpie/lookup` | 传 `package` 和可选精确 `version`，仅查询发布元数据。单版本接口临时不可达时，会从同一 npm 源的版本列表核对目标版本。不会下载或执行安装包。 |
 | `POST /api/admin/plugins/magpie/preview` | 传 `package` 和可选 `version`，GitHub 搜索结果如有 `revision` 一并回传。只读取版本和清单信息，不执行插件。 |
 | `POST /api/admin/plugins/magpie/install` | 回传核对过的 `package`、`version`、`integrity`、`previous` 和 `trusted: true`。GitHub 安装须回传 `revision`，`integrity` 绑定仓库、提交和清单。npm 可传 `mirror: true` 优先使用国内镜像。供应商安装成功返回 `providers`，模型指纹检测另返回 `page`，四类扩展返回 `extension`。 |
@@ -63,7 +69,7 @@
 | `GET /api/admin/plugins/magpie/connect` | 自动登录用 `X-Magpie-Login` 传本次 `session`，仅返回 `ready`。 |
 | `POST /api/admin/plugins/magpie/connect/finish` | 同一管理员会话提交 `session`，按提示附上 `code`（授权码或完整回调地址）、`models` 或 `cancel: true`。成功返回渠道与模型，不返回账号凭据。 |
 | `GET /api/admin/plugins/magpie/progress` | 返回当前管理员的 `progress`，空闲时为 `null`。`GET /api/admin/plugins` 的 `installation` 提供相同数据。`received` 与 `total` 以字节计，未知总大小时 `total` 为 `null`。 |
-| `POST /api/admin/plugins/magpie/fingerprint/state` | 传当前 `integrity` 和 `action`，支持 `enable`、`disable`、`uninstall`。卸载前须停用。 |
+| `POST /api/admin/plugins/magpie/fingerprint/state` | 传当前 `integrity` 和 `action`，支持 `enable`、`disable`、`uninstall`、`delete`。卸载前须停用。 |
 | `GET /api/admin/plugins/magpie/fingerprint/ui` | 仅在启用时返回隔离页面所需模块与样式。 |
 | `/api/admin/plugins/magpie/fingerprint/api/{path}` | 管理员会话代理插件的 JSON 请求和实时事件流，目标固定为本机插件服务。 |
 | `POST /api/admin/plugins/providers/{id}` | 按返回的供应商 ID 执行 `enable`、`disable`、`uninstall`。模型查询走同一路径下的 `/models`，新建渠道时 `type` 填该 ID。 |
@@ -81,7 +87,7 @@
 
 | 管理员接口 | 约定 |
 | --- | --- |
-| `POST /api/admin/plugins/providers/anthropic-messages` | `action` 为 `install`、`enable`、`disable`、`uninstall` 或 `upgrade`。安装及升级后默认停用。升级仅用于安装版本与当前随服务发布的版本不一致时。 |
+| `POST /api/admin/plugins/providers/anthropic-messages` | `action` 为 `install`、`enable`、`disable`、`uninstall`、`delete` 或 `upgrade`。安装及升级后默认停用。升级仅用于安装版本与当前随服务发布的版本不一致时。 |
 | `POST /api/admin/plugins/providers/anthropic-messages/models` | 提交 `base_url` 和一把 `api_key`，返回 `models` 数组。仅供已启用的插件使用。 |
 | `POST /api/admin/channels` | `type` 为 `anthropic-messages`，传入 `name`、`base_url`、`models` 和可选的 `model_map`、`timeout`、`key_concurrency`、`notes`。插件固定使用 `/messages` 和 Key 池鉴权，禁止自定义请求头。 |
 | `POST /api/admin/channels/{name}/test` | 提交 `model`，可选 `stream: true` 测试插件的完整流式返回。导入、定价和上下线沿用[渠道管理](adapters.md)。 |

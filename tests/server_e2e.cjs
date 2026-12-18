@@ -167,6 +167,7 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   const upstream = await listen(http.createServer((req, res) => {
     requests.push([req.url, req.headers.authorization]);
     req.resume();
+    res.setHeader('x-request-id', 'vendor-trace-789');
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ id: 'local-test', object: 'chat.completion', model: 'local',
       choices: [{ index: 0, message: {role: 'assistant', content: 'ok'}, finish_reason: 'stop' }],
@@ -250,7 +251,7 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   const key = async quota => (await api('/api/keys', { name: 'local-' + quota, quota, allowed_models: ['local'] }, buyer)).key;
   const send = (credential, rid, status) => api('/v1/chat/completions',
     {model: 'local', messages: [{role: 'user', content: 'hi'}], max_tokens: 20},
-    credential, status, 'POST', {'X-Request-ID': rid});
+    credential, status, 'POST', {'X-Request-ID': rid, 'User-Agent':'fixture-client/1.0'});
   const restricted = await key(0.25);
   const limited = (await send(restricted, 'limited', 402)).detail;
   assert.equal(limited.code, 'KEY_QUOTA_EXHAUSTED');
@@ -261,6 +262,20 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   assert.equal((await send(credential, 'once', 200)).choices[0].message.content, 'ok');
   await send(credential, 'once', 409);
   assert.equal(await balance(), 24);
+  const own = await api('/api/usage?request_id=once',null,buyer);
+  const siteLogs = await api('/api/admin/usage?request_id=once',null,admin);
+  for (const entry of [own.recent[0],siteLogs.logs[0]]) {
+    const snap=entry.pricing_snapshot;
+    assert.equal(snap.request_id,'once');
+    assert.equal(snap.user_agent,'fixture-client/1.0');
+    assert.equal(snap.endpoint,'/v1/chat/completions');
+    assert.equal(snap.upstream_endpoint,'/v1/chat/completions');
+    assert.ok(snap.client_ip);
+  }
+  assert.equal(siteLogs.logs[0].pricing_snapshot.upstream_request_id,'vendor-trace-789');
+  assert.doesNotMatch(JSON.stringify(own),/upstream_request_id|vendor-trace-789/);
+  assert.doesNotMatch(await api('/api/usage/export.csv?request_id=once',null,buyer),/upstream_request_id|vendor-trace-789/);
+  assert.match(await api('/api/admin/usage/export.csv?request_id=once',null,admin),/vendor-trace-789/);
   const stats = await api('/api/admin/stats?days=14', null, admin);
   const latest = stats.latest_call_detail;
   assert.equal(typeof stats.latest_call, 'number');
@@ -378,6 +393,39 @@ test('shared keys discover aliases, probe one model without rewards and only rou
   assert.equal(calls.length,before);
   await chat("second",200);
   assert.deepEqual(calls.at(-1),["Bearer fixture-share","beta"]);
+  await api(plugin,{action:"delete",confirm:"other"},token,400);
+  assert.equal((await read()).rewarded_count,1);
+  await api(plugin,{action:"delete",confirm:"shared-key"},token);
+  await api(plugin,{action:"install"},token,409);
+  assert.equal((await api("/api/admin/plugins",null,token)).shared,null);
+  await probe("second",400);
+  assert.equal((await api("/api/admin/share/contributions",null,token)).contributions.length,1);
+  await chat("second",200);
+});
+
+test('permanent plugin deletion survives restart and blocks stale actions',async t=>{
+  const {start}=fixture(t);
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:'plugin@example.org',ADMIN_PASSWORD:'plugin-test-only',BITAPI_PLUGINS:'alert_webhook'};
+  const {api,stop}=await start(env);
+  const {token}=await api('/api/login',{email:env.ADMIN_EMAIL,password:env.ADMIN_PASSWORD});
+  const root='/api/admin/plugins', deployed=root+'/deployed', id='alert_webhook';
+  const remove={id,action:'delete',confirm:id};
+  await api(deployed,remove,null,401);
+  await api(deployed,{...remove,id:'unknown'},token,404);
+  await api(deployed,{id,action:'disable'},token);
+  assert((await api(root,null,token)).deployed.find(p=>p.id===id).disabled);
+  await api(deployed,{id,action:'enable'},token);
+  await api(deployed,{id,action:'delete'},token,400);
+  await api(deployed,remove,token);
+  const provider='anthropic-messages', path=root+'/providers/'+provider;
+  await api(path,{action:'delete',confirm:provider},token);
+  await stop();
+  const next=await start(env);
+  const items=await next.api(root,null,token);
+  assert(!items.deployed.some(p=>p.id===id));
+  assert(!items.providers.some(p=>p.id===provider));
+  await next.api(deployed,{id,action:'enable'},token,404);
+  await next.api(path,{action:'install'},token,404);
 });
 
 test('image edits preserve files, charge once and never fall back to generation on bad input', async t => {

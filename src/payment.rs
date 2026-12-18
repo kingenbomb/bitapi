@@ -221,7 +221,8 @@ pub fn channels(c: &Connection, kind: &str) -> Result<Vec<Value>> {
             "subscription_channels"
         }];
         for n in keys::list_values(&d["payment_providers"])? {
-            if (recharge || edition::payment(&n).is_none_or(|p| p.subscriptions()))
+            if (edition::payment(&n).is_none() || edition::plugin_enabled(c, &n)?)
+                && (recharge || edition::payment(&n).is_none_or(|p| p.subscriptions()))
                 && ready(&d, &n)
                 && (allow.as_array().is_none_or(Vec::is_empty) || channels::has(allow, &n))
             {

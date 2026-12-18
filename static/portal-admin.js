@@ -4625,46 +4625,15 @@
       const chanOpts = computed(() => chans.value.map(c => ({ label:c.name,value:c.name })));
       const focusUser = r => { f.uid = String(r.userId); f.email = ""; query(); };
       const cols = usageColumns((r) => { detail.value = r; }, focusUser);
-      cols.splice(5,0,
-        {title:"上游账号 / 渠道",key:"channel",width:145,render:r=>stack(r.accountId?"#"+r.accountId:"—",r.channel||"—")},
-        {title:"分组 / 类型",key:"group",width:116,render:r=>stack(r.snapshot.group_name||(r.snapshot.group_id?"#"+r.snapshot.group_id:"—"),r.stream?"流式":"非流式")},
-        {title:"入口 / 思考等级",key:"endpoint",width:174,ellipsis:{tooltip:true},render:r=>stack(r.snapshot.endpoint||"—",r.snapshot.reasoning_effort||"—")},
-        {title:"请求 ID",key:"request_id",width:147,ellipsis:{tooltip:true},render:r=>r.rid?h("button",{class:"admin-identity",title:r.rid,onClick:()=>copy(r.rid,"已复制请求 ID")},r.rid.slice(0,17)+(r.rid.length>17?"…":"")):"—"});
-      const elapsed = cols.find(c=>c.key==="ms");
-      cols.splice(cols.indexOf(elapsed),1);
-      cols.splice(5,0,elapsed);
-      elapsed.title="耗时 / 首字";
-      elapsed.width=116;
-      elapsed.render = r => h("button",{class:"admin-latency",onClick:()=>{detail.value=r;},
-        title:"总耗时 / " + (r.fallbackFirst ? "非流式完整响应" : "首字延迟") + (r.ms && r.o ? " · "+tpsOf(r)+" Token/s" : "")},[
-          h("b",{class:r.ms>25000?"admin-error":r.ms>10000?"admin-warning":""},duration(r.ms||null)),
-          h("span",{class:r.frt>5000?"admin-error":r.frt>1500?"admin-warning":""},
-            (r.fallbackFirst?"完整 ":"首字 ")+duration(r.frt)),
-        ]);
-      for (const col of cols) {
-        if(col.key==="detail") col.fixed="right";
-        if(col.key==="t") { col.width=104; col.render=r=>h("span",{class:"usage-date"},absTime(r.t).split(" ").join("\n")); }
-        if(col.key==="model") col.minWidth=170;
-        if(col.key==="email"){col.title="用户 / ID";col.width=155;col.render=r=>stack(
-          h("button",{class:"admin-identity",onClick:()=>focusUser(r),title:r.email},(r.display||r.email.split("@")[0])+" #"+r.userId),r.email);}
-        if(col.key==="i"){
-          col.title="用量";col.width=184;
-          const prior=col.render;
-          col.render=r=>r.snapshot.resolution?stack(r.units+" 张",r.snapshot.resolution):prior(r);
-        }
-        if(col.key==="end") col.width=60;
-        if(col.key==="cost") col.width=101;
-      }
-      const sequence=["email","key","channel","model","group","mode","i","cost","ms","end","t","endpoint","request_id","ip","detail"];
-      cols.sort((a,b)=>sequence.indexOf(a.key)-sequence.indexOf(b.key));
       const rowClass = r => !r.ok ? "row-err" : "";
       const moreCount = computed(() => ["uid","email","keyId","client_ip","reason",...Object.keys(searchFields)]
         .filter(key => f[key] != null && f[key] !== "").length);
       return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,page,pageSize,f,chanOpts,channelError,rowClass,adminLink,
-        ...P.UI.adminColumns(cols),
+        ...P.UI.usageLayout(cols,true),
         pending,ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
         detail, jump, resize, query, reset, exportCsv, exporting, nf, fmt, usd: P.usageAmount, MONO,
         absTime, END_TEXT, tpsOf,
+        copyUpstream:()=>copy(detail.value.upstreamRid,"已复制上游 ID"),
         copyRid: () => detail.value && detail.value.rid
           ? copy(detail.value.rid, "已复制请求 ID") : msg.warning("该记录没有请求 ID"),
       }, s);
@@ -4673,8 +4642,8 @@
 <AdminIntro title="调用记录" note="定位异常请求，核对用量与实扣费用。导出范围与已查询的条件一致，单次最多 10,000 条。"/>
 <div class="console-page-stack usage-page">
   <UsageSummary :totals="totals" :site="live" :error="error"/>
-  <RecordPanel ref="records" title="全站调用">
-    <template #tools><ColumnPicker :options="columnOptions" @select="toggleColumn"/></template>
+  <RecordPanel title="全站调用">
+    <template #tools><UsageColumnPicker :layout="layout"/></template>
     <template #live>
       <div class="console-live-metrics">
         <MetricsPill label="今日余额计费" :value="live.wallet!=null?usd(live.wallet):'—'"/>
@@ -4761,7 +4730,10 @@
         <n-descriptions-item label="密钥">{{ detail.key }}</n-descriptions-item>
         <n-descriptions-item label="调用归属">{{ detail.project }}</n-descriptions-item>
         <n-descriptions-item label="分组">{{detail.snapshot.group_name||'—'}} {{detail.snapshot.group_id?'#'+detail.snapshot.group_id:''}}</n-descriptions-item>
-        <n-descriptions-item label="请求入口">{{detail.snapshot.endpoint||'—'}} · {{detail.stream?'流式':'非流式'}}</n-descriptions-item>
+        <n-descriptions-item label="入站端点">{{detail.endpoint||'—'}} · {{detail.stream?'流式':'非流式'}}</n-descriptions-item>
+        <n-descriptions-item label="上游端点">{{detail.upstreamEndpoint||'—'}}</n-descriptions-item>
+        <n-descriptions-item label="上游 ID"><button v-if="detail.upstreamRid" class="log-id" type="button" @click="copyUpstream" title="复制上游 ID">{{detail.upstreamRid}}<Ic name="copy" :size="14"/></button><span v-else>—</span></n-descriptions-item>
+        <n-descriptions-item label="User-Agent"><span class="log-agent-full">{{detail.agent||'—'}}</span></n-descriptions-item>
         <n-descriptions-item label="上游账号">{{detail.accountId?'#'+detail.accountId:'—'}} {{detail.accountCost!=null?' · '+usd(detail.accountCost):''}}</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.resolution" label="分辨率">{{detail.snapshot.resolution}} · {{detail.units}} 张</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.context_min!=null" label="上下文">{{detail.snapshot.context_min}} – {{detail.snapshot.context_max??'不限'}} Token</n-descriptions-item>
@@ -6200,7 +6172,7 @@
         const linked = providers.value.find(p=>p.id===requested);
         if (linked) { requested=null; open(linked); }
       });
-      const items = computed(()=> (shared.value ? [...extensions.value,...pages.value,...providers.value,shared.value,...deployed.value] : []).map(p=>{
+      const items = computed(()=> [...extensions.value,...pages.value,...providers.value,shared.value,...deployed.value].filter(Boolean).map(p=>{
         if(p.extension) return {...p,category:p.pending?"反代插件":pluginKinds[p.kind],active:p.enabled&&!p.missing,
           status:p.missing?"文件缺失":p.pending?"待适配":p.enabled?(p.gateway?"已接入网关":"已启用"):"已停用"};
         if (pages.value.includes(p)) {
@@ -6213,12 +6185,13 @@
             status:!p.installed?"未安装":p.missing?"文件缺失":p.update_available?"待升级":p.enabled?"已启用":"已停用"};
         }
         const [name,icon,category,summary] = Object.hasOwn(catalog,p.id) ? catalog[p.id] :
-          [p.id,"puzzle","部署插件","管理员在部署时配置的扩展。"];
+          [p.name||p.id,p.channel?"network":"puzzle",p.channel?"渠道插件":"部署插件",
+            p.channel?"提供 "+p.models+" 个模型，与渠道开关同步。":p.summary||"由管理员在部署时配置。"];
         const managed = !!p.policy;
         const active = managed ? p.policy.enabled : p.loaded;
         const status = !p.installed ? (managed ? "未安装" : "未配置") :
-          active ? "已启用" : managed ? "已停用" : "未加载";
-        return {...p, name,icon,category,summary,managed,active,status};
+          active ? "已启用" : managed || p.disabled ? "已停用" : "未加载";
+        return {...p, name,icon,category,summary,managed,active,status,deployment:!managed};
       }));
       const tabs = computed(()=>[
         {key:"all",label:"我的插件",count:items.value.length},
@@ -6365,6 +6338,7 @@
         const data = await catalogData();
         if (!show.value || !current.value?.managed) return;
         sync(data);
+        if (!shared.value) { show.value=false; return; }
         resetForm();
         history();
       });
@@ -6430,7 +6404,47 @@
         dlg.warning({title,content,positiveText:"确认"+title.slice(0,2),negativeText:"取消",
           onPositiveClick:()=>change(action,policy)});
       };
+      const removing=ref(null), typed=ref("");
+      const identifier=p=>p.extension||p.page?p.package:p.id;
+      const impact=p=>p.impact||(p.channel?"渠道将停止接收请求。号池账号和历史账单保留。":
+        p.managed?"将停止接收新 Key。已入池的 Key、贡献记录和已发奖励保留。":
+        p.id==="alert_webhook"?"将停止发送 Webhook 告警。":"将停止运行此插件，历史账单和调用记录保留。");
+      function askDelete(p) {
+        if (busy.value) return;
+        typed.value="";
+        removing.value=p;
+      }
+      async function operate(p,action) {
+        if (busy.value) return false;
+        const path=p.provider?"/admin/plugins/providers/"+encodeURIComponent(p.id):
+          p.extension?"/admin/plugins/magpie/extension":p.page?pageBase+"/state":
+          p.managed?"/admin/plugins/shared-key":"/admin/plugins/deployed";
+        busy.value=p.id+"/"+action;
+        try {
+          await api("POST",path,{id:p.id,package:p.package,integrity:p.integrity,action,
+            confirm:action==="delete"?typed.value:undefined});
+          removing.value=null;
+          if(action==="delete") {
+            show.value=false;
+            selected.value="";
+            if (p.managed) window.dispatchEvent(new Event("bitapi:me-changed"));
+          }
+          await state.reload();
+          if (category.value&&!categories.value.some(c=>c.value===category.value)) category.value=null;
+          const unloaded=action==="enable"&&!items.value.find(item=>item.id===p.id)?.active;
+          if (unloaded) msg.warning("已允许加载，仍需检查部署配置");
+          else msg.success(({enable:"已启用",disable:"已停用",delete:"已永久删除"})[action]+p.name);
+          return true;
+        } catch(e) {msg.error(e.message);return false;}
+        finally {busy.value="";}
+      }
+      function toggleDeployed(p) {
+        if (p.disabled) return operate(p,"enable");
+        dlg.warning({title:"停用"+p.name+"？",content:impact(p)+"之后可重新启用。",
+          positiveText:"确认停用",negativeText:"取消",onPositiveClick:()=>operate(p,"disable")});
+      }
       return {...state,items,tabs,q,scope,category,categories,list,current,pane,show,busy,form,contributions,
+        removing,typed,identifier,askDelete,operate,impact,toggleDeployed,
         canUpload,historyError,reading,history,clear,close,unavailable,adminLink,market,initialPackage,installation,providers,pages,extensions,updateExtension,viewer,pageAction,openPage,showMagpie,installed,manage,
         sourceNames,updateNames,versionLabel,versionState,updatePackage,toggleAuto,upgrade,
         channels,dirty,invalid,open,confirm,change,resetForm,absTime,providerAction,providerLink,updateProvider,recheck,quick};
@@ -6500,7 +6514,10 @@
           <n-button v-else size="small" type="primary" :disabled="!!busy" :loading="busy.startsWith(p.id+'/')"
             @click="providerAction(p,p.missing?'install':p.update_available?'upgrade':p.installed?'enable':'install')">{{p.missing?'重装':p.update_available?'升级':p.installed?'启用':'安装'}}</n-button>
         </template>
-        <n-button v-else-if="!p.managed" secondary size="small" @click="open(p)">查看详情</n-button>
+        <template v-else-if="p.deployment">
+          <n-button size="small" @click="open(p)">详情</n-button>
+          <n-button size="small" :type="p.disabled?'primary':'default'" :disabled="!!busy" @click="toggleDeployed(p)">{{p.disabled?'启用':'停用'}}</n-button>
+        </template>
         <template v-else-if="p.installed">
           <n-button size="small" @click="open(p)">配置</n-button>
           <n-button v-if="p.active || p.policy.amount>0" :type="p.active?'default':'primary'" size="small" :disabled="!!busy" @click="confirm(p.active?'disable':'enable')">{{p.active?'停用':'启用'}}</n-button>
@@ -6509,6 +6526,7 @@
           <n-button quaternary size="small" @click="open(p)">详情</n-button>
           <n-button size="small" type="primary" :loading="busy==='install'" @click="change('install')">安装</n-button>
         </template>
+        <n-button size="small" type="error" quaternary :disabled="!!busy" @click="askDelete(p)">删除</n-button>
       </footer>
     </article>
   </div>
@@ -6623,10 +6641,11 @@
           <div class="plugin-remove"><n-button text type="error" :disabled="!!busy" @click="providerAction(current,'uninstall')">卸载插件</n-button></div>
         </template>
       </template>
-      <template v-else-if="!current.managed">
-        <h3>部署配置</h3>
-        <p>由部署人员在 <code>BITAPI_PLUGINS</code> 中配置模块名 <code>{{current.id}}</code>，重启服务后加载。请先核对该扩展的运行配置。</p>
-        <p v-if="current.installed && !current.active">插件已在配置中，但当前进程未加载。请检查服务启动日志。</p>
+      <template v-else-if="current.deployment">
+        <h3>运行状态</h3>
+        <p v-if="current.disabled">已停用，重新启用后按部署配置加载。</p>
+        <p v-else-if="!current.active">当前没有加载，请核对部署配置。</p>
+        <n-button :disabled="!!busy" @click="toggleDeployed(current)">{{current.disabled?'启用插件':'停用插件'}}</n-button>
       </template>
       <Load v-else :loading="pane.loading.value" :error="pane.error.value" :on-retry="pane.reload">
         <n-alert type="info" :bordered="false">用户自建端点不参与奖励。站点奖励渠道只接收支持对话的 Key 池，同一把 Key 全站仅奖励一次。</n-alert>
@@ -6669,9 +6688,28 @@
           <n-button type="error" secondary :disabled="!!busy" @click="confirm('uninstall')">卸载插件</n-button>
         </div>
       </Load>
+      <div class="plugin-remove"><n-button type="error" text :disabled="!!busy||dirty" @click="askDelete(current)">永久删除插件</n-button></div>
     </div>
   </n-drawer-content>
-</n-drawer>`,
+</n-drawer>
+<n-modal :show="!!removing" preset="card" title="永久删除插件" style="width:min(460px,94vw)"
+  :mask-closable="!busy" :close-on-esc="!busy" :closable="!busy" @update:show="v=>{if(!v&&!busy)removing=null}">
+  <div v-if="removing" class="plugin-delete">
+    <b>{{removing.name}}</b>
+    <n-alert v-if="removing.provider&&removing.channels.length" type="warning">仍关联 {{removing.channels.length}} 个渠道，请先处理关联渠道。删除插件不会自动清空号池。</n-alert>
+    <template v-else>
+      <span>{{impact(removing)}}</span>
+      <n-alert type="error" :bordered="false">删除后本站无法恢复、重新安装或启用该插件。临时停用请取消后选择「停用」。</n-alert>
+      <label>输入 <code>{{identifier(removing)}}</code> 确认删除</label>
+      <n-input v-model:value="typed" :disabled="!!busy" placeholder="输入完整的插件标识" :input-props="{'aria-label':'确认插件标识',autocomplete:'off'}"/>
+    </template>
+  </div>
+  <template #footer><n-space justify="end">
+    <n-button :disabled="!!busy" @click="removing=null">取消</n-button>
+    <n-button type="error" :disabled="!removing||!!busy||typed!==identifier(removing)||!!removing.channels?.length"
+      :loading="!!busy" @click="operate(removing,'delete')">永久删除</n-button>
+  </n-space></template>
+</n-modal>`,
   };
 
   const ModelMonitor = {

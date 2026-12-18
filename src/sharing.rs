@@ -46,13 +46,18 @@ fn allowed(rules: &Value, ch: &Value) -> bool {
             || channels::has(&rules["channels"], text(&ch["name"])))
 }
 pub fn plugins(c: &Connection) -> Result<Value> {
+    let shared = if edition::plugin_enabled(c, "shared-key")? {
+        policy(c)?
+    } else {
+        Value::Null
+    };
     let choices: Vec<_> = channels::load(c)?
         .into_iter()
         .filter(|x| supported(x) && int(&x["shared_key"]) == 0)
         .map(|x| x["name"].clone())
         .collect();
     Ok(
-        json!({"shared":policy(c)?,"providers":[],"pages":[],"extensions":[],"deployed":[],"installation":null,"reward_channels":choices}),
+        json!({"shared":shared,"providers":[],"pages":[],"extensions":[],"deployed":[],"installation":null,"reward_channels":choices}),
     )
 }
 fn validate(c: &Connection, p: &Value) -> Result<Value> {
@@ -89,6 +94,14 @@ fn validate(c: &Connection, p: &Value) -> Result<Value> {
 }
 pub fn update(c: &Connection, b: &Value) -> Result<Value> {
     write(c, |tx| {
+        market::lifecycle::check(tx, "shared-key")?;
+        if b["action"] == "delete" {
+            market::lifecycle::confirm(b, "shared-key")?;
+            market::lifecycle::delete(tx, "shared-key")?;
+            put_setting(tx, "plugin_shared_key", &json!(false))?;
+            tx.execute("DELETE FROM settings WHERE key='share_rewards'", [])?;
+            return Ok(json!({"ok":true}));
+        }
         let state = policy(tx)?;
         let mut rules = state["policy"].clone();
         let action = required(b, "action")?;

@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 
 pub use crate::gateway::{Route, read_response, throttle};
+pub use crate::market::lifecycle::plugin_enabled;
 pub use crate::proxies::client as proxy_client;
 pub use crate::verification::cipher;
 pub mod identity {

@@ -1074,7 +1074,7 @@
 
       const cols = usageColumns((r) => { detail.value = r; });
       const rowClass = (r) => (!r.ok ? "row-err" : "");
-      return Object.assign({ rows, rowClass, totals, detail, ...P.UI.personalColumns(cols),
+      return Object.assign({ rows, rowClass, totals, detail, ...P.UI.usageLayout(cols),
         range, f, modelOpts, keyOpts, reset, query, nf, usd: P.usageAmount, kf, fmt, MONO,
         tpsOf, C, dash, pxCell, absTime, END_TEXT, MODE, POLICY,
         total, page, pageSize, jump, resize, exportCsv, exporting,
@@ -1085,9 +1085,9 @@
     template: `
 <div class="console-page-stack usage-page">
   <UsageSummary ref="summary" :totals="totals" :error="error"/>
-  <RecordPanel ref="records" title="调用记录">
+  <RecordPanel title="调用记录">
     <template #tools>
-      <ColumnPicker :options="columnOptions" @select="toggleColumn"/>
+      <UsageColumnPicker :layout="layout"/>
     </template>
     <template #live>
       <UsageMetrics/>
@@ -1169,6 +1169,9 @@
             <n-text :style="MONO" style="font-size:12.5px">
               {{ dash(detail.rid) }}</n-text>
           </n-descriptions-item>
+          <n-descriptions-item label="入站端点">{{detail.endpoint||'—'}} · {{detail.stream?'流式':'非流式'}}</n-descriptions-item>
+          <n-descriptions-item label="上游端点">{{detail.upstreamEndpoint||'—'}}</n-descriptions-item>
+          <n-descriptions-item label="User-Agent"><span class="log-agent-full">{{detail.agent||'—'}}</span></n-descriptions-item>
           <n-descriptions-item label="计量来源">
             <n-text :style="MONO" style="font-size:12.5px">
               {{ dash(detail.tokenSource) }}</n-text>

@@ -561,6 +561,11 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
     }
     if let Some(ext) = crate::edition::current().channels {
         ext.mount(c, &mut list)?;
+        let states = market::lifecycle::states(c)?;
+        list.retain(|ch| {
+            (ch["private"] != true && ch["type"] != "gpt")
+                || states[format!("channel.{}", text(&ch["name"]))] != "deleted"
+        });
     }
     let disabled = setting(c, "disabled_channels", json!([]))?;
     let routing = setting(c, "channel_routing", json!({}))?;
@@ -852,6 +857,16 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         .ok_or_else(Error::missing)?;
     Ok(json!({"ok":true,"name":name,"channel":row}))
 }
+pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<String>> {
+    market::lifecycle::check(c, &format!("channel.{name}"))?;
+    let mut disabled = crate::keys::list_values(&setting(c, "disabled_channels", json!([]))?)?;
+    disabled.retain(|n| n != name);
+    if off {
+        disabled.push(name.to_string());
+    }
+    put_setting(c, "disabled_channels", &json!(disabled))?;
+    Ok(disabled)
+}
 pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
     let b = &cx.body;
     if path.is_empty() && cx.method == "GET" {
@@ -938,16 +953,10 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
                 Ok(json!({"ok":true,"name":name,"circuit":circuit_view(&Value::Null, now())}))
             }
             ("PATCH", [name, "switch"]) => {
-                let mut disabled =
-                    crate::keys::list_values(&setting(tx, "disabled_channels", json!([]))?)?;
-                disabled.retain(|n| n != name);
-                if b["disabled"]
+                let off = b["disabled"]
                     .as_bool()
-                    .ok_or_else(|| Error::bad("请指定渠道开关"))?
-                {
-                    disabled.push(name.to_string())
-                }
-                put_setting(tx, "disabled_channels", &json!(disabled))?;
+                    .ok_or_else(|| Error::bad("请指定渠道开关"))?;
+                let disabled = set_disabled(tx, name, off)?;
                 Ok(
                     json!({"ok":true,"disabled_channels":disabled,"name":name,"disabled":b["disabled"]}),
                 )

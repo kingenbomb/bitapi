@@ -710,6 +710,7 @@ async fn compatible_request(
     if !allow_stream_retry || payload["stream"] == true || !matches!(status.as_u16(), 400 | 422) {
         return Ok(res);
     }
+    let trace = UpstreamTrace::from_response(&res);
     let raw = read_response_limit(res, 64 * 1024)
         .await
         .unwrap_or_default();
@@ -718,6 +719,7 @@ async fn compatible_request(
         // without retaining or reflecting any provider credentials.
         return Ok(axum::http::Response::builder()
             .status(status)
+            .extension(trace)
             .body(reqwest::Body::from(raw))
             .unwrap()
             .into());
@@ -728,8 +730,10 @@ async fn compatible_request(
     if !res.status().is_success() {
         return Ok(res);
     }
+    let trace = UpstreamTrace::from_response(&res);
     let reply = codex::collect_chat(res, limit, payload["n"].as_u64().unwrap_or(1)).await?;
     Ok(axum::http::Response::builder()
+        .extension(trace)
         .header("content-type", "application/json")
         .body(reqwest::Body::from(reply.to_string()))
         .unwrap()
@@ -772,6 +776,61 @@ fn prefer_gpt_session(choices: &mut [Route], session: &str, preferred: Option<i6
     // A previous_response_id can only continue on its original account.
     if let Some(id) = preferred {
         choices.sort_by_key(|r| r.aid != id);
+    }
+}
+
+// Never expose a configured host, tenant prefix, credentials or query string.
+// Synthetic responses have no observable upstream path or request ID.
+#[derive(Clone, Default)]
+struct UpstreamTrace {
+    endpoint: Option<String>,
+    id: Option<String>,
+}
+impl UpstreamTrace {
+    fn from_response(res: &reqwest::Response) -> Self {
+        if let Some(trace) = res.extensions().get::<Self>() {
+            return trace.clone();
+        }
+        let path = res.url().path().trim_end_matches('/');
+        let endpoint = [
+            "/chat/completions",
+            "/responses/compact",
+            "/responses",
+            "/messages",
+            "/embeddings",
+            "/images/generations",
+            "/images/edits",
+            "/audio/speech",
+            "/audio/transcriptions",
+            "/videos/generations",
+            "/predictions",
+        ]
+        .iter()
+        .find_map(|suffix| {
+            let prefix = path.strip_suffix(suffix)?;
+            let version = ["/backend-api/codex", "/v1beta", "/v1", "/v2"]
+                .into_iter()
+                .find(|v| prefix.ends_with(v))
+                .unwrap_or("");
+            Some(format!("{version}{suffix}"))
+        });
+        let id = [
+            "x-request-id",
+            "request-id",
+            "x-amzn-requestid",
+            "x-ms-request-id",
+        ]
+        .into_iter()
+        .filter_map(|key| res.headers().get(key)?.to_str().ok())
+        .find(|s| {
+            !s.is_empty()
+                && s.len() <= 160
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+                && !s.to_ascii_lowercase().contains("sk-")
+        })
+        .map(str::to_owned);
+        Self { endpoint, id }
     }
 }
 
@@ -1038,6 +1097,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     };
     let started = Instant::now();
     let mut upstream_failure = false;
+    let mut trace;
     let response = loop {
         let mut attempt = if route.responses_upstream && wire == Wire::Responses {
             cx.body.clone()
@@ -1056,15 +1116,20 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         }
         attempt["model"] = json!(route.mapped);
         channels::apply_param_override(&mut attempt, &route.param_override);
-        let (status, error) =
-            match send_attempt(&app, &route, &cx, image_edit.as_ref(), wire, kind, attempt).await {
-                Ok(r) if r.status().is_success() => break Ok(r),
-                Ok(r) => (
-                    r.status().as_u16(),
-                    Error::upstream(format!("上游返回 HTTP {}", r.status().as_u16())),
-                ),
-                Err(e) => (e.0.as_u16(), e),
-            };
+        let result =
+            send_attempt(&app, &route, &cx, image_edit.as_ref(), wire, kind, attempt).await;
+        trace = result
+            .as_ref()
+            .map(UpstreamTrace::from_response)
+            .unwrap_or_default();
+        let (status, error) = match result {
+            Ok(r) if r.status().is_success() => break Ok(r),
+            Ok(r) => (
+                r.status().as_u16(),
+                Error::upstream(format!("上游返回 HTTP {}", r.status().as_u16())),
+            ),
+            Err(e) => (e.0.as_u16(), e),
+        };
         diagnostics::rejected(&app, &route, status).await;
         if matches!(status, 401..=403 | 429)
             && kind == "chat"
@@ -1093,6 +1158,9 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         slot,
         out: Outcome {
             reason: "error",
+            user_agent: audit::agent(cx.header("user-agent")),
+            upstream_endpoint: trace.endpoint,
+            upstream_request_id: trace.id,
             elapsed: 0,
             first: None,
             output: String::new(),

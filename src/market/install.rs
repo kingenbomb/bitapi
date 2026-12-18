@@ -267,6 +267,16 @@ fn publish(app: &App, c: &Connection, meta: &Value) -> Result<Value> {
             c.execute("DELETE FROM settings WHERE key=?", [state_key(id)])?;
         }
     }
+    // Updating a multi-provider bundle must never bring back a deleted sibling.
+    let mut meta = meta.clone();
+    let states = lifecycle::states(c)?;
+    let providers = meta["providers"]
+        .as_object_mut()
+        .ok_or_else(Error::internal)?;
+    providers.retain(|id, _| states[id] != "deleted");
+    if providers.is_empty() {
+        return Err(Error::conflict("此包的供应商已永久删除"));
+    }
     all[pkg] = meta.clone();
     put_setting(c, PACKAGES, &all)?;
     let mut items = vec![];

@@ -26,7 +26,7 @@ pub(super) async fn operate(app: &App, b: &Value) -> Result<Value> {
                 if !item["integrity"].is_string() || item["integrity"] != data["integrity"] {
                     return Err(Error::conflict("扩展版本已变化"));
                 }
-                if !text(&item["pending"]).is_empty() && action != "uninstall" {
+                if !text(&item["pending"]).is_empty() && !matches!(action, "uninstall" | "delete") {
                     return Err(Error::conflict("请先重新检查兼容性"));
                 }
                 match action {
@@ -39,7 +39,11 @@ pub(super) async fn operate(app: &App, b: &Value) -> Result<Value> {
                         item["enabled"] = json!(false);
                         item["gateway"] = json!(false)
                     }
-                    "uninstall" if item["enabled"] != true => {
+                    "uninstall" | "delete" if action == "delete" || item["enabled"] != true => {
+                        if action == "delete" {
+                            lifecycle::confirm(&data, name)?;
+                            lifecycle::delete(tx, &format!("package:{name}"))?;
+                        }
                         table.as_object_mut().unwrap().remove(name);
                         updates::forget(tx, name)?;
                     }

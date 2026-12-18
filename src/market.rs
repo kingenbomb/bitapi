@@ -9,6 +9,7 @@ use tokio::sync::Mutex as AsyncMutex;
 mod accounts;
 mod catalog;
 mod install;
+pub(crate) mod lifecycle;
 pub(crate) mod pages;
 mod runtime;
 mod updates;
@@ -91,6 +92,7 @@ fn root(app: &App, item: &Value) -> Result<PathBuf> {
     Ok(path)
 }
 fn prior(c: &Connection, pkg: &str) -> Result<Value> {
+    lifecycle::check(c, &format!("package:{pkg}"))?;
     if pkg == FINGERPRINT {
         return setting(c, PAGE, json!({}));
     }
@@ -108,7 +110,10 @@ fn native() -> Value {
     json!({"id":NATIVE,"name":"Anthropic Messages 反代","version":"1.0.0","base_url":"https://api.anthropic.com/v1","path":"/messages","summary":"接入 Messages 上游，支持流式响应、工具调用与缓存用量。"})
 }
 pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
-    let mut items = vec![native()];
+    let mut items = Vec::new();
+    if lifecycle::plugin_enabled(c, NATIVE)? {
+        items.push(native());
+    }
     let all = setting(c, PACKAGES, json!({}))?;
     for (package, record) in all.as_object().into_iter().flatten() {
         for (id, p) in record["providers"].as_object().into_iter().flatten() {
@@ -200,15 +205,7 @@ fn describe_extension(app: &App, c: &Connection, v: Value) -> Result<Value> {
 }
 pub fn plugins(app: &App, c: &Connection, uid: i64) -> Result<Value> {
     let mut out = sharing::plugins(c)?;
-    if app.alerts.configured {
-        out["deployed"] =
-            json!([{"id":"alert_webhook","installed":true,"loaded":app.alerts.target.is_some()}]);
-    }
-    if let Some(ext) = edition::current().channels {
-        let mut plugins = out["deployed"].as_array().cloned().unwrap_or_default();
-        plugins.extend(ext.deployed(c)?);
-        out["deployed"] = json!(plugins);
-    }
+    out["deployed"] = json!(lifecycle::deployed(app, c)?);
     out["local_upload"] = json!(true);
     let mut entries = vec![];
     for mut p in providers(c)? {
@@ -254,9 +251,18 @@ fn change(c: &Connection, app: &App, id: &str, b: &Value) -> Result<Value> {
                 &key,
                 &json!({"version":v["version"],"enabled":action=="enable"}),
             )?,
-            "uninstall" if v["installed"] == true && v["enabled"] != true => {
+            "uninstall" | "delete"
+                if action == "delete" || (v["installed"] == true && v["enabled"] != true) =>
+            {
                 if scalar(tx, "SELECT count(*) FROM channels WHERE type=?", [id])? > 0 {
                     return Err(Error::conflict("请先移除关联渠道"));
+                }
+                if action == "delete" {
+                    if v["integrity"] != b["integrity"] {
+                        return Err(Error::conflict("插件版本已变化，请刷新"));
+                    }
+                    lifecycle::confirm(b, id)?;
+                    lifecycle::delete(tx, id)?;
                 }
                 tx.execute("DELETE FROM settings WHERE key=?", [key])?;
                 if let Some(package) = v["package"].as_str() {
@@ -268,11 +274,17 @@ fn change(c: &Connection, app: &App, id: &str, b: &Value) -> Result<Value> {
                     if p.is_empty() {
                         all.as_object_mut().unwrap().remove(package);
                         updates::forget(tx, package)?;
+                        if action == "delete" {
+                            lifecycle::delete(tx, &format!("package:{package}"))?;
+                        }
                     }
                     put_setting(tx, PACKAGES, &all)?;
                 }
             }
             _ => return Err(Error::conflict("请核对插件安装与启用状态")),
+        }
+        if action == "delete" {
+            return Ok(json!({"ok":true}));
         }
         let mut next = provider(tx, id).unwrap_or(v);
         if action == "uninstall" {

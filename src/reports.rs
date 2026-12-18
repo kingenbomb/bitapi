@@ -357,6 +357,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
             if let Some(map) = snap.as_object_mut() {
                 map.remove("ledger_key");
                 map.remove("attempts");
+                map.remove("upstream_request_id");
             }
         }
         row["pricing_snapshot"] = snap;
@@ -787,10 +788,12 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
             "team_id",
             "holder_id",
             "seat_id",
+            "upstream_request_id",
         ]);
     } else {
-        fields.extend(["team_id", "member_id", "holder_id", "seat_id"]);
+        fields.extend(["team_id", "member_id", "holder_id", "seat_id", "endpoint"]);
     }
+    fields.extend(["upstream_endpoint", "user_agent"]);
     let mut data = fields.join(",");
     data.push_str("\r\n");
     let logs = usage(c, cx, uid)?;
