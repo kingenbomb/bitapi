@@ -56,11 +56,14 @@ pub(crate) fn groups(
     cx: &Call,
     path: &[&str],
     default_group: &str,
+    actor: i64,
 ) -> Result<Value> {
     if cx.method == "GET" && path.is_empty() {
         let mut groups = catalog::groups(c)?;
+        let rules = channels::policies(c)?;
         for g in &mut groups {
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
+            g["excluded_models"] = json!(catalog::admin::exceptions(&rules, g));
         }
         return Ok(json!({"groups":groups}));
     }
@@ -134,6 +137,11 @@ pub(crate) fn groups(
             "notes",
         ];
         let previous_users = decode(&g["key_user_ids"], json!([]));
+        if let Some(expected) = cx.body.get("expected_supported_models")
+            && expected != &decode(&g["supported_models"], json!([]))
+        {
+            return Err(Error::conflict("分组的模型授权已变化，请刷新后再试"));
+        }
         if let Some(expected) = cx.body.get("expected_key_user_ids")
             && expected != &previous_users
         {
@@ -211,6 +219,9 @@ pub(crate) fn groups(
             &g["supported_models"],
             json!([])
         ))?);
+        if cx.method == "PATCH" && cx.body.get("supported_models").is_some() {
+            catalog::admin::sync_group(tx, &g, actor)?;
+        }
         if g["is_default"] == 1 {
             tx.execute("UPDATE groups SET is_default=0 WHERE is_default=1", [])?;
         }

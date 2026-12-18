@@ -44,10 +44,16 @@
 
 ## 从型号管理渠道
 
-「模型管理」以 API 调用名为准。同一个型号可以由多个渠道提供，修改展示名、介绍、推荐与顺序不会更改调用名或旧账单。既可以先建立下架的型号，再从「接入渠道」绑定，也可以直接创建渠道并自动收录其对外型号。为已有渠道新增绑定会把对外型号填入清单，保存前须核对上游映射。
+「模型管理」按 API 调用名合并渠道自动收录和手工新增的型号。打开「编辑」可修改资料，在「渠道与 Key」设置默认上游 ID、逐渠道暂停、查看账号状态和调整单把 Key，在「分组授权」勾选普通或专属分组。专属分组仍需绑定账号和用户。列表的「定价」编辑当前分组价，「资料」可单独设置全局价，保存和删除定价均须预览后确认。
 
-- `GET /api/admin/models?group_id=…` 以所选分组检查上架、白名单、渠道与定价。未指定分组时使用默认组。展示状态不保证即时库存或请求成功。
-- `PUT /api/admin/models` 提交完整模型配置与 `revision`，自动收录或新建型号用 0。旧版本写入返回 409，刷新后重试。`disabled_channels` 暂停该型号在指定渠道的路由，其他型号不受影响。可用 `GET /api/admin/catalog/history?kind=model&target=…` 查询变更。
+以下接口需要管理员会话。
+
+- `GET /api/admin/models?group_id=…` 按指定分组检查上架、授权、渠道和价格，默认使用默认组。状态不保证即时库存或请求成功。`GET /api/admin/models/bindings?model=…` 返回渠道、Key 数量、分组、精确定价条数、替代引用、模型修订号 `revision` 和绑定版本 `version`。新增时省略查询参数。
+- `POST /api/admin/models` 新建，重复 ID 返回 409。`PUT /api/admin/models` 提交完整资料并带 `original_model`，只修改展示名不影响 API。新增和自动收录的修订号为 0。修改 ID 会同步普通渠道与独立 Key 映射、分组授权、精确自定义价格及替代引用，保留上游实际 ID。插件和共享来源的固定 ID 不可改名。客户端和用户密钥白名单需自行更新，通配价格与内置价格按新 ID 匹配。
+- 同一次保存可提交 `route_changes`，每项含 `channel` 和 `upstream`，后者为 `null` 仅解绑渠道默认。用 `disabled_channels` 暂停该渠道上的全部对应映射。`group_changes` 每项含 `id` 和布尔值 `allowed`，通配规则下撤销单个型号会记录例外，其他型号不受影响。在分组页明确加入这个 ID 可恢复授权。
+- `PATCH /api/admin/models/key` 提交 `account_id`、`model`、`allowed`、`expected_model_routes` 和 `version`。可用 `upstream` 指定实际上游 ID。从继承改为独立时保留其他映射。在「单把 Key」中可以选择尚未绑定的渠道，只给选中的 Key 添加映射。移除最后一项保留空映射，恢复继承须在「模型与分组」主动选择「使用渠道默认」。
+- `DELETE /api/admin/models` 提交 `model`、相同的 `confirm`、`revision` 和 `version`。删除移除普通渠道和独立 Key 上的对应映射、分组精确授权与替代引用，并阻止固定来源自动重新收录。保留账号、密钥、定价、账单和变更记录。再次新增同一 ID 可复用原价格。仅需临时停用时选择下架。
+- 改名、删除和调整绑定时提交最新的 `revision` 与 `version`。版本冲突返回 409，请重新读取再核对。`GET /api/admin/catalog/history?kind=model&target=…` 查询变更，`kind=price` 查询价格变更。用 `before` 传上页末条记录 ID 继续查询。
 - `PATCH /api/admin/channels/{name}/switch` 接收 `{"disabled":true}` 或 `{"disabled":false}`。全渠道下线保留账号、定价与单型号开关。`GET /api/admin/channels` 的 `last_route` 列出失去最后一条已启用路由的型号，`paused_models` 包含已下架或逐渠道暂停的型号。
 - 下架后可指定已绑定的上架型号作为替代建议。携带原型号打开在线体验时，用户须自行选择可用的新型号。旧 ID 不会自动指向新型号。前台仍按分组和密钥限制筛选，管理接口需要管理员会话。
 - GPT 空号池下，控制台保留预置型号供配置。客户端 `/v1/models` 的 GPT 清单只返回账号发现的型号。服务状态页的固定健康探针独立于可售清单，遵守上架和分组限制。

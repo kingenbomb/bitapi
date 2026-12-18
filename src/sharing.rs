@@ -319,6 +319,7 @@ impl Donation {
         }
         let shared = prior.is_none_or(|ch| int(&ch["shared_key"]) != 0);
         let models: Vec<_> = verified.iter().map(|(alias, _)| alias).collect();
+        channels::ensure_models(tx, &models)?;
         let routes: std::collections::BTreeMap<_, _> =
             verified.iter().map(|(a, m)| (a, m)).collect();
         if shared {

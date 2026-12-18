@@ -21,9 +21,19 @@ pub(crate) fn permits(group: &Value, ids: &Value) -> bool {
 
 fn account_models(ch: &Value, meta: &Value) -> Value {
     if ch["type"] == "gpt" {
-        json!(native::visible(meta))
+        json!(
+            native::visible(meta)
+                .into_iter()
+                .filter(|id| channels::has(&ch["models"], id))
+                .collect::<Vec<_>>()
+        )
     } else if let Some(routes) = meta["model_routes"].as_object() {
-        json!(routes.keys().collect::<Vec<_>>())
+        json!(
+            routes
+                .keys()
+                .filter(|m| channels::has(&ch["models"], m))
+                .collect::<Vec<_>>()
+        )
     } else {
         ch.get("default_models").unwrap_or(&ch["models"]).clone()
     }
@@ -32,11 +42,19 @@ fn account_models(ch: &Value, meta: &Value) -> Value {
 // A single pass over configured account scopes serves all key choices and
 // catalog groups. Load and transient cooldowns do not change membership.
 #[derive(Default)]
-pub(crate) struct ModelAccess(BTreeMap<String, Vec<(Value, std::collections::BTreeSet<String>)>>);
+pub(crate) struct ModelAccess {
+    scopes: BTreeMap<String, Vec<(Value, std::collections::BTreeSet<String>)>>,
+    excluded: BTreeMap<String, Value>,
+}
 
 impl ModelAccess {
     pub(crate) fn load(c: &Connection, channels: &[Value]) -> Result<Self> {
         let mut access = Self::default();
+        for ch in channels {
+            if let Some(map) = ch["model_exclusions"].as_object() {
+                access.excluded.extend(map.clone());
+            }
+        }
         let accounts = rows(c, "SELECT DISTINCT channel,group_ids,json_extract(meta,'$.model_routes') routes,
             CASE WHEN channel='gpt' THEN meta END native_meta,
             CASE WHEN status='unchecked' OR coalesce(json_extract(meta,'$.admin_paused'),0)<>0 THEN 1 ELSE 0 END pending
@@ -46,7 +64,7 @@ impl ModelAccess {
             let Some(ch) = channels.iter().find(|ch| ch["name"] == name) else {
                 continue;
             };
-            let scopes = access.0.entry(name.into()).or_default();
+            let scopes = access.scopes.entry(name.into()).or_default();
             if row["pending"] == 1 {
                 continue;
             }
@@ -67,7 +85,14 @@ impl ModelAccess {
     }
 
     pub(crate) fn allows(&self, group: &Value, channel: &str, model: &str) -> bool {
-        match self.0.get(channel) {
+        if self
+            .excluded
+            .get(model)
+            .is_some_and(|ids| channels::excluded(ids, group))
+        {
+            return false;
+        }
+        match self.scopes.get(channel) {
             None => group["key_access"] != "exclusive",
             Some(entries) => entries
                 .iter()
@@ -580,6 +605,11 @@ pub(crate) fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i
         meta["note"] = json!(note);
     }
     if let Some(routes) = b.get("model_routes") {
+        if let Some(expected) = b.get("expected_model_routes")
+            && expected != &meta["model_routes"]
+        {
+            return Err(Error::conflict("Key 的模型映射已变化，请重新读取"));
+        }
         if native
             || !sec["api_key"].is_string()
             || scalar(
@@ -612,6 +642,7 @@ pub(crate) fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i
                     "请设置 1 至 1000 项有效映射，对外模型不能重复或与渠道同名",
                 ));
             }
+            channels::ensure_models(c, map.keys())?;
             meta["model_routes"] = routes.clone();
         }
     }

@@ -144,12 +144,13 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("PUT", ["keys", kid, "subscription"]) => {
             subscriptions::bind_key(c, uid, kid.parse().map_err(|_| Error::missing())?, &cx.body)
         }
+        ("GET", ["admin", "catalog", "history"]) => catalog::admin::history(c, cx),
         (_, ["admin", "catalog", tail @ ..]) => checkout::manage(c, cx, uid, tail),
         (_, ["checkout", tail @ ..]) => checkout::handle(c, cx, uid, tail),
         (_, ["keys", tail @ ..]) => keys::handle(c, cx, u, tail),
         (_, ["admin", "channels", tail @ ..]) => channels::handle(c, cx, tail),
         (_, ["admin", "pricing", tail @ ..]) => pricing::handle(c, cx, uid, tail),
-        (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail, &app.cfg.group),
+        (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail, &app.cfg.group, uid),
         (_, ["admin", "users", tail @ ..]) => admin::users(c, cx, tail, uid),
         (_, ["admin", "proxy-pool", tail @ ..]) => proxies::handle(c, cx, tail),
 
@@ -163,7 +164,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["admin", "model-status", tail @ ..]) => monitor::handle(app, c, cx, uid, tail),
         ("GET", ["admin", "models"]) => catalog::inventory(c, cx.n("group_id", 0)),
         ("POST", ["admin", "models", "options"]) => pricing::targets(c, &cx.body),
-        ("PUT", ["admin", "models"]) => catalog::publish(c, &cx.body, uid),
+        ("GET", ["admin", "models", "bindings"]) => catalog::admin::bindings(c, cx.query("model")),
+        ("PATCH", ["admin", "models", "key"]) => catalog::admin::change_key(c, &cx.body, uid),
+        ("POST" | "PUT" | "DELETE", ["admin", "models"]) => catalog::admin::change(c, cx, uid),
         ("GET", ["models"]) => {
             let team = if cx.q.contains_key("team_key_id") || cx.q.contains_key("api_key_id") {
                 if u.is_null() {

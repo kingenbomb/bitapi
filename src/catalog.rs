@@ -2,6 +2,7 @@ use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
 use std::{cmp::Reverse, collections::BTreeMap};
+pub(crate) mod admin;
 
 pub fn groups(c: &Connection) -> Result<Vec<Value>> {
     let mut all = rows(c, "SELECT * FROM groups ORDER BY id", [])?;
@@ -29,7 +30,9 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
     let prices = pricing::list(c)?;
     let mut routes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for name in policies.as_object().unwrap().keys() {
-        routes.entry(name.clone()).or_default();
+        if policies[name]["deleted"] != true {
+            routes.entry(name.clone()).or_default();
+        }
     }
     let channels = channels::load(c)?;
     let scoped = pool::ModelAccess::load(c, &channels)?;
@@ -55,6 +58,7 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
             .iter()
             .filter(|grp| {
                 grp["status"] == "active"
+                    && !channels::excluded(&item["excluded_groups"], grp)
                     && keys::matches_name(&grp["supported_models"], &name)
                     && (r.is_empty()
                         || r.iter()
@@ -88,7 +92,7 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
         json!({"models":models,"group":info(g),"groups":groups.iter().map(info).collect::<Vec<_>>()}),
     )
 }
-pub fn publish(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
+fn policy(b: &Value) -> Result<Value> {
     let name = required(b, "model")?;
     if !channels::valid_model(name)
         || !b["published"].is_boolean()
@@ -106,32 +110,7 @@ pub fn publish(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         }
         next[k] = json!(s);
     }
-    write(c, |tx| {
-        let old = channels::policies(tx)?[name].clone();
-        if int(&old["revision"]) != int(&b["revision"]) {
-            return Err(Error::conflict("模型已变更，请刷新"));
-        }
-        let chs = channels::load(tx)?;
-        if chs.iter().any(|ch| ch["name"] == name)
-            || disabled.iter().any(|n| {
-                !chs.iter()
-                    .any(|ch| ch["name"] == *n && channels::has(&ch["models"], name))
-            })
-        {
-            return Err(Error::bad("请检查模型与渠道绑定"));
-        }
-        if let Some(repl) = b["replacement"].as_str()
-            && (repl == name
-                || b["published"] == true
-                || !chs.iter().any(|ch| {
-                    channels::has(&ch["models"], repl) && !channels::has(&ch["paused_models"], repl)
-                }))
-        {
-            return Err(Error::bad("替代模型应已上架且绑定渠道"));
-        }
-        tx.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at) VALUES('model',?,?,?,?,?)",params![name,uid,old.to_string(),next.to_string(),now()])?;
-        Ok(json!({"ok":true,"revision":tx.last_insert_rowid()}))
-    })
+    Ok(next)
 }
 pub fn price_access(flags: &Value, guest: bool) -> &'static str {
     if flags["model_prices"] != true {

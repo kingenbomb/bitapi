@@ -101,6 +101,26 @@ enum RouteFor<'a> {
     Monitor,
 }
 
+fn check_model(c: &Connection, who: &Identity, model: &str) -> Result<()> {
+    if who.allows(model) {
+        let row = one(
+            c,
+            "SELECT after_json FROM catalog_changes WHERE kind='model' AND target=? ORDER BY id DESC LIMIT 1",
+            [model],
+        )?;
+        if row.is_null()
+            || (!row["after_json"].is_null()
+                && !channels::excluded(
+                    &decode(&row["after_json"], Value::Null)["excluded_groups"],
+                    &who.group,
+                ))
+        {
+            return Ok(());
+        }
+    }
+    Err(Error::forbidden("没有该模型的访问权限"))
+}
+
 fn routes(
     c: &Connection,
     audience: RouteFor<'_>,
@@ -970,9 +990,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             if let Some((expected, _)) = &scope {
                 responses::check(&q, &who, expected)?;
             }
-            if !who.allows(required(&q.body, "model")?) {
-                return Err(Error::forbidden("没有该模型的访问权限"));
-            }
+            check_model(c, &who, required(&q.body, "model")?)?;
             let check = guard::prepare(&worker, c, &who, &q, &rid)?;
             let payer = if who.team.is_null() { who.uid } else { 0 };
             let reserve = move |c: &Connection| {
@@ -983,9 +1001,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                         return Err(Error::conflict("密钥所属账户已改变"));
                     }
                     let model = required(&q.body, "model")?;
-                    if !who.allows(model) {
-                        return Err(Error::forbidden("没有该模型的访问权限"));
-                    }
+                    check_model(tx, &who, model)?;
                     let mut choices = routes(
                         tx,
                         RouteFor::User(&who.group),
@@ -1356,7 +1372,7 @@ pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
         ("POST", "/v1/messages/count_tokens") => {
             let result=app.db.run(move|c|{
                 let who=Identity::load(c,&cx,&worker)?;
-                if !who.allows(required(&cx.body,"model")?){return Err(Error::forbidden("没有该模型的访问权限"))}
+                check_model(c,&who,required(&cx.body,"model")?)?;
                 Ok(json!({"input_tokens":wallet::estimate_input(&Wire::Messages.request(&cx.body)?)}))
             }).await?;
             return Ok(Json(result).into_response());

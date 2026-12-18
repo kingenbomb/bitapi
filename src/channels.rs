@@ -519,7 +519,13 @@ pub fn policies(c: &Connection) -> Result<Value> {
         "SELECT id,target,after_json FROM catalog_changes WHERE id IN (SELECT max(id) FROM catalog_changes WHERE kind='model' GROUP BY target)",
         [],
     )? {
-        let mut data = decode(&r["after_json"], Value::Null);
+        // Keep the revision of a deletion. A stale editor or a refreshed
+        // provider manifest must not silently recreate the public model.
+        let mut data = if r["after_json"].is_null() {
+            json!({"deleted":true,"published":false})
+        } else {
+            decode(&r["after_json"], Value::Null)
+        };
         if !data.is_object() {
             return Err(Error::internal());
         }
@@ -530,6 +536,27 @@ pub fn policies(c: &Connection) -> Result<Value> {
 }
 pub fn has(list: &Value, s: &str) -> bool {
     list.as_array().is_some_and(|a| a.iter().any(|x| x == s))
+}
+pub(crate) fn excluded(groups: &Value, group: &Value) -> bool {
+    groups
+        .as_array()
+        .is_some_and(|ids| ids.contains(&group["id"]))
+}
+pub(crate) fn ensure_models(
+    c: &Connection,
+    names: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<()> {
+    let rules = policies(c)?;
+    if let Some(name) = names
+        .into_iter()
+        .find(|name| rules[name.as_ref()]["deleted"] == true)
+    {
+        return Err(Error::conflict(format!(
+            "型号 {} 已删除，请先在模型管理中重新新增",
+            name.as_ref()
+        )));
+    }
+    Ok(())
 }
 pub fn model_kind<'a>(ch: &'a Value, model: &str) -> &'a str {
     crate::edition::current()
@@ -588,6 +615,24 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
             }
             models.extend(aliases.into_iter().map(Value::String));
         }
+        for key in ["models", "default_models"] {
+            if let Some(list) = item.get_mut(key).and_then(Value::as_array_mut) {
+                list.retain(|v| rules[text(v)]["deleted"] != true);
+            }
+        }
+        if let Some(map) = item["model_map"].as_object_mut() {
+            map.retain(|id, _| rules[id]["deleted"] != true);
+        }
+        let mut exceptions = json!({});
+        for model in item["models"].as_array().into_iter().flatten().map(text) {
+            if let Some(ids) = rules[model]["excluded_groups"]
+                .as_array()
+                .filter(|ids| !ids.is_empty())
+            {
+                exceptions[model] = json!(ids);
+            }
+        }
+        item["model_exclusions"] = exceptions;
         item["priority"] = json!(int(&route["priority"]));
         item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
         let plugin = plugins.iter().find(|p| p["id"] == item["type"]);
@@ -801,6 +846,7 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
     if models.is_empty() || models.iter().any(|s| !valid_model(s) || *s == name) {
         return Err(Error::bad("请检查模型名称"));
     }
+    ensure_models(c, &models)?;
     let mapping = mapping(&b["model_map"])?;
     if mapping
         .as_object()

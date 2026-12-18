@@ -71,12 +71,20 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
     for ch in crate::channels::load(c)? {
         catalog.extend(crate::keys::list_values(&ch["models"])?);
     }
-    catalog.extend(policies.as_object().unwrap().keys().cloned());
+    catalog.extend(
+        policies
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| v["deleted"] != true)
+            .map(|(name, _)| name.clone()),
+    );
     let rules = list(c)?;
     for rule in rules.iter().chain(SEED["pricing"].as_array().unwrap()) {
         let id = text(&rule["model_pattern"]);
         if (rule["group_id"].is_null() || rule["group_id"] == gid)
             && crate::channels::valid_model(id)
+            && policies[id]["deleted"] != true
         {
             catalog.insert(id.to_owned());
         }
@@ -95,7 +103,7 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
     for id in names {
         let p = rate(c, &rules, &id, gid)?;
         options.push(json!({"id":id,"known":catalog.contains(&id),"published":policies[&id]["published"]!=false,
-            "allowed":group["status"]=="active" && crate::keys::matches_name(&group["supported_models"],&id),
+            "allowed":group["status"]=="active" && !crate::channels::excluded(&policies[&id]["excluded_groups"],group) && crate::keys::matches_name(&group["supported_models"],&id),
             "price":if p.is_null() { Value::Null } else { json!({"source":p["source"],"pattern":p["model_pattern"],
             "billing_mode":p["billing_mode"],"input_price":p["input_price"],"output_price":p["output_price"],"per_request_price":p["per_request_price"]}) }}));
     }
@@ -551,7 +559,9 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
             .iter()
             .filter(|x| gid == 0 || int(&x["group_id"]) == gid)
             .collect::<Vec<_>>();
-        return Ok(json!({"pricing":filtered,"version":version(&rules),"catalog":status()}));
+        return Ok(
+            json!({"pricing":filtered,"version":version(&rules),"catalog":status(),"case_sensitive":!crate::edition::current().legacy_prices}),
+        );
     }
     write(c, |tx| {
         let old = list(tx)?;
@@ -647,6 +657,7 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
     let at = preview_time(b)?;
     let u = sample(b)?;
     let mut impacts = vec![];
+    let policies = crate::channels::policies(c)?;
     for g in crate::catalog::groups(c)? {
         if !rule["group_id"].is_null() && rule["group_id"] != g["id"] {
             continue;
@@ -668,7 +679,9 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
             Ok(snap)
         };
         for name in &names {
-            if !crate::keys::matches_name(&g["supported_models"], name) {
+            if !crate::keys::matches_name(&g["supported_models"], name)
+                || crate::channels::excluded(&policies[name]["excluded_groups"], &g)
+            {
                 continue;
             }
             let before = rate(c, &old, name, gid)?;
