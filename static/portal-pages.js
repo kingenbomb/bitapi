@@ -2044,71 +2044,117 @@
 </div>
 </Load>`,
   };
-  /* 共享 Key:把自己的上游 key 交上来换余额奖励。
-     规则与「我交过哪些」都来自 /api/share/keys;提交走 POST /api/share/keys,
-     服务端会先拿这把 key 真发一次请求验活,通过才入库并按把发奖。 */
+  /* 每把贡献密钥独立选择模型。拉取和试调不创建账号，正式提交才发奖。 */
   const Share = {
     components: { Load, StatCard },
     setup() {
       const info = ref({});
       const rows = ref([]);
-      const form = reactive({ channel: "", endpoint: "", model: "", keys: [""] });
-      const busy = ref(false);
-      const results = ref([]);
-      const s = useFetch(() => api("GET", "/share/keys").then((r) => {
-        info.value = r;
-        rows.value = r.items || [];
+      let nextId=0;
+      const keyState=key=>({key,found:null,selected:[],probe:null,tests:[],notice:"",problem:""});
+      const makeKey=(key="")=>({id:++nextId,...keyState(key)});
+      const form = reactive({channel:"",endpoint:"",keys:[makeKey()]});
+      const busy=ref(""),results=ref([]);
+      const s=useFetch(()=>api("GET","/share/keys").then(r=>{
+        info.value=r;
+        rows.value=r.items||[];
       }));
-      const options = computed(() => (info.value.channels || [])
-        .filter((c) => c.includes(form.channel.trim().toLowerCase()))
-        .map((c) => ({ label: c, value: c })));
-      const name = computed(() => form.channel.trim().toLowerCase());
-      const known = computed(() => (info.value.channels || []).includes(name.value));
-      const sharedEndpoint = computed(() => Object.hasOwn(info.value.shared_endpoints || {}, name.value)
-        ? info.value.shared_endpoints[name.value] : "");
-      const selectChannel = (value) => {
-        form.channel = value;
-        form.endpoint = sharedEndpoint.value;
-        form.model = "";
-      };
-      const unavailable = computed(() => busy.value || !info.value.enabled);
-      const pasteKeys = (event, index) => {
-        const text = event.clipboardData.getData("text");
-        const keys = text.split(/\r?\n/).map((k) => k.trim()).filter(Boolean);
-        if (keys.length > 1) {
+      const name=computed(()=>form.channel.trim().toLowerCase());
+      const options=computed(()=>(info.value.channels||[]).filter(c=>c.includes(name.value)).map(value=>({label:value,value})));
+      const known=computed(()=>(info.value.channels||[]).includes(name.value));
+      const sharedEndpoint=computed(()=>Object.hasOwn(info.value.shared_endpoints||{},name.value)
+        ?info.value.shared_endpoints[name.value]:"");
+      const siteChannel=computed(()=>known.value && !sharedEndpoint.value);
+      const unavailable=computed(()=>!!busy.value || !info.value.enabled);
+      const resetKey=(row,key)=>Object.assign(row,keyState(key));
+      let previousEndpoint="";
+      watch(name,()=>{
+        if(known.value || form.endpoint===previousEndpoint) form.endpoint=sharedEndpoint.value;
+        previousEndpoint=sharedEndpoint.value;
+      },{flush:"sync"});
+      watch([name,()=>form.endpoint],()=>{
+        for(const row of form.keys)resetKey(row,row.key);
+        results.value=[];
+      },{flush:"sync"});
+      const pasteKeys=(event,index)=>{
+        const keys=event.clipboardData.getData("text").split(/\r?\n/).map(k=>k.trim()).filter(Boolean);
+        if(keys.length>1 && !unavailable.value){
           event.preventDefault();
-          form.keys.splice(index, 1, ...keys);
+          form.keys.splice(index,1,...keys.map(makeKey));
         }
       };
-      const submit = async () => {
-        if (unavailable.value) return;
-        if (!name.value) return msg.warning("请填写渠道名");
-        const endpoint = form.endpoint.trim();
-        if ((!known.value || sharedEndpoint.value) && !endpoint) return msg.warning("请填写端点地址");
-        const pending = form.keys.map((key, index) => ({ key: key.trim(), index: index + 1 }))
-          .filter((item) => item.key);
-        if (!pending.length) return msg.warning("请至少填写一把 Key");
-        const channel = name.value, model = known.value ? "" : form.model.trim();
-        busy.value = true;
-        results.value = [];
-        const failed = [];
+      const available=row=>row.found??(siteChannel.value?info.value.channel_models?.[name.value]||[]:[]);
+      const items=list=>list.map(value=>({label:value,value}));
+      const choose=(row,models)=>{
+        if(models.length>info.value.max_models)return msg.warning("每把 Key 最多选 "+info.value.max_models+" 个模型，提交时每个模型会发起一次真实请求");
+        row.selected=models;
+        if(!models.includes(row.probe))row.probe=models[0]||null;
+        row.problem="";
+      };
+      const checkRow=row=>{
+        if(!name.value)throw new Error("请先选择或填写渠道名");
+        if(!known.value && !form.endpoint.trim())throw new Error("请填写公网 HTTPS 端点");
+        if(!/^[!-~]{8,512}$/.test(row.key.trim())||row.key.includes(","))throw new Error("请填写一把有效的 API Key");
+        return {channel:name.value,endpoint:form.endpoint.trim(),key:row.key.trim()};
+      };
+      const discover=async row=>{
+        if(unavailable.value)return;
+        busy.value="list-"+row.id;
+        row.notice=row.problem="";
         try {
-          for (const item of pending) {
-            try {
-              if (!/^[!-~]{8,512}$/.test(item.key)) throw new Error("Key 需为 8–512 个非空白字符");
-              const r = await api("POST", "/share/keys", { channel, endpoint, model, key: item.key });
-              results.value.push({ index: item.index, ok: true, text: "已收录 · " + r.probe_model
-                + (r.reward ? " · 奖励 $" + fmt(r.reward, 4) : "") });
-            } catch (e) {
-              failed.push(item.key);
-              results.value.push({ index: item.index, ok: false, text: e.message });
+          const reply=await api("POST","/share/keys/models",checkRow(row),{timeout:25000});
+          row.found=reply.models;
+          const before=row.selected.length;
+          choose(row,row.selected.filter(id=>row.found.includes(id)));
+          row.notice="拉取到 "+row.found.length+" 个候选模型"+(before>row.selected.length?"，已移除不在列表中的选择":"");
+        } catch(e){
+          row.problem=e.message+(siteChannel.value?"。可从渠道清单中选择后测试。":"。也可输入模型 ID 后按回车。");
+        } finally {busy.value="";}
+      };
+      const testOne=async row=>{
+        if(unavailable.value||!row.probe)return;
+        const model=row.probe;
+        busy.value="test-"+row.id;
+        row.problem="";
+        row.tests=row.tests.filter(v=>v.model!==model);
+        try {
+          const resp=await api("POST","/share/keys/test",{...checkRow(row),model},{timeout:28000});
+          row.tests.push({model,ok:true,text:"可用 · "+nf(resp.duration_ms)+" ms"});
+        }catch(e){
+          row.tests.push({model,ok:false,text:e.message});
+        }finally{busy.value="";}
+      };
+      const pending=computed(()=>form.keys.filter(row=>row.key.trim()));
+      const requestCount=computed(()=>pending.value.reduce((n,r)=>n+r.selected.length,0));
+      const submit=async()=>{
+        if(unavailable.value)return;
+        if(!pending.value.length)return msg.warning("请至少填写一把 Key");
+        const batch=[];
+        for(const [index,row] of form.keys.entries()){
+          if(!row.key.trim())continue;
+          try {
+            const body=checkRow(row);
+            if(!row.selected.length)throw new Error("请先选择允许共享的模型");
+            batch.push({row,index:index+1,body:{...body,models:row.selected,model:row.probe}});
+          }catch(e){row.problem=e.message;return msg.warning("第 "+(index+1)+" 把 · "+e.message);}
+        }
+        busy.value="submit";
+        results.value=[];
+        const failed=[];
+        try{
+          for(const {row,index,body} of batch){
+            try{
+              const r=await api("POST","/share/keys",body);
+              results.value.push({index,ok:true,text:"已收录 · "+r.shared_models.join("、")+(r.reward?" · 奖励 $"+fmt(r.reward,4):"")});
+            }catch(e){
+              row.problem=e.message;
+              failed.push(row);
+              results.value.push({index,ok:false,text:e.message});
             }
           }
-          form.keys = failed.length ? failed : [""];
-          if (pending.length > failed.length) await s.reload();
-        } finally {
-          busy.value = false;
-        }
+          form.keys=failed.length?failed:[makeKey()];
+          if(batch.length>failed.length)await s.reload();
+        }finally{busy.value="";}
       };
       const cols = [
         { title: "渠道", key: "channel", width: 155, render: (r) => h(naive.NSpace, { size: 4 },
@@ -2116,16 +2162,15 @@
         { title: "标识", key: "identity", minWidth: 190, render: (r) =>
             h("span", { style: Object.assign({ fontSize: "12px" }, MONO) },
               r.identity || "—") },
-        { title: "验活模型", key: "probe_model", minWidth: 150, render: (r) =>
-            h("span", { style: Object.assign({ fontSize: "12px" }, MONO) },
-              r.probe_model || "—") },
+        { title:"共享模型",key:"shared_models",minWidth:180,render:r=>
+            h("span",{style:{...MONO,fontSize:"12px",overflowWrap:"anywhere"}},r.shared_models?.join("、")||(r.probe_model?"验活 · "+r.probe_model:"—")) },
         { title: "状态", key: "status", width: 100 },
         { title: "时间", key: "shared_at", width: 150, render: (r) =>
             h("span", { style: Object.assign({ fontSize: "12px" }, MONO) },
               absTime(r.shared_at)) },
       ];
       return Object.assign({ info, rows, form, busy, options, known, sharedEndpoint, unavailable,
-        results, pasteKeys, selectChannel, submit, cols, fmt, go }, s);
+        siteChannel,results,pasteKeys,makeKey,resetKey,available,items,choose,discover,testOne,pending,requestCount,submit,cols,fmt,go }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
@@ -2133,40 +2178,64 @@
 
 <MetricSection label="共享奖励" :items="[
   {label:'累计奖励',icon:'gift',value:'$'+fmt(info.earned,4),href:'#/wallet'},
-  {label:'已获奖励的 Key',icon:'key',value:info.rewarded_count || 0,unit:'把',hint:'每把 Key 单独发送一次对话请求，通过验活后进入对应渠道的号池。'}
+  {label:'已获奖励的 Key',icon:'key',value:info.rewarded_count || 0,unit:'把',hint:'奖励按有效 Key 计算，同一把 Key 选择多个模型也只奖励一次。'}
 ]"/>
-<div class="console-workspace-grid">
+<div class="console-workspace-grid share-workspace">
   <n-card class="console-panel" size="small" title="提交共享 Key">
     <template #header-extra><a href="#/keys" class="console-text-link">我的 API 密钥 ↗</a></template>
     <n-space vertical :size="14">
       <n-form-item label="渠道名" :show-feedback="false">
         <n-auto-complete v-model:value="form.channel" :options="options" :disabled="unavailable"
-          @select="selectChannel" placeholder="选择渠道或输入新渠道名"
+          placeholder="选择渠道或输入新渠道名"
           :input-props="{'aria-label':'渠道名'}"/>
       </n-form-item>
       <n-form-item label="端点地址" :show-feedback="false">
-        <n-input v-model:value="form.endpoint" :disabled="unavailable"
-          :placeholder="sharedEndpoint || (known ? '留空使用站点已配置的端点' : 'https://api.example.com/v1')"
+        <n-input v-model:value="form.endpoint" :disabled="unavailable || known"
+          :placeholder="sharedEndpoint || (known ? '使用站点已配置的端点' : 'https://api.example.com/v1')"
           :input-props="{'aria-label':'端点地址'}"/>
       </n-form-item>
-      <n-form-item v-if="!known" label="验活模型（可选）" :show-feedback="false">
-        <n-input v-model:value="form.model" :disabled="unavailable"
-          placeholder="默认从端点读取；限模型的 Key 可填写允许的模型 ID"/>
-      </n-form-item>
-      <div>
-        <div class="console-section-title">API Key</div>
-        <n-space vertical :size="8">
-          <n-input-group v-for="(_, i) in form.keys" :key="i">
-            <n-input v-model:value="form.keys[i]" type="password" show-password-on="click"
-              :disabled="unavailable" placeholder="可粘贴多行，每行一把 Key"
-              :input-props="{'aria-label':'API Key ' + (i + 1), autocomplete:'off'}" @paste="pasteKeys($event, i)"/>
-            <n-button v-if="form.keys.length > 1" :disabled="unavailable" @click="form.keys.splice(i, 1)">移除</n-button>
-          </n-input-group>
-          <n-button secondary size="small" :disabled="unavailable" @click="form.keys.push('')">添加一把 Key</n-button>
-        </n-space>
+      <section v-for="(row,i) in form.keys" :key="row.id" class="share-key-row" :aria-label="'共享 Key '+(i+1)">
+        <div class="share-field-title">
+          <strong>API Key {{i+1}}</strong>
+          <n-button v-if="form.keys.length>1" text :disabled="unavailable" @click="form.keys.splice(i,1)">移除</n-button>
+        </div>
+        <div class="share-controls">
+          <n-input :value="row.key" type="password" show-password-on="click" :disabled="unavailable"
+            placeholder="可粘贴多行，每行一把 Key" @update:value="value=>resetKey(row,value)"
+            :input-props="{'aria-label':'API Key '+(i+1),autocomplete:'off'}" @paste="pasteKeys($event,i)"/>
+          <n-button secondary type="primary" :disabled="unavailable || !row.key.trim()" :loading="busy==='list-'+row.id" @click="discover(row)">
+            {{row.found?'重新拉取':'拉取模型'}}
+          </n-button>
+        </div>
+        <div class="share-field-title">
+          <strong>允许共享的模型</strong>
+          <span>已选 {{row.selected.length}} / {{info.max_models}}</span>
+          <n-button v-if="available(row).length && available(row).length<=info.max_models" text type="primary" :disabled="unavailable" @click="choose(row,available(row).slice())">全选</n-button>
+          <n-button v-if="row.selected.length" text :disabled="unavailable" @click="choose(row,[])">清空</n-button>
+        </div>
+        <n-select :value="row.selected" multiple filterable clearable :tag="!siteChannel" :options="items(available(row))"
+          :disabled="unavailable" :max-tag-count="4" @update:value="value=>choose(row,value)"
+          :placeholder="siteChannel?'搜索并选择渠道模型':'拉取模型，或输入模型 ID 后按回车'" :aria-label="'选择共享模型 '+(i+1)"/>
+        <small v-if="row.notice">{{row.notice}}</small>
+        <div class="share-field-title"><strong>测试模型</strong></div>
+        <div class="share-controls">
+          <n-select v-model:value="row.probe" :options="items(row.selected)" :disabled="unavailable || !row.selected.length"
+            placeholder="从已选模型中指定一个" :aria-label="'测试模型 '+(i+1)"/>
+          <n-button :loading="busy==='test-'+row.id" :disabled="unavailable || !row.probe || !row.key.trim()" @click="testOne(row)">测试模型</n-button>
+        </div>
+        <small>测试发起一次真实对话，会消耗上游额度。测试不会入池或发放奖励。</small>
+        <div class="share-feedback" aria-live="polite">
+          <template v-for="r in row.tests" :key="r.model">
+            <p v-if="row.selected.includes(r.model)"><b>{{r.model}}</b><n-text :type="r.ok?'success':'error'">{{r.text}}</n-text></p>
+          </template>
+          <n-text v-if="row.problem" type="error">{{row.problem}}</n-text>
+        </div>
+      </section>
+      <n-button secondary size="small" :disabled="unavailable" @click="form.keys.push(makeKey())">添加一把 Key</n-button>
+      <div v-if="info.enabled" class="share-submit-note">
+        仅提交获准共享的限额 Key。提交时逐个验活所选模型，每把 Key 全部通过后才入池。{{requestCount?'本次最多发送 '+requestCount+' 次对话请求。':''}}
       </div>
-      <div v-if="info.enabled">提交后本站会发起真实请求验活，并将有效 Key 加入上游号池。请仅提交获准共享的限额 Key。</div>
-      <n-button type="primary" :loading="busy" :disabled="unavailable" @click="submit">提交并验活</n-button>
+      <n-button type="primary" :loading="busy==='submit'" :disabled="unavailable || !pending.length" @click="submit">提交并验活</n-button>
       <div v-if="results.length" aria-live="polite">
         <p v-for="r in results" :key="r.index"><n-text :type="r.ok ? 'success' : 'error'">第 {{ r.index }} 把 · {{ r.text }}</n-text></p>
       </div>
@@ -2177,12 +2246,14 @@
       <div class="console-inline-stat"><span class="console-inline-stat-label">站点奖励渠道 · 每把有效 Key</span><strong class="console-inline-stat-value">\${{ fmt(info.amount, 4) }}</strong></div>
       <p>每把 Key 全站仅奖励一次{{info.max_per_user ? '，每人最多 '+info.max_per_user+' 把' : ''}}。</p>
       <p>自建渠道自动接入，无奖励。</p>
+      <p>拉取列表后，勾选允许共享的模型。上游不提供列表时，站点渠道可以从渠道清单中选，自建渠道可以手动输入。</p>
+      <p>同一批的每把 Key 独立验活，失败的会留下供你修改。</p>
     </template>
     <p v-else>共享 Key 未开启。</p>
     <template #header-extra><InfoTip label="新渠道规则" text="渠道名限 2–32 位小写字母、数字、- 或 _。新渠道首次验活成功后自动接入，标记为共享 Key。"/></template>
   </n-card>
 </div>
-<n-card class="console-table-card" size="small" title="我提交的 key">
+<n-card class="console-table-card" size="small" title="我提交的 Key">
   <n-data-table :columns="cols" :data="rows" :bordered="false" size="small"
     :scroll-x="760" :row-key="(r) => r.channel + r.identity"
     :pagination="{pageSize:10,pageSlot:5,prefix:({itemCount})=>'总计 '+itemCount}"/>

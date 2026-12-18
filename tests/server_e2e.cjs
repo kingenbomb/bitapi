@@ -307,6 +307,79 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   assert.equal(await balance(), 25);
 });
 
+test('shared keys discover aliases, probe one model without rewards and only route verified selections', async t => {
+  const {start,listen}=fixture(t);
+  const calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    const key=req.headers.authorization;
+    res.setHeader("content-type","application/json");
+    if(req.url==="/v1/models") {
+      const ids=key==="Bearer fixture-second"?["alpha"]:["beta","gamma","reject","external","fixture-share","beta"];
+      return res.end(JSON.stringify({data:ids.map(id=>({id}))}));
+    }
+    assert.equal(req.url,"/v1/chat/completions");
+    let body="";
+    for await(const chunk of req) body+=chunk;
+    const {model}=JSON.parse(body);
+    calls.push([key,model]);
+    if(model==="reject") {
+      res.statusCode=403;
+      return res.end(JSON.stringify({error:"fixture-share"}));
+    }
+    res.end(JSON.stringify({model,choices:[{message:{role:"assistant",content:"ok"},finish_reason:"stop"}],
+      usage:{prompt_tokens:5,completion_tokens:1}}));
+  }));
+  const login={email:"share@example.org",password:"self-contained-fixture"};
+  const {api}=await start({AUTO_SETUP:"true",ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api("/api/login",login);
+  const plugin="/api/admin/plugins/shared-key",path="/api/share/keys";
+  const models=["first","second","third","blocked"];
+  await api("/api/admin/channels",{name:"fixture",base_url:"http://127.0.0.1:"+port+"/v1",type:"openai",
+    models,model_map:{first:"alpha",second:"beta",third:"gamma",blocked:"reject"}},token);
+  for(const model_pattern of models) await api("/api/admin/pricing",{model_pattern,billing_mode:"token",input_price:1,output_price:2},token);
+  const body={channel:"fixture",key:"fixture-share"};
+  const read=()=>api(path,null,token);
+  const probe=(model,status=200)=>api(path+"/test",{...body,model},token,status);
+  await api(path+"/models",body,null,401);
+  await probe("second",400);
+  const state=await api(plugin,{action:"install"},token);
+  await api(plugin,{action:"enable",policy:state.policy},token);
+  const self={...body,channel:"newchannel",endpoint:"https://127.0.0.1:9443/v1",model:"alpha"};
+  for(const suffix of ["/models","/test"]) await api(path+suffix,self,token,400);
+  const found=await api(path+"/models",body,token);
+  assert.deepEqual(found.models,["second","third","blocked"]);
+  assert.deepEqual((await api(path+"/models",{...body,key:"fixture-second"},token)).models,["first"]);
+  const report=await probe("second");
+  assert.equal(report.ok,true);
+  assert.equal(report.probe_model,"second");
+  assert(!JSON.stringify(report).includes("fixture-share"));
+  await probe("external",400);
+  assert.deepEqual(calls,[["Bearer fixture-share","beta"]]);
+  const failed=await probe("blocked",400);
+  assert(!JSON.stringify(failed).includes("fixture-share"));
+  await api(path,{...body,models:[]},token,400);
+  await api(path,{...body,models:["second"],model:"first"},token,400);
+  await api(path,{...body,models:["second","blocked"]},token,400);
+  assert.equal((await read()).rewarded_count,0);
+  assert.deepEqual((await read()).items,[]);
+  const posted=await api(path,{...body,models:["second","third"],model:"third"},token);
+  assert.deepEqual(calls.slice(-2),[["Bearer fixture-share","gamma"],["Bearer fixture-share","beta"]]);
+  assert.deepEqual(posted.shared_models,["third","second"]);
+  await api(path,{...body,models:["second"]},token,409);
+  const summary=await read();
+  assert.equal(summary.rewarded_count,1);
+  assert.equal(summary.earned,state.policy.amount);
+  assert.deepEqual(summary.items[0].shared_models,posted.shared_models);
+  assert(!JSON.stringify(summary).includes("fixture-share"));
+  const {key}=await api("/api/keys",{name:"consumer"},token);
+  const chat=(model,status)=>api("/v1/chat/completions",{model,messages:[{role:"user",content:"check"}]},key,status);
+  const before=calls.length;
+  await chat("first",503);
+  assert.equal(calls.length,before);
+  await chat("second",200);
+  assert.deepEqual(calls.at(-1),["Bearer fixture-share","beta"]);
+});
+
 test('image edits preserve files, charge once and never fall back to generation on bad input', async t => {
   const {start, listen} = fixture(t);
   const seen = [];

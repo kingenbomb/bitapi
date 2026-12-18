@@ -6663,7 +6663,7 @@
         <div v-for="r in contributions" :key="r.channel+'-'+r.identity" class="plugin-record">
           <a class="console-text-link" :href="adminLink('pool',{channel:r.channel})">{{r.channel}} ↗</a>
           <a class="console-text-link" :href="adminLink('users',{user_id:r.shared_by})">用户 #{{r.shared_by}} ↗</a>
-          <p>{{r.probe_model}} · {{absTime(r.shared_at)}}</p>
+          <p>{{r.shared_models?.join("、") || r.probe_model || "—"}} · {{absTime(r.shared_at)}}</p>
         </div>
         <div v-if="current.installed && !dirty" class="plugin-remove">
           <n-button type="error" secondary :disabled="!!busy" @click="confirm('uninstall')">卸载插件</n-button>

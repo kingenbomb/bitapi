@@ -76,6 +76,8 @@ sudo journalctl -u bit-api.service -n 50
 
 二进制默认从工作目录读取 `home.html`、`portal.html`、`portal-app.js`、`mcp.html` 和整个 `static/`。自定义资源根目录用 `BITAPI_ASSETS`。前端无需打包，必须和服务一起更新。`node --test tests/assets.cjs` 检查资源引用、Git 跟踪状态和按需加载的模块关系。
 
+共享 Key 的模型选择和试调需要同时更新服务、控制台脚本和样式，沿用已有插件开关和奖励配置。用模拟上游核对所选型号，避免使用生产 Key 试调。
+
 仪表盘的「最近调用」依赖服务提供的 `latest_call_detail`。更新后用模拟调用核对个人和管理入口。该字段无需更改库表。
 
 首页由 [站点脚本](../static/landing.js) 读取公开设置和模型目录，[首页交互](../static/ui/home.js) 将首屏选择与接入示例联动。更新后从 `/` 点选模型图标，核对代码、试调与密钥链接中的型号。关闭公开目录或没有匹配的对话模型时，图标仅作演示。

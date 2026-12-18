@@ -774,7 +774,9 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         }
         ("POST", "/api/register/sms-code") => sms::challenge(&app, cx.clone()).await,
         ("POST", "/api/admin/site/prompt-audit/probe") => guard::probe(&app, &cx.body).await,
-        ("POST", "/api/share/keys") => sharing::submit(&app, int(&user["id"]), &cx.body).await,
+        ("POST", "/api/share/keys" | "/api/share/keys/models" | "/api/share/keys/test") => {
+            sharing::handle(&app, int(&user["id"]), &cx).await
+        }
         ("POST", "/api/admin/model-status/run") => monitor::schedule(&app, true).await,
         ("POST", "/api/ops/probe") => monitor::incidents::trigger(&app, &user, &cx.path).await,
         ("POST", p) if p.starts_with("/api/ops/alerts/") && p.ends_with("/retry") => {

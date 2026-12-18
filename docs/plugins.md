@@ -106,6 +106,13 @@
 
 站点渠道按规则奖励首位提交成功的用户。同一把 Key 全站只奖励一次，用户自建端点不参与奖励。`GET /api/me` 返回 `share_enabled`，提交时服务端在验活前及入库事务中校验开关。`GET /api/admin/share/contributions` 可查看脱敏记录。
 
+通过「开发与集成 → 共享 Key」按每把 Key 选择允许共享的对话模型，再指定一个模型点「测试模型」。拉取列表只读模型接口，单独测试发送一次真实对话，均不入池、不发奖励。正式提交会再次逐个验活所选模型，最多 16 个，每次对话都可能消耗上游额度。每把 Key 全部通过后才入池，只可路由到所选模型。批量提交逐把处理，失败的保留在表单内。
+
+- `GET /api/share/keys` 返回可选渠道、站点渠道的对话型号 `channel_models`、单把上限 `max_models` 和本人贡献。新记录用 `shared_models` 展示共享范围，旧记录仅显示原验活型号。
+- `POST /api/share/keys/models` 提交 `channel`、`key`，自建渠道另带公网 HTTPS `endpoint`。站点渠道将上游返回的型号映射为本站已启用的名称。没有列表接口时可从站点渠道清单选择，或为自建渠道手填上游型号。
+- `POST /api/share/keys/test` 在相同请求体中指定 `model`，成功返回 `probe_model` 与耗时 `duration_ms`。测试只使用这次提交的 Key。
+- `POST /api/share/keys` 增加 `models` 数组。指定的 `model` 必须在数组中，优先验活。省略数组仍兼容单型号提交。共享奖励按 Key 计，不随模型数增加。
+
 ## 后台奖励与返利
 
 `/invite?ref=返佣码` 将邀请来源带到注册页。邮箱注册可同时提交 `invite_code` 作为一次性注册资格和 `referral_code` 作为邀请人归属。登录已有账号不改归属。
