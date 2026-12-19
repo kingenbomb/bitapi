@@ -75,6 +75,7 @@
     deepseek: ["DeepSeek", /deepseek/i],
     gemini: ["Gemini", /gemini|learnlm/i]
   };
+  const defaultNode = nodes.find(node => node.dataset.model === "bitapi");
   let activeNode;
 
   // Select only a chat model the server actually included in the SDK picker.
@@ -96,15 +97,16 @@
     }
   }
   function selectNode(node) {
-    activeNode = node;
+    activeNode = node === defaultNode ? null : node;
     for (const item of nodes) {
-      const selected = item === node;
+      const selected = item === (activeNode || defaultNode);
       item.setAttribute("aria-pressed", String(selected));
       const pulseEl = art.querySelector(".pulses ." + item.dataset.model);
       if (pulseEl) pulseEl.classList.toggle("on", selected);
     }
-    info.hidden = !node;
-    if (!node) return;
+    info.hidden = !activeNode;
+    window.BitAPIHeroParticles?.setModel(activeNode?.dataset.model || "bitapi");
+    if (!activeNode) return;
     updateGuide();
     if (!reduced.matches) {
       art.querySelector(".crown").animate(

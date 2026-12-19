@@ -17,6 +17,7 @@
   --ob-radius-sm:9px;
 }
 
+html.has-lenis{scroll-behavior:auto}
 html:not(.dark){
   --ob-light-bg:#f4f3ef;
   --ob-light-surface:#ffffff;
@@ -175,6 +176,13 @@ html.dark .sec-paper .btn-outline:hover{background:rgba(255,255,255,.06);color:#
 .route-hint{font:400 11.5px/1 var(--f-mono);color:#7e8899;white-space:nowrap}
 .route-info{display:inline-flex;align-items:center;gap:10px;font:400 12px/1 var(--f-mono);color:#9ca3af}
 .route-info[hidden]{display:none}
+.route-info{max-width:100%;line-height:1.5}
+.route-info span{min-width:0;overflow-wrap:anywhere}
+.route-info a,.route-info button{flex:none}
+.public-rank{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:center;border-bottom:1px solid var(--line);padding:14px 0;font-variant-numeric:tabular-nums}
+.public-rank strong{grid-row:1/3;font-size:20px}
+.public-rank span{font-size:14px;color:var(--ink-2)}
+.public-rank .top-rank{color:var(--blue)}
 .route-info a{color:#8eaaff}
 .route-info .icon-button{width:22px;height:22px;color:#9ca3af}
 

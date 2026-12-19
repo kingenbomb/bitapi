@@ -58,10 +58,13 @@
           area.style.position = "fixed";
           area.style.opacity = "0";
           document.body.appendChild(area);
-          area.select();
-          const ok = document.execCommand("copy");
-          document.body.removeChild(area);
-          if (!ok) throw new Error("copy failed");
+          try {
+            area.select();
+            if (!document.execCommand("copy")) throw new Error("copy failed");
+          } finally {
+            area.remove();
+            button.focus({ preventScroll: true });
+          }
         }
         button.textContent = "已复制";
         button.classList.add("is-copied");

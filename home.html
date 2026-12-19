@@ -74,7 +74,7 @@
           <h1 id="hero-title" class="h-hero">一个地址，<br>接多种主流模型。</h1>
           <p class="hero-description">兼容 OpenAI 和 Anthropic 接口，改一下地址和密钥就能在现有客户端里用。</p>
           <div class="hero-actions">
-            <a class="btn btn-lg btn-solid" href="/portal#/register">进入控制台</a>
+            <a class="btn btn-lg btn-solid" href="/portal">进入控制台</a>
             <a class="btn btn-lg btn-outline" href="#hookup">看接入示例</a>
           </div>
 
@@ -101,10 +101,9 @@
           <div class="hero-particle-stage">
             <canvas id="hero-particles" aria-hidden="true"></canvas>
           </div>
-          <div class="route-caption" hidden>
-            <p class="route-meta" id="route-meta" aria-live="polite"></p>
+          <div class="route-caption">
             <div class="route-info" hidden>
-              <span></span><a href="#hookup">看示例</a>
+              <span aria-live="polite"></span><a href="#hookup">看示例</a>
               <button type="button" class="icon-button" aria-label="关闭路由演示"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
             </div>
           </div>
@@ -338,7 +337,7 @@
         <div class="faq-list rv">
           <details open>
             <summary>和官方 SDK 怎么对接？</summary>
-            <p>把 Base URL 改成当前站点的 /v1 地址，API Key 换成你在控制台创建的密钥即可，请求格式和官方保持一致。</p>
+            <p>在快速接入里选择对应的 SDK，按示例设置 Base URL 和控制台创建的 API Key。</p>
           </details>
           <details>
             <summary>怎么看当前有哪些模型和价格？</summary>
@@ -356,7 +355,7 @@
       <div class="wrap rv">
         <h2 id="cta-title" class="h-sec">把地址换一下，现在就试一条。</h2>
         <p>登录控制台创建密钥，挑一个模型直接跑。</p>
-        <a class="btn btn-lg btn-solid" href="/portal#/register">进入控制台</a>
+        <a class="btn btn-lg btn-solid" href="/portal">进入控制台</a>
       </div>
     </section>
   </main>
