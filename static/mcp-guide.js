@@ -43,24 +43,41 @@
     const label = button.textContent;
     let buttonTimer;
     button.addEventListener("click", async () => {
-      const content = document.getElementById(button.dataset.copy).textContent.trim();
+      const target = document.getElementById(button.dataset.copy);
+      if (!target) return;
+      const content = target.textContent.trim();
       clearTimeout(statusTimer);
       clearTimeout(buttonTimer);
       try {
-        await navigator.clipboard.writeText(content);
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(content);
+        } else {
+          const area = document.createElement("textarea");
+          area.value = content;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.select();
+          const ok = document.execCommand("copy");
+          document.body.removeChild(area);
+          if (!ok) throw new Error("copy failed");
+        }
         button.textContent = "已复制";
         button.classList.add("is-copied");
         status.textContent = button.getAttribute("aria-label") + "：已复制";
+        status.classList.add("visible");
       } catch (_) {
         button.textContent = label;
         button.classList.remove("is-copied");
         status.textContent = "浏览器未允许复制，请选中对应内容手动复制。";
+        status.classList.add("visible");
       }
       buttonTimer = setTimeout(() => {
         button.textContent = label;
         button.classList.remove("is-copied");
       }, 2000);
-      statusTimer = setTimeout(() => { status.textContent = ""; }, 3500);
+      statusTimer = setTimeout(() => { status.classList.remove("visible"); status.textContent = ""; }, 3500);
     });
   });
 })();

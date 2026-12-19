@@ -111,11 +111,11 @@
   .usage-model > .usage-identity { flex:1; }
   .usage-icon { width:28px; flex:0 0 28px; justify-content:center; }
   .usage-icon .usage-hint-content { justify-content:center; }
-  .usage-secondary { color:var(--n-th-text-color); }
+  .usage-secondary { color:var(--n-th-text-color, var(--console-secondary)); }
   .usage-action { cursor:pointer; }
   .usage-date, .usage-datum, .usage-cost { font-family:var(--mono);
     font-variant-numeric:tabular-nums; white-space:nowrap; font-size:12px; }
-  .usage-date { color:var(--n-th-text-color); }
+  .usage-date { color:var(--n-th-text-color, var(--console-secondary)); }
   .usage-metrics { display:flex; flex-direction:column; gap:3px; }
   .usage-datum { display:inline-flex; align-items:center; gap:6px; line-height:18px; }
   .usage-cost { font-weight:600; background:rgba(127,127,127,.07);
@@ -202,6 +202,10 @@
 <link rel="stylesheet" href="/static/ui/sections.css?v=console-1">
 <link rel="stylesheet" href="/static/ui/logs.css?v=usage-columns-1">
 <link rel="stylesheet" href="/static/ui/playground.css?v=playground-2">
+<!-- Studio UI：设计变量 + 控制台排版 + 四模型刻印 -->
+<link rel="stylesheet" href="/static/studio/tokens.css?v=studio-1">
+<link rel="stylesheet" href="/static/studio/console.css?v=studio-1">
+<link rel="stylesheet" href="/static/studio/engrave.css?v=studio-1">
 </head>
 <body>
 <div id="app"></div>
@@ -222,5 +226,8 @@
   <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=model-routes-1"></script>
 </template>
 <script src="/portal-app.js?v=console-1"></script>
+<script src="/static/studio/engrave.js?v=studio-1" defer></script>
+<script src="/static/studio/particles.js?v=studio-1" defer></script>
+<script src="/static/studio/portal-engrave.js?v=studio-1" defer></script>
 </body>
 </html>

@@ -1,0 +1,184 @@
+/* =====================================================================
+   bit-api 控制台 · Studio UI 工具排版
+   干净中性灰阶、1px 细线、高密度可扫读、去掉重阴影与塑料渐变。
+   本文件在旧样式之后加载，只覆盖视觉，不改任何结构与挂载点。
+   ===================================================================== */
+
+/* ---------- 变量：浅色 / 深色各一套，重定明度关系 ---------- */
+:root{
+  --console-font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei",sans-serif;
+  --console-canvas:#f5f5f7;
+  --console-surface:#fff;
+  --console-soft:#fafafa;
+  --console-line:#e4e4e8;
+  --console-rule:#ededf0;
+  --console-ink:#1d1d1f;
+  --console-secondary:#6e6e73;
+  --console-muted:#59606d;
+  --console-faint:#a1a1a6;
+  --console-accent:#0071e3;
+  --console-accent-hover:#0077ed;
+  --console-accent-pressed:#0066cc;
+  --console-accent-soft:rgba(0,113,227,.08);
+  --console-hero:rgba(0,113,227,.05);
+  --console-positive:#1d7d38;
+  --console-negative:#c8102e;
+  --console-warning:#b64400;
+  --console-shadow:0 1px 2px rgba(0,0,0,.04);
+  --console-radius:12px;
+  --console-heading:clamp(20px,1.6vw,24px);
+  --ease:cubic-bezier(.28,.11,.32,1);
+}
+html.dark{
+  --console-canvas:#0d0d0f;
+  --console-surface:#161618;
+  --console-soft:#1c1c1e;
+  --console-line:#2b2b2e;
+  --console-rule:#232326;
+  --console-ink:#f5f5f7;
+  --console-secondary:#a1a1a6;
+  --console-muted:#98a2b3;
+  --console-faint:#8e8e93;
+  --console-accent:#2997ff;
+  --console-accent-hover:#47a6ff;
+  --console-accent-pressed:#1f8bff;
+  --console-accent-soft:rgba(41,151,255,.12);
+  --console-hero:rgba(41,151,255,.07);
+  --console-positive:#3fae63;
+  --console-negative:#ff6961;
+  --console-warning:#e6a23c;
+  --console-shadow:none;
+}
+
+/* ---------- 基础：正文 13.5px，浅色底，靠线不靠影 ---------- */
+html{background:var(--console-canvas)}
+body{font:400 13.5px/1.55 var(--console-font);background:var(--console-canvas);color:var(--console-ink)}
+#app{background:var(--console-canvas)}
+.console-main,.console-content{--n-color:var(--console-accent);--n-color-hover:var(--console-accent-hover);
+  --n-color-pressed:var(--console-accent-pressed);--n-border-radius:8px;--n-font-size:13.5px;
+  --n-height-medium:34px;--n-height-small:28px;--n-height-large:40px;--n-width-medium:100%}
+:focus-visible{outline:2px solid var(--console-accent);outline-offset:2px}
+
+/* ---------- 骨架：侧栏与顶栏 ---------- */
+.console-shell{background:var(--console-canvas)}
+.console-sidebar{background:var(--console-surface);border-right:1px solid var(--console-line)}
+.console-sidebar-foot{border-top:1px solid var(--console-rule);color:var(--console-muted)}
+.console-topbar{background:var(--console-surface);border-bottom:1px solid var(--console-line);
+  -webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
+.console-navigation{font-size:13.5px}
+.console-nav-marker{border-radius:8px;background:transparent}
+.console-sidebar .n-menu-item-content:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--console-accent)}
+.console-sidebar .n-menu-item{height:34px;border-radius:8px}
+.console-sidebar .n-menu-item-content{font-size:13.5px;color:var(--console-secondary);
+  transition:background-color .18s var(--ease),color .18s var(--ease)}
+.console-sidebar .n-menu-item-content:hover{background:var(--console-accent-soft);color:var(--console-ink)}
+.console-sidebar .n-menu-item--selected .n-menu-item-content{background:var(--console-accent-soft);
+  color:var(--console-accent);font-weight:600}
+.console-sidebar .n-menu-item--selected::before{display:none}
+.console-sidebar .n-menu-item-content::before{display:none}
+
+/* ---------- 面板与卡片：1px 细线代替厚重阴影 ---------- */
+.console-panel,.console-table-card,.admin-surface,.console-action-card,.ops-panel,.team-panel,
+.admin-channel-cards,.pool-table-surface,.record-panel,.console-hero{
+  background:var(--console-surface);border:1px solid var(--console-line);border-radius:var(--console-radius);
+  box-shadow:none}
+.console-panel-body{padding:18px 20px}
+.console-section-title,.console-page-heading{font-weight:600;letter-spacing:-.01em}
+.console-eyebrow,.console-breadcrumb{font-size:12px;color:var(--console-muted);letter-spacing:0}
+.console-section-note,.console-hero-note{color:var(--console-secondary)}
+.console-text-link{color:var(--console-accent)}
+.console-fold-anchor{color:var(--console-muted);transition:color .18s var(--ease)}
+.console-fold-anchor:hover{color:var(--console-ink)}
+
+/* ---------- 按钮：按压有手感，过渡统一 ---------- */
+.n-button{transition:background-color .18s var(--ease),color .18s var(--ease),border-color .18s var(--ease),transform .14s var(--ease)}
+.n-button:active{transform:scale(.985)}
+.n-button--primary-type{font-weight:500}
+.n-button .n-button__icon{width:16px;height:16px}
+
+/* ---------- 表单：细线边框，不用塑料感浮起 ---------- */
+.n-input,.n-input-number,.n-date-picker,.n-radio-button,.n-base-selection{--n-border-radius:8px}
+.n-input .n-input__border,.n-input .n-input__state-border{border-color:var(--console-line)}
+.n-input:hover .n-input__border{border-color:var(--console-muted)}
+.n-input--focus .n-input__border{border-color:var(--console-accent);box-shadow:0 0 0 1px var(--console-accent)}
+.n-base-selection-label,.n-input__input-el{font-size:13.5px}
+.n-form-item-label{font-size:13px;color:var(--console-secondary)}
+
+/* ---------- 表格与列表 ---------- */
+.n-data-table .n-data-table-th{background:var(--console-soft);font-size:12px;font-weight:600;color:var(--console-secondary)}
+.n-data-table .n-data-table-td{font-size:13px;border-bottom:1px solid var(--console-rule)}
+.n-data-table .n-data-table-tr:hover > .n-data-table-td{background:var(--console-soft)}
+.n-data-table .n-data-table-tr--disabled .n-data-table-td{opacity:.55}
+.n-empty{padding:36px 0}
+.n-empty__description{font-size:13px;color:var(--console-muted)}
+
+/* ---------- 日志与记录 ---------- */
+.console-content .usage-cost,.usage-cost{background:transparent;padding:0;font-weight:600;color:var(--console-ink)}
+.usage-hint:hover,.usage-hint:focus-visible{background:var(--console-soft)}
+.usage-date,.usage-datum,.usage-cost,.console-number-digits{font-family:var(--f-mono)}
+.usage-badge{border-radius:6px;font-size:11.5px}
+.usage-filters,.query-actions{gap:8px}
+.record-search .n-input,.usage-lookup .n-input{max-width:340px}
+
+/* ---------- Playground ---------- */
+.studio-history-item{border-radius:8px;transition:background-color .18s var(--ease)}
+.studio-history-item:hover{background:var(--console-soft)}
+.studio-history-item.is-active{background:var(--console-accent-soft)}
+.studio-bill-card{border-radius:10px;border:1px solid var(--console-line)}
+.studio-bill-bar{border-radius:999px}
+.studio-bill-viz{opacity:.9}
+.art-ref-card,.art-ref-grid .art-ref{border-radius:8px;border:1px solid var(--console-line)}
+.n-drawer .n-drawer-header,.n-modal .n-card-header{font-weight:600}
+
+/* ---------- 登录 / 注册：编辑语气（暖纸白 · 暖黑 · 墨色按钮） ---------- */
+.authwrap{background:#faf9f5;color:#1f1e1d;--auth-line:rgba(31,30,29,.16);--auth-ink-2:#5c5850;--auth-ink-3:#6f6a62}
+html.dark .authwrap{background:#141413;color:#f5f4ef;--auth-line:rgba(245,244,239,.14);--auth-ink-2:#c3bfb6;--auth-ink-3:#8f8b83}
+.authwrap h1{font:500 clamp(28px,3.2vw,40px)/1.22 "Source Serif 4","Noto Serif SC","Source Han Serif SC","Songti SC",Georgia,serif;
+  letter-spacing:0;color:inherit;margin:0 0 10px}
+.auth-subtitle{color:var(--auth-ink-2);font-size:14px}
+.auth-caption,.auth-signal{color:var(--auth-ink-3)}
+.authwrap .authcard,.authwrap .auth-panel{background:transparent;border:1px solid var(--auth-line);border-radius:24px;box-shadow:none;padding:28px}
+.authwrap .auth-panel .authcard{border:0;padding:0;border-radius:0;background:transparent}
+.auth-form{gap:16px}
+.auth-field label{font-size:13px;font-weight:600;color:inherit}
+.auth-field .n-input{--n-border-radius:10px;--n-height-medium:44px;--n-font-size:15px}
+.auth-field .n-input .n-input__border{border-color:var(--auth-line)}
+.auth-field .n-input:hover .n-input__border{border-color:var(--auth-ink-3)}
+.auth-field .n-input--focus .n-input__border{border-color:#2b62d9;box-shadow:0 0 0 1px #2b62d9}
+.auth-submit{--n-border-radius:10px;--n-height-large:44px;--n-font-size:15px;
+  background:#1f1e1d;color:#faf9f5;border:none;--n-color:#1f1e1d;--n-color-hover:#000;--n-color-pressed:#000;
+  --n-text-color:#faf9f5;--n-text-color-hover:#faf9f5;--n-text-color-pressed:#faf9f5;--n-border:none;
+  --n-border-hover:none;--n-border-pressed:none;font-weight:500}
+html.dark .auth-submit{background:#f5f4ef;color:#141413;--n-color:#f5f4ef;--n-color-hover:#fff;--n-color-pressed:#fff;
+  --n-text-color:#141413;--n-text-color-hover:#141413;--n-text-color-pressed:#141413}
+.auth-submit:active{transform:scale(.985)}
+.authswitch{color:var(--auth-ink-2)}
+.authswitch a{color:#2b62d9}
+html.dark .authswitch a{color:#86adff}
+.auth-error{font-size:13px;color:#c4112f}
+html.dark .auth-error{color:#ff6b6b}
+.ops-terms summary{font-size:13px;color:var(--auth-ink-2)}
+.authbrand img,.brandmark{border-radius:0;box-shadow:none;background:transparent}
+/* 左侧登录舞台：在 .auth-sky 原 C 位挂载无边框融底 bit-api 官方纯粒子雕塑，标语与 4 个同步刻印稳稳居底不压粒子 */
+.auth-sky{background:transparent!important;box-shadow:none!important;display:flex;align-items:center;justify-content:center;padding-bottom:96px}
+.auth-sky>canvas,.auth-sky>svg{display:none!important}
+.authwrap .auth-scene{background:transparent;border-color:var(--auth-line);display:flex;flex-direction:column;justify-content:space-between}
+.auth-particle-stage{position:relative;width:100%;height:100%;max-width:400px;max-height:400px;display:flex;align-items:center;justify-content:center;pointer-events:auto}
+.auth-particle-stage canvas{display:block;width:100%;height:100%}
+@media (max-width:860px){.authwrap .auth-scene{height:auto;min-height:82px;padding:18px 16px}.auth-sky{padding-bottom:0}.auth-particle-stage{display:none}}
+.authwrap .auth-caption{font:400 14px/1.7 var(--f-text);color:var(--auth-ink-2);letter-spacing:0;margin-top:auto;margin-bottom:8px;text-align:center;width:100%;position:relative;z-index:2}
+.authwrap .authbrand{font:600 15px/1 var(--f-text);color:var(--auth-ink-2);position:relative;z-index:2}
+
+/* ---------- 四模型刻印挂载点 ---------- */
+.studio-engrave-strip{display:flex;gap:22px;align-items:center;justify-content:center;padding:10px 0 2px}
+.studio-engrave-strip .engrave{position:relative;inset:auto;width:46px;height:46px;display:block}
+.studio-engrave-strip .engrave svg{width:46px;height:46px}
+.studio-engrave-strip .engrave-ghost{stroke-width:.5}
+.studio-engrave-strip .engrave-live path{stroke-width:.62}
+.studio-engrave-strip .engrave-tip{r:.55}
+
+/* ---------- 移动端 ---------- */
+@media (max-width:860px){
+  .console-panel-body{padding:14px 15px}
+  .n-data-table .n-data-table-td{font-size:12.5px}
+}

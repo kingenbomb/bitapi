@@ -1,0 +1,41 @@
+/* =====================================================================
+   刻印（Engrave）· 样式
+   官方轮廓线稿 + 一笔笔刻出 + 完成时的低饱和填充与极轻涟漪。
+   四套点缀色：钛银 / 香槟铜 / 钴蓝 / 冰蓝紫。
+   ===================================================================== */
+.engrave{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none}
+.engrave svg{width:var(--engrave-size,132px);height:var(--engrave-size,132px);overflow:visible}
+.engrave path{stroke-linecap:round;stroke-linejoin:round}
+.engrave-ghost{fill:none;stroke:var(--engrave-ghost,rgba(255,255,255,.13));stroke-width:.22}
+.engrave-live path{fill:none;stroke-width:.3}
+.engrave-fill{opacity:0;stroke:none}
+.engrave-tip{fill:var(--engrave-accent,#fff);opacity:0;transition:opacity .18s var(--ease)}
+.engrave-tip.on{opacity:1}
+.engrave-ripple{fill:none;stroke:var(--engrave-accent,#fff);stroke-width:.14;opacity:0;transform-origin:12px 12px;transform-box:view-box}
+.engrave.done .engrave-live{filter:drop-shadow(0 0 6px var(--engrave-glow,rgba(255,255,255,.22)))}
+.engrave.done .engrave-live path{stroke-width:.34}
+.engrave.failed .engrave-live{filter:none}
+.engrave.failed .engrave-live path{stroke:var(--engrave-dim,#6e6e73)}
+.engrave.shake{animation:engrave-shake .42s cubic-bezier(.36,.07,.19,.97)}
+@keyframes engrave-shake{
+  10%,90%{transform:translateX(-1px)}
+  20%,80%{transform:translateX(2px)}
+  30%,50%,70%{transform:translateX(-3px)}
+  40%,60%{transform:translateX(3px)}
+}
+
+/* 四套档位配色 */
+[data-engrave="gpt"]{--engrave-accent:#d2d6dc;--engrave-accent-2:#eef1f5;--engrave-ghost:rgba(210,214,220,.16);--engrave-dim:#5c5f66;--engrave-glow:rgba(226,231,238,.3)}
+[data-engrave="claude"]{--engrave-accent:#d6a374;--engrave-accent-2:#f0d3b0;--engrave-ghost:rgba(214,163,116,.18);--engrave-dim:#6d5a45;--engrave-glow:rgba(233,181,133,.3)}
+[data-engrave="deepseek"]{--engrave-accent:#3d7eff;--engrave-accent-2:#8fc4ff;--engrave-ghost:rgba(61,126,255,.2);--engrave-dim:#3b4a66;--engrave-glow:rgba(77,107,254,.32)}
+[data-engrave="gemini"]{--engrave-accent:#7ab8ff;--engrave-accent-2:#b69cff;--engrave-ghost:rgba(122,184,255,.2);--engrave-dim:#41526b;--engrave-glow:rgba(122,184,255,.32)}
+
+/* 浅色暖纸白登录页提高 4 家模型刻印对比度 */
+html:not(.dark) .authwrap [data-engrave="gpt"]{--engrave-accent:#3a3d45;--engrave-accent-2:#1d1d1f;--engrave-ghost:rgba(31,30,29,.22);--engrave-dim:#86868b;--engrave-glow:rgba(31,30,29,.18)}
+html:not(.dark) .authwrap [data-engrave="claude"]{--engrave-accent:#a8552f;--engrave-accent-2:#c96e43;--engrave-ghost:rgba(168,85,47,.22);--engrave-glow:rgba(168,85,47,.2)}
+html:not(.dark) .authwrap [data-engrave="deepseek"]{--engrave-accent:#2952cc;--engrave-accent-2:#3d6df5;--engrave-ghost:rgba(41,82,204,.22);--engrave-glow:rgba(41,82,204,.2)}
+html:not(.dark) .authwrap [data-engrave="gemini"]{--engrave-accent:#2d5be3;--engrave-accent-2:#6c4bd9;--engrave-ghost:rgba(45,91,227,.22);--engrave-glow:rgba(108,75,217,.2)}
+
+@media (prefers-reduced-motion:reduce){
+  .engrave.shake{animation:none}
+}

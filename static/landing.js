@@ -8,7 +8,8 @@
     themeButton.textContent = dark ? "☀" : "◐";
     themeButton.setAttribute("aria-pressed", String(dark));
     themeButton.setAttribute("aria-label", dark ? "切换浅色模式" : "切换深色模式");
-    document.querySelector('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue("--console-canvas").trim();
+    var themeColor = dark ? "#08090c" : "#ffffff";
+    document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) { m.content = themeColor; });
   }
   themeButton.addEventListener("click", function () {
     var dark = root.classList.toggle("dark");
@@ -266,11 +267,12 @@
     });
   }
   function loadModels() {
-    fetch("/api/models", { headers: { accept: "application/json" } })
-    .then(function (response) {
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      return response.json();
-    })
+    var promise = window.__bitapiModelsPromise || (window.__bitapiModelsPromise = fetch("/api/models", { headers: { accept: "application/json" } })
+      .then(function (response) {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      }));
+    promise
     .then(renderModels)
     .catch(function () {
       picker.replaceChildren(new Option("模型目录加载失败，请刷新重试", ""));
@@ -285,6 +287,7 @@
     let page = 1, revision = 0;
     const prev = el("rank-prev"), next = el("rank-next"), list = el("rank-list");
     const metric = el("rank-metric"), period = el("rank-period");
+    if (!prev || !next || !list || !metric || !period) return;
     const number = n => n.toLocaleString("zh-CN");
     async function load(target) {
       const version = ++revision;
@@ -377,12 +380,13 @@
     }
     if (flags.public_models) loadModels();
     else {
-      hide('#models,#hookup,a[href="#models"],a[href="#hookup"],a[href="/portal#/plaza"]');
+      hide('#models,#hookup,.showcase,a[href="#models"],a[href="#hookup"],a[href="/portal#/plaza"]');
       document.querySelector(".faq-list details:nth-child(2) p").textContent="请先登录控制台，再查看所在分组的模型和价格。";
     }
     if (["#company","#ranking"].includes(location.hash)) document.querySelector(location.hash).scrollIntoView();
   }
-  fetch("/api/site").then(r=>r.json()).then(publish).catch(()=>{
+  var sitePromise = window.__bitapiSitePromise || (window.__bitapiSitePromise = fetch("/api/site").then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }));
+  sitePromise.then(publish).catch(()=>{
     set("statnote","站点信息暂时无法加载，请刷新重试。");
   });
 })();
