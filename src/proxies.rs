@@ -316,8 +316,10 @@ pub fn client(app: &App, url: &str) -> Result<reqwest::Client> {
         .proxy(proxy)
         .build()
         .map_err(|_| Error::internal())?;
-    if cache.len() >= 128 {
-        cache.clear();
+    if cache.len() >= 128
+        && let Some(evict_key) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict_key);
     }
     cache.insert(url.into(), client.clone());
     Ok(client)

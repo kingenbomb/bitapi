@@ -599,8 +599,7 @@ async fn reservations_exclude_concurrent_spend_and_freeze_the_quote() {
         StatusCode::PAYMENT_REQUIRED
     );
 }
-#[tokio::test]
-async fn failed_settlement_cannot_partially_debit() {
+async fn failed_settlement_fixture() -> TestSite {
     let s = TestSite::new().await;
     s.app.db.run(|c|{
         if c.is_postgres(){
@@ -654,10 +653,65 @@ async fn failed_settlement_cannot_partially_debit() {
     let held = s.get("ops/funds/1?view=pending").await;
     assert_eq!(held["summary"]["pending"], 1);
     assert!(held["items"][0].get("payload").is_none());
+    s
+}
+
+#[tokio::test]
+async fn failed_settlement_cannot_partially_debit() {
+    let s = failed_settlement_fixture().await;
     let retry = s.post("ops/funds/retry/1", json!({})).await;
     assert_eq!(retry, s.post("ops/funds/retry/1", json!({})).await);
     close(&s.get("billing").await["balance"], 0.7);
     close(&s.get("keys").await["keys"][0]["used_quota"], 0.3);
+    assert_eq!(s.get("usage").await["total"], 1);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn maintenance_replays_only_mature_events_once_at_the_frozen_price() {
+    let s = failed_settlement_fixture().await;
+    // A long-running request is not overdue as soon as its usage arrives.
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE wallet_holds SET created_at=1 WHERE id=1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    s.app.maintain().await.unwrap();
+    assert_eq!(s.get("usage").await["total"], 0);
+    close(&s.get("billing").await["balance"], 1.);
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","billing_mode":"per_request","per_request_price":0.9}),
+    )
+    .await;
+    s.app
+        .db
+        .run(|c| {
+            let h = db::one(c, "SELECT payload FROM wallet_holds WHERE id=1", [])?;
+            let mut event = db::decode(&h["payload"], Value::Null);
+            assert!(event["pending_at"].is_number());
+            event["pending_at"] = json!(1);
+            c.execute(
+                "UPDATE wallet_holds SET payload=? WHERE id=1",
+                [event.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    s.app.maintain().await.unwrap();
+    let receipt = s.get("ops/funds/1?view=holds").await;
+    assert_eq!(receipt["items"][0]["recovered_by"], 0);
+    assert_eq!(receipt["summary"]["pending"], 0);
+    s.app.maintain().await.unwrap();
+    let retry = s.post("ops/funds/retry/1", json!({})).await;
+    assert_eq!(retry["usage_id"], receipt["items"][0]["usage_id"]);
+    close(&s.get("billing").await["balance"], 0.7);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.3);
+    assert_eq!(s.get("ledger?reason=usage").await["total"], 1);
     assert_eq!(s.get("usage").await["total"], 1);
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
 }
@@ -1678,6 +1732,29 @@ async fn personal_code_and_commissions_obey_global_switch() {
     assert_eq!(ledger.len(), 1);
     close(&ledger[0]["amount"], 0.0375);
     close(&ledger[0]["rate"], 0.125);
+}
+
+#[tokio::test]
+async fn permanent_plan_cannot_be_purchased_twice() {
+    let s = TestSite::new().await;
+    s.app.db.run(|c| {
+        c.execute("INSERT INTO groups(name,listed,price,duration_hours,created_at) VALUES('permanent',1,0.4,0,?)",[bit_api::now()])?;
+        Ok(())
+    }).await.unwrap();
+    let plan = json!({"group_id":2});
+    let result = s.post("plans/purchase", plan.clone()).await;
+    assert_eq!(result["expires_at"], 0);
+    let again = s
+        .client
+        .post(format!("{}/api/plans/purchase", s.root))
+        .bearer_auth(&s.admin)
+        .json(&plan)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    close(&s.get("billing").await["balance"], 0.6);
+    assert_eq!(s.get("ledger?reason=plan").await["total"], 1);
 }
 
 #[tokio::test]
@@ -4035,6 +4112,7 @@ async fn mcp_external_process_uses_only_test_pool_and_sticky_session() {
         .env("BITAPI_HOST", "127.0.0.1")
         .env("BITAPI_PORT", "0")
         .env("BITAPI_ADMIN_KEY", "local-admin-smoke")
+        .env("BITAPI_API_KEY", "ordinary-mcp-fixture")
         .env("BITAPI_MCP_OPEN", "false")
         .env("BITAPI_ADMIN_EMAIL", "mcp@example.org")
         .env("BITAPI_ADMIN_PASSWORD", "only-local-test")
@@ -4078,6 +4156,33 @@ async fn mcp_external_process_uses_only_test_pool_and_sticky_session() {
     let key = key["key"].as_str().unwrap();
     let uri = format!("{root}/mcp");
     assert_eq!(client.post(&uri).send().await.unwrap().status(), 401);
+    for request in [
+        client.get(format!("{root}/admin/mcp/keys")),
+        client.get(format!("{uri}/status")),
+        client.post(format!("{uri}/reload")),
+        client.post(format!("{uri}/scan")),
+    ] {
+        assert_eq!(
+            request
+                .bearer_auth("ordinary-mcp-fixture")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    let pool = value(
+        client
+            .get(format!("{root}/admin/mcp/keys"))
+            .bearer_auth("local-admin-smoke")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(pool["total"], 2);
+    assert!(!pool.to_string().contains("sk-tinyfish"));
     for method in ["initialize", "tools/call"] {
         let mut call = client
             .post(&uri)

@@ -163,19 +163,10 @@ fn decode_token(app: &App, token: &str) -> Option<Value> {
     }
     Some(claims)
 }
-fn user_for(c: &Connection, payload: &Value) -> Result<Value> {
+fn active_user_for(c: &Connection, payload: &Value) -> Result<(i64, Value)> {
     let uid = text(&payload["sub"])
         .parse::<i64>()
         .map_err(|_| Error::unauthorized())?;
-    if let Some(sid) = payload.get("sid")
-        && scalar(
-            c,
-            "SELECT COUNT(*) FROM personal_sessions WHERE sid=? AND user_id=? AND expires_at=? AND revoked_at IS NULL",
-            params![text(sid), uid, int(&payload["exp"])],
-        )? == 0
-    {
-        return Err(Error::unauthorized());
-    }
     let user = one(
         c,
         "SELECT * FROM users WHERE id=? AND status='active'",
@@ -184,7 +175,47 @@ fn user_for(c: &Connection, payload: &Value) -> Result<Value> {
     if user.is_null() || int(&payload["iat"]) < int(&user["password_changed_at"]) {
         return Err(Error::unauthorized());
     }
+    Ok((uid, user))
+}
+fn user_for(c: &Connection, payload: &Value) -> Result<Value> {
+    let (uid, user) = active_user_for(c, payload)?;
+    let sid = payload
+        .get("sid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(Error::unauthorized)?;
+    if scalar(
+        c,
+        "SELECT COUNT(*) FROM personal_sessions WHERE sid=? AND user_id=? AND expires_at=? AND revoked_at IS NULL",
+        params![sid, uid, int(&payload["exp"])],
+    )? == 0
+    {
+        return Err(Error::unauthorized());
+    }
     Ok(user)
+}
+#[cfg(test)]
+#[test]
+fn login_ticket_is_not_a_session_and_revocation_takes_effect() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute("INSERT INTO users(email,password_hash,aff_code) VALUES('auth@example.org','fixture','test')", [])?;
+    let mut claims = json!({"sub":"1","scope":"totp","iat":now(),"exp":now()+300});
+    assert_eq!(active_user_for(&c, &claims)?.0, 1);
+    claims.as_object_mut().unwrap().remove("scope");
+    assert!(user_for(&c, &claims).is_err());
+    claims["sid"] = json!("");
+    assert!(user_for(&c, &claims).is_err());
+    c.execute("INSERT INTO personal_sessions(sid,user_id,device,issued_at,expires_at) VALUES('current',1,'test',?,?)",
+        params![int(&claims["iat"]), int(&claims["exp"])])?;
+    claims["sid"] = json!("current");
+    assert_eq!(user_for(&c, &claims)?["id"], 1);
+    c.execute(
+        "UPDATE personal_sessions SET revoked_at=? WHERE sid='current'",
+        [now()],
+    )?;
+    assert!(user_for(&c, &claims).is_err());
+    Ok(())
 }
 fn same_origin(cx: &Call) -> bool {
     let origin = cx.header("origin");
@@ -355,9 +386,6 @@ fn login(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     let at = now();
     {
         let mut limits = app.throttle.lock().map_err(|_| Error::internal())?;
-        if limits.len() > 10000 {
-            limits.retain(|_, t| t.last().is_some_and(|v| v + 600 > at));
-        }
         for (k, max) in [(&ip, 20), (&account, 8)] {
             let log = limits.entry(k.clone()).or_default();
             log.retain(|v| v + 600 > at);
@@ -378,7 +406,7 @@ fn login(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
         }
     }
     let (user, step) = if let Some(ticket) = ticket {
-        let u = user_for(c, &ticket)?;
+        let (_, u) = active_user_for(c, &ticket)?;
         let step = verify_totp(
             required(&u, "totp_secret")?,
             required(b, "code")?,

@@ -211,7 +211,27 @@ impl Config {
             admin_key: opt("ADMIN_KEY", ""),
             api_key: opt("API_KEY", ""),
             group: opt("DEFAULT_GROUP", "free"),
-            secure: opt("SITE_URL", "").starts_with("https://"),
+            secure: {
+                let site = opt("SITE_URL", "");
+                let insecure_flag = matches!(
+                    opt("INSECURE_COOKIES", "")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "1" | "true" | "yes" | "on"
+                );
+                let local_http = url::Url::parse(&site).is_ok_and(|u| {
+                    u.scheme() == "http"
+                        && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                });
+                let secure = !(insecure_flag || local_http);
+                if secure && !site.trim().to_ascii_lowercase().starts_with("https://") {
+                    eprintln!(
+                        "bit-api: Cookie Secure is enabled (SITE_URL is not https://). For non-loopback HTTP deployments, set BITAPI_INSECURE_COOKIES=true."
+                    );
+                }
+                secure
+            },
             ttl: opt("JWT_TTL", "604800").parse::<i64>()?.max(1),
         })
     }
@@ -224,6 +244,7 @@ pub struct App {
     max_request_bytes: usize,
     setup: Arc<Mutex<Option<String>>>,
     throttle: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    recovery: Arc<Mutex<wallet::PendingRecovery>>,
     client: reqwest::Client,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     active: Arc<Mutex<HashMap<String, i64>>>,
@@ -247,6 +268,9 @@ impl App {
         guard::serve(self).await
     }
     pub async fn maintain(&self) -> Result<()> {
+        if let Ok(mut limits) = self.throttle.lock() {
+            gateway::prune_throttles(&mut limits, now());
+        }
         let app = self.clone();
         if !self.pending() {
             market::maintenance(self).await;
@@ -262,6 +286,11 @@ impl App {
             .run(move |c| {
                 app.vault.maintain(&app)?;
                 wallet::expire(c, None)?;
+                let mut recovery = app.recovery.lock().map_err(|_| Error::internal())?;
+                if let Err(e) = recovery.run(c, now()) {
+                    eprintln!("Pending wallet settlement recovery failed: {e}");
+                }
+                drop(recovery);
                 subscriptions::due(c)?;
                 if !auth::pending(c)? {
                     if let Err(e) = app.alert_pending(c) {
@@ -346,6 +375,7 @@ impl App {
                 .max(1),
             setup: Arc::new(Mutex::new(code)),
             throttle: Default::default(),
+            recovery: Default::default(),
             active: Default::default(),
             backup_lock: Default::default(),
             alerts: Arc::new(alerts::Alerts::configured()),

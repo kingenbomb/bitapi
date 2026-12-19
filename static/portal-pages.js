@@ -1536,7 +1536,8 @@
             {{({upstream:'上游计量',estimate:'本站估算',per_request:'按次'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
           <p v-if="r.released_at">{{absTime(r.released_at)}} · {{({no_usage:'无用量释放',restart:'服务重启释放',settlement:'结算差额',no_charge:'无扣款'})[r.release_reason]}}
             {{r.settled_at && ['restart','no_usage'].includes(r.release_reason)?' · 迟到用量已结算':''}}</p>
-          <p v-if="r.recovered_by">由管理员 #{{r.recovered_by}} 恢复</p>
+          <p v-if="r.recovered_by===0">系统已自动恢复结算</p>
+          <p v-else-if="r.recovered_by">由管理员 #{{r.recovered_by}} 恢复</p>
           <div class="ops-line">
             <a class="console-text-link" v-if="r.usage_id && !staff" :href="usageLink(r.request_id)">查看调用 ↗</a>
             <a class="console-text-link" v-if="r.usage_id && r.request_id && !staff" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(r.request_id)">提出计费争议 ↗</a>

@@ -10,7 +10,8 @@ pub struct Pool {
     loaded: bool,
     keys: Vec<String>,
     index: usize,
-    sessions: HashMap<(i64, String), String>,
+    sessions: HashMap<(i64, String), (String, i64)>,
+    last_prune_at: i64,
     cool: HashMap<String, i64>,
     wallets: HashMap<String, (f64, i64)>,
     metered: u64,
@@ -59,19 +60,28 @@ fn read(root: &std::path::Path) -> Vec<String> {
 }
 impl Pool {
     fn replace(&mut self, keys: Vec<String>) {
-        self.sessions.retain(|_, k| keys.contains(k));
-        self.cool.retain(|k, _| keys.contains(k));
-        self.wallets.retain(|k, _| keys.contains(k));
+        let allowed: HashSet<&String> = keys.iter().collect();
+        self.sessions.retain(|_, (k, _)| allowed.contains(k));
+        self.cool.retain(|k, _| allowed.contains(k));
+        self.wallets.retain(|k, _| allowed.contains(k));
         self.keys = keys;
         self.index = 0;
         self.loaded = true;
     }
     fn next(&mut self, sticky: &(i64, String), tried: &HashSet<String>) -> Result<String> {
-        self.cool.retain(|_, t| *t > now());
-        if let Some(key) = self.sessions.get(sticky)
+        let at = now();
+        self.cool.retain(|_, t| *t > at);
+        if at - self.last_prune_at >= 60 {
+            self.sessions.retain(|_, (_, ts)| *ts + 3600 > at);
+            self.last_prune_at = at;
+        }
+        if !sticky.1.is_empty()
+            && let Some((key, ts)) = self.sessions.get_mut(sticky)
+            && *ts + 3600 > at
             && !self.cool.contains_key(key)
             && !tried.contains(key)
         {
+            *ts = at;
             return Ok(key.clone());
         }
         for _ in 0..self.keys.len() {
@@ -167,20 +177,17 @@ fn scan(app: App) -> Result<Value> {
 pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Response> {
     let lock = || app.mcp.lock().map_err(|_| Error::internal());
     let path = cx.path.as_str();
-    if app.pending()
-        || !matches!(cx.method.as_str(), "GET" | "POST" | "DELETE")
-        || path.matches('/').count() > 2
-    {
-        return Err(Error::missing());
-    }
     let admin = matches!(
         path,
         "/admin/mcp/keys" | "/mcp/reload" | "/mcp/status" | "/mcp/scan"
     );
-    if admin
-        && !auth::equal(cx.bearer(), &app.cfg.admin_key)
-        && !auth::equal(cx.bearer(), &app.cfg.api_key)
+    if app.pending()
+        || !matches!(cx.method.as_str(), "GET" | "POST" | "DELETE")
+        || (!admin && path.matches('/').count() > 2)
     {
+        return Err(Error::missing());
+    }
+    if admin && !auth::equal(cx.bearer(), &app.cfg.admin_key) {
         return Err(Error::unauthorized());
     }
     if !lock()?.loaded || path == "/mcp/reload" && cx.method == "POST" {
@@ -279,16 +286,33 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
             lock()?.cool.insert(key, now() + 600);
             continue;
         }
-        if let Some(id) = res
+        if cx.method == "DELETE" {
+            if !sticky.1.is_empty() {
+                lock()?.sessions.remove(&sticky);
+            }
+        } else if let Some(id) = res
             .headers()
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty())
         {
-            lock()?.sessions.insert((kid, id.to_owned()), key);
-        }
-        if cx.method == "DELETE" {
-            lock()?.sessions.remove(&sticky);
+            let mut pool = lock()?;
+            let at = now();
+            let session = (kid, id.to_owned());
+            if pool.sessions.len() >= 10_000 && !pool.sessions.contains_key(&session) {
+                pool.sessions.retain(|_, (_, ts)| *ts + 3600 > at);
+                pool.last_prune_at = at;
+                if pool.sessions.len() >= 10_000
+                    && let Some(evict) = pool
+                        .sessions
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(k, _)| k.clone())
+                {
+                    pool.sessions.remove(&evict);
+                }
+            }
+            pool.sessions.insert(session, (key, at));
         }
         let mut headers = HeaderMap::new();
         for k in ["content-type", "mcp-session-id", "cache-control"] {

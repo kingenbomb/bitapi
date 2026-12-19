@@ -384,12 +384,13 @@ pub async fn public_client(url: &Url) -> Result<reqwest::Client> {
     if url.scheme() != "https" || url.port() == Some(0) {
         return Err(Error::bad("请使用公网 HTTPS 地址"));
     }
+    let port = url.port_or_known_default().unwrap_or(443);
     let resolved = match url.host() {
-        Some(url::Host::Ipv4(addr)) => vec![(addr, 443).into()],
-        Some(url::Host::Ipv6(addr)) => vec![(addr, 443).into()],
+        Some(url::Host::Ipv4(addr)) => vec![(addr, port).into()],
+        Some(url::Host::Ipv6(addr)) => vec![(addr, port).into()],
         _ => tokio::time::timeout(
             Duration::from_secs(8),
-            tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(443))),
+            tokio::net::lookup_host((host, port)),
         )
         .await
         .map_err(|_| Error::bad("上游地址解析超时"))?

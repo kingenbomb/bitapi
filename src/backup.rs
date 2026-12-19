@@ -90,7 +90,14 @@ impl Store {
         )
     }
     fn save(&self, c: &Connection) -> Result<Value> {
-        fs::create_dir_all(&self.dir).map_err(io)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&self.dir).map_err(io)?;
         let name = format!("{}{}-{}.db", self.prefix, now(), auth::random_hex::<8>());
         let path = self.dir.join(&name);
         let temp = path.with_extension("partial");

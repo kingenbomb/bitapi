@@ -48,6 +48,17 @@ impl Drop for Permit {
         }
     }
 }
+// The same map also holds login, registration and redemption limits. Purge
+// expired buckets once per maintenance tick, outside the request hot path.
+pub(crate) fn prune_throttles(limits: &mut HashMap<String, Vec<i64>>, at: i64) {
+    limits.retain(|key, hits| {
+        let window = match key.split(':').next() {
+            Some("rpm" | "pool" | "mcp") => 60,
+            _ => 3600, // longest non-gateway window; each caller trims its own hits
+        };
+        hits.iter().any(|t| *t > at - window)
+    });
+}
 pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
     if limit <= 0 {
         return Ok(());
@@ -614,12 +625,13 @@ async fn choose_probe(
     routes: &mut std::vec::IntoIter<Route>,
     overrides: &Value,
 ) -> Result<(Route, Permit, Option<String>)> {
+    let mut blocked = std::collections::HashSet::<String>::new();
     loop {
         let (route, slot) = choose(
             app,
-            routes
-                .by_ref()
-                .filter(|r| same_budget(overrides, &r.param_override)),
+            routes.by_ref().filter(|r| {
+                !blocked.contains(&r.name) && same_budget(overrides, &r.param_override)
+            }),
         )?;
         let name = route.name.clone();
         let (allowed, token) = app
@@ -629,6 +641,7 @@ async fn choose_probe(
         if allowed {
             return Ok((route, slot, token));
         }
+        blocked.insert(route.name);
     }
 }
 pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -1063,12 +1076,17 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     let mut options = choices.into_iter();
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)?;
+                    let mut blocked = std::collections::HashSet::<String>::new();
                     let (route, slot, probe_token) = loop {
-                        let (candidate, slot) = choose(&worker, &mut options)?;
+                        let (candidate, slot) = choose(
+                            &worker,
+                            options.by_ref().filter(|r| !blocked.contains(&r.name)),
+                        )?;
                         let (allowed, token) = channels::claim_probe(tx, &candidate.name)?;
                         if allowed {
                             break (candidate, slot, token);
                         }
+                        blocked.insert(candidate.name);
                     };
                     let mut adjusted;
                     let final_body = if route
@@ -1112,9 +1130,12 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         }
     };
     let started = Instant::now();
+    const MAX_ATTEMPTS: usize = 5;
+    let mut attempts = 0usize;
     let mut upstream_failure = false;
     let mut trace;
     let response = loop {
+        attempts += 1;
         let mut attempt = if route.responses_upstream && wire == Wire::Responses {
             cx.body.clone()
         } else {
@@ -1147,7 +1168,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             Err(e) => (e.0.as_u16(), e),
         };
         diagnostics::rejected(&app, &route, status).await;
-        if matches!(status, 401..=403 | 429)
+        if attempts < MAX_ATTEMPTS
+            && matches!(status, 401..=403 | 429)
             && kind == "chat"
             && let Ok((other, acquired, token)) =
                 choose_probe(&app, &mut pending, &route.param_override).await
@@ -1634,6 +1656,23 @@ pub(crate) async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpm_cleanup_preserves_longer_auth_and_redemption_limits() {
+        let mut limits = HashMap::from([
+            ("rpm:1".into(), vec![3940]),
+            ("pool:2".into(), vec![3999]),
+            ("mcp:1".into(), vec![3930]),
+            ("account:user@example.org".into(), vec![3500]),
+            ("redeem:1".into(), vec![401]),
+            ("register:ip:local".into(), vec![400]),
+        ]);
+        prune_throttles(&mut limits, 4000);
+        assert_eq!(limits.len(), 3);
+        assert_eq!(limits["pool:2"], [3999]);
+        assert_eq!(limits["account:user@example.org"], [3500]);
+        assert_eq!(limits["redeem:1"], [401]);
+    }
 
     #[test]
     fn session_affinity_only_breaks_ties_and_preserves_continuations() {

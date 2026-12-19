@@ -542,7 +542,9 @@ impl Ticket {
         }
         let t = self.clone();
         db.settle(move|c|{
-            let usage=t.meter(out)?;
+            let mut usage=t.meter(out)?;
+            // A streaming request can already be minutes old when metering finishes.
+            usage["pending_at"] = json!(now());
             // Persist a retryable metering event before changing any financial projection.
             if c.prepare_cached("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held' AND released_at IS NULL")?.execute(params![usage.to_string(),t.id])?!=1{
                 return Err(Error::conflict("预占状态已改变"))
@@ -805,7 +807,7 @@ pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
         if h["state"] == "settled" {
             return Ok(json!({"usage_id":h["usage_id"]}));
         }
-        if h["state"] != "pending" {
+        if h["state"] != "pending" || !h["released_at"].is_null() {
             return Err(Error::conflict("没有可恢复的结算记录"));
         }
         let quote = decode(&h["quote"], Value::Null);
@@ -847,6 +849,63 @@ pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
         one(tx, "SELECT usage_id FROM wallet_holds WHERE id=?", [id])
     })
 }
+
+// Each App has its own database and hold IDs. The cursor advances past failed
+// records too, so a broken first page cannot starve later settlements.
+#[derive(Default)]
+pub(crate) struct PendingRecovery {
+    cursor: i64,
+    failures: HashMap<i64, (i64, i64)>, // next attempt, last warning
+}
+impl PendingRecovery {
+    pub(crate) fn run(&mut self, c: &Connection, at: i64) -> Result<()> {
+        const BATCH: usize = 32;
+        let cutoff = at - 60;
+        self.failures
+            .retain(|_, (next, logged)| *next > at || *logged + 3600 > at);
+        let batch = rows(
+            c,
+            "SELECT id,payload FROM wallet_holds WHERE state='pending' AND released_at IS NULL
+             AND id>? AND created_at<=? ORDER BY id LIMIT ?",
+            params![self.cursor, cutoff, BATCH as i64],
+        )?;
+        self.cursor = if batch.len() == BATCH {
+            int(&batch[BATCH - 1]["id"])
+        } else {
+            0
+        };
+        for row in batch {
+            let id = int(&row["id"]);
+            let failure = self.failures.get(&id).copied();
+            if failure.is_some_and(|(next, _)| next > at) {
+                continue;
+            }
+            // Pre-upgrade events only have the hold creation time.
+            let event = decode(&row["payload"], Value::Null);
+            if event["pending_at"].as_i64().is_some_and(|ts| ts > cutoff) {
+                continue;
+            }
+            // retry rechecks state and validates the frozen event inside its own
+            // write transaction. Actor 0 identifies maintenance, never a user.
+            match retry(c, id, 0) {
+                Ok(_) => {
+                    self.failures.remove(&id);
+                }
+                Err(e) => {
+                    let logged = match failure {
+                        Some((_, last)) if last + 3600 > at => last,
+                        _ => {
+                            eprintln!("bit-api: could not auto-recover pending hold {id}: {e}");
+                            at
+                        }
+                    };
+                    self.failures.insert(id, (at + 300, logged));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
     let at = now();
     let expired = rows(
@@ -874,6 +933,37 @@ pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_moves_past_bad_events_and_backs_off_per_database() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        for id in 1..=33 {
+            c.execute("INSERT INTO wallet_holds(user_id,request_id,model,policy,quote,created_at,units,estimate,reserved,gift_reserved,key_reserved,state,payload)
+                VALUES(1,?,'demo','balance','{}',1,1,0,0,0,0,'pending','{}')", [format!("bad-{id}")])?;
+        }
+        let mut queue = PendingRecovery::default();
+        queue.run(&c, 100)?;
+        assert_eq!(queue.failures.len(), 32);
+        assert_eq!(queue.failures[&1], (400, 100));
+        queue.run(&c, 160)?;
+        assert_eq!(queue.failures[&33], (460, 160));
+        queue.run(&c, 220)?;
+        assert_eq!(queue.failures[&1], (400, 100));
+        queue.run(&c, 280)?;
+        queue.run(&c, 400)?;
+        assert_eq!(queue.failures[&1], (700, 100));
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM wallet_holds WHERE state='pending'",
+                []
+            )?,
+            33
+        );
+        assert_eq!(scalar(&c, "SELECT count(*) FROM credit_ledger", [])?, 0);
+        Ok(())
+    }
 
     #[test]
     fn final_override_cap_is_reserved() {
