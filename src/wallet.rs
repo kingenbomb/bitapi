@@ -847,6 +847,71 @@ pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
         one(tx, "SELECT usage_id FROM wallet_holds WHERE id=?", [id])
     })
 }
+pub fn recover_pending(c: &Connection, min_age_secs: i64) -> Result<usize> {
+    use std::sync::{Mutex, OnceLock};
+    // Maps hold_id -> (next_retry_at, last_log_at)
+    static BACKOFF: OnceLock<Mutex<HashMap<i64, (i64, i64)>>> = OnceLock::new();
+    let ts = now();
+    let cutoff = ts - min_age_secs.max(0);
+    if let Some(map) = BACKOFF.get()
+        && let Ok(mut guard) = map.lock()
+        && guard.len() > 4096
+    {
+        guard.retain(|_, (until, _)| *until > ts);
+    }
+    let ids = rows(
+        c,
+        "SELECT id FROM wallet_holds WHERE state='pending' AND released_at IS NULL AND created_at<=? ORDER BY id LIMIT 256",
+        [cutoff],
+    )?;
+    let mut recovered = 0usize;
+    let mut attempted = 0usize;
+    for row in ids {
+        let id = int(&row["id"]);
+        if let Some(map) = BACKOFF.get()
+            && let Ok(guard) = map.lock()
+            && guard.get(&id).is_some_and(|(until, _)| *until > ts)
+        {
+            continue;
+        }
+        attempted += 1;
+        if attempted > 32 {
+            break;
+        }
+        match retry(c, id, 0) {
+            Ok(_) => {
+                recovered += 1;
+                if let Some(map) = BACKOFF.get()
+                    && let Ok(mut guard) = map.lock()
+                {
+                    guard.remove(&id);
+                }
+            }
+            Err(e) => {
+                let should_log = if let Ok(mut guard) =
+                    BACKOFF.get_or_init(|| Mutex::new(HashMap::new())).lock()
+                {
+                    let log_due = guard
+                        .get(&id)
+                        .is_none_or(|(_, last_log)| ts - *last_log >= 3600);
+                    let log_at = if log_due {
+                        ts
+                    } else {
+                        guard.get(&id).map(|(_, l)| *l).unwrap_or(ts)
+                    };
+                    guard.insert(id, (ts + 300, log_at));
+                    log_due
+                } else {
+                    true
+                };
+                if should_log {
+                    eprintln!("bit-api: could not auto-recover pending hold {id}: {e}");
+                }
+            }
+        }
+    }
+    Ok(recovered)
+}
 pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
     let at = now();
     let expired = rows(

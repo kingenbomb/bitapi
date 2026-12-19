@@ -366,6 +366,9 @@ pub fn purchase(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         let hours = int(&plan["duration_hours"]);
         let current = int(&u["plan_expires_at"]);
         let same = u["plan_group_id"] == gid;
+        if same && current == 0 {
+            return Err(Error::conflict("当前已是永久套餐，无需重复购买"));
+        }
         let start = if same { at.max(current) } else { at };
         let mut expiry = if hours <= 0 {
             0

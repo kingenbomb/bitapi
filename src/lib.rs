@@ -211,7 +211,24 @@ impl Config {
             admin_key: opt("ADMIN_KEY", ""),
             api_key: opt("API_KEY", ""),
             group: opt("DEFAULT_GROUP", "free"),
-            secure: opt("SITE_URL", "").starts_with("https://"),
+            secure: {
+                let site = opt("SITE_URL", "");
+                let insecure_flag = matches!(
+                    opt("INSECURE_COOKIES", "").trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                );
+                let local_http = url::Url::parse(&site).is_ok_and(|u| {
+                    u.scheme() == "http"
+                        && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                });
+                let secure = !(insecure_flag || local_http);
+                if secure && !site.trim().to_ascii_lowercase().starts_with("https://") {
+                    eprintln!(
+                        "bit-api: Cookie Secure is enabled (SITE_URL is not https://). For non-loopback HTTP deployments, set BITAPI_INSECURE_COOKIES=true."
+                    );
+                }
+                secure
+            },
             ttl: opt("JWT_TTL", "604800").parse::<i64>()?.max(1),
         })
     }
@@ -262,6 +279,9 @@ impl App {
             .run(move |c| {
                 app.vault.maintain(&app)?;
                 wallet::expire(c, None)?;
+                if let Err(e) = wallet::recover_pending(c, 60) {
+                    eprintln!("Pending wallet settlement recovery failed: {e}");
+                }
                 subscriptions::due(c)?;
                 if !auth::pending(c)? {
                     if let Err(e) = app.alert_pending(c) {

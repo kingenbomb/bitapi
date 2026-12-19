@@ -54,6 +54,12 @@ pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
     }
     let at = now();
     let mut map = app.throttle.lock().map_err(|_| Error::internal())?;
+    if map.len() > 4096 {
+        map.retain(|_, v| {
+            v.retain(|x| *x > at - 60);
+            !v.is_empty()
+        });
+    }
     let history = map.entry(key).or_default();
     history.retain(|x| *x > at - 60);
     if history.len() as i64 >= limit {
@@ -614,12 +620,13 @@ async fn choose_probe(
     routes: &mut std::vec::IntoIter<Route>,
     overrides: &Value,
 ) -> Result<(Route, Permit, Option<String>)> {
+    let mut blocked = std::collections::HashSet::<String>::new();
     loop {
         let (route, slot) = choose(
             app,
             routes
                 .by_ref()
-                .filter(|r| same_budget(overrides, &r.param_override)),
+                .filter(|r| !blocked.contains(&r.name) && same_budget(overrides, &r.param_override)),
         )?;
         let name = route.name.clone();
         let (allowed, token) = app
@@ -629,6 +636,7 @@ async fn choose_probe(
         if allowed {
             return Ok((route, slot, token));
         }
+        blocked.insert(route.name);
     }
 }
 pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -1063,12 +1071,17 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                     let mut options = choices.into_iter();
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)?;
+                    let mut blocked = std::collections::HashSet::<String>::new();
                     let (route, slot, probe_token) = loop {
-                        let (candidate, slot) = choose(&worker, &mut options)?;
+                        let (candidate, slot) = choose(
+                            &worker,
+                            options.by_ref().filter(|r| !blocked.contains(&r.name)),
+                        )?;
                         let (allowed, token) = channels::claim_probe(tx, &candidate.name)?;
                         if allowed {
                             break (candidate, slot, token);
                         }
+                        blocked.insert(candidate.name);
                     };
                     let mut adjusted;
                     let final_body = if route
@@ -1112,9 +1125,12 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         }
     };
     let started = Instant::now();
+    const MAX_ATTEMPTS: usize = 5;
+    let mut attempts = 0usize;
     let mut upstream_failure = false;
     let mut trace;
     let response = loop {
+        attempts += 1;
         let mut attempt = if route.responses_upstream && wire == Wire::Responses {
             cx.body.clone()
         } else {
@@ -1147,7 +1163,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             Err(e) => (e.0.as_u16(), e),
         };
         diagnostics::rejected(&app, &route, status).await;
-        if matches!(status, 401..=403 | 429)
+        if attempts < MAX_ATTEMPTS
+            && matches!(status, 401..=403 | 429)
             && kind == "chat"
             && let Ok((other, acquired, token)) =
                 choose_probe(&app, &mut pending, &route.param_override).await

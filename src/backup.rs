@@ -90,7 +90,16 @@ impl Store {
         )
     }
     fn save(&self, c: &Connection) -> Result<Value> {
+        #[cfg(unix)]
+        let dir_existed = self.dir.exists();
         fs::create_dir_all(&self.dir).map_err(io)?;
+        #[cfg(unix)]
+        if !dir_existed {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700)) {
+                eprintln!("bit-api: backup dir chmod 0700 failed: {e}");
+            }
+        }
         let name = format!("{}{}-{}.db", self.prefix, now(), auth::random_hex::<8>());
         let path = self.dir.join(&name);
         let temp = path.with_extension("partial");
