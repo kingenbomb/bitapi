@@ -624,9 +624,9 @@ async fn choose_probe(
     loop {
         let (route, slot) = choose(
             app,
-            routes
-                .by_ref()
-                .filter(|r| !blocked.contains(&r.name) && same_budget(overrides, &r.param_override)),
+            routes.by_ref().filter(|r| {
+                !blocked.contains(&r.name) && same_budget(overrides, &r.param_override)
+            }),
         )?;
         let name = route.name.clone();
         let (allowed, token) = app

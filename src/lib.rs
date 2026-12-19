@@ -214,7 +214,10 @@ impl Config {
             secure: {
                 let site = opt("SITE_URL", "");
                 let insecure_flag = matches!(
-                    opt("INSECURE_COOKIES", "").trim().to_ascii_lowercase().as_str(),
+                    opt("INSECURE_COOKIES", "")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
                     "1" | "true" | "yes" | "on"
                 );
                 let local_http = url::Url::parse(&site).is_ok_and(|u| {
