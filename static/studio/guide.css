@@ -1,0 +1,153 @@
+/* =====================================================================
+   MCP 接入指南 · Studio UI 文档排版
+   可信 > 好看：纯色底、文档排版、细线表格、零花哨动效。
+   浅色 / 深色两套，默认跟随系统。
+   ===================================================================== */
+:root{
+  --doc-bg:#fff;
+  --doc-surface:#f8f9fa;
+  --doc-ink:#202326;
+  --doc-text:#51565c;
+  --doc-muted:#6c7278;
+  --doc-line:#e9ebed;
+  --doc-line-strong:#dadddf;
+  --doc-accent:#2f62d8;
+  --doc-accent-soft:rgba(47,98,216,.08);
+  --doc-code-bg:#f6f7f8;
+}
+html.dark{
+  --doc-bg:#0d1016;
+  --doc-surface:#131720;
+  --doc-ink:#f3f5f8;
+  --doc-text:#b4bccb;
+  --doc-muted:#858f9f;
+  --doc-line:rgba(255,255,255,.09);
+  --doc-line-strong:rgba(255,255,255,.16);
+  --doc-accent:#8eaaff;
+  --doc-accent-soft:rgba(79,140,255,.12);
+  --doc-code-bg:#11151d;
+}
+
+html,body{background:var(--doc-bg);color:var(--doc-text);overflow-x:clip}
+html{scroll-padding-top:78px}
+/* ---------- 页头 ---------- */
+.guide-header{position:sticky;top:0;z-index:5;display:flex;align-items:center;justify-content:space-between;gap:20px;
+  padding:13px 24px;background:var(--doc-bg);border-bottom:1px solid var(--doc-line);
+  -webkit-backdrop-filter:none;backdrop-filter:none}
+.guide-brand{display:inline-flex;align-items:center;gap:9px;font:600 15px/1 var(--f-text);color:var(--doc-ink);text-decoration:none;white-space:nowrap}
+.guide-brand .logo{width:20px;height:20px;flex:none;color:var(--doc-ink)}
+.guide-brand img{width:22px;height:22px;flex:none;border-radius:0;box-shadow:none;background:transparent}
+.guide-brand span{color:var(--doc-muted)}
+.quiet-button{font:400 13px/1.3 var(--f-text);color:var(--doc-text);background:transparent;
+  border:1px solid var(--doc-line-strong);border-radius:8px;padding:8px 12px;cursor:pointer;
+  transition:color .18s var(--ease),border-color .18s var(--ease),background-color .18s var(--ease)}
+.quiet-button:hover{color:var(--doc-ink);border-color:var(--doc-muted);background:var(--doc-surface)}
+.quiet-button:active{transform:scale(.985)}
+
+/* ---------- 三栏阅读节奏 ---------- */
+.guide-layout{display:grid;grid-template-columns:236px minmax(0,1fr);gap:52px;
+  max-width:1180px;margin:0 auto;padding:44px 24px 72px}
+.guide-aside{position:sticky;top:78px;align-self:start;background:none;border:0;box-shadow:none;border-radius:0;padding:0}
+.guide-aside nav{position:static;background:none;border:0;box-shadow:none;border-radius:0;padding:0;display:grid;gap:1px}
+.guide-aside a{display:flex;align-items:baseline;gap:10px;padding:8px 10px;border-radius:8px;
+  font:400 13.5px/1.5 var(--f-text);color:var(--doc-text);text-decoration:none;
+  transition:background-color .18s var(--ease),color .18s var(--ease)}
+.guide-aside a:hover,.guide-aside a[aria-current]{background:var(--doc-accent-soft);color:var(--doc-ink)}
+.guide-aside a span{font:500 11px/1 var(--f-mono);color:var(--doc-muted)}
+
+/* ---------- 正文排版 ---------- */
+.eyebrow{font:600 12px/1.4 var(--f-text);letter-spacing:.03em;color:var(--doc-accent);margin:0 0 10px}
+/* 正式页：纯色底 + 细线分隔，不套卡片 */
+.guide-intro{max-width:820px;background:none;border:0;box-shadow:none;border-radius:0;padding:0 0 34px}
+.guide-section{margin-top:0;max-width:876px;background:none;border:0;box-shadow:none;border-radius:0;
+  padding:34px 0 0;border-top:1px solid var(--doc-line);scroll-margin-top:78px}
+.intro-text{font:400 15px/1.85 var(--f-text);color:var(--doc-text);margin:0 0 22px;max-width:680px}
+.endpoint-box{border:1px solid var(--doc-line-strong);border-radius:12px;padding:14px 16px;background:var(--doc-surface)}
+.endpoint-label{display:flex;justify-content:space-between;gap:12px;font:600 12px/1.4 var(--f-text);color:var(--doc-muted)}
+.endpoint-label .protocol{font-weight:400;color:var(--doc-accent)}
+.endpoint-value{display:flex;align-items:center;gap:12px;margin-top:8px}
+.endpoint-value code{font:400 13.5px/1.5 var(--f-mono);color:var(--doc-ink);word-break:break-all;min-width:0;flex:1}
+.endpoint-value .copy-button{flex:none;white-space:nowrap}
+
+.section-title{display:flex;align-items:baseline;gap:12px;margin-bottom:14px}
+.step-number{font:600 12px/1 var(--f-mono);color:var(--doc-accent)}
+.guide-intro h1{font:600 clamp(28px,3vw,36px)/1.28 var(--f-text);letter-spacing:-.01em;color:var(--doc-ink);margin:0 0 14px}
+.guide-section h2{font:600 22px/1.45 var(--f-text);letter-spacing:-.01em;color:var(--doc-ink);margin:0 0 12px}
+.guide-section p{font:400 14px/1.85 var(--f-text);color:var(--doc-text);margin:0 0 14px}
+.guide-section code{font-family:var(--f-mono);font-size:.9em;background:var(--doc-code-bg);
+  border:1px solid var(--doc-line);border-radius:4px;padding:1px 5px}
+.instructions{margin:0 0 16px;padding-left:20px}
+.instructions li{font:400 14px/1.85 var(--f-text);color:var(--doc-text);margin-bottom:8px}
+.callout{margin:14px 0;padding:12px 14px;border-left:2px solid var(--doc-accent);
+  border-radius:0 8px 8px 0;background:var(--doc-accent-soft);
+  font:400 13px/1.8 var(--f-text);color:var(--doc-text)}
+
+/* ---------- 客户端折叠与代码块 ---------- */
+.client-list{display:grid;gap:10px}
+.client{border:1px solid var(--doc-line);border-radius:12px;background:var(--doc-bg);overflow:hidden}
+.client>summary{padding:14px 16px;cursor:pointer;font:600 14px/1.5 var(--f-text);color:var(--doc-ink);list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.client>summary::-webkit-details-marker{display:none}
+.client>summary::after{content:"+";font:400 16px/1 var(--f-mono);color:var(--doc-muted);flex:none}
+.client[open]>summary::after{content:"−"}
+.client>summary small{font-weight:400;color:var(--doc-muted);margin-left:8px;font-size:12.5px}
+.client-content{padding:14px 16px 16px;border-top:1px solid var(--doc-line)}
+.client-content p{font:400 14px/1.85 var(--f-text);color:var(--doc-text);margin:0 0 12px}
+.client-content .supporting{font-size:13px;color:var(--doc-muted)}
+.code-block{border:1px solid var(--doc-line-strong);border-radius:8px;overflow:hidden;margin:12px 0}
+.code-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:8px 12px;background:var(--doc-surface);border-bottom:1px solid var(--doc-line);
+  font:500 12px/1 var(--f-mono);color:var(--doc-muted)}
+.code-block pre{margin:0;padding:14px 16px;background:var(--doc-code-bg);overflow-x:auto}
+.code-block code{font:400 12.5px/1.7 var(--f-mono);background:none;border:0;padding:0;color:var(--doc-ink);white-space:pre}
+.copy-button{font:400 12px/1 var(--f-text);color:var(--doc-muted);background:transparent;border:0;
+  padding:4px 6px;border-radius:6px;cursor:pointer;transition:color .18s var(--ease),background-color .18s var(--ease)}
+.copy-button:hover{color:var(--doc-ink);background:var(--doc-surface)}
+.connection-fields{display:grid;grid-template-columns:96px minmax(0,1fr);gap:8px 16px;margin:0 0 12px}
+.connection-fields dt{font:600 13px/1.7 var(--f-text);color:var(--doc-ink)}
+.connection-fields dd{margin:0;font:400 13.5px/1.7 var(--f-text);color:var(--doc-text);overflow-wrap:anywhere}
+
+/* ---------- 示例与用量 ---------- */
+.example{border:1px solid var(--doc-line);border-radius:12px;padding:14px 16px;margin:0 0 12px;background:var(--doc-bg)}
+.example-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.example-heading h3{font:600 15px/1.4 var(--f-text);color:var(--doc-ink);margin:0}
+.example-heading code{font-family:var(--f-mono);font-size:12px;background:var(--doc-code-bg);
+  border:1px solid var(--doc-line);border-radius:4px;padding:2px 6px;color:var(--doc-muted)}
+.prompt{margin:0;font:400 13px/1.8 var(--f-mono);color:var(--doc-ink);background:var(--doc-surface);
+  border-radius:8px;padding:12px 14px}
+.example-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;
+  font:400 12.5px/1.6 var(--f-text);color:var(--doc-muted)}
+.more-tools{margin-top:14px}
+.more-tools summary{position:relative;padding-right:24px;cursor:pointer;font:600 13.5px/1.6 var(--f-text);color:var(--doc-ink);list-style:none}
+.more-tools summary::-webkit-details-marker{display:none}
+.more-tools summary::after{content:"+";position:absolute;right:4px;top:50%;transform:translateY(-50%);font:400 16px/1 var(--f-mono);color:var(--doc-muted)}
+.more-tools[open]>summary::after{content:"−"}
+.usage-list{display:grid;gap:0;margin:0}
+.usage-list>div{display:grid;grid-template-columns:148px minmax(0,1fr);gap:22px;padding:14px 0;border-top:1px solid var(--doc-line)}
+.usage-list dt{font:600 13.5px/1.7 var(--f-text);color:var(--doc-ink);margin:0}
+.usage-list dd{font:400 14px/1.85 var(--f-text);color:var(--doc-text);margin:0}
+
+/* ---------- 常见问题与页脚 ---------- */
+.faq-list details{border-top:1px solid var(--doc-line)}
+.faq-list summary{position:relative;padding:14px 28px 14px 0;cursor:pointer;font:600 14px/1.6 var(--f-text);color:var(--doc-ink);list-style:none}
+.faq-list summary::-webkit-details-marker{display:none}
+.faq-list summary::after{content:"+";position:absolute;right:4px;top:50%;transform:translateY(-50%);font:400 16px/1 var(--f-mono);color:var(--doc-muted)}
+.faq-list details[open]>summary::after{content:"−"}
+.faq-list p{font:400 14px/1.85 var(--f-text);color:var(--doc-text);margin:0 0 14px}
+.guide-footer{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:56px;padding-top:18px;
+  border-top:1px solid var(--doc-line);font:400 12.5px/1.6 var(--f-text);color:var(--doc-muted);max-width:876px}
+.guide-footer a{color:var(--doc-muted);text-decoration:none}
+.guide-footer a:hover{color:var(--doc-ink);text-decoration:underline}
+.copy-status{position:fixed;left:50%;bottom:26px;transform:translate(-50%,8px);opacity:0;pointer-events:none;
+  max-width:calc(100vw - 32px);z-index:80;
+  padding:9px 16px;border:0;border-radius:999px;background:rgba(29,29,31,.92);color:#f5f5f7;
+  font:500 13px/1.3 var(--f-text);transition:opacity .22s var(--ease),transform .3s var(--ease)}
+.copy-status.visible{opacity:1;transform:translate(-50%,0)}
+
+/* ---------- 窄屏 ---------- */
+@media (max-width:900px){
+  .guide-layout{grid-template-columns:1fr;gap:26px;padding:26px 16px 56px}
+  .guide-aside{position:static}
+  .usage-list>div{grid-template-columns:1fr;gap:4px}
+  .connection-fields{grid-template-columns:1fr;gap:2px}
+  .guide-header{padding:11px 16px}
+}

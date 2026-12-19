@@ -3,19 +3,24 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <meta name="description" content="使用 bit-api API 密钥接入 TinyFish MCP：Codex、Claude Code、Cursor、OpenCode 配置，网页搜索与抓取示例，以及费用和常见问题。">
   <title>MCP 接入与使用指南 · bit-api</title>
   <link rel="icon" type="image/png" href="/static/bit-api-icon-32.png">
+  <script src="/static/theme-init.js"></script>
   <link rel="stylesheet" href="/static/portal-console.css">
   <link rel="stylesheet" href="/static/ui/theme.css?v=console-1">
   <link rel="stylesheet" href="/static/mcp-guide.css">
   <link rel="stylesheet" href="/static/ui/guide.css?v=console-1">
+  <!-- Studio UI：设计变量 + 文档排版 -->
+  <link rel="stylesheet" href="/static/studio/tokens.css?v=studio-1">
+  <link rel="stylesheet" href="/static/studio/guide.css?v=studio-1">
   <script src="/static/mcp-guide.js" defer></script>
 </head>
-<body>
+<body id="top">
   <a class="skip-link" href="#content">跳到正文</a>
   <header class="guide-header">
-    <a class="guide-brand" href="/portal" aria-label="bit-api 控制台"><img src="/static/bit-api-icon-32.png" width="28" height="28" alt="">bit<span>·</span>api</a>
+    <a class="guide-brand" href="/portal" aria-label="bit-api 控制台"><svg class="logo" viewBox="0 0 40 40" aria-hidden="true"><g transform="translate(7 0) skewX(-19)" fill="currentColor"><rect x="5" y="10" width="8.5" height="26" rx="3.4"/><rect x="16" y="3" width="8.5" height="26" rx="3.4"/><rect x="27" y="10" width="8.5" height="26" rx="3.4"/></g></svg><span>bit-api</span></a>
     <div class="header-actions">
       <button class="quiet-button" id="theme-toggle" type="button" aria-label="切换深色模式" hidden>深色模式</button>
       <a class="quiet-button" href="/portal">返回控制台 <span aria-hidden="true">↗</span></a>
@@ -166,7 +171,7 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
           <details><summary>能连接，但网页抓取失败或结果为空</summary><p>先运行上面的 <code>example.com</code> 示例。它成功而目标页失败时，可能是目标网站需要登录、禁止访问或有反爬限制。请检查 URL，或换一个公开可访问的页面；搜索能找到链接不代表每个网页都能抓取。</p></details>
         </div>
       </section>
-      <footer class="guide-footer"><span>bit-api · MCP 接入指南</span><a href="#content">回到顶部 ↑</a></footer>
+      <footer class="guide-footer"><span>bit-api · MCP 接入指南</span><a href="#top">回到顶部 ↑</a></footer>
     </main>
   </div>
   <div class="copy-status" id="copy-status" role="status" aria-live="polite"></div>

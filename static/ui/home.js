@@ -30,7 +30,7 @@
       menu.focus();
     }
   });
-  matchMedia("(max-width: 960px)").addEventListener("change", () => toggleMenu(false));
+  matchMedia("(max-width: 900px)").addEventListener("change", () => toggleMenu(false));
 
   // The core hides sections after it receives the published site settings.
   const links = [...navigation.querySelectorAll('a[href^="#"]')];
@@ -64,7 +64,7 @@
   syncSections();
   window.addEventListener("scroll", activeLink, {passive:true});
 
-  const nodes = [...art.querySelectorAll(".node")];
+  const nodes = [...document.querySelectorAll(".node[data-model]")];
   const info = art.querySelector(".route-info");
   const picker = document.getElementById("guide-model");
   const example = document.getElementById("example-model");
@@ -75,13 +75,16 @@
     deepseek: ["DeepSeek", /deepseek/i],
     gemini: ["Gemini", /gemini|learnlm/i]
   };
+  const defaultNode = nodes.find(node => node.dataset.model === "bitapi");
   let activeNode;
 
   // Select only a chat model the server actually included in the SDK picker.
   // Dispatch the same event as a manual choice so the key and trial links stay in sync.
   function updateGuide() {
     if (!activeNode) return;
-    const [name, family] = families[activeNode.dataset.model];
+    const pair = families[activeNode.dataset.model];
+    if (!pair) return;
+    const [name, family] = pair;
     const match = !hookup.hidden && [...picker.options].find(option => family.test(option.value));
     info.querySelector("a").hidden = !match;
     if (match) {
@@ -94,14 +97,16 @@
     }
   }
   function selectNode(node) {
-    activeNode = node;
+    activeNode = node === defaultNode ? null : node;
     for (const item of nodes) {
-      const selected = item === node;
+      const selected = item === (activeNode || defaultNode);
       item.setAttribute("aria-pressed", String(selected));
-      art.querySelector(".pulses ." + item.dataset.model).classList.toggle("on", selected);
+      const pulseEl = art.querySelector(".pulses ." + item.dataset.model);
+      if (pulseEl) pulseEl.classList.toggle("on", selected);
     }
-    info.hidden = !node;
-    if (!node) return;
+    info.hidden = !activeNode;
+    window.BitAPIHeroParticles?.setModel(activeNode?.dataset.model || "bitapi");
+    if (!activeNode) return;
     updateGuide();
     if (!reduced.matches) {
       art.querySelector(".crown").animate(

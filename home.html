@@ -2,21 +2,27 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#ffffff">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#08090c" media="(prefers-color-scheme: dark)">
   <title>bit-api · 一个 API，连接多种模型</title>
   <meta name="description" content="用一把密钥接入多种 AI 模型。兼容 OpenAI 和 Anthropic 接口，查看模型和价格，选择型号并复制调用示例。">
   <link rel="icon" type="image/svg+xml" href="/static/bit-api-icon.svg">
   <link rel="apple-touch-icon" href="/static/bit-api-icon-180.png">
-  <link rel="preload" href="/static/fonts/noto-sans-sc/hero.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/static/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
   <script src="/static/theme-init.js"></script>
   <link rel="stylesheet" href="/static/ui/theme.css">
-  <link rel="stylesheet" href="/static/landing.css">
-  <link rel="stylesheet" href="/static/ui/home.css">
+  <link rel="stylesheet" href="/static/studio/tokens.css?v=studio-1">
+  <link rel="stylesheet" href="/static/studio/engrave.css?v=studio-1">
+  <link rel="stylesheet" href="/static/studio/particles.css?v=studio-1">
+  <link rel="stylesheet" href="/static/studio/home.css?v=studio-1">
+  <script src="/static/studio/lenis.min.js?v=1.1.20" defer></script>
   <script src="/static/landing.js" defer></script>
   <script src="/static/ui/home.js" defer></script>
+  <script src="/static/studio/home.js?v=studio-1" defer></script>
+  <script src="/static/studio/engrave.js?v=studio-1" defer></script>
+  <script src="/static/studio/particles.js?v=studio-1" defer></script>
+  <style>html.dark body{background:#08090c;color:#f3f5f8}</style>
 </head>
 <body id="top">
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="icons" aria-hidden="true">
@@ -24,30 +30,32 @@
       <rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/>
       <rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/>
     </symbol>
-    <symbol id="book" viewBox="0 0 24 24">
-      <path d="M12 6c-3-2-6.2-2.4-10-1v14c3.8-1.4 7-1 10 1 3-2 6.2-2.4 10-1V5c-3.8-1.4-7-1-10 1Zm0 0v14"/>
-    </symbol>
     <symbol id="copy" viewBox="0 0 24 24">
       <rect x="8" y="8" width="13" height="13" rx="3"/><path d="M16 5V4.5A1.5 1.5 0 0 0 14.5 3h-9A2.5 2.5 0 0 0 3 5.5v9A1.5 1.5 0 0 0 4.5 16H5"/>
     </symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
   </svg>
   <a class="skip" href="#main">跳到主要内容</a>
-  <header class="site-head">
-    <div class="shell header-inner">
-      <a class="brand" href="/" aria-label="bit-api 首页"><img src="/static/bit-api-icon.svg" width="38" height="38" alt=""><span>bit-api</span></a>
+
+  <header class="site-head gnav">
+    <div class="gnav-in">
+      <a class="brand" href="/" aria-label="bit-api 首页">
+        <svg class="logo" viewBox="0 0 40 40" aria-hidden="true"><g transform="translate(7 0) skewX(-19)" fill="currentColor"><rect x="5" y="10" width="8.5" height="26" rx="3.4"/><rect x="16" y="3" width="8.5" height="26" rx="3.4"/><rect x="27" y="10" width="8.5" height="26" rx="3.4"/></g></svg>
+        <span>bit-api</span>
+      </a>
       <nav id="navigation" aria-label="主导航">
         <a href="#top" aria-current="location">首页</a>
         <a href="/portal#/plaza">模型广场</a>
-        <a href="#why">产品能力</a>
-        <a href="#hookup">快速接入</a>
+        <a href="#why">怎么走</a>
+        <a href="#models">模型</a>
+        <a href="#hookup">接入</a>
         <a hidden href="#ranking">用量排行</a>
         <a hidden href="#company">关于与联系</a>
         <a href="#faq">常见问题</a>
       </nav>
       <div class="header-actions">
         <button type="button" id="themebtn" class="icon-button" aria-label="切换深色模式" aria-pressed="false">◐</button>
-        <a class="button console" href="/portal"><svg class="icon" aria-hidden="true"><use href="#dashboard"/></svg>控制台</a>
+        <a class="btn console" href="/portal"><svg class="icon" aria-hidden="true"><use href="#dashboard"/></svg>控制台</a>
         <button class="icon-button" id="menu" aria-label="打开导航" aria-controls="navigation" aria-expanded="false" type="button">
           <svg class="icon" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
           <svg class="icon" aria-hidden="true"><use href="#close"/></svg>
@@ -55,322 +63,314 @@
       </div>
     </div>
   </header>
+
   <main id="main">
-    <aside id="bulletins" class="shell" aria-label="站点公告" hidden></aside>
+    <aside id="bulletins" class="wrap" aria-label="站点公告" hidden></aside>
+
+    <!-- 首屏：不对称精密光学路由台（左侧操作 + 右侧 920 颗纯粒子 Morphing 舞台） -->
     <section class="hero" aria-labelledby="hero-title">
-      <div class="shell hero-layout">
+      <div class="wrap hero-grid">
         <div class="hero-copy">
-          <div class="gateway-label">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h4l3-8 5.5 16 3.5-10 1 2h3"/></svg>
-            AI 模型网关
-          </div>
-          <h1 id="hero-title">一个 API，<br>连接多种模型</h1>
-          <p class="hero-description">兼容 OpenAI 与 Anthropic 接口。只需<span>一把密钥，</span><br class="wide">就能在熟悉的工具里自由切换模型。</p>
+          <h1 id="hero-title" class="h-hero">一个地址，<br>接多种主流模型。</h1>
+          <p class="hero-description">兼容 OpenAI 和 Anthropic 接口，改一下地址和密钥就能在现有客户端里用。</p>
           <div class="hero-actions">
-            <a class="button primary" href="/portal#/register">开始使用</a>
-            <a class="button outline" href="#hookup"><svg class="icon" aria-hidden="true"><use href="#book"/></svg>接入指南</a>
+            <a class="btn btn-lg btn-solid" href="/portal">进入控制台</a>
+            <a class="btn btn-lg btn-outline" href="#hookup">看接入示例</a>
+          </div>
+
+          <div class="model-switcher" role="group" aria-label="切换粒子预览模型">
+            <button type="button" class="node bitapi" data-model="bitapi" aria-label="预览 bit-api" aria-pressed="true">
+              <span class="dot" aria-hidden="true"></span>bit-api
+            </button>
+            <button type="button" class="node openai" data-model="openai" aria-label="预览 OpenAI" aria-pressed="false">
+              <span class="dot" aria-hidden="true"></span>OpenAI
+            </button>
+            <button type="button" class="node claude" data-model="claude" aria-label="预览 Claude" aria-pressed="false">
+              <span class="dot" aria-hidden="true"></span>Claude
+            </button>
+            <button type="button" class="node deepseek" data-model="deepseek" aria-label="预览 DeepSeek" aria-pressed="false">
+              <span class="dot" aria-hidden="true"></span>DeepSeek
+            </button>
+            <button type="button" class="node gemini" data-model="gemini" aria-label="预览 Gemini" aria-pressed="false">
+              <span class="dot" aria-hidden="true"></span>Gemini
+            </button>
           </div>
         </div>
-        <div class="hero-art" role="group" aria-label="模型路由演示，选择图标切换模型">
-          <div class="scene">
-            <svg class="gateway" viewBox="0 0 720 600" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" fill="none">
-              <defs>
-                <pattern id="lattice" patternUnits="userSpaceOnUse" width="106" height="58">
-                  <path d="M0 0 106 58M106 0 0 58" stroke="currentColor" stroke-width=".7" opacity=".33"/>
-                  <circle cx="53" cy="29" r="1.35" fill="currentColor"/>
-                  <path d="M0 3V0h3M103 58h3v-3" stroke="currentColor" stroke-width="1.6"/>
-                </pattern>
-                <radialGradient id="falloff">
-                  <stop offset=".28" stop-color="white"/>
-                  <stop offset="1" stop-color="white" stop-opacity="0"/>
-                </radialGradient>
-                <mask id="horizon" maskUnits="userSpaceOnUse" x="-180" y="-80" width="1120" height="780">
-                  <ellipse cx="403" cy="300" rx="555" ry="299" fill="url(#falloff)"/>
-                </mask>
-                <linearGradient id="traces" x1="0" x2="1" y1="0" y2=".3">
-                  <stop stop-color="#b7d1ff"/><stop offset=".5" stop-color="#567fff"/><stop offset="1" stop-color="#ada1ff"/>
-                </linearGradient>
-                <path id="plus" d="M-5 0H5M0-5V5" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"/>
-                <path id="openai-wire" d="M112 151v53q0 11 16 20l170 93"/>
-                <path id="claude-wire" d="M589 121v63q0 12-16 21L413 293"/>
-                <path id="deepseek-wire" d="M95 405v49q0 18 28 3l199-109"/>
-                <path id="gemini-wire" d="M611 389v57q0 18-28 3L408 353"/>
-                <g id="socket">
-                  <ellipse rx="14" ry="7" stroke="#88a8ff" fill="#e7eeff"/>
-                  <ellipse rx="7" ry="3.5" fill="#537bff"/>
-                </g>
-                <path id="facet" d="M-185 0Q-185-11-164-22L-28-95Q0-110 28-95L164-22Q185-11 185 0Q185 11 164 22L28 95Q0 110-28 95L-164 22Q-185 11-185 0Z"/>
-                <path id="rim" d="M-185 0Q-185 11-164 22L-28 95Q0 110 28 95L164 22Q185 11 185 0"/>
-                <path id="wall" d="M-185 0Q-185 11-164 22L-28 95Q0 110 28 95L164 22Q185 11 185 0V34Q185 45 164 56L28 129Q0 144-28 129L-164 56Q-185 45-185 34Z"/>
-                <linearGradient id="crystal">
-                  <stop stop-color="#91adfb"/><stop offset=".025" stop-color="#f6fcff"/><stop offset=".054" stop-color="#adcbff"/>
-                  <stop offset=".19" stop-color="#f8fdff" stop-opacity=".86"/><stop offset=".28" stop-color="#daeaff" stop-opacity=".8"/>
-                  <stop offset=".42" stop-color="#adccff"/><stop offset=".48" stop-color="#85acff"/><stop offset=".5" stop-color="#d2ebff"/>
-                  <stop offset=".516" stop-color="#f9ffff"/><stop offset=".535" stop-color="#bccaff"/><stop offset=".61" stop-color="#989dff"/>
-                  <stop offset=".84" stop-color="#d7dcff"/><stop offset=".92" stop-color="#f7fbff"/><stop offset=".965" stop-color="#a1a8ff"/>
-                  <stop offset="1" stop-color="#e9edff"/>
-                </linearGradient>
-                <linearGradient id="glass" x1=".3" y1=".05" x2=".6" y2="1">
-                  <stop stop-color="#c1d1ff"/><stop offset=".5" stop-color="#6c94ff" stop-opacity=".8"/>
-                  <stop offset=".83" stop-color="#ccdeff"/><stop offset="1" stop-color="#f1fbff"/>
-                </linearGradient>
-                <linearGradient id="enamel" x1=".1" y1=".16" x2=".93" y2=".9">
-                  <stop stop-color="#81bcff"/><stop offset=".18" stop-color="#5091ff"/><stop offset=".48" stop-color="#3264ff"/>
-                  <stop offset=".74" stop-color="#2849f8"/><stop offset="1" stop-color="#7253ff"/>
-                </linearGradient>
-                <linearGradient id="cobalt">
-                  <stop stop-color="#3864f9"/><stop offset=".02" stop-color="#9cceff"/><stop offset=".05" stop-color="#477bff"/>
-                  <stop offset=".15" stop-color="#356aff"/><stop offset=".4" stop-color="#174bf8"/><stop offset=".46" stop-color="#275dff"/>
-                  <stop offset=".5" stop-color="#78a7ff"/><stop offset=".526" stop-color="#4a6dff"/><stop offset=".58" stop-color="#1936dc"/>
-                  <stop offset=".79" stop-color="#2e37ef"/><stop offset=".94" stop-color="#5655ff"/><stop offset=".985" stop-color="#998aff"/>
-                  <stop offset="1" stop-color="#3040df"/>
-                </linearGradient>
-                <linearGradient id="shine" x1="0" y1=".9" x2="1" y2=".16">
-                  <stop stop-color="#ffffff" stop-opacity=".12"/><stop offset=".27" stop-color="#fff" stop-opacity=".8"/>
-                  <stop offset=".41" stop-color="#ffffff" stop-opacity=".08"/><stop offset=".78" stop-color="#fff" stop-opacity=".15"/><stop offset="1" stop-color="#fff"/>
-                </linearGradient>
-                <radialGradient id="light">
-                  <stop stop-color="#fff"/><stop offset=".23" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#e6faff" stop-opacity="0"/>
-                </radialGradient>
-                <filter id="blur"><feGaussianBlur stdDeviation="14"/></filter>
-                <filter id="glow"><feGaussianBlur stdDeviation="4"/></filter>
-                <g id="ice">
-                  <use href="#wall" fill="url(#crystal)" stroke="#94a5ff" stroke-width="1"/>
-                  <use href="#rim" y="31" stroke="#fff" stroke-width="2.2" opacity=".88"/>
-                  <use href="#rim" y="24" stroke="#6487fc" stroke-width="2" opacity=".32"/>
-                  <use href="#rim" y="21" stroke="white" opacity=".94"/>
-                  <use href="#rim" y="5" stroke="#fff" stroke-width="4" opacity=".54"/>
-                  <use href="#facet" fill="url(#glass)" stroke="white" stroke-width="2.3"/>
-                  <use href="#facet" transform="scale(.944)" stroke="#fff" stroke-width="1.4" opacity=".85"/>
-                  <use href="#facet" transform="translate(0 -11) scale(.88)" fill="#1645ff" filter="url(#blur)" opacity=".74"/>
-                  <use href="#rim" transform="scale(.83)" stroke="#84e2ff" stroke-width="5" filter="url(#glow)"/>
-                  <use href="#rim" transform="scale(.83)" stroke="#fff" stroke-width="1.8"/>
-                  <use href="#rim" stroke="url(#shine)" stroke-width="4"/>
-                  <ellipse cx="-105" cy="54" rx="54" ry="9" fill="url(#light)" transform="rotate(28 -105 54)"/>
-                  <ellipse cx="135" cy="39" rx="40" ry="6" fill="url(#light)" transform="rotate(-28 135 39)"/>
-                </g>
-                <g id="lid">
-                  <use href="#wall" fill="url(#cobalt)" stroke="#465fff" stroke-width="1.3"/>
-                  <use href="#rim" y="32" stroke="#93b9ff" stroke-width="2" opacity=".88"/>
-                  <use href="#rim" y="29" stroke="#1432eb" stroke-width="1" opacity=".62"/>
-                  <use href="#rim" y="4" stroke="#d5eeff" stroke-width="2.8" opacity=".36"/>
-                  <path d="M-143 51l48 25.6" stroke="#9bcbff" stroke-width="6" stroke-linecap="round" filter="url(#glow)"/>
-                  <path d="M-143 51l48 25.6" stroke="white" stroke-width="3.2" stroke-linecap="round"/>
-                  <path d="M115 66l34-18" stroke="#afe0ff" stroke-width="6" stroke-linecap="round" stroke-dasharray=".1 11"/>
-                  <use href="#facet" fill="url(#enamel)" stroke="#9ed6ff" stroke-width="2.5"/>
-                  <use href="#facet" fill="none" transform="scale(.978)" stroke="url(#shine)" stroke-width="2"/>
-                  <use href="#rim" stroke="#effaff" stroke-width="1.8"/>
-                  <ellipse cx="25" cy="96" rx="37" ry="6" fill="url(#light)" transform="rotate(-20 25 96)"/>
-                  <ellipse cx="-136" cy="-37" rx="48" ry="7" fill="url(#light)" transform="rotate(-28 -136 -37)"/>
-                </g>
-              </defs>
 
-              <g mask="url(#horizon)">
-                <path d="M-165-80H950V700H-165Z" fill="url(#lattice)" class="lattice"/>
-                <g stroke="currentColor" stroke-width="1.35" class="circuit">
-                  <path d="M-190 50 335 337 791 87M-150 298 164 470q16 9 0 18L-60 611M331 370 787 620"/>
-                  <path d="M420 278 805 489M367 230 698 49Q718 38 738 49l112 61M36 55l621 340q20 11 40 0l220-120"/>
-                  <path d="M-121 473 58 375q19-10 38 0l112 61q20 11 40 0l300-164M350 223 696 34M711 291l218 119M135 583l326-178"/>
-                  <path d="M427 132 575 51q20-11 0-22L407-63M441 541l280-153M-19 399l310-170M-33 143l121 66M179 224l122-67q20-11 0-22L70 9" stroke-dasharray="4 6"/>
-                </g>
-                <g class="pins" fill="currentColor">
-                  <circle cx="135" cy="470" r="4"/><circle cx="596" cy="462" r="4"/>
-                  <circle cx="746" cy="432" r="5"/><circle cx="670" cy="181" r="3"/>
-                  <circle cx="509" cy="87" r="4"/><circle cx="231" cy="98" r="3"/>
-                  <circle cx="87" cy="375" r="3"/><circle cx="151" cy="307" r="4"/>
-                  <use href="#plus" x="12" y="266"/><use href="#plus" x="327" y="56"/>
-                  <use href="#plus" x="658" y="287"/><use href="#plus" x="510" y="522"/>
-                  <use href="#plus" x="239" y="538"/><use href="#plus" x="781" y="153"/>
-                </g>
-              </g>
-
-              <g stroke="url(#traces)" stroke-width="2.1">
-                <use href="#openai-wire"/><use href="#claude-wire"/><use href="#deepseek-wire"/><use href="#gemini-wire"/>
-              </g>
-              <g stroke="#426dff" stroke-width="3.7" stroke-linecap="round" class="pulses">
-                <use class="openai" href="#openai-wire"/><use class="claude" href="#claude-wire"/>
-                <use class="deepseek" href="#deepseek-wire"/><use class="gemini" href="#gemini-wire"/>
-              </g>
-              <use href="#socket" x="112" y="211"/><use href="#socket" x="589" y="191"/>
-              <use href="#socket" x="95" y="460"/><use href="#socket" x="611" y="452"/>
-
-              <g transform="translate(360 213)">
-                <use href="#facet" y="226" fill="#4c78fc" opacity=".26" filter="url(#blur)"/>
-                <use href="#facet" y="236" stroke="#83a9ff" stroke-width="1.3" stroke-dasharray="4 5" opacity=".7"/>
-                <g class="plate base">
-                  <use href="#ice" y="154"/>
-                </g>
-                <g class="plate middle">
-                  <use href="#ice" y="77"/>
-                </g>
-                <g class="plate crown">
-                  <use href="#lid"/>
-                  <g transform="matrix(.866 -.47 .866 .47 0 -3)">
-                    <image href="/static/bit-api-icon.svg" x="-64" y="-64" width="128" height="128" class="engraving"/>
-                  </g>
-                </g>
-              </g>
-            </svg>
-            <button type="button" class="node openai" data-model="openai" aria-label="选择 OpenAI" aria-pressed="false">
-              <img src="/static/model-icons/openai.svg" alt="OpenAI" width="48" height="48">
-            </button>
-            <button type="button" class="node claude" data-model="claude" aria-label="选择 Claude" aria-pressed="false">
-              <img src="/static/model-icons/claude-color.svg" alt="Claude" width="48" height="48">
-            </button>
-            <button type="button" class="node deepseek" data-model="deepseek" aria-label="选择 DeepSeek" aria-pressed="false">
-              <img src="/static/model-icons/deepseek-color.svg" alt="DeepSeek" width="48" height="48">
-            </button>
-            <button type="button" class="node gemini" data-model="gemini" aria-label="选择 Gemini" aria-pressed="false">
-              <svg viewBox="0 0 48 48" aria-hidden="true">
-                <defs><linearGradient id="gemini-light" x1=".15" y1=".9" x2=".72" y2="0">
-                  <stop stop-color="#719dff"/><stop offset=".46" stop-color="#286cff"/><stop offset=".76" stop-color="#9776ef"/><stop offset="1" stop-color="#eb91bd"/>
-                </linearGradient></defs>
-                <path fill="url(#gemini-light)" d="M22.8 2a1.22 1.22 0 0 1 2.4 0C28 14.3 33.7 20 46 22.8a1.22 1.22 0 0 1 0 2.4C33.7 28 28 33.7 25.2 46a1.22 1.22 0 0 1-2.4 0C20 33.7 14.3 28 2 25.2a1.22 1.22 0 0 1 0-2.4C14.3 20 20 14.3 22.8 2Z"/>
-              </svg>
-            </button>
+        <div class="hero-art">
+          <div class="hero-particle-stage">
+            <canvas id="hero-particles" aria-hidden="true"></canvas>
           </div>
-          <div class="route-caption" aria-live="polite">
-            <span class="route-hint">
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 7v3"/></svg>
-              点选图标，切换模型
-            </span>
+          <div class="route-caption">
             <div class="route-info" hidden>
-              <span></span><a href="#hookup">查看示例</a>
+              <span aria-live="polite"></span><a href="#hookup">看示例</a>
               <button type="button" class="icon-button" aria-label="关闭路由演示"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
             </div>
           </div>
+
+          <!-- 保留上游 landing.js / ui/home.js / tests 所需的隐藏 SVG 契约锚点 -->
+          <svg class="hub-contract" id="hub" viewBox="0 0 760 520" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+            <defs>
+              <path id="bitapi-wire" d="M380 262L380 262"/>
+              <path id="openai-wire" d="M142 138C208 166 268 198 336 236"/>
+              <path id="claude-wire" d="M584 130C520 160 466 190 424 232"/>
+              <path id="gemini-wire" d="M600 360C546 348 486 320 426 288"/>
+              <path id="deepseek-wire" d="M174 396C236 378 292 338 334 296"/>
+            </defs>
+            <use href="#bitapi-wire"/><use href="#openai-wire"/><use href="#claude-wire"/><use href="#gemini-wire"/><use href="#deepseek-wire"/>
+            <g class="pulses">
+              <use class="bitapi" href="#bitapi-wire"/>
+              <use class="openai" href="#openai-wire"/>
+              <use class="claude" href="#claude-wire"/>
+              <use class="gemini" href="#gemini-wire"/>
+              <use class="deepseek" href="#deepseek-wire"/>
+            </g>
+            <path class="wire-live" data-model="openai" pathLength="1" d="M142 138C208 166 268 198 336 236"/>
+            <path class="wire-live" data-model="claude" pathLength="1" d="M584 130C520 160 466 190 424 232"/>
+            <path class="wire-live" data-model="gemini" pathLength="1" d="M600 360C546 348 486 320 426 288"/>
+            <path class="wire-live" data-model="deepseek" pathLength="1" d="M174 396C236 378 292 338 334 296"/>
+            <g class="crown"></g>
+            <circle class="flow" id="flow" cx="0" cy="0" r="2"/>
+          </svg>
         </div>
       </div>
     </section>
 
-    <div class="integrations statement-strip shell">
-      <p>兼容常用开发工具</p>
-      <div class="wordmarks">
-        <span class="cursor"><img src="/static/model-icons/cursor.svg" alt="">Cursor</span>
-        <span class="claude-code"><img src="/static/model-icons/claude-color.svg" alt="">Claude Code</span>
-        <span class="codex"><img src="/static/model-icons/openai.svg" alt="">Codex</span>
-        <span class="opencode"><img src="/static/model-icons/opencode.svg" alt="">opencode</span>
-        <span class="cline"><img src="/static/model-icons/cline.svg" alt="">Cline</span>
-      </div>
-    </div>
+    <!-- 01 请求怎么走 -->
+    <section id="why" class="sec sec-slate sec-tight" aria-labelledby="why-title">
+      <div class="wrap">
+        <header class="sec-head rv">
+          <h2 id="why-title" class="h-sec">客户端别动，改地址和密钥就行。</h2>
+          <p class="lead">支持常见编程工具和 SDK，上游渠道异常时按策略自动切换。</p>
+        </header>
 
-    <section id="why" class="shell benefits" aria-labelledby="why-title">
-      <div class="benefit-copy">
-        <h2 id="why-title">网关如何处理请求</h2>
-        <details name="feature" open>
-          <summary>沿用现有 SDK</summary>
-          <p>保留 OpenAI 或 Anthropic 客户端。配置网关地址和密钥后，修改请求里的模型名即可切换同协议的模型。</p>
-        </details>
-        <details name="feature">
-          <summary>按请求选择渠道</summary>
-          <p>网关根据模型和请求能力筛选已配置的渠道。当某个渠道暂时不可用时，可按策略切换到其他可用渠道。</p>
-        </details>
-        <details name="feature">
-          <summary>按请求号核对费用</summary>
-          <p>在<a href="/portal#/usage">调用日志</a>中搜索响应头里的 X-Request-Id，查看这次调用的模型、用量和结算金额。</p>
-        </details>
-      </div>
-      <div class="illustration" aria-hidden="true">
-        <div class="diagram sdk">
-          <div class="sdk-pair"><span><img src="/static/model-icons/openai.svg" alt="">OpenAI</span><span><img src="/static/model-icons/claude-color.svg" alt="">Anthropic</span></div>
-          <svg viewBox="0 0 360 74"><path d="M83 0v15q0 22 22 22h150q22 0 22-22V0M180 37v37"/></svg>
-          <span class="hub"><img src="/static/bit-api-icon.svg" alt=""></span>
-          <svg viewBox="0 0 360 48"><path d="M180 0v48"/></svg>
-          <code>model: <b>"<span id="example-model">YOUR_MODEL_ID</span>"</b></code>
+        <div class="tool-strip rv">
+          <p class="caption">常用工具</p>
+          <div class="wordmarks">
+            <span><img class="mono" src="/static/model-icons/cursor.svg" alt="" width="16" height="16">Cursor</span>
+            <span><img src="/static/model-icons/claude-color.svg" alt="" width="16" height="16">Claude Code</span>
+            <span><img class="mono" src="/static/model-icons/openai.svg" alt="" width="16" height="16">Codex</span>
+            <span><img class="mono" src="/static/model-icons/opencode.svg" alt="" width="16" height="16">opencode</span>
+            <span><img class="mono" src="/static/model-icons/cline.svg" alt="" width="16" height="16">Cline</span>
+          </div>
         </div>
-        <div class="diagram channels">
-          <span class="hub"><img src="/static/bit-api-icon.svg" alt=""></span>
-          <svg viewBox="0 0 360 100"><path d="M180 0v100M180 0v26q0 24-24 24H74q-24 0-24 24v26M180 0v26q0 24 24 24h82q24 0 24 24v26"/></svg>
-          <div><span>渠道 A</span><span>渠道 B</span><span>渠道 C</span></div>
-        </div>
-        <div class="diagram receipt">
-          <div><strong>调用日志</strong><small>示例</small></div>
-          <code>X-Request-Id&nbsp; · &nbsp;req_demo</code>
-          <div>输入用量<b>1,280 Token</b></div>
-          <div>输出用量<b>640 Token</b></div>
-          <div>结算金额<b>$0.00384</b></div>
+
+        <div class="why-grid">
+          <article class="reason rv">
+            <span class="idx">01</span>
+            <h3 class="h-card">协议直接兼容</h3>
+            <p>手里是 OpenAI 还是 Anthropic 的 SDK 都能直接用。填上网关地址和密钥，把模型名换成目录里的 ID 即可。</p>
+          </article>
+          <article class="reason rv" style="transition-delay:60ms">
+            <span class="idx">02</span>
+            <h3 class="h-card">多通道自动切换</h3>
+            <p>网关按模型和请求能力挑选可用渠道。某条通道超时或异常，会自动按分组策略切换下一条。</p>
+          </article>
+          <article class="reason rv" style="transition-delay:120ms">
+            <span class="idx">03</span>
+            <h3 class="h-card">账单精确到行</h3>
+            <p>拿响应头里的 X-Request-Id 到<a href="/portal#/usage">调用日志</a>里一搜，就能看到这次的模型、用量和结算金额。</p>
+          </article>
         </div>
       </div>
     </section>
 
-    <section id="models" class="catalog" aria-labelledby="models-title">
-      <div class="shell">
-        <div class="catalog-top">
-          <h2 id="models-title">模型目录</h2>
-          <div class="stat"><strong id="n-models">—</strong>个模型</div>
-          <div class="stat"><strong id="n-price">—</strong>输入单价起 / 百万 Token</div>
-          <a class="button outline" href="/portal#/plaza">浏览模型广场</a>
+    <!-- 02 实时模型目录（温润石岩亮区） -->
+    <section id="models" class="sec sec-paper" aria-labelledby="models-title">
+      <div class="wrap">
+        <header class="sec-head rv">
+          <h2 id="models-title" class="h-sec">模型与价格</h2>
+          <p class="lead">按美元 / 百万 Token 计费，实时同步自模型广场。</p>
+        </header>
+        <div class="catalog-top rv">
+          <div class="catalog-stats">
+            <div class="stat"><strong id="n-models">—</strong>个模型</div>
+            <div class="stat"><strong id="n-price">—</strong>输入单价起 / 1M Token</div>
+          </div>
+          <a class="btn btn-outline" href="/portal#/plaza">浏览全部模型</a>
         </div>
-        <div id="vendrow" aria-label="当前模型供应商"></div>
+        <div id="vendrow" class="vendrow rv" aria-label="当前模型供应商"></div>
         <p id="statnote" role="status">正在读取模型和价格…</p>
         <noscript>启用 JavaScript 查看实时模型和接入示例。</noscript>
       </div>
     </section>
-    <section id="hookup" class="shell hookup" aria-labelledby="hookup-title">
-      <div class="instructions">
-        <h2 id="hookup-title">快速接入</h2>
-        <label for="guide-model">对话模型</label>
-        <div class="picker"><select id="guide-model" disabled><option value="">正在读取模型目录…</option></select></div>
-        <div class="endpoint">
-          <span>API 地址</span>
-          <code id="api-endpoint">/v1</code>
-          <button class="icon-button" id="endpoint-copy" type="button" aria-label="复制 API 地址"><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button>
+
+    <!-- 03 热门系列：100% 纯粒子动态雕塑画廊（零实心图标） -->
+    <section class="sec sec-obsidian showcase" aria-labelledby="showcase-title">
+      <div class="wrap">
+        <header class="sec-head rv">
+          <h2 id="showcase-title" class="h-sec">常用系列</h2>
+        </header>
+        <div class="showcase-grid">
+          <article class="model-card rv" data-vendor="openai">
+            <div class="model-stage" data-particle-model="gpt">
+              <div class="engrave" data-engrave="gpt" aria-hidden="true"></div>
+            </div>
+            <div class="model-body">
+              <h3 class="h-card">GPT <span class="tag">OpenAI</span></h3>
+              <p>对话、代码、工具调用</p>
+              <ul class="model-list"><li class="caption">正在读取目录…</li></ul>
+            </div>
+          </article>
+          <article class="model-card rv" style="transition-delay:60ms" data-vendor="claude">
+            <div class="model-stage" data-particle-model="claude">
+              <div class="engrave" data-engrave="claude" aria-hidden="true"></div>
+            </div>
+            <div class="model-body">
+              <h3 class="h-card">Claude <span class="tag">Anthropic</span></h3>
+              <p>长文档、代码审查、写作</p>
+              <ul class="model-list"><li class="caption">正在读取目录…</li></ul>
+            </div>
+          </article>
+          <article class="model-card rv" style="transition-delay:120ms" data-vendor="deepseek">
+            <div class="model-stage" data-particle-model="deepseek">
+              <div class="engrave" data-engrave="deepseek" aria-hidden="true"></div>
+            </div>
+            <div class="model-body">
+              <h3 class="h-card">DeepSeek <span class="tag">DeepSeek</span></h3>
+              <p>中文任务、推理模型</p>
+              <ul class="model-list"><li class="caption">正在读取目录…</li></ul>
+            </div>
+          </article>
+          <article class="model-card rv" style="transition-delay:180ms" data-vendor="gemini">
+            <div class="model-stage" data-particle-model="gemini">
+              <div class="engrave" data-engrave="gemini" aria-hidden="true"></div>
+            </div>
+            <div class="model-body">
+              <h3 class="h-card">Gemini <span class="tag">Google</span></h3>
+              <p>多模态、超长上下文</p>
+              <ul class="model-list"><li class="caption">正在读取目录…</li></ul>
+            </div>
+          </article>
         </div>
-        <ol class="steps">
-          <li><a id="guide-try" href="/portal#/plaza">在线试调</a><p id="guide-note">登录后可直接试调，也可以选择密钥或订阅套餐。</p></li>
-          <li><a id="guide-key" href="/portal#/keys">获取 API 密钥</a><p>将密钥存入环境变量 BITAPI_KEY，选择接口并运行示例。</p></li>
-          <li><a href="/portal#/usage">核对用量和费用</a><p>在调用日志中搜索响应头里的 X-Request-Id。</p></li>
-        </ol>
-        <details class="guide-help">
-          <summary>其他接口与常见错误</summary>
-          <p>使用 GET /v1/models 查询密钥可用的模型。图片和视频分别通过 POST /v1/images/generations 和 /v1/videos/generations 发送 model 和 prompt。语音和向量接口见项目 README。</p>
-          <p>401 检查登录或密钥，402 查看余额和密钥额度，403 检查模型和 IP 权限，404 确认型号仍在目录中，429 请稍后重试或检查分组限额。</p>
-          <a href="/mcp-guide">查看 MCP 接入指南</a>
-        </details>
+        <div class="showcase-foot rv">
+          <a class="link-arrow" href="/portal#/plaza">模型广场看全部 →</a>
+        </div>
       </div>
-      <div class="code-panel">
-        <div class="code-toolbar">
-          <div class="code-tabs" role="tablist" aria-label="选择接入示例">
-            <button class="tab" id="tab-curl" type="button" data-tab="curl" role="tab" aria-selected="true" aria-controls="code" aria-label="Chat · cURL">Chat</button>
-            <button class="tab" id="tab-responses" type="button" data-tab="responses" role="tab" aria-selected="false" tabindex="-1" aria-controls="code" aria-label="Responses · cURL">Responses</button>
-            <button class="tab" id="tab-openai" type="button" data-tab="openai" role="tab" aria-selected="false" tabindex="-1" aria-controls="code" aria-label="OpenAI · Node.js">OpenAI</button>
-            <button class="tab" id="tab-claude" type="button" data-tab="claude" role="tab" aria-selected="false" tabindex="-1" aria-controls="code" aria-label="Anthropic · Node.js">Anthropic</button>
+    </section>
+
+    <!-- 04 快速接入 -->
+    <section id="hookup" class="sec sec-slate" aria-labelledby="hookup-title">
+      <div class="wrap hookup-grid">
+        <div class="instructions rv">
+          <h2 id="hookup-title" class="h-sec">快速接入</h2>
+
+          <label class="label" for="guide-model">选择模型</label>
+          <select id="guide-model" class="field" disabled><option value="">正在读取模型目录…</option></select>
+
+          <div class="endpoint">
+            <span>API 地址</span>
+            <code id="api-endpoint">/v1</code>
+            <button class="icon-button" id="endpoint-copy" type="button" aria-label="复制 API 地址"><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button>
           </div>
-          <button id="copybtn" type="button" aria-label="复制代码"><svg class="icon" aria-hidden="true"><use href="#copy"/></svg><span>复制</span></button>
+          <p class="hint">请求里的 <code>model</code> 填目录中的原始模型 ID：<code id="example-model">YOUR_MODEL_ID</code></p>
+
+          <ol class="steps">
+            <li><a id="guide-try" href="/portal#/plaza">在线试调</a><p id="guide-note">登录后先挑个模型试一下。</p></li>
+            <li><a id="guide-key" href="/portal#/keys">创建密钥</a><p>存进环境变量 BITAPI_KEY，右侧有现成的请求示例。</p></li>
+            <li><a href="/portal#/usage">核对日志</a><p>在调用日志里搜 X-Request-Id，核对模型、用量与金额。</p></li>
+          </ol>
+
+          <details class="guide-help">
+            <summary>其他接口与常见状态码</summary>
+            <p>GET /v1/models 查询可用模型；图片和视频分别走 POST /v1/images/generations 和 /v1/videos/generations。</p>
+            <p>401 检查密钥，402 检查余额，403 检查权限，404 核对模型 ID，429 请稍后重试或查看分组限额。</p>
+            <a href="/mcp-guide">查看 MCP 接入指南 →</a>
+          </details>
         </div>
-        <pre id="code" role="tabpanel" aria-labelledby="tab-curl" tabindex="0">正在准备接入示例…</pre>
-        <p class="code-note">示例模型取自当前模型目录</p>
+
+        <div class="code-panel rv">
+          <div class="code-toolbar">
+            <div class="code-tabs" role="tablist" aria-label="选择接入示例">
+              <button class="tab" id="tab-curl" type="button" data-tab="curl" role="tab" aria-selected="true" aria-controls="code">Chat</button>
+              <button class="tab" id="tab-responses" type="button" data-tab="responses" role="tab" aria-selected="false" tabindex="-1" aria-controls="code">Responses</button>
+              <button class="tab" id="tab-openai" type="button" data-tab="openai" role="tab" aria-selected="false" tabindex="-1" aria-controls="code">OpenAI</button>
+              <button class="tab" id="tab-claude" type="button" data-tab="claude" role="tab" aria-selected="false" tabindex="-1" aria-controls="code">Anthropic</button>
+            </div>
+            <button class="icon-button" id="copybtn" type="button" aria-label="复制示例代码"><svg class="icon" aria-hidden="true"><use href="#copy"/></svg></button>
+          </div>
+          <pre id="code" role="tabpanel"><code># 正在生成示例…</code></pre>
+          <p class="code-note"><span>请选择可用对话模型，或在本地替换 YOUR_MODEL_ID</span></p>
+        </div>
       </div>
     </section>
 
-    <section id="ranking" class="shell site-section" hidden aria-labelledby="ranking-title">
-      <div class="site-bar"><h2 id="ranking-title">用量排行</h2>
-        <select id="rank-metric" aria-label="排序指标"><option value="total_tokens">总 Token</option><option value="requests">请求数</option><option value="input_tokens">输入 Token</option><option value="output_tokens">输出 Token</option></select>
-        <select id="rank-period" aria-label="统计区间"><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="all">累计</option></select>
+    <!-- 隐藏占位（保留上游开关契约） -->
+    <section id="ranking" class="sec sec-obsidian" hidden aria-labelledby="ranking-title">
+      <div class="wrap">
+        <div class="sec-head" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
+          <h2 id="ranking-title" class="h-sec">用量排行</h2>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="rank-metric" class="field" aria-label="排序指标" style="width:auto;min-width:120px">
+              <option value="total_tokens">总 Token</option>
+              <option value="requests">请求次数</option>
+              <option value="input_tokens">输入 Token</option>
+              <option value="output_tokens">输出 Token</option>
+            </select>
+            <select id="rank-period" class="field" aria-label="统计周期" style="width:auto;min-width:110px">
+              <option value="7">近 7 天</option>
+              <option value="30">近 30 天</option>
+              <option value="all">累计</option>
+            </select>
+            <button id="rank-prev" class="btn btn-ghost btn-sm" type="button" disabled>上一页</button>
+            <button id="rank-next" class="btn btn-ghost btn-sm" type="button" disabled>下一页</button>
+          </div>
+        </div>
+        <div id="rank-list"></div>
+        <p id="rank-total" class="caption" role="status"></p>
       </div>
-      <p>每行代表一位启用用户。相同用量并列，所选指标为零时不排名。总 Token 按输入与输出相加，不重复计算缓存。</p>
-      <div id="rank-list"></div>
-      <div class="site-bar"><span id="rank-total" role="status"></span><button type="button" id="rank-prev" disabled>上一页</button><button type="button" id="rank-next" disabled>下一页</button></div>
     </section>
-    <section id="company" class="shell site-section" hidden aria-labelledby="company-title">
-      <h2 id="company-title">关于与联系</h2>
-      <h3 id="company-name"></h3><p id="company-contact"></p>
+    <section id="company" class="sec sec-slate" hidden aria-labelledby="company-title">
+      <div class="wrap">
+        <h2 id="company-title" class="h-sec">关于与联系</h2>
+        <p id="company-name"></p>
+        <p id="company-contact"></p>
+      </div>
     </section>
 
-    <section id="faq" class="shell faq-section" aria-labelledby="faq-title">
-      <h2 id="faq-title">常见问题</h2>
-      <div class="faq-list">
-        <details><summary>可以继续使用现有的 SDK 吗？</summary><p>可以。使用 OpenAI 或 Anthropic SDK 时，替换 base URL、API 密钥和模型名称即可。具体功能以模型广场展示的能力为准。</p></details>
-        <details><summary>需要登录才能查看模型和价格吗？</summary><p>可以在模型广场查看公开的型号。部分站点需要登录才能查看价格，登录后以你所在分组的可用范围和定价为准。</p></details>
-        <details><summary>如何查看调用费用？</summary><p>按 Token 计费的模型以美元 / 百万 Token 展示单价，部分模型按次计费。实际消费取决于模型、分组倍率与计费策略，可在<a href="/portal#/usage">调用日志</a>中查看。</p></details>
+    <!-- 常见问题 -->
+    <section id="faq" class="sec sec-obsidian faq-section" aria-labelledby="faq-title">
+      <div class="wrap">
+        <header class="sec-head rv">
+          <h2 id="faq-title" class="h-sec">常见问题</h2>
+        </header>
+        <div class="faq-list rv">
+          <details open>
+            <summary>和官方 SDK 怎么对接？</summary>
+            <p>在快速接入里选择对应的 SDK，按示例设置 Base URL 和控制台创建的 API Key。</p>
+          </details>
+          <details>
+            <summary>怎么看当前有哪些模型和价格？</summary>
+            <p>打开模型广场就能看到所有在架模型、对应供应商和输入输出单价。</p>
+          </details>
+          <details>
+            <summary>一次请求花了多少怎么查？</summary>
+            <p>把响应头里的 X-Request-Id 复制下来，到控制台的调用日志里搜索即可查到明细。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="final-cta" aria-labelledby="cta-title">
+      <div class="wrap rv">
+        <h2 id="cta-title" class="h-sec">把地址换一下，现在就试一条。</h2>
+        <p>登录控制台创建密钥，挑一个模型直接跑。</p>
+        <a class="btn btn-lg btn-solid" href="/portal">进入控制台</a>
       </div>
     </section>
   </main>
-  <footer class="shell">
-    <a class="brand" href="/" aria-label="bit-api 首页"><img src="/static/bit-api-icon.svg" width="32" height="32" alt=""><span>bit-api</span></a>
-    <nav aria-label="页脚导航"><a hidden href="#company">关于与联系</a><a hidden href="#ranking">用量排行</a><a href="#models">模型目录</a><a href="#hookup">接入指南</a><a href="/mcp-guide">MCP 指南</a><a href="/portal">控制台</a></nav>
-    <small>© <span id="year">2026</span> bit-api</small>
+
+  <footer class="site-foot">
+    <div class="wrap foot-in">
+      <span>© <span id="year">2026</span> bit-api</span>
+      <div class="foot-links">
+        <a href="/portal#/plaza">模型广场</a>
+        <a href="/mcp-guide">MCP 指南</a>
+        <a href="/portal">控制台</a>
+      </div>
+    </div>
   </footer>
+
   <div id="copy-status" role="status" aria-live="polite"></div>
 </body>
 </html>
