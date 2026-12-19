@@ -7,6 +7,7 @@ cargo build --locked
 node --test tests/*.cjs
 
 # src/ 单元测试和 tests/rust_gateway.rs 验证网关、账务、权限和插件。
+# maintenance_replays_only_mature_events_once_at_the_frozen_price 在临时库模拟结算失败和改价，核对自动和人工重试合计只入账一次。
 # tests/assets.cjs 核对静态引用、Git 跟踪、模块关系及构建入口。
 # tests/portal_pool_runtime.cjs、tests/model_cache_chart_runtime.cjs、
 # tests/usage_cache_runtime.cjs 回放 Vue 组件、用量和缓存费用。

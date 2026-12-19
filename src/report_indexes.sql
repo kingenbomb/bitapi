@@ -16,4 +16,6 @@ CREATE INDEX IF NOT EXISTS ix_holds_settled ON wallet_holds(user_id, settled_at,
 CREATE INDEX IF NOT EXISTS ix_holds_released ON wallet_holds(user_id, released_at, released);
 CREATE INDEX IF NOT EXISTS ix_holds_active ON wallet_holds(user_id, created_at)
     WHERE state IN ('held','pending') AND released_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_holds_pending ON wallet_holds(id)
+    WHERE state='pending' AND released_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_orders_completed ON orders(completed_at) WHERE status='completed';

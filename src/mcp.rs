@@ -77,6 +77,7 @@ impl Pool {
         }
         if !sticky.1.is_empty()
             && let Some((key, ts)) = self.sessions.get_mut(sticky)
+            && *ts + 3600 > at
             && !self.cool.contains_key(key)
             && !tried.contains(key)
         {
@@ -176,16 +177,16 @@ fn scan(app: App) -> Result<Value> {
 pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Response> {
     let lock = || app.mcp.lock().map_err(|_| Error::internal());
     let path = cx.path.as_str();
-    if app.pending()
-        || !matches!(cx.method.as_str(), "GET" | "POST" | "DELETE")
-        || path.matches('/').count() > 2
-    {
-        return Err(Error::missing());
-    }
     let admin = matches!(
         path,
         "/admin/mcp/keys" | "/mcp/reload" | "/mcp/status" | "/mcp/scan"
     );
+    if app.pending()
+        || !matches!(cx.method.as_str(), "GET" | "POST" | "DELETE")
+        || (!admin && path.matches('/').count() > 2)
+    {
+        return Err(Error::missing());
+    }
     if admin && !auth::equal(cx.bearer(), &app.cfg.admin_key) {
         return Err(Error::unauthorized());
     }
@@ -297,7 +298,8 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
         {
             let mut pool = lock()?;
             let at = now();
-            if pool.sessions.len() >= 10_000 {
+            let session = (kid, id.to_owned());
+            if pool.sessions.len() >= 10_000 && !pool.sessions.contains_key(&session) {
                 pool.sessions.retain(|_, (_, ts)| *ts + 3600 > at);
                 pool.last_prune_at = at;
                 if pool.sessions.len() >= 10_000
@@ -310,7 +312,7 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
                     pool.sessions.remove(&evict);
                 }
             }
-            pool.sessions.insert((kid, id.to_owned()), (key, at));
+            pool.sessions.insert(session, (key, at));
         }
         let mut headers = HeaderMap::new();
         for k in ["content-type", "mcp-session-id", "cache-control"] {

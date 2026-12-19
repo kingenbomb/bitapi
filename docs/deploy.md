@@ -27,7 +27,8 @@ Rust 进程通过 Axum 提供控制台、管理后台与 API。主库支持 Post
 
 - 自动模式使用 `AUTO_SETUP=true`，默认邮箱为 `admin@example.com`。`ADMIN_PASSWORD` 可指定 8 至 128 位密码。留空时在首次启动日志查找 `admin password`。妥善保管日志并及时改密。
 - 网页向导使用 `AUTO_SETUP=false`。访问 `/setup` 并输入本次启动打印的 `setup code`。只在初始化前有效。已完成初始化的库不会重建管理员或重置密码。
-- 服务从进程环境读取变量。三个初始化参数也支持优先级更高的 `BITAPI_` 前缀。设置 `BITAPI_SITE_URL` 为实际站点根地址，HTTPS 会启用安全 Cookie。后台设置中的站点地址也应与其一致。
+- 服务从进程环境读取变量。三个初始化参数也支持优先级更高的 `BITAPI_` 前缀。设置 `BITAPI_SITE_URL` 为实际站点根地址，并与后台设置保持一致。默认启用 Cookie 的 Secure 标志，HTTP 回环地址 `localhost`、`127.0.0.1` 和 `[::1]` 除外。仅在隔离的非回环 HTTP 测试环境按需设置 `BITAPI_INSECURE_COOKIES=true`，公网请使用 HTTPS。
+- 更新后，无有效 `sid` 的旧会话需重新登录。MCP 管理脚本需使用 `BITAPI_ADMIN_KEY`。升级前核对「钱包与结算」里的待补记录，维护任务会自动重试符合条件的历史计量，详见[运维说明](operations.md)。请同步更新 `portal.html` 和 `static/portal-pages.js`。
 - 新库未提供的 `BITAPI_JWT_SECRET`、`BITAPI_API_KEY` 和 `BITAPI_ADMIN_KEY` 会自动生成并写入同级 `<数据库文件名>.secrets.json`。已在环境里指定的密钥需另外保存。恢复已有库时必须使用原密钥。
 
 ## Docker Compose

@@ -182,7 +182,7 @@ fn user_for(c: &Connection, payload: &Value) -> Result<Value> {
     let sid = payload
         .get("sid")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(Error::unauthorized)?;
     if scalar(
         c,
@@ -193,6 +193,29 @@ fn user_for(c: &Connection, payload: &Value) -> Result<Value> {
         return Err(Error::unauthorized());
     }
     Ok(user)
+}
+#[cfg(test)]
+#[test]
+fn login_ticket_is_not_a_session_and_revocation_takes_effect() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute("INSERT INTO users(email,password_hash,aff_code) VALUES('auth@example.org','fixture','test')", [])?;
+    let mut claims = json!({"sub":"1","scope":"totp","iat":now(),"exp":now()+300});
+    assert_eq!(active_user_for(&c, &claims)?.0, 1);
+    claims.as_object_mut().unwrap().remove("scope");
+    assert!(user_for(&c, &claims).is_err());
+    claims["sid"] = json!("");
+    assert!(user_for(&c, &claims).is_err());
+    c.execute("INSERT INTO personal_sessions(sid,user_id,device,issued_at,expires_at) VALUES('current',1,'test',?,?)",
+        params![int(&claims["iat"]), int(&claims["exp"])])?;
+    claims["sid"] = json!("current");
+    assert_eq!(user_for(&c, &claims)?["id"], 1);
+    c.execute(
+        "UPDATE personal_sessions SET revoked_at=? WHERE sid='current'",
+        [now()],
+    )?;
+    assert!(user_for(&c, &claims).is_err());
+    Ok(())
 }
 fn same_origin(cx: &Call) -> bool {
     let origin = cx.header("origin");
@@ -363,9 +386,6 @@ fn login(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     let at = now();
     {
         let mut limits = app.throttle.lock().map_err(|_| Error::internal())?;
-        if limits.len() > 10000 {
-            limits.retain(|_, t| t.last().is_some_and(|v| v + 600 > at));
-        }
         for (k, max) in [(&ip, 20), (&account, 8)] {
             let log = limits.entry(k.clone()).or_default();
             log.retain(|v| v + 600 > at);

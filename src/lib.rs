@@ -244,6 +244,7 @@ pub struct App {
     max_request_bytes: usize,
     setup: Arc<Mutex<Option<String>>>,
     throttle: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    recovery: Arc<Mutex<wallet::PendingRecovery>>,
     client: reqwest::Client,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     active: Arc<Mutex<HashMap<String, i64>>>,
@@ -267,6 +268,9 @@ impl App {
         guard::serve(self).await
     }
     pub async fn maintain(&self) -> Result<()> {
+        if let Ok(mut limits) = self.throttle.lock() {
+            gateway::prune_throttles(&mut limits, now());
+        }
         let app = self.clone();
         if !self.pending() {
             market::maintenance(self).await;
@@ -282,9 +286,11 @@ impl App {
             .run(move |c| {
                 app.vault.maintain(&app)?;
                 wallet::expire(c, None)?;
-                if let Err(e) = wallet::recover_pending(c, 60) {
+                let mut recovery = app.recovery.lock().map_err(|_| Error::internal())?;
+                if let Err(e) = recovery.run(c, now()) {
                     eprintln!("Pending wallet settlement recovery failed: {e}");
                 }
+                drop(recovery);
                 subscriptions::due(c)?;
                 if !auth::pending(c)? {
                     if let Err(e) = app.alert_pending(c) {
@@ -369,6 +375,7 @@ impl App {
                 .max(1),
             setup: Arc::new(Mutex::new(code)),
             throttle: Default::default(),
+            recovery: Default::default(),
             active: Default::default(),
             backup_lock: Default::default(),
             alerts: Arc::new(alerts::Alerts::configured()),

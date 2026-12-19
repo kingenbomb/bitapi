@@ -48,18 +48,23 @@ impl Drop for Permit {
         }
     }
 }
+// The same map also holds login, registration and redemption limits. Purge
+// expired buckets once per maintenance tick, outside the request hot path.
+pub(crate) fn prune_throttles(limits: &mut HashMap<String, Vec<i64>>, at: i64) {
+    limits.retain(|key, hits| {
+        let window = match key.split(':').next() {
+            Some("rpm" | "pool" | "mcp") => 60,
+            _ => 3600, // longest non-gateway window; each caller trims its own hits
+        };
+        hits.iter().any(|t| *t > at - window)
+    });
+}
 pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
     if limit <= 0 {
         return Ok(());
     }
     let at = now();
     let mut map = app.throttle.lock().map_err(|_| Error::internal())?;
-    if map.len() > 4096 {
-        map.retain(|_, v| {
-            v.retain(|x| *x > at - 60);
-            !v.is_empty()
-        });
-    }
     let history = map.entry(key).or_default();
     history.retain(|x| *x > at - 60);
     if history.len() as i64 >= limit {
@@ -1651,6 +1656,23 @@ pub(crate) async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpm_cleanup_preserves_longer_auth_and_redemption_limits() {
+        let mut limits = HashMap::from([
+            ("rpm:1".into(), vec![3940]),
+            ("pool:2".into(), vec![3999]),
+            ("mcp:1".into(), vec![3930]),
+            ("account:user@example.org".into(), vec![3500]),
+            ("redeem:1".into(), vec![401]),
+            ("register:ip:local".into(), vec![400]),
+        ]);
+        prune_throttles(&mut limits, 4000);
+        assert_eq!(limits.len(), 3);
+        assert_eq!(limits["pool:2"], [3999]);
+        assert_eq!(limits["account:user@example.org"], [3500]);
+        assert_eq!(limits["redeem:1"], [401]);
+    }
 
     #[test]
     fn session_affinity_only_breaks_ties_and_preserves_continuations() {
