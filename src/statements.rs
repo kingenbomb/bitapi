@@ -175,6 +175,25 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
             }
         }
     }
+    for row in &mut items {
+        portal::preserve_large_ids(
+            row,
+            &[
+                "id",
+                "actor",
+                "ledger_id",
+                "change_id",
+                "grant_id",
+                "usage_id",
+                "seat_user_id",
+            ],
+        );
+        if let Some(batches) = row.get_mut("batches").and_then(Value::as_array_mut) {
+            for batch in batches {
+                portal::preserve_large_ids(batch, &["id"]);
+            }
+        }
+    }
     let mut result = json!({"items":items,"total":total,"summary":summary(&tx,uid)?});
     if let Some(actor) = actor {
         result["version"] = json!(funds::version(&tx, uid, actor)?);
@@ -229,9 +248,13 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     let sql=format!("SELECT id,substr(email,1,2)||'***'||substr(email,instr(email,'@')) email,status,
         (SELECT count(*) FROM wallet_holds WHERE user_id=u.id AND state='pending') pending,(SELECT count(*) FROM wallet_changes WHERE user_id=u.id AND state='pending') changes
         {source} ORDER BY u.id DESC LIMIT 20 OFFSET ?4");
-    Ok(
-        json!({"actor":actor,"total":total,"items":rows(c,&sql,params![q,rid,queue,cx.n("offset",0).max(0)])?}),
-    )
+    let mut items = rows(c, &sql, params![q, rid, queue, cx.n("offset", 0).max(0)])?;
+    for item in &mut items {
+        portal::preserve_large_ids(item, &["id"]);
+    }
+    let mut result = json!({"actor":actor,"total":total,"items":items});
+    portal::preserve_large_ids(&mut result, &["actor"]);
+    Ok(result)
 }
 
 pub fn orders(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
@@ -359,6 +382,24 @@ pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {
         for k in ["meta", "idem_key", "redeemed_id", "linked"] {
             r.as_object_mut().unwrap().remove(k);
         }
+        portal::preserve_large_ids(r, &["id", "user_id"]);
+        portal::preserve_large_ids(
+            &mut refs,
+            &[
+                "source_user_id",
+                "by",
+                "actor",
+                "reviewer",
+                "inviter_id",
+                "seat_user_id",
+                "log_id",
+                "change_id",
+                "grant_id",
+                "order_id",
+                "rebate_id",
+                "seat_member_id",
+            ],
+        );
         r["reference"] = refs;
     }
     tx.commit()?;

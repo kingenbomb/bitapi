@@ -114,12 +114,13 @@ impl Identity {
                 return Err(Error::forbidden("无权使用此项目"));
             }
             if let Some(id) = cx.body.get("api_key_id").filter(|v| !v.is_null()) {
+                let id = portal::record_id(id).ok_or_else(|| Error::forbidden("密钥不可用"))?;
                 let k = one(
                     c,
                     &format!(
                         "{KEY} WHERE k.id=? AND k.user_id=? AND k.status='active' AND (k.expires_at=0 OR k.expires_at>?)"
                     ),
-                    params![int(id), uid, now()],
+                    params![id, uid, now()],
                 )?;
                 if k.is_null() {
                     return Err(Error::forbidden("密钥不可用"));

@@ -418,6 +418,7 @@ fn users(c: &Connection, cx: &Call) -> Result<Value> {
         params![id, custom, q, cx.page().1],
     )?;
     for u in &mut items {
+        crate::portal::preserve_large_ids(u, &["id"]);
         u["terms"] = terms(c, int(&u["id"]))?;
     }
     Ok(json!({"items":items,"total":total}))
@@ -448,6 +449,18 @@ fn history(c: &Connection, cx: &Call) -> Result<Value> {
         params![owner, cx.page().1],
     )?;
     for row in &mut items {
+        crate::portal::preserve_large_ids(
+            row,
+            &[
+                "id",
+                "owner",
+                "ledger_id",
+                "reversal_ledger",
+                "revision",
+                "usage_id",
+                "actor",
+            ],
+        );
         if !row["spec"].is_null() {
             row["spec"] = decode(&row["spec"], Value::Null);
         }

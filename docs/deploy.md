@@ -77,6 +77,8 @@ sudo journalctl -u bit-api.service -n 50
 
 二进制默认从工作目录读取 `home.html`、`portal.html`、`portal-app.js`、`mcp.html` 和整个 `static/`。自定义资源根目录用 `BITAPI_ASSETS`。前端无需打包，必须和服务一起更新。`node --test tests/assets.cjs` 检查资源引用、Git 跟踪状态和按需加载的模块关系。
 
+日志查询和密钥试调需同时更新服务二进制、`portal.html`、`portal-app.js`、`static/portal-shared.js`、`static/ui/shared.js`、`static/ui/logs.js`、`static/portal-pages.js` 和 `static/portal-admin.js`。旧服务不提供超大 ID 的精确文本。用模拟记录检查个人和管理页面，重查期间及失败后应无法打开旧详情或导出，重试成功后核对 CSV 筛选范围。另一标签页切换账号后，回到原页应重新查询，旧请求不得覆盖结果或触发下载。
+
 共享 Key 的模型选择和试调需要同时更新服务、控制台脚本和样式，沿用已有插件开关和奖励配置。用模拟上游核对所选型号，避免使用生产 Key 试调。
 
 仪表盘的「最近调用」依赖服务提供的 `latest_call_detail`。更新后用模拟调用核对个人和管理入口。该字段无需更改库表。

@@ -1,4 +1,4 @@
-// 两类日志共用指标、列和窄屏记录。请求范围、权限和详情由原页面提供。
+// 两类日志共用查询状态、指标、列和窄屏记录。筛选条件和详情由原页面提供。
 (function () {
   "use strict";
   const { computed, h, ref } = Vue;
@@ -42,6 +42,166 @@
     template:`<MetricGrid class="usage-summary" :items="cards" label="调用统计"/>`,
   };
 
+  const isRecord = value => value && typeof value === "object" && !Array.isArray(value);
+  const logIds = ["id", "user_id", "api_key_id", "ledger_id", "upstream_account_id"];
+
+  function checkPage(usage, site, limit, offset) {
+    const records = site ? usage?.logs : usage?.recent;
+    const models = usage?.summary?.by_model;
+    if (!Number.isSafeInteger(usage?.total) || usage.total < 0 ||
+        usage.limit !== limit || usage.offset !== offset || usage.totals?.requests !== usage.total ||
+        records?.length !== Math.min(limit, Math.max(0, usage.total - offset)) ||
+        (!site && (!Array.isArray(models) ||
+          models.some(m => !isRecord(m) || (m.model !== null && typeof m.model !== "string"))))) {
+      throw new Error("调用记录响应不完整，请重试");
+    }
+    P.restoreRowIds(records, logIds);
+    for (const row of records) {
+      const snapshot = row.pricing_snapshot;
+      if (typeof snapshot?.group_id === "number") P.restoreRecordIds(snapshot, ["group_id"]);
+    }
+    return usage;
+  }
+
+  // 输入可能还在防抖，重查期间也会保留旧行。只有 useFetch 接受的最新结果可操作。
+  P.UI.useUsageQuery = ({ site = false, params, rows, total, validate, apply }) => {
+    const endpoint = site ? "/admin/usage" : "/usage";
+    const page = ref(1), pageSize = ref(site ? 50 : 20), detail = ref(null);
+    const submitted = Vue.shallowRef(null), completed = Vue.shallowRef(null);
+    let active, keyRequest;
+    const { currentSession } = P.usePageSession(() => {
+      active?.controller.abort();
+      keyRequest?.controller.abort();
+      completed.value = null;
+      detail.value = null;
+      rows.value = [];
+      total.value = 0;
+    });
+    const submittedRid = computed(() => submitted.value?.request_id ?? "");
+    // 日志筛选用空值表示全部，"all" 可以是实际的模型名、关键词或请求 ID。
+    const encode = filters => P.qs(filters, { keepAll: true });
+    const submittedQuery = computed(() => submitted.value && encode(submitted.value));
+    const pending = computed(() => encode(params()) !== submittedQuery.value);
+    function acceptFilters() {
+      const values = params();
+      const problem = validate?.(values);
+      if (problem) return problem;
+      submitted.value = values;
+      page.value = 1;
+    }
+
+    // 防抖和回车可能落在同一次查询内。只合并当前在途的同一页，不缓存已完成的请求。
+    function start(path) {
+      const controller = new AbortController();
+      const request = P.api("GET", path, undefined, {
+        signal: controller.signal, timeout: 20000, timeoutMessage: "调用记录查询超时，请重试",
+      });
+      return { controller, request };
+    }
+    function fetchKeys(signal) {
+      if (!keyRequest) {
+        const keys = start("/keys");
+        keyRequest = keys;
+        keys.request = keys.request.then(data => {
+          P.keyRecords(data);
+          return data;
+        }).finally(() => { if (keyRequest === keys) keyRequest = null; });
+      }
+      // 旧页退出等待后即可释放已收到的日志，新页继续等同一份密钥列表。
+      return new Promise((resolve, reject) => {
+        const cancel = () => reject(signal.reason || new Error("查询已取消"));
+        signal.addEventListener("abort", cancel, { once: true });
+        keyRequest.request.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+      });
+    }
+    function fetchPage(search, limit, offset) {
+      if (active?.search === search) return active.request;
+      // 翻页只替换日志请求，复用尚在加载的密钥。当前查询失败后重试要有完整的时间预算。
+      active?.controller.abort();
+      const batch = start(endpoint + search);
+      active = batch;
+      batch.search = search;
+      const logs = batch.request.then(data => checkPage(data, site, limit, offset));
+      batch.request = Promise.all([logs, site ? null : fetchKeys(batch.controller.signal)]).catch(error => {
+        batch.controller.abort();
+        if (active === batch) {
+          keyRequest?.controller.abort();
+          keyRequest = null;
+          currentSession();
+        }
+        throw error;
+      }).finally(() => {
+        if (active === batch) active = null;
+      });
+      return batch.request;
+    }
+    const state = P.useFetch(async () => {
+      if (!currentSession()) return null;
+      if (!submitted.value) {
+        const problem = acceptFilters();
+        if (problem) throw new Error(problem);
+      }
+      const filters = submitted.value, limit = pageSize.value, offset = (page.value - 1) * limit;
+      const search = encode({ ...filters, limit, offset });
+      const [usage, keys] = await fetchPage(search, limit, offset);
+      return { filters, usage, keys };
+    }, result => {
+      if (!result || !currentSession()) return;
+      const { filters, usage, keys } = result;
+      apply(usage, keys);
+      total.value = usage.total;
+      completed.value = filters;
+    });
+    const query = () => {
+      if (!currentSession()) return;
+      const problem = acceptFilters();
+      if (problem) return P.msg.warning(problem);
+      return state.reload();
+    };
+    // 个人页自动提交筛选。刷新、重试或翻页先于防抖触发时，直接查新条件的第一页。
+    const reload = () => pending.value && (!site || state.error.value) ? query() : state.reload();
+    const jump = n => { page.value = n; return reload(); };
+    const resize = n => { pageSize.value = n; return jump(1); };
+    const ready = computed(() => !state.loading.value && !state.error.value &&
+      !pending.value && completed.value === submitted.value);
+    Vue.watch(ready, ok => { if (!ok) detail.value = null; }, { flush: "sync" });
+    const exactMatch = computed(() => {
+      if (!ready.value || total.value !== 1) return null;
+      const rid = completed.value.request_id;
+      return rid && rows.value[0]?.rid === rid ? rows.value[0] : null;
+    });
+    const canUse = row => currentSession() && ready.value && rows.value.includes(row);
+    const openDetail = row => {
+      if (canUse(row)) detail.value = row;
+    };
+    const copyId = (row, upstream = false) => {
+      const value = upstream ? row?.upstreamRid : row?.rid;
+      const title = upstream ? "上游 ID" : "请求 ID";
+      if (value) return P.copy(String(value), "已复制" + title, () => canUse(row));
+      if (canUse(row)) P.msg.warning("该记录没有" + title);
+    };
+    const exporting = ref(false);
+    const exportDisabled = computed(() => !ready.value || exporting.value || (site && !total.value));
+    const exportCsv = async () => {
+      if (!currentSession() || exportDisabled.value) return;
+      // 查询归页面所有，已经发起的下载可以跨页完成，但不能跨会话。
+      const signal = P.sessionSignal(), owns = P.captureSession();
+      exporting.value = true;
+      try {
+        const url = endpoint + "/export.csv" + encode(completed.value);
+        await P.download(url, site ? "site-usage.csv" : "usage.csv", { signal });
+        if (!signal.aborted && owns()) P.msg.success("已按点击导出时的筛选条件生成 CSV，单次最多 10,000 条");
+      } catch (e) {
+        if (!signal.aborted && owns()) P.msg.error(e.message);
+      } finally {
+        exporting.value = false;
+      }
+    };
+    return { ...state, reload, page, pageSize, jump, resize, query, submittedRid, pending, ready,
+      detail, exactMatch, openDetail, copyId, copyRid: () => copyId(detail.value),
+      copyUpstream: () => copyId(detail.value, true), exporting, exportDisabled, exportCsv };
+  };
+
   const originalRow = P.normUsage, originalColumns = P.usageColumns;
   P.normUsage = (row, names) => {
     const s = row.pricing_snapshot || {};
@@ -50,19 +210,21 @@
       resolution:s.resolution, group:s.group_name || (s.group_id != null ? "#"+s.group_id : null)};
   };
   const badge = (text,tone) => h("span",{class:["usage-badge",tone]},text);
-  function copyId(value,title) {
+  function idButton(value, title, onClick, ready) {
     if (!value) return "—";
     const id=String(value);
     return h("button",{type:"button",class:"log-id",title:id,"aria-label":"复制"+title+" "+id,
-      onClick:()=>P.copy(id,"已复制"+title)},[
+      onClick, disabled:ready.value === false},[
       h("span",id.length>15?id.slice(0,7)+"…"+id.slice(-4):id),P.ic("copy",14),
     ]);
   }
   function endpoint(label,path) {
     return h("span",{class:"log-path"},[h("span",label),h("span",{title:path||"",class:"usage-ellipsis"},path||"—")]);
   }
-  P.usageColumns = (open,user) => {
+  P.usageColumns = (open,user,ready,copyId) => {
     const c=Object.fromEntries(originalColumns(open,user).map(col=>[col.key,col]));
+    const showDetail = c.detail.render;
+    c.detail.render = row => ready?.value === false ? "—" : showDetail(row);
     const policy={balance:"余额",subscription:"套餐",free:"免费",quota:"额度"};
     const tokens=c.i.render;
     Object.assign(c.i,{title:"Token",width:162,render:r=>r.resolution?P.stack(r.units+" 张",r.resolution):tokens(r)});
@@ -86,8 +248,8 @@
       c.end,c.t,
       {title:"端点",key:"endpoint",width:202,render:r=>h("span",{class:"log-paths"},[
         endpoint("入站",r.endpoint),endpoint("上游",r.upstreamEndpoint)])},
-      {title:"请求 ID",key:"request_id",width:164,render:r=>copyId(r.rid,"请求 ID")},
-      ...(user?[{title:"上游 ID",key:"upstream_request_id",width:164,render:r=>copyId(r.upstreamRid,"上游 ID")}]:[]),
+      {title:"请求 ID",key:"request_id",width:164,render:r=>idButton(r.rid,"请求 ID",()=>copyId(r),ready)},
+      ...(user?[{title:"上游 ID",key:"upstream_request_id",width:164,render:r=>idButton(r.upstreamRid,"上游 ID",()=>copyId(r,true),ready)}]:[]),
       c.ip,{title:"User-Agent",key:"user_agent",width:235,render:r=>h("span",{class:"log-agent",title:r.agent||""},r.agent||"—")},
       {title:"推理强度",key:"effort",width:94,render:r=>r.effort||"—"},c.mode,c.detail,
     ];
@@ -212,9 +374,9 @@
   };
 
   const UsageTable = {
-    components:{ Ic, LogField:({col,row})=>col.render(row) },
-    props:{ rows:Array, cols:Array, width:Number, rowClass:Function, site:Boolean }, emits:["detail","reset"],
-    setup:() => ({narrow:P.narrow,absTime,usageAmount,nf}),
+    components:{ LogField:({col,row})=>col.render(row) },
+    props:{ rows:Array, cols:Array, width:Number, rowClass:Function }, emits:["reset"],
+    setup:() => ({narrow:P.narrow}),
     template:`
 <n-empty v-if="!rows.length" description="没有匹配的调用记录">
   <template #extra><n-button @click="$emit('reset')">清空筛选</n-button></template>

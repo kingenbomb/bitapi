@@ -362,6 +362,325 @@ impl TestSite {
 fn close(v: &Value, n: f64) {
     assert!((v.as_f64().unwrap() - n).abs() < 1e-10, "{v} versus {n}")
 }
+
+#[tokio::test]
+async fn usage_and_keys_preserve_adjacent_large_ids_without_exposing_private_ids() {
+    const FIRST: i64 = 1 << 53;
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            db::write(c, |tx| {
+                for id in [FIRST - 1, FIRST, FIRST + 1] {
+                    tx.execute(
+                        "INSERT INTO api_keys(id,user_id,key,name,created_at) VALUES(?,1,?,'fixture',?)",
+                        rusqlite::params![id, format!("fixture-{id}"), bit_api::now()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO usage_logs(id,user_id,api_key_id,model,created_at,upstream_account_id,pricing_snapshot)
+                         VALUES(?,1,?,'fixture',?,?,?)",
+                        rusqlite::params![id, id, bit_api::now(), id, json!({
+                            "request_id": format!("history-{id}"),
+                            "upstream_request_id": format!("internal-{id}"),
+                        }).to_string()],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    let keys = s.get("keys").await;
+    for (index, id) in [FIRST + 1, FIRST, FIRST - 1].into_iter().enumerate() {
+        let key = &keys["keys"][index];
+        let exact = (id >= FIRST).then(|| id.to_string());
+        assert_eq!(key["id"], id);
+        assert_eq!(key["id_str"].as_str(), exact.as_deref());
+        for (endpoint, field) in [("usage", "recent"), ("admin/usage", "logs")] {
+            let page = s.get(&format!("{endpoint}?api_key_id={id}")).await;
+            assert_eq!(page["total"], 1);
+            let row = &page[field][0];
+            assert_eq!(row["id"], id);
+            assert_eq!(row["api_key_id"], id);
+            assert_eq!(row["id_str"].as_str(), exact.as_deref());
+            assert_eq!(row["api_key_id_str"].as_str(), exact.as_deref());
+            let rid = format!("history-{id}");
+            assert_eq!(row["pricing_snapshot"]["request_id"], rid);
+            let csv = s
+                .client
+                .get(format!(
+                    "{}/api/{endpoint}/export.csv?request_id={rid}",
+                    s.root
+                ))
+                .bearer_auth(&s.admin)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(csv.lines().count(), 2);
+            assert!(csv.contains(&rid));
+            assert_eq!(csv.contains(&format!("internal-{id}")), field == "logs");
+            if field == "recent" {
+                assert!(row.get("upstream_account_id").is_none());
+                assert!(row.get("upstream_account_id_str").is_none());
+            } else {
+                assert_eq!(row["upstream_account_id_str"].as_str(), exact.as_deref());
+            }
+        }
+    }
+    let chosen = FIRST + 1;
+    let output = s
+        .client
+        .post(format!("{}/api/playground/chat", s.root))
+        .bearer_auth(&s.admin)
+        .json(
+            &json!({"model":"local","api_key_id":chosen.to_string(),"max_tokens":30,
+            "messages":[{"role":"user","content":"fixture"}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(output.ends_with("data: [DONE]\n\n"));
+    let keys = s.get("keys").await;
+    assert_eq!(keys["keys"][0]["id"], chosen);
+    close(&keys["keys"][0]["used_quota"], 0.3);
+    close(&keys["keys"][1]["used_quota"], 0.0);
+    assert_eq!(
+        s.get(&format!("usage?api_key_id={chosen}")).await["total"],
+        2
+    );
+    assert_eq!(
+        s.get(&format!("usage?api_key_id={FIRST}")).await["total"],
+        1
+    );
+    let created = s.post("keys", json!({"name":"batch","count":2})).await;
+    assert_eq!(created["id"], FIRST + 2);
+    assert_eq!(created["id_str"], (FIRST + 2).to_string());
+    assert_eq!(created["key"], created["keys"][0]["key"]);
+    for (index, id) in [FIRST + 2, FIRST + 3].into_iter().enumerate() {
+        assert_eq!(created["keys"][index]["id"], id);
+        assert_eq!(created["keys"][index]["id_str"], id.to_string());
+    }
+}
+
+const LARGE_USER: i64 = (1 << 53) + 1;
+
+async fn adjacent_users() -> TestSite {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            db::write(c, |tx| {
+                for id in [LARGE_USER - 1, LARGE_USER] {
+                    tx.execute(
+                        "INSERT INTO users(id,email,password_hash,aff_code,group_id,created_at)
+                         VALUES(?,?,'-',?,1,?)",
+                        rusqlite::params![id, format!("{id}@example.org"), id.to_string(), bit_api::now()],
+                    )?;
+                    let key = format!("usage-{id}");
+                    tx.execute(
+                        "INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,balance_after,created_at,meta)
+                         VALUES(?,?,0,'usage',?,0,?,?)",
+                        rusqlite::params![id, id, key, bit_api::now(), json!({"source_user_id":LARGE_USER,"change_id":id,"grant_id":id}).to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO usage_logs(user_id,model,created_at,upstream_account_id,pricing_snapshot)
+                         VALUES(?,'fixture',?,?,?)",
+                        rusqlite::params![id, bit_api::now(), id, json!({"ledger_key":key,"group_id":id}).to_string()],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    s
+}
+
+#[tokio::test]
+async fn admin_usage_links_preserve_the_user_and_ledger_entry() {
+    let s = adjacent_users().await;
+    const ID: i64 = LARGE_USER;
+    let logs = s.get(&format!("admin/usage?account_id={ID}")).await;
+    assert_eq!(logs["total"], 1);
+    let log = &logs["logs"][0];
+    assert_eq!(log["user_id_str"], ID.to_string());
+    assert_eq!(log["ledger_id_str"], ID.to_string());
+    assert_eq!(log["pricing_snapshot"]["group_id_str"], ID.to_string());
+    let by_group = s.get(&format!("admin/usage?group_id={ID}")).await;
+    assert_eq!(by_group["total"], 1);
+    assert_eq!(by_group["logs"][0]["user_id"], ID);
+    let users = s
+        .get(&format!(
+            "admin/users?user_id={ID}&include_context=true&include_activity=true"
+        ))
+        .await;
+    assert_eq!(users["total"], 1);
+    assert_eq!(users["users"][0]["id_str"], ID.to_string());
+    let ledger = s
+        .get(&format!("admin/ledger/records?user_id={ID}&entry_id={ID}"))
+        .await;
+    assert_eq!(ledger["total"], 1);
+    assert_eq!(ledger["entries"][0]["id_str"], ID.to_string());
+    assert_eq!(ledger["entries"][0]["user_id_str"], ID.to_string());
+    let wallet_log = s.get(&format!("ops/funds/{ID}?view=ledger")).await;
+    for field in ["change_id_str", "grant_id_str"] {
+        assert_eq!(ledger["entries"][0]["reference"][field], ID.to_string());
+        assert_eq!(wallet_log["items"][0][field], ID.to_string());
+    }
+    assert_eq!(
+        ledger["entries"][0]["reference"]["source_user_id_str"],
+        ID.to_string()
+    );
+    let referrals = s
+        .get(&format!("admin/checkout/referrals/users?owner={ID}"))
+        .await;
+    assert_eq!(referrals["items"][0]["id_str"], ID.to_string());
+    let queue = s.get("ops/funds").await;
+    assert_eq!(queue["items"][0]["id_str"], ID.to_string());
+    let wallet = s.get(&format!("ops/funds/{ID}")).await;
+    s.post(
+        "ops/funds/changes",
+        json!({"target_id":ID.to_string(),"version":wallet["version"],
+        "action":"adjust","amount":1,"reason":"fixture"}),
+    )
+    .await;
+    let target = s.get(&format!("ops/funds/{ID}?view=changes")).await;
+    let neighbor = s.get(&format!("ops/funds/{}?view=changes", ID - 1)).await;
+    assert_eq!(target["total"], 1);
+    assert_eq!(target["items"][0]["state"], "pending");
+    assert_eq!(neighbor["total"], 0);
+}
+
+#[tokio::test]
+async fn adjacent_history_links_resolve_the_requested_change_and_reversal() {
+    let s = adjacent_users().await;
+    let id = LARGE_USER;
+    s.app.db.run(move |c| {
+        db::write(c, |tx| {
+            for n in [id - 1, id] {
+                tx.execute("INSERT INTO wallet_changes(id,user_id,actor,action,amount,reason,version,created_at)
+                    VALUES(?,?,1,'adjust',1,'fixture','fixture',?)", rusqlite::params![n,id,bit_api::now()])?;
+                tx.execute("INSERT INTO referral_tasks(invitee,owner,revision,spec,trigger,created_at)
+                    VALUES(?,?,1,'{}','registration',?)", rusqlite::params![n,1,bit_api::now()])?;
+            }
+            tx.execute("INSERT INTO order_rebates(id,order_id,owner,revision,amount,rate,created_at,ledger_id,reversal_ledger)
+                VALUES(?,1,?,1,0,0,?,?,?)", rusqlite::params![id,id,bit_api::now(),id-1,id])?;
+            Ok(())
+        })
+    }).await.unwrap();
+    for n in [id - 1, id] {
+        let changes = s
+            .get(&format!("ops/funds/{id}?view=changes&query={n}"))
+            .await;
+        assert_eq!(changes["total"], 1);
+        assert_eq!(changes["items"][0]["id_str"], n.to_string());
+    }
+    let tasks = s.get("admin/checkout/referrals?view=tasks&owner=1").await;
+    assert_eq!(tasks["items"][0]["id_str"], id.to_string());
+    assert_eq!(tasks["items"][1]["id_str"], (id - 1).to_string());
+    let rebates = s
+        .get(&format!("admin/checkout/referrals?view=rebates&owner={id}"))
+        .await;
+    let rebate = &rebates["items"][0];
+    assert_eq!(rebate["ledger_id_str"], (id - 1).to_string());
+    assert_eq!(rebate["reversal_ledger_str"], id.to_string());
+}
+
+#[tokio::test]
+async fn admin_memberships_preserve_adjacent_ids_and_reject_stale_edits() {
+    let s = adjacent_users().await;
+    let a = LARGE_USER - 1;
+    let b = LARGE_USER;
+    for input in ["09007199254740993", "9223372036854775808", "1.0"] {
+        let bad = s
+            .client
+            .patch(format!("{}/api/admin/users/{b}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"group_id":input,"status":"disabled"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+    let user = s.get(&format!("admin/users?user_id={b}")).await;
+    assert_eq!(user["users"][0]["status"], "active");
+    assert_eq!(user["users"][0]["group_id"], 1);
+    let group = s
+        .post(
+            "admin/groups",
+            json!({"name":"membership-test","key_access":"exclusive",
+        "key_user_ids":[1,b.to_string()],"expected_key_user_ids":[]}),
+        )
+        .await;
+    let id = group["id"].as_i64().unwrap();
+    let groups = s.get("admin/groups").await;
+    let row = groups["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == id)
+        .unwrap();
+    assert_eq!(row["key_user_ids"], json!([1, b]));
+    assert_eq!(row["key_user_ids_str"], json!(["1", b.to_string()]));
+    let patch = |expected: Value, members: Value| {
+        s.client
+            .patch(format!("{}/api/admin/groups/{id}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"expected_key_user_ids":expected,"key_user_ids":members}))
+    };
+    let previous = json!([1, b.to_string()]);
+    for invalid in [
+        json!([b, b.to_string()]),
+        json!(["09007199254740993"]),
+        json!(["9223372036854775808"]),
+        json!(["1"]),
+        json!([b + 1]),
+    ] {
+        assert_eq!(
+            patch(previous.clone(), invalid)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    value(
+        patch(previous.clone(), json!([a.to_string(), b]))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        patch(previous, json!([])).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let bindings = s.get(&format!("admin/groups/{id}/bindings")).await;
+    assert_eq!(bindings["users"][0]["id_str"], a.to_string());
+    assert_eq!(bindings["users"][1]["id_str"], b.to_string());
+    value(
+        patch(json!([a, b.to_string()]), json!([a.to_string()]))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let bindings = s.get(&format!("admin/groups/{id}/bindings")).await;
+    assert_eq!(bindings["users"].as_array().unwrap().len(), 1);
+    assert_eq!(bindings["users"][0]["id"], a);
+}
+
 #[tokio::test]
 async fn webhook_only_notifies_settled_calls_and_coalesces_repeats() {
     if std::env::var("BITAPI_ALERT_FIXTURE").as_deref() != Ok("child") {

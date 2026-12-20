@@ -51,6 +51,16 @@ fn bind_accounts(c: &Connection, id: i64, b: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn same_members(expected: &Value, stored: &Value) -> bool {
+    let (Some(expected), Some(stored)) = (expected.as_array(), stored.as_array()) else {
+        return false;
+    };
+    expected.len() == stored.len()
+        && expected.iter().zip(stored).all(|(id, previous)| {
+            portal::record_id(id).is_some_and(|n| previous.as_i64() == Some(n))
+        })
+}
+
 pub(crate) fn groups(
     c: &Connection,
     cx: &Call,
@@ -63,6 +73,7 @@ pub(crate) fn groups(
         let rules = channels::policies(c)?;
         for g in &mut groups {
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
+            portal::preserve_large_ids(g, &["id", "key_user_ids"]);
             g["excluded_models"] = json!(catalog::admin::exceptions(&rules, g));
         }
         return Ok(json!({"groups":groups}));
@@ -70,11 +81,14 @@ pub(crate) fn groups(
     if let ("GET", [id, "bindings"]) = (cx.method.as_str(), path) {
         let gid = id.parse().map_err(|_| Error::missing())?;
         let g = one(c, "SELECT key_user_ids FROM groups WHERE id=?", [gid])?;
-        let users = rows(
+        let mut users = rows(
             c,
             "SELECT id,email,display_name FROM users WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
             [text(&g["key_user_ids"])],
         )?;
+        for user in &mut users {
+            portal::preserve_large_ids(user, &["id"]);
+        }
         return Ok(json!({"users":users,"accounts":group_accounts(c,gid)?}));
     }
     write(c, |tx| {
@@ -136,19 +150,18 @@ pub(crate) fn groups(
             "listed",
             "notes",
         ];
-        let previous_users = decode(&g["key_user_ids"], json!([]));
         if let Some(expected) = cx.body.get("expected_supported_models")
             && expected != &decode(&g["supported_models"], json!([]))
         {
             return Err(Error::conflict("分组的模型授权已变化，请刷新后再试"));
         }
         if let Some(expected) = cx.body.get("expected_key_user_ids")
-            && expected != &previous_users
+            && !same_members(expected, &decode(&g["key_user_ids"], json!([])))
         {
             return Err(Error::conflict("专属用户已变化，请刷新后再试"));
         }
         for k in fields {
-            if !cx.body[k].is_null() {
+            if k != "key_user_ids" && !cx.body[k].is_null() {
                 g[k] = cx.body[k].clone();
             }
         }
@@ -198,15 +211,20 @@ pub(crate) fn groups(
                 let members = ids
                     .as_array()
                     .ok_or_else(|| Error::bad("专属用户格式错误"))?;
-                if members.iter().any(|v| !v.is_i64())
-                    || scalar(
-                        tx,
-                        "SELECT count(*) FROM users WHERE id IN (SELECT value FROM json_each(?))",
-                        [ids.to_string()],
-                    )? != members.len() as i64
+                let ids = members
+                    .iter()
+                    .map(|id| portal::record_id(id).ok_or_else(|| Error::bad("专属用户格式错误")))
+                    .collect::<Result<Vec<_>>>()?;
+                let encoded = serde_json::to_string(&ids).map_err(|_| Error::internal())?;
+                if scalar(
+                    tx,
+                    "SELECT count(*) FROM users WHERE id IN (SELECT value FROM json_each(?))",
+                    [&encoded],
+                )? != members.len() as i64
                 {
                     return Err(Error::bad("专属用户重复或不存在"));
                 }
+                g["key_user_ids"] = Value::String(encoded);
             }
         } else {
             g["key_user_ids"] = json!([]);
@@ -350,14 +368,20 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         }
     }
     for u in &mut users {
+        portal::preserve_large_ids(u, &["id", "inviter_id", "group_id", "plan_group_id"]);
         u["totp_enabled"] = json!(yes(&u["totp_enabled"]));
         if activity {
             u["activity"] = details[u["id"].to_string()].take();
+            portal::preserve_large_ids(&mut u["activity"], &["effective_group_id"]);
         }
     }
     let mut result = json!({"users":users,"total":total,"limit":limit,"offset":offset});
     if matches!(cx.query("include_context"), "1" | "true") {
         result["context"] = json!({"groups":rows(&tx,"SELECT id,name FROM groups WHERE key_access<>'exclusive' ORDER BY id",[])?,"actor_id":actor,"active_admins":scalar(&tx,"SELECT count(*) FROM users WHERE role='admin' AND status='active'",[])?});
+        portal::preserve_large_ids(&mut result["context"], &["actor_id"]);
+        for group in result["context"]["groups"].as_array_mut().unwrap() {
+            portal::preserve_large_ids(group, &["id"]);
+        }
         if activity {
             result["overview"]=one(&tx,"SELECT count(*) total,count(CASE WHEN created_at>=?1 THEN 1 END) created,
             count(CASE WHEN email_verified_at>0 THEN 1 END) verified,count(CASE WHEN status='active' THEN 1 END) enabled,
@@ -412,9 +436,10 @@ pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Res
                 {
                     return Err(Error::bad("不能停用或降级最后一名管理员"));
                 }
-                let gid = b["group_id"]
-                    .as_i64()
-                    .unwrap_or_else(|| int(&u["group_id"]));
+                let gid = match b.get("group_id") {
+                    Some(id) => portal::record_id(id).ok_or_else(|| Error::bad("分组编号无效"))?,
+                    None => int(&u["group_id"]),
+                };
                 if scalar(
                     tx,
                     "SELECT count(*) FROM groups WHERE id=? AND key_access<>'exclusive'",

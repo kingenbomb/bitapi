@@ -145,7 +145,7 @@
   // 只用于只读查询。停下输入后搜索，回车或清空立即执行，切换列表时取消等待中的查询。
   const LookupInput = {
     components:{ Ic },
-    props:["value"], emits:["update:value","search"],
+    props:["value","submittedValue"], emits:["update:value","search"],
     setup(props,{emit}) {
       let timer;
       const stop = () => clearTimeout(timer);
@@ -153,14 +153,20 @@
       const change = value => {
         stop();
         emit("update:value",value);
-        if (!value) search("");
-        else timer = setTimeout(() => { if (props.value === value) search(value); }, 450);
+        if (!value) {
+          if (props.submittedValue !== "") search("");
+          return;
+        }
+        timer = setTimeout(() => {
+          // 等待期间可能已手动提交。只跳过延时回调，回车仍可主动重查。
+          if (props.value === value && props.submittedValue !== value.trim()) search(value);
+        }, 450);
       };
       onUnmounted(stop);
       return {change, search};
     },
     template:`<n-input clearable :value="value" @update:value="change" @keyup.enter.stop
-      @keydown.enter="e=>{if(!e.isComposing){e.preventDefault();search(value)}}">
+      @keydown.enter="e=>{if(!e.isComposing){e.preventDefault();if(!e.repeat)search(value)}}">
       <template #prefix><Ic name="search" :size="16"/></template>
     </n-input>`,
   };

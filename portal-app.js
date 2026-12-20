@@ -97,6 +97,7 @@
   const destinations = new Map(NAV.filter(n => n.fields).map(n => [n.key, n.fields]));
   destinations.set("ops", ["tab", "model", "channel", "user_id", "request_id"]);
   destinations.set("admin", ["tab", "section", "user_id", "uid"]);
+  const logDestination = ["tab", "user_id", "request_id", "api_key_id", "model", "channel", "end_reason", "hours", "latency"];
 
   function adminSection(query) {
     const key = query.get("tab");
@@ -125,15 +126,18 @@
   }
   function authDestination(next, query) {
     const route = query ? { path: next, query } : parseHash(next);
-    const fields = destinations.get(route.path);
+    const logs = route.path === "admin" && route.query.get("tab") === "logs";
+    const fields = logs ? logDestination : destinations.get(route.path);
     if (!fields) return "dashboard";
     const params = new URLSearchParams();
     for (const name of fields) {
       const value = route.query.get(name);
-      if (route.path === "admin" && (name === "user_id" || name === "uid")) {
+      if (logs && name === "user_id") {
+        if (!P.isRecordId(value)) continue;
+      } else if (route.path === "admin" && (name === "user_id" || name === "uid")) {
         const tab = route.query.get("tab");
-        if (!userDestinations.some(([page,, field]) => page === tab && field === name) ||
-            !P.userLookup("#" + value)) continue;
+        if (!userDestinations.some(([page,, field, options]) =>
+          page === tab && field === name && P.userLookup("#" + value, options))) continue;
       }
       if (value) params.set(name, value);
     }
@@ -1020,8 +1024,8 @@ ${Ext.callbackView || ''}
 
   /* 只有菜单授权过的页面进入搜索。#编号 快捷入口只构造站内链接，不预取账户资料。 */
   const userDestinations = [
-    ["users", "用户资料", "user_id"], ["logs", "调用记录", "user_id"],
-    ["trade", "订单", "uid"], ["ledger", "余额流水", "user_id"], ["codes", "兑换记录", "user_id"],
+    ["users", "用户资料", "user_id", { allowLarge:true }], ["logs", "调用记录", "user_id", { allowLarge:true }],
+    ["trade", "订单", "uid"], ["ledger", "余额流水", "user_id", { allowLarge:true }], ["codes", "兑换记录", "user_id"],
   ];
   const QuickFinder = {
     components: { Ic: P.Ic },
@@ -1031,8 +1035,8 @@ ${Ext.callbackView || ''}
       const query = ref(""), current = ref(0), results = ref(null), input = ref(null);
       const items = computed(() => {
         const term = (query.value || "").trim().toLowerCase();
-        const uid = props.canManage && P.userLookup(term);
-        if (uid) return userDestinations.map(([tab,label,field]) => ({
+        const uid = props.canManage && P.userLookup(term, { allowLarge:true });
+        if (uid) return userDestinations.filter(([, , , options]) => P.userLookup(term, options)).map(([tab,label,field]) => ({
           key: P.adminPath(tab, { [field]: uid }),
           label, icon: P.ADMIN_NAV.find(n => n.key === tab).icon, group: "管理后台 · 用户 #" + uid,
         }));
@@ -1116,6 +1120,8 @@ ${Ext.callbackView || ''}
         else collapsed.value = shut;
       };
       const authed = ref(!!token());
+      const sessionVersion = ref(0);
+      let ownsIdentity = P.captureSession();
 
       /* 守卫写成纯函数:hash 变化与首屏都走它,不留两条判定路径。
          重定向时同步把 route 设成目标,避免首帧先画错页再跳。
@@ -1129,6 +1135,7 @@ ${Ext.callbackView || ''}
         return !feature || flags[feature] !== false;
       };
       const guard = () => {
+        syncIdentity();
         const r = parseHash(location.hash);
         if(r.path==="billing"){
           history.replaceState(null, "", "#/subscriptions?tab=billing");
@@ -1207,13 +1214,15 @@ ${Ext.callbackView || ''}
       const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(opsTab.value==="desk"?{manage:canManage.value}:{}) }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
-      const pageKey = computed(() => {
+      const routeKey = computed(() => {
         const query = route.value.query;
         if (isOps.value) return query.toString() + "|" + permissions.value.join(",");
         if (isAdmin.value) return adminViewKey(query);
-        return ["subscriptions","usage","keys","playground","media","support","wallet","orgs","profile"].includes(path.value)
+        return ["usage","subscriptions","keys","playground","media","support","wallet","orgs","profile"].includes(path.value)
           ? query.toString() : path.value;
       });
+      // 同一会话内沿用各路由的草稿复用规则。换号后销毁所有旧页面，包括已展开密钥的页面。
+      const pageKey = computed(() => sessionVersion.value + "|" + routeKey.value);
       const meta = computed(() => {
         if (isOps.value) return {title: opsPage.value?.label || "团队协作",
           sub: opsPage.value?.description,
@@ -1232,21 +1241,30 @@ ${Ext.callbackView || ''}
 
       /* 顶栏那几个 tag 要 /me + /billing,登录后拉一次;401 由 api() 兜。 */
       let identityLoad = 0, announcementLoad = 0, siteLoad = 0;
+      let loadingIdentity = false, refreshQueued = false;
       const checkingIdentity = ref(true);
       const loadMe = () => {
         const current = ++identityLoad;
+        refreshQueued = false;
         if (!token()) { me.value = null; bill.value = null; checkingIdentity.value = false; return; }
         if (!me.value) checkingIdentity.value = true;
-        api("GET", "/me").then((r) => {
-          if (token() && current === identityLoad) {
+        loadingIdentity = true;
+        const options = { timeout: 20000, timeoutMessage: "账户资料加载超时" };
+        const identity = api("GET", "/me", undefined, options).then((r) => {
+          if (token() && current === identityLoad && ownsIdentity()) {
             me.value = r;
             if (path.value === "share" && !r.share_enabled) guard();
           }
         }).catch(() => { if (current === identityLoad) me.value = null; })
           .finally(() => { if (current === identityLoad) checkingIdentity.value = false; });
-        api("GET", "/billing").then(r => {
-          if (token() && current === identityLoad) bill.value = r;
+        const billing = api("GET", "/billing", undefined, options).then(r => {
+          if (token() && current === identityLoad && ownsIdentity()) bill.value = r;
         }).catch(() => {});
+        Promise.all([identity, billing]).finally(() => {
+          if (current !== identityLoad) return;
+          loadingIdentity = false;
+          if (refreshQueued && checkSession() && token()) loadMe();
+        });
       };
       /* 公告与 me 分开拉:铃铛面板每次打开都重取一次,而 /me 不必跟着重取。
          unread 由后端算(它才知道 read_at),前端不再自己判。 */
@@ -1254,7 +1272,7 @@ ${Ext.callbackView || ''}
         const current = ++announcementLoad;
         if (!token()) { anns.value = []; annUnread.value = 0; return; }
         api("GET", "/announcements").then((r) => {
-          if (!token() || current !== announcementLoad || window.BitSite.features.announcements === false) return;
+          if (!token() || current !== announcementLoad || !ownsIdentity() || window.BitSite.features.announcements === false) return;
           anns.value = r.announcements || [];
           annUnread.value = r.unread || 0;
           /* popup 模式的未读公告登录后弹一次。本会话内弹过的记在 shown 里,
@@ -1285,10 +1303,16 @@ ${Ext.callbackView || ''}
       };
       /* 资料页改了昵称或头像要立刻反映到顶栏。用事件而不是让资料页直接改
          App 的 me:资料页是路由组件,拿不到外壳的 ref,走事件两边解耦。 */
-      window.addEventListener("bitapi:me-changed", loadMe);
-      window.addEventListener("focus", loadMe);
+      const refreshIdentity = () => { if (checkSession()) loadMe(); };
+      const focusIdentity = () => {
+        if (!checkSession() || !authed.value || isAuth.value) return;
+        if (loadingIdentity) refreshQueued = true;
+        else if (!checkingIdentity.value) loadMe();
+      };
+      window.addEventListener("bitapi:me-changed", refreshIdentity);
+      window.addEventListener("focus", focusIdentity);
       /* 签到会同时改顶栏余额和网关可用余额,概览页发事件让外壳立刻重取。 */
-      window.addEventListener("bitapi:balance-changed", loadMe);
+      window.addEventListener("bitapi:balance-changed", refreshIdentity);
       /* 管理台增删公告后顶栏铃铛要跟着变,同一套事件机制。 */
       window.addEventListener("bitapi:announcements-changed", loadAnn);
       const loadingSite = ref(true);
@@ -1313,7 +1337,6 @@ ${Ext.callbackView || ''}
       };
       window.addEventListener("bitapi:site-changed", refreshSite);
       window.addEventListener("focus", refreshSite);
-      refreshSite();
 
       watchEffect(() => {
         localStorage.setItem("bitapi_sider", collapsed.value ? "1" : "0");
@@ -1398,18 +1421,24 @@ ${Ext.callbackView || ''}
       };
       window.addEventListener("keydown", onShortcut);
       onUnmounted(() => {
+        identityLoad++;
+        announcementLoad++;
         window.removeEventListener("keydown", onShortcut);
         window.removeEventListener("hashchange", guard);
-        window.removeEventListener("bitapi:me-changed", loadMe);
-        window.removeEventListener("focus", loadMe);
-        window.removeEventListener("bitapi:balance-changed", loadMe);
+        window.removeEventListener("bitapi:me-changed", refreshIdentity);
+        window.removeEventListener("focus", focusIdentity);
+        window.removeEventListener("bitapi:balance-changed", refreshIdentity);
         window.removeEventListener("bitapi:announcements-changed", loadAnn);
         window.removeEventListener("bitapi:site-changed", refreshSite);
         window.removeEventListener("focus", refreshSite);
       });
 
       const resetSession = () => {
+        P.resetSessionUI();
         identityLoad++;
+        loadingIdentity = false;
+        refreshQueued = false;
+        checkingIdentity.value = !!token();
         announcementLoad++;
         me.value = null;
         bill.value = null;
@@ -1420,6 +1449,25 @@ ${Ext.callbackView || ''}
         shown.clear();
         finder.value = false;
       };
+      // 外壳先于站点资料和懒加载页面监听换号，子页面操作前也核对这一份身份。
+      function syncIdentity() {
+        if (ownsIdentity()) return true;
+        ownsIdentity = P.captureSession();
+        resetSession();
+        sessionVersion.value++;
+        return false;
+      }
+      function checkSession() {
+        const same = syncIdentity();
+        if (!same && authed.value !== !!token()) guard();
+        return same;
+      }
+      Vue.provide("portalSession", { version: sessionVersion, check: checkSession });
+      const events = [[window, "pageshow"], [document, "visibilitychange"], [window.cookieStore, "change"]];
+      for (const [target, event] of events) target?.addEventListener(event, checkSession);
+      onUnmounted(() => {
+        for (const [target, event] of events) target?.removeEventListener(event, checkSession);
+      });
       const logout = () => {
         clearToken();
         resetSession();
@@ -1481,15 +1529,16 @@ ${Ext.callbackView || ''}
         location.hash = "#/" + key;
       };
 
+      refreshSite();
       guard();
       // 登录跳转也会改变 path，只走一次刷新。切回资金相关页面时仍重取最新读数。
-      watch([path, authed, isAuth], ([view, loggedIn, authPage], [, wasLoggedIn, wasAuthPage]) => {
+      watch([path, authed, isAuth, sessionVersion], ([view, loggedIn, authPage, version], [, wasLoggedIn, wasAuthPage, prior]) => {
         if (!loggedIn) {
           if (wasLoggedIn) resetSession();
           return;
         }
-        if (authPage) return;
-        const entering = !wasLoggedIn || wasAuthPage;
+        if (authPage || !token()) return;
+        const entering = !wasLoggedIn || wasAuthPage || version !== prior;
         if (entering || ["dashboard", "wallet", "admin", "ops"].includes(view)) loadMe();
         if (entering) loadAnn();
       }, { immediate: true });

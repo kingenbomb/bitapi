@@ -360,6 +360,19 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
                 map.remove("upstream_request_id");
             }
         }
+        if !exporting {
+            portal::preserve_large_ids(&mut snap, &["group_id"]);
+            portal::preserve_large_ids(
+                row,
+                &[
+                    "id",
+                    "user_id",
+                    "api_key_id",
+                    "ledger_id",
+                    "upstream_account_id",
+                ],
+            );
+        }
         row["pricing_snapshot"] = snap;
     }
     if exporting {
@@ -817,6 +830,10 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
                     })
                     .unwrap_or_default(),
                 "key" => csv_field(&log["key_name"]),
+                // 独立列为空的历史记录仍按快照中的请求号查询和导出。
+                "request_id" if text(&log["request_id"]).is_empty() => {
+                    csv_field(&snap["request_id"])
+                }
                 "first_token_ms" => csv_field(&snap["frt_ms"]),
                 "price_source" => csv_field(&snap["source"]),
                 key => csv_field(log.get(key).unwrap_or(&snap[key])),

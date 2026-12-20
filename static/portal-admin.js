@@ -5,7 +5,7 @@
   const { h, ref, reactive, computed, watch } = Vue;
   const P = window.BitPortal;
   const Ext = window.BitPortalExtension || {};
-  const { api, qs, download, msg, dlg, copy, nf, kf, usd, fmt, MONO, absTime,
+  const { api, qs, msg, dlg, copy, nf, kf, usd, fmt, MONO, absTime,
     relTime, st, POLICY, MODE, tag, money, reasonOf, modelChip, StatCard, Pills,
     C, CT, stack, box, ic, tipRow, wrapTip,
     tpsOf, normUsage, usageColumns, END_TEXT, prov, BASE,
@@ -171,6 +171,14 @@
     components: { Load, AdminIntro, Ic: P.Ic, MailCenter:window.BitGovernance.Mail },
     props: ["requestedSection"],
     setup(props) {
+      // 保存需要先预读，部分设置还要验证。每一步都必须属于打开草稿的页面。
+      const { signal, currentSession } = P.usePageSession();
+      const request = async (method, path, body) => {
+        if (!currentSession()) throw signal.reason;
+        const result = await api(method, path, body, { signal });
+        if (!currentSession()) throw signal.reason;
+        return result;
+      };
       const sections = P.SETTINGS_NAV.filter(n => n.tab === "settings");
       const section = computed(() => sections.find(n => n.key === props.requestedSection)?.key || "overview");
       const search = ref("");
@@ -275,7 +283,7 @@
       const loadExtra = async key => {
         pending[key] = true;
         try {
-          const result = await api("GET", "/admin/" + key);
+          const result = await request("GET", "/admin/" + key);
           extra[key].value = key === "backup" ? result : result[key];
           errors[key] = "";
         } catch (e) { errors[key] = e.message; }
@@ -283,8 +291,8 @@
       };
       // 静态资源可以比运行中的服务先更新，沿用该服务已发布的开关列表。
       const getSettings = async () => {
-        const c = await api("GET","/admin/settings");
-        if (!c.site) c.site = (await api("GET","/admin/site")).current;
+        const c = await request("GET","/admin/settings");
+        if (!c.site) c.site = (await request("GET","/admin/site")).current;
         return c;
       };
       const s = useFetch(() => getSettings().then(c => sync(c)));
@@ -306,7 +314,7 @@
       const channels = computed(() => chans.value || []);
       const refreshChannels = async () => {
         await loadExtra("channels");
-        try { sync(await getSettings()); } catch(e) { msg.error("读取最新开关失败，" + e.message); }
+        try { sync(await getSettings()); } catch(e) { if (currentSession()) msg.error("读取最新开关失败，" + e.message); }
       };
       const setChannel = (name,on) => switchChannel(channels.value.find(c => c.name === name),on,busyCh,refreshChannels);
       const isDb = k => !!cfg.value.from_db?.[k];
@@ -325,9 +333,9 @@
         const body = Object.fromEntries(edits.value[a].map(k => [k,drafts[a][k]]));
         testing.value = kind;
         try {
-          const r = await api("POST","/admin/settings/test/"+kind,body);
+          const r = await request("POST","/admin/settings/test/"+kind,body);
           msg.success(kind==="sms" ? r.provider+" 模拟请求已生成，未发送短信" : "人机验证通过，域名和密钥匹配");
-        } catch(e) { msg.error(e.message); }
+        } catch(e) { if (currentSession()) msg.error(e.message); }
         finally { testing.value = ""; }
       };
       const periodText = seconds => seconds===0 ? "关闭" : seconds%86400===0 ? (seconds/86400)+" 天" :
@@ -392,7 +400,7 @@
           positiveText: "重新载入", negativeText: "取消", onPositiveClick: async () => {
             busy.value = true;
             try { sync(await getSettings(), Object.keys(drafts[a]).map(k => dbKey(a,k))); errors[a] = ""; }
-            catch(e) { msg.error(e.message); }
+            catch(e) { if (currentSession()) msg.error(e.message); }
             finally { busy.value = false; }
           } });
       };
@@ -407,18 +415,18 @@
               signatures[dbKey(a,k)+"/"+k] !== signature(latest,a,k,current[k]));
             if (conflict.length) throw Error(conflict.map(k => labels[k]).join("、") + "已在其他位置修改。请重新载入本分区后再编辑。");
           }
-          if (reset) await api("DELETE", "/admin/settings/" + reset);
+          if (reset) await request("DELETE", "/admin/settings/" + reset);
           else if (a==="endpoints"){
-            await api("PUT","/admin/settings/endpoints",body);
+            await request("PUT","/admin/settings/endpoints",body);
             window.dispatchEvent(new Event("bitapi:site-changed"));
           }
           else if (a === "features") {
-            await api("PUT","/admin/site",{...latest.site, features:{...latest.site.features,...body}});
+            await request("PUT","/admin/site",{...latest.site, features:{...latest.site.features,...body}});
             window.dispatchEvent(new Event("bitapi:site-changed"));
           } else {
             if (a==="verification" && verify.turnstile_login && edits.value.verification.some(k=>["turnstile_login","turnstile_site_key","turnstile_secret"].includes(k)))
-              await api("POST","/admin/settings/test/turnstile",body);
-            await api("PATCH", "/admin/settings", body);
+              await request("POST","/admin/settings/test/turnstile",body);
+            await request("PATCH", "/admin/settings", body);
           }
           written = true;
           if (reset === "site_name" || "site_name" in body || "checkin_enabled" in body) window.dispatchEvent(new Event("bitapi:site-changed"));
@@ -427,6 +435,7 @@
           sync(await getSettings(), reset ? [reset] : Object.keys(body));
           msg.success(reset ? "已恢复环境默认值" : "设置已保存");
         } catch(e) {
+          if (!currentSession()) return;
           errors[a] = (written ? "设置已写入，但未能读取最新值。请重新载入本分区。" : "") + e.message;
           msg.error(errors[a]);
         } finally { busy.value = false; }
@@ -454,12 +463,12 @@
       };
       const backupNow = () => {
         backingUp.value = true;
-        api("POST", "/admin/backup")
+        request("POST", "/admin/backup")
           .then((r) => {
             msg.success("已备份 " + r.name + "(" + kf(r.size) + " 字节)");
             backup.value = r.status || backup.value;
           })
-          .catch((e) => msg.error(e.message))
+          .catch((e) => { if (currentSession()) msg.error(e.message); })
           .then(() => { backingUp.value = false; });
       };
       /* 上次备份的年龄超过一个周期半就该亮红:自动备份挂了三个月没人知道,
@@ -961,6 +970,14 @@
     monthly_limit: 0, limit_unit: "requests", is_default: 0,
     listed: 0, price: 0, duration_hours: 24, notes: "" });
 
+  async function adminGroups() {
+    const { groups } = await api("GET", "/admin/groups");
+    for (const group of groups) {
+      P.restoreRecordIds(group, ["id"]);
+      P.restoreMemberIds(group);
+    }
+    return groups;
+  }
   const Groups = {
     components: listComponents,
     setup() {
@@ -970,7 +987,7 @@
       const busy = ref(false);
       const g = reactive(NEW_GROUP());
       const modes=[{label:"按用户或套餐分配",value:"assigned"},{label:"公开分组",value:"public"},{label:"专属分组",value:"exclusive"}];
-      const params=adminParams(), focus=Number(params.get("account")), target=Number(params.get("user"));
+      const params=adminParams(), focus=Number(params.get("account")), target=P.userIdValue(params.get("user"));
       let initial=true, revision=0;
       const bound=ref([]), linking=ref(false), readError=ref("");
       const lookup=(field,path,kind,label)=>{
@@ -978,7 +995,10 @@
         let seq=0;
         const merge=items=>{
           const map=new Map(options.value.filter(o=>g[field].includes(o.value)).map(o=>[o.value,o]));
-          for(const row of items)map.set(row.id,{value:row.id,label:label(row),disabled:!!row.shared_key});
+          for(const row of items) {
+            if(kind==="users") P.restoreRecordIds(row, ["id"]);
+            map.set(row.id,{value:row.id,label:label(row),disabled:!!row.shared_key});
+          }
           for(const value of g[field])if(!map.has(value))map.set(value,{value,label:"#"+value});
           options.value=[...map.values()];
         };
@@ -987,7 +1007,7 @@
           loading.value=true;
           try{
             const query=term?.trim();
-            const id=kind==="users"?P.userLookup(query||""):null;
+            const id=kind==="users"?P.userLookup(query||"", { allowLarge:true }):null;
             const r=await api("GET",path+qs({q:id?null:query,user_id:id,limit:40}));
             if(seq===token)merge(r[kind]);
           }catch(e){if(seq===token)msg.error(e.message);}
@@ -1015,13 +1035,13 @@
          两份几乎一样的字段各写一遍、加字段时漏掉一边。 */
       const editing = ref(null);
       const s = useFetch(() => Promise.all([
-        api("GET", "/admin/groups"), api("GET", "/admin/channels"),
+        adminGroups(), api("GET", "/admin/channels"),
       ]).then((r) => {
-        rows.value = r[0].groups || [];
+        rows.value = r[0];
         chans.value = r[1].channels || [];
         if(initial) {
           initial=false;
-          const edit=rows.value.find(row=>row.id===Number(params.get("edit")));
+          const edit=rows.value.find(row=>String(row.id)===params.get("edit"));
           if(edit)openEdit(edit);
           else if(focus || target)openNew();
         }
@@ -1277,7 +1297,10 @@
 </Load>`,
   };
   const adminParams = () => new URLSearchParams(location.hash.split("?")[1] || "");
-  const adminLink = (tab, params) => "#/" + P.adminPath(tab, params);
+  const adminLink = (tab, params) => {
+    if (tab === "users" && params?.user_id != null && !P.userIdValue(params.user_id)) return null;
+    return "#/" + P.adminPath(tab, params);
+  };
   const rateText = (p, mult = 1) => {
     if (!p) return "缺少价格";
     const value = (v) => "$" + Number(((v || 0) * mult).toPrecision(9));
@@ -2107,8 +2130,8 @@
 
   const recordOptions = dict => Object.entries(dict).map(([value,label])=>({value,label}));
   const recordTime = value => value ? absTime(value) : "—";
-  const recordSubject = id => id == null ? "—" : (id<0?"历史主体 #":"用户 #")+Math.abs(id);
-  const recordLink = (text,href) => h("a",{class:"console-text-link",href},text);
+  const recordSubject = id => id == null ? "—" : id<0 ? "历史主体 #"+String(id).slice(1) : "用户 #"+id;
+  const recordLink = (text,href) => href ? h("a",{class:"console-text-link",href},text) : text;
   const recordButton = (label,action) => h("button",{type:"button",class:"admin-identity",onClick:action},label);
   const recordMoney = window.BitCommerce.money;
   const recordAmount = amount => amount == null ? "—" : (amount>0?"+":"")+recordMoney(amount);
@@ -2119,7 +2142,8 @@
     end.setDate(end.getDate()+1);
     return {since:Math.floor(span[0]/1000),until:Math.floor(end.getTime()/1000)};
   };
-  function useRecordList(endpoint, defaults, initial={}, size=20) {
+  function useRecordList(source, defaults, initial={}, size=20) {
+    const load = typeof source === "function" ? source : filters => api("GET",source+qs(filters));
     const form=reactive({...defaults,...initial}), page=ref(1), data=ref({});
     const params=()=>{
       const {range,...fields}=form;
@@ -2129,7 +2153,7 @@
     let active=params();
     const state=useFetch(async()=>{
       const offset=(page.value-1)*size;
-      return api("GET",endpoint+qs({...active,offset}));
+      return load({...active,offset});
     },result=>{
       if(page.value>1 && (page.value-1)*size>=result.total){
         page.value=Math.max(1,Math.ceil(result.total/size));Vue.nextTick(state.reload);return;
@@ -2166,12 +2190,27 @@
   };
 
   const Ledger = {
-    props:{userId:Number}, components:{Load,AdminIntro,RecordGrid},
+    props:{userId:[Number,String]}, components:{Load,AdminIntro,RecordGrid},
     setup(props){
       const route=adminParams(), picked=ref(null);
       const base={user_id:props.userId||null,entry_id:null,reason:null,direction:null,range:null,q:""};
-      const list=useRecordList("/admin/ledger/records",base,props.userId?{}:{
-        user_id:Number(route.get("user_id"))||null,entry_id:Number(route.get("entry_id"))||null,
+      const load = async filters => {
+        for (const field of ["user_id","entry_id"]) {
+          const value = filters[field];
+          if (value != null && value !== "" && !P.isRecordId(String(value))) throw new Error("筛选编号无效");
+        }
+        const data = await api("GET","/admin/ledger/records"+qs(filters));
+        for (const row of data.entries) {
+          P.restoreRecordIds(row, ["id", "user_id"]);
+          const ref = row.reference;
+          if (ref) P.restoreRecordIds(ref, ["source_user_id", "by", "actor", "reviewer", "inviter_id", "seat_user_id", "log_id",
+            "change_id", "grant_id", "order_id", "rebate_id", "seat_member_id"]
+            .filter(k => typeof ref[k] === "number"));
+        }
+        return data;
+      };
+      const list=useRecordList(load,base,props.userId?{}:{
+        user_id:route.get("user_id"),entry_id:route.get("entry_id"),
         q:route.get("q")||"",reason:route.get("reason")||null,
       });
       const reasons=Object.keys(P.REASON).map(value=>({value,label:reasonOf(value)[1]}));
@@ -2217,8 +2256,8 @@
         <div class="admin-split" v-if="userId"><b>余额流水</b><a class="console-text-link" :href="ledgerLink(null,userId)">完整列表 ↗</a></div>
         <form class="record-search" @submit.prevent="search">
           <n-input v-model:value="form.q" clearable :placeholder="userId?'订单号、请求 ID 或流水号':'邮箱、订单号或请求 ID'"/>
-          <n-input-number v-if="!userId" v-model:value="form.user_id" :min="1" :precision="0" clearable :show-button="false" placeholder="用户 ID"/>
-          <n-input-number v-if="!userId" v-model:value="form.entry_id" :precision="0" :min="1" clearable :show-button="false" placeholder="流水号"/>
+          <n-input v-if="!userId" v-model:value="form.user_id" clearable placeholder="用户 ID"/>
+          <n-input v-if="!userId" v-model:value="form.entry_id" clearable placeholder="流水号"/>
           <n-select v-model:value="form.reason" :options="reasons" clearable filterable tag placeholder="全部来源"/>
           <n-select v-model:value="form.direction" :options="directions" clearable placeholder="全部方向"/>
           <n-date-picker class="record-span" v-model:value="form.range" type="daterange" clearable start-placeholder="记账日期" end-placeholder="结束日期"/>
@@ -2269,7 +2308,8 @@
       const params = adminParams();
       const q = ref(params.get("user_id") ? "#" + params.get("user_id") : params.get("q") || "");
       const detailHash = params.has("user_id") ? location.hash : null;
-      let openId = detailHash ? P.userLookup(q.value) : null;
+      const lookup = term => P.userLookup(term, { allowLarge: true });
+      let openId = detailHash ? lookup(q.value) : null;
       const overview=ref({}),days=ref(7),advanced=ref(false);
       const defaults=()=>({role:null,status:null,group_id:null,verified:null,totp:null,sort:null,scope:null});
       const filters=reactive(defaults());
@@ -2290,8 +2330,8 @@
         if(!cur.value)return;
         reading.value=true;
         try{
-          const r=await api("GET","/admin/groups");
-          if(token===grantSeq)exclusive.value=r.groups.filter(g=>g.key_access==="exclusive");
+          const groups=await adminGroups();
+          if(token===grantSeq)exclusive.value=groups.filter(g=>g.key_access==="exclusive");
         }catch(e){if(token===grantSeq)grantError.value=e.message;}
         finally{if(token===grantSeq)reading.value=false;}
       };
@@ -2322,7 +2362,7 @@
       const filtered = computed(() => !!(q.value?.trim() || Object.values(filters).some(v=>v!=null)));
       const s = useFetch(() => {
         const term = (q.value || "").trim();
-        const target = P.userLookup(term);
+        const target = lookup(term);
         return api("GET", "/admin/users" + qs({
           ...filters, days:days.value, include_activity:true, include_context:true,
           verified:filters.verified ? filters.verified === "yes" : null,
@@ -2333,6 +2373,12 @@
       }, list => {
         const max = Math.max(1,Math.ceil(list.total / pageSize.value));
         if (page.value > max) { page.value = max; s.reload(); return; }
+        for (const user of list.users) {
+          P.restoreRecordIds(user, ["id", "inviter_id", "group_id", "plan_group_id"]);
+          if (user.activity) P.restoreRecordIds(user.activity, ["effective_group_id"]);
+        }
+        P.restoreRecordIds(list.context, ["actor_id"]);
+        for (const group of list.context.groups) P.restoreRecordIds(group, ["id"]);
         rows.value = list.users;
         overview.value=list.overview||{};
         total.value = list.total;
@@ -4755,18 +4801,12 @@
 
   /* ---------------- tab 日志:全站用量明细 ---------------- */
 
-  const LOG_PAGE = 50;
-
   const Logs = {
     components: { Load, Pills, AdminIntro },
     setup() {
       const rows = ref([]);
       const total = ref(0);
-      const page = ref(1);
-      const pageSize = ref(LOG_PAGE);
       const chans = ref([]);
-      const detail = ref(null);
-      const exporting = ref(false);
       const route = adminParams(), totals = ref({});
       const ranges = [{label:"全部时间",h:0},{label:"近 1 小时",h:1},{label:"近 24 小时",h:24},{label:"近 7 天",h:168},{label:"近 30 天",h:720},{label:"近 90 天",h:2160}];
       const live=ref({}),auto=ref(false),advanced=ref(false);
@@ -4798,7 +4838,8 @@
         failed:route.get("end_reason") === "failed", uid:route.get("user_id") || "",
         rid:route.get("request_id") || "",keyId:route.get("api_key_id") || ""});
       const params = () => ({
-        ...Object.fromEntries(Object.keys(searchFields).filter(k=>!["min_ms","min_first_ms"].includes(k)).map(k=>[k,f[k]])),
+        ...Object.fromEntries(Object.keys(searchFields).filter(k=>!["min_ms","min_first_ms"].includes(k))
+          .map(k=>[k,typeof f[k] === "string" ? f[k].trim() : f[k]])),
         keyword:f.keyword?.trim(),client_ip:f.client_ip?.trim(),
         email:f.email.trim(),user_id:f.uid.trim(),request_id:f.rid.trim(),api_key_id:f.keyId.trim(),
         model:f.model.trim(),channel:f.channel,
@@ -4809,62 +4850,54 @@
         first_ms:["first_ms","late"].includes(threshold.value) ? latency.find(t=>t.value===threshold.value).ms : f.min_first_ms,
       });
       if (preset.value) f.span = [Date.now()-preset.value*3600000,Date.now()];
-      const applied = ref(params());
-      const pending = computed(() => qs(applied.value) !== qs(params()));
-      const s = useFetch(() => api("GET","/admin/usage" + qs({...applied.value,
-        limit:pageSize.value,offset:(page.value - 1) * pageSize.value})), result => {
-        rows.value = (result.logs || []).map(x => ({
-          ...normUsage(x,x.key_name ? {[x.api_key_id]:x.key_name} : null),email:x.user_id<0 ? "历史主体 #"+(-x.user_id) : x.email || ("#" + x.user_id), userId:x.user_id,ledgerId:x.ledger_id,
-          snapshot:x.pricing_snapshot||{},accountId:x.upstream_account_id,display:x.display_name,accountCost:x.account_cost,
-        }));
-        total.value = result.total || 0;
-        totals.value = result.totals || {};
+      const s = P.UI.useUsageQuery({
+        site: true, params, rows, total,
+        validate: values => {
+          if (values.user_id && !P.isRecordId(values.user_id)) return "请输入有效的用户 ID";
+          if (values.api_key_id && !P.isRecordId(values.api_key_id)) return "请输入有效的密钥 ID";
+          for (const field of ["group_id","account_id"]) {
+            const value = values[field];
+            if (value && (!P.isRecordId(value) || value === "0" || value.startsWith("-"))) {
+              return "请输入有效的" + searchFields[field];
+            }
+          }
+          for (const [low, high] of [["min_tokens","max_tokens"],["min_cost","max_cost"],
+            ["slow_ms","max_ms"],["first_ms","max_first_ms"]]) {
+            if (values[high] != null && values[low] != null && values[high] < values[low]) return "筛选上限不能小于下限";
+          }
+        },
+        apply: result => {
+          rows.value = result.logs.map(x => ({
+            ...normUsage(x,x.key_name ? {[x.api_key_id]:x.key_name} : null),email:x.user_id<0 ? "历史主体 #"+String(x.user_id).slice(1) : x.email || ("#" + x.user_id), userId:x.user_id,ledgerId:x.ledger_id,
+            snapshot:x.pricing_snapshot||{},accountId:x.upstream_account_id,display:x.display_name,accountCost:x.account_cost,
+          }));
+          totals.value = result.totals || {};
+        },
       });
+      const { query } = s;
       const channelError = ref(false);
       Vue.onMounted(async () => {
         try { chans.value = (await api("GET","/admin/channels")).channels; }
         catch (_) { channelError.value = true; }
       });
-      const query = () => {
-        const values = params();
-        if (values.user_id && !/^-?\d+$/.test(values.user_id)) return msg.warning("请输入有效的用户 ID");
-        if (values.api_key_id && !/^-?\d+$/.test(values.api_key_id)) return msg.warning("密钥 ID 必须是数字");
-        for(const [low,high] of [["min_tokens","max_tokens"],["min_cost","max_cost"],["slow_ms","max_ms"],["first_ms","max_first_ms"]])
-          if(values[high]!=null&&values[low]!=null&&values[high]<values[low])return msg.warning("筛选上限不能小于下限");
-        applied.value = values;
-        page.value = 1;
-        return s.reload();
-      };
       const selectRange = hours => {
         const now = Date.now();
         preset.value = hours;
         f.span = hours ? [now - hours * 3600000,now] : null;
         query();
       };
-      const jump = n => { page.value = n; s.reload(); };
-      const resize = n => { pageSize.value = n; page.value = 1; s.reload(); };
       const reset = () => { Object.assign(f,empty()); threshold.value="all"; preset.value = 0; query(); };
-      const exportCsv = () => {
-        exporting.value = true;
-        download("/admin/usage/export.csv" + qs(applied.value), "site-usage.csv")
-          .then(() => msg.success("已导出当前条件下的记录，单次最多 10,000 条"))
-          .catch(e => msg.error(e.message))
-          .finally(() => { exporting.value = false; });
-      };
       const chanOpts = computed(() => chans.value.map(c => ({ label:c.name,value:c.name })));
       const focusUser = r => { f.uid = String(r.userId); f.email = ""; query(); };
-      const cols = usageColumns((r) => { detail.value = r; }, focusUser);
+      const cols = usageColumns(s.openDetail, focusUser, s.ready, s.copyId);
       const rowClass = r => !r.ok ? "row-err" : "";
       const moreCount = computed(() => ["uid","email","keyId","client_ip","reason",...Object.keys(searchFields)]
         .filter(key => f[key] != null && f[key] !== "").length);
-      return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,page,pageSize,f,chanOpts,channelError,rowClass,adminLink,
+      return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,
         ...P.UI.usageLayout(cols,true),
-        pending,ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
-        detail, jump, resize, query, reset, exportCsv, exporting, nf, fmt, usd: P.usageAmount, MONO,
+        ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
+        reset, nf, fmt, usd: P.usageAmount, MONO,
         absTime, END_TEXT, tpsOf,
-        copyUpstream:()=>copy(detail.value.upstreamRid,"已复制上游 ID"),
-        copyRid: () => detail.value && detail.value.rid
-          ? copy(detail.value.rid, "已复制请求 ID") : msg.warning("该记录没有请求 ID"),
       }, s);
     },
     template: `
@@ -4897,7 +4930,7 @@
       </div>
       <div class="admin-query" @keyup.enter="query">
         <FilterField label="关键词"><n-input v-model:value="f.keyword" clearable placeholder="用户、密钥、ID"/></FilterField>
-        <FilterField label="请求 ID"><LookupInput v-model:value="f.rid" placeholder="完整请求 ID" @search="pending && query()"/></FilterField>
+        <FilterField label="请求 ID"><LookupInput v-model:value="f.rid" :submitted-value="submittedRid" placeholder="完整请求 ID" @search="query"/></FilterField>
         <FilterField label="模型" title="多个模型用逗号分隔，前缀匹配可用 *"><n-input v-model:value="f.model" clearable placeholder="如 gpt-*"/></FilterField>
         <FilterField label="渠道">
           <n-select :value="f.channel" filterable tag clearable :options="chanOpts" :placeholder="channelError?'输入渠道名':'全部渠道'" @update:value="v=>{f.channel=v;query()}"/>
@@ -4916,7 +4949,8 @@
         <n-select clearable v-model:value="f.reason" :disabled="f.failed" :options="Object.entries({...END_TEXT,error:'上游失败'}).map(([value,label])=>({value,label}))" placeholder="结束原因"/>
         <template v-for="(label,k) in searchFields" :key="k">
           <n-select v-if="choices[k]" clearable v-model:value="f[k]" :placeholder="label" :options="choices[k]"/>
-          <n-input-number v-else :min="k.endsWith('_id')?1:0" :precision="k.endsWith('_cost')?undefined:0" :show-button="false" clearable :placeholder="label" v-model:value="f[k]"/>
+          <n-input v-else-if="k.endsWith('_id')" clearable :placeholder="label" v-model:value="f[k]"/>
+          <n-input-number v-else :min="0" :precision="k.endsWith('_cost')?undefined:0" :show-button="false" clearable :placeholder="label" v-model:value="f[k]"/>
         </template>
       </div>
     </template>
@@ -4928,13 +4962,13 @@
         <span v-if="!error" :class="{'admin-error':totals.failed}">异常 {{nf(totals.failed)}} 次</span>
         <span v-if="!error" :title="'有效样本 '+nf(totals.frt_samples)+' 条'">平均首字 {{duration(totals.frt_ms)}}</span>
         <span v-if="pending" class="admin-warning" role="status">条件已修改，待查询</span>
-        <n-button v-if="!pending && f.rid.trim() && total===1 && rows[0]?.rid===f.rid.trim()" @click="detail=rows[0]">查看这笔费用</n-button>
+        <n-button v-if="exactMatch" @click="openDetail(exactMatch)">查看这笔费用</n-button>
       </div>
-      <QueryActions :loading="loading" :exporting="exporting" :export-disabled="loading || !!error || pending || !total"
+      <QueryActions :loading="loading" :exporting="exporting" :export-disabled="exportDisabled"
         @reset="reset" @query="query" @export="exportCsv"/>
     </template>
     <Load :loading="loading" :error="error" :on-retry="reload">
-      <UsageTable site :rows="rows" :cols="cols" :width="tableWidth" :row-class="rowClass" @detail="r=>detail=r" @reset="reset"/>
+      <UsageTable :rows="rows" :cols="cols" :width="tableWidth" :row-class="rowClass" @reset="reset"/>
       <RecordPager v-if="total" :total="total" :page="page" :size="pageSize" :sizes="[50,100,200,500]" @jump="jump" @resize="resize"/>
     </Load>
   </RecordPanel>
@@ -5022,10 +5056,13 @@
       const viewing=ref("tasks"), q=ref(""), customOnly=ref(false), owner=ref(null), page=ref(1);
       const data=ref({}), users=ref([]), count=ref(0), editing=ref(null), busy=ref(false), fault=ref("");
       const state=useFetch(async()=>{
-        const offset=(page.value-1)*20, filter={view:viewing.value,owner:owner.value,offset};
+        const offset=(page.value-1)*20, filter={view:viewing.value,owner:owner.value?.trim(),offset};
+        if (tab.value === "records" && filter.owner && !P.userIdValue(filter.owner)) throw new Error("请输入有效的邀请人 ID");
         return Promise.all([api("GET",base+qs(tab.value==="records"?filter:{})),tab.value==="users"?
           api("GET",base+"/users"+qs({q:q.value.trim().replace(/^#(?=\d+$)/,""),custom_only:customOnly.value,offset})):null]);
       },([rules,people])=>{
+        for (const row of rules.items) P.restoreRecordIds(row, ["id", "owner", "ledger_id", "reversal_ledger", "revision", "usage_id", "actor"]);
+        for (const user of people?.items || []) P.restoreRecordIds(user, ["id"]);
         data.value=rules;users.value=people?.items||[];
         count.value=people?.total??rules.total;
         if(page.value>1 && count.value<=(page.value-1)*20) jump(Math.max(1,Math.ceil(count.value/20)));
@@ -5063,10 +5100,12 @@
         }
         try{
           const row=(await api("GET",base+"/users?owner="+r.owner)).items[0];
-          if(row) open(row,r.newEntry?row.terms:r.spec??r);else msg.warning("该邀请人不存在");
+          if (row) P.restoreRecordIds(row, ["id"]);
+          if (row && row.id === r.owner) open(row,r.newEntry?row.terms:r.spec??r);
+          else msg.warning("该邀请人不存在");
         }catch(e){msg.error(e.message);}
       }
-      const direct=Number(params.get("user_id"));
+      const direct=P.userIdValue(params.get("user_id"));
       if(direct>0 && tab.value==="users"){q.value=String(direct);Vue.onMounted(()=>restore({owner:direct,spec:null,newEntry:true}));}
       function clearOverride(){
         Object.assign(editing.value,{code:"",amount:null,max_invitees:null,trigger:null,rate:null,percent:null});
@@ -5100,7 +5139,7 @@
             finally{busy.value=false;}
           }});
       }
-      const recordsFor=id=>{owner.value=id;tab.value="records";viewing.value="tasks";jump();};
+      const recordsFor=id=>{owner.value=String(id);tab.value="records";viewing.value="tasks";return jump();};
       const label=(row,k)=>row.terms[k]==null?"跟随全站":k==="amount"?recordMoney(row.terms[k]):row.terms[k]+"%";
       return {...state,sections,tab,switchTab,tabs,viewing,owner,q,customOnly,users,recordsFor,restore,label,
         benefits,global,main,consumption,recharge,busy,fault,editing,open,save,clearOverride,jump,count,page,data,
@@ -5142,7 +5181,7 @@
           </template>
           <template v-else>
             <div class="admin-split"><div class="admin-segments"><button v-for="(v,k) in tabs" :aria-pressed="viewing===k" @click="viewing=k;jump()">{{v}}</button></div>
-              <form class="record-actions" @submit.prevent="jump()"><n-input-number v-model:value="owner" :min="1" :precision="0" :show-button="false" clearable placeholder="邀请人 ID" style="width:155px"/>
+              <form class="record-actions" @submit.prevent="jump()"><n-input v-model:value="owner" clearable placeholder="邀请人 ID" style="width:190px"/>
               <n-button attr-type="submit">查询</n-button><n-button @click="owner=null;jump()">重置</n-button></form></div>
             <div class="ops-row" v-for="r in data.items" :key="r.id">
               <div><b>{{r.owner?'邀请人 #'+r.owner:'全站默认'}} · {{viewing==='tasks'?'受邀用户 #'+r.id:viewing==='rules'?'版本 #'+r.id:'返利 #'+r.id}}</b>

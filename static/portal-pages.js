@@ -519,8 +519,20 @@
         dr.opts=target.models.map(value=>({label:value,value}));
       };
       const stats = ref({ total: 0, active: 0, cost_today: 0, cost_all: 0 });
-      const s = useFetch(() => api("GET", "/keys"+qs({team_id:props.teamId})).then((r) => {
-        rows.value = r.keys||[];
+      const full = new Map(), modelLists = new Map(), inflight = new Map();
+      const { signal, currentSession } = P.usePageSession(() => {
+        full.clear();
+        modelLists.clear();
+        inflight.clear();
+        created.value = null;
+        cancelImport();
+        cc.show = false;
+      });
+      const guarded = fn => (...args) => { if (currentSession()) return fn(...args); };
+      const failed = guarded(e => msg.error(e.message));
+      const copyHere = (text, label) => copy(text, label, currentSession);
+      const s = useFetch(guarded(() => P.loadKeys(signal, props.teamId)), guarded(r => {
+        rows.value = P.keyRecords(r);
         scopes.value=r.team_scopes||{};
         routeGroups.value=r.route_groups||[];
         owner.value = r.owner;
@@ -538,33 +550,36 @@
       const cc = reactive({ show: false, app: "claude", name: "bit-api",
         key: "", models: {}, options: [], loading: false });
 
-      const patch = (row, body, okText) =>
+      const patch = guarded((row, body, okText) =>
         api("PATCH", "/keys/" + row.id, body)
-          .then(() => { msg.success(okText); return s.reload(); })
-          .catch((e) => msg.error(e.message));
+          .then(guarded(() => { msg.success(okText); return s.reload(); }))
+          .catch(failed));
 
       /* 完整密钥不进列表响应,要用时按 id 单取,取到后本地缓存;
          并发点同一行只发一次请求。 */
-      const full = reactive({});
-      const inflight = {};
+      const hasKey = item => typeof item?.key === "string" && item.key.trim().length > 0;
       function reveal(id) {
-        if (full[id]) return Promise.resolve(full[id]);
-        if (!inflight[id]) {
-          inflight[id] = api("GET", "/keys/" + id + "/reveal")
-            .then((r) => { full[id] = r.key; return r.key; })
-            .then((k) => { delete inflight[id]; return k; },
-              (e) => { delete inflight[id]; throw e; });
+        if (full.has(id)) return Promise.resolve(full.get(id));
+        if (!inflight.has(id)) {
+          inflight.set(id, api("GET", "/keys/" + id + "/reveal", undefined, { signal })
+            .then(guarded(r => {
+              if (!hasKey(r)) throw new Error("密钥响应不完整，请重试");
+              full.set(id, r.key);
+              return r.key;
+            }))
+            .finally(() => inflight.delete(id)));
         }
-        return inflight[id];
+        return inflight.get(id);
       }
       /* 复制成功的那一行短暂换成对勾:连点几行时挨个弹 toast 比不给反馈更烦。 */
       const copied = reactive({});
       function copyKey(row) {
-        reveal(row.id).then((k) => {
-          copy(k, "已复制完整密钥");
+        if (!currentSession()) return;
+        return reveal(row.id).then(guarded(async k => {
+          if (!await copyHere(k, "已复制完整密钥")) return;
           copied[row.id] = true;
           setTimeout(() => { delete copied[row.id]; }, 1600);
-        }).catch((e) => msg.error(e.message));
+        })).catch(failed);
       }
 
       const RESET = { id: 0, gid:0,team:false,name: "", count: 1, exp: null, unlimited: true,
@@ -590,6 +605,7 @@
           opts: keyModelOpts(row),scopeName:scopeFor(row).name });
       }
       function save() {
+        if (!currentSession()) return;
         const ips = dr.ipText.split(/[\n,;，；\s]+/)
           .map((x) => x.trim()).filter(Boolean);
         if(dr.gid && !routeGroups.value.some(g=>g.id===dr.gid))return msg.warning("请重新选择密钥分组");
@@ -598,18 +614,29 @@
           quota: dr.unlimited ? 0 : (Number(dr.quota) || 0),
           allowed_models: dr.models, allowed_ips: ips };
         dr.saving = true;
+        const creating = dr.mode === "create", editedId = dr.id;
         const done = (r) => {
           dr.show = false;
-          if (dr.mode === "create") {
-            const list = r.keys || [];
+          if (creating) {
+            let list;
+            try {
+              list = P.keyRecords(r);
+              if (list.length !== body.count || !list.every(hasKey)) throw new Error();
+            } catch {
+              msg.error("创建响应不完整，请先在密钥列表确认结果，避免重复创建");
+              return s.reload();
+            }
             created.value = list;
-            if (list.length === 1) copy(list[0].key, "已创建并复制到剪贴板");
+            if (list.length === 1) copyHere(list[0].key, "已创建并复制到剪贴板");
             else msg.success("已创建 " + list.length + " 把密钥");
-          } else msg.success("已保存");
+          } else {
+            modelLists.delete(editedId);
+            msg.success("已保存");
+          }
           return s.reload();
         };
         let p;
-        if (dr.mode === "create") {
+        if (creating) {
           body.count = dr.count || 1;
           if (dr.exp) body.expires_at = Math.floor(dr.exp / 1000);
           if(props.teamId && !body.name.trim())body.name=props.teamName.slice(0,64);
@@ -619,7 +646,7 @@
           body.expires_at = dr.exp ? Math.floor(dr.exp / 1000) : 0;
           p = api("PATCH", "/keys/" + dr.id, body);
         }
-        p.then(done).catch((e) => msg.error(e.message))
+        p.then(guarded(done)).catch(failed)
           .then(() => { dr.saving = false; });
       }
       /* 过期时间快捷档:点一下就把绝对时间算好填进 date-picker,
@@ -631,9 +658,9 @@
           title: "删除密钥", positiveText: "删除", negativeText: "取消",
           content: "使用「" + (row.name || row.key_masked) +
             "」的应用会立即失效,且无法恢复。",
-          onPositiveClick: () => api("DELETE", "/keys/" + row.id)
-            .then(() => { msg.success("已删除"); return s.reload(); })
-            .catch((e) => msg.error(e.message)),
+          onPositiveClick: guarded(() => api("DELETE", "/keys/" + row.id)
+            .then(guarded(() => { full.delete(row.id); modelLists.delete(row.id); msg.success("已删除"); return s.reload(); }))
+            .catch(failed)),
         });
       }
 
@@ -641,30 +668,51 @@
         dlg.warning({
           title:"上报密钥失陷", content:"永久停用这把密钥并创建安全工单。需要继续调用时，请新建密钥。",
           positiveText:"停用并上报", negativeText:"取消",
-          onPositiveClick:()=>api("POST","/keys/"+row.id+"/report",{note:"个人密钥疑似泄露，请协助核查。"})
-            .then(r=>{delete full[row.id]; msg.success("已停用，安全工单 #"+r.case_id);return s.reload();})
-            .catch(e=>msg.error(e.message))
+          onPositiveClick:guarded(()=>api("POST","/keys/"+row.id+"/report",{note:"个人密钥疑似泄露，请协助核查。"})
+            .then(guarded(r=>{full.delete(row.id); modelLists.delete(row.id); msg.success("已停用，安全工单 #"+r.case_id);return s.reload();}))
+            .catch(failed))
         });
       }
 
-      function openCC(row) {
+      // 取明文可以与复制共用，模型请求只属于当前导入框。
+      let modelRequest;
+      function cancelImport() {
+        modelRequest?.abort();
+        modelRequest = null;
+        cc.key = "";
+        cc.options = [];
+        cc.loading = false;
+      }
+      watch(() => cc.show, show => { if (!show) cancelImport(); }, { flush: "sync" });
+      async function openCC(row) {
+        if (!currentSession()) return;
+        cancelImport();
+        const request = modelRequest = new AbortController();
+        const current = () => !request.signal.aborted && currentSession();
         cc.app = "claude";
         cc.models = {};
         cc.name = CCSWITCH_APPS.claude.defaultName;
-        cc.key = "";
         cc.show = true;
         cc.loading = true;
-        reveal(row.id).then((k) => {
-          cc.key = k;
-          return ccLoadModels(k);
-        }).then((list) => {
+        try {
+          const key = await reveal(row.id);
+          if (!current()) return;
+          cc.key = key;
+          const list = modelLists.get(row.id) || await ccLoadModels(key, request.signal);
+          if (!current()) return;
+          modelLists.set(row.id, list);
           cc.options = list.map((m) => ({ label: m, value: m }));
-          cc.loading = false;
-        }, (e) => {
-          cc.loading = false;
+        } catch (e) {
+          if (!current()) return;
+          if (cc.key) return msg.warning("模型列表加载失败，可手动填写或重新打开导入框重试");
           cc.show = false;
           msg.error(e.message);
-        });
+        } finally {
+          if (modelRequest === request) {
+            modelRequest = null;
+            cc.loading = false;
+          }
+        }
       }
       /* 换应用要清模型:codex 的 model 放到 claude 的 opusModel 上毫无意义。 */
       watch(() => cc.app, (a) => {
@@ -674,6 +722,7 @@
       const ccFields = computed(() =>
         (CCSWITCH_APPS[cc.app] || CCSWITCH_APPS.claude).fields);
       function fireCC() {
+        if (!currentSession() || !cc.key || cc.loading) return;
         const need = ccFields.value.filter((f) => f[2] && !cc.models[f[0]]);
         if (need.length) return msg.warning("请填写" + need[0][1]);
         if (!cc.name.trim()) return msg.warning("请填写名称");
@@ -807,9 +856,9 @@
       return Object.assign({ rows, view, created, dr, narrow:P.narrow, stacked:P.UI.stackedColumns(cols),
         ...P.UI.responsiveColumns("keys", cols, ["name","status","key_masked","act"],
           ["created_at","last_used_at","group","expires_at","allowed_ips","allowed_models","subscription_id"]), save, openCreate, owner, requested, tryModel, guideLink,
-        cc, ccFields, fireCC, copy, grp, groupOpts, setGroup, q, fstatus, statusOpts, cards,
+        cc, ccFields, fireCC, copy:copyHere, grp, groupOpts, setGroup, q, fstatus, statusOpts, cards,
         setExp, EXP_QUICK, MONO, endpoint, endpointChoice, endpointOptions:P.endpointOptions,
-        copyEndpoint: () => copy(endpoint.value, "已复制 API 端点"),
+        copyEndpoint: () => copyHere(endpoint.value, "已复制 API 端点"),
         pagination: computed(() => ({ pageSize: 20, itemCount: view.value.length,
           showSizePicker: true, pageSizes: [10, 20, 50],
           prefix: (p) => "显示 " + (p.itemCount ? p.startIndex + 1 : 0) + " 至 " +
@@ -1004,12 +1053,8 @@
       const totals = ref({});
       const byModel = ref([]);
       const keyNames = ref({});
-      const detail = ref(null);
       const range = ref("day");
-      const page = ref(1);
-      const pageSize = ref(20);
-      const exporting = ref(false);
-      const f = reactive({ span: null, model: "all", key: "all", failed: false,
+      const f = reactive({ span: null, model: "", key: "", failed: false,
         rid: routeParams().get("request_id") || "" });
 
       /* 列表、统计卡、导出三处用同一份条件:卡片说 40 次而翻页翻出 43 条,
@@ -1021,65 +1066,42 @@
           until: span ? Math.ceil(span[1] / 1000) : null,
           end_reason: f.failed ? "failed" : null };
       };
-      const s = useFetch(() => Promise.all([
-        api("GET", "/usage" + qs(Object.assign(params(), {
-          limit: pageSize.value, offset: (page.value - 1) * pageSize.value }))),
-        api("GET", "/keys")]), (r) => {
+      const s = P.UI.useUsageQuery({
+        params, rows, total,
+        apply: (usage, keys) => {
           const names = {};
-          (r[1].keys || []).forEach((k) => { names[k.id] = k.name || ("#" + k.id); });
+          keys.keys.forEach((k) => { names[k.id] = k.name || ("#" + k.id); });
+          rows.value = usage.recent.map((x) => normUsage(x, names));
           keyNames.value = names;
-          rows.value = (r[0].recent || []).map((x) => normUsage(x, names));
-          total.value = r[0].total || 0;
-          totals.value = r[0].totals || {};
-          byModel.value = (r[0].summary || {}).by_model || [];
-        });
-      const query = () => { page.value = 1; return s.reload(); };
-      watch(range, query);
-      /* 改任一筛选条件立即重查,回到第一页:原先是本地筛、即改即见,换成服务端分页
-         后不能让用户多学一步「改完要点查询」。区间只在选满两端时才算变化。 */
-      watch(() => [f.model, f.key, f.failed,
-        f.span && f.span.length === 2 ? f.span.join() : ""].join("|"), query);
-      const jump = (n) => { page.value = n; s.reload(); };
-      const resize = (n) => { pageSize.value = n; page.value = 1; s.reload(); };
+          totals.value = usage.totals || {};
+          byModel.value = (usage.summary || {}).by_model || [];
+        },
+      });
+      const { query } = s;
+      // 请求 ID 由 LookupInput 防抖，其余条件变化时立即回到第一页。
+      watch([range, () => f.model, () => f.key, () => f.failed,
+        () => f.span && f.span.length === 2 ? f.span.join() : ""],
+        () => { if (s.pending.value) query(); });
 
       /* 模型下拉列的是这个时间窗里真用过的(summary.by_model),不是全站清单;
          当前选中的即便不在窗内也保留一项,否则换个窗口选项就消失、值却还在。 */
       const modelOpts = computed(() => {
-        const seen = {};
-        const list = [{ label: "全部模型", value: "all" }];
-        byModel.value.forEach((m) => {
-          if (m.model && !seen[m.model]) {
-            seen[m.model] = 1;
-            list.push({ label: m.model, value: m.model });
-          }
-        });
-        if (f.model !== "all" && !seen[f.model])
-          list.push({ label: f.model, value: f.model });
-        return list;
+        const models = new Set(byModel.value.map(m => m.model).filter(Boolean));
+        if (f.model) models.add(f.model);
+        return [{ label: "全部模型", value: "" }, ...Array.from(models, value => ({ label: value, value }))];
       });
-      const keyOpts = computed(() => [{ label: "全部密钥", value: "all" }]
+      const keyOpts = computed(() => [{ label: "全部密钥", value: "" }]
         .concat(Object.keys(keyNames.value).map((id) =>
           ({ label: keyNames.value[id], value: String(id) }))));
       const reset = () => {
-        f.rid = ""; f.span = null; f.model = "all"; f.key = "all"; f.failed = false;
+        f.rid = ""; f.span = null; f.model = ""; f.key = ""; f.failed = false;
         query();
       };
-      const exportCsv = () => {
-        exporting.value = true;
-        download("/usage/export.csv" + qs(params()), "usage.csv")
-          .then(() => msg.success("已导出当前条件下的记录(单次最多 10000 条)"))
-          .catch((e) => msg.error(e.message))
-          .then(() => { exporting.value = false; });
-      };
-
-      const cols = usageColumns((r) => { detail.value = r; });
+      const cols = usageColumns(s.openDetail, null, s.ready, s.copyId);
       const rowClass = (r) => (!r.ok ? "row-err" : "");
-      return Object.assign({ rows, rowClass, totals, detail, ...P.UI.usageLayout(cols),
-        range, f, modelOpts, keyOpts, reset, query, nf, usd: P.usageAmount, kf, fmt, MONO,
+      return Object.assign({ rows, rowClass, totals, total, ...P.UI.usageLayout(cols),
+        range, f, modelOpts, keyOpts, reset, nf, usd: P.usageAmount, kf, fmt, MONO,
         tpsOf, C, dash, pxCell, absTime, END_TEXT, MODE, POLICY,
-        total, page, pageSize, jump, resize, exportCsv, exporting,
-        copyRid: () => detail.value && detail.value.rid
-          ? copy(detail.value.rid, "已复制请求 ID") : msg.warning("该记录没有请求 ID"),
       }, s);
     },
     template: `
@@ -1097,8 +1119,8 @@
       <div class="usage-filters">
         <FilterField label="时间范围" class="period-field">
           <n-date-picker v-model:value="f.span" type="datetimerange" clearable format="yyyy/MM/dd HH:mm:ss"
-            :start-placeholder="f.rid.trim()?'开始时间':range==='day'?'今日 00:00':range==='week'?'近 7 天':'近 30 天'"
-            :end-placeholder="f.rid.trim()?'结束时间':'至今'"/>
+            :start-placeholder="range==='day'?'今日 00:00':range==='week'?'近 7 天':'近 30 天'"
+            end-placeholder="至今"/>
         </FilterField>
         <FilterField label="模型">
           <n-select v-model:value="f.model" aria-label="模型" filterable :options="modelOpts"/>
@@ -1107,30 +1129,31 @@
           <n-select :value="f.failed?'failed':'all'" aria-label="状态" @update:value="v=>f.failed=v==='failed'"
             :options="[{value:'all',label:'全部状态'},{value:'failed',label:'未正常结束'}]"/>
         </FilterField>
-        <n-radio-group v-if="!f.rid.trim()" aria-label="快捷时间范围" v-model:value="range" :disabled="!!f.span">
+        <n-radio-group aria-label="快捷时间范围" v-model:value="range" :disabled="!!f.span">
           <n-radio-button value="day">今日</n-radio-button>
           <n-radio-button value="week">7 天</n-radio-button>
           <n-radio-button value="month">30 天</n-radio-button>
         </n-radio-group>
-        <QueryActions :loading="loading" :exporting="exporting" @reset="reset" @query="query" @export="exportCsv"/>
+        <QueryActions :loading="loading" :exporting="exporting" :export-disabled="exportDisabled"
+          @reset="reset" @query="query" @export="exportCsv"/>
       </div>
     </template>
     <template #summary>
       <span v-if="!error">共 <b>{{nf(total)}}</b> 次调用</span>
-      <details class="usage-more" :open="!!f.rid.trim() || f.key!=='all'">
+      <details class="usage-more" :open="!!f.rid.trim() || !!f.key">
         <summary><Ic name="sliders" :size="15"/>密钥与请求 ID</summary>
         <div class="usage-lookup">
           <FilterField label="API 密钥"><n-select aria-label="API 密钥" v-model:value="f.key" filterable :options="keyOpts"/></FilterField>
           <FilterField label="请求 ID">
-            <LookupInput v-model:value="f.rid" placeholder="输入完整请求 ID" @search="query"/>
+            <LookupInput v-model:value="f.rid" :submitted-value="submittedRid" placeholder="输入完整请求 ID" @search="query"/>
           </FilterField>
-          <n-button v-if="f.rid.trim() && total===1 && rows[0]?.rid===f.rid.trim()" @click="detail=rows[0]">查看这笔费用</n-button>
+          <n-button v-if="exactMatch" @click="openDetail(exactMatch)">查看这笔费用</n-button>
         </div>
       </details>
       <span v-if="!error && totals.cache_tokens!=null" class="usage-cache"><Ic name="databaseRead" :size="15"/>缓存 {{nf(totals.cache_tokens)}}</span>
     </template>
     <Load :loading="loading" :error="error" :on-retry="reload">
-      <UsageTable :rows="rows" :cols="cols" :width="tableWidth" :row-class="rowClass" @detail="r=>detail=r" @reset="reset"/>
+      <UsageTable :rows="rows" :cols="cols" :width="tableWidth" :row-class="rowClass" @reset="reset"/>
       <RecordPager :total="total" :page="page" :size="pageSize" :sizes="[20,50,100,200]" @jump="jump" @resize="resize">
         {{f.rid.trim() && !total ? '若刚停止生成，请稍后重新查询。':''}}
       </RecordPager>
@@ -1317,7 +1340,7 @@
   const choiceList = labels => Object.entries(labels).map(([value,label]) => ({value,label}));
   const Statement = {
     components:{ Load },
-    props:{ uid:Number, actor:Number, permissions:{type:Array,default:()=>[]}, initial:String, requestId:String, initialAction:String },
+    props:{ uid:[Number,String], actor:[Number,String], permissions:{type:Array,default:()=>[]}, initial:String, requestId:String, initialAction:String },
     setup(props) {
       const staff = !!props.uid, view = ref(props.initial || "holds"), input = ref(props.requestId || "");
       const page = ref(1), response = ref({}), busy = ref(false), warning = ref(null), modal = ref(null);
@@ -1342,6 +1365,11 @@
           const r = await api("GET", (staff?"/ops/funds/"+props.uid:"/wallet") +
             qs({view:view.value==="trend"?"holds":view.value,offset:(page.value-1)*20,query}));
           if (id !== version) return;
+          for (const row of r.items) {
+            P.restoreRecordIds(row, ["id", "actor", "ledger_id", "change_id", "grant_id", "usage_id", "seat_user_id"]
+              .filter(field => typeof row[field] === "number"));
+            for (const batch of row.batches || []) P.restoreRecordIds(batch, ["id"]);
+          }
           response.value = r; warning.value = r.summary.warning;
           if (!staff && refreshBalance === true) window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
         } catch(e) { if (id === version) error.value = e.message; }
@@ -1656,8 +1684,8 @@
     props:["permissions","tab"], components:{Statement, Load},
     setup(){
       const queue = ref("all"), q = ref(""), rid = ref(""), page = ref(1), d = ref({});
-      const selected = ref(Number(routeParams().get("uid"))||null);
       const target=routeParams(), view=target.get("view");
+      const selected = ref(P.userIdValue(target.get("uid")));
       const initialView=["changes","grants"].includes(view)?view:null;
       const reference=initialView?target.get("id")||"":"";
       const queues = choiceList({all:"全部账户",changes:"有待复核申请",pending:"有待补结算"});
@@ -1666,7 +1694,11 @@
       const initialAction=ref(selected.value ? target.get("action") : null);
       const f = useFetch(
         () => api("GET","/ops/funds"+qs({...filter,offset:(page.value-1)*20})),
-        result => { d.value = result; }
+        result => {
+          P.restoreRecordIds(result, ["actor"]);
+          for (const row of result.items) P.restoreRecordIds(row, ["id"]);
+          d.value = result;
+        }
       );
       const search = () => {
         filter={q:q.value.trim(),request_id:rid.value.trim(),queue:queue.value};
@@ -3553,11 +3585,16 @@
       const keys = ref([]);
       const key = ref(routeParams().get("api_key_id") || "session");
       const plans = ref([]);
-      const scopedKey=computed(()=>keys.value.find(k=>(k.team_id||k.route_group_id)&&String(k.id)===key.value));
+      const selectedKey = computed(() => key.value === "session" || key.value.startsWith("sub:")
+        ? null : keys.value.find(k => String(k.id) === key.value));
+      const scopedKey = computed(() => {
+        const k = selectedKey.value;
+        return k?.team_id || k?.route_group_id ? k : null;
+      });
       const teamKey=computed(()=>scopedKey.value?.team_id?scopedKey.value:null);
       const seat=ref(null),modelProblem=ref(""),switching=ref(false);
       const planId=computed(()=>teamKey.value?seat.value:key.value.startsWith("sub:")?Number(key.value.slice(4)):
-        keys.value.find(k=>String(k.id)===key.value)?.subscription_id);
+        selectedKey.value?.subscription_id);
       const selectedPlan=computed(()=>plans.value.find(s=>s.id===planId.value));
       const keyOpts = computed(() => [{ label: "当前账号 · 不使用密钥", value: "session" }]
         .concat(plans.value.map(s=>({label:"订阅 · "+s.name+" #"+s.id,value:"sub:"+s.id})))
@@ -3598,10 +3635,10 @@
       const busy = ref(false);
       let abort = null;
 
-      const s = useFetch(() => Promise.all([api("GET", modelUrl), api("GET", "/keys"),api("GET","/subscriptions")]), ([r, info, subscriptions]) => {
+      const s = useFetch(() => Promise.all([api("GET", modelUrl), P.loadKeys(),api("GET","/subscriptions")]), ([r, info, subscriptions]) => {
         plans.value = subscriptions.items.filter(s=>s.state==="active");
         personal = r;
-        keys.value = info.keys.filter(k => (!k.team || window.BitSite.features.teams!==false) && k.status === "active" && !k.expired && !k.quota_exhausted && !k.group_revoked);
+        keys.value = P.keyRecords(info).filter(k => (!k.team || window.BitSite.features.teams!==false) && k.status === "active" && !k.expired && !k.quota_exhausted && !k.group_revoked);
         if(!scopedKey.value) showCatalog(personal);
         project.value = info.project;
       });
@@ -3620,7 +3657,7 @@
       const allowed = (name) => {
         if (planId.value && !selectedPlan.value?.spec.models.includes(name)) return false;
         if (key.value === "session" || key.value.startsWith("sub:")) return true;
-        const k = keys.value.find(k => String(k.id) === key.value);
+        const k = selectedKey.value;
         return !!k && (!k.allowed_models.length || k.allowed_models.some(p =>
           p.endsWith("*") ? name.startsWith(p.slice(0, -1)) : name === p));
       };
@@ -3690,7 +3727,7 @@
             headers: { "Content-Type": "application/json",
                        ...P.authHeaders() }, credentials: "same-origin",
             body: JSON.stringify({ model: model.value, messages, project_id: project.value.id,
-              api_key_id: key.value === "session" || key.value.startsWith("sub:") ? undefined : Number(key.value),
+              api_key_id: selectedKey.value?.id,
               subscription_id: key.value.startsWith("sub:") ? planId.value : undefined,
               temperature: temperature.value ?? undefined, max_tokens: maxTokens.value ?? undefined }),
           });
@@ -4272,9 +4309,9 @@
       watch(keyId,reset);
       const fetch=useFetch(async()=>{
         if(tab!=="plans")return;
-        const [info,list]=await Promise.all([api("GET","/subscriptions?team_options=true"),api("GET","/keys")]);
+        const [info,list]=await Promise.all([api("GET","/subscriptions?team_options=true"),P.loadKeys()]);
         seat.value=0;
-        d.value=info; keys.value=list.keys.filter(k=>!k.team);
+        d.value=info; keys.value=P.keyRecords(list).filter(k=>!k.team);
         if(!key.value) keyId.value=keys.value.find(k=>k.status==="active")?.id||keys.value[0]?.id||null;
         reset();
         if(!info.channels.some(v=>v.value===channel.value)) channel.value=info.channels[0]?.value;

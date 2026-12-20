@@ -15,14 +15,44 @@
   const THEME_KEY = "bitapi_theme";
 
   localStorage.removeItem(TOKEN_KEY);
-  let sessionCleared = false;
+  let clearedCsrf = "";
   const csrf = () => (document.cookie.split("; ").find((v) => v.startsWith("bitapi_csrf=")) || "").split("=").slice(1).join("=");
-  const token = () => !sessionCleared && csrf() ? "cookie" : "";
-  const setToken = () => { sessionCleared = false; };
+  const sessionId = () => {
+    const id = csrf();
+    return id === clearedCsrf ? "" : id;
+  };
+  const token = () => sessionId() ? "cookie" : "";
+  // 退出会立即清除本地状态，服务端清理 Cookie 的响应可能尚未到达。
+  const captureSession = () => {
+    const owner = sessionId();
+    return () => sessionId() === owner;
+  };
+  // 页面可能先于换号事件收到响应。写回和外部操作都要在执行时重新核对归属。
+  function usePageSession(onDispose) {
+    const shell = Vue.inject("portalSession", null);
+    const owns = shell ? shell.check : captureSession();
+    const controller = new AbortController(), { signal } = controller;
+    function dispose() {
+      if (signal.aborted) return;
+      controller.abort();
+      onDispose?.();
+    }
+    if (shell) watch(shell.version, dispose, { flush: "sync" });
+    onUnmounted(dispose);
+    function currentSession() {
+      if (signal.aborted) return false;
+      if (owns()) return true;
+      dispose();
+      return false;
+    }
+    return { signal, currentSession };
+  }
+  const setToken = () => { clearedCsrf = ""; };
   const authHeaders = () => ({ "X-Bitapi-Session": "cookie", "X-CSRF-Token": csrf() });
   const clearToken = () => {
     const headers = authHeaders();
-    sessionCleared = true;
+    // 只屏蔽正在退出的会话，另一标签页随后登录的新账号仍可被识别。
+    clearedCsrf = headers["X-CSRF-Token"];
     return fetch(BASE + "/api/logout", { method: "POST", headers, credentials: "same-origin" }).catch(() => {});
   };
 
@@ -47,8 +77,9 @@
     });
     return challengeScript;
   };
-  async function solveChallenge(challenge) {
+  async function solveChallenge(challenge, signal) {
     const widget = await loadChallenge();
+    signal.throwIfAborted();
     return new Promise((resolve,reject) => {
       const dialog = document.createElement("dialog");
       dialog.className = "auth-challenge";
@@ -64,6 +95,7 @@
         if (closed) return;
         closed = true;
         window.removeEventListener("hashchange",abort);
+        signal.removeEventListener("abort",abort);
         if (id != null) widget.remove(id);
         dialog.close();
         dialog.remove();
@@ -72,6 +104,7 @@
       const abort = () => finish("", "已取消人机验证");
       cancel.onclick = dialog.oncancel = abort;
       window.addEventListener("hashchange",abort);
+      signal.addEventListener("abort",abort,{once:true});
       try {
         dialog.showModal();
         id = widget.render(box, {sitekey:challenge.site_key, action:challenge.action, size:"flexible",
@@ -82,14 +115,12 @@
     });
   }
 
-  /* 401 一律视为登录态失效:清 token 并回登录页,避免各页面各写一遍。 */
-  function api(method, path, body, { timeout = 0, challengeToken } = {}) {
-    const opts = { method: method, headers: authHeaders(), credentials: "same-origin" };
+  /* 只清理发出请求的会话，避免另一标签页重新登录后被旧响应登出。 */
+  function api(method, path, body, { timeout = 0, timeoutMessage, challengeToken, signal } = {}) {
+    const opts = { method: method, headers: authHeaders(), credentials: "same-origin", signal };
     const controller = timeout ? new AbortController() : null;
     let expired = false;
-    const timeoutError = () => new Error("测试请求等待超时，请稍后重试；可在测试记录中查看结果");
-    const timer = controller ? setTimeout(() => { expired = true; controller.abort(); }, timeout) : null;
-    if (controller) opts.signal = controller.signal;
+    const timeoutError = () => new Error(timeoutMessage || "测试请求等待超时，请稍后重试；可在测试记录中查看结果");
     if (challengeToken) opts.headers["X-Bitapi-Turnstile"] = challengeToken;
     if (body instanceof Blob) {
       opts.headers["Content-Type"] = "application/octet-stream";
@@ -98,46 +129,69 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
+    const cancel = () => controller.abort(signal.reason);
+    if (controller) {
+      opts.signal = controller.signal;
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener("abort", cancel, { once: true });
+    }
+    const timer = controller ? setTimeout(() => { expired = true; controller.abort(); }, timeout) : null;
     return fetch(BASE + "/api" + path, opts).then((r) =>
       r.json().catch(() => { if (expired) throw timeoutError(); return {}; }).then((j) => {
         if (!r.ok) {
           const d = j && j.detail;
           if (!challengeToken && r.status === 403 && d?.code === "turnstile_required") {
             if (timer !== null) clearTimeout(timer);
-            return solveChallenge(d).then(value => api(method, path, body, {timeout,challengeToken:value}));
+            const scope = signal || sessionSignal();
+            const check = () => {
+              scope.throwIfAborted();
+              if (opts.headers["X-CSRF-Token"] !== csrf()) throw Error("登录会话已变更，请重新操作");
+            };
+            check();
+            return solveChallenge(d, scope).then(value => {
+              check();
+              return api(method, path, body, {timeout,timeoutMessage,signal,challengeToken:value});
+            });
           }
           const msg = d && typeof d === "object"
             ? d.message || JSON.stringify(d) : d || r.status;
-          if (r.status === 401 && token()) {
+          if (r.status === 401 && token() && opts.headers["X-CSRF-Token"] === csrf()) {
             clearToken();
             location.hash = "#/login";
           }
           throw Object.assign(new Error(msg), { status:r.status });
         }
-        if (j.authenticated) sessionCleared = false;
+        if (j?.authenticated) setToken();
         return j;
       })).catch((error) => { if (expired) throw timeoutError(); throw error; })
-      .finally(() => { if (timer !== null) clearTimeout(timer); });
+      .finally(() => {
+        if (timer !== null) clearTimeout(timer);
+        if (controller) signal?.removeEventListener("abort", cancel);
+      });
   }
 
-  /* 查询串:跳过 null / undefined / "" / "all",数组按逗号拼。
-     筛选表单里「没选」有四种写法,让每个调用点自己判会各判一套。 */
-  function qs(params) {
+  /* 查询串默认把下拉框的 "all" 视为未选。请求 ID 和使用字面值的筛选保留它。 */
+  function qs(params, { keepAll = false } = {}) {
     const p = new URLSearchParams();
     Object.keys(params || {}).forEach((k) => {
       const v = params[k];
-      if (v === null || v === undefined || v === "" || (v === "all" && k !== "request_id")) return;
+      if (v === null || v === undefined || v === "" || (v === "all" && k !== "request_id" && !keepAll)) return;
       p.set(k, Array.isArray(v) ? v.join(",") : String(v));
     });
     const s = p.toString();
     return s ? "?" + s : "";
   }
 
-  /* 带 JWT 的文件下载:<a href> 不会带 Authorization 头,导出 CSV 只能先 fetch
-     成 blob 再造一个临时链接点掉。文件名优先用服务端 Content-Disposition 里的。 */
-  function download(path, fallbackName) {
-    const opts = { headers: authHeaders(), credentials: "same-origin" };
+  /* 下载完成时再核对会话，避免账号切换后交付旧账号的文件。 */
+  function download(path, fallbackName, { signal = sessionSignal() } = {}) {
+    if (!token()) return Promise.reject(new Error("请先登录再下载"));
+    const currentSession = captureSession();
+    const opts = { headers: authHeaders(), credentials: "same-origin", signal };
     return fetch(BASE + "/api" + path, opts).then((r) => {
+      if (!currentSession() || signal?.aborted) {
+        r.body?.cancel().catch(() => {});
+        throw new Error("登录会话已变更，请重新下载");
+      }
       if (!r.ok) return r.json().catch(() => ({})).then((j) => {
         const d = j && j.detail;
         throw new Error(d && typeof d === "object" ? d.message || JSON.stringify(d)
@@ -146,6 +200,7 @@
       const cd = r.headers.get("content-disposition") || "";
       const m = /filename="?([^";]+)"?/.exec(cd);
       return r.blob().then((b) => {
+        if (!currentSession() || signal?.aborted) throw new Error("登录会话已变更，请重新下载");
         const url = URL.createObjectURL(b);
         const a = document.createElement("a");
         a.href = url;
@@ -230,12 +285,29 @@
         theme: theme.value, themeOverrides: themeOverrides.value,
         locale: naive.zhCN, dateLocale: naive.dateZhCN })) });
   const msg = discrete.message;
-  const dlg = discrete.dialog;
+  let sessionController = new AbortController();
+  const sessionSignal = () => sessionController.signal;
+  function resetSessionUI() {
+    sessionController.abort();
+    sessionController = new AbortController();
+    discrete.dialog.destroyAll();
+  }
+  // 离散对话框在路由组件之外。关闭动画期间也不能借用新账号执行旧确认。
+  const dlg = {
+    ...discrete.dialog,
+    warning(options) {
+      const owns = captureSession(), signal = sessionSignal();
+      const confirm = options.onPositiveClick;
+      return discrete.dialog.warning({ ...options,
+        onPositiveClick: confirm && ((...args) => !signal.aborted && owns() ? confirm(...args) : undefined) });
+    },
+  };
 
-  function copy(text, label) {
-    const done = () => { msg.success((label || "已复制") + ""); return true; };
+  function copy(text, label, owns = captureSession()) {
+    if (!owns()) return Promise.resolve(false);
+    const done = () => { if (!owns()) return false; msg.success(label || "已复制"); return true; };
     if (navigator.clipboard && location.protocol === "https:") {
-      return navigator.clipboard.writeText(text).then(done, () => fallback(text, done));
+      return navigator.clipboard.writeText(text).then(done, () => owns() && fallback(text, done));
     }
     return Promise.resolve(fallback(text, done));
   }
@@ -1042,19 +1114,15 @@
     p.set("enabled", "true");
     return "ccswitch://v1/import?" + p.toString();
   }
-  const _ccModels = {};
   /* 用密钥本身当 bearer 打 /v1/models,拿到的就是这把钥匙真能用的模型。 */
-  function ccLoadModels(apiKey) {
-    if (_ccModels[apiKey]) return Promise.resolve(_ccModels[apiKey]);
-    return fetch(BASE + "/v1/models",
-      { headers: { Authorization: "Bearer " + apiKey } })
-      .then((r) => (r.ok ? r.json() : { data: [] }))
-      .then((j) => {
-        const list = ((j && j.data) || []).map((m) => m.id).filter(Boolean);
-        _ccModels[apiKey] = list;
-        return list;
-      })
-      .catch(() => []);
+  async function ccLoadModels(apiKey, signal) {
+    const response = await fetch(BASE + "/v1/models",
+      { signal, headers: { Authorization: "Bearer " + apiKey } });
+    const data = response.ok && (await response.json())?.data;
+    if (!Array.isArray(data) || data.some(m => typeof m?.id !== "string" || !m.id.trim())) {
+      throw new Error("模型列表响应不完整");
+    }
+    return data.map(m => m.id);
   }
 
   /* ---- 图表:纯 div / 内联 SVG,不引图表库 ----
@@ -1243,10 +1311,65 @@
     });
   }
 
+  // 可用于 URL 的有符号 64 位整数，不能先经 Number 舍入。
+  function isRecordId(value) {
+    if (typeof value !== "string" || !/^(?:0|-?[1-9]\d{0,18})$/.test(value)) return false;
+    const n = BigInt(value);
+    return BigInt.asIntN(64, n) === n;
+  }
+  function userIdValue(value) {
+    if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? value : null;
+    if (!isRecordId(value) || value === "0" || value.startsWith("-")) return null;
+    return Number.isSafeInteger(Number(value)) ? Number(value) : value;
+  }
+  // 恢复本次响应中的超大编号，普通编号保持数字类型。
+  function restoredId(id, exact) {
+    if (exact === undefined && Number.isSafeInteger(id)) return id;
+    if (!isRecordId(exact) || Number(exact) !== id) throw new Error("记录响应不完整，编号无效，请重试");
+    return Number.isSafeInteger(id) ? id : exact;
+  }
+  function restoreRecordIds(row, fields) {
+    for (const field of fields) {
+      const id = row[field], exact = row[field + "_str"];
+      if (exact === undefined && id == null) continue;
+      row[field] = restoredId(id, exact);
+      if (exact !== undefined) delete row[field + "_str"];
+    }
+  }
+  function restoreMemberIds(group) {
+    const { key_user_ids: ids, key_user_ids_str: exact } = group;
+    if (!Array.isArray(ids) || (exact !== undefined && (!Array.isArray(exact) || exact.length !== ids.length))) {
+      throw new Error("成员编号不完整，请刷新后重试");
+    }
+    for (let i = 0; i < ids.length; i++) ids[i] = restoredId(ids[i], exact?.[i]);
+    delete group.key_user_ids_str;
+  }
+  // 先恢复精确编号，再检查同一批中是否出现重复行。
+  function restoreRowIds(rows, fields) {
+    const invalid = () => new Error("记录响应不完整，请刷新后重试");
+    if (!Array.isArray(rows)) throw invalid();
+    const ids = new Set();
+    for (const row of rows) {
+      if (row?.id == null) throw invalid();
+      restoreRecordIds(row, fields);
+      if (ids.has(row.id)) throw invalid();
+      ids.add(row.id);
+    }
+  }
+  function keyRecords(data) {
+    restoreRowIds(data?.keys, ["id", "route_group_id"]);
+    if (data.route_groups) restoreRowIds(data.route_groups, ["id"]);
+    return data.keys;
+  }
+  function loadKeys(signal, teamId) {
+    return api("GET", "/keys" + (teamId ? qs({team_id:teamId}) : ""), undefined,
+      {signal, timeout:20000, timeoutMessage:"密钥列表加载超时，请重试"});
+  }
+
   // # 后的正整数用于精确查人，普通搜索仍保留邮箱、昵称和邀请码匹配。
-  function userLookup(value) {
-    const match = /^#([1-9]\d{0,15})$/.exec(value);
-    return match && Number.isSafeInteger(Number(match[1])) ? match[1] : null;
+  function userLookup(value, { allowLarge = false } = {}) {
+    const match = /^#([1-9]\d{0,18})$/.exec(value);
+    return match && (allowLarge ? isRecordId(match[1]) : Number.isSafeInteger(Number(match[1]))) ? match[1] : null;
   }
   function adminPath(tab, params) {
     return "admin?" + new URLSearchParams({tab, ...params});
@@ -1833,8 +1956,10 @@
     Load, useFetch, when, options, rangeOptions, since, listStart,
     LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
     selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, useAdminDraftGuard, userLookup, adminPath,
+    isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreMemberIds, keyRecords, loadKeys,
     BASE: BASE, api: api, qs: qs, download: download,
-    token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders,
+    token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders, captureSession,
+    usePageSession, sessionSignal, resetSessionUI,
     themeOverrides: themeOverrides,
     dark: dark, theme: theme, go: go, narrow: narrow,
     msg: msg, dlg: dlg, copy: copy,

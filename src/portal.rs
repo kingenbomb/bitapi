@@ -2,6 +2,33 @@ use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
 
+// 写接口继续接受 JSON 整数。只为超出浏览器安全范围的编号接受规范的十进制文本。
+pub(crate) fn record_id(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        let text = value.as_str()?;
+        let id = text.parse::<i64>().ok()?;
+        (id.unsigned_abs() >= 1 << 53 && id.to_string() == text).then_some(id)
+    })
+}
+
+// 保留原数字字段。浏览器不能精确表示的 SQLite 整数另带十进制文本。
+pub(crate) fn preserve_large_ids(row: &mut Value, fields: &[&str]) {
+    for &field in fields {
+        if let Some(id) = row[field].as_i64()
+            && id.unsigned_abs() >= 1 << 53
+        {
+            row[format!("{field}_str")] = Value::String(id.to_string());
+        } else if let Some(ids) = row[field].as_array()
+            && ids
+                .iter()
+                .any(|v| v.as_i64().is_some_and(|id| id.unsigned_abs() >= 1 << 53))
+        {
+            row[format!("{field}_str")] =
+                Value::Array(ids.iter().map(|v| Value::String(v.to_string())).collect());
+        }
+    }
+}
+
 pub fn project(uid: i64) -> Value {
     json!({"id":format!("personal-{uid}"),"name":"默认项目","workspace":"个人空间","owner_id":uid})
 }

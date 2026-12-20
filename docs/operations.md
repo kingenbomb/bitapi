@@ -59,9 +59,11 @@
 
 ### 管理后台常用路径
 
-在电脑上按 `Ctrl+K` 或 `⌘K`，手机上点顶部搜索。输入功能名称后，用 ↑ ↓ 选择、Enter 打开、Esc 关闭。同名页面按当前工作区优先排列。管理员输入 `#123` 可直达用户 123 的资料、调用记录、订单、余额流水或兑换记录。打开资料后关闭详情，仍保留精确筛选。普通文本继续按邮箱、昵称或邀请码等信息查找。
+在电脑上按 `Ctrl+K` 或 `⌘K`，手机上点顶部搜索。输入功能名称后，用 ↑ ↓ 选择、Enter 打开、Esc 关闭。同名页面按当前工作区优先排列。管理员输入 `#123` 可直达用户 123 的资料、调用记录、订单、余额流水或兑换记录。编号达到 2⁵³ 时只列出支持精确编号的资料、调用记录和余额流水。打开资料后关闭详情，仍保留精确筛选。普通文本继续按邮箱、昵称或邀请码等信息查找。
 
-`GET /api/admin/users?user_id=123&include_context=true` 精确匹配编号。`context.groups` 只返回各组的 `id` 和 `name`，`context.actor_id` 是当前操作者编号，`context.active_admins` 是全站已启用管理员人数，筛选和分页不影响它。未请求 `include_context` 时沿用原响应格式。
+`GET /api/admin/users?user_id=123&include_context=true` 精确匹配编号。`context.groups` 返回各组的编号和名称，`context.actor_id` 是当前操作者编号，`context.active_admins` 是全站已启用管理员人数，筛选和分页不影响它。不请求 `include_context` 时不附带上下文。
+
+用户资料、专属分组及绑定成员、余额流水关联用户、钱包账户和返利用户的超大编号沿用日志的 `_str` 规则。分组成员中有超大编号时，`GET /api/admin/groups` 同时返回数字数组 `key_user_ids` 和按相同顺序排列的文本数组 `key_user_ids_str`。写入分组的 `key_user_ids` 和 `expected_key_user_ids`、调整用户默认分组的 `group_id` 及资金申请的 `target_id` 继续接受整数。只有绝对值达到 2⁵³ 的有符号 64 位编号可用规范十进制文本提交。服务端先恢复整数，再按原规则核对成员、版本、权限及复核要求。
 
 - 用户列表按宽度选列，可通过「显示列」自定义。列表「最近使用」取 `activity.last_success`，即最近一次成功调用的时间，详情「最近调用」取 `activity.last_call`，二者均不受统计周期限制。
 - 行内「更多」可查看用量、设置邀请码与返利、封禁或解封。赠额和扣款打开该账户的资金申请，均需其他管理员复核。
@@ -69,10 +71,14 @@
 - 在「用户管理」用 `GET /api/admin/users` 组合 `q`、`group_id`（默认分组）、`role`、`status`、`verified` 和 `totp` 筛选。`include_activity=true` 仅为当页用户附上 `activity`，包含生效分组、个人密钥数量、最近调用及选定天数内的请求、输入输出与计量费用。团队调用按结算账户统计，团队页另按成员资格归集。无调用用户保留，最近调用为空。账号的累计消费和余额仍沿用账务数据。用 `days`、`scope`、`sort` 设置统计周期、用户范围及排序。
 - 在「后台设置 → API 端点」以 `PUT /api/admin/settings/endpoints` 保存 `api_endpoints`。每项包含名称与完整 HTTP(S) 地址，首项为默认值，清空后回落到当前站点。`GET /api/site` 向客户端公开地址。这里的地址供用户选择与复制，不改变内部上游路由。
 - 「调用日志」和「调用记录」的筛选汇总、总数与当页明细取自同一读快照。查询时新产生的调用在下一次刷新时显示。
+- `GET /api/usage` 和 `GET /api/admin/usage` 的列表响应包含 `total`、`limit`、`offset` 和 `totals.requests`。日志行的 `id`、`user_id`、`api_key_id`、`ledger_id`、管理端的 `upstream_account_id` 以及 `GET /api/keys` 中每把密钥的 `id` 保留数字类型。绝对值达到 2⁵³ 时，另附同名加 `_str` 的十进制文本。浏览器应优先使用该文本关联记录、筛选和导出，避免相邻 ID 被舍入成同一个数。后台用户和密钥 ID 使用有符号 64 位十进制整数，不带多余前导零。
+- 密钥列表的 `route_group_id` 和可选路由分组的 `id` 遵循相同规则。保存密钥分组和登录后在线试调时，`route_group_id` 和 `api_key_id` 可用规范十进制文本提交超大编号。试调仍按当前用户、密钥状态、有效期和权限检查。
+- `POST /api/keys` 和 `POST /api/teams/{team_id}/keys` 返回的顶层 `id` 指向第一把密钥。它与每项 `keys[].id` 都遵循上述 `id_str` 规则。批量创建后，使用所选项的编号打开试调。若创建响应不完整，先刷新列表确认创建结果，避免重复提交。
+- 日志详情链接的 `GET /api/admin/users` 和 `GET /api/admin/ledger/records` 也按上述规则提供用户、邀请人、当前操作人及流水编号。上游账号和分组筛选使用正整数。查询和 CSV 优先读取非空独立请求号，历史记录没有独立请求号时读取计价快照。
 - 个人「调用日志」和后台「调用记录」共用「列设置」。勾选显示字段、拖动表头或设置中的行排序，拖表头分隔线调整列宽，也可用上下按钮排序、输入像素值。两页分别保存在本机浏览器，点击「恢复默认」可重置。手机端按所选字段和顺序显示。
 - `GET /api/usage` 和 `GET /api/admin/usage` 的 `pricing_snapshot` 记录入站端点、上游标准路径、User-Agent、客户端 IP 和请求 ID。延迟自上而下为首字、总耗时、输出速度，Token 分列展示输入、输出、缓存读写。上游路径仅保留可识别的接口后缀。只有管理日志及其 CSV 提供上游响应头返回的 `upstream_request_id`。未采集的历史字段不补值。
 - 「调用记录」和 CSV 支持 `api_key_id`、`slow_ms` 和 `first_ms`。时间阈值单位为毫秒，严格大于阈值才命中。前者看总耗时，后者只看快照记录的首字延迟。`duration_samples` 和 `frt_samples` 分别为耗时、首字均值的样本数。非流式历史记录的完整响应时间仅供详情参考，不计入首字样本。文本条件修改后先查询再导出。
-- 「后台设置」支持 `/portal#/admin?tab=settings&section=mail` 等分区链接。草稿仅在当前页面内存中保留。提交前从 `GET /api/admin/settings` 重新比对可见值，`PATCH` 仅提交修改字段。比对无法排除读取后同时写入或只写密钥同时轮换的情况。恢复默认调用 `DELETE /api/admin/settings/{key}`，仅替换该项。邮件测试使用已保存的配置。
+- 「后台设置」支持 `/portal#/admin?tab=settings&section=mail` 等分区链接。草稿仅在当前页面内存中保留。提交前从 `GET /api/admin/settings` 重新比对可见值，`PATCH` 仅提交修改字段。预读或人机验证期间换号，页面会停止后续提交。比对无法排除读取后同时写入或只写密钥同时轮换的情况。恢复默认调用 `DELETE /api/admin/settings/{key}`，仅替换该项。邮件测试使用已保存的配置。
 - 「渠道与资源」选择优先级或权重，核对同名模型的路由后点击「保存路由」。账号池与 Key 池按渠道支持类型分别显示。号池的正常状态指上游账号状态，可调度数量另计，未加载渠道、暂停等因素会阻止调度。
 
 ### 消费分成

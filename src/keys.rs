@@ -97,7 +97,7 @@ fn binding(c: &Connection, uid: i64, v: &Value, team: bool) -> Result<Option<i64
     if team {
         return Err(Error::bad("团队密钥跟随团队计费分组"));
     }
-    let gid = v.as_i64().ok_or_else(|| Error::bad("请选择有效的分组"))?;
+    let gid = portal::record_id(v).ok_or_else(|| Error::bad("请选择有效的分组"))?;
     selected_group(c, uid, gid)?;
     Ok(Some(gid))
 }
@@ -165,6 +165,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
             .filter(|v| selectable(v, uid))
         {
             let mut item = crate::catalog::info(group);
+            portal::preserve_large_ids(&mut item, &["id"]);
             item["key_access"] = group["key_access"].clone();
             item["models"] = json!(models(group)?);
             choices.push(item);
@@ -222,6 +223,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         for field in ["allowed_ips", "allowed_models"] {
             k[field] = decode(&k[field], json!([]));
         }
+        portal::preserve_large_ids(&mut k, &["id", "route_group_id"]);
         out.push(k);
     }
     Ok(
@@ -256,9 +258,14 @@ pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Resul
             )?;
         }
         event(c, uid, "创建密钥", &id.to_string())?;
-        items.push(json!({"name":name,"key":key,"id":id}));
+        let mut item = json!({"name":name,"key":key,"id":id});
+        portal::preserve_large_ids(&mut item, &["id"]);
+        items.push(item);
     }
-    Ok(json!({"ok":true,"count":count,"id":items[0]["id"],"key":items[0]["key"],"keys":items}))
+    let mut result = json!({"ok":true,"count":count,"id":items[0]["id"],"key":items[0]["key"]});
+    portal::preserve_large_ids(&mut result, &["id"]);
+    result["keys"] = Value::Array(items);
+    Ok(result)
 }
 pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Value> {
     let uid = int(&u["id"]);

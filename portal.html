@@ -212,20 +212,20 @@
 <!-- /portal 从根路径提供,资源必须写绝对路径:相对路径会被解析成 /portal/... 而 404。 -->
 <script src="/static/vue.global.prod.js"></script>
 <script src="/static/naive-ui.prod.js"></script>
-<script src="/static/portal-shared.js?v=dashboard-views-1"></script>
+<script src="/static/portal-shared.js?v=usage-query-1"></script>
 <!-- portal-extension -->
-<script src="/static/ui/shared.js?v=playground-2"></script>
-<script src="/static/ui/logs.js?v=usage-columns-1"></script>
+<script src="/static/ui/shared.js?v=usage-query-1"></script>
+<script src="/static/ui/logs.js?v=usage-query-1"></script>
 <script src="/static/ui/chat-history.js?v=playground-2"></script>
 <script src="/static/ui/turn-bill.js?v=playground-2"></script>
 <script src="/static/ui/image-references.js?v=playground-2"></script>
 <template id="portal-modules">
-  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=settlement-recovery-1"></script>
-  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=model-crud-1"></script>
+  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=usage-query-1"></script>
+  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=usage-query-1"></script>
   <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=model-routes-1"></script>
   <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=model-routes-1"></script>
 </template>
-<script src="/portal-app.js?v=console-1"></script>
+<script src="/portal-app.js?v=usage-query-1"></script>
 <script src="/static/studio/engrave.js?v=studio-1" defer></script>
 <script src="/static/studio/particles.js?v=studio-1" defer></script>
 <script src="/static/studio/portal-engrave.js?v=studio-1" defer></script>

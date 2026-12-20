@@ -140,7 +140,7 @@ fn event(c: &Connection, uid: i64, actor: i64, id: i64, label: &str) -> Result<(
     Ok(())
 }
 pub fn submit(c: &Connection, actor: i64, b: &Value) -> Result<Value> {
-    let uid = int(&b["target_id"]);
+    let uid = crate::portal::record_id(&b["target_id"]).unwrap_or(0);
     let reason = note(b, "reason")?;
     if uid <= 0 {
         return Err(Error::bad("账户无效"));

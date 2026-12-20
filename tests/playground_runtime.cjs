@@ -7,10 +7,10 @@ const path = require('node:path');
 const read = name => fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
 
 // Run the actual Vue state and page handlers. Only browser I/O is simulated.
-async function page(name, storage = new Map()) {
+async function page(name, storage = new Map(), keys) {
   const mounted = [], sent = [], events = {}, reads = [], fetched = [];
   const model = {model:'fixture',chat:true,kind:'image',formats:[],billing_mode:'token'};
-  const info = {project:{id:'personal-1'}, keys:[7,8].map(id=>({
+  const info = {project:{id:'personal-1'}, keys:keys ?? [7,8].map(id=>({
     id, team_id:id, team:'test-'+id, status:'active', allowed_models:[],
   }))};
   const window = {
@@ -49,8 +49,9 @@ async function page(name, storage = new Map()) {
   Object.assign(context,{ref,computed,reactive,watch,onUnmounted});
   context.Vue = {...context.Vue,onUnmounted};
   const shared = read('portal-shared.js');
+  vm.runInContext(shared.slice(shared.indexOf('  function isRecordId('),shared.indexOf('  function userLookup(')),context);
   vm.runInContext(shared.slice(shared.indexOf('  function normUsage('),shared.indexOf('  const tpsOf =')),context);
-  window.BitPortal = context.P = { UI:{components:{}}, nf:String, kf:String, api:context.api, qs:()=>'?id',
+  window.BitPortal = context.P = { UI:{components:{}}, nf:String, kf:String, api:context.api, qs:()=>'?id', keyRecords:context.keyRecords, loadKeys:context.loadKeys,
     msg:context.msg, authHeaders:()=>({}), normUsage:context.normUsage, cacheWriteParts:context.cacheWriteParts };
   context.useFetch=(loader,apply)=>{
     mounted.push(async()=>{const result=await loader();apply?.(result);});
@@ -64,6 +65,18 @@ async function page(name, storage = new Map()) {
   await context.Vue.nextTick();
   return {view,sent,events,reads,fetched,context,storage};
 }
+
+test('playground sends the selected key without rounding adjacent 64-bit IDs',async()=>{
+  const ids=['9007199254740992','9007199254740993'];
+  const keys=ids.map(id=>({id:Number(id),id_str:id,status:'active',allowed_models:[]}));
+  const {view,sent}=await page('Playground',new Map(),keys);
+  for(const id of ids) {
+    view.key.value=id;
+    view.draft.value='fixture';
+    await view.send();
+    assert.equal(sent.at(-1).api_key_id,id);
+  }
+});
 
 test('personal, team and key changes never forward another payer’s chat history',async()=>{
   const {view:p,sent,context,storage}=await page('Playground');
