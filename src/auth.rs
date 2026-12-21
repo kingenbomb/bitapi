@@ -2,7 +2,7 @@ use crate::storage::Connection;
 use crate::{App, Call, Config, Error, Result, db::*, int, now, required, text};
 use axum::{
     Json,
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -258,8 +258,20 @@ pub(crate) fn authorize(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
             return Ok(json!({"id":0,"role":"admin","service":true}));
         }
     }
-    if crate::edition::login_path(&cx.path) && payload.is_none() {
-        return Ok(Value::Null);
+    let cookie_logout = cookie
+        && cx.method == "POST"
+        && cx.path == "/api/logout"
+        && (!token.is_empty() || !cx.cookie("bitapi_csrf").is_empty());
+    if crate::edition::login_path(&cx.path) || cookie_logout {
+        // A stale cookie must not block re-login or its own removal. Binding still
+        // requires a verified user, and storage errors must reach the caller.
+        let Some(payload) = payload else {
+            return Ok(Value::Null);
+        };
+        return match user_for(c, &payload) {
+            Err(Error(StatusCode::UNAUTHORIZED, ..)) if cookie => Ok(Value::Null),
+            result => result,
+        };
     }
     if matches!(
         cx.path.as_str(),
@@ -596,7 +608,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
             } else {
                 cx.bearer()
             };
-            if let Some(p) = decode_token(app, raw) {
+            if !u.is_null()
+                && let Some(p) = decode_token(app, raw)
+            {
                 c.execute(
                     "UPDATE personal_sessions SET revoked_at=? WHERE sid=? AND user_id=?",
                     params![now(), text(&p["sid"]), uid],
