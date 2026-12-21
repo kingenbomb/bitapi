@@ -524,7 +524,7 @@ pub(crate) fn sources(c: &Connection, cx: &Call, user: &Value) -> Result<Value> 
         UNION ALL SELECT 3,'order',id,out_trade_no,status,user_id,NULL FROM orders WHERE {finances}=1 AND CASE WHEN ?2='' THEN status IN ('paid','recharging') ELSE out_trade_no=?2 OR payment_trade_no=?2 END
         UNION ALL SELECT 4,'renewal',s.id,p.business_key,r.result,s.user_id,NULL FROM subscription_renewals r JOIN subscription_periods p ON p.id=r.period_id JOIN customer_subscriptions s ON p.subscription_id=s.id WHERE {finances}=1 AND CASE WHEN ?2='' THEN r.result<>'completed' AND p.id=s.current_period ELSE p.business_key=?2 END
         UNION ALL SELECT 5,'fund',id,action,state,user_id,NULL FROM wallet_changes WHERE {funds}=1 AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END
-        UNION ALL SELECT 6,'usage',id,model,'settled',user_id,NULL FROM usage_logs WHERE {traces}=1 AND ?2<>'' AND ({request_key})=?2
+        UNION ALL SELECT 6,'usage',id,model,CASE WHEN billing_mode='unmetered' THEN 'rejected' ELSE 'settled' END,user_id,NULL FROM usage_logs WHERE {traces}=1 AND ?2<>'' AND ({request_key})=?2
         UNION ALL SELECT 7,'incident',id,model,state,NULL,owner FROM service_incidents WHERE {incidents}=1 AND CASE WHEN ?2='' THEN closed_at IS NULL ELSE CAST(id AS TEXT)=?2 END
         UNION ALL SELECT 8,'request',id,action,state,target_id,actor_id FROM staff_requests WHERE {requests}=1 AND ({review}=1 OR actor_id=?1) AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END)");
     let total = scalar(

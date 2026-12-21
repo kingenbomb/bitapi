@@ -151,6 +151,10 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
   assert.equal(duplicates.filter(x=>x===409).length,31);
   assert.equal(limited.filter(x=>x===200).length,5);
   assert.equal(limited.filter(x=>x===402).length,27);
+  const rejected = await get('admin/usage?end_reason=rejected');
+  assert.equal(rejected.total,27);
+  assert.ok(rejected.logs.every(r=>r.actual_cost===0 && r.pricing_snapshot.http_status===402));
+  const logged = n+40+rejected.total;
   print();
   const burst = Number(process.env.BITAPI_LOAD_BURST||96);
   assert.ok(Number.isInteger(burst) && burst>0 && burst<=256);
@@ -160,7 +164,7 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
         headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(15000)});
       const body=await r.json();
       assert.ok(r.status===200 || r.status===429, 'unexpected status '+r.status);
-      if (r.ok) assert.equal(body.total,n+40);
+      if (r.ok) assert.equal(body.total,logged);
       return r.status;
     })),
     parallel(8,i=>measure('write during burst',()=>post('wallet/warning',{warning:i},'PUT'))),
@@ -168,8 +172,8 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
   console.log('report burst 200 / 429',statuses.filter(x=>x===200).length,statuses.filter(x=>x===429).length);
   print();
   assert.equal((await get('billing')).balance,460);
-  assert.equal((await get('admin/usage')).total,n+40);
-  assert.equal((await get('admin/stats')).total_usage.requests,n+40);
+  assert.equal((await get('admin/usage')).total,logged);
+  assert.equal((await get('admin/stats')).total_usage.requests,logged);
   const writers=64, perWriter=6, calls=writers*perWriter;
   const begin=performance.now();
   await parallel(writers,async i=>{
@@ -180,8 +184,8 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
   console.log('mock completions/s',Math.round(calls*1000/(performance.now()-begin)));
   print();
   assert.equal((await get('billing')).balance,460-calls);
-  assert.equal((await get('admin/usage')).total,n+40+calls);
-  assert.equal((await get('admin/stats')).total_usage.requests,n+40+calls);
+  assert.equal((await get('admin/usage')).total,logged+calls);
+  assert.equal((await get('admin/stats')).total_usage.requests,logged+calls);
   await stop();
   const check = new DatabaseSync(path.join(dir,'fixture.db'),{readOnly:true});
   try {

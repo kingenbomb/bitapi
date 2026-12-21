@@ -231,21 +231,20 @@
     Object.assign(c.ms,{title:"延迟",width:110});
     c.key.width=116;
     Object.assign(c.cost,{title:"费用",width:110});
-    c.end.width=64;
     Object.assign(c.model,{width:184,render:r=>usageHint(r.model,h("span",{class:"usage-ellipsis"},r.model),{class:"usage-model-name"})});
     Object.assign(c.t,{width:106,render:r=>h("span",{class:"usage-date"},absTime(r.t).replace(" ","\n"))});
     Object.assign(c.mode,{title:"计费模式",width:90,align:"left",render:r=>usageHint(
-      (P.POLICY[r.policy]||r.policy||"未记录策略")+" · "+(P.MODE[r.mode]||r.mode)+(r.tier==="long"?" · 长上下文":""),
+      r.mode==="unmetered"?"未计量，不扣费":(P.POLICY[r.policy]||r.policy||"未记录策略")+" · "+(P.MODE[r.mode]||r.mode)+(r.tier==="long"?" · 长上下文":""),
       badge(policy[r.policy]||P.MODE[r.mode]||r.mode,"billing"))});
     if(user) Object.assign(c.email,{title:"用户 / ID",width:162,render:r=>P.stack(
       h("button",{class:"admin-identity",onClick:()=>user(r),title:r.email},(r.display||r.email.split("@")[0])+" #"+r.userId),r.email)});
     return [
-      ...(user?[c.email]:[]), c.key, c.model,
+      ...(user?[c.email]:[]), c.key, c.model, c.end,
       ...(user?[{title:"上游账号 / 渠道",key:"channel",width:146,render:r=>P.stack(r.accountId?"#"+r.accountId:"—",r.channel||"—")}]:[]),
       c.i,c.ms,c.cost,
       {title:"分组",key:"group",width:90,render:r=>r.group?usageHint(r.group,badge(r.group,"group")):"—"},
       {title:"类型",key:"stream",width:80,render:r=>badge(r.stream?"流式":"非流式","stream")},
-      c.end,c.t,
+      c.t,
       {title:"端点",key:"endpoint",width:202,render:r=>h("span",{class:"log-paths"},[
         endpoint("入站",r.endpoint),endpoint("上游",r.upstreamEndpoint)])},
       {title:"请求 ID",key:"request_id",width:164,render:r=>idButton(r.rid,"请求 ID",()=>copyId(r),ready)},

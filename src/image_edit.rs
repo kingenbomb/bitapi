@@ -234,7 +234,7 @@ async fn read_field_bounded(
     Ok(Bytes::from(buf))
 }
 
-pub(super) async fn submit(app: &App, mut call: Call, upload: Request) -> Result<Response> {
+pub(super) async fn parse(app: &App, call: &mut Call, upload: Request) -> Result<()> {
     let (cx, check) = (call.clone(), app.clone());
     app.db
         .run(move |c| wallet::Identity::load(c, &cx, &check).map(|_| ()))
@@ -339,7 +339,7 @@ pub(super) async fn submit(app: &App, mut call: Call, upload: Request) -> Result
     }
     call.body = body;
     call.image_edit = Some(Upload { images, mask });
-    gateway::handle(app, call).await
+    Ok(())
 }
 
 #[cfg(test)]

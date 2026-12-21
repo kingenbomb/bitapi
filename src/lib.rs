@@ -107,8 +107,14 @@ pub fn opt(name: &str, default: &str) -> String {
         .or_else(|_| std::env::var(format!("POOLGATE_{name}")))
         .unwrap_or_else(|_| default.to_owned())
 }
+#[derive(Debug, Clone, Default)]
+struct ErrorInfo {
+    details: Option<Value>,
+    request_id: Option<String>,
+    log_reason: Option<String>,
+}
 #[derive(Debug, Clone)]
-pub struct Error(pub StatusCode, pub String, Option<Box<Value>>);
+pub struct Error(pub StatusCode, pub String, Option<Box<ErrorInfo>>);
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn new(status: StatusCode, message: String) -> Self {
@@ -120,8 +126,34 @@ impl Error {
         Self(
             StatusCode::PAYMENT_REQUIRED,
             message,
-            Some(Box::new(details)),
+            Some(Box::new(ErrorInfo {
+                details: Some(details),
+                ..Default::default()
+            })),
         )
+    }
+    fn with_request_id(mut self, id: String) -> Self {
+        self.2.get_or_insert_with(Default::default).request_id = Some(id);
+        self
+    }
+    // Extension messages can contain request or provider data. Keep their public
+    // response unchanged, but only persist a gateway-authored explanation.
+    pub fn with_log_reason(mut self, reason: impl Into<String>) -> Self {
+        self.2.get_or_insert_with(Default::default).log_reason = Some(reason.into());
+        self
+    }
+    fn log_reason(&self) -> String {
+        let reason = self
+            .2
+            .as_ref()
+            .and_then(|info| info.log_reason.as_deref())
+            .unwrap_or(&self.1);
+        match reason {
+            "internal error" => "网关内部错误".into(),
+            "not found" => "请求的资源不存在".into(),
+            "invalid or expired token" => "身份验证失败".into(),
+            s => audit::agent(s),
+        }
     }
     pub fn bad(s: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, s.into())
@@ -172,8 +204,13 @@ impl From<rusqlite::Error> for Error {
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let detail = self.2.map(|v| *v).unwrap_or(Value::String(self.1));
-        (self.0, Json(json!({"detail":detail}))).into_response()
+        let info = self.2.map(|v| *v).unwrap_or_default();
+        let detail = info.details.unwrap_or(Value::String(self.1));
+        let mut response = (self.0, Json(json!({"detail":detail}))).into_response();
+        if let Some(id) = info.request_id.and_then(|s| s.parse().ok()) {
+            response.headers_mut().insert("x-request-id", id);
+        }
+        response
     }
 }
 pub struct Config {
@@ -547,19 +584,31 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         parts.headers = call.headers.clone();
         return gateway::responses::upgrade(&app, call, parts).await;
     }
-    if call.method == "POST" && call.path == "/v1/audio/transcriptions" {
+    if call.method == "POST"
+        && matches!(
+            call.path.as_str(),
+            "/v1/audio/transcriptions" | "/v1/images/edits"
+        )
+    {
         parts.headers = call.headers.clone();
-        return audio::submit(&app, call, Request::from_parts(parts, body)).await;
+        let upload = Request::from_parts(parts, body);
+        let input = if call.path == "/v1/audio/transcriptions" {
+            audio::parse(&app, &mut call, upload).await
+        } else {
+            image_edit::parse(&app, &mut call, upload).await
+        };
+        return match input {
+            Ok(()) => gateway::handle(&app, call).await,
+            Err(e) => gateway::reject_input(&app, call, e).await,
+        };
     }
-    if call.method == "POST" && call.path == "/v1/images/edits" {
-        parts.headers = call.headers.clone();
-        return image_edit::submit(&app, call, Request::from_parts(parts, body)).await;
-    }
-    let mut raw = Some(
-        to_bytes(body, app.max_request_bytes)
-            .await
-            .map_err(|_| Error::new(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大".into()))?,
-    );
+    let mut raw = match to_bytes(body, app.max_request_bytes).await {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            let e = Error::new(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大".into());
+            return gateway::reject_input(&app, call, e).await;
+        }
+    };
     if let Some(login) = edition::current().login
         && call.method == "GET"
         && call.path == login.callback_path()
@@ -597,7 +646,10 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         && let Some(body_bytes) = raw.take()
         && !body_bytes.is_empty()
     {
-        call.body = serde_json::from_slice(&body_bytes).map_err(|_| Error::bad("无效的 JSON"))?;
+        call.body = match serde_json::from_slice(&body_bytes) {
+            Ok(body) => body,
+            Err(_) => return gateway::reject_input(&app, call, Error::bad("无效的 JSON")).await,
+        };
     }
     if call.path == "/invite" && call.method == "GET" {
         let code = call.query("ref").trim().to_uppercase();

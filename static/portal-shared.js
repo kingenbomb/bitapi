@@ -420,7 +420,7 @@
   const st = (s) => ST[s] || ["default", s || "—"];
 
   const POLICY = { subscription:"订阅额度", balance: "余额扣费", quota: "额度限额", free: "免费" };
-  const MODE = { token: "按 Token", per_request: "按次", free: "免费" };
+  const MODE = { token: "按 Token", per_request: "按次", free: "免费", unmetered: "未计量" };
   /* 公告级别:后端只存 info/success/warning/error 四种,与 Naive 的 type 同名,
      所以一个映射同时供 n-tag、n-alert 和铃铛圆点用。 */
   const ANN_LEVEL = { info: "通知", success: "好消息", warning: "注意",
@@ -854,10 +854,14 @@
     const cacheSplit = cacheRead != null && cacheWrite != null;
     const hasPx = snap.input_price != null || snap.output_price != null;
     const end = snap.end_reason;
+    const ok = !end || end === "done";
+    const status = snap.http_status ? "HTTP " + snap.http_status : "";
+    const reason = ok ? "" : snap.failure_reason || END_TEXT[end] || end;
     const ms = Math.max(0, Number(row.duration_ms) || 0);
     /* 非流请求只有完整 JSON 到达这一刻可观察，故客户端可见首字等于总耗时。
        这里同时兼容修复前没有 frt_ms 的历史非流记录。 */
-    const frt = snap.frt_ms == null ? (!row.stream ? ms : null)
+    const fallbackFirst = ok && !row.stream && snap.frt_ms == null;
+    const frt = snap.frt_ms == null ? (fallbackFirst ? ms : null)
       : Number(snap.frt_ms);
     return {
       id: row.id,
@@ -895,20 +899,21 @@
       list: row.cost || 0,
       cost: row.actual_cost || 0,
       ms: ms,
-      frt: frt, fallbackFirst: !row.stream && snap.frt_ms == null,
+      frt: frt, fallbackFirst,
       stream: !!row.stream,
-      ok: !end || end === "done",
+      ok, status, reason, failure: [status, reason].filter(Boolean).join(" · "),
       end: end || null,
       rid: snap.request_id || null,
       project: snap.team_id ? "团队 #"+snap.team_id+" · 成员资格 #"+snap.member_id+
         " · 使用人 #"+snap.holder_id+(snap.seat_id?" · 席位 #"+snap.seat_id:" · 负责人钱包") :
         snap.project_id || "历史记录未标注",
       ledger: row.ledger_id ? "#" + row.ledger_id + " · " + usageAmount(row.ledger_amount)
+        : mode === "unmetered" ? "未扣余额"
         : !snap.policy ? "未记录"
         : snap.policy === "balance" && row.actual_cost > 0 ? "未匹配到流水" : "未扣余额",
       policy: snap.policy || null,
       source: snap.source || null,
-      tokenSource: ({ estimate: "估算", upstream: "上游实测", per_request: "按次" })[row.token_source] || row.token_source || null,
+      tokenSource: ({ estimate: "估算", upstream: "上游实测", per_request: "按次", none: "未计量" })[row.token_source] || row.token_source || null,
     };
   }
   // Use only the prices and TTL breakdown frozen at settlement.
@@ -930,7 +935,7 @@
   const tpsOf = (r) => (r.ms > 0 && r.o > 0 ? Math.round(r.o / (r.ms / 1000)) : 0);
   const kindOf = (r) => (!r.ok ? ["失败", C.err]
     : r.free ? ["免费", sem("success")] : ["消耗", null]);
-  const END_TEXT = { done: "正常结束", eof: "上游中断", client_gone: "客户端断开",
+  const END_TEXT = { done: "正常结束", rejected: "请求被拒绝", error: "上游失败", eof: "上游中断", client_gone: "客户端断开",
     scanner_error: "响应解析失败", idle_timeout: "长时间无输出" };
 
   /* 日志共用的紧凑单元格。按钮既是 hover 锚点，也是键盘/触屏说明入口；
@@ -1022,6 +1027,7 @@
       ] });
   };
   const usageCost = (r) => {
+    if (r.mode === "unmetered") return usageHint("未计量，不扣费", "未扣费");
     const rows = [tipRow("策略 / 模式", (POLICY[r.policy] || r.policy || "—") +
       " / " + (MODE[r.mode] || r.mode))];
     const price = (v) => v == null ? "—" : usageAmount(Number(v));
@@ -1072,10 +1078,13 @@
           r.policy === "balance" ? "wallet" : r.perReq ? "tag" : "coins", 17),
         { class: "usage-icon" }) },
       { title: "Tokens", key: "i", width: 236, render: usageTokens },
-      { title: "结果", key: "end", width: 76, align: "center", render: (r) =>
-        usageHint((r.ok ? "成功" : "未正常结束") + " · " + (END_TEXT[r.end] || r.end || "正常结束"),
-          ic(r.ok ? "circleCheck" : "circleX", 19, sem(r.ok ? "success" : "error")),
-          { class: "usage-icon" }) },
+      { title: "结果", key: "end", width: 178, render: (r) =>
+        r.ok ? usageHint("成功 · 正常结束", [ic("circleCheck", 16, sem("success")), "成功"])
+          : usageHint(r.failure, [
+            h("span", { class: "usage-result-status", style: {color:sem("error")} },
+              [ic("circleX", 15), r.status || "失败"]),
+            h("span", { class: "usage-result-reason" }, r.reason),
+          ], { class:"usage-result", activate: () => onDetail(r) }) },
       { title: "扣费", key: "cost", width: 112, render: usageCost },
       { title: "耗时", key: "ms", width: 116, render: usageTime },
       { title: "详情", key: "detail", width: 56, align: "center", render: (r) =>

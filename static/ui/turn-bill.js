@@ -261,7 +261,8 @@
       };
     };
     const turnBills = computed(() => turns.value.map((t) =>
-      (t.role === "assistant" && t.ms != null && (t.usage || t.rid || t.bill)) ? billOf(t) : null
+      (t.role === "assistant" && t.ms != null && t.bill?.mode !== "unmetered"
+        && (t.usage || (t.rid && !t.err) || t.bill)) ? billOf(t) : null
     ));
     const sheetBill = computed(() => billSheetTurn.value ? billOf(billSheetTurn.value) : null);
     watch([() => history.storageKey, () => history.activeId], () => { billSheetTurn.value = null; });

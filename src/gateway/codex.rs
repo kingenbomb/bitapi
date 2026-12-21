@@ -245,11 +245,16 @@ pub(super) fn completion(r: &Value) -> Result<Value> {
 }
 pub(super) fn terminal(e: &Value) -> Result<bool> {
     match text(&e["type"]) {
-        "error" | "response.failed" | "response.cancelled" => Err(invalid()),
+        "error" => Err(super::provider_error(
+            invalid(),
+            e.get("error").unwrap_or(e),
+        )),
+        "response.failed" => Err(super::provider_error(invalid(), &e["response"]["error"])),
+        "response.cancelled" => Err(invalid().with_log_reason("上游取消了响应")),
         "response.completed" | "response.incomplete" => {
             let r = &e["response"];
             if !r["output"].is_array() || !r["error"].is_null() || r["status"] == "failed" {
-                return Err(invalid());
+                return Err(super::provider_error(invalid(), &r["error"]));
             }
             Ok(true)
         }
@@ -409,10 +414,11 @@ pub(super) async fn start(
             .map_err(|_| Error::upstream("原生渠道请求失败"))?
     };
     if !res.status().is_success() {
-        return Err(Error::new(
+        let error = Error::new(
             res.status(),
             format!("原生渠道返回 HTTP {}", res.status().as_u16()),
-        ));
+        );
+        return Err(super::http_failure(res, error).await);
     }
     if compact || body["stream"] == true {
         if let Some(names) = names {
@@ -591,7 +597,7 @@ pub(super) async fn collect_chat(
             }
             let mut v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
             if !v["error"].is_null() {
-                return Err(invalid());
+                return Err(super::provider_error(invalid(), &v["error"]));
             }
             for key in [
                 "id",
@@ -632,7 +638,7 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
         let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
             .map_err(|_| invalid())?;
         if !r["output"].is_array() || !r["error"].is_null() || r["status"] == "failed" {
-            return Err(invalid());
+            return Err(super::provider_error(invalid(), &r["error"]));
         }
         return Ok(r);
     }

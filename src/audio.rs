@@ -31,7 +31,7 @@ fn invalid() -> Error {
 fn too_large() -> Error {
     Error::new(StatusCode::PAYLOAD_TOO_LARGE, "音频文件过大".into())
 }
-pub(super) async fn submit(app: &App, mut call: Call, upload: Request) -> Result<Response> {
+pub(super) async fn parse(app: &App, call: &mut Call, upload: Request) -> Result<()> {
     let (cx, check) = (call.clone(), app.clone());
     app.db
         .run(move |c| wallet::Identity::load(c, &cx, &check).map(|_| ()))
@@ -103,5 +103,5 @@ pub(super) async fn submit(app: &App, mut call: Call, upload: Request) -> Result
     if call.audio.is_none() {
         return Err(invalid());
     }
-    gateway::handle(app, call).await
+    Ok(())
 }

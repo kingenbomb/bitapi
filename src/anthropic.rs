@@ -316,7 +316,8 @@ pub async fn send(
         .await
         .map_err(|_| Error::upstream("Messages 上游不可用"))?;
     if !res.status().is_success() {
-        return Err(Error::new(res.status(), "Messages 请求失败".into()));
+        let error = Error::new(res.status(), "Messages 请求失败".into());
+        return Err(gateway::http_failure(res, error).await);
     }
     convert(res, text(&b["model"]), b["stream"] == true).await
 }

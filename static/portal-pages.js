@@ -356,7 +356,7 @@
         <a v-for="r in recent" :key="r.id" :href="usageLink(r.rid)" class="dash-row" :title="r.rid || '查看调用日志'">
           <span><PIcon :model="r.model" :size="19"/><b :title="r.model">{{r.model}}</b></span>
           <span :title="absTime(r.t)">{{absTime(r.t).slice(11)}}</span>
-          <span><em :class="{'has-issue':!r.ok}" :title="END_TEXT[r.end] || r.end">{{r.ok?'成功':'异常'}}</em></span>
+          <span><em :class="{'has-issue':!r.ok}" :title="r.failure || END_TEXT[r.end]">{{r.ok?'成功':'异常'}}</em></span>
           <span>{{r.ms==null?'—':fmt(r.ms/1000,2)+'s'}}</span>
           <span>{{usageAmount(r.cost)}}</span>
         </a>
@@ -1147,7 +1147,7 @@
           <FilterField label="请求 ID">
             <LookupInput v-model:value="f.rid" :submitted-value="submittedRid" placeholder="输入完整请求 ID" @search="query"/>
           </FilterField>
-          <n-button v-if="exactMatch" @click="openDetail(exactMatch)">查看这笔费用</n-button>
+          <n-button v-if="exactMatch" @click="openDetail(exactMatch)">{{exactMatch.ok?'查看这笔费用':'查看失败原因'}}</n-button>
         </div>
       </details>
       <span v-if="!error && totals.cache_tokens!=null" class="usage-cache"><Ic name="databaseRead" :size="15"/>缓存 {{nf(totals.cache_tokens)}}</span>
@@ -1166,10 +1166,8 @@
     :native-scrollbar="false">
     <n-space vertical :size="16">
       <n-alert v-if="!detail.ok" type="error" :bordered="false"
-        :show-icon="false" title="请求未正常结束">
-        {{ END_TEXT[detail.end] || detail.end }}
-        <n-text depth="3" style="font-size:11.5px;display:block;margin-top:4px">
-          网关未持久化上游错误原文,此处只显示结束原因。</n-text>
+        :show-icon="false" title="失败原因">
+        {{ detail.failure }}
       </n-alert>
 
       <div>
@@ -1247,14 +1245,14 @@
               &nbsp;· {{ tpsOf(detail) }} tok/s</n-text>
           </n-descriptions-item>
         </n-descriptions>
-        <n-text depth="3" v-if="!detail.cacheSplit"
+        <n-text depth="3" v-if="!detail.cacheSplit && detail.mode!=='unmetered'"
           style="font-size:11px;display:block;margin-top:5px">
           此记录未保存缓存读写明细。<template v-if="detail.cache != null">
             缓存合计 {{ nf(detail.cache) }} token。</template>
         </n-text>
       </div>
 
-      <div>
+      <div v-if="detail.mode!=='unmetered'">
         <n-text depth="3" style="font-size:12px;display:flex;align-items:center;gap:5px">
           <Ic name="tag" :size="13"/>定价快照</n-text>
         <n-descriptions :column="1" label-placement="left" size="small"
@@ -3731,13 +3729,13 @@
               subscription_id: key.value.startsWith("sub:") ? planId.value : undefined,
               temperature: temperature.value ?? undefined, max_tokens: maxTokens.value ?? undefined }),
           });
+          cur.rid = res.headers.get("X-Request-Id");
           if (!res.ok) {
             let d = null;
             try { d = (await res.json()).detail; } catch (e) {}
             throw new Error(d && typeof d === "object"
               ? (d.message || JSON.stringify(d)) : (d || res.status));
           }
-          cur.rid = res.headers.get("X-Request-Id");
           await readSSE(res, (delta, isReasoning) => {
             if (cur.frt == null) cur.frt = Date.now() - t0;
             if (isReasoning) cur.reasoning += delta;
@@ -3829,7 +3827,7 @@
             </n-popover>
           </template>
           <a v-if="t.rid && t.ms!=null && t.teamId && $site.features.teams!==false" class="console-text-link" :href="'#/orgs?team='+t.teamId">查看团队用量 ↗</a>
-          <a v-else-if="t.rid && t.ms!=null" class="console-text-link" :href="usageLink(t.rid)">核对用量和费用 ↗</a>
+          <a v-else-if="t.rid && t.ms!=null" class="console-text-link" :href="usageLink(t.rid)">{{t.err?'查看调用日志':'核对用量和费用'}} ↗</a>
         </div>
       </article>
     </div>

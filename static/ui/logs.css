@@ -49,6 +49,13 @@
 .usage-table :is(.usage-identity,.usage-model-name) { font-size:13px; font-weight:400; padding:0; color:var(--console-secondary); }
 .usage-table .usage-model-name { color:var(--console-ink); font-weight:600; }
 .usage-table .usage-hint { padding-inline:0; }
+.usage-result .usage-hint-content { display:grid; gap:3px; text-align:left; white-space:normal; }
+.usage-result-status { display:flex; align-items:center; gap:5px; font-size:12px; font-weight:600; }
+.usage-result-reason {
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+  color:var(--console-ink); font-size:12px; line-height:1.45; overflow-wrap:anywhere;
+}
+.usage-list .usage-result-reason { display:block; }
 .usage-table .usage-badge {
   display:inline-block; padding:3px 7px; max-width:100%; font-size:12px; font-weight:500;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; border-radius:5px;

@@ -96,13 +96,20 @@ pub struct Identity {
     pub(crate) team: Value,
     plan: Value,
 }
-impl Identity {
-    pub fn load(c: &Connection, cx: &Call, app: &App) -> Result<Self> {
+// Authentication establishes who owns a request, even if access checks fail.
+// The master key has no user account.
+struct Principal {
+    key: Value,
+    team: Value,
+    user: Value,
+}
+impl Principal {
+    fn authenticate(c: &Connection, cx: &Call, app: &App) -> Result<Option<Self>> {
         const KEY: &str = "SELECT k.*, t.key_id AS team_key, s.subscription_id AS selected_plan
             FROM api_keys k LEFT JOIN team_keys t ON t.key_id=k.id
             LEFT JOIN subscription_keys s ON s.key_id=k.id AND s.user_id=k.user_id";
         let raw = cx.bearer();
-        let mut key = if let Some(uid) = cx.session_uid {
+        let key = if let Some(uid) = cx.session_uid {
             if !cx.body["subscription_id"].is_null()
                 && (!cx.body["subscription_id"].is_i64() || !cx.body["api_key_id"].is_null())
             {
@@ -130,16 +137,7 @@ impl Identity {
                 json!({"id":0,"user_id":uid})
             }
         } else if auth::equal(raw, &app.cfg.api_key) {
-            return Ok(Self {
-                uid: 0,
-                kid: 0,
-                group: json!({"id":0,"supported_models":["*"],"status":"active"}),
-                key: json!({"allowed_models":[]}),
-                limit: 0,
-                rpm: 0,
-                team: Value::Null,
-                plan: Value::Null,
-            });
+            return Ok(None);
         } else {
             if raw.is_empty() {
                 return Err(Error::unauthorized());
@@ -152,6 +150,9 @@ impl Identity {
                 params![raw, now()],
             )?
         };
+        Self::resolve(c, key).map(Some)
+    }
+    fn resolve(c: &Connection, key: Value) -> Result<Self> {
         if key.is_null() {
             return Err(Error::unauthorized());
         }
@@ -178,6 +179,31 @@ impl Identity {
         if user.is_null() {
             return Err(Error::unauthorized());
         }
+        Ok(Self { key, team, user })
+    }
+}
+impl Identity {
+    pub fn load(c: &Connection, cx: &Call, app: &App) -> Result<Self> {
+        let Some(Principal {
+            mut key,
+            team,
+            user,
+        }) = Principal::authenticate(c, cx, app)?
+        else {
+            return Ok(Self {
+                uid: 0,
+                kid: 0,
+                group: json!({"id":0,"supported_models":["*"],"status":"active"}),
+                key: json!({"allowed_models":[]}),
+                limit: 0,
+                rpm: 0,
+                team: Value::Null,
+                plan: Value::Null,
+            });
+        };
+        let uid = int(&user["id"]);
+        let kid = int(&key["id"]);
+        let holder = int(&key["user_id"]);
         let selected = if !team.is_null() {
             team["seat_id"].as_i64()
         } else if kid != 0 {
@@ -260,7 +286,7 @@ impl Identity {
             let sql = if g["limit_unit"] == "tokens" {
                 "SELECT coalesce(sum(input_tokens+output_tokens),0) FROM usage_logs WHERE user_id=? AND created_at>=?"
             } else {
-                "SELECT count(*) FROM usage_logs WHERE user_id=? AND created_at>=?"
+                "SELECT count(*) FROM usage_logs WHERE user_id=? AND created_at>=? AND coalesce(billing_mode,'')<>'unmetered'"
             };
             let used = scalar(c, sql, params![self.uid, start])?;
             let held = scalar(
@@ -269,11 +295,97 @@ impl Identity {
                 params![text(&g["limit_unit"]), self.uid, start],
             )?;
             if used.saturating_add(held) >= limit {
-                return Err(Error::limited());
+                return Err(Error::limited().with_log_reason("分组周期额度已用尽"));
             }
         }
         Ok(())
     }
+}
+
+fn request_exists(c: &Connection, uid: i64, rid: &str) -> Result<bool> {
+    Ok(scalar(
+        c,
+        usage_id_sql!(
+            "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=?1 AND request_id=?2) OR EXISTS(SELECT 1 FROM usage_logs WHERE user_id=?1 AND (",
+            ")=?2)"
+        ),
+        params![uid, rid],
+    )? != 0)
+}
+
+// A rejection has no ticket. Serialize with reservations for the same payer
+// and leave pending settlements, ledger, key usage and last_used_at untouched.
+pub(crate) fn record_rejection(
+    c: &Connection,
+    app: &App,
+    cx: &Call,
+    rid: &str,
+    error: &Error,
+    elapsed: i64,
+) -> Result<()> {
+    let principal = match Principal::authenticate(c, cx, app) {
+        Ok(Some(p)) => p,
+        Ok(None) | Err(Error(StatusCode::UNAUTHORIZED, ..)) => return Ok(()),
+        Err(Error(StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, ..)) => {
+            // A signed-in playground user may have selected an unavailable
+            // key. Attribute the attempt to the session, never to the supplied ID.
+            let Some(uid) = cx.session_uid else {
+                return Ok(());
+            };
+            Principal::resolve(c, json!({"id":0,"user_id":uid}))?
+        }
+        Err(e) => return Err(e),
+    };
+    let uid = int(&principal.user["id"]);
+    let kid = int(&principal.key["id"]);
+    let team = &principal.team;
+    let model = text(&cx.body["model"]).trim();
+    let mut snap = json!({
+        "request_id":rid, "end_reason":"rejected", "http_status":error.0.as_u16(),
+        "failure_reason":error.log_reason(), "endpoint":cx.path, "client_ip":cx.ip,
+        "user_agent":audit::agent(cx.header("user-agent")),
+    });
+    if team.is_null() {
+        snap["project_id"] = portal::project(uid)["id"].clone();
+    } else {
+        for k in ["team_id", "member_id", "holder_id", "seat_id"] {
+            snap[k] = team[k].clone();
+        }
+    }
+    let group = match principal.key["route_group_id"].as_i64() {
+        Some(gid) if team.is_null() => keys::selected_group(c, uid, gid),
+        _ => group(c, &principal.user),
+    };
+    if let Ok(g) = group {
+        snap["group_id"] = g["id"].clone();
+        snap["group_name"] = g["name"].clone();
+    }
+    wallet_write(c, if team.is_null() { uid } else { 0 }, |tx| {
+        if request_exists(tx, uid, rid)? {
+            return Ok(());
+        }
+        let values = params![
+            uid,
+            (kid > 0).then_some(kid),
+            channels::valid_model(model).then_some(model),
+            snap.to_string(),
+            cx.body["stream"] == true,
+            elapsed,
+            now()
+        ];
+        let (sql, extra) = if cfg!(feature = "indexed-usage") {
+            ("INSERT INTO usage_logs(user_id,api_key_id,model,pricing_snapshot,stream,duration_ms,created_at,billing_mode,token_source,request_id)
+              VALUES(?,?,?,?,?,?,?,'unmetered','none',?)", Some(&rid as &dyn rusqlite::ToSql))
+        } else {
+            ("INSERT INTO usage_logs(user_id,api_key_id,model,pricing_snapshot,stream,duration_ms,created_at,billing_mode,token_source)
+              VALUES(?,?,?,?,?,?,?,'unmetered','none')", None)
+        };
+        tx.prepare_cached(sql)?
+            .execute(crate::storage::params_from_iter(
+                values.iter().copied().chain(extra),
+            ))?;
+        Ok(())
+    })
 }
 
 #[derive(Clone)]
@@ -344,15 +456,7 @@ impl Ticket {
         if !matches!(policy, "quota" | "free" | "balance") {
             return Err(Error::forbidden("未识别的计费策略"));
         }
-        if scalar(
-            c,
-            usage_id_sql!(
-                "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=?1 AND request_id=?2) OR EXISTS(SELECT 1 FROM usage_logs WHERE user_id=?1 AND (",
-                ")=?2)"
-            ),
-            params![uid, rid],
-        )? != 0
-        {
+        if request_exists(c, uid, &rid)? {
             return Err(Error::conflict("该请求已处理"));
         }
         owner.check_quota(c)?;
@@ -525,6 +629,8 @@ impl Ticket {
 
 pub struct Outcome {
     pub reason: &'static str,
+    pub failure_reason: Option<String>,
+    pub http_status: Option<u16>,
     pub user_agent: String,
     pub upstream_endpoint: Option<String>,
     pub upstream_request_id: Option<String>,
@@ -595,6 +701,12 @@ impl Ticket {
         snap["group_id"] = self.group["id"].clone();
         snap["group_name"] = self.group["name"].clone();
         snap["end_reason"] = json!(out.reason);
+        if let Some(reason) = out.failure_reason {
+            snap["failure_reason"] = json!(reason);
+        }
+        if let Some(status) = out.http_status {
+            snap["http_status"] = json!(status);
+        }
         snap["client_ip"] = json!(self.ip.to_string());
         if !out.user_agent.is_empty() {
             snap["user_agent"] = json!(out.user_agent);

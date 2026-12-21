@@ -65,6 +65,15 @@ impl Mock {
         if prompt == "fail" {
             return StatusCode::BAD_GATEWAY.into_response();
         }
+        if prompt == "over-context" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{
+                    "code":"context_length_exceeded", "message":"private provider text"
+                }})),
+            )
+                .into_response();
+        }
         let usage = json!({"prompt_tokens":250,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":100}});
         if b["stream"] == true {
             let mut parts=vec!["data: {\"model\":\"upstream\",\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n".to_string()];
@@ -817,6 +826,21 @@ async fn login_channel_accounting_and_streams() {
     assert!(!cut.contains("[DONE]") && cut.contains("error"));
     let fail = s.call("d", "fail", false, 10).send().await.unwrap();
     assert_eq!(fail.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(fail.headers()["x-request-id"], "d");
+    let failed = s.get("usage?request_id=d").await;
+    assert_eq!(failed["total"], 1);
+    assert_eq!(failed["recent"][0]["pricing_snapshot"]["http_status"], 502);
+    assert_eq!(
+        failed["recent"][0]["pricing_snapshot"]["failure_reason"],
+        "上游返回 HTTP 502"
+    );
+    let cut = s.get("usage?request_id=c").await;
+    assert_eq!(cut["recent"][0]["pricing_snapshot"]["end_reason"], "eof");
+    assert_eq!(
+        cut["recent"][0]["pricing_snapshot"]["failure_reason"],
+        "上游在发送结束标记前断开连接"
+    );
+    assert!(cut["recent"][0]["pricing_snapshot"]["http_status"].is_null());
     let balance = s.get("billing").await;
     close(&balance["balance"], 0.40);
     close(&balance["reserved"], 0.);
@@ -1105,7 +1129,9 @@ async fn translations_keep_tools_cache_counters_and_stream_terminators() {
         .unwrap();
     assert!(output.ends_with("data: [DONE]\n\n"), "{output}");
     let history = s.get("usage").await;
-    assert_eq!(history["total"], 3);
+    assert_eq!(history["total"], 4);
+    assert_eq!(history["totals"]["end_reasons"]["done"], 3);
+    assert_eq!(history["totals"]["end_reasons"]["rejected"], 1);
     assert!(history["recent"][0]["api_key_id"].is_null());
     close(&s.get("billing").await["balance"], 0.1);
     close(&s.get("keys").await["keys"][0]["used_quota"], 0.6);
@@ -1164,14 +1190,55 @@ async fn pool_and_access_controls_are_enforced() {
             .unwrap(),
     )
     .await;
+    for _ in 0..2 {
+        let stopped = s
+            .call("paused", "private-input", false, 20)
+            .header("user-agent", "Bearer test-client-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stopped.headers()["x-request-id"], "paused");
+    }
+    let page = s.get("usage?api_key_id=1&end_reason=failed").await;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["totals"]["failed"], 1);
+    let row = &page["recent"][0];
+    assert_eq!(row["billing_mode"], "unmetered");
+    assert_eq!(row["token_source"], "none");
+    assert!(row["ledger_id"].is_null() && row["channel"].is_null());
+    assert_eq!(row["model"], "local");
+    assert_eq!(row["pricing_snapshot"]["request_id"], "paused");
+    assert_eq!(row["pricing_snapshot"]["http_status"], 503);
     assert_eq!(
-        s.call("paused", "hi", false, 20)
+        row["pricing_snapshot"]["failure_reason"],
+        "暂无可用上游账号"
+    );
+    assert_eq!(row["pricing_snapshot"]["endpoint"], "/v1/chat/completions");
+    assert_eq!(row["pricing_snapshot"]["user_agent"], "[redacted]");
+    assert_eq!(s.get("wallet?view=holds&query=paused").await["total"], 0);
+    for path in ["usage", "admin/usage"] {
+        let csv = s
+            .client
+            .get(format!(
+                "{}/api/{path}/export.csv?end_reason=rejected&api_key_id=1",
+                s.root
+            ))
+            .bearer_auth(&s.admin)
             .send()
             .await
             .unwrap()
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(csv.lines().count(), 2);
+        assert!(
+            csv.contains("http_status,failure_reason") && csv.contains("503,\"暂无可用上游账号\"")
+        );
+        for secret in ["private-input", "test-client-secret", &s.key] {
+            assert!(!csv.contains(secret));
+        }
+    }
     value(
         patch("admin/pool/accounts/1")
             .json(&json!({"paused":false}))
@@ -1201,6 +1268,15 @@ async fn pool_and_access_controls_are_enforced() {
         s.call("ip", "hi", false, 20).send().await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+    let logs = s.get("admin/usage?end_reason=rejected&api_key_id=1").await;
+    assert_eq!(logs["total"], 2);
+    assert_eq!(
+        logs["logs"][0]["pricing_snapshot"]["failure_reason"],
+        "IP 不在允许范围"
+    );
+    assert_eq!(logs["logs"][1]["pricing_snapshot"]["http_status"], 503);
+    assert_eq!(logs["totals"]["tokens"], 0);
+    close(&logs["totals"]["actual_cost"], 0.);
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
     let hidden = s.get("admin/audit").await;
     assert!(!hidden.to_string().contains("fake-upstream") && !hidden.to_string().contains(&s.key));
@@ -1210,6 +1286,126 @@ async fn pool_and_access_controls_are_enforced() {
         1
     );
     assert_eq!(s.get("ops/desk/sources").await["total"], 0);
+}
+
+#[tokio::test]
+async fn rejected_input_requires_a_verified_caller_and_does_not_consume_quota() {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE groups SET billing_policy='quota',daily_limit=1,limit_unit='requests'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let malformed = |key: &str| {
+        s.client
+            .post(format!("{}/v1/messages", s.root))
+            .header("x-api-key", key)
+            .body("{")
+    };
+    assert_eq!(malformed("invalid").send().await.unwrap().status(), 400);
+    assert_eq!(s.get("admin/usage").await["total"], 0);
+    let response = malformed(&s.key).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    let rid = response.headers()["x-request-id"].to_str().unwrap();
+    let usage = s.get(&format!("usage?request_id={rid}")).await;
+    assert_eq!(usage["total"], 1);
+    assert_eq!(usage["recent"][0]["api_key_id"], 1);
+    assert!(usage["recent"][0]["model"].is_null());
+    assert_eq!(
+        usage["recent"][0]["pricing_snapshot"]["failure_reason"],
+        "无效的 JSON"
+    );
+    let invalid = s
+        .client
+        .post(format!("{}/api/playground/chat", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"model":"local","api_key_id":1,"messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let page = s.get("usage?end_reason=failed&api_key_id=1").await;
+    assert_eq!(page["total"], 2);
+    assert_eq!(
+        page["recent"][0]["pricing_snapshot"]["failure_reason"],
+        "messages 不能为空"
+    );
+    let invalid_key = s
+        .client
+        .post(format!("{}/api/playground/chat", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"model":"local","api_key_id":999,
+            "messages":[{"role":"user","content":"hi"}]}))
+        .header("x-request-id", "invalid-selection")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_key.status(), 403);
+    let item = &s.get("usage?request_id=invalid-selection").await["recent"][0];
+    assert_eq!(item["user_id"], 1);
+    assert!(item["api_key_id"].is_null());
+    assert_eq!(s.get("billing").await["daily_used"], 0);
+    assert_eq!(s.get("keys").await["keys"][0]["usage"]["requests"], 0);
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(db::scalar(c, "SELECT count(*) FROM wallet_holds", [])?, 0);
+            assert_eq!(
+                db::scalar(
+                    c,
+                    "SELECT count(*) FROM credit_ledger WHERE reason='usage'",
+                    []
+                )?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    value(s.call("valid", "hi", false, 10).send().await.unwrap()).await;
+    assert_eq!(
+        s.call("over-limit", "hi", false, 10)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    assert_eq!(s.get("billing").await["daily_used"], 1);
+    assert_eq!(s.get("usage?end_reason=rejected").await["total"], 4);
+    assert_eq!(s.get("keys").await["keys"][0]["usage"]["requests"], 1);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn provider_failure_retains_safe_reason_without_provider_text() {
+    let s = TestSite::new().await;
+    let response = s
+        .call("provider", "over-context", false, 10)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["detail"],
+        "上游返回 HTTP 400"
+    );
+    let usage = s.get("admin/usage?request_id=provider").await;
+    assert_eq!(usage["total"], 1);
+    let snap = &usage["logs"][0]["pricing_snapshot"];
+    assert_eq!(snap["http_status"], 502);
+    assert_eq!(
+        snap["failure_reason"],
+        "上游返回 HTTP 400，输入超出模型上下文长度限制"
+    );
+    assert!(!usage.to_string().contains("private provider text"));
+    close(&s.get("billing").await["balance"], 1.);
 }
 
 #[tokio::test]
@@ -2957,7 +3153,20 @@ async fn channel_override_reserves_effective_limit_and_settles_unexpected_usage(
         402
     );
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
-    assert_eq!(s.get("admin/usage").await["total"], 1);
+    let usage = s.get("admin/usage").await;
+    assert_eq!(usage["total"], 3);
+    assert_eq!(usage["totals"]["end_reasons"]["done"], 1);
+    assert_eq!(usage["totals"]["end_reasons"]["rejected"], 2);
+    let next = &usage["logs"][0];
+    assert_eq!(next["pricing_snapshot"]["request_id"], "next");
+    assert_eq!(next["pricing_snapshot"]["http_status"], 402);
+    assert!(
+        next["pricing_snapshot"]["failure_reason"]
+            .as_str()
+            .unwrap()
+            .contains("可用余额不足")
+    );
+    close(&next["actual_cost"], 0.);
 }
 
 #[tokio::test]

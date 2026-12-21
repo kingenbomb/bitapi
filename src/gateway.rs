@@ -367,7 +367,7 @@ impl RequestState {
             self.out.usage = v["usage"].clone();
         }
         if !v["error"].is_null() {
-            return Err(Error::upstream("上游返回错误"));
+            return Err(provider_error(Error::upstream("上游返回错误"), &v["error"]));
         }
         for choice in v["choices"].as_array().into_iter().flatten() {
             let msg = choice.get("delta").unwrap_or(&choice["message"]);
@@ -394,6 +394,18 @@ impl RequestState {
         }
         Ok(())
     }
+    async fn fail(mut self, error: Error) -> Result<Response> {
+        self.out.http_status = Some(error.0.as_u16());
+        self.out
+            .failure_reason
+            .get_or_insert_with(|| error.log_reason());
+        self.finish("error").await?;
+        Err(error)
+    }
+    fn stream_error(&mut self, error: Error) -> &'static str {
+        self.out.failure_reason = Some(error.log_reason());
+        "error"
+    }
     async fn finish(mut self, reason: &'static str) -> Result<()> {
         let name = self.out.channel.clone();
         if reason == "done"
@@ -407,6 +419,18 @@ impl RequestState {
         }
         self.out.elapsed = self.started.elapsed().as_millis() as i64;
         self.out.reason = reason;
+        if reason != "done" && self.out.failure_reason.is_none() {
+            self.out.failure_reason = Some(
+                match reason {
+                    "client_gone" => "客户端已断开或长时间未接收响应",
+                    "idle_timeout" => "等待上游响应超时",
+                    "scanner_error" => "上游响应流读取或解析失败",
+                    "eof" => "上游在发送结束标记前断开连接",
+                    _ => "上游未返回完整的流式结果",
+                }
+                .into(),
+            );
+        }
         let alerts = &self.app.alerts;
         let channel = alerts.target.is_some().then(|| self.out.channel.clone());
         let result = self.ticket.settle(&self.app.db, self.out).await;
@@ -452,18 +476,25 @@ impl RequestState {
                 let event = match parser.push(byte) {
                     Ok(Some(data)) => data,
                     Ok(None) => continue,
-                    Err(_) => break 'read "scanner_error",
+                    Err(e) => {
+                        self.out.failure_reason = Some(e.log_reason());
+                        break 'read "scanner_error";
+                    }
                 };
                 if event.trim() == "[DONE]" {
                     break 'read if native.is_some() { "error" } else { "done" };
                 }
                 let mut value = match serde_json::from_str::<Value>(&event) {
                     Ok(v) if v.is_object() => v,
-                    _ => break 'read "scanner_error",
+                    _ => {
+                        self.out.failure_reason = Some("上游事件不是有效的 JSON 对象".into());
+                        break 'read "scanner_error";
+                    }
                 };
                 let done = if let Some(wire) = native {
-                    let Ok(done) = codex::terminal(&value) else {
-                        break 'read "error";
+                    let done = match codex::terminal(&value) {
+                        Ok(v) => v,
+                        Err(e) => break 'read self.stream_error(e),
                     };
                     if wire == Wire::Responses {
                         if let Some(names) = &names {
@@ -474,12 +505,13 @@ impl RequestState {
                         }
                         if done {
                             let result = &value["response"];
-                            let Ok(mut chat) = codex::completion(result) else {
-                                break 'read "error";
+                            let mut chat = match codex::completion(result) {
+                                Ok(v) => v,
+                                Err(e) => break 'read self.stream_error(e),
                             };
                             self.out.output.clear();
-                            if self.record(&mut chat).is_err() {
-                                break 'read "error";
+                            if let Err(e) = self.record(&mut chat) {
+                                break 'read self.stream_error(e);
                             }
                             terminal = Some((codex::frame(&value), value["response"].take()));
                             break 'read "done";
@@ -490,7 +522,7 @@ impl RequestState {
                                 .get_or_insert_with(|| self.started.elapsed().as_millis() as i64);
                             self.out.output.push_str(part);
                             if self.out.output.len() > 16 * 1024 * 1024 {
-                                break 'read "error";
+                                break 'read self.stream_error(Error::upstream("上游内容过长"));
                             }
                         }
                         match tokio::time::timeout(
@@ -506,14 +538,14 @@ impl RequestState {
                     value = match decoder.chat(&value, &self.ticket.model, done) {
                         Ok(Some(v)) => v,
                         Ok(None) => continue,
-                        Err(_) => break 'read "error",
+                        Err(e) => break 'read self.stream_error(e),
                     };
                     done
                 } else {
                     false
                 };
-                if self.record(&mut value).is_err() {
-                    break 'read "error";
+                if let Err(e) = self.record(&mut value) {
+                    break 'read self.stream_error(e);
                 }
                 if value.get("model").is_some() {
                     value["model"] = json!(self.ticket.model);
@@ -528,7 +560,7 @@ impl RequestState {
                     Ok(s) if s.is_empty() && done => break 'read "done",
                     Ok(s) if s.is_empty() => continue,
                     Ok(s) => Bytes::from(s),
-                    Err(_) => break 'read "error",
+                    Err(e) => break 'read self.stream_error(e),
                 };
                 match tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(item))).await {
                     Ok(Ok(())) => (),
@@ -549,6 +581,7 @@ impl RequestState {
             };
             bridge
                 .complete(&self.out.usage, self.ticket.input, estimate)
+                .inspect_err(|e| self.out.failure_reason = Some(e.log_reason()))
                 .ok()
         } else {
             None
@@ -618,7 +651,7 @@ fn choose(app: &App, routes: impl Iterator<Item = Route>) -> Result<(Route, Perm
         }
         return Ok((route, slot));
     }
-    Err(Error::limited())
+    Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
 }
 async fn choose_probe(
     app: &App,
@@ -658,6 +691,48 @@ pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) ->
 }
 pub async fn read_response(res: reqwest::Response) -> Result<Vec<u8>> {
     read_response_limit(res, 64 * 1024 * 1024).await
+}
+
+// Only translate known provider codes. A free-form message may echo the
+// prompt, credentials or account details, even in an otherwise valid reply.
+fn provider_reason(error: &Value) -> Option<&'static str> {
+    [&error["code"], &error["type"]]
+        .into_iter()
+        .find_map(|v| match text(v) {
+            "context_length_exceeded" | "prompt_too_long" => Some("输入超出模型上下文长度限制"),
+            "model_not_found" => Some("上游找不到所选模型"),
+            "content_filter" | "content_policy_violation" => Some("上游内容审核未通过"),
+            "insufficient_quota" | "billing_hard_limit_reached" => Some("上游账号额度不足"),
+            "rate_limit_exceeded" | "rate_limit_error" => Some("上游请求频率超限"),
+            "invalid_api_key" | "authentication_error" => Some("上游身份验证失败"),
+            "permission_denied" | "permission_error" => Some("上游拒绝访问该资源"),
+            "overloaded_error" => Some("上游服务过载"),
+            "invalid_request_error" => Some("上游拒绝请求参数"),
+            _ => None,
+        })
+}
+fn provider_error(error: Error, detail: &Value) -> Error {
+    match provider_reason(detail) {
+        Some(reason) => error.with_log_reason(reason),
+        None => error,
+    }
+}
+pub(crate) async fn http_failure(res: reqwest::Response, error: Error) -> Error {
+    let status = res.status().as_u16();
+    let Ok(Ok(raw)) = tokio::time::timeout(
+        Duration::from_millis(200),
+        read_response_limit(res, 32 * 1024),
+    )
+    .await
+    else {
+        return error;
+    };
+    if let Ok(body) = serde_json::from_slice::<Value>(&raw)
+        && let Some(reason) = provider_reason(&body["error"])
+    {
+        return error.with_log_reason(format!("上游返回 HTTP {status}，{reason}"));
+    }
+    error
 }
 async fn plugin(app: &App, r: &Route, body: &Value) -> Result<reqwest::Response> {
     if r.provider == "anthropic-messages" {
@@ -958,10 +1033,38 @@ fn same_budget(a: &Value, b: &Value) -> bool {
         .all(|&k| a[k] == b[k])
 }
 
-async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Result<Response> {
+struct Invocation {
+    call: Arc<Call>,
+    reserved: bool,
+}
+
+async fn forward(
+    app: App,
+    request: &mut Invocation,
+    kind: &'static str,
+    rid: String,
+) -> Result<Response> {
+    let cx = Arc::get_mut(&mut request.call).ok_or_else(Error::internal)?;
+    if kind == "compact" && !cx.body["input"].is_array() && !cx.body["input"].is_string() {
+        return Err(Error::bad("缺少 input"));
+    }
+    if kind == "embeddings" {
+        let i = &cx.body["input"];
+        if !(i.as_str().is_some_and(|s| !s.is_empty())
+            || i.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            return Err(Error::bad("input 不能为空"));
+        }
+    }
+    if !cx.body["stream"].is_null()
+        && (!cx.body["stream"].is_boolean() || cx.body["stream"] == true && kind != "chat")
+    {
+        return Err(Error::bad("stream 参数无效"));
+    }
+    required(&cx.body, "model")?;
     let wire = Wire::for_path(&cx.path);
     let mut continuation = if wire == Wire::Responses || kind == "compact" {
-        Some(responses::prepare(&app, &mut cx).await?)
+        Some(responses::prepare(&app, cx).await?)
     } else {
         None
     };
@@ -969,7 +1072,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         .as_ref()
         .map(|v| (v.scope.clone(), v.preferred));
     let mut hooks = if wire == Wire::Chat && kind == "chat" {
-        market::hooks::before(&app, &mut cx).await?
+        market::hooks::before(&app, cx).await?
     } else {
         vec![]
     };
@@ -991,7 +1094,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     }
     let image_edit = cx.image_edit.take();
     let is_image_edit = image_edit.is_some();
-    let cx = Arc::new(cx);
+    let cx = request.call.clone();
     let q = cx.clone();
     let worker = app.clone();
     // Use a single blocking task for normal calls. Only synchronous audit needs
@@ -1074,8 +1177,10 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                         prefer_gpt_session(&mut choices, &cache_session_key(&q, &who), preferred);
                     }
                     let mut options = choices.into_iter();
-                    let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)?;
-                    throttle(&worker, format!("rpm:{}", who.uid), who.rpm)?;
+                    let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)
+                        .map_err(|e| e.with_log_reason("已达到用户并发上限"))?;
+                    throttle(&worker, format!("rpm:{}", who.uid), who.rpm)
+                        .map_err(|e| e.with_log_reason("已达到用户每分钟请求上限"))?;
                     let mut blocked = std::collections::HashSet::<String>::new();
                     let (route, slot, probe_token) = loop {
                         let (candidate, slot) = choose(
@@ -1129,6 +1234,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             app.db.reserve(reserve).await?
         }
     };
+    // From here on only the ticket can publish usage, including on settlement retry.
+    request.reserved = true;
     let started = Instant::now();
     const MAX_ATTEMPTS: usize = 5;
     let mut attempts = 0usize;
@@ -1159,13 +1266,14 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             .as_ref()
             .map(UpstreamTrace::from_response)
             .unwrap_or_default();
-        let (status, error) = match result {
+        let (status, error, failed_response) = match result {
             Ok(r) if r.status().is_success() => break Ok(r),
             Ok(r) => (
                 r.status().as_u16(),
                 Error::upstream(format!("上游返回 HTTP {}", r.status().as_u16())),
+                Some(r),
             ),
-            Err(e) => (e.0.as_u16(), e),
+            Err(e) => (e.0.as_u16(), e, None),
         };
         diagnostics::rejected(&app, &route, status).await;
         if attempts < MAX_ATTEMPTS
@@ -1181,7 +1289,10 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             continue;
         }
         upstream_failure = status >= 500;
-        break Err(error);
+        break Err(match failed_response {
+            Some(res) => http_failure(res, error).await,
+            None => error,
+        });
     };
     drop(image_edit);
     let upstream_responses = route.responses_upstream;
@@ -1196,6 +1307,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         slot,
         out: Outcome {
             reason: "error",
+            failure_reason: None,
+            http_status: None,
             user_agent: audit::agent(cx.header("user-agent")),
             upstream_endpoint: trace.endpoint,
             upstream_request_id: trace.id,
@@ -1212,18 +1325,14 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     };
     let mut res = match response {
         Ok(v) => v,
-        Err(e) => {
-            ctx.finish("error").await?;
-            return Err(e);
-        }
+        Err(e) => return ctx.fail(e).await,
     };
     if ctx.ticket.stream {
         res = match codex::identify(res, 64 * 1024 * 1024).await {
             Ok(v) => v,
             Err(e) => {
                 ctx.upstream_failure = true;
-                ctx.finish("error").await?;
-                return Err(e);
+                return ctx.fail(e).await;
             }
         };
     }
@@ -1240,8 +1349,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                 Ok(v) => v,
                 Err(e) => {
                     ctx.upstream_failure = true;
-                    ctx.finish("error").await?;
-                    return Err(e);
+                    return ctx.fail(e).await;
                 }
             };
             let kind = if v["status"] == "incomplete" {
@@ -1259,8 +1367,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
                 res.extensions_mut().insert(names);
             }
         } else if !mime.starts_with("text/event-stream") {
-            ctx.finish("error").await?;
-            return Err(Error::upstream("上游未返回事件流"));
+            return ctx.fail(Error::upstream("上游未返回事件流")).await;
         }
         let (tx, rx) = mpsc::channel(12);
         let bridge = Bridge::new(wire, &cx.body, &ctx.ticket.model);
@@ -1281,8 +1388,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             Ok(v) => v,
             Err(e) => {
                 ctx.upstream_failure = true;
-                ctx.finish("error").await?;
-                return Err(e);
+                return ctx.fail(e).await;
             }
         }
     } else {
@@ -1290,8 +1396,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             Ok(raw) => raw,
             Err(e) => {
                 ctx.upstream_failure = true;
-                ctx.finish("error").await?;
-                return Err(e);
+                return ctx.fail(e).await;
             }
         };
         if kind == "speech"
@@ -1304,8 +1409,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         match serde_json::from_slice::<Value>(&raw) {
             Ok(v) if v.is_object() => v,
             _ => {
-                ctx.finish("error").await?;
-                return Err(Error::upstream("上游返回格式错误"));
+                return ctx.fail(Error::upstream("上游返回格式错误")).await;
             }
         }
     };
@@ -1316,10 +1420,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
     if upstream_responses && !direct {
         v = match codex::completion(&v) {
             Ok(v) => v,
-            Err(e) => {
-                ctx.finish("error").await?;
-                return Err(e);
-            }
+            Err(e) => return ctx.fail(e).await,
         };
     }
     let recorded = if direct {
@@ -1335,8 +1436,13 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
         || matches!(kind, "image" | "embeddings" | "video")
             && !v["data"].as_array().is_some_and(|a| !a.is_empty())
     {
-        ctx.finish("error").await?;
-        return Err(Error::upstream("上游返回空结果或错误"));
+        let mut error = Error::upstream("上游返回空结果或错误");
+        if let Err(cause) = recorded {
+            ctx.out.failure_reason = Some(cause.log_reason());
+        } else {
+            error = error.with_log_reason("上游返回空结果或缺少必要字段");
+        }
+        return ctx.fail(error).await;
     }
     if v.get("model").is_some() {
         v["model"] = json!(ctx.ticket.model);
@@ -1353,10 +1459,7 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
             .and_then(|_| bridge.complete(&ctx.out.usage, ctx.ticket.input, estimate))
         {
             Ok((_, result)) => v = result,
-            Err(e) => {
-                ctx.finish("error").await?;
-                return Err(e);
-            }
+            Err(e) => return ctx.fail(e).await,
         }
     }
     if !hooks.is_empty() {
@@ -1378,19 +1481,8 @@ async fn forward(app: App, mut cx: Call, kind: &'static str, rid: String) -> Res
 }
 pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
     let worker = app.clone();
-    if (cx.path.starts_with("/v1/messages")
-        || cx.path.starts_with("/backend-api/codex/")
-        || cx.path.starts_with("/v1/responses"))
-        && cx.header("authorization").is_empty()
-        && !cx.header("x-api-key").is_empty()
-    {
-        let value = format!("Bearer {}", cx.header("x-api-key"));
-        cx.headers.insert(
-            header::AUTHORIZATION,
-            value.parse().map_err(|_| Error::unauthorized())?,
-        );
-    }
-    let kind = match (cx.method.as_str(), cx.path.as_str()) {
+    normalize_auth(&mut cx)?;
+    match (cx.method.as_str(), cx.path.as_str()) {
         ("POST", "/v1/messages/count_tokens") => {
             let result=app.db.run(move|c|{
                 let who=Identity::load(c,&cx,&worker)?;
@@ -1426,6 +1518,30 @@ pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
             }
             return Ok(Json(json!({"object":"list","data":data})).into_response());
         }
+        _ => (),
+    }
+    let kind = model_endpoint(&mut cx).ok_or_else(Error::missing)?;
+    invoke(app, cx, Ok(kind)).await
+}
+
+fn normalize_auth(cx: &mut Call) -> Result<()> {
+    if (cx.path.starts_with("/v1/messages")
+        || cx.path.starts_with("/backend-api/codex/")
+        || cx.path.starts_with("/v1/responses"))
+        && cx.header("authorization").is_empty()
+        && !cx.header("x-api-key").is_empty()
+    {
+        let value = format!("Bearer {}", cx.header("x-api-key"));
+        cx.headers.insert(
+            header::AUTHORIZATION,
+            value.parse().map_err(|_| Error::unauthorized())?,
+        );
+    }
+    Ok(())
+}
+
+fn model_endpoint(cx: &mut Call) -> Option<&'static str> {
+    Some(match (cx.method.as_str(), cx.path.as_str()) {
         (
             "POST",
             "/v1/chat/completions"
@@ -1433,36 +1549,25 @@ pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
             | "/v1/responses"
             | "/backend-api/codex/responses",
         ) => "chat",
-        ("POST", "/backend-api/codex/responses/compact" | "/v1/responses/compact") => {
-            if !cx.body["input"].is_array() && !cx.body["input"].is_string() {
-                return Err(Error::bad("缺少 input"));
-            }
-            "compact"
-        }
-        ("POST", "/v1/embeddings") => {
-            let i = &cx.body["input"];
-            if !(i.as_str().is_some_and(|s| !s.is_empty())
-                || i.as_array().is_some_and(|a| !a.is_empty()))
-            {
-                return Err(Error::bad("input 不能为空"));
-            }
-            "embeddings"
-        }
+        ("POST", "/backend-api/codex/responses/compact" | "/v1/responses/compact") => "compact",
+        ("POST", "/v1/embeddings") => "embeddings",
         ("POST", "/v1/images/generations" | "/v1/images/edits") => "image",
         ("POST", "/v1/audio/speech") => "speech",
         ("POST", "/v1/audio/transcriptions") => "transcription",
         ("POST", "/v1/videos/generations") => "video",
-        _ => edition::current()
-            .channels
-            .and_then(|e| e.endpoint(&mut cx))
-            .ok_or_else(Error::missing)?,
-    };
-    if !cx.body["stream"].is_null()
-        && (!cx.body["stream"].is_boolean() || cx.body["stream"] == true && kind != "chat")
-    {
-        return Err(Error::bad("stream 参数无效"));
+        _ => edition::current().channels?.endpoint(cx)?,
+    })
+}
+
+pub(crate) async fn reject_input(app: &App, mut cx: Call, error: Error) -> Result<Response> {
+    if model_endpoint(&mut cx).is_none() {
+        return Err(error);
     }
-    required(&cx.body, "model")?;
+    normalize_auth(&mut cx)?;
+    invoke(app, cx, Err(error)).await
+}
+
+async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<Response> {
     let rid = match cx.header("x-request-id") {
         "" => auth::random_hex::<16>(),
         s if s.len() <= 128
@@ -1471,18 +1576,53 @@ pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
         {
             s.to_owned()
         }
-        _ => return Err(Error::bad("无效的请求编号")),
+        _ => {
+            if kind.is_ok() {
+                kind = Err(Error::bad("无效的请求编号"));
+            }
+            auth::random_hex::<16>()
+        }
     };
-    // The accounting task owns the reservation even if the HTTP caller disconnects.
-    let mut res = tokio::spawn(forward(app.clone(), cx, kind, rid.clone()))
-        .await
-        .map_err(|_| Error::internal())??;
+    // Finish recording the outcome even if the HTTP caller disconnects.
+    let worker = app.clone();
+    let id = rid.clone();
+    let result = tokio::spawn(async move {
+        let started = Instant::now();
+        let mut request = Invocation {
+            call: Arc::new(cx),
+            reserved: false,
+        };
+        let result = match kind {
+            Ok(kind) => forward(worker.clone(), &mut request, kind, id.clone()).await,
+            Err(error) => Err(error),
+        };
+        if !request.reserved
+            && let Err(error) = &result
+        {
+            let elapsed = started.elapsed().as_millis() as i64;
+            let error = error.clone();
+            let db = worker.db.clone();
+            if db
+                .run(move |c| {
+                    wallet::record_rejection(c, &worker, &request.call, &id, &error, elapsed)
+                })
+                .await
+                .is_err()
+            {
+                eprintln!("Could not record rejected gateway request");
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|_| Error::internal())?;
+    let mut res = result.map_err(|e| e.with_request_id(rid.clone()))?;
     res.headers_mut()
         .insert("x-request-id", rid.parse().map_err(|_| Error::internal())?);
     Ok(res)
 }
 
-pub(crate) async fn playground(app: &App, mut cx: Call, user: Value) -> Result<Response> {
+async fn prepare_playground(app: &App, cx: &mut Call, user: Value) -> Result<()> {
     if cx.path.ends_with("/chat") {
         if !app
             .db
@@ -1496,7 +1636,7 @@ pub(crate) async fn playground(app: &App, mut cx: Call, user: Value) -> Result<R
         }
         cx.body["stream"] = json!(true);
         cx.path = "/v1/chat/completions".into();
-        return handle(app, cx).await;
+        return Ok(());
     }
     let body = &cx.body;
     let model = required(body, "model")?;
@@ -1561,8 +1701,18 @@ pub(crate) async fn playground(app: &App, mut cx: Call, user: Value) -> Result<R
         _ => return Err(Error::bad("未知的媒体类型")),
     }
     .to_owned();
-    let speech = kind == "speech";
     cx.body = payload;
+    Ok(())
+}
+
+pub(crate) async fn playground(app: &App, mut cx: Call, user: Value) -> Result<Response> {
+    if let Err(error) = prepare_playground(app, &mut cx, user).await {
+        return invoke(app, cx, Err(error)).await;
+    }
+    if cx.path == "/v1/chat/completions" {
+        return handle(app, cx).await;
+    }
+    let speech = cx.path == "/v1/audio/speech";
     let res = handle(app, cx).await?;
     let (parts, body) = res.into_parts();
     let bytes = to_bytes(body, 64 * 1024 * 1024)

@@ -154,7 +154,8 @@ pub(crate) async fn before(app: &App, cx: &mut Call) -> Result<Chain> {
                 .ok()
                 .filter(|s| s.is_client_error())
                 .unwrap_or(StatusCode::FORBIDDEN);
-            return Err(Error::new(status, text(&reject["message"]).to_string()));
+            return Err(Error::new(status, text(&reject["message"]).to_string())
+                .with_log_reason("请求被中间件拒绝"));
         }
         let mut next = r["body"].take();
         required(&next, "model")?;

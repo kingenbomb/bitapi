@@ -332,7 +332,7 @@ fn summary(c: &Connection, cx: &Call) -> Result<Value> {
     )?;
     Ok(
         json!({"totals":total,"channels":grouped.into_values().collect::<Vec<_>>(),"categories":cats,"generated_at":now(),
-        "unassigned_today":scalar(c,"SELECT count(*) FROM usage_logs WHERE upstream_account_id IS NULL AND created_at>=?",[reports::today()])?,
+        "unassigned_today":scalar(c,"SELECT count(*) FROM usage_logs WHERE upstream_account_id IS NULL AND created_at>=? AND coalesce(billing_mode,'')<>'unmetered'",[reports::today()])?,
         "tracking_since":setting(c,"pool_usage_tracking_since",Value::Null)?}),
     )
 }

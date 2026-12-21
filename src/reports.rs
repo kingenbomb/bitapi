@@ -44,7 +44,7 @@ pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
         if int(&g[field]) > 0 {
             let used = one(
                 c,
-                "SELECT count(*) requests,coalesce(sum(input_tokens+output_tokens),0) tokens FROM usage_logs WHERE user_id=? AND created_at>=?",
+                "SELECT count(*) requests,coalesce(sum(input_tokens+output_tokens),0) tokens FROM usage_logs WHERE user_id=? AND created_at>=? AND coalesce(billing_mode,'')<>'unmetered'",
                 params![uid, start],
             )?;
             value[field] = g[field].clone();
@@ -806,7 +806,12 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
     } else {
         fields.extend(["team_id", "member_id", "holder_id", "seat_id", "endpoint"]);
     }
-    fields.extend(["upstream_endpoint", "user_agent"]);
+    fields.extend([
+        "upstream_endpoint",
+        "user_agent",
+        "http_status",
+        "failure_reason",
+    ]);
     let mut data = fields.join(",");
     data.push_str("\r\n");
     let logs = usage(c, cx, uid)?;

@@ -4821,7 +4821,7 @@
         effort:"思考等级",resolution:"图片分辨率",min_cost:"最低费用 ($)",max_cost:"最高费用 ($)",min_tokens:"最少 Token",
         max_tokens:"最多 Token",min_ms:"总耗时大于 (ms)",max_ms:"总耗时上限 (ms)",min_first_ms:"首字大于 (ms)",max_first_ms:"首字上限 (ms)"};
       const withCodes = list => list.map(({ label, value }) => ({ label: label + "(" + value + ")", value }));
-      const choices={mode:withCodes(MODE_OPTS),policy:[...withCodes(POLICY_OPTS),{value:"subscription",label:"订阅套餐"}],
+      const choices={mode:withCodes([...MODE_OPTS,{value:"unmetered",label:MODE.unmetered}]),policy:[...withCodes(POLICY_OPTS),{value:"subscription",label:"订阅套餐"}],
         stream:[{value:true,label:"流式"},{value:false,label:"非流式"}],
         resolution:["1K","2K","4K"].map(value=>({label:value,value})),
         effort:["none","minimal","low","medium","high","xhigh","max"].map(value=>({label:value,value}))};
@@ -4946,7 +4946,7 @@
         <n-input v-model:value="f.email" clearable placeholder="完整用户邮箱" @update:value="v=>{if(v) f.uid=''}"/>
         <n-input v-model:value="f.uid" clearable placeholder="用户 ID" @update:value="v=>{if(v) f.email=''}"/>
         <n-input clearable v-model:value="f.client_ip" placeholder="客户端 IP"/>
-        <n-select clearable v-model:value="f.reason" :disabled="f.failed" :options="Object.entries({...END_TEXT,error:'上游失败'}).map(([value,label])=>({value,label}))" placeholder="结束原因"/>
+        <n-select clearable v-model:value="f.reason" :disabled="f.failed" :options="Object.entries(END_TEXT).map(([value,label])=>({value,label}))" placeholder="结束原因"/>
         <template v-for="(label,k) in searchFields" :key="k">
           <n-select v-if="choices[k]" clearable v-model:value="f[k]" :placeholder="label" :options="choices[k]"/>
           <n-input v-else-if="k.endsWith('_id')" clearable :placeholder="label" v-model:value="f[k]"/>
@@ -4962,7 +4962,7 @@
         <span v-if="!error" :class="{'admin-error':totals.failed}">异常 {{nf(totals.failed)}} 次</span>
         <span v-if="!error" :title="'有效样本 '+nf(totals.frt_samples)+' 条'">平均首字 {{duration(totals.frt_ms)}}</span>
         <span v-if="pending" class="admin-warning" role="status">条件已修改，待查询</span>
-        <n-button v-if="exactMatch" @click="openDetail(exactMatch)">查看这笔费用</n-button>
+        <n-button v-if="exactMatch" @click="openDetail(exactMatch)">{{exactMatch.ok?'查看这笔费用':'查看失败原因'}}</n-button>
       </div>
       <QueryActions :loading="loading" :exporting="exporting" :export-disabled="exportDisabled"
         @reset="reset" @query="query" @export="exportCsv"/>
@@ -4980,11 +4980,11 @@
       <div class="admin-related">
         <a v-if="detail.userId>0" :href="adminLink('users',{user_id:detail.userId})">用户 #{{detail.userId}} ↗</a>
         <a v-if="detail.channel" :href="adminLink('channels',{channel:detail.channel})">渠道配置 ↗</a>
-        <a v-if="detail.model" :href="adminLink('models',{model:detail.model})">模型资料 ↗</a>
+        <a v-if="detail.model && detail.model!=='—'" :href="adminLink('models',{model:detail.model})">模型资料 ↗</a>
         <a v-if="detail.keyId" :href="adminLink('logs',{api_key_id:detail.keyId,user_id:detail.userId})">同一密钥 ↗</a>
       </div>
       <n-alert v-if="!detail.ok" type="error" :bordered="false" :show-icon="false"
-        title="请求未正常结束">{{ END_TEXT[detail.end] || detail.end }}</n-alert>
+        title="失败原因">{{ detail.failure }}</n-alert>
       <n-descriptions :column="1" label-placement="left" size="small"
         :label-style="{opacity:.62,width:'84px',whiteSpace:'nowrap'}">
         <n-descriptions-item label="时间"><span :style="MONO">{{ absTime(detail.t) }}</span></n-descriptions-item>
@@ -5007,7 +5007,7 @@
           <a v-if="detail.ledgerId" :href="adminLink('ledger',{user_id:detail.userId,entry_id:detail.ledgerId})" class="console-text-link">{{detail.ledger}} ↗</a>
           <span v-else>{{detail.ledger}}</span>
         </n-descriptions-item>
-        <n-descriptions-item label="价目来源">{{ detail.source || '未记录' }}</n-descriptions-item>
+        <n-descriptions-item v-if="detail.mode!=='unmetered'" label="价目来源">{{ detail.source || '未记录' }}</n-descriptions-item>
         <n-descriptions-item label="模型 / 渠道"><code :style="MONO">{{ detail.model }}</code> · {{ detail.channel || '—' }}</n-descriptions-item>
         <n-descriptions-item label="请求 ID"><span :style="MONO" style="font-size:12px">{{ detail.rid || '—' }}</span></n-descriptions-item>
         <n-descriptions-item label="Token">输入 {{ nf(detail.i) }} · 输出 {{ nf(detail.o) }}
@@ -5032,7 +5032,8 @@
           <template v-if="detail.fallbackFirst"> · 非流式，使用总耗时</template>
           <template v-if="tpsOf(detail)"> · {{ tpsOf(detail) }} t/s</template>
         </n-descriptions-item>
-        <n-descriptions-item label="策略 / 模式">{{ detail.policy || '—' }} / {{ detail.mode }}
+        <n-descriptions-item v-if="detail.mode==='unmetered'" label="计费模式">未计量，不扣费</n-descriptions-item>
+        <n-descriptions-item v-else label="策略 / 模式">{{ detail.policy || '—' }} / {{ detail.mode }}
           <template v-if="detail.tier === 'long'"> · 长上下文档</template></n-descriptions-item>
       </n-descriptions>
       <n-button size="small" secondary @click="copyRid">复制请求 ID</n-button>
