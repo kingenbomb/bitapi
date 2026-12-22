@@ -7,9 +7,9 @@ const path = require('node:path');
 const read = name => fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
 
 // Run the actual Vue state and page handlers. Only browser I/O is simulated.
-async function page(name, storage = new Map(), keys) {
+async function page(name, storage = new Map(), keys, rate) {
   const mounted = [], sent = [], events = {}, reads = [], fetched = [];
-  const model = {model:'fixture',chat:true,kind:'image',formats:[],billing_mode:'token'};
+  const model = {model:'fixture',chat:true,kind:'image',formats:[],billing_mode:'token',input_price:1};
   const info = {project:{id:'personal-1'}, keys:keys ?? [7,8].map(id=>({
     id, team_id:id, team:'test-'+id, status:'active', allowed_models:[],
   }))};
@@ -36,7 +36,7 @@ async function page(name, storage = new Map(), keys) {
     async api(method,url,body) {
       if(url==='/keys')return info;
       if(url==='/subscriptions')return {items:[]};
-      if(url.startsWith('/models'))return {policy:'balance',data:[model]};
+      if(url.startsWith('/models'))return {policy:'balance',rate_multiplier:rate,data:[model]};
       if(url==='/media/models')return {items:[model]};
       if(url==='/playground/media'){sent.push(body);return {request_id:'demo',data:[]};}
       if(url.startsWith('/usage'))return {recent:[context.row]};
@@ -159,6 +159,16 @@ test('pending picker, paste, drop and URL reuse block generation until bytes are
   reads.shift()();
   await pending;
   assert.equal(images.refs.length,0);
+});
+
+test('a zero rate remains zero in the playground and its provisional bill',async()=>{
+  const {view:p}=await page('Playground',new Map(),[],0);
+  assert.equal(p.multiplier.value,0);
+  p.turns.value=[{role:'assistant',model:'fixture',ms:30,usage:{prompt_tokens:1000000}}];
+  const bill=p.turnBills.value[0];
+  assert.equal(bill.ratio,0);
+  assert.equal(bill.listText,'$1');
+  assert.equal(bill.costText,'$0');
 });
 
 test('bill rows use frozen 30m and 12h rates, with base-price fallback for invalid splits',async()=>{

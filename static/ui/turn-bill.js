@@ -150,7 +150,7 @@
       const ctxMax = Number(m?.context_length || m?.max_context || 0) || null;
       const b = t.bill;
       let settled = false, mode = m?.billing_mode || "per_token", free = false, perReq = false;
-      let ratio = multiplier.value || 1, tier = null;
+      let ratio = multiplier.value ?? 1, tier = null;
       let iTok = 0, oTok = 0, crTok = 0, cwTok = 0, ctxTok = 0;
       let px = null, perPrice = null, units = null, listCost = null, actualCost = null;
       let frt = t.frt, ms = t.ms;

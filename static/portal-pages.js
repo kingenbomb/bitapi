@@ -3607,7 +3607,7 @@
       const showCatalog = r => {
         seat.value=r.seat_id;
         policy.value = POLICY[r.policy] || r.policy;
-        multiplier.value = r.rate_multiplier || 1;
+        multiplier.value = r.rate_multiplier ?? 1;
         /* 只留对话模型:chat 位由渠道的 CAP_CHAT 声明,图/视频渠道进不来。
            折叠卡的卡名不是可调用名 —— 有 variants 就展开成每个规格的调用名,
            否则选中后发给 /api/playground/chat 会吃 404 unknown model。 */

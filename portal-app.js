@@ -797,7 +797,7 @@ ${Ext.callbackView || ''}
     </div>
     <div class="crrow">
       <span class="crk">分组 · 倍率</span>
-      <span class="crv">{{ b.group || '—' }} ×{{ b.rate_multiplier || 1 }}</span>
+      <span class="crv">{{ b.group || '—' }} ×{{ b.rate_multiplier ?? 1 }}</span>
     </div>
     <n-button size="tiny" type="primary" block style="margin-top:11px"
       @click="go('wallet')">{{$site.features.recharge===false?'查看钱包':'去充值'}}</n-button>

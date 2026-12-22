@@ -356,7 +356,11 @@ test('account groups follow explicit bindings and per-user rates override rather
   await patch(id,{expected_user_rates:spec.user_rates,user_rates:{1:-1}},400);
   await patch(id,{expected_user_rates:spec.user_rates,user_rates:{999999:1}},400);
   assert.deepEqual(await listing(personal.key),['dynamic']);
-  await patch(id,{expected_user_rates:spec.user_rates,user_rates:{}});
+  await patch(id,{expected_user_rates:spec.user_rates,user_rates:{1:0}});
+  assert.equal((await api('/api/models?api_key_id='+personal.id,null,token)).rate_multiplier,0);
+  await chat();
+  assert.equal(await balance(),previous-0.25);
+  await patch(id,{expected_user_rates:{1:0},user_rates:{}});
   await chat();
   assert.equal(await balance(),previous-2.25);
   await patch(id,{key_user_ids:[],expected_key_user_ids:[1]});
@@ -365,7 +369,7 @@ test('account groups follow explicit bindings and per-user rates override rather
   assert.deepEqual(await listing(key),[]);
   assert.deepEqual((await api('/api/models',null,token)).data,[]);
   await api('/v1/chat/completions',{model:'dynamic',messages:[{role:'user',content:'denied'}]},key,503);
-  assert.equal(calls,2);
+  assert.equal(calls,3);
 });
 
 test('linked pricing follows changes by group without renaming the upstream model or repricing history', async t => {
