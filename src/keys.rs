@@ -54,7 +54,6 @@ fn available_in(
         }
         for name in list_values(&ch["models"])? {
             if !channels::has(&ch["paused_models"], &name)
-                && matches_name(&g["supported_models"], &name)
                 && access.allows(g, text(&ch["name"]), &name)
             {
                 set.insert(name);
@@ -86,7 +85,8 @@ pub(crate) fn selected_group(c: &Connection, uid: i64, gid: i64) -> Result<Value
         ));
     }
     g.as_object_mut().unwrap().remove("key_user_ids");
-    g["supported_models"] = decode(&g["supported_models"], json!([]));
+    g.as_object_mut().unwrap().remove("supported_models");
+    apply_user_rate(c, &mut g, uid)?;
     Ok(g)
 }
 
@@ -127,15 +127,11 @@ fn fields(b: &Value, rec: &Value) -> Result<Value> {
         json!({"name":name,"expires_at":int(&expires),"quota":num(&quota),"allowed_ips":ips,"allowed_models":models}),
     )
 }
-fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
-    let uid = int(&u["id"]);
-    let mut g = group(c, u)?;
-    let team = cx.n("team_id", 0);
-    let mut scopes = json!({});
+pub(crate) fn priced_models(c: &Connection) -> Result<impl Fn(&Value) -> Result<Vec<String>> + '_> {
     let channels = channels::load(c)?;
     let access = crate::pool::ModelAccess::load(c, &channels)?;
     let prices = crate::pricing::list(c)?;
-    let models = |group: &Value| -> Result<Vec<String>> {
+    Ok(move |group: &Value| {
         let mut names = Vec::new();
         for name in available_in(&channels, &access, group)? {
             if !crate::pricing::rate(c, &prices, &name, int(&group["id"]))?.is_null() {
@@ -143,9 +139,16 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
             }
         }
         Ok(names)
-    };
+    })
+}
+fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+    let uid = int(&u["id"]);
+    let mut g = group(c, u)?;
+    let team = cx.n("team_id", 0);
+    let mut scopes = json!({});
+    let models = priced_models(c)?;
     if portal::site(c)?["features"]["teams"] == true {
-        for payer in rows(c,"SELECT m.team_id,u.group_id,u.plan_group_id,u.plan_expires_at
+        for payer in rows(c,"SELECT m.team_id,u.id,u.group_id,u.plan_group_id,u.plan_expires_at
            FROM team_members m JOIN teams t ON t.id=m.team_id JOIN users u ON u.id=CASE WHEN EXISTS(
            SELECT 1 FROM team_seats x JOIN customer_subscriptions s ON x.subscription_id=s.id JOIN subscription_periods p ON p.id=s.current_period
            WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1) THEN m.user_id ELSE t.owner_id END
@@ -165,6 +168,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
             .filter(|v| selectable(v, uid))
         {
             let mut item = crate::catalog::info(group);
+            apply_user_rate(c, &mut item, uid)?;
             portal::preserve_large_ids(&mut item, &["id"]);
             item["key_access"] = group["key_access"].clone();
             item["models"] = json!(models(group)?);
@@ -226,9 +230,10 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         portal::preserve_large_ids(&mut k, &["id", "route_group_id"]);
         out.push(k);
     }
+    let available = models(&g)?;
     Ok(
         json!({"stats":{"total":out.len(),"active":active,"cost_today":cost_today,"cost_all":total},"keys":out,
-      "available_models":models(&g)?,"group":g["name"],"group_models":g["supported_models"],"owner":u["email"],
+      "available_models":available,"group":g["name"],"group_models":available,"owner":u["email"],
       "project":portal::project(uid),"team_scopes":scopes,"route_groups":choices}),
     )
 }

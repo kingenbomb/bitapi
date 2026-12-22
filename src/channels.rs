@@ -914,7 +914,7 @@ pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<
     put_setting(c, "disabled_channels", &json!(disabled))?;
     Ok(disabled)
 }
-pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
+pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Result<Value> {
     let b = &cx.body;
     if path.is_empty() && cx.method == "GET" {
         return list(c);
@@ -958,8 +958,11 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
             return Err(Error::bad("请在号池管理原生账号"));
         }
         match (cx.method.as_str(), path) {
-            ("POST", []) => save(tx, b, None),
-            ("PATCH", [name]) => save(tx, b, Some(name)),
+            ("POST", []) | ("PATCH", [_]) => {
+                let result = save(tx, b, path.first().copied())?;
+                crate::pricing::apply_links(tx, b, &b["models"], uid)?;
+                Ok(result)
+            }
             ("DELETE", [name]) => {
                 let n = tx.execute("DELETE FROM accounts WHERE channel=?", [*name])?;
                 tx.execute("DELETE FROM channels WHERE name=?", [*name])?;
@@ -986,6 +989,9 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> 
                     }
                 }
                 let n = ids.len();
+                if n > 0 {
+                    crate::pricing::apply_links(tx, b, &b["account"]["model_routes"], uid)?;
+                }
                 let pool = one(
                     tx,
                     "SELECT COUNT(*) total,SUM(status='active') active FROM accounts WHERE channel=?",

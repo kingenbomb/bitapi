@@ -965,7 +965,7 @@
   const DUR_PRESETS = [["小时卡", 1], ["6 小时", 6], ["天卡", 24], ["3 天", 72],
     ["周卡", 168], ["月卡", 720], ["不限时", 0]];
 
-  const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, models: ["*"], key_access:"assigned",key_user_ids:[],account_ids:[],
+  const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, user_rates:{}, key_access:"assigned",key_user_ids:[],account_ids:[],
     billing_policy: "free", concurrency_limit: 0, daily_limit: 0, weekly_limit: 0,
     monthly_limit: 0, limit_unit: "requests", is_default: 0,
     listed: 0, price: 0, duration_hours: 24, notes: "" });
@@ -987,17 +987,18 @@
       const busy = ref(false);
       const g = reactive(NEW_GROUP());
       const modes=[{label:"按用户或套餐分配",value:"assigned"},{label:"公开分组",value:"public"},{label:"专属分组",value:"exclusive"}];
-      const params=adminParams(), focus=Number(params.get("account")), target=P.userIdValue(params.get("user"));
+      const params=adminParams(), focus=P.userIdValue(params.get("account")), target=P.userIdValue(params.get("user"));
       let initial=true, revision=0;
       const bound=ref([]), linking=ref(false), readError=ref("");
       const lookup=(field,path,kind,label)=>{
         const options=ref([]),loading=ref(false);
         let seq=0;
         const merge=items=>{
-          const map=new Map(options.value.filter(o=>g[field].includes(o.value)).map(o=>[o.value,o]));
+          const keep=new Set(g[field]);
+          const map=new Map(options.value.filter(o=>keep.has(o.value) || (kind==="users" && Object.hasOwn(g.user_rates,o.value))).map(o=>[o.value,o]));
           for(const row of items) {
-            if(kind==="users") P.restoreRecordIds(row, ["id"]);
-            map.set(row.id,{value:row.id,label:label(row),disabled:!!row.shared_key});
+            if(typeof row.id!=="string")P.restoreRecordIds(row, ["id"]);
+            map.set(row.id,{value:row.id,label:label(row)});
           }
           for(const value of g[field])if(!map.has(value))map.set(value,{value,label:"#"+value});
           options.value=[...map.values()];
@@ -1013,17 +1014,50 @@
           }catch(e){if(seq===token)msg.error(e.message);}
           finally{if(seq===token)loading.value=false;}
         };
-        return reactive({options,loading,search,reset:items=>{++seq;options.value=[];merge(items);}});
+        return reactive({options,loading,search,merge,reset:items=>{++seq;loading.value=false;options.value=[];merge(items);}});
       };
       const accounts=lookup("account_ids","/admin/pool","accounts",a=>(a.name||a.identity)+" · "+a.channel+" #"+a.id);
       const users=lookup("key_user_ids","/admin/users","users",u=>u.email+" #"+u.id);
+      const channel=ref(null), selecting=ref(false);
+      const channelOptions=computed(()=>chans.value.map(c=>({value:c.channel,label:c.channel+" · "+c.total+" 个账号"})));
+      const pickChannel=async add=>{
+        if(!channel.value || selecting.value || linking.value || busy.value)return;
+        const token=revision;
+        selecting.value=true;
+        try {
+          const result=await api("GET","/admin/groups/accounts"+qs({channel:channel.value}));
+          if(token!==revision || !show.value)return;
+          const entries=result.accounts;
+          for(const item of entries)P.restoreRecordIds(item,["id"]);
+          const selected=new Set(g.account_ids);
+          const before=selected.size;
+          for(const item of entries)if(add)selected.add(item.id);else selected.delete(item.id);
+          g.account_ids=[...selected];
+          accounts.merge(add?entries:[]);
+          msg.info((add?"已选中 ":"已移除 ")+Math.abs(selected.size-before)+" 个账号，保存后生效");
+        }catch(e){if(token===revision)msg.error(e.message);}
+        finally{if(token===revision)selecting.value=false;}
+      };
+      const unbinding=computed(()=>{
+        const selected=new Set(g.account_ids);
+        return bound.value.some(id=>!selected.has(id));
+      });
+      const rateOptions=computed(()=>users.options.filter(o=>!Object.hasOwn(g.user_rates,o.value)));
+      const rateRows=computed(()=>{
+        const labels=new Map(users.options.map(o=>[String(o.value),o.label]));
+        return Object.keys(g.user_rates).map(uid=>({uid,label:labels.get(uid)||"#"+uid,
+          authorized:g.key_access!=="exclusive" || g.key_user_ids.includes(P.userIdValue(uid))}));
+      });
+      const addRate=uid=>{if(uid!=null)g.user_rates[uid]=g.rate_multiplier??1;};
+      const removeRate=uid=>{delete g.user_rates[uid];};
       const readBindings=async row=>{
         const token=++revision;
+        channel.value=null;selecting.value=false;
         linking.value=true;readError.value="";
         try{
           const r=row?await api("GET","/admin/groups/"+row.id+"/bindings"):{accounts:[],users:[]};
           if(token!==revision)return;
-          bound.value=r.accounts.map(a=>a.id);
+          bound.value=r.accounts.map(a=>{P.restoreRecordIds(a,["id"]);return a.id;});
           g.account_ids=[...new Set([...bound.value,...(focus && !row?[focus]:[])])];
           accounts.reset(r.accounts);users.reset(r.users);
           void accounts.search(focus?String(focus):"");
@@ -1035,7 +1069,7 @@
          两份几乎一样的字段各写一遍、加字段时漏掉一边。 */
       const editing = ref(null);
       const s = useFetch(() => Promise.all([
-        adminGroups(), api("GET", "/admin/channels"),
+        adminGroups(), api("GET", "/admin/groups/accounts"),
       ]).then((r) => {
         rows.value = r[0];
         chans.value = r[1].channels || [];
@@ -1046,24 +1080,6 @@
           else if(focus || target)openNew();
         }
       }));
-
-      /* 可用模型的下拉:按渠道分组,每组顶上是「整个渠道」的通配(由服务端从
-         模型名算公共前缀,算不出来的渠道就没有这一项
-         vendor/model 形状)。仍然可以直接打字 —— 白名单收的是模式,不是清单,
-         `gpt-*` 这种自定义写法必须留得下。 */
-      const modelOpts = computed(() => {
-        const out = [{ label: "*  (全部模型)", value: "*" }];
-        chans.value.forEach((c) => {
-          const kids = [];
-          if (c.wildcard)
-            kids.push({ label: c.wildcard + "  (整个渠道)", value: c.wildcard });
-          (c.models || []).forEach((m) => kids.push({ label: m, value: m }));
-          out.push({ type: "group", key: c.name, children: kids,
-            label: c.name + " · " + (c.models || []).length + " 个模型"
-              + (c.disabled ? " · 已下线" : "") });
-        });
-        return out;
-      });
 
       const patch = (row, fields, okText) =>
         api("PATCH", "/admin/groups/" + row.id, fields)
@@ -1082,7 +1098,7 @@
           name: row.name,
           key_access:row.key_access, key_user_ids:[...row.key_user_ids],
           rate_multiplier: row.rate_multiplier ?? 1,
-          models: (row.supported_models || []).slice(),
+          user_rates:{...row.user_rates},
           billing_policy: row.billing_policy || "free",
           concurrency_limit: row.concurrency_limit || 0,
           daily_limit: row.daily_limit || 0,
@@ -1101,15 +1117,14 @@
       };
 
       const submit = () => {
-        if(linking.value || readError.value || busy.value)return;
+        if(linking.value || selecting.value || readError.value || busy.value)return;
         const body = {
           rate_multiplier: Number(g.rate_multiplier ?? 1),
           key_access:g.key_access,key_user_ids:g.key_access==="exclusive"?g.key_user_ids:[],
           expected_key_user_ids:editing.value?.key_user_ids||[],
-          expected_supported_models:editing.value?.supported_models,
           account_ids:g.account_ids,expected_account_ids:bound.value,
-          supported_models: (g.models || []).map((x) => String(x).trim())
-            .filter(Boolean),
+          user_rates:Object.fromEntries(Object.entries(g.user_rates).filter(([,v])=>v!=null)),
+          expected_user_rates:editing.value?.user_rates||{},
           billing_policy: g.billing_policy,
           concurrency_limit: Number(g.concurrency_limit) || 0,
           daily_limit: Number(g.daily_limit) || 0,
@@ -1158,19 +1173,11 @@
         { key: "listed", placeholder: "上架状态", options: [{label:"已上架",value:1},{label:"未上架",value:0}],
           read: r => r.listed ? 1 : 0 },
       ];
-      const searchText = r => [r.name, "#" + r.id, ...(r.supported_models || [])].join(" ");
-      const models = r => {
-        const list = r.supported_models || [];
-        if (!list.length) return statusDot("禁止调用", "negative");
-        const all = list.includes("*");
-        const except=r.excluded_models||[];
-        if (all && list.length === 1 && !except.length) return "全部模型";
-        return h(naive.NPopover, { trigger: "click", placement: "bottom-start" }, {
-          trigger: () => h("button", { type: "button", class: "al-models", "aria-label": "查看 " + r.name + " 的模型范围" },
-            [pair(except.length ? "排除 "+except.length+" 项" : all ? "全部模型" : list.length + " 项", except.length?except.join("、"):list.filter(m => m !== "*").join("、")), ic("chevronDown", 15)]),
-          default: () => h("div", { class: "al-model-list", tabindex: 0 },
-            [...list.map(m=>h("div",m)), ...except.map(m=>h("div",{class:"catalog-danger"},"排除 "+m))]),
-        });
+      const searchText = r => [r.name, "#" + r.id, ...Object.keys(r.account_channels||{})].join(" ");
+      const accountSummary = r => {
+        const list=Object.entries(r.account_channels||{});
+        const count=list.reduce((total,[,n])=>total+n,0);
+        return count?pair(count+" 个账号",list.map(([name,n])=>name+" ×"+n).join("、")):statusDot("未绑定账号","negative");
       };
       const cols = [
         { title: "分组", key: "name", cell: "al-main", render: r => pair([
@@ -1178,7 +1185,7 @@
           r.is_default ? h("span", { class: "al-mark" }, "默认") : null,
           r.key_access!=="assigned" ? h("span",{class:"al-mark"},r.key_access==="exclusive"?"专属 · "+r.key_user_ids.length+" 人":"公开") : null,
           r.status !== "active" ? statusDot("停用", "negative") : null,
-        ], "#" + r.id + " · 倍率 ×" + r.rate_multiplier) },
+        ], "#" + r.id + " · 倍率 ×" + r.rate_multiplier + (Object.keys(r.user_rates||{}).length?" · "+Object.keys(r.user_rates).length+" 人专属倍率":"")) },
         { title: "计费策略", key: "billing_policy", width: "135px",
           render: r => h(naive.NSelect, { size: "small", value: r.billing_policy || "free",
             "aria-label": r.name + " 计费策略", options: POLICY_OPTS, consistentMenuWidth: false,
@@ -1195,7 +1202,7 @@
             r.limit_unit === "tokens" ? "Token" : "请求次数") },
         { title: "并发上限", key: "concurrency_limit", width: "84px",
           render: r => r.concurrency_limit ? nf(r.concurrency_limit) : "不限" },
-        { title: "可用模型", key: "supported_models", width: "18%", render: models },
+        { title: "绑定上游账号", key: "account_channels", width: "18%", render: accountSummary },
         actionCol(r => rowActions(r.name, () => openEdit(r), [
           { label:"模型与分组价",icon:"tag",run:()=>{location.hash=adminLink("models",{group_id:r.id});} },
           !r.is_default && r.key_access!=="exclusive" && { label: "设为默认", icon: "circleCheck", run: () => patch(r, { is_default: 1 }, "已设为默认分组") },
@@ -1205,23 +1212,24 @@
         ])),
       ];
       return Object.assign({ rows, cols, filters, searchText, show, busy, g, editing, submit,
-        openNew, modelOpts, DUR_PRESETS, POLICY_OPTS, planDur, planKind,modes,accounts,users,linking,readError,readBindings,bound,focus }, s);
+        openNew, channel, channelOptions, selecting, pickChannel, unbinding, rateOptions, rateRows, addRate, removeRate,
+        DUR_PRESETS, POLICY_OPTS, planDur, planKind,modes,accounts,users,linking,readError,readBindings,bound,focus }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<AdminIntro title="用户分组" note="绑定上游账号、设置模型范围与分组倍率。公开组可由用户自选，专属组只向授权用户开放。">
+<AdminIntro title="用户分组" note="模型跟随绑定的上游账号。可按渠道批量选择账号，并为指定用户设置专属倍率。">
   <n-button secondary tag="a" href="#/admin?tab=pool">号池管理</n-button>
   <n-button type="primary" @click="openNew">＋ 新建分组</n-button>
 </AdminIntro>
 <AdminList title="当前分组" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
-  placeholder="搜索分组、编号或模型" empty="暂无分组">
+  placeholder="搜索分组、编号或渠道" empty="暂无分组">
   <template #summary>
     <span>已上架 <b>{{ rows.filter(r => r.listed).length }}</b></span>
     <span>默认分组 <b>{{ rows.find(r => r.is_default)?.name || '—' }}</b></span>
   </template>
 </AdminList>
 <AdminEditor v-model:show="show" :wide="true" :title="editing ? '编辑分组 · '+editing.name : focus?'新建分组并绑定账号 #'+focus:'新建分组'"
-  :busy="busy" :disabled="linking || !!readError" :action="editing ? '保存修改' : '创建分组'" @submit="submit">
+  :busy="busy" :disabled="selecting || linking || !!readError" :action="editing ? '保存修改' : '创建分组'" @submit="submit">
   <section class="ae-block">
     <h3>基本信息</h3>
     <div class="ae-grid">
@@ -1239,25 +1247,35 @@
           :options="users.options" @search="users.search" aria-label="专属用户" placeholder="搜索邮箱、昵称或用户编号" max-tag-count="responsive"/>
         <small v-if="!g.key_user_ids.length" class="ae-warn">尚未授权用户，当前无人可以选用。</small>
       </label>
-      <label class="ae-full">绑定上游账号 · {{g.account_ids.length}} 个
-        <n-select v-model:value="g.account_ids" multiple clearable filterable remote :loading="accounts.loading || linking" :disabled="linking || !!readError"
-          :options="accounts.options" @search="accounts.search" aria-label="绑定上游账号" placeholder="搜索账号名称、标识或编号" max-tag-count="responsive"/>
-        <small>{{g.key_access==='exclusive'?'专属组只使用明确绑定的账号。':'普通分组还可使用未限制分组的账号。'}}可用模型跟随账号映射，同时受下方白名单限制。</small>
-        <small v-if="g.account_ids.some(id=>!bound.includes(id))" class="ae-warn">未限定分组的账号绑定后，只向指定分组提供服务。</small>
-        <small v-if="bound.some(id=>!g.account_ids.includes(id))" class="ae-warn">移除账号最后一个分组会暂停该账号的调度，避免向其他分组开放。</small>
-      </label>
-      <label class="ae-full">可用模型
-        <!-- 分组下拉关闭虚拟滚动，避免带分组标题的旧选项重叠。 -->
-        <n-select v-model:value="g.models" multiple filterable tag
-          :options="modelOpts" max-tag-count="responsive" :virtual-scroll="false"
-          placeholder="按渠道选择模型，或输入 gpt-* 后回车"/>
-        <small :class="{'ae-warn':!g.models?.length}">* 匹配全部模型，留空将禁止该组调用。</small>
-        <small v-if="editing?.excluded_models?.length" class="ae-warn">通配范围已排除 {{editing.excluded_models.join('、')}}。单独选中对应 ID 并保存可恢复授权。</small>
-      </label>
       <n-checkbox class="ae-full" :disabled="g.key_access==='exclusive'" :checked="!!g.is_default" @update:checked="v => g.is_default = v ? 1 : 0">
         设为默认分组<span class="ae-muted">（注册分组由站点设置指定）</span>
       </n-checkbox>
     </div>
+  </section>
+  <section class="ae-block">
+    <h3>绑定上游账号 <small>已选 {{g.account_ids.length}} 个</small></h3>
+    <div class="group-account-row">
+      <n-select v-model:value="channel" filterable clearable :options="channelOptions" aria-label="批量选择渠道" placeholder="按渠道批量选择" :disabled="linking || selecting || !!readError"/>
+      <n-button secondary type="primary" :disabled="!channel || linking || !!readError" :loading="selecting" @click="pickChannel(true)">全选此渠道</n-button>
+      <n-button secondary :disabled="!channel || !g.account_ids.length || linking || selecting || !!readError" @click="pickChannel(false)">移除此渠道</n-button>
+    </div>
+    <n-select v-model:value="g.account_ids" multiple clearable filterable remote :loading="accounts.loading || linking" :disabled="linking || selecting || !!readError"
+      :options="accounts.options" @search="accounts.search" aria-label="绑定上游账号" placeholder="搜索账号名称、标识或编号" max-tag-count="responsive"/>
+    <small :class="{'ae-warn':!g.account_ids.length}">{{g.account_ids.length?'模型随所选账号的映射更新。批量选择只包含渠道当前已有的账号。':'没有绑定账号，该组将没有可用模型。'}}</small>
+    <small v-if="unbinding" class="ae-warn">移除账号最后一个分组会暂停该账号的调度。</small>
+  </section>
+  <section class="ae-block">
+    <h3>用户专属倍率 <small>分组默认 ×{{g.rate_multiplier ?? 1}}</small></h3>
+    <n-select filterable remote :loading="users.loading || linking" :disabled="linking || !!readError" :value="null"
+      :options="rateOptions" @search="users.search" aria-label="添加专属倍率用户" placeholder="搜索用户，为其单独设置倍率" @update:value="addRate"/>
+    <div class="group-rate-row" v-for="r in rateRows" :key="r.uid">
+      <span>{{r.label}}<small class="ae-warn" v-if="!r.authorized">尚未授权使用此组</small></span>
+      <n-input-number v-model:value="g.user_rates[r.uid]" :aria-label="'专属倍率 '+r.uid" :min="0" :show-button="false" placeholder="跟随分组">
+        <template #prefix>×</template>
+      </n-input-number>
+      <n-button text :aria-label="'移除专属倍率 '+r.uid" @click="removeRate(r.uid)">移除</n-button>
+    </div>
+    <small>专属倍率替代分组倍率，留空或移除后恢复默认。设置倍率不会自动授权。</small>
   </section>
   <section class="ae-block">
     <h3>用量限制 <small>上限填 0 表示不限</small></h3>
@@ -1358,15 +1376,25 @@
     </div>`,
   };
 
+  const ModelTabs = {
+    props:["active"],
+    template:`<nav class="maas-tabs catalog-tabs" aria-label="模型管理">
+      <a href="#/admin?tab=models" :aria-current="active==='models'?'page':null">模型列表</a>
+      <a href="#/admin?tab=pricing" :aria-current="active==='pricing'?'page':null">模型定价</a>
+    </nav>`
+  };
   const Models = {
-    components: { Load, AdminIntro, AdminEditor, CatalogHistory, Ic: P.Ic },
+    components: { Load, AdminIntro, AdminEditor, CatalogHistory, ModelTabs, Ic: P.Ic },
     setup() {
       const params = adminParams(), q = ref(params.get("model") || params.get("channel") || "");
       const gid = ref(Number(params.get("group_id")) || null), state = ref(null), page = ref(1);
       const data = ref({ models: [], groups: [], group: {} }), draft = ref(null), saving = ref(false);
       const group = computed(() => data.value.group);
-      const s = useFetch(async () => {
-        const r = await api("GET", "/admin/models" + qs({ group_id: gid.value }));
+      const { currentSession, signal } = P.usePageSession();
+      const chosen = ref(new Set()), deleting = ref(false);
+      const clear = () => chosen.value.clear();
+      const s = useFetch(() => api("GET", "/admin/models" + qs({ group_id: gid.value }), undefined, { signal }), r => {
+        clear();
         data.value = r;
         gid.value = r.group.id;
       });
@@ -1384,11 +1412,37 @@
         return data.value.models.filter(r => (!state.value || state.value === r.state) &&
           [r.model, r.title, r.provider, ...r.routes.map(a => a.name)].some(t => t.toLowerCase().includes(kw)));
       });
-      watch([gid, q, state], () => { page.value = 1; });
+      watch([gid, q, state], () => { clear(); page.value = 1; }, { flush: "sync" });
       const rows = computed(() => filtered.value.slice((page.value - 1) * 20, page.value * 20));
       const select = (id) => { gid.value = id; s.reload(); };
       watch(filtered, list => { page.value = Math.min(page.value, Math.max(1, Math.ceil(list.length / 20))); });
-      const tab = ref("info"), bindings = ref(null), pending = ref(false), confirm = ref(""), mode = ref("");
+      const tab = ref("info"), bindings = ref(null), pending = ref(false), renaming = ref(false);
+      const pageCount = computed(() => rows.value.filter(r => chosen.value.has(r.model)).length);
+      const busy = computed(() => deleting.value || saving.value || s.loading.value || pending.value);
+      const choose = (list, on) => {
+        if (busy.value) return;
+        for (const r of list) {
+          if (on) chosen.value.add(r.model);
+          else chosen.value.delete(r.model);
+        }
+      };
+      const remove = async row => {
+        if (busy.value || !currentSession()) return;
+        const models = filtered.value.filter(r => row ? r === row : chosen.value.has(r.model)).map(r => r.model);
+        if (!models.length) return;
+        deleting.value = true;
+        try {
+          await api("DELETE", "/admin/models", { models, version:data.value.delete_version }, { signal });
+          if (!currentSession()) return;
+          if (models.includes(q.value)) q.value = "";
+          msg.success(models.length === 1 ? "已删除 " + models[0] : "已删除 " + models.length + " 个模型");
+          await s.reload();
+        } catch (e) {
+          if (!currentSession()) return;
+          msg.error(e.message);
+          if (e.status === 409) await s.reload();
+        } finally { deleting.value = false; }
+      };
       const target = ref(null), setupIds = ref([]), selected = ref(null), groupFilter = ref("");
       const keys = reactive({ channel:"", q:"", page:1, total:0, rows:[], loading:false, error:"" });
       const id = computed(() => draft.value?.model.trim() || "");
@@ -1396,8 +1450,7 @@
       const renamed = computed(() => !!original.value && id.value !== original.value);
       const locked = computed(() => bindings.value?.channels.some(a => a.bound && (!a.editable || a.shared)));
       const single=ref(false),keyEdit=ref(null);
-      const match = (g,model) => g.supported_models.some(p => p === model || (p.endsWith("*") && model.startsWith(p.slice(0,-1))));
-      const allowed = g => !!id.value && (g.allow ?? (match(g, original.value || id.value) && !draft.value.excluded_groups.includes(g.id)));
+      const allowed = g => !!id.value && (g.allow ?? !draft.value.excluded_groups.includes(g.id));
       const shownGroups = computed(() => (bindings.value?.groups || []).filter(g=>g.name.toLowerCase().includes((groupFilter.value||"").toLowerCase())));
       const countGroups = computed(() => bindings.value?.groups.filter(allowed).length || 0);
       const attached = a => a.mapped || a.overrides > 0 || (!a.editable && a.bound);
@@ -1433,6 +1486,7 @@
       const dirty=computed(()=>draft.value && JSON.stringify(fields())!==baseline.value);
       let seq=0, readSeq=0;
       const edit = async (r, section="info") => {
+          if (deleting.value) return;
         const token=++seq;
         pending.value=true;
         try {
@@ -1443,32 +1497,29 @@
           draft.value=r?{...r,original:r.model,disabled_channels:r.disabled_channels.filter(n=>result.channels.some(a=>a.name===n && a.bound)),excluded_groups:r.excluded_groups||[]}:
             {fresh:true,model:"",title:"",provider:"",description:"",revision:0,published:false,featured:false,display_order:0,replacement:null,disabled_channels:[],excluded_groups:[]};
           ++readSeq;
-          keys.channel="";single.value=false;selected.value=null;groupFilter.value="";confirm.value="";
-          mode.value=section==="delete"?"delete":"";
+          keys.channel="";single.value=false;selected.value=null;groupFilter.value="";
+          renaming.value=false;
           tab.value=section;
           baseline.value=JSON.stringify(fields());
         }catch(e){msg.error(e.message);}
         finally{if(token===seq)pending.value=false;}
       };
-      const close = () => { if(!saving.value){++readSeq;draft.value=null;mode.value="";bindings.value=null;} };
-      const cancel = () => { if(mode.value==="delete")close();else mode.value=""; };
+      const close = () => { if(!saving.value){++readSeq;draft.value=null;renaming.value=false;bindings.value=null;} };
       const save = async () => {
         if (saving.value) return;
-        const r = draft.value, model=id.value, deleting=mode.value==="delete";
+        const r = draft.value, model=id.value;
         if (!model || /[\s*,]/.test(model)) return msg.warning("请填写不含空白、逗号或通配符的模型 ID");
         if ((r.fresh||renamed.value) && data.value.models.some(x => x.model === model)) return msg.warning("该模型已存在，请在列表中编辑");
-        if (renamed.value && mode.value!=="rename"){mode.value="rename";return;}
-        if (deleting && confirm.value!==original.value) return;
+        if (renamed.value && !renaming.value){renaming.value=true;return;}
         saving.value = true;
         try {
-          const body=deleting?{model,revision:r.revision,confirm:confirm.value}:fields();
+          const body=fields();
           if (!r.fresh) body.original_model=original.value;
-          await api(deleting?"DELETE":r.fresh?"POST":"PUT","/admin/models",{...body,version:bindings.value.version});
+          await api(r.fresh?"POST":"PUT","/admin/models",{...body,version:bindings.value.version});
           if (r.fresh||renamed.value){q.value=model;state.value=null;}
-          else if (deleting && q.value===model) q.value="";
           saving.value=false; close();
           await s.reload();
-          msg.success((deleting?"已删除 ":"已保存 ")+model);
+          msg.success("已保存 "+model);
         } catch (e) { msg.error(e.message); }
         finally { saving.value=false; }
       };
@@ -1511,21 +1562,22 @@
         }catch(e){msg.error(e.message);}
         finally{saving.value=false;}
       };
-      const source = p => !p ? "不允许调用" : ({ group: "分组规则", global: "全局规则", builtin: "内置价目", litellm: "参考价目" }[p.source] || "参考价目") +
+      const source = p => !p ? (group.value.policy==="free" ? "免费组也需配置定价" : "本组暂无可用定价") : ({ group: group.value.name+" 分组规则", global: "全局规则", builtin: "内置价目", litellm: "参考价目" }[p.source] || "参考价目") +
         (p.model_pattern ? " · " + p.model_pattern : "");
       return { data, group, q, gid, state, page, states, colors, counts, stateOpts, filtered, rows,
         draft,saving,edit,save,toggle,remaining,adminLink,rateText,source,select,POLICY,
-        id,original,tab,bindings,locked,renamed,shownGroups,groupFilter,countGroups,allowed,match,routes,choices,attach,attached,add,selected,
-        close,cancel,confirm,mode,price,target,refresh,keys,readKeys,expand,setupIds,dirty,changeKey,saveKey,keyEdit,single,pending,...s };
+        id,original,tab,bindings,locked,renamed,shownGroups,groupFilter,countGroups,allowed,routes,choices,attach,attached,add,selected,
+        close,renaming,price,target,refresh,keys,readKeys,expand,setupIds,dirty,changeKey,saveKey,keyEdit,single,pending,
+        chosen,choose,clear,pageCount,remove,busy,deleting,...s };
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
 <AdminIntro title="模型管理" note="按分组查看模型状态，管理上游映射、授权与价格。">
   <n-button secondary tag="a" href="#/admin?tab=channels&connect=1">接入上游渠道</n-button>
-  <n-button secondary tag="a" href="#/admin?tab=pricing">模型定价</n-button>
-  <n-button type="primary" :loading="pending" @click="edit(null)">新增模型</n-button>
+  <n-button type="primary" :loading="pending" :disabled="deleting" @click="edit(null)">新增模型</n-button>
 </AdminIntro>
 
+<ModelTabs active="models"/>
 <MetricSection label="模型管理统计" :items="[
   {label:'全部型号',icon:'cube',value:data.models.length},
   {label:'分组可见',icon:'eye',value:counts.listed || 0},
@@ -1534,34 +1586,50 @@
 ]"/>
 <n-card class="console-table-card" size="small">
   <div class="catalog-toolbar">
-    <n-input v-model:value="q" clearable placeholder="搜索型号、展示名、供应商或渠道"/>
-    <n-select :value="gid" :options="data.groups.map(g => ({label:g.name,value:g.id}))" @update:value="select" filterable/>
-    <n-select v-model:value="state" :options="stateOpts" placeholder="全部状态" clearable/>
-    <n-button secondary @click="reload">刷新</n-button>
+    <n-input v-model:value="q" :disabled="deleting" clearable placeholder="搜索型号、展示名、供应商或渠道"/>
+    <n-select :value="gid" :disabled="deleting" :options="data.groups.map(g => ({label:g.name,value:g.id}))" @update:value="select" filterable/>
+    <n-select v-model:value="state" :disabled="deleting" :options="stateOpts" placeholder="全部状态" clearable/>
+    <n-button secondary :disabled="busy" @click="reload">刷新</n-button>
   </div>
   <div class="catalog-context"><span>{{ group.name }} · {{ POLICY[group.policy] }} · ×{{ group.rate_multiplier }} · {{ filtered.length }} 项</span>
-    <a :href="adminLink('groups',{edit:gid})">调整分组授权 ↗</a></div>
+    <a :href="adminLink('groups',{edit:gid})">调整绑定账号 ↗</a></div>
+  <div class="catalog-batch">
+    <n-checkbox :checked="!!rows.length && pageCount===rows.length" :indeterminate="pageCount>0 && pageCount<rows.length"
+      :disabled="busy || !rows.length" @update:checked="v=>choose(rows,v)">全选本页</n-checkbox>
+    <template v-if="chosen.size">
+      <span aria-live="polite">已选 {{chosen.size}} 项</span>
+      <button v-if="pageCount===rows.length && chosen.size<filtered.length" class="channel-action" type="button"
+        :disabled="busy" @click="choose(filtered,true)">选中全部 {{filtered.length}} 项</button>
+      <button class="channel-action" type="button" :disabled="busy" @click="clear">清空选择</button>
+    </template>
+    <small>删除立即对所有分组生效，保留定价和历史账单</small>
+    <n-button type="error" secondary size="small" :loading="deleting" :disabled="busy || !chosen.size"
+      @click="remove()"><template #icon><Ic name="trash" :size="15"/></template>批量删除</n-button>
+  </div>
   <div class="catalog-row catalog-head"><span>型号与展示名</span><span>分组状态</span><span>渠道 · 优先级顺序</span><span>折算单价 · 美元</span><span>操作</span></div>
-  <div class="catalog-row" v-for="r in rows" :key="r.model">
-    <div><strong>{{ r.title || r.model }}</strong><span v-if="r.featured" class="catalog-pin">推荐</span>
+  <div class="catalog-row" v-for="r in rows" :key="r.model" :class="{'is-selected':chosen.has(r.model)}">
+    <div class="catalog-name"><n-checkbox :aria-label="'选择 '+r.model" :checked="chosen.has(r.model)" :disabled="busy"
+      @update:checked="v=>choose([r],v)"/><div><strong>{{ r.title || r.model }}</strong><span v-if="r.featured" class="catalog-pin">推荐</span>
       <div v-if="r.replacement" class="catalog-meta">替代型号 → {{ r.replacement }}</div>
-      <div v-if="r.title || r.provider" class="catalog-meta">{{ [r.title && r.model,r.provider].filter(Boolean).join(' · ') }}</div></div>
+      <div v-if="r.title || r.provider" class="catalog-meta">{{ [r.title && r.model,r.provider].filter(Boolean).join(' · ') }}</div></div></div>
     <div><n-tag size="small" :bordered="false" :type="colors[r.state] || 'default'">{{ states[r.state] }}</n-tag></div>
     <div><button type="button" class="channel-action" :aria-label="'渠道与 Key '+r.model" @click="edit(r,'routes')">{{r.routes.length?r.routes.filter(a=>a.active).length+' / '+r.routes.length+' 条启用':'绑定渠道'}}</button>
-      <div class="catalog-meta">{{ r.routes.slice(0,3).map(a=>a.name).join(' · ') }}</div></div>
-    <div><b>{{ rateText(r.price,group.rate_multiplier) }}</b><div class="catalog-meta">{{ source(r.price) }}</div></div>
+      <div class="catalog-meta">{{ r.routes.slice(0,3).map(a=>a.name).join(' · ') }}</div>
+      <a v-if="r.account_issue" class="catalog-meta" :href="r.account_issue==='pending'?adminLink('pool',{channel:r.routes.length===1?r.routes[0].name:null}):adminLink('groups',{edit:gid})">{{ r.account_issue==='pending'?'账号已停用或待检':'检查绑定账号与映射' }} ↗</a>
+    </div>
+    <div><b>{{ rateText(r.price,group.rate_multiplier) }}</b><div class="catalog-meta">{{ r.pricing_model ? '跟随 '+r.pricing_model : source(r.price) }}</div></div>
     <div class="catalog-actions">
       <button class="catalog-action" type="button" :aria-label="'编辑 ' + r.model" @click="edit(r)"><Ic name="pencil" :size="15"/>编辑</button>
       <button class="catalog-action" type="button" :aria-label="'定价 ' + r.model" @click="price(r,gid)"><Ic name="tag" :size="15"/>定价</button>
-      <button class="catalog-action catalog-remove" type="button" :aria-label="'删除 ' + r.model" @click="edit(r,'delete')"><Ic name="trash" :size="15"/>删除</button>
+      <button class="catalog-action catalog-remove" type="button" :disabled="busy" :aria-label="'删除 ' + r.model" @click="remove(r)"><Ic name="trash" :size="15"/>删除</button>
     </div>
   </div>
   <n-empty v-if="!rows.length" description="没有匹配的模型" style="padding:36px 0"/>
   <n-pagination v-if="filtered.length>20" v-model:page="page" :item-count="filtered.length" :page-size="20" :page-slot="5"/>
   <div class="catalog-meta">展示状态按发布、授权、渠道开关和定价判断。账号库存与实时健康请在渠道页核查。非余额分组的折算价仅供参考。</div>
 </n-card>
-<n-drawer :show="!!draft && tab!=='delete'" width="min(748px, 100vw)" :mask-closable="!saving" :close-on-esc="!saving" @update:show="v=>{if(!v)close()}">
-  <n-drawer-content v-if="draft && tab!=='delete'" :title="draft.fresh?'新增模型':'编辑模型'" :closable="!saving" :native-scrollbar="false">
+<n-drawer :show="!!draft" width="min(748px, 100vw)" :mask-closable="!saving" :close-on-esc="!saving" @update:show="v=>{if(!v)close()}">
+  <n-drawer-content v-if="draft" :title="draft.fresh?'新增模型':'编辑模型'" :closable="!saving" :native-scrollbar="false">
     <div v-if="original" class="catalog-identity">{{original}}</div>
     <n-tabs v-model:value="tab" type="line" animated>
     <n-tab-pane name="info" tab="资料">
@@ -1584,7 +1652,7 @@
       <p class="catalog-meta" v-if="locked">此型号由插件或共享渠道提供，调用 ID 固定，可修改展示名。</p>
       <p v-else-if="renamed" class="admin-impact">保存后客户端需使用新 ID 调用。默认映射和独立 Key 仍请求原上游型号。</p>
       <div class="catalog-context"><n-button size="small" secondary @click="tab='routes'">渠道与 Key · {{ remaining.length }} 条启用</n-button>
-        <n-button size="small" secondary @click="tab='groups'">分组授权 · {{ countGroups }} / {{ bindings.groups.length }}</n-button></div>
+        <n-button size="small" secondary @click="tab='groups'">分组开关 · {{ countGroups }} / {{ bindings.groups.length }}</n-button></div>
       <template v-if="!draft.fresh">
         <div class="catalog-context"><b>{{ group.name }} · {{ rateText(draft.price,group.rate_multiplier) }}</b><span>{{ source(draft.price) }}</span></div>
         <n-space><n-button :disabled="dirty" @click="price(draft,0)">配置全局价</n-button><n-button :disabled="dirty" @click="price(draft,gid)">配置分组价</n-button></n-space>
@@ -1637,18 +1705,18 @@
         </div>
       </section>
     </n-tab-pane>
-    <n-tab-pane name="groups" tab="分组授权">
-      <div class="catalog-context"><b>已授权 {{countGroups}} / {{bindings.groups.length}} 个分组</b>
-        <n-space><n-button size="small" secondary :disabled="!id" @click="bindings.groups.forEach(g=>g.allow=true)">全部授权</n-button>
+    <n-tab-pane name="groups" tab="分组开关">
+      <div class="catalog-context"><b>已开启 {{countGroups}} / {{bindings.groups.length}} 个分组</b>
+        <n-space><n-button size="small" secondary :disabled="!id" @click="bindings.groups.forEach(g=>g.allow=true)">全部开启</n-button>
           <n-button size="small" quaternary @click="bindings.groups.forEach(g=>g.allow=null)">重置选择</n-button></n-space>
       </div>
       <n-input v-model:value="groupFilter" clearable placeholder="搜索分组"/>
-      <p class="catalog-meta">单独取消授权会保留其他型号的通配规则。专属分组还需在「渠道与 Key」中绑定对应账号。</p>
+      <p class="catalog-meta">可在指定分组暂停此型号。开启后仍须绑定有该型号的账号，并配置有效定价。</p>
       <n-empty v-if="!shownGroups.length" description="没有匹配的分组"/>
       <div class="catalog-route" v-for="g in shownGroups" :key="g.id">
         <n-checkbox :checked="allowed(g)" :disabled="!id" @update:checked="v=>g.allow=v">
           <b>{{g.name}}</b> · ×{{g.rate_multiplier}} {{g.key_access==='exclusive'?' · 专属':''}} {{g.status!=='active'?' · 已停用':''}}
-          <div class="catalog-meta" v-if="match(g,original||id)&&!g.supported_models.includes(original||id)">{{allowed(g)?'通配规则已覆盖':'已排除此型号'}}</div>
+          <div class="catalog-meta" v-if="!allowed(g)">该分组已暂停</div>
         </n-checkbox>
         <n-button v-if="!draft.fresh" :disabled="dirty" secondary size="small" @click="price(draft,g.id)">分组定价</n-button>
       </div>
@@ -1656,22 +1724,18 @@
     <n-tab-pane v-if="!draft.fresh" name="history" tab="变更记录"><CatalogHistory kind="model" :target="original"/></n-tab-pane>
     </n-tabs>
     <template #footer>
-      <div class="catalog-footer"><span class="catalog-meta">{{!draft.published?'已选择下架':!remaining.length?'暂无启用的路由':'启用 '+remaining.length+' 条路由'}} · {{countGroups}} 个分组授权</span>
+      <div class="catalog-footer"><span class="catalog-meta">{{!draft.published?'已选择下架':!remaining.length?'暂无启用的路由':'启用 '+remaining.length+' 条路由'}} · {{countGroups}} 个分组开启</span>
         <n-space><n-button :disabled="saving" @click="close">取消</n-button><n-button type="primary" :loading="saving" @click="save">保存模型</n-button></n-space></div>
     </template>
   </n-drawer-content>
 </n-drawer>
-<AdminEditor :show="!!mode" :title="mode==='delete'?'删除模型':'修改模型 ID'" :danger="true" :busy="saving" :action="mode==='delete'?'确认删除':'确认改名'"
-  :disabled="mode==='delete'&&confirm!==original" @submit="save" @update:show="cancel">
+<AdminEditor :show="renaming" title="修改模型 ID" :danger="true" :busy="saving" action="确认改名"
+  @submit="save" @update:show="renaming=false">
   <div class="catalog-impact" v-if="bindings">
-    <strong>{{original}}</strong><strong v-if="mode==='rename'"> → {{id}}</strong>
+    <strong>{{original}}</strong><strong> → {{id}}</strong>
     <p>{{routes.length}} 条渠道 · {{routes.reduce((n,a)=>n+a.overrides,0)}} 把独立映射的 Key · {{countGroups}} 个授权分组 · {{bindings.prices}} 条精确定价</p>
     <p v-if="bindings.references.length">使用本型号作为替代的模型将同步更新。{{bindings.references.join('、')}}</p>
-    <template v-if="mode==='delete'">
-      <p>将移除普通渠道和独立 Key 上的对应映射，停止此型号的调用。保留账号、密钥、定价和历史账单。固定来源也会从目录中移除。</p>
-      <label>输入完整模型 ID 确认删除<n-input v-model:value="confirm" placeholder="输入模型 ID"/></label>
-    </template>
-    <p v-else>渠道、Key 映射、分组授权和自定义精确定价会随 ID 迁移。内置价和通配规则按新 ID 匹配。旧 ID 将停止服务，客户端和用户密钥白名单需要同步修改。</p>
+    <p>渠道、Key 映射、分组授权和自定义精确定价会随 ID 迁移。内置价和通配规则按新 ID 匹配。旧 ID 将停止服务，客户端和用户密钥白名单需要同步修改。</p>
   </div>
 </AdminEditor>
 <AdminEditor :show="!!keyEdit" :title="keyEdit?.remove?'解除 Key 映射':'添加 Key 映射'" :danger="!!keyEdit?.remove" :busy="saving"
@@ -1697,7 +1761,7 @@
     long_cache_read_price: null, long_cache_write_price: null, notes: "" });
 
   const Pricing = {
-    components: { ...listComponents, CatalogHistory },
+    components: { ...listComponents, CatalogHistory, ModelTabs },
     props: ["target"], emits: ["close","saved"],
     setup(props,{emit}) {
       const rows = ref([]);
@@ -1754,6 +1818,8 @@
       const busy = reactive({ save: false, seed: false, imp: false });
       const initialQuery = props.target?.model || params.get("model") || "";
       const existing=ref(null);
+      const links=ref({});
+      const follows=computed(()=>Object.hasOwn(links.value,p.model_pattern.trim()) ? links.value[p.model_pattern.trim()] : "");
       const file = ref(null);
       const showEditor = ref(false);
       const openNew = () => { Object.assign(p, NEW_PRICE()); showEditor.value = true; };
@@ -1761,6 +1827,7 @@
       const s = useFetch(() => Promise.all([api("GET", "/admin/pricing"),
         api("GET", "/admin/groups")]).then((r) => {
         rows.value = r[0].pricing || [];
+        links.value = r[0].links || {};
         cat.value = r[0].catalog || {};
         version.value = r[0].version;
         groups.value = r[1].groups || [];
@@ -1838,6 +1905,7 @@
         if (!p.model_pattern.trim()) return msg.warning("请填写模型名");
         inspect({
           model_pattern: p.model_pattern.trim(),
+          use_own_price: !!follows.value,
           group_id: p.group_id ? p.group_id : null,
           billing_mode: p.billing_mode,
           input_price: Number(p.input_price) || 0,
@@ -1870,11 +1938,15 @@
         const { id, rule, version } = preview.value;
         busy.save = true;
         try {
-          if (id) await api("DELETE", "/admin/pricing/" + id + qs({ version }));
-          else await api("POST", "/admin/pricing" + qs({ version }), rule);
+          const result = id ? await api("DELETE", "/admin/pricing/" + id + qs({ version }))
+            : await api("POST", "/admin/pricing" + qs({ version }), rule);
           msg.success((id ? "已删除 " : "已保存 ") + rule.model_pattern);
           preview.value = null;
-          if(props.target){emit("saved");return;}
+          if(props.target){
+            if(props.target.mapping) emit("saved",{previous:version,version:result.version});
+            else emit("saved");
+            return;
+          }
           showEditor.value = false;
           await s.reload();
         } catch (e) { msg.error(e.message); }
@@ -1965,7 +2037,7 @@
         cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
         gopts, longCount, save, exportJson, seed, pick, sample, samples, preview, history, confirm, quote, POLICY, rateText,
         MODE_OPTS, nf, fmt, MONO,
-        existing,del,reset: () => {
+        existing,follows,del,reset: () => {
           const scope=props.target?{model_pattern:p.model_pattern, group_id:p.group_id}:{};
           Object.assign(p, NEW_PRICE(),scope); msg.info("已清空表单");
         } }, s);
@@ -1973,11 +2045,12 @@
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
 <template v-if="!target">
-<AdminIntro title="模型定价" note="美元 / 百万 Token 或美元 / 次，改价仅对新请求生效。">
+<AdminIntro title="模型管理" note="美元 / 百万 Token 或美元 / 次，改价仅对新请求生效。">
   <a class="admin-link-btn" href="#/admin?tab=settings&section=features">广场价格展示 ↗</a>
   <n-button secondary @click="history=true"><template #icon><Ic name="clock" :size="16"/></template>价格记录</n-button>
   <n-button type="primary" @click="openNew">＋ 新增定价</n-button>
 </AdminIntro>
+<ModelTabs active="pricing"/>
 <AdminList title="当前价格" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
   :initial-query="initialQuery" placeholder="搜索模型或备注" empty="暂无自定义价格">
   <template #summary>
@@ -2000,11 +2073,12 @@
     <h3>匹配规则</h3>
     <div class="ae-grid">
       <label>模型名<n-input v-model:value="p.model_pattern" :disabled="!!target" placeholder="精确型号或前缀，如 gpt-*"/></label>
-      <label>适用分组<n-select v-model:value="p.group_id" :disabled="!!target" :options="gopts"/></label>
+      <label>适用分组<n-select v-model:value="p.group_id" :disabled="!!target && !target.mapping" :options="gopts"/></label>
       <label>计费模式<n-select v-model:value="p.billing_mode" :options="MODE_OPTS"/></label>
       <label>备注<n-input v-model:value="p.notes" placeholder="可选，显示在模型名下方"/></label>
     </div>
     <small>分组价优先于全局价，精确型号优先于前缀。同名同分组的规则将被覆盖。</small>
+    <p v-if="follows" class="admin-impact">保存独立定价后，所有分组将停止跟随 {{follows}}，改用本型号的定价规则。</p>
   </section>
   <section class="ae-block" v-if="p.billing_mode==='token'">
     <div class="admin-split"><h3>基础价格 <small>美元 / 百万 Token</small></h3>
@@ -2084,7 +2158,7 @@
     <div class="maas-fields"><label v-for="(text,k) in samples" :key="k">{{ text }}
       <n-input-number v-model:value="sample[k]" :precision="0" :min="k==='units'?1:0" :clearable="false"/></label></div>
   </n-collapse-item></n-collapse>
-  <template #extra><n-button v-if="target&&existing" text type="error" :disabled="busy.save" @click="del(existing)">删除定价</n-button><n-button quaternary :disabled="busy.save" @click="reset">清空</n-button></template>
+  <template #extra><n-button v-if="target&&!target.mapping&&existing" text type="error" :disabled="busy.save" @click="del(existing)">删除定价</n-button><n-button quaternary :disabled="busy.save" @click="reset">清空</n-button></template>
 </AdminEditor>
 <n-drawer v-model:show="history" width="min(540px,100vw)">
   <n-drawer-content title="价格变更记录" closable><CatalogHistory kind="price"/></n-drawer-content>
@@ -2093,6 +2167,7 @@
   :busy="busy.save" :danger="!!preview?.id" cancel="返回" :action="preview?.id ? '确认删除' : '确认保存'" @submit="confirm">
   <section class="ae-block ae-preview" v-if="preview">
     <h3>{{ preview.rule.model_pattern }} · {{ gname(preview.rule.group_id) || '全局' }}</h3>
+    <p v-if="preview.rule.use_own_price">所有分组将停止跟随 {{follows}} 的定价。</p>
     <div class="admin-impact">{{ preview.previous ? rateText(preview.previous) : '新增规则' }} → {{ preview.id ? '删除并重新匹配' : rateText(preview.rule) }}</div>
     <template v-if="!preview.id">
       <p v-if="preview.rule.billing_mode==='token'">每百万 Token 缓存读 \${{preview.rule.cache_read_price}}，缓存写 \${{preview.rule.cache_write_price}}</p>
@@ -2321,21 +2396,47 @@
       const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"}];
       const pageSize = ref(PAGE), admins = ref(0), actor = ref(null), cur = ref(null);
       const userTask = ref("profile");
-      const pw = ref(""), busy = reactive({pw:false,grant:false});
-      const exclusive=ref([]),reading=ref(false),grantError=ref("");
+      const pw = ref(""), busy = reactive({pw:false,grant:false,rate:false});
+      const policies=ref([]),reading=ref(false),grantError=ref("");
+      const exclusive=computed(()=>policies.value.filter(g=>g.key_access==="exclusive"));
+      const rateGroup=ref(null),personalRate=ref(null);
+      const rateScope=computed(()=>policies.value.find(g=>g.id===rateGroup.value));
+      const currentRate=computed(()=>rateScope.value?.user_rates?.[cur.value?.id]??null);
+      const rateGroups=computed(()=>policies.value.map(g=>({value:g.id,label:g.name+" · ×"+(g.user_rates?.[cur.value?.id]??g.rate_multiplier)
+        +(g.user_rates?.[cur.value?.id]!=null?" 专属":"")})));
+      watch([rateScope,currentRate],()=>{personalRate.value=currentRate.value;});
       let grantSeq=0;
       const readGrants=async()=>{
         const token=++grantSeq;
-        exclusive.value=[];grantError.value="";
+        policies.value=[];grantError.value="";rateGroup.value=null;
         if(!cur.value)return;
         reading.value=true;
         try{
           const groups=await adminGroups();
-          if(token===grantSeq)exclusive.value=groups.filter(g=>g.key_access==="exclusive");
+          if(token===grantSeq){
+            policies.value=groups;
+            rateGroup.value=cur.value.activity?.effective_group_id||cur.value.group_id;
+          }
         }catch(e){if(token===grantSeq)grantError.value=e.message;}
         finally{if(token===grantSeq)reading.value=false;}
       };
       watch(()=>cur.value?.id,readGrants);
+      const saveRate=async()=>{
+        const user=cur.value,group=rateScope.value,token=grantSeq;
+        if(!user||!group||busy.rate||reading.value||personalRate.value===currentRate.value)return;
+        const user_rates={...group.user_rates};
+        if(personalRate.value==null)delete user_rates[user.id];
+        else user_rates[user.id]=personalRate.value;
+        busy.rate=true;
+        try{
+          await api("PATCH","/admin/groups/"+group.id,{user_rates,expected_user_rates:group.user_rates||{}});
+          if(token!==grantSeq)return;
+          group.user_rates=user_rates;
+          msg.success("已更新 "+user.email+" 在 "+group.name+" 的倍率");
+        }catch(e){
+          if(token===grantSeq){msg.error(e.message);if(e.status===409)await readGrants();}
+        }finally{busy.rate=false;}
+      };
       const grants=computed(()=>exclusive.value.filter(g=>g.key_user_ids.includes(cur.value?.id)).map(g=>g.id));
       const grantOptions=computed(()=>exclusive.value.map(g=>({value:g.id,label:g.name+(g.status==="active"?"":" · 停用"),
         disabled:g.status!=="active" && !grants.value.includes(g.id)})));
@@ -2574,7 +2675,7 @@
       const jump = n => { page.value = n; s.reload(); };
       const resize = n => { pageSize.value = n; refresh(); };
       return {overview,segments,segment,days,userSort,scopes,advanced,moreCount,rows,total,page,q,cur,userTask,openUser,closeDetails,protectedAdmin,
-        pw,busy,actor,grants,grantOptions,grantError,reading,changeGrant,readGrants,UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
+        pw,busy,actor,grants,grantOptions,grantError,reading,changeGrant,readGrants,rateGroup,rateGroups,personalRate,rateScope,currentRate,saveRate,UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
         nameOf,groupOf,copy,patch,security,verification,compact:useCompactList(),pageSize,resize,refresh,fmt,nf,absTime,MONO,...tableView("users-directory",cols,["name","act"],defaultHidden),...s };
     },
     template: `
@@ -2680,6 +2781,15 @@
           <n-select v-else-if="reading || grantOptions.length" style="width:68%" multiple filterable max-tag-count="responsive"
             :loading="reading" :disabled="busy.grant || reading" :options="grantOptions" :value="grants" @update:value="changeGrant" aria-label="用户专属分组" placeholder="选择授权分组"/>
           <a v-else :href="adminLink('groups',{user:cur.id})" class="console-text-link">新建专属分组 ↗</a>
+        </div>
+        <div v-if="rateGroups.length"><span>专属倍率</span>
+          <section class="user-group-rate">
+            <n-select size="small" v-model:value="rateGroup" :options="rateGroups" :disabled="busy.rate" filterable aria-label="专属倍率分组"/>
+            <n-input-number size="small" v-model:value="personalRate" :disabled="busy.rate" :min="0" :show-button="false" clearable
+              aria-label="用户专属倍率" :placeholder="'默认 ×'+rateScope?.rate_multiplier"><template #prefix>×</template></n-input-number>
+            <n-button size="small" secondary type="primary" :loading="busy.rate" :disabled="currentRate===personalRate || !rateScope" @click="saveRate">保存倍率</n-button>
+            <small>留空恢复分组倍率，设置倍率不会自动授权。</small>
+          </section>
         </div>
         <div v-if="cur.plan_group_id"><span>订阅分组</span><b>{{gname(cur.plan_group_id)}} · {{cur.plan_expires_at?absTime(cur.plan_expires_at)+' 到期':'长期'}}</b></div>
         <template v-if="cur.activity">
@@ -3626,6 +3736,7 @@
     model, upstream:Object.hasOwn(mapping,model) ? mapping[model] : model
   }));
   const toRoutes = pairs => Object.fromEntries(pairs.map(p=>[p.model,p.upstream]));
+  const priceLinks = pairs => pairs.filter(p=>p.pricing).map(p=>({model:p.model,...p.pricing}));
   const routeProblem = pairs => {
     const seen = new Set();
     for (const {model,upstream} of pairs) {
@@ -3636,23 +3747,39 @@
     }
     return pairs.length>1000 ? "每次最多选择 1000 个模型" : "";
   };
-  // All entry points use the same mapping direction. Pricing follows the public
-  // model, including group overrides and wildcard rules, without copying a rule.
+  // The channel maps public IDs to upstream IDs. Price sources belong to public IDs.
   const ModelBindings = {
+    components:{ Pricing },
     props:["value","available","groups","groupIds","loading","error","disabled","canFetch"],
     emits:["update:value","fetch"],
     setup(props,{emit}) {
       const options=ref([]), group=ref(null), preview=ref(null), priceError=ref(""), page=ref(1);
+      const version=ref(""), editor=ref(null);
       const typed=ref(""), manual=ref(false), search=ref("");
       const upstream = computed(()=>[...new Set([...props.available,...props.value.map(p=>p.upstream).filter(Boolean)])]);
       const choices = computed(()=>upstream.value.map(value=>({value,label:value})));
       const selected = computed(()=>[...new Set(props.value.map(p=>p.upstream).filter(Boolean))]);
       const targets = computed(()=>new Map(options.value.map(o=>[o.id,o])));
       const known = computed(()=>new Map(options.value.filter(o=>o.known).map(o=>[o.id.toLowerCase(),o])));
-      const price = o => rateText(o?.price,group.value?.rate_multiplier);
-      const publicOpts = computed(()=>options.value.filter(o=>o.known).map(o=>({
-        value:o.id,label:o.id+" · "+(o.published?price(o):"已下架"),disabled:!o.published
+      const publicOpts = computed(()=>options.value.filter(o=>o.known && o.price).map(o=>({
+        value:o.id,label:o.id+(o.published?"":" · 已下架"),disabled:!o.published
       })));
+      const pricingOpts = computed(()=>options.value.filter(o=>o.price).map(o=>({
+        value:o.id,label:o.id,price:o.price
+      })));
+      const priceLabel = o => o.price ? h("span",[o.label,h("span",{class:"route-option-rate"},
+        " · "+rateText(o.price,group.value?.rate_multiplier))]) : o.label;
+      const priceOptions = r => [
+        {value:-1,label:"＋ 设置新价格"},
+        {value:"",label:"使用自身定价"},
+        ...pricingOpts.value.filter(o=>o.value!==r.model)
+      ];
+      const linked = r => r.pricing ? r.pricing.pricing_model : targets.value.get(r.model)?.pricing_model;
+      const quote = r => {
+        const o=targets.value.get(r.model), other=linked(r);
+        if (other) return targets.value.get(other)?.price;
+        return o?.pricing_model ? o.own_price : o?.price;
+      };
       const groupOpts=computed(()=>groupOptions(props.groups.filter(g=>!props.groupIds?.length || props.groupIds.includes(g.id))));
       watch(()=>props.groupIds?.join(","),()=>{
         preview.value=props.groupIds?.[0] || props.groups.find(g=>g.is_default)?.id || null;
@@ -3662,12 +3789,12 @@
         try {
           const result=await api("POST","/admin/models/options",{group_id:preview.value,models:props.value.map(p=>p.model).filter(Boolean).slice(0,1000)});
           if (token!==seq) return;
-          options.value=result.options; group.value=result.group; priceError.value="";
+          options.value=result.options; group.value=result.group; version.value=result.version; priceError.value="";
         } catch(e) {if(token===seq)priceError.value=e.message;}
       };
       watch([preview,()=>JSON.stringify(props.value.map(p=>p.model))],([gid],prior)=>{
         const token=++seq;
-        if(gid!==prior?.[0]) { options.value=[]; group.value=null; }
+        if(gid!==prior?.[0]) { options.value=[]; group.value=null; version.value=""; }
         clearTimeout(timer);
         timer=setTimeout(()=>refresh(token),prior?180:0);
       },{immediate:true});
@@ -3688,7 +3815,31 @@
         if(ids.some(id=>!selected.value.includes(id))) add(ids);
         else publish(props.value.filter(p=>!p.upstream||keep.has(p.upstream)));
       };
-      const change = (p,fields) => publish(props.value.map(v=>v===p?{...v,...fields}:v));
+      const change = (p,fields) => {
+        if (fields.model!==undefined && fields.model!==p.model) fields.pricing=undefined;
+        publish(props.value.map(v=>v===p?{...v,...fields}:v));
+      };
+      const setPrice = (r,id) => {
+        if (id===-1) {
+          editor.value={model:r.model,group_id:0,mapping:true};
+          return;
+        }
+        const source=id||null;
+        const prior=targets.value.get(r.model)?.pricing_model||null;
+        change(r,{pricing:prior===source ? undefined : {pricing_model:source,version:version.value,group_id:group.value.id}});
+      };
+      const priceSaved = async saved => {
+        const model=editor.value.model;
+        editor.value=null;
+        await refresh(++seq);
+        if (!props.value.some(r=>r.pricing)) return;
+        publish(props.value.map(r=>{
+          if (!r.pricing) return r;
+          if (r.model===model) return {...r,pricing:undefined};
+          if (r.pricing.version!==saved.previous || version.value!==saved.version) return r;
+          return {...r,pricing:{...r.pricing,version:saved.version}};
+        }));
+      };
       const setUpstream=(p,id)=>change(p,{upstream:id,model:p.model && p.model!==p.upstream?p.model:match(id)?.id||id});
       const addRow=()=>{publish([...props.value,{model:"",upstream:""}]);page.value=Math.floor(props.value.length/10)+1;};
       const enter=()=>{
@@ -3698,13 +3849,14 @@
           return i<0 ? {model:match(v)?.id||v,upstream:v} : {model:v.slice(0,i).trim(),upstream:v.slice(i+1).trim()};});
         publish([...props.value,...next]); typed.value="";manual.value=false;
       };
-      const missing = computed(()=>props.value.filter(p=>p.model && targets.value.has(p.model) && !targets.value.get(p.model)?.price));
+      const missing = computed(()=>props.value.filter(p=>p.model && targets.value.has(p.model) && !quote(p)));
       const matches = computed(()=>props.available.filter(id=>id.toLowerCase().includes(search.value.toLowerCase())));
       const problem = computed(()=>routeProblem(props.value));
       const visible = computed(()=>props.value.slice((page.value-1)*10,page.value*10));
       watch(()=>props.value.length,n=>{if((page.value-1)*10>=n)page.value=1;});
-      const source = p=>({group:"分组价",global:"全局价",builtin:"内置价",litellm:"参考价"})[p?.source]||"定价";
-      return {choices,selected,publicOpts,known,groupOpts,preview,group,page,typed,manual,search,priceError,price,targets,visible,
+      const source = p=>({group:group.value.name+" 分组价",global:"全局价",builtin:"内置价",litellm:"参考价"})[p?.source]||"定价";
+      return {choices,selected,publicOpts,known,groupOpts,preview,group,page,typed,manual,search,priceError,rateText,targets,visible,
+        priceOptions,priceLabel,linked,quote,setPrice,editor,priceSaved,version,
         pick,add,change,setUpstream,addRow,enter,missing,matches,problem,suggestion,source,adminLink,
         remove:p=>publish(props.value.filter(row=>row!==p)),retry:()=>refresh(++seq)};
     },
@@ -3729,11 +3881,11 @@
       <div v-if="value.length" class="route-preview">
         <span>预览分组价</span>
         <n-select size="small" filterable :value="preview || group?.id" :options="groupOpts" aria-label="预览定价分组" @update:value="v=>preview=v"/>
-        <small v-if="group">{{group.policy==='free'?'免费组 · 仅供参考':'倍率 ×'+group.rate_multiplier}}</small>
+        <small v-if="group">{{group.policy==='free'?'免费组也需有效定价':'倍率 ×'+group.rate_multiplier}} · 其他组单独匹配</small>
         <button type="button" class="channel-action" :disabled="disabled" @click="retry">刷新价格</button>
       </div>
       <p v-if="priceError" class="channel-model-error" role="alert">定价读取失败 · {{priceError}} <button type="button" class="channel-action" @click="retry">重试</button></p>
-      <div v-if="value.length" class="route-entry route-head"><span>实际上游模型</span><span>对外模型与定价</span></div>
+      <div v-if="value.length" class="route-entry route-head"><span>实际上游模型</span><span>对外模型</span><span>定价</span></div>
       <div v-for="(r,index) in visible" :key="(page-1)*10+index" class="route-entry">
         <div><n-select filterable tag :options="choices" :disabled="disabled" :value="r.upstream || null" placeholder="选择或输入上游 ID"
           :aria-label="'上游模型 '+(index+1)" @update:value="id=>setUpstream(r,id)"/>
@@ -3741,23 +3893,35 @@
         </div>
         <span class="route-arrow" aria-hidden="true">→</span>
         <div>
-          <n-select filterable tag :disabled="disabled" :value="r.model || null" :options="publicOpts" placeholder="复用已有定价，或输入新 ID"
-            :aria-label="'对外模型 '+(index+1)" @update:value="model=>change(r,{model})"/>
+          <n-select filterable tag :disabled="disabled" :value="r.model || null" :options="publicOpts" placeholder="选择或输入模型名"
+            :aria-label="'对外模型 '+(index+1)" @update:value="model=>change(r,{model:model.trim()})"/>
           <div class="route-price" v-if="targets.has(r.model)">
             <small v-if="!targets.get(r.model).published" class="ae-warn">已下架</small>
             <small v-else-if="!targets.get(r.model).allowed" class="ae-warn">分组未授权</small>
-            <small v-if="targets.get(r.model).price" :title="targets.get(r.model).price.pattern">{{source(targets.get(r.model).price)}} · {{price(targets.get(r.model))}}</small>
-            <a v-else class="console-text-link" target="_blank" rel="noopener" :href="adminLink('pricing',{model:r.model,group_id:group.id})">待定价 · 设置价格 ↗</a>
             <button v-if="suggestion(r)" type="button" class="channel-action" @click="change(r,{model:suggestion(r)})">使用 {{suggestion(r)}}</button>
+          </div>
+        </div>
+        <div>
+          <n-select filterable :disabled="disabled || !r.model || !group || !!priceError || !targets.has(r.model)"
+            :value="linked(r) || (quote(r) ? '' : null)" :options="priceOptions(r)" :render-label="priceLabel" placeholder="选择定价或设置新价格"
+            :aria-label="'定价 '+(index+1)" @update:value="id=>setPrice(r,id)"/>
+          <div v-if="r.model && group && targets.has(r.model)" class="route-price">
+            <small v-if="quote(r)" :title="quote(r).pattern">{{linked(r)?'跟随 '+linked(r)+' · ':''}}{{source(quote(r))}} · {{rateText(quote(r),group.rate_multiplier)}}</small>
+            <template v-else>
+              <small class="ae-warn">{{group.name}} 组缺价</small>
+              <button type="button" class="channel-action" :disabled="disabled" @click="setPrice(r,-1)">设置新价格</button>
+            </template>
+            <small v-if="r.pricing && r.pricing.version!==version" class="ae-warn">定价已变化，请重新选择</small>
           </div>
         </div>
         <n-button text :disabled="disabled" :aria-label="'移除映射 '+(index+1)" @click="remove(r)">移除</n-button>
       </div>
       <n-pagination v-if="value.length>10" size="small" v-model:page="page" :page-size="10" :item-count="value.length" :page-slot="5"/>
       <p v-if="problem" role="alert" class="channel-model-error">{{problem}}</p>
-      <small v-else-if="missing.length" class="ae-warn">{{missing.length}} 项缺少价格，定价前无法在模型广场展示。</small>
-      <small v-else-if="value.length">调用与计价使用对外模型 ID，修改映射不会覆盖已有单价。</small>
-    </div>`
+      <small v-else-if="missing.length" class="ae-warn">{{missing.length}} 项在 {{group?.name}} 组缺价，该组的 Key 暂时无法列出或调用这些模型。</small>
+      <small v-if="value.length">定价按对外模型生效，所有渠道共用。选择其他模型后，价格会随其调整。</small>
+    </div>
+    <Pricing v-if="editor" :target="editor" @close="editor=null" @saved="priceSaved"/>`
   };
 
   function discovery(request, auto, reset) {
@@ -3866,7 +4030,7 @@
       const save=async()=>{
         if(saving.value||loading.value||fetcher.loading.value||!row.value?.can_map_models)return;
         if(!pairs.value.length || routeProblem(pairs.value))return msg.warning(routeProblem(pairs.value)||"请选择可用模型");
-        const a=row.value,body={group_ids:groupIds.value,expected_group_ids:a.group_ids};
+        const a=row.value,body={group_ids:groupIds.value,expected_group_ids:a.group_ids,pricing_links:priceLinks(pairs.value)};
         if(a.channel==="gpt" && changed.value){
           body.gpt_settings={...a.gpt_settings,model_whitelist:pairs.value.map(p=>p.model),model_mapping:toRoutes(pairs.value)};
         } else if(a.channel!=="gpt" && changed.value){
@@ -3876,13 +4040,19 @@
         if(a.status==="unchecked" && activate.value)body.status="active";
         saving.value=true; error.value="";
         try {
-          await api("PATCH",path(),body);previous.value=pairs.value;emit("saved",a.id);msg.success("已保存 "+pairs.value.length+" 项模型映射与分组");next();
+          await api("PATCH",path(),body);previous.value=pairs.value.map(({model,upstream})=>({model,upstream}));emit("saved",a.id);msg.success("已保存 "+pairs.value.length+" 项模型映射与分组");next();
         } catch(e){error.value=e.message;}
         finally{saving.value=false;}
       };
       return {row,pos,pairs,error,groupIds,groups,saving,loading,inherit,activate,defaults,
         ...{available:fetcher.available,detecting:fetcher.loading,detectError:fetcher.error,fetchModels:fetcher.fetchModels},
-        opts,next,read,refreshGroups,save,adminLink,routeProblem,previous,reusable,changed,update:v=>{pairs.value=v;inherit.value=false;changed.value=true;}};
+        opts,next,read,refreshGroups,save,adminLink,routeProblem,previous,reusable,changed,update:v=>{
+          if(v.length!==pairs.value.length || v.some((r,i)=>r.model!==pairs.value[i].model || r.upstream!==pairs.value[i].upstream)){
+            inherit.value=false;
+            changed.value=true;
+          }
+          pairs.value=v;
+        }};
     },
     template:`<AdminEditor :show="true" :wide="true" :title="'模型与分组'+(ids.length>1?' · '+(pos+1)+' / '+ids.length:'')" :busy="saving"
       :action="ids.length>pos+1?'保存并继续':'保存设置'" :disabled="loading||detecting||!row?.can_map_models||!pairs.length||!!routeProblem(pairs)" @submit="save" @update:show="$emit('close')">
@@ -3891,8 +4061,8 @@
       <div v-if="row" class="channel-editor connect-form">
         <section class="connect-part"><h3>上游账号</h3><div>
           <strong>{{row.name || row.identity}} · {{row.channel}}</strong>
-          <label>允许的用户分组<n-select multiple clearable filterable v-model:value="groupIds" :options="groups" :disabled="saving" placeholder="不限普通分组"/></label>
-          <small>专属分组需要明确绑定。<a class="console-text-link" :href="adminLink('groups',{account:row.id})" target="_blank" rel="noopener">新建分组并绑定 ↗</a>　<button type="button" class="channel-action" :disabled="loading || saving" @click="refreshGroups">刷新分组</button></small>
+          <label>允许的用户分组<n-select multiple clearable filterable v-model:value="groupIds" :options="groups" :disabled="saving" placeholder="请选择分组，留空不对用户开放"/></label>
+          <small>仅所选分组可以使用此账号。<a class="console-text-link" :href="adminLink('groups',{account:row.id})" target="_blank" rel="noopener">新建分组并绑定 ↗</a>　<button type="button" class="channel-action" :disabled="loading || saving" @click="refreshGroups">刷新分组</button></small>
           <n-checkbox v-if="row.status==='unchecked' && !row.paused" v-model:checked="activate">保存后启用调度，未保存时保持待检</n-checkbox>
           <small v-if="row.paused">账号已暂停，保存设置会保留暂停状态。</small>
         </div></section>
@@ -4310,6 +4480,7 @@
         const pendingKey = isNew.value ? discoveryKey.value.trim() : "";
         const body = { type: form.type, base_url: picker.finalBase(), chat_path: form.chat_path.trim(),
           models: [...selected.value], model_map: toRoutes(pairs.value.filter(p=>p.model!==p.upstream)), headers: form.headers,
+          pricing_links:priceLinks(pairs.value),
           param_override: form.param_override,
           timeout: Number(form.timeout) || 0,
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
@@ -4350,6 +4521,7 @@
         if (!keyText.value.trim()) return msg.warning("贴几把 key 进来,一行一把");
         if(!manyKeys.value && routeProblem(keyPairs.value))return msg.warning(routeProblem(keyPairs.value));
         const body={key:keyText.value};
+        if(fastKeys.value && !manyKeys.value)body.pricing_links=priceLinks(keyPairs.value);
         if(fastKeys.value && manyKeys.value)body.setup_models=true;
         if(fastKeys.value)body.account={group_ids:keyGroups.value,
           ...(!manyKeys.value && keyPairs.value.length?{model_routes:toRoutes(keyPairs.value)}:{})};
@@ -4680,8 +4852,8 @@
       <h3>分组与调度</h3>
       <div class="ae-grid">
         <label>账号名称<n-input v-model:value="account.name" placeholder="选填，默认使用账号标识"/></label>
-        <label>允许的用户分组<n-select v-model:value="account.group_ids" multiple filterable clearable :options="groupOpts" placeholder="不限普通分组" aria-label="允许的用户分组"/></label>
-        <small class="ae-full">专属分组需明确绑定。<a href="#/admin?tab=groups" class="console-text-link" target="_blank" rel="noopener">管理分组 ↗</a>　<button type="button" class="channel-action" :disabled="saving" @click="refreshGroups">刷新分组</button></small>
+        <label>允许的用户分组<n-select v-model:value="account.group_ids" multiple filterable clearable :options="groupOpts" placeholder="请选择分组，留空不对用户开放" aria-label="允许的用户分组"/></label>
+        <small class="ae-full">仅所选分组可以使用此账号。<a href="#/admin?tab=groups" class="console-text-link" target="_blank" rel="noopener">管理分组 ↗</a>　<button type="button" class="channel-action" :disabled="saving" @click="refreshGroups">刷新分组</button></small>
         <label>账号共享并发上限<n-input-number v-model:value="account.concurrency" :min="0" :max="10000" :precision="0"/></label>
         <label>每分钟请求上限（RPM）<n-input-number v-model:value="account.base_rpm" :min="0" :max="100000" :precision="0"/></label>
         <small class="ae-full">此账号下的所有模型共用上限。0 表示不额外限制。</small>
@@ -4732,7 +4904,7 @@
   <n-input v-else v-model:value="keyText" type="textarea" :autosize="{minRows:5,maxRows:14}"
     placeholder="一行一把,也可逗号分隔;重复的会跳过" :style="MONO"/>
   <div class="channel-editor connect-form" v-if="fastKeys">
-    <label>允许的用户分组<n-select v-model:value="keyGroups" multiple clearable filterable :options="groupOpts" placeholder="不限普通分组"/></label>
+    <label>允许的用户分组<n-select v-model:value="keyGroups" multiple clearable filterable :options="groupOpts" placeholder="请选择分组，留空不对用户开放"/></label>
     <p v-if="manyKeys">导入后逐个拉取新 Key 的模型，确认每把 Key 的映射与分组。重复项保持原配置。</p>
     <KeyModels v-else :channel="keyChannel" :secret="keyText" :groups="groups" :group-ids="keyGroups" :disabled="importing" v-model:value="keyPairs"/>
   </div>
@@ -7148,7 +7320,7 @@
   window.BitPortalAdmin = { recordDate, payAmount, Trade, Admin: Admin, Settings: Settings, Groups: Groups,
     Pricing: Pricing, Users: Users, Invites: Invites, Codes: Codes,
     Announcements: Announcements, Stats: Stats, Logs: Logs, Channels: Channels,
-    AdminIntro, ModelBindings, AccountSetup, KeyModels, importedIds, toRoutes, routeProblem };
+    AdminIntro, ModelBindings, AccountSetup, KeyModels, importedIds, toRoutes, priceLinks, routeProblem };
 })();
 
 

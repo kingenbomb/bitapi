@@ -345,10 +345,7 @@ pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
     let mut items = vec![];
     for (name, mut channels) in labels {
         channels.retain(|ch| access.allows(&g, ch, &name));
-        if channels.is_empty()
-            || data[&name].is_null()
-            || !keys::matches_name(&g["supported_models"], &name)
-        {
+        if channels.is_empty() || data[&name].is_null() {
             continue;
         }
         let mut r = data[&name].clone();

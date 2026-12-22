@@ -14,7 +14,7 @@ pub fn groups(c: &Connection) -> Result<Vec<Value>> {
 pub fn info(g: &Value) -> Value {
     json!({"id":g["id"],"name":g["name"],"policy":g["billing_policy"],"rate_multiplier":g["rate_multiplier"]})
 }
-pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
+pub fn inventory(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
     let groups = groups(c)?;
     let g = groups
         .iter()
@@ -35,6 +35,13 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
         }
     }
     let channels = channels::load(c)?;
+    let delete_version = if admin {
+        Some(admin::delete_version(
+            c, &groups, &policies, &prices, &channels,
+        )?)
+    } else {
+        None
+    };
     let scoped = pool::ModelAccess::load(c, &channels)?;
     for ch in channels {
         for name in keys::list_values(&ch["models"])? {
@@ -54,15 +61,15 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
         if let Some(p) = policies[&name].as_object() {
             item.as_object_mut().unwrap().extend(p.clone());
         }
+        let authorized = |grp: &Value| {
+            grp["status"] == "active" && !channels::excluded(&item["excluded_groups"], grp)
+        };
         let allowed: Vec<_> = groups
             .iter()
             .filter(|grp| {
-                grp["status"] == "active"
-                    && !channels::excluded(&item["excluded_groups"], grp)
-                    && keys::matches_name(&grp["supported_models"], &name)
-                    && (r.is_empty()
-                        || r.iter()
-                            .any(|route| scoped.allows(grp, text(&route["name"]), &name)))
+                authorized(grp)
+                    && r.iter()
+                        .any(|route| scoped.allows(grp, text(&route["name"]), &name))
             })
             .map(|v| int(&v["id"]))
             .collect();
@@ -71,7 +78,7 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
             "hidden"
         } else if r.is_empty() {
             "unbound"
-        } else if !allowed.contains(&int(&g["id"])) {
+        } else if !authorized(g) {
             "denied"
         } else if !r.iter().any(|x| x["active"] == true) {
             "offline"
@@ -80,16 +87,26 @@ pub fn inventory(c: &Connection, gid: i64) -> Result<Value> {
         } else {
             "listed"
         };
+        if admin && state == "offline" && !allowed.contains(&int(&g["id"])) {
+            item["account_issue"] = if r.iter().all(|x| scoped.all_pending(text(&x["name"]))) {
+                json!("pending")
+            } else {
+                json!("scope")
+            };
+        }
         item["model"] = json!(name);
         item["state"] = json!(state);
         item["routes"] = Value::Array(r);
         item["price"] = price;
+        if admin {
+            item["pricing_model"] = json!(prices.links.get(&name));
+        }
         item["allowed_groups"] = json!(allowed);
         models.push(item);
     }
     models.sort_by_key(|m| Reverse((m["featured"] == true, int(&m["display_order"]))));
     Ok(
-        json!({"models":models,"group":info(g),"groups":groups.iter().map(info).collect::<Vec<_>>()}),
+        json!({"models":models,"group":info(g),"groups":groups.iter().map(info).collect::<Vec<_>>(),"delete_version":delete_version}),
     )
 }
 fn policy(b: &Value) -> Result<Value> {
@@ -133,15 +150,16 @@ pub fn public(
     if guest && flags["public_models"] != true {
         return Err(Error::unauthorized());
     }
-    let gid = if let Some(id) = team {
-        int(&id.group["id"])
+    let effective = if let Some(id) = team {
+        id.group.clone()
     } else if guest {
-        0
+        Value::Null
     } else {
-        int(&group(c, u)?["id"])
+        group(c, u)?
     };
+    let gid = int(&effective["id"]);
     let access = price_access(flags, guest);
-    let inv = inventory(c, gid)?;
+    let inv = inventory(c, gid, false)?;
     let options = monitor::config(c)?;
     let show = options["visible"] == true && (!guest || options["public"] == true);
     let state = if show {
@@ -206,7 +224,10 @@ pub fn public(
         }
         data.push(d);
     }
-    let g = &inv["group"];
+    let mut g = inv["group"].clone();
+    if !effective.is_null() {
+        g["rate_multiplier"] = effective["rate_multiplier"].clone();
+    }
     let replacement = inv["models"]
         .as_array()
         .into_iter()
@@ -236,7 +257,10 @@ pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     let g = group(c, u)?;
     let chs = channels::load(c)?;
     let mut items = vec![];
-    for m in inventory(c, int(&g["id"]))?["models"].as_array().unwrap() {
+    for m in inventory(c, int(&g["id"]), false)?["models"]
+        .as_array()
+        .unwrap()
+    {
         if m["state"] != "listed" {
             continue;
         }

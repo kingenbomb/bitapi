@@ -1,6 +1,7 @@
 use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn yes(v: &Value) -> bool {
     v == true || v == 1
@@ -13,6 +14,43 @@ fn group_accounts(c: &Connection, id: i64) -> Result<Vec<Value>> {
     )
 }
 
+fn set_rates(c: &Connection, gid: i64, b: &Value) -> Result<()> {
+    let Some(rates) = b.get("user_rates") else {
+        return Ok(());
+    };
+    let current = user_rates(c, gid)?;
+    if b.get("expected_user_rates").unwrap_or(&json!({})) != &current {
+        return Err(Error::conflict("用户专属倍率已变化，请重新打开分组"));
+    }
+    let rates = rates
+        .as_object()
+        .ok_or_else(|| Error::bad("请检查专属倍率"))?;
+    let mut ids = vec![];
+    for (uid, rate) in rates {
+        let id = uid
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == *uid)
+            .ok_or_else(|| Error::bad("用户编号无效"))?;
+        if !rate.as_f64().is_some_and(|v| v >= 0. && v.is_finite()) {
+            return Err(Error::bad("专属倍率必须是非负数"));
+        }
+        ids.push(id);
+    }
+    if scalar(
+        c,
+        "SELECT count(*) FROM users WHERE id IN (SELECT value FROM json_each(?))",
+        [json!(ids).to_string()],
+    )? != ids.len() as i64
+    {
+        return Err(Error::bad("专属倍率对应的用户不存在"));
+    }
+    if current != b["user_rates"] {
+        put_setting(c, &format!("group_user_rates:{gid}"), &b["user_rates"])?;
+    }
+    Ok(())
+}
+
 // Account membership has one owner, accounts.group_ids. Never turn a last
 // unbind into an unrestricted, active credential.
 fn bind_accounts(c: &Connection, id: i64, b: &Value) -> Result<()> {
@@ -21,33 +59,63 @@ fn bind_accounts(c: &Connection, id: i64, b: &Value) -> Result<()> {
     };
     let desired = ids.as_array().ok_or_else(|| Error::bad("请选择上游账号"))?;
     let old = group_accounts(c, id)?;
-    let before: Vec<_> = old.iter().map(|r| &r["id"]).collect();
+    let before: Vec<_> = old.iter().map(|r| int(&r["id"])).collect();
     if let Some(expected) = b.get("expected_account_ids")
-        && *expected != json!(before)
+        && !same_members(expected, &json!(before))
     {
         return Err(Error::conflict("账号绑定已变化，请刷新分组后再试"));
     }
-    for aid in desired
+    let before: BTreeSet<_> = before.into_iter().collect();
+    let selected = desired
         .iter()
-        .filter(|v| !before.contains(v))
-        .chain(before.iter().copied().filter(|v| !desired.contains(v)))
-    {
-        let aid = aid.as_i64().ok_or_else(|| Error::bad("账号编号无效"))?;
-        let row = one(c, "SELECT group_ids FROM accounts WHERE id=?", [aid])?;
+        .map(|v| portal::record_id(v).ok_or_else(|| Error::bad("账号编号无效")))
+        .collect::<Result<BTreeSet<_>>>()?;
+    if selected.len() != desired.len() {
+        return Err(Error::bad("上游账号重复"));
+    }
+    let changes: Vec<_> = before.symmetric_difference(&selected).copied().collect();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // Group membership is independent of the credential type. Never rewrite
+    // credentials, mappings or provider-specific fields when selecting a channel.
+    let changed = rows(
+        c,
+        "SELECT id,group_ids,meta FROM accounts WHERE id IN (SELECT value FROM json_each(?))",
+        [json!(changes).to_string()],
+    )?;
+    if changed.len() != changes.len() {
+        return Err(Error::conflict("账号列表已变化，请重新选择"));
+    }
+    for row in changed {
+        let aid = int(&row["id"]);
         let mut groups = decode(&row["group_ids"], Value::Null);
         let list = groups
             .as_array_mut()
             .ok_or_else(|| Error::conflict("账号不存在或分组异常"))?;
         list.retain(|v| *v != id);
-        if desired.contains(&json!(aid)) {
+        if selected.contains(&aid) {
+            if list.len() >= 200 {
+                return Err(Error::bad("账号绑定的用户分组不能超过 200 个"));
+            }
             list.push(json!(id));
         }
-        let patch = if list.is_empty() {
-            json!({"group_ids":[],"paused":true})
+        if list.is_empty() {
+            let mut meta = decode(&row["meta"], Value::Null);
+            if !meta.is_object() {
+                return Err(Error::conflict("账号配置异常"));
+            }
+            meta["admin_paused"] = json!(true);
+            c.execute(
+                "UPDATE accounts SET group_ids='[]',meta=?,updated_at=? WHERE id=?",
+                params![meta.to_string(), now(), aid],
+            )?;
         } else {
-            json!({"group_ids":groups})
-        };
-        pool::save(c, &patch, Some(aid))?;
+            c.execute(
+                "UPDATE accounts SET group_ids=?,updated_at=? WHERE id=?",
+                params![groups.to_string(), now(), aid],
+            )?;
+        }
     }
     Ok(())
 }
@@ -71,25 +139,75 @@ pub(crate) fn groups(
     if cx.method == "GET" && path.is_empty() {
         let mut groups = catalog::groups(c)?;
         let rules = channels::policies(c)?;
+        let mut counts = BTreeMap::<i64, BTreeMap<String, i64>>::new();
+        for row in rows(
+            c,
+            "SELECT channel,group_ids,count(*) n FROM accounts GROUP BY channel,group_ids",
+            [],
+        )? {
+            for id in decode(&row["group_ids"], Value::Null)
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+            {
+                *counts
+                    .entry(id)
+                    .or_default()
+                    .entry(text(&row["channel"]).to_owned())
+                    .or_default() += int(&row["n"]);
+            }
+        }
         for g in &mut groups {
+            let gid = int(&g["id"]);
+            g["account_channels"] = json!(counts.remove(&gid).unwrap_or_default());
+            g["user_rates"] = user_rates(c, gid)?;
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
             portal::preserve_large_ids(g, &["id", "key_user_ids"]);
             g["excluded_models"] = json!(catalog::admin::exceptions(&rules, g));
         }
         return Ok(json!({"groups":groups}));
     }
+    if cx.method == "GET" && path == ["accounts"] {
+        let channel = cx.query("channel");
+        if channel.is_empty() {
+            return Ok(
+                json!({"channels":rows(c,"SELECT channel,count(*) total FROM accounts GROUP BY channel ORDER BY channel",[])?}),
+            );
+        }
+        let mut accounts = rows(
+            c,
+            "SELECT id,channel,name,identity FROM accounts WHERE channel=? ORDER BY id",
+            [channel],
+        )?;
+        for account in &mut accounts {
+            portal::preserve_large_ids(account, &["id"]);
+        }
+        return Ok(json!({"accounts":accounts}));
+    }
     if let ("GET", [id, "bindings"]) = (cx.method.as_str(), path) {
         let gid = id.parse().map_err(|_| Error::missing())?;
         let g = one(c, "SELECT key_user_ids FROM groups WHERE id=?", [gid])?;
+        let rates = user_rates(c, gid)?;
+        let rate_ids = rates
+            .as_object()
+            .into_iter()
+            .flat_map(|r| r.keys())
+            .filter_map(|id| id.parse::<i64>().ok())
+            .collect::<Vec<_>>();
         let mut users = rows(
             c,
-            "SELECT id,email,display_name FROM users WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
-            [text(&g["key_user_ids"])],
+            "SELECT id,email,display_name FROM users WHERE id IN (SELECT value FROM json_each(?)) OR id IN (SELECT value FROM json_each(?)) ORDER BY id",
+            params![text(&g["key_user_ids"]), json!(rate_ids).to_string()],
         )?;
         for user in &mut users {
             portal::preserve_large_ids(user, &["id"]);
         }
-        return Ok(json!({"users":users,"accounts":group_accounts(c,gid)?}));
+        let mut accounts = group_accounts(c, gid)?;
+        for account in &mut accounts {
+            portal::preserve_large_ids(account, &["id"]);
+        }
+        return Ok(json!({"users":users,"accounts":accounts}));
     }
     write(c, |tx| {
         let mut g = match (cx.method.as_str(), path) {
@@ -124,6 +242,10 @@ pub(crate) fn groups(
                         return Err(Error::conflict("请先解除分组的密钥和上游账号绑定"));
                     }
                     tx.execute("DELETE FROM model_pricing WHERE group_id=?", [*id])?;
+                    tx.execute(
+                        "DELETE FROM settings WHERE key=?",
+                        [format!("group_user_rates:{}", int(&g["id"]))],
+                    )?;
                     tx.execute("DELETE FROM groups WHERE id=?", [*id])?;
                     return Ok(json!({"ok":true}));
                 }
@@ -266,6 +388,7 @@ pub(crate) fn groups(
             int(&g["id"])
         };
         bind_accounts(tx, id, &cx.body)?;
+        set_rates(tx, id, &cx.body)?;
         Ok(json!({"ok":true,"id":id}))
     })
 }

@@ -410,7 +410,7 @@
 
         <div>
           <n-text depth="3" style="font-size:12px;display:block;margin-bottom:6px">
-            模型授权范围 · {{ models.length }} 条规则
+            分组可用模型 · {{ models.length }} 个
           </n-text>
           <n-space :size="4">
             <n-tag v-for="m in models.slice(0, 8)" :key="m" size="small" round
@@ -425,7 +425,7 @@
               </div>
             </n-tooltip>
             <n-text v-if="!models.length" depth="3" style="font-size:12px">
-              未配置(该分组不允许任何模型)</n-text>
+              当前分组暂无可用模型</n-text>
           </n-space>
         </div>
 
@@ -2954,7 +2954,7 @@
           输入、输出、缓存读写分别计费。上游提供分档时，30 分钟缓存写入按基础价，12 小时按两倍基础价。
           <template v-if="hasLong">输入与缓存读写之和超过长文本阈值时，整次请求按长档计价。</template>
         </InfoTip></template>
-        <p>模型费用合计 × 分组倍率 {{b.rate_multiplier}}</p>
+        <p>模型费用合计 × 生效倍率 {{b.rate_multiplier}}</p>
         <p>按请求时的价格结算，改价不影响历史账单。</p>
         <a class="console-text-link" href="#/usage">查看调用日志 ↗</a>
       </n-card>
@@ -2988,7 +2988,7 @@
 </div>
 </Load>`,
   };
-  /* 模型广场:能调的模型 × 生效单价。可见范围由后端按分组白名单裁过,
+  /* 模型广场:能调的模型 × 生效单价。可见范围由后端按分组绑定账号裁过,
      和 /v1/models 同一套判断 —— 这里看得到的,拿密钥就一定调得通。 */
   const MODE_TAG = { token: "info", per_request: "warning", free: "success",
     mixed: "default" };

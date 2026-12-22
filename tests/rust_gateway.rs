@@ -317,7 +317,7 @@ impl TestSite {
             _dir: dir,
             postgres,
         };
-        let channel = json!({"name":"demo","type":"openai","base_url":format!("{upstream}/v1"),"api_key":"fake-upstream","models":["local"],"model_map":{"local":"upstream"}});
+        let channel = json!({"name":"demo","type":"openai","base_url":format!("{upstream}/v1"),"api_key":"fake-upstream","account":{"group_ids":[1]},"models":["local"],"model_map":{"local":"upstream"}});
         s.post("admin/channels", channel).await;
         let rule = json!({"model_pattern":"local","billing_mode":"token","input_price":1000,"output_price":2000,"cache_read_price":500});
         let preview = s
@@ -2467,7 +2467,7 @@ async fn multipart_transcription_and_price_visibility() {
     s.post(
         "admin/channels",
         json!({"name":"audio-test","type":"speech","base_url":format!("{server}/v1"),
-        "api_key":"upstream-test-key","models":["asr"],"model_map":{"asr":"audio-upstream"}}),
+        "api_key":"upstream-test-key","account":{"group_ids":[1]},"models":["asr"],"model_map":{"asr":"audio-upstream"}}),
     )
     .await;
     s.post(
@@ -2854,6 +2854,16 @@ async fn shared_key_requires_successful_probe_and_awards_once() {
         .unwrap();
     let path = format!("admin/pool/accounts/{aid}");
     assert_eq!(s.get(&path).await["account"]["shared_key"], true);
+    value(
+        s.client
+            .patch(format!("{}/api/admin/groups/1", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"account_ids":[1,aid]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(
         s.get(&format!("{path}/models")).await["models"][0]["id"],
         "local"
@@ -3843,6 +3853,16 @@ async fn native_authorization_single_use_and_streaming() {
             .is_client_error()
     );
     let aid = reply["account"]["id"].as_i64().unwrap();
+    value(
+        s.client
+            .patch(format!("{}/api/admin/pool/accounts/{aid}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"group_ids":[1]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     let ready = s.get("admin/pool?channel=gpt&schedulable=true").await;
     assert_eq!(ready["total"], 1, "{ready}");
     assert_eq!(ready["accounts"][0]["schedulable"], true);

@@ -1486,7 +1486,11 @@ pub(crate) async fn handle(app: &App, mut cx: Call) -> Result<Response> {
         ("POST", "/v1/messages/count_tokens") => {
             let result=app.db.run(move|c|{
                 let who=Identity::load(c,&cx,&worker)?;
-                check_model(c,&who,required(&cx.body,"model")?)?;
+                let model=required(&cx.body,"model")?;
+                check_model(c,&who,model)?;
+                if who.uid!=0 && !keys::available(c,&who.group)?.contains(model){
+                    return Err(Error::forbidden("分组未绑定支持此模型的账号"));
+                }
                 Ok(json!({"input_tokens":wallet::estimate_input(&Wire::Messages.request(&cx.body)?)}))
             }).await?;
             return Ok(Json(result).into_response());

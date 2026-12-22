@@ -1210,7 +1210,7 @@ ${Ext.callbackView || ''}
         : isAdmin.value && ["settings","governance"].includes(adminTab.value)
           ? P.SETTINGS_NAV.find(n=>n.tab===adminTab.value && n.key===route.value.query.get("section"))?.target ||
             P.SETTINGS_NAV.find(n=>n.tab===adminTab.value)?.target
-          : isAdmin.value ? "admin?tab=" + adminTab.value : path.value);
+          : isAdmin.value ? "admin?tab=" + (P.ADMIN_NAV.find(n=>n.key===adminTab.value)?.parent || adminTab.value) : path.value);
       const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(opsTab.value==="desk"?{manage:canManage.value}:{}) }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
@@ -1361,7 +1361,7 @@ ${Ext.callbackView || ''}
         }
         if (canManage.value) {
           for (const page of P.ADMIN_NAV) {
-            if(!["stats","settings","governance"].includes(page.key)) pages.push({...page, key:"admin?tab="+page.key});
+            if(!page.parent && !["stats","settings","governance"].includes(page.key)) pages.push({...page, key:"admin?tab="+page.key});
           }
           for (const item of P.SETTINGS_NAV) pages.push({...item,group:"站点运营",folder:"config",key:item.target});
         }

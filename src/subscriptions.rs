@@ -318,9 +318,11 @@ pub fn due(c: &Connection) -> Result<()> {
 pub fn plans(c: &Connection, u: &Value) -> Result<Value> {
     let mut v = wallet::funds(c, int(&u["id"]))?;
     let mut plans=rows(c,"SELECT id,name,price,duration_hours,notes,billing_policy,rate_multiplier,concurrency_limit,daily_limit,
-        weekly_limit,monthly_limit,limit_unit,supported_models FROM groups WHERE listed=1 AND status='active' ORDER BY price,id",[])?;
+        weekly_limit,monthly_limit,limit_unit,status FROM groups WHERE listed=1 AND status='active' ORDER BY price,id",[])?;
+    let models = keys::priced_models(c)?;
     for plan in &mut plans {
-        plan["supported_models"] = decode(&plan["supported_models"], json!([]));
+        apply_user_rate(c, plan, int(&u["id"]))?;
+        plan["supported_models"] = json!(models(plan)?);
     }
     v["plans"] = Value::Array(plans);
     v["base_group"] = one(

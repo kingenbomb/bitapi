@@ -87,7 +87,7 @@ sudo journalctl -u bit-api.service -n 50
 
 首页由 [站点脚本](../static/landing.js) 读取公开设置和模型目录，[首页交互](../static/ui/home.js) 将首屏选择与接入示例联动。更新后从 `/` 点选模型图标，核对代码、试调与密钥链接中的型号。关闭公开目录或没有匹配的对话模型时，图标仅作演示。
 
-升级前检查渠道名称是否适合公开。将服务和控制台资源一起发布，核对广场的渠道搜索、多选和重置。在「模型管理」选择分组后，「编辑」应打开当前模型的资料、绑定与授权，「定价」应带入同一型号和分组。模型删除和通配授权例外使用现有 `catalog_changes` 表。服务与 `portal.html`、`portal-admin.js`、`portal-console.css` 需同步更新。用 `node --test --test-name-pattern="model CRUD" tests/server_e2e.cjs` 在临时库验证改名、删除、权限和历史用量。
+升级前检查渠道名称是否适合公开。将服务和控制台资源一起发布，核对广场的渠道搜索、多选和重置。在「模型管理」选择分组后，「编辑」应打开当前模型的资料、绑定与授权，「定价」应带入同一型号和分组。模型改名、批量删除、授权例外和定价绑定使用现有 `catalog_changes` 表，无需单独迁移。服务需与 `portal.html`、`portal-app.js`、`portal-shared.js`、`portal-pages.js`、`portal-admin.js`、`portal-pool.js` 和 `portal-console.css` 一起发布。新版本立即按明确绑定的账号提供模型，未绑定账号的组将没有可用模型。发布前核对各组的账号范围。无需改写历史白名单或账单，专属倍率使用现有 `settings` 表。回退时须确保目标版本支持相同的账号范围、定价绑定和个人倍率。用 `node --test --test-name-pattern="model CRUD|model batch deletion|model availability|account groups|linked pricing" tests/server_e2e.cjs` 在临时库验证改名、批量删除、可见性、持续绑定和历史用量。
 
 启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。用隔离副本确认旧密钥、新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
 

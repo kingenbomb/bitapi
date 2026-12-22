@@ -1,5 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 pub(crate) fn history(c: &Connection, cx: &Call) -> Result<Value> {
     let kind = cx.query("kind");
@@ -40,6 +41,61 @@ fn upstream<'a>(ch: &'a Value, model: &'a str) -> &'a str {
     ch["model_map"][model].as_str().unwrap_or(model)
 }
 
+fn key_routes(c: &Connection) -> Result<Vec<Value>> {
+    rows(
+        c,
+        "SELECT id,channel,group_ids,json_extract(meta,'$.model_routes') routes,
+        CASE WHEN status='unchecked' OR coalesce(json_extract(meta,'$.admin_paused'),0)<>0 THEN 1 ELSE 0 END pending,
+        json_extract(meta,'$.shared_by') shared_by FROM accounts ORDER BY id",
+        [],
+    )
+}
+
+// The list and the DELETE transaction use the same snapshot. Usage counters,
+// credential refreshes and other runtime state do not change the version.
+pub(super) fn delete_version(
+    c: &Connection,
+    groups: &[Value],
+    rules: &Value,
+    prices: &pricing::PriceBook,
+    channels: &[Value],
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(prices.version());
+    hash.update(rules.to_string());
+    for g in groups {
+        hash.update(
+            json!([
+                g["id"],
+                g["status"],
+                g["key_access"],
+                g["billing_policy"],
+                g["supported_models"],
+                g["rate_multiplier"]
+            ])
+            .to_string(),
+        );
+    }
+    for ch in channels {
+        hash.update(
+            json!([
+                ch["name"],
+                ch["type"],
+                editable(ch),
+                ch["disabled"],
+                ch["models"],
+                ch["default_models"],
+                ch["model_map"]
+            ])
+            .to_string(),
+        );
+    }
+    for key in key_routes(c)? {
+        hash.update(key.to_string());
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
 // Only publish summaries. The version also covers account membership and
 // overrides so an old confirmation can't detach a Key added in another tab.
 pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
@@ -56,12 +112,7 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
     let mut hash = Sha256::new();
     hash.update(json!([model, groups]).to_string());
     let mut counts = BTreeMap::<String, (usize, usize, usize, usize)>::new();
-    for key in rows(
-        c,
-        "SELECT id,channel,json_extract(meta,'$.model_routes') routes,
-            json_extract(meta,'$.shared_by') shared_by FROM accounts ORDER BY id",
-        [],
-    )? {
+    for key in key_routes(c)? {
         let count = counts.entry(text(&key["channel"]).to_string()).or_default();
         count.0 += 1;
         let routes = decode(&key["routes"], Value::Null);
@@ -90,6 +141,12 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
         );
     }
     let prices = exact_prices(c, model)?;
+    let links = pricing::list(c)?.links;
+    for (target, source) in links {
+        if target == model || source == model {
+            hash.update(json!([target, source]).to_string());
+        }
+    }
     let policies = channels::policies(c)?;
     let references = policies
         .as_object()
@@ -125,15 +182,15 @@ fn changes<'a>(b: &'a Value, field: &str) -> Result<&'a [Value]> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Mapping<'a> {
+    Save(&'a str, &'a str),
+    Remove(&'a BTreeSet<&'a str>),
+}
+
 // Modify the channel defaults separately from explicit per-Key overrides.
 // An empty override means no models. Removing that object would grant all defaults.
-fn routes(
-    c: &Connection,
-    channels: &[Value],
-    old: &str,
-    new: Option<&str>,
-    edits: &[Value],
-) -> Result<()> {
+fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Value]) -> Result<()> {
     let mut updates = BTreeMap::new();
     for edit in edits {
         let name = required(edit, "channel")?;
@@ -151,7 +208,10 @@ fn routes(
     for ch in channels {
         let channel = text(&ch["name"]);
         if !editable(ch) {
-            if new.is_some_and(|n| n != old) && channels::has(&ch["models"], old) {
+            if let Mapping::Save(old, new) = action
+                && new != old
+                && channels::has(&ch["models"], old)
+            {
                 return Err(Error::conflict(
                     "固定来源的模型 ID 不可修改，可编辑展示名或下架",
                 ));
@@ -159,7 +219,7 @@ fn routes(
             continue;
         }
         let edit = updates.get(channel);
-        if edit.is_none() && new == Some(old) {
+        if edit.is_none() && matches!(action,Mapping::Save(old,new) if new==old) {
             continue;
         }
         // Do not write the computed union of channel defaults and Key aliases.
@@ -171,23 +231,34 @@ fn routes(
         let mut models = keys::list_values(&decode(&raw["models"], json!([])))?;
         let mut mapping = decode(&raw["model_map"], json!({}));
         let map = mapping.as_object_mut().ok_or_else(Error::internal)?;
-        let had = models.iter().any(|s| s == old);
-        if !had && edit.is_none() {
-            continue;
-        }
-        let dest = edit.copied().unwrap_or_else(|| Some(upstream(ch, old)));
-        map.remove(old);
-        if let (Some(name), Some(id)) = (new, dest) {
-            if let Some(at) = models.iter().position(|s| s == old) {
-                models[at] = name.to_owned();
-            } else {
-                models.push(name.to_owned());
+        match action {
+            Mapping::Remove(names) => {
+                let len = models.len();
+                models.retain(|name| !names.contains(name.as_str()));
+                if models.len() == len {
+                    continue;
+                }
+                map.retain(|name, _| !names.contains(name.as_str()));
             }
-            if name != id {
-                map.insert(name.to_owned(), json!(id));
+            Mapping::Save(old, name) => {
+                if !models.iter().any(|s| s == old) && edit.is_none() {
+                    continue;
+                }
+                let dest = edit.copied().unwrap_or_else(|| Some(upstream(ch, old)));
+                map.remove(old);
+                if let Some(id) = dest {
+                    if let Some(at) = models.iter().position(|s| s == old) {
+                        models[at] = name.to_owned();
+                    } else {
+                        models.push(name.to_owned());
+                    }
+                    if name != id {
+                        map.insert(name.to_owned(), json!(id));
+                    }
+                } else {
+                    models.retain(|s| s != old);
+                }
             }
-        } else {
-            models.retain(|s| s != old);
         }
         c.execute(
             "UPDATE channels SET models=?,model_map=?,updated_at=? WHERE name=? AND shared_key=0",
@@ -199,7 +270,7 @@ fn routes(
             ],
         )?;
     }
-    if new == Some(old) {
+    if matches!(action,Mapping::Save(old,new) if new==old) {
         return Ok(());
     }
     for row in rows(
@@ -215,7 +286,9 @@ fn routes(
         }
         let mut meta = decode(&row["meta"], Value::Null);
         if !meta["shared_by"].is_null() {
-            if new.is_some() && meta["model_routes"].get(old).is_some() {
+            if let Mapping::Save(old, _) = action
+                && meta["model_routes"].get(old).is_some()
+            {
                 return Err(Error::conflict("共享 Key 只可使用已验证的原型号，不能改名"));
             }
             continue;
@@ -223,14 +296,23 @@ fn routes(
         let Some(map) = meta["model_routes"].as_object_mut() else {
             continue;
         };
-        let Some(dest) = map.remove(old) else {
-            continue;
-        };
-        if let Some(name) = new {
-            if map.keys().any(|m| m.eq_ignore_ascii_case(name)) {
-                return Err(Error::conflict("Key 已存在同名映射"));
+        match action {
+            Mapping::Remove(names) => {
+                let len = map.len();
+                map.retain(|name, _| !names.contains(name.as_str()));
+                if len == map.len() {
+                    continue;
+                }
             }
-            map.insert(name.to_owned(), dest);
+            Mapping::Save(old, name) => {
+                let Some(dest) = map.remove(old) else {
+                    continue;
+                };
+                if map.keys().any(|m| m.eq_ignore_ascii_case(name)) {
+                    return Err(Error::conflict("Key 已存在同名映射"));
+                }
+                map.insert(name.to_owned(), dest);
+            }
         }
         c.execute(
             "UPDATE accounts SET meta=?,updated_at=? WHERE id=?",
@@ -273,8 +355,7 @@ pub(crate) fn sync_group(c: &Connection, group: &Value, uid: i64) -> Result<()> 
 
 fn grants(
     c: &Connection,
-    from: &str,
-    to: Option<&str>,
+    action: Mapping<'_>,
     old: &Value,
     edits: &[Value],
 ) -> Result<(Vec<i64>, Vec<String>)> {
@@ -293,29 +374,35 @@ fn grants(
     for group in groups(c)? {
         let id = int(&group["id"]);
         let current = &group["supported_models"];
-        let was_allowed = keys::matches_name(current, from)
-            && !channels::excluded(&old["excluded_groups"], &group);
         let mut names = keys::list_values(current)?;
-        let change = updates.remove(&id);
-        if to != Some(from) || change.is_some() {
-            names.retain(|v| v != from);
-        }
-        if let Some(name) = to {
-            // On rename keep permissions stable, including when the new ID
-            // falls in a different wildcard range. Never expand a wildcard.
-            let allowed = change.unwrap_or(was_allowed);
-            if allowed && !keys::matches_name(&json!(names), name) {
-                names.push(name.to_owned());
-            }
-            if !allowed && keys::matches_name(&json!(names), name) {
-                excluded.push(id);
-            }
-            if change.is_some() && allowed != was_allowed {
-                summary.push(format!(
-                    "{} {}",
-                    text(&group["name"]),
-                    if allowed { "授权" } else { "取消授权" }
-                ));
+        match action {
+            Mapping::Remove(ids) => names.retain(|name| !ids.contains(name.as_str())),
+            Mapping::Save(from, name) => {
+                let was_allowed = !channels::excluded(&old["excluded_groups"], &group);
+                let listed = channels::has(current, from);
+                let change = updates.remove(&id);
+                if name != from || change.is_some() {
+                    names.retain(|v| v != from);
+                }
+                // Preserve explicit model pauses on rename. Legacy names are
+                // metadata only and cannot authorize an unbound account.
+                let allowed = change.unwrap_or(was_allowed);
+                if allowed
+                    && (listed || change.is_some())
+                    && !keys::matches_name(&json!(names), name)
+                {
+                    names.push(name.to_owned());
+                }
+                if !allowed {
+                    excluded.push(id);
+                }
+                if change.is_some() && allowed != was_allowed {
+                    summary.push(format!(
+                        "{} {}",
+                        text(&group["name"]),
+                        if allowed { "授权" } else { "取消授权" }
+                    ));
+                }
             }
         }
         if &json!(names) != current {
@@ -334,6 +421,7 @@ fn grants(
 fn exact_prices(c: &Connection, name: &str) -> Result<Vec<Value>> {
     if crate::edition::current().legacy_prices {
         return Ok(pricing::list(c)?
+            .rules
             .into_iter()
             .filter(|rule| text(&rule["model_pattern"]).to_lowercase() == name.to_lowercase())
             .collect());
@@ -453,25 +541,111 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
     })
 }
 
+pub(crate) fn remove(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
+    if !changes(b, "route_changes")?.is_empty() || !changes(b, "group_changes")?.is_empty() {
+        return Err(Error::bad("删除时不能同时修改绑定"));
+    }
+    let mut names = BTreeSet::new();
+    let batch = b.get("models").is_some();
+    if batch {
+        let ids = changes(b, "models")?;
+        if ids.is_empty() || b.get("model").is_some() || b.get("confirm").is_some() {
+            return Err(Error::bad("请选择要删除的模型"));
+        }
+        for id in ids {
+            let name = text(id);
+            if !channels::valid_model(name) || !names.insert(name) {
+                return Err(Error::bad("模型 ID 无效或重复"));
+            }
+        }
+    } else {
+        let name = required(b, "model")?;
+        if !channels::valid_model(name)
+            || !b["revision"].is_i64()
+            || b.get("confirm").is_some_and(|v| v != name)
+        {
+            return Err(Error::bad("请检查模型 ID 和版本"));
+        }
+        names.insert(name);
+    }
+    write(c, |tx| {
+        let rules = channels::policies(tx)?;
+        let channels = channels::load(tx)?;
+        for &name in &names {
+            if rules[name]["deleted"] == true
+                || (rules[name].is_null()
+                    && !channels.iter().any(|ch| channels::has(&ch["models"], name)))
+            {
+                return Err(Error::conflict("模型已删除或改名，请刷新"));
+            }
+        }
+        if batch {
+            if b["version"]
+                != delete_version(tx, &groups(tx)?, &rules, &pricing::list(tx)?, &channels)?
+            {
+                return Err(Error::conflict("模型、绑定或定价已变化，请重新选择"));
+            }
+        } else {
+            let name = text(&b["model"]).trim();
+            if int(&rules[name]["revision"]) != int(&b["revision"])
+                || b["version"] != bindings(tx, name)?["version"]
+            {
+                return Err(Error::conflict("模型或绑定已变化，请刷新"));
+            }
+        }
+        let action = Mapping::Remove(&names);
+        routes(tx, &channels, action, &[])?;
+        grants(tx, action, &Value::Null, &[])?;
+        for (id, p) in rules.as_object().unwrap() {
+            if !names.contains(id.as_str()) && names.contains(text(&p["replacement"])) {
+                replace_reference(tx, uid, id, p, None)?;
+            }
+        }
+        let mut revision = 0;
+        for &name in &names {
+            revision = retire(tx, uid, name, &rules[name])?;
+        }
+        Ok(json!({"ok":true,"deleted":names.len(),"revision":revision}))
+    })
+}
+
+fn replace_reference(
+    tx: &Connection,
+    uid: i64,
+    id: &str,
+    p: &Value,
+    target: Option<&str>,
+) -> Result<()> {
+    let mut next = p.clone();
+    next["replacement"] = json!(target);
+    next.as_object_mut().unwrap().remove("revision");
+    next.as_object_mut().unwrap().remove("changes");
+    record(tx, id, uid, p, Some(&next))?;
+    Ok(())
+}
+
+fn retire(tx: &Connection, uid: i64, name: &str, old: &Value) -> Result<i64> {
+    if old.is_null() {
+        record(tx, name, uid, &json!({"model":name}), None)
+    } else {
+        record(tx, name, uid, old, None)
+    }
+}
+
 pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
     let b = &cx.body;
     let name = required(b, "model")?;
     let creating = cx.method == "POST";
-    let deleting = cx.method == "DELETE";
     let from = if cx.method == "PUT" && b.get("original_model").is_some() {
         required(b, "original_model")?
     } else {
         name
     };
     let rename = from != name;
-    let target = (!deleting).then_some(name);
     let route_edits = changes(b, "route_changes")?;
     let group_edits = changes(b, "group_changes")?;
     if !channels::valid_model(from) || !channels::valid_model(name) || !b["revision"].is_i64() {
         return Err(Error::bad("请检查模型 ID 和版本"));
-    }
-    if deleting && (b["confirm"] != from || !route_edits.is_empty() || !group_edits.is_empty()) {
-        return Err(Error::bad("请输入完整的模型 ID 确认删除"));
     }
     write(c, |tx| {
         let rules = channels::policies(tx)?;
@@ -493,7 +667,7 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         if (rename || creating) && exists(name) {
             return Err(Error::conflict("模型 ID 已存在，请直接编辑"));
         }
-        if !creating && (deleting || b.get("original_model").is_some()) && !exists(from) {
+        if !creating && b.get("original_model").is_some() && !exists(from) {
             return Err(Error::conflict("模型已删除或改名，请刷新"));
         }
         let old = if creating { &Value::Null } else { &rules[from] };
@@ -501,7 +675,6 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
             return Err(Error::conflict("模型已变更，请刷新"));
         }
         if (rename
-            || deleting
             || !route_edits.is_empty()
             || !group_edits.is_empty()
             || b.get("version").is_some())
@@ -511,7 +684,7 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
                 "渠道、Key、授权或定价已变化，请重新打开模型",
             ));
         }
-        if !deleting && channels.iter().any(|ch| ch["name"] == name) {
+        if channels.iter().any(|ch| ch["name"] == name) {
             return Err(Error::bad("模型 ID 不能与渠道同名"));
         }
         if rename {
@@ -528,28 +701,18 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
                 ));
             }
             move_prices(tx, from, name, uid)?;
+            pricing::rename_links(tx, uid, from, name)?;
         }
-        routes(tx, &channels, from, target, route_edits)?;
-        let (excluded, mut summary) = grants(tx, from, target, old, group_edits)?;
-        if rename || deleting {
+        let action = Mapping::Save(from, name);
+        routes(tx, &channels, action, route_edits)?;
+        let (excluded, mut summary) = grants(tx, action, old, group_edits)?;
+        if rename {
             for (id, p) in rules.as_object().unwrap() {
                 if p["replacement"] == from {
-                    let mut next = p.clone();
-                    next["replacement"] = json!(target);
-                    next.as_object_mut().unwrap().remove("revision");
-                    next.as_object_mut().unwrap().remove("changes");
-                    record(tx, id, uid, p, Some(&next))?;
+                    replace_reference(tx, uid, id, p, Some(name))?;
                 }
             }
-            let before = if old.is_null() {
-                json!({"model":from})
-            } else {
-                old.clone()
-            };
-            let rev = record(tx, from, uid, &before, None)?;
-            if deleting {
-                return Ok(json!({"ok":true,"revision":rev}));
-            }
+            retire(tx, uid, from, old)?;
             summary.push(format!("模型 ID {from} → {name}"));
         }
         let mut next = policy(b)?;

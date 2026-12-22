@@ -29,12 +29,8 @@ pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
     let g = group(c, u)?;
     let mut value = wallet::funds(c, uid)?;
-    for k in [
-        "supported_models",
-        "concurrency_limit",
-        "limit_unit",
-        "rate_multiplier",
-    ] {
+    value["supported_models"] = json!(keys::priced_models(c)?(&g)?);
+    for k in ["concurrency_limit", "limit_unit", "rate_multiplier"] {
         value[k] = g[k].clone();
     }
     value["group"] = g["name"].clone();

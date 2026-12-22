@@ -119,7 +119,7 @@ test('model CRUD keeps explicit Key routes, grants, prices and past usage consis
   const source='demo/model',dest='demo/renamed';
   await api(path+'/bindings',null,null,401);
   await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['other'],
-    api_key:'test-private-key',model_map:{other:'vendor/original'}},token);
+    api_key:'test-private-key',account:{group_ids:[1]},model_map:{other:'vendor/original'}},token);
   const gid=(await api(path,null,token)).group.id;
   const other=(await api('/api/admin/groups',{name:'custom',supported_models:[]},token)).id;
   const options=await read('');
@@ -213,6 +213,247 @@ test('model CRUD keeps explicit Key routes, grants, prices and past usage consis
   assert.equal((await restarted.api(path,null,session)).models[0].state,'unbound');
 });
 
+test('model batch deletion checks one snapshot before removing routes, grants and replacement references', async t => {
+  const {start,listen}=fixture(t);
+  const port=await listen(http.createServer((req,res)=>res.end('{"data":[]}')));
+  const login={email:'batch@example.org',password:'batch-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const path='/api/admin/models';
+  const list=()=>api(path,null,token);
+  const remove=(models,version,status=200)=>api(path,{models,version},token,status,'DELETE');
+  const bindings=model=>api(path+'/bindings?model='+model,null,token);
+  const upstream={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['one','two','other'],
+    model_map:{one:'remote-1',two:'remote-2',other:'keep'},api_key:'demo-batch'};
+  await api('/api/admin/channels',upstream,token);
+  const basic={revision:0,published:false,display_order:0,disabled_channels:[],replacement:'one'};
+  await api(path,{...basic,model:'held'},token);
+  await api(path,{...basic,model:'also-removed'},token);
+  const names=['one','two','also-removed','key-only'];
+  const account=async()=>(await api('/api/admin/pool?channel=west',null,token)).accounts[0];
+  const group=(await api('/api/admin/groups',{name:'special',supported_models:[...names,'other']},token)).id;
+  await api('/api/admin/pricing',{model_pattern:'one',billing_mode:'token',input_price:1,output_price:2},token);
+  const stale=(await list()).delete_version;
+  await api('/api/admin/pool/accounts/'+(await account()).id,{model_routes:{one:'r1',two:'r2','key-only':'r3',other:'keep'}},token,200,'PATCH');
+  await remove(names,stale,409);
+  const {delete_version:version}=await list();
+  await api(path,{models:names,version},null,401,'DELETE');
+  await remove([],version,400);
+  await remove(['one','one'],version,400);
+  await remove(['one','missing'],version,409);
+  assert.equal((await list()).delete_version,version);
+  assert.equal((await account()).model_routes.one,'r1');
+  assert.equal((await remove(names,version)).deleted,4);
+  const result=await list();
+  assert.deepEqual(result.models.map(r=>r.model).sort(),['held','other']);
+  assert.equal(result.models.find(r=>r.model==='held').replacement,null);
+  assert.deepEqual((await account()).model_routes,{other:'keep'});
+  const remaining=await bindings('other');
+  assert.deepEqual(remaining.groups.find(g=>g.id===group).supported_models,['other']);
+  assert.equal(remaining.channels.find(ch=>ch.name==='west').upstream,'keep');
+  assert.equal((await bindings('one')).prices,1);
+  for (const name of names) {
+    const history=await api('/api/admin/catalog/history?kind=model&target='+name,null,token);
+    assert.equal(history.changes[0].after,null);
+  }
+  const {revision,version:single}=await bindings('other');
+  await api(path,{model:'other',revision,version:single},token,200,'DELETE');
+  assert.deepEqual((await account()).model_routes,{});
+});
+
+test('model availability distinguishes a paused account from missing pricing in a free group', async t => {
+  const {start,listen}=fixture(t);
+  const port=await listen(http.createServer((req,res)=>res.end('{"data":[]}')));
+  const login={email:'access@example.org',password:'access-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const model='example-flash',path='/api/admin/models';
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:[model],api_key:'fixture-only',account:{group_ids:[1]}},token);
+  const account=(await api('/api/admin/pool?channel=west',null,token)).accounts[0];
+  const pause=paused=>api('/api/admin/pool/accounts/'+account.id,{paused},token,200,'PATCH');
+  const {group}=await api(path,null,token);
+  const {id}=await api('/api/admin/groups',{name:'demo-free',billing_policy:'free',key_access:'public',account_ids:[account.id],supported_models:[model]},token);
+  const {key}=await api('/api/keys',{name:'viewer',route_group_id:id},token);
+  const list=async()=>(await api('/v1/models',null,key)).data.map(m=>m.id);
+  const read=async gid=>(await api(path+'?group_id='+gid,null,token)).models.find(r=>r.model===model);
+  await api('/api/admin/pricing',{model_pattern:model,group_id:group.id,billing_mode:'token',input_price:1,output_price:2},token);
+  await pause(true);
+  const inactive=await read(id);
+  assert.equal(inactive.state,'offline');
+  assert.equal(inactive.account_issue,'pending');
+  assert.equal(inactive.routes[0].active,false);
+  assert.equal(inactive.price,null);
+  assert.equal((await read(group.id)).price.source,'group');
+  assert.deepEqual(await list(),[]);
+  await pause(false);
+  assert.equal((await read(id)).state,'unpriced');
+  assert.deepEqual(await list(),[]);
+  await api('/api/admin/pricing',{model_pattern:model,group_id:id,billing_mode:'free'},token);
+  assert.equal((await read(id)).state,'listed');
+  assert.deepEqual(await list(),[model]);
+  await pause(true);
+  assert.deepEqual(await list(),[]);
+});
+
+test('account groups follow explicit bindings and per-user rates override rather than grant access',async t=>{
+  const {start,listen}=fixture(t);
+  let calls=0;
+  const port=await listen(http.createServer((req,res)=>{
+    calls++;
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({model:'dynamic',choices:[{message:{role:'assistant',content:'hi'},finish_reason:'stop'}],
+      usage:{prompt_tokens:1,completion_tokens:1}}));
+  }));
+  const login={email:'group@example.org',password:'group-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const base='/api/admin/groups',adminPath='/api/admin/channels';
+  const patch=(id,body,status=200)=>api(base+'/'+id,body,token,status,'PATCH');
+  const groups=async()=>(await api(base,null,token)).groups;
+  const {id:gid}=(await groups())[0];
+  const listing=async key=>(await api('/v1/models',null,key)).data.map(m=>m.id);
+  const {key}=await api('/api/keys',{name:'base'},token);
+  const first={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['dynamic'],api_key:'fixture-0'};
+  await api(adminPath,first,token);
+  await api(adminPath+'/west/keys',{keys:Array.from({length:41},(_,i)=>'fixture-'+(i+1))},token);
+  await api(adminPath,{...first,name:'east',models:['unbound'],api_key:'other-fixture'},token);
+  for (const model_pattern of ['dynamic','unbound','changed']) {
+    await api('/api/admin/pricing',{model_pattern,billing_mode:'per_request',per_request_price:1},token);
+  }
+  assert.deepEqual(await listing(key),[]);
+  const rows=await api(base+'/accounts?channel=west',null,token);
+  assert.equal(rows.accounts.length,42);
+  assert.doesNotMatch(JSON.stringify(rows),/fixture-|secret|api_key/);
+  const ids=rows.accounts.map(a=>a.id);
+  await patch(gid,{supported_models:['unbound'],account_ids:ids,expected_account_ids:[],user_rates:{1:0.5},rate_multiplier:3});
+  assert.deepEqual(await listing(key),['dynamic']);
+  assert.deepEqual((await groups())[0].account_channels,{west:42});
+  const billing=await api('/api/billing',null,token);
+  assert.equal(billing.rate_multiplier,0.5);
+  assert.deepEqual(billing.supported_models,['dynamic']);
+  assert.equal((await api('/api/models/estimate',{models:['dynamic']},token)).results[0].amount,0.5);
+  assert.equal((await api('/api/models')).rate_multiplier,3);
+  await api('/api/admin/pool/accounts/'+ids[0],{model_routes:{changed:'vendor/name'}},token,200,'PATCH');
+  assert.deepEqual(await listing(key),['changed','dynamic']);
+  const spec={name:'dedicated',key_access:'exclusive',account_ids:ids.slice(1),user_rates:{1:0.25},
+    billing_policy:'balance',rate_multiplier:2};
+  const {id}=await api(base,spec,token);
+  await api('/api/keys',{name:'forbidden',route_group_id:id},token,403);
+  await patch(id,{key_user_ids:[1],expected_key_user_ids:[]});
+  const personal=await api('/api/keys',{name:'personal',route_group_id:id},token);
+  assert.deepEqual(await listing(personal.key),['dynamic']);
+  const summary=await api('/api/keys',null,token);
+  assert.equal(summary.route_groups[0].rate_multiplier,0.25);
+  assert.doesNotMatch(JSON.stringify(summary),/user_rates|key_user_ids/);
+  assert.equal((await api('/api/models?api_key_id='+personal.id,null,token)).rate_multiplier,0.25);
+  await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
+  const chat=()=>api('/v1/chat/completions',{model:'dynamic',messages:[{role:'user',content:'check '+calls}]},personal.key);
+  const balance=async()=>(await api('/api/billing',null,token)).balance;
+  const previous=await balance();
+  await chat();
+  assert.equal(await balance(),previous-0.25);
+  await patch(id,{expected_user_rates:{},user_rates:{},account_ids:[]},409);
+  await patch(id,{expected_user_rates:spec.user_rates,user_rates:{1:-1}},400);
+  await patch(id,{expected_user_rates:spec.user_rates,user_rates:{999999:1}},400);
+  assert.deepEqual(await listing(personal.key),['dynamic']);
+  await patch(id,{expected_user_rates:spec.user_rates,user_rates:{}});
+  await chat();
+  assert.equal(await balance(),previous-2.25);
+  await patch(id,{key_user_ids:[],expected_key_user_ids:[1]});
+  await api('/v1/models',null,personal.key,403);
+  await patch(gid,{account_ids:[],expected_account_ids:ids});
+  assert.deepEqual(await listing(key),[]);
+  assert.deepEqual((await api('/api/models',null,token)).data,[]);
+  await api('/v1/chat/completions',{model:'dynamic',messages:[{role:'user',content:'denied'}]},key,503);
+  assert.equal(calls,2);
+});
+
+test('linked pricing follows changes by group without renaming the upstream model or repricing history', async t => {
+  const {start,listen}=fixture(t),seen=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await (const chunk of req) raw+=chunk;
+    const {model}=JSON.parse(raw);
+    seen.push(model);
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({model,choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+      usage:{prompt_tokens:4,completion_tokens:1}}));
+  }));
+  const login={email:'pricing@example.org',password:'pricing-fixture-test'};
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password};
+  const {api,stop}=await start(env);
+  const {token}=await api('/api/login',login);
+  const path='/api/admin/models',pricing='/api/admin/pricing';
+  const options=()=>api(path+'/options',{models:['public-a','price-b']},token);
+  const catalog=async()=> (await api(path,null,token)).models;
+  const rule=(model_pattern,input_price,group_id=null)=>({model_pattern,billing_mode:'token',input_price,output_price:2,group_id});
+  await api(pricing,rule('price-b',3),token);
+  await api(pricing,rule('public-a',9),token);
+  const {group,version}=await options();
+  const link={model:'public-a',pricing_model:'price-b',version,group_id:group.id};
+  const channel={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['public-a','price-b'],
+    model_map:{'public-a':'vendor/target'},api_key:'pricing-test',account:{group_ids:[group.id]}};
+  const create=(links,status)=>api('/api/admin/channels',{...channel,pricing_links:links},token,status);
+  await create([{...link,pricing_model:'unknown-price'}],400);
+  await create([{...link,model:'outside'}],400);
+  await create([link,{...link,model:'price-b',pricing_model:'public-a'}],400);
+  await create([{...link,version:'old'}],409);
+  assert.deepEqual(await catalog(),[]);
+  await create([link],200);
+  const option=(await options()).options.find(r=>r.id==='public-a');
+  assert.equal(option.pricing_model,'price-b');
+  assert.equal(option.price.input_price,3);
+  assert.equal(option.own_price.input_price,9);
+  const {key}=await api('/api/keys',{name:'demo'},token);
+  const chat=content=>api('/v1/chat/completions',{model:'public-a',messages:[{role:'user',content}]},key);
+  const logs=async()=> (await api('/api/admin/usage',null,token)).logs;
+  await chat('first');
+  const original=(await logs())[0];
+  assert.equal(original.model,'public-a');
+  assert.equal(original.pricing_snapshot.pricing_model,'price-b');
+  assert.equal(original.cost,14/1e6);
+  const change=rule('price-b',7,group.id);
+  const preview=await api(pricing+'/preview',{rule:change},token);
+  assert.ok(preview.impacts.some(r=>r.model==='public-a' && r.group.id===group.id));
+  await api(pricing+'?version='+preview.version,change,token);
+  assert.equal((await catalog()).find(r=>r.model==='public-a').price.input_price,7);
+  await chat('second');
+  const later=await logs();
+  assert.equal(later.find(r=>r.id!==original.id).cost,30/1e6);
+  assert.deepEqual(later.find(r=>r.id===original.id),original);
+  assert.deepEqual(seen,['vendor/target','vendor/target']);
+  const account=(await api('/api/admin/pool?channel=west',null,token)).accounts[0];
+  const accountPath='/api/admin/pool/accounts/'+account.id;
+  const mapping={model_routes:{'key-alias':'remote','public-a':'vendor/target'}};
+  await api(accountPath,{...mapping,pricing_links:[{...link,model:'key-alias'}]},token,409,'PATCH');
+  assert.equal((await api(accountPath,null,token)).account.model_routes,null);
+  await api(accountPath,{...mapping,pricing_links:[{...link,model:'key-alias',version:(await options()).version}]},token,200,'PATCH');
+  assert.equal((await catalog()).find(r=>r.model==='key-alias').price.input_price,7);
+  const b=await api(path+'/bindings?model=price-b',null,token);
+  await api(path,{model:'new-price',original_model:'price-b',revision:b.revision,version:b.version,
+    published:true,display_order:0,disabled_channels:[]},token,200,'PUT');
+  assert.equal((await catalog()).find(r=>r.model==='public-a').pricing_model,'new-price');
+  const own={...rule('public-a',4),use_own_price:true};
+  const ownPreview=await api(pricing+'/preview',{rule:own},token);
+  assert.ok(ownPreview.impacts.some(r=>r.model==='public-a'));
+  await api(pricing+'?version='+ownPreview.version,own,token);
+  const wildcard=await api(pricing,rule('remote-*',6),token);
+  const available=await options();
+  assert.equal(available.options.find(r=>r.id==='remote-*').known,false);
+  await api('/api/admin/channels/west/keys',{key:'test-key-import',account:{model_routes:{'import-alias':'remote-another'}},
+    pricing_links:[{...link,model:'import-alias',pricing_model:'remote-*',version:available.version}]},token);
+  assert.equal((await catalog()).find(r=>r.model==='import-alias').price.input_price,6);
+  await api(pricing+'/'+wildcard.id,null,token,200,'DELETE');
+  assert.equal((await catalog()).find(r=>r.model==='import-alias').price,null);
+  await stop();
+  const restart=await start(env);
+  const next=(await restart.api('/api/login',login)).token;
+  const saved=(await restart.api(path,null,next)).models;
+  assert.equal(saved.find(r=>r.model==='public-a').price.input_price,4);
+  assert.equal(saved.find(r=>r.model==='public-a').pricing_model,null);
+  assert.equal(saved.find(r=>r.model==='key-alias').price.input_price,7);
+});
+
 test('catalog lists only enabled channels and preserves callable model IDs', async t => {
   const { start, listen } = fixture(t);
   const port = await listen(http.createServer((req, res) => res.end('{"data":[]}')));
@@ -221,7 +462,7 @@ test('catalog lists only enabled channels and preserves callable model IDs', asy
   const {token} = await api('/api/login', login);
   for (const name of ['south','north','paused','offline']) {
     await api('/api/admin/channels', {name, type:'openai', models:['chat-1'],
-      base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-key',model_map:{'chat-1':'internal-alias'}},token);
+      base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-key',account:{group_ids:[1]},model_map:{'chat-1':'internal-alias'}},token);
   }
   await api('/api/admin/pricing',{model_pattern:'chat-1',billing_mode:'token',input_price:1,output_price:2},token);
   await api('/api/admin/channels/offline/switch',{disabled:true},token,200,'PATCH');
@@ -366,7 +607,7 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   assert.deepEqual(await rewards(), [1, 4]);
 
   await api('/api/admin/channels', {name: 'demo', type: 'openai', base_url: 'http://127.0.0.1:' + upstream + '/v1',
-    api_key: 'fixture-key', models: ['local']}, admin);
+    api_key: 'fixture-key', account:{group_ids:[group.id]}, models: ['local']}, admin);
   await api('/api/admin/pricing', {model_pattern: 'local', billing_mode: 'per_request', per_request_price: 1}, admin);
   const key = async quota => (await api('/api/keys', { name: 'local-' + quota, quota, allowed_models: ['local'] }, buyer)).key;
   const send = (credential, rid, status) => api('/v1/chat/completions',
@@ -509,6 +750,9 @@ test('shared keys discover aliases, probe one model without rewards and only rou
   const {key}=await api("/api/keys",{name:"consumer"},token);
   const chat=(model,status)=>api("/v1/chat/completions",{model,messages:[{role:"user",content:"check"}]},key,status);
   const before=calls.length;
+  await chat("second",503);
+  const shared=(await api('/api/admin/pool?channel=fixture',null,token)).accounts.find(row=>row.shared_key);
+  await api('/api/admin/groups/1',{account_ids:[shared.id],expected_account_ids:[]},token,200,'PATCH');
   await chat("first",503);
   assert.equal(calls.length,before);
   await chat("second",200);
@@ -572,7 +816,7 @@ test('image edits preserve files, charge once and never fall back to generation 
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
   const model = 'local-image';
-  await api('/api/admin/channels',{name:'test-edits',type:'image',api_key:'test-key',
+  await api('/api/admin/channels',{name:'test-edits',type:'image',api_key:'test-key',account:{group_ids:[group.id]},
     base_url:'http://127.0.0.1:'+upstream+'/v1',models:[model]},token);
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
   const {key} = await api('/api/keys',{name:'image-test',quota:2,allowed_models:[model]},token);

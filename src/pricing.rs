@@ -3,6 +3,7 @@ use crate::{Call, Error, Result, db::*, int, now, num, required, text};
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use time::{
     Date, OffsetDateTime, Time,
@@ -49,13 +50,145 @@ const PRICES: [&str; 9] = [
     "long_cache_write_price",
     "per_request_price",
 ];
-pub fn list(c: &Connection) -> Result<Vec<Value>> {
-    let mut rows = rows(c, "SELECT * FROM model_pricing ORDER BY id", [])?;
-    for r in &mut rows {
+#[derive(Clone)]
+pub(crate) struct PriceBook {
+    pub rules: Vec<Value>,
+    pub links: BTreeMap<String, String>,
+}
+
+impl PriceBook {
+    pub fn version(&self) -> String {
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&self.rules, &self.links)).expect("JSON"),
+        ))
+    }
+
+    fn source<'a>(&'a self, model: &'a str) -> Result<&'a str> {
+        let mut name = model;
+        let mut visited = BTreeSet::new();
+        while let Some(next) = self.links.get(name) {
+            if !visited.insert(name) {
+                return Err(Error::bad("定价不能循环绑定"));
+            }
+            name = next;
+        }
+        Ok(name)
+    }
+}
+
+pub(crate) fn list(c: &Connection) -> Result<PriceBook> {
+    let mut rules = rows(c, "SELECT * FROM model_pricing ORDER BY id", [])?;
+    for r in &mut rules {
         r["price_rules"] = decode(&r["price_rules"], json!({}));
     }
-    Ok(rows)
+    let mut links = BTreeMap::new();
+    for row in rows(
+        c,
+        "SELECT target,after_json FROM catalog_changes WHERE id IN
+        (SELECT max(id) FROM catalog_changes WHERE kind='price_link' GROUP BY target) AND after_json IS NOT NULL",
+        [],
+    )? {
+        let source: String =
+            serde_json::from_str(text(&row["after_json"])).map_err(|_| Error::internal())?;
+        links.insert(text(&row["target"]).to_owned(), source);
+    }
+    Ok(PriceBook { rules, links })
 }
+
+fn record_link(
+    c: &Connection,
+    uid: i64,
+    model: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> Result<()> {
+    if old != new {
+        c.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at) VALUES('price_link',?,?,?,?,?)",
+            params![model,uid,old.map(|s|json!(s).to_string()),new.map(|s|json!(s).to_string()),now()])?;
+    }
+    Ok(())
+}
+
+// A public ID has one price source, irrespective of the channel or Key used.
+// Only explicit changes from the mapping editor participate in this transaction.
+pub(crate) fn apply_links(c: &Connection, b: &Value, models: &Value, uid: i64) -> Result<()> {
+    let Some(edits) = b.get("pricing_links") else {
+        return Ok(());
+    };
+    let edits = edits
+        .as_array()
+        .ok_or_else(|| Error::bad("请检查定价绑定"))?;
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let mut book = list(c)?;
+    let version = book.version();
+    let groups = crate::catalog::groups(c)?;
+    let previous = book.links.clone();
+    let mut changed = BTreeSet::new();
+    for edit in edits {
+        let name = required(edit, "model")?;
+        if !crate::channels::valid_model(name)
+            || !(crate::channels::has(models, name)
+                || models.as_object().is_some_and(|map| map.contains_key(name)))
+            || !changed.insert(name)
+        {
+            return Err(Error::bad("请只为本次映射的型号绑定一次定价"));
+        }
+        if edit["version"] != version {
+            return Err(Error::conflict("价格或绑定已更新，请刷新价格后重新选择"));
+        }
+        match edit.get("pricing_model") {
+            Some(Value::Null) => {
+                book.links.remove(name);
+            }
+            Some(Value::String(source))
+                if crate::channels::valid_model(source)
+                    || (source.ends_with('*')
+                        && book.rules.iter().any(|p| p["model_pattern"] == *source)) =>
+            {
+                book.links.insert(name.into(), source.clone());
+            }
+            _ => return Err(Error::bad("请选择定价来源")),
+        }
+    }
+    for edit in edits {
+        let name = required(edit, "model")?;
+        let source = book.links.get(name).map(String::as_str);
+        if source.is_some() {
+            let gid = edit["group_id"]
+                .as_i64()
+                .filter(|id| groups.iter().any(|g| g["id"] == *id))
+                .ok_or_else(|| Error::bad("请选择有效分组"))?;
+            if rate(c, &book, name, gid)?.is_null() {
+                return Err(Error::bad(format!("{name} 的定价来源在所选分组没有价格")));
+            }
+        }
+        record_link(c, uid, name, previous.get(name).map(String::as_str), source)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn rename_links(c: &Connection, uid: i64, from: &str, to: &str) -> Result<()> {
+    let book = list(c)?;
+    if book.links.contains_key(to) {
+        return Err(Error::conflict("目标型号已有定价绑定，请先核对"));
+    }
+    if let Some(source) = book.links.get(from) {
+        let mut next = book.clone();
+        next.links.insert(to.into(), source.clone());
+        next.source(to)?;
+        record_link(c, uid, from, Some(source), None)?;
+        record_link(c, uid, to, None, Some(source))?;
+    }
+    for (name, source) in &book.links {
+        if source == from {
+            record_link(c, uid, name, Some(from), Some(to))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
     let groups = crate::catalog::groups(c)?;
     let group = groups
@@ -80,7 +213,11 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
             .map(|(name, _)| name.clone()),
     );
     let rules = list(c)?;
-    for rule in rules.iter().chain(SEED["pricing"].as_array().unwrap()) {
+    for rule in rules
+        .rules
+        .iter()
+        .chain(SEED["pricing"].as_array().unwrap())
+    {
         let id = text(&rule["model_pattern"]);
         if (rule["group_id"].is_null() || rule["group_id"] == gid)
             && crate::channels::valid_model(id)
@@ -90,6 +227,13 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
         }
     }
     let mut names = catalog.clone();
+    names.extend(rules.links.values().cloned());
+    // A retained price or a wildcard is a valid price source, not a new callable ID.
+    for rule in &rules.rules {
+        if rule["group_id"].is_null() || rule["group_id"] == gid {
+            names.insert(text(&rule["model_pattern"]).to_owned());
+        }
+    }
     let requested = crate::keys::list_values(&b["models"])?;
     if requested.len() > 1000 {
         return Err(Error::bad("每次最多预览 1000 个模型"));
@@ -99,18 +243,27 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
             .into_iter()
             .filter(|s| crate::channels::valid_model(s)),
     );
+    let summary = |p: Value| {
+        if p.is_null() {
+            Value::Null
+        } else {
+            json!({"source":p["source"],"pattern":p["model_pattern"],"billing_mode":p["billing_mode"],
+               "input_price":p["input_price"],"output_price":p["output_price"],"per_request_price":p["per_request_price"]})
+        }
+    };
     let mut options = Vec::with_capacity(names.len());
     for id in names {
         let p = rate(c, &rules, &id, gid)?;
-        options.push(json!({"id":id,"known":catalog.contains(&id),"published":policies[&id]["published"]!=false,
-            "allowed":group["status"]=="active" && !crate::channels::excluded(&policies[&id]["excluded_groups"],group) && crate::keys::matches_name(&group["supported_models"],&id),
-            "price":if p.is_null() { Value::Null } else { json!({"source":p["source"],"pattern":p["model_pattern"],
-            "billing_mode":p["billing_mode"],"input_price":p["input_price"],"output_price":p["output_price"],"per_request_price":p["per_request_price"]}) }}));
+        let mut item = json!({"id":id,"known":catalog.contains(&id),"published":policies[&id]["published"]!=false,
+            "pricing_model":rules.links.get(&id),
+            "allowed":group["status"]=="active" && !crate::channels::excluded(&policies[&id]["excluded_groups"],group),
+            "price":summary(p)});
+        if rules.links.contains_key(&id) {
+            item["own_price"] = summary(direct_rate(c, &rules.rules, &id, gid)?);
+        }
+        options.push(item);
     }
-    Ok(json!({"options":options,"group":crate::catalog::info(group)}))
-}
-fn version(rows: &[Value]) -> String {
-    hex::encode(Sha256::digest(serde_json::to_vec(rows).expect("JSON")))
+    Ok(json!({"options":options,"group":crate::catalog::info(group),"version":rules.version()}))
 }
 fn best<'a>(
     rows: &'a [Value],
@@ -182,7 +335,30 @@ fn resolve_with(rules: &[Value], model: &str, group: i64, case_sensitive: bool) 
     }
     feed::lookup(model)
 }
-pub fn rate(c: &Connection, rules: &[Value], model: &str, group: i64) -> Result<Value> {
+pub(crate) fn rate(c: &Connection, book: &PriceBook, model: &str, group: i64) -> Result<Value> {
+    let source = book.source(model)?;
+    let mut price = if source.ends_with('*') {
+        [Some(group), None]
+            .into_iter()
+            .find_map(|scope| {
+                let mut rule = book
+                    .rules
+                    .iter()
+                    .find(|p| p["model_pattern"] == source && p["group_id"].as_i64() == scope)?
+                    .clone();
+                rule["source"] = json!(if scope.is_some() { "group" } else { "global" });
+                Some(rule)
+            })
+            .unwrap_or(Value::Null)
+    } else {
+        direct_rate(c, &book.rules, source, group)?
+    };
+    if source != model && price.is_object() {
+        price["pricing_model"] = json!(source);
+    }
+    Ok(price)
+}
+fn direct_rate(c: &Connection, rules: &[Value], model: &str, group: i64) -> Result<Value> {
     let direct = resolve(rules, model, group);
     if matches!(text(&direct["source"]), "group" | "global") {
         return Ok(direct);
@@ -357,6 +533,9 @@ pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
     let mut snap = p["_dimensions"].clone();
     if snap.is_null() {
         snap = json!({})
+    }
+    if let Some(name) = p["pricing_model"].as_str() {
+        snap["pricing_model"] = json!(name);
     }
     let multiplier = rate
         * snap["effort_multiplier"].as_f64().unwrap_or(1.)
@@ -556,23 +735,28 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
         let rules = list(c)?;
         let gid = cx.n("group_id", 0);
         let filtered = rules
+            .rules
             .iter()
             .filter(|x| gid == 0 || int(&x["group_id"]) == gid)
             .collect::<Vec<_>>();
         return Ok(
-            json!({"pricing":filtered,"version":version(&rules),"catalog":status(),"case_sensitive":!crate::edition::current().legacy_prices}),
+            json!({"pricing":filtered,"links":rules.links,"version":rules.version(),"catalog":status(),"case_sensitive":!crate::edition::current().legacy_prices}),
         );
     }
     write(c, |tx| {
         let old = list(tx)?;
-        let ver = version(&old);
+        let ver = old.version();
         if !cx.query("version").is_empty() && cx.query("version") != ver {
             return Err(Error::conflict("价格已变更，请刷新"));
         }
         match (cx.method.as_str(), path) {
             ("POST", []) => {
                 let id = save(tx, b, uid)?;
-                Ok(json!({"ok":true,"id":id,"version":version(&list(tx)?)}))
+                if b["use_own_price"] == true {
+                    let name = required(b, "model_pattern")?;
+                    record_link(tx, uid, name, old.links.get(name).map(String::as_str), None)?;
+                }
+                Ok(json!({"ok":true,"id":id,"version":list(tx)?.version()}))
             }
             ("DELETE", [id]) => {
                 let before = one(tx, "SELECT * FROM model_pricing WHERE id=?", [*id])?;
@@ -581,7 +765,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                 }
                 tx.execute("DELETE FROM model_pricing WHERE id=?", [*id])?;
                 tx.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,created_at) VALUES('price',?,?,?,?)",params![id,uid,before.to_string(),now()])?;
-                Ok(json!({"ok":true,"version":version(&list(tx)?)}))
+                Ok(json!({"ok":true,"version":list(tx)?.version()}))
             }
             ("POST", ["import"]) => {
                 if b["replace"] == true {
@@ -636,18 +820,26 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
     let old = list(c)?;
     let mut new = old.clone();
     let mut prev = Value::Null;
-    if let Some(i) = new.iter().position(|row| {
+    if let Some(i) = new.rules.iter().position(|row| {
         row["model_pattern"] == rule["model_pattern"] && row["group_id"] == rule["group_id"]
     }) {
-        prev = new.remove(i);
+        prev = new.rules.remove(i);
     }
+    let unlink = b["removing"] != true
+        && b["rule"]["use_own_price"] == true
+        && old.links.contains_key(text(&rule["model_pattern"]));
     if b["removing"] != true {
-        new.push(rule.clone());
+        new.rules.push(rule.clone());
+        if unlink {
+            new.links.remove(text(&rule["model_pattern"]));
+        }
     } else if prev.is_null() {
         return Err(Error::conflict("规则已删除"));
     }
     let mut names = std::collections::BTreeSet::new();
-    for ch in crate::channels::load(c)? {
+    let channels = crate::channels::load(c)?;
+    let access = crate::pool::ModelAccess::load(c, &channels)?;
+    for ch in &channels {
         names.extend(crate::keys::list_values(&ch["models"])?);
     }
     let pattern = text(&rule["model_pattern"]);
@@ -659,7 +851,7 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
     let mut impacts = vec![];
     let policies = crate::channels::policies(c)?;
     for g in crate::catalog::groups(c)? {
-        if !rule["group_id"].is_null() && rule["group_id"] != g["id"] {
+        if !unlink && !rule["group_id"].is_null() && rule["group_id"] != g["id"] {
             continue;
         }
         let gid = int(&g["id"]);
@@ -679,8 +871,10 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
             Ok(snap)
         };
         for name in &names {
-            if !crate::keys::matches_name(&g["supported_models"], name)
-                || crate::channels::excluded(&policies[name]["excluded_groups"], &g)
+            if !channels.iter().any(|ch| {
+                crate::channels::has(&ch["models"], name)
+                    && access.allows(&g, text(&ch["name"]), name)
+            }) || crate::channels::excluded(&policies[name]["excluded_groups"], &g)
             {
                 continue;
             }
@@ -691,7 +885,7 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"impacts":impacts,"version":version(&old),"previous":prev}))
+    Ok(json!({"impacts":impacts,"version":old.version(),"previous":prev}))
 }
 
 pub fn sample(b: &Value) -> Result<Usage> {

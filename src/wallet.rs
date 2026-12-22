@@ -270,8 +270,7 @@ impl Identity {
     }
     pub fn allows(&self, model: &str) -> bool {
         let list = &self.key["allowed_models"];
-        keys::matches_name(&self.group["supported_models"], model)
-            && (list.as_array().is_some_and(Vec::is_empty) || keys::matches_name(list, model))
+        list.as_array().is_some_and(Vec::is_empty) || keys::matches_name(list, model)
     }
     fn check_quota(&self, c: &Connection) -> Result<()> {
         let g = &self.group;

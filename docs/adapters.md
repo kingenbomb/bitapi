@@ -21,8 +21,13 @@
 账号与模型的实际可用性取决于上架状态、账号凭据、模型白名单、分组、并发和额度。账号资料与维护逻辑见 [账号池](../src/pool.rs) 和 [检测任务](../src/gateway/diagnostics.rs)。
 
 - 文件导入预览不访问上游。GPT 支持 Codex `auth.json`、带账号身份的会话 JSON 和逐行 JWT。确认导入 `POST /api/admin/pool/import` 时传 `setup_models:true` 让新增账号保持待检，普通 Key 返回 `account_ids`，GPT 返回每项的 `account_id`。通过 `POST /api/admin/pool/accounts/{id}/models/detect` 传 `{"preview":true}` 可在不覆盖清单的情况下读取 `upstream_models`。
-- `PATCH /api/admin/pool/accounts/{id}` 可同时设置 `group_ids` 和模型映射，待检账号传 `status:"active"` 启用。兼容渠道 Key 使用 `model_routes`（对外 ID 映射至上游 ID），传 `null` 恢复渠道默认。GPT 主账号用 `gpt_settings.model_whitelist` 和 `model_mapping`。按对外 ID 计价，通过 `POST /api/admin/models/options` 提交 `group_id` 与 `models` 读取已有价格。
-- 「用户分组」用 `key_access` 选择按用户或套餐分配（`assigned`）、公开（`public`）或专属（`exclusive`）。管理端从 `GET /api/admin/groups/{id}/bindings` 读账号和用户，保存分组时用 `account_ids`、`key_user_ids` 设置关联。专属组必须明确绑定账号和授权用户。账号未限定分组时只供普通组使用，从分组中移除账号的最后一个绑定会暂停该账号。
+- `PATCH /api/admin/pool/accounts/{id}` 可同时设置 `group_ids` 和模型映射，待检账号传 `status:"active"` 启用。兼容渠道 Key 使用 `model_routes`（对外 ID 映射至上游 ID），传 `null` 恢复渠道默认。GPT 主账号用 `gpt_settings.model_whitelist` 和 `model_mapping`。
+- `POST /api/admin/models/options` 传 `group_id`、`models`，查看所选组的授权、发布状态和有效定价。返回 `version`、各项的 `price` 和绑定来源 `pricing_model`。已绑定的型号还返回 `own_price`。对外模型可以选择已有定价的型号或手填 ID，定价可以单独选择或新建。
+- 新建或修改渠道、通过 `POST /api/admin/channels/{name}/keys` 导入带独立映射的 Key、创建或修改号池账号时，可传 `pricing_links` 数组。每项含本次映射的 `model`、`pricing_model`、预览的 `group_id` 和 `version`。来源填已有定价的型号或通配规则，填 `null` 恢复自身定价，未提交的绑定保持原样。同一个对外 ID 在各渠道共用绑定，按实际分组持续跟价。无效来源、循环绑定或版本冲突会使整次映射保存失败。
+- 「用户分组」用 `key_access` 选择按用户或套餐分配（`assigned`）、公开（`public`）或专属（`exclusive`）。管理端从 `GET /api/admin/groups/{id}/bindings` 读账号和用户，保存分组时用 `account_ids`、`key_user_ids` 设置关联。专属组必须明确绑定账号和授权用户。
+- 所有分组只使用明确绑定的上游账号。未绑定账号的组没有模型，未分组账号不向用户组提供模型。账号的模型映射变更后自动生效。旧的 `groups.supported_models` 保留用于兼容，不参与访问判断。模型的分组开关、密钥自身限制、上架状态及有效定价仍须满足。从分组中移除最后一个绑定会暂停该账号。
+- 「用户分组」可按渠道批量选择，也可以逐个搜索账号。`GET /api/admin/groups/accounts` 返回渠道及账号数，传 `channel` 读取该渠道当前的全部账号摘要。保存 `account_ids` 时带上原始 `expected_account_ids`，按渠道选择不会自动绑定今后新增的账号。账号编辑器可用 `expected_group_ids` 校验原绑定。
+- 「用户分组」或「用户管理」可按用户设置专属倍率。创建或修改分组时，`user_rates` 用十进制用户编号作键，非负倍率作值。修改时提交完整映射和原值 `expected_user_rates`，省略 `user_rates` 保持不变，移除对应编号后恢复分组倍率。倍率不授予权限，专属组另通过 `key_user_ids` 授权。账号绑定、授权与倍率在同一次分组保存中生效，版本冲突返回 409。
 - `GET /api/keys` 的 `route_groups` 给出个人密钥可选分组，创建或编辑密钥时传 `route_group_id`，置空恢复跟随用户。停用或撤销授权后已绑定密钥会停止访问。按密钥查看可用模型和价格用 `GET /api/models?api_key_id=…`。团队密钥仍跟随团队。
 
 ## 渠道批量测试与测活
@@ -44,16 +49,16 @@
 
 ## 从型号管理渠道
 
-「模型管理」按 API 调用名合并渠道自动收录和手工新增的型号。打开「编辑」可修改资料，在「渠道与 Key」设置默认上游 ID、逐渠道暂停、查看账号状态和调整单把 Key，在「分组授权」勾选普通或专属分组。专属分组仍需绑定账号和用户。列表的「定价」编辑当前分组价，「资料」可单独设置全局价，保存和删除定价均须预览后确认。
+「模型管理」按 API 调用名合并渠道自动收录和手工新增的型号。打开「编辑」可修改资料，在「渠道与 Key」设置默认上游 ID、逐渠道暂停、查看账号状态和调整单把 Key，在「分组开关」暂停或恢复指定组中的该型号。专属分组仍需绑定账号和用户。列表的「定价」编辑当前分组价，「资料」可单独设置全局价，保存和删除定价均须预览后确认。
 
 以下接口需要管理员会话。
 
-- `GET /api/admin/models?group_id=…` 按指定分组检查上架、授权、渠道和价格，默认使用默认组。状态不保证即时库存或请求成功。`GET /api/admin/models/bindings?model=…` 返回渠道、Key 数量、分组、精确定价条数、替代引用、模型修订号 `revision` 和绑定版本 `version`。新增时省略查询参数。
-- `POST /api/admin/models` 新建，重复 ID 返回 409。`PUT /api/admin/models` 提交完整资料并带 `original_model`，只修改展示名不影响 API。新增和自动收录的修订号为 0。修改 ID 会同步普通渠道与独立 Key 映射、分组授权、精确自定义价格及替代引用，保留上游实际 ID。插件和共享来源的固定 ID 不可改名。客户端和用户密钥白名单需自行更新，通配价格与内置价格按新 ID 匹配。
-- 同一次保存可提交 `route_changes`，每项含 `channel` 和 `upstream`，后者为 `null` 仅解绑渠道默认。用 `disabled_channels` 暂停该渠道上的全部对应映射。`group_changes` 每项含 `id` 和布尔值 `allowed`，通配规则下撤销单个型号会记录例外，其他型号不受影响。在分组页明确加入这个 ID 可恢复授权。
+- `GET /api/admin/models?group_id=…` 按指定分组检查上架、授权、渠道和价格，默认使用默认组。分组已授权但无可用账号时显示无可用路由，`account_issue=pending` 表示账号均已停用或待检，`scope` 提示检查账号分组与映射。价格独立显示。状态不保证即时库存或请求成功。`GET /api/admin/models/bindings?model=…` 返回渠道、Key 数量、分组、精确定价条数、替代引用、模型修订号 `revision` 和绑定版本 `version`。新增时省略查询参数。
+- `POST /api/admin/models` 新建，重复 ID 返回 409。`PUT /api/admin/models` 提交完整资料并带 `original_model`，只修改展示名不影响 API。新增和自动收录的修订号为 0。修改 ID 会同步普通渠道与独立 Key 映射、分组授权、精确自定义价格、定价绑定及替代引用，保留上游实际 ID。插件和共享来源的固定 ID 不可改名。客户端和用户密钥白名单需自行更新，通配价格与内置价格按新 ID 匹配。
+- 同一次保存可提交 `route_changes`，每项含 `channel` 和 `upstream`，后者为 `null` 仅解绑渠道默认。用 `disabled_channels` 暂停该渠道上的全部对应映射。`group_changes` 每项含 `id` 和布尔值 `allowed`，可在指定组中暂停或恢复单个型号。开启型号仍须绑定相应账号。
 - `PATCH /api/admin/models/key` 提交 `account_id`、`model`、`allowed`、`expected_model_routes` 和 `version`。可用 `upstream` 指定实际上游 ID。从继承改为独立时保留其他映射。在「单把 Key」中可以选择尚未绑定的渠道，只给选中的 Key 添加映射。移除最后一项保留空映射，恢复继承须在「模型与分组」主动选择「使用渠道默认」。
-- `DELETE /api/admin/models` 提交 `model`、相同的 `confirm`、`revision` 和 `version`。删除移除普通渠道和独立 Key 上的对应映射、分组精确授权与替代引用，并阻止固定来源自动重新收录。保留账号、密钥、定价、账单和变更记录。再次新增同一 ID 可复用原价格。仅需临时停用时选择下架。
-- 改名、删除和调整绑定时提交最新的 `revision` 与 `version`。版本冲突返回 409，请重新读取再核对。`GET /api/admin/catalog/history?kind=model&target=…` 查询变更，`kind=price` 查询价格变更。用 `before` 传上页末条记录 ID 继续查询。
+- `DELETE /api/admin/models` 提交非空且不重复的 `models` 数组，`version` 取列表返回的 `delete_version`。单条和批量按钮均立即执行，作用于所有分组。任一型号或版本失效时整批不执行。兼容单条请求 `model`、`revision` 和绑定 `version`，可省略 `confirm`。删除移除普通渠道和独立 Key 上的对应映射、旧分组中的精确条目与替代引用，并阻止固定来源自动重新收录。保留账号、密钥、定价、账单和变更记录。再次新增同一 ID 可复用原价格。仅需临时停用时选择下架。
+- 改名和调整绑定时提交最新的 `revision` 与 `version`。版本冲突返回 409，请重新读取再核对。`GET /api/admin/catalog/history?kind=model&target=…` 查询变更，`kind=price` 查询价格变更。用 `before` 传上页末条记录 ID 继续查询。
 - `PATCH /api/admin/channels/{name}/switch` 接收 `{"disabled":true}` 或 `{"disabled":false}`。全渠道下线保留账号、定价与单型号开关。`GET /api/admin/channels` 的 `last_route` 列出失去最后一条已启用路由的型号，`paused_models` 包含已下架或逐渠道暂停的型号。
 - 下架后可指定已绑定的上架型号作为替代建议。携带原型号打开在线体验时，用户须自行选择可用的新型号。旧 ID 不会自动指向新型号。前台仍按分组和密钥限制筛选，管理接口需要管理员会话。
 - GPT 空号池下，控制台保留预置型号供配置。客户端 `/v1/models` 的 GPT 清单只返回账号发现的型号。服务状态页的固定健康探针独立于可售清单，遵守上架和分组限制。

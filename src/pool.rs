@@ -14,9 +14,8 @@ fn native_parent(row: &Value, secret: &Value) -> bool {
 mod transfer;
 
 pub(crate) fn permits(group: &Value, ids: &Value) -> bool {
-    ids.as_array().is_some_and(|list| {
-        list.contains(&group["id"]) || (list.is_empty() && group["key_access"] != "exclusive")
-    })
+    ids.as_array()
+        .is_some_and(|list| list.contains(&group["id"]) || (list.is_empty() && group["id"] == 0))
 }
 
 fn account_models(ch: &Value, meta: &Value) -> Value {
@@ -84,6 +83,10 @@ impl ModelAccess {
         Ok(access)
     }
 
+    pub(crate) fn all_pending(&self, channel: &str) -> bool {
+        self.scopes.get(channel).is_some_and(Vec::is_empty)
+    }
+
     pub(crate) fn allows(&self, group: &Value, channel: &str, model: &str) -> bool {
         if self
             .excluded
@@ -93,7 +96,7 @@ impl ModelAccess {
             return false;
         }
         match self.scopes.get(channel) {
-            None => group["key_access"] != "exclusive",
+            None => group["id"] == 0,
             Some(entries) => entries
                 .iter()
                 .any(|(ids, models)| permits(group, ids) && models.contains(model)),
@@ -812,7 +815,13 @@ pub(crate) fn test_channel(c: &Connection, aid: i64, selection: &Value) -> Resul
     Ok(ch)
 }
 
-pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {
+pub(crate) fn handle(
+    app: &App,
+    c: &Connection,
+    cx: &Call,
+    tail: &[&str],
+    uid: i64,
+) -> Result<Value> {
     let id = || {
         tail.get(1)
             .and_then(|s| s.parse::<i64>().ok())
@@ -900,6 +909,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, tail: &[&str]) -> Res
                 },
             )?;
             let mut data = list(app, tx, cx, Some(aid))?;
+            crate::pricing::apply_links(tx, &cx.body, &data["account"]["models"], uid)?;
             data["ok"] = json!(true);
             Ok(data)
         }),

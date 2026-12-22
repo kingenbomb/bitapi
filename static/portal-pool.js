@@ -7,7 +7,7 @@
   const { api, qs, msg, nf, usd, MONO, C, stack, tag, absTime, relTime, BarChart, ic, Ic, usageHint } = P;
   const { Load } = window.BitPortalPages;
   const naive = window.naive;
-  const {AdminIntro, AccountSetup, KeyModels, importedIds, toRoutes, routeProblem} = window.BitPortalAdmin;
+  const {AdminIntro, AccountSetup, KeyModels, importedIds, toRoutes, priceLinks, routeProblem} = window.BitPortalAdmin;
   const { Settings: GPTSettings, Operations: GPTOperations, PAT: GPTPAT } = window.BitPortalGPT;
   const root = "/admin/pool";
   const TYPE = { oauth: "OAuth", apikey: "API Key", password: "邮箱密码", token: "Token / Cookie" };
@@ -237,7 +237,7 @@
         .map((key) => ({ label: TYPE[key], value: key })));
       const groupOptions = computed(() => options.value.groups.map(g=>({label:g.name+(g.key_access==="exclusive"?" · 专属":""),value:g.id})));
       const proxyOptions = computed(() => options.value.proxies.map((p) => ({ label: p.name + " · " + p.address, value: p.id, disabled: !p.enabled })));
-      const groupNames = (ids) => ids.length ? ids.map((id) => (options.value.groups.find((g) => g.id === id) || {}).name || "#" + id).join("、") : "不限普通分组";
+      const groupNames = (ids) => ids.length ? ids.map((id) => (options.value.groups.find((g) => g.id === id) || {}).name || "#" + id).join("、") : "未绑定分组";
       const selectedChannel = computed(() => options.value.channels.find((c) => c.name === editor.form.channel));
       watch(() => editor.form.channel, (channel) => {
         if (!editor.id) editor.form.account_type = filters.pool_kind === "key" ? "apikey" : channel === "gpt" ? "oauth" : "token";
@@ -423,6 +423,7 @@
             if(!editor.sourceId && selectedChannel.value?.discoverable && keyPairs.value.length){
               if(routeProblem(keyPairs.value))throw Error(routeProblem(keyPairs.value));
               body.model_routes=toRoutes(keyPairs.value);
+              body.pricing_links=priceLinks(keyPairs.value);
               body.status="active";
             }
           }
@@ -859,7 +860,7 @@
       <n-form-item label="优先级（越小越优先）"><n-input-number v-model:value="editor.form.priority" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="最大并发（0 为不限）"><n-input-number v-model:value="editor.form.concurrency" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="账号计费倍率"><n-input-number v-model:value="editor.form.rate_multiplier" :min="0" :step="0.1"/></n-form-item>
-      <n-form-item label="允许的用户分组"><n-select v-model:value="editor.form.group_ids" multiple clearable :options="groupOptions" placeholder="不限普通分组"/></n-form-item>
+      <n-form-item label="允许的用户分组"><n-select v-model:value="editor.form.group_ids" multiple clearable :options="groupOptions" placeholder="请选择分组，留空不对用户开放"/></n-form-item>
       <n-form-item label="账号到期时间"><n-date-picker v-model:value="expiryMillis" type="datetime" clearable/></n-form-item>
       <n-form-item label="到期策略"><n-checkbox v-model:checked="editor.form.auto_pause_on_expired">到期自动暂停调度</n-checkbox></n-form-item>
       <n-form-item label="总成本额度（0 为不限）"><n-input-number v-model:value="editor.form.quota_limit" :min="0"/></n-form-item>
@@ -884,7 +885,7 @@
     <div v-if="batch.edit && !batch.results.length" class="pool-batch-fields">
       <p>只修改勾选的字段，其他设置保持原值。</p>
       <div v-for="key in ['priority','concurrency','rate_multiplier','quota_daily_limit']" :key="key"><n-checkbox v-model:checked="batchFields[key]">{{ {priority:'优先级',concurrency:'最大并发',rate_multiplier:'账号倍率',quota_daily_limit:'每日成本额度'}[key] }}</n-checkbox><n-input-number v-model:value="batchForm[key]" :disabled="!batchFields[key]" :min="0"/></div>
-      <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple :disabled="!batchFields.group_ids" :options="groupOptions" placeholder="不限普通分组"/></div>
+      <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple :disabled="!batchFields.group_ids" :options="groupOptions" placeholder="请选择分组，留空不对用户开放"/></div>
       <div><n-checkbox v-model:checked="batchFields.proxy_id">代理</n-checkbox><n-select v-model:value="batchForm.proxy_id" clearable :disabled="!batchFields.proxy_id" :options="proxyOptions" placeholder="直连"/></div>
       <div><n-checkbox v-model:checked="batchFields.note">备注</n-checkbox><n-input v-model:value="batchForm.note" :disabled="!batchFields.note"/></div>
     </div>

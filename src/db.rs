@@ -1,6 +1,6 @@
 //! Database connections are accessed off the async executor. Only the owner of a write transaction commits.
 use crate::storage::{Connection, Params};
-use crate::{Error, Result, now};
+use crate::{Error, Result, int, now};
 use rusqlite::{params, types::ValueRef};
 use serde_json::{Map, Value, json};
 use std::{
@@ -385,6 +385,19 @@ pub fn event(c: &Connection, uid: i64, action: &str, item: &str) -> Result<()> {
     )?;
     Ok(())
 }
+pub(crate) fn user_rates(c: &Connection, gid: i64) -> Result<Value> {
+    setting(c, &format!("group_user_rates:{gid}"), json!({}))
+}
+
+// Only the resolved multiplier may leave the admin API. An override does not
+// grant a user access to a group, and never compounds the base multiplier.
+pub(crate) fn apply_user_rate(c: &Connection, g: &mut Value, uid: i64) -> Result<()> {
+    if let Some(rate) = user_rates(c, int(&g["id"]))?.get(uid.to_string()) {
+        g["rate_multiplier"] = rate.clone();
+    }
+    Ok(())
+}
+
 pub fn group(c: &Connection, u: &Value) -> Result<Value> {
     let expiry = u["plan_expires_at"].as_i64().unwrap_or(0);
     let gid = if (expiry == 0 || expiry > now()) && u["plan_group_id"].is_i64() {
@@ -397,7 +410,8 @@ pub fn group(c: &Connection, u: &Value) -> Result<Value> {
         return Err(Error::forbidden("用户分组不存在"));
     }
     g.as_object_mut().unwrap().remove("key_user_ids");
-    g["supported_models"] = decode(&g["supported_models"], json!([]));
+    g.as_object_mut().unwrap().remove("supported_models");
+    apply_user_rate(c, &mut g, int(&u["id"]))?;
     Ok(g)
 }
 
