@@ -117,7 +117,9 @@ pub trait Channels: Sync {
     fn registered(&self, name: &str) -> bool;
     fn normalize<'a>(&self, name: &'a str) -> &'a str;
     fn deployed(&self, db: &Connection) -> Result<Vec<Value>>;
-    fn model_kind<'a>(&self, channel: &'a Value, model: &str) -> &'a str;
+    fn model_kind<'a>(&self, channel: &'a Value, model: &str) -> &'a str {
+        crate::channels::default_model_kind(channel, model)
+    }
     fn supports(&self, channel: &Value, kind: &str, model: &str) -> bool;
     fn accounts(&self, channel: &Value) -> Option<Vec<Value>>;
     fn transport(&self, channel: &Value) -> Option<&'static str>;

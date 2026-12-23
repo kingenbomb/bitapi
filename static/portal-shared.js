@@ -891,6 +891,14 @@
       /* 旧快照只保留合计，不能据此猜测读写分配。 */
       cache: cacheSplit ? cacheRead + cacheWrite
         : ctx == null ? null : Math.max(0, ctx - inTok),
+      imageParts: snap.image_input_price == null ? null : [
+        {name:"文字输入",count:snap.text_input_tokens,price:snap.input_price},
+        {name:"图片输入",count:snap.image_input_tokens,price:snap.image_input_price},
+        ...(cacheRead==null?[]:[
+          {name:"文字缓存读",count:snap.text_cache_read_tokens,price:snap.cache_read_price},
+          {name:"图片缓存读",count:snap.image_cache_read_tokens,price:snap.image_cache_read_price}]),
+        {name:"图片输出",count:row.output_tokens,price:snap.output_price}
+      ],
       px: hasPx ? { i: snap.input_price, o: snap.output_price,
         cr: snap.cache_read_price, cw: snap.cache_write_price,
         cw30: snap.cache_write_30m_price, cw12: snap.cache_write_12h_price } : null,
@@ -1031,7 +1039,9 @@
     const rows = [tipRow("策略 / 模式", (POLICY[r.policy] || r.policy || "—") +
       " / " + (MODE[r.mode] || r.mode))];
     const price = (v) => v == null ? "—" : usageAmount(Number(v));
-    if (r.px) {
+    if (r.imageParts) {
+      for(const part of r.imageParts)rows.push(tipRow(part.name, nf(part.count)+" × "+price(part.price)+" /M"));
+    } else if (r.px) {
       rows.push(tipRow("输入价", price(r.px.i) + " /M", CT.in),
         tipRow("输出价", price(r.px.o) + " /M", CT.out));
       if (r.px.cr != null) rows.push(tipRow("缓存读价", price(r.px.cr) + " /M", CT.cr));

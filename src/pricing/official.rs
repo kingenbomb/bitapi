@@ -2,7 +2,7 @@
 //! Keep effective rates and the binding in model_pricing so every billing path
 //! reads the same snapshot. A price change updates its bindings in one transaction.
 use super::*;
-mod sources;
+pub(super) mod sources;
 pub(crate) mod sync;
 
 type Catalog = BTreeMap<String, Value>;
@@ -35,6 +35,14 @@ fn catalog_state(c: &Connection) -> Result<(Catalog, BTreeSet<String>)> {
         } else {
             let value: Value =
                 serde_json::from_str(text(&row["after_json"])).map_err(|_| Error::internal())?;
+            // Hide legacy automatic reseller quotes without changing historic
+            // events or previously materialized prices.
+            if value["sync_source"] == "xingdu"
+                || value["sync_source"] == "litellm"
+                    && !sources::vendor_source(text(&value["provider"]), text(&value["source_url"]))
+            {
+                continue;
+            }
             // Includes administrator edits saved before synchronization existed.
             if value["sync_source"].is_null() {
                 protected.insert(name.into());
@@ -230,9 +238,17 @@ pub(super) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                 .map(|r| json!({"model":r["model_pattern"],"group_id":r["group_id"]}))
                 .collect::<Vec<_>>();
             let impacts = price_impacts(tx, b, &old, &book, None)?;
+            let image_sample = if let Some(t) = &next
+                && t["price_rules"]["image_tokens"].is_object()
+            {
+                let frozen = freeze(t.clone(), b, preview_time(b)?, "");
+                Some(cost(&frozen, sample(b)?, 1.)?.1)
+            } else {
+                None
+            };
             return Ok(
                 json!({"version":version,"confirmation":confirmation,"previous":before,
-                "bound":linked,"impacts":impacts}),
+                "bound":linked,"impacts":impacts,"image_sample":image_sample}),
             );
         }
         if b["confirmation"] != confirmation {

@@ -21,7 +21,7 @@ fn endpoints() -> [String; 2] {
 pub(super) fn status(c: &Connection) -> Result<Value> {
     let mut state = setting(c, REPORT, json!({}))?;
     let hours = int(&setting(c, HOURS, json!(24))?);
-    let enabled = endpoints().iter().any(|x| !x.is_empty());
+    let enabled = !endpoints()[0].is_empty();
     state["available"] = json!(enabled);
     state["interval_hours"] = json!(hours);
     let retry = state["errors"].as_array().is_some_and(|v| !v.is_empty());
@@ -93,12 +93,6 @@ fn merge(mut lite: Feed, plaza: Feed) -> Feed {
             lite.prices.entry(alias.into()).or_insert(row);
         }
     }
-    for (name, row) in plaza.prices {
-        if !lite.conflicts.contains(&name) {
-            lite.prices.entry(name).or_insert(row);
-        }
-    }
-    lite.conflicts.extend(plaza.conflicts);
     lite
 }
 
@@ -136,12 +130,7 @@ fn apply(c: &Connection, uid: Option<i64>, feed: Feed, mut report: Value) -> Res
         for (name, row) in feed.prices {
             let before = existing.get(&name);
             let source = &row["sync_source"];
-            // Never replace a vendor rate with a secondary quote on a partial feed.
-            if protected.contains(&name)
-                || source == "xingdu"
-                    && before
-                        .is_some_and(|p| !matches!(text(&p["sync_source"]), "xingdu" | "pending"))
-            {
+            if protected.contains(&name) {
                 skipped += 1;
                 continue;
             }
@@ -190,24 +179,23 @@ fn apply(c: &Connection, uid: Option<i64>, feed: Feed, mut report: Value) -> Res
             report["last_success"] = report["last_at"].clone();
         }
         if !feed.plaza.is_empty() {
-            let missing: Vec<_> = feed
-                .plaza
-                .iter()
-                .filter(|n| !existing.contains_key(*n))
-                .map(|name| {
-                    let reason = if protected.contains(name) {
-                        "已手动删除"
-                    } else if feed.conflicts.contains(name) {
-                        "各组官方价不一致"
-                    } else if feed.images.contains_key(name) {
-                        "图片按独立 Token 计费，不能换算为固定次价"
-                    } else {
-                        "未提供可用的官方美元价"
-                    };
-                    json!({"model":name,"reason":reason,"image":feed.images.get(name)})
-                })
-                .collect();
+            let mut missing = vec![];
+            let mut excluded = 0;
+            for name in &feed.plaza {
+                let reason = if feed.conflicts.contains(name) {
+                    "厂商报价冲突，已跳过"
+                } else if existing.contains_key(name) {
+                    continue;
+                } else if protected.contains(name) {
+                    "已手动删除"
+                } else {
+                    excluded += 1;
+                    continue;
+                };
+                missing.push(json!({"model":name,"reason":reason}));
+            }
             report["plaza_total"] = json!(feed.plaza.len());
+            report["excluded"] = json!(excluded);
             report["missing"] = json!(missing);
         }
         report["added"] = json!(added);
@@ -232,7 +220,7 @@ pub(crate) async fn run(app: &App, uid: Option<i64>) -> Result<Value> {
         };
     };
     let [a, b] = endpoints();
-    if a.is_empty() && b.is_empty() {
+    if a.is_empty() {
         return Err(Error::bad("官方价格源已关闭"));
     }
     if uid.is_none() && !app.db.run(|c| Ok(due(&status(c)?))).await? {
@@ -243,16 +231,16 @@ pub(crate) async fn run(app: &App, uid: Option<i64>) -> Result<Value> {
         fetch(app, &b, sources::xingdu)
     );
     let mut errors = vec![];
-    if !a.is_empty() && lite.is_err() {
+    if lite.is_err() {
         errors.push("LiteLLM");
     }
     if !b.is_empty() && plaza.is_err() {
         errors.push("星渡");
     }
-    let failed = lite.is_err() && plaza.is_err();
+    let failed = lite.is_err();
     let lite = lite.unwrap_or_default();
     let plaza = plaza.unwrap_or_default();
-    let report = json!({"errors":errors,"litellm":lite.prices.len(),"xingdu":plaza.prices.len()});
+    let report = json!({"errors":errors,"litellm":lite.prices.len()});
     let feed = merge(lite, plaza);
     let result = app.db.run(move |c| apply(c, uid, feed, report)).await?;
     if failed {
@@ -262,7 +250,7 @@ pub(crate) async fn run(app: &App, uid: Option<i64>) -> Result<Value> {
 }
 
 pub(crate) async fn worker(app: App) {
-    if endpoints().iter().all(String::is_empty) {
+    if endpoints()[0].is_empty() {
         return;
     }
     let mut tick = tokio::time::interval(Duration::from_secs(60));

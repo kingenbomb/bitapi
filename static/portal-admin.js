@@ -1324,6 +1324,8 @@
     const value = (v) => "$" + Number(((v || 0) * mult).toPrecision(9));
     if (p.billing_mode === "free") return "免费";
     if (p.billing_mode === "per_request") return value(p.per_request_price) + " / 次";
+    const image=p.price_rules?.image_tokens;
+    if(image)return "文字入 "+value(p.input_price)+" · 图片入 "+value(image.input_price)+" · 图片出 "+value(p.output_price)+" / 1M";
     return value(p.input_price) + " → " + value(p.output_price) + " / 1M";
   };
   const CatalogHistory = {
@@ -1347,12 +1349,14 @@
         input_price: "输入", output_price: "输出", cache_read_price: "缓存读", cache_write_price: "缓存写",
         long_threshold: "阶梯阈值", long_input_price: "长输入", long_output_price: "长输出",
         long_cache_read_price: "长缓存读", long_cache_write_price: "长缓存写",
-        per_request_price: "按次", notes: "备注", source_url: "报价链接" };
+        per_request_price: "按次", notes: "备注", source_url: "报价链接", image_tokens:"图片输入 / 缓存读" };
+      const field=(r,k)=>k==="image_tokens"?r?.price_rules?.image_tokens:r?.[k];
       const diff = (c) => Object.keys(labels).filter(k =>
-        JSON.stringify(c.before?.[k]) !== JSON.stringify(c.after?.[k])).map(k => {
+        JSON.stringify(field(c.before,k)) !== JSON.stringify(field(c.after,k))).map(k => {
           const text = row => {
             if (!row) return "—";
-            const v = row[k];
+            const v = field(row,k);
+            if(k==="image_tokens" && v)return priceText(v.input_price)+" / "+priceText(v.cache_read_price);
             if (k === "group_id" && v == null) return "全局";
             if (k === "billing_mode") return MODE[v] || v;
             if (typeof v === "boolean") return v ? "是" : "否";
@@ -1413,7 +1417,8 @@
   </div>
   <div v-if="picked" class="official-rate">
     <b>{{rateText(picked)}}</b>
-    <span v-if="picked.billing_mode==='token'">缓存读 {{priceText(picked.cache_read_price)}} · 写 {{priceText(picked.cache_write_price)}}</span>
+    <span v-if="picked.price_rules?.image_tokens">文字缓存读 {{priceText(picked.cache_read_price)}} · 图片缓存读 {{priceText(picked.price_rules.image_tokens.cache_read_price)}}</span>
+    <span v-else-if="picked.billing_mode==='token'">缓存读 {{priceText(picked.cache_read_price)}} · 写 {{priceText(picked.cache_write_price)}}</span>
     <span v-if="picked.long_threshold">长档 &gt; {{picked.long_threshold}}</span>
     <span v-if="multiplier!=null && multiplier!==1">分组 ×{{multiplier}} 后 {{rateText(picked,multiplier)}}</span>
     <span v-if="picked.notes">{{picked.notes}}</span>
@@ -1831,7 +1836,12 @@
       const officialName=ref("");
       const path=props.official?"/admin/pricing/official":"/admin/pricing";
       const params = adminParams(), version = ref(""), preview = ref(null), history = ref(false);
-      const sample = reactive({ size:null,effort:null,date:null,clock:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1 });
+      const sample = reactive({ size:null,effort:null,date:null,clock:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1, image_input:0, image_cache_read:0 });
+      const imageRates=computed(()=>p.billing_mode==="token" && p.price_rules.image_tokens);
+      const toggleImage=enabled=>{
+        if(enabled)p.price_rules.image_tokens={input_price:null,cache_read_price:null};
+        else delete p.price_rules.image_tokens;
+      };
       const flash1214 = computed(() => /^(?:deepseek\/)?deepseek-v4\.1-flash-1214(?:-free)?$/i.test(p.model_pattern.trim()));
       const applyFlashPrices = () => {
         Object.assign(p, NEW_PRICE(), {
@@ -1862,6 +1872,12 @@
       const compareGroup=computed(()=>groups.value.find(g=>g.id===compareId.value));
       const compareOptions=computed(()=>groups.value.map(g=>({label:g.name+" ×"+g.rate_multiplier,value:g.id})));
       const priceCell = (r, key) => {
+        const image=r.price_rules?.image_tokens;
+        if(image){
+          if(key==="cache_write_price")return "—";
+          const label=(name,v)=>name+" "+priceText(v)+(compareGroup.value?" → "+priceText(v*compareGroup.value.rate_multiplier):"");
+          return key==="output_price"?label("图",r[key]):pair(label("文",r[key]),label("图",image[key]));
+        }
         if(compareGroup.value){
           const value=r.billing_mode==="token" ? r[key] :
             r.billing_mode==="per_request" && key==="input_price" ? r.per_request_price : null;
@@ -1878,6 +1894,7 @@
         const rules=r.price_rules||{},tags=[];
         if(r.billing_mode==="per_request")for(const [k,v] of Object.entries(rules.image||{}))tags.push(k+" $"+v);
         if(r.billing_mode==="token"){
+          if(rules.image_tokens)tags.push("按图片 Token");
           if(rules.tiers?.length)tags.push(rules.tiers.length+" 个区间");
           else if(r.long_threshold)tags.push("长档 > "+nf(r.long_threshold));
           if(Object.keys(rules.effort||{}).length)tags.push("思考倍率");
@@ -1885,12 +1902,14 @@
         if(rules.windows?.length)tags.push(rules.windows.length+" 个时段"+(rules.windows.some(w=>w.calendar==="cn_weekday")?" · 含节假日排除":""));
         return tags.join(" · ")||"基础价";
       };
-      const samples = { in_tok: "普通输入", out_tok: "输出", cache_read: "缓存读", cache_write: "缓存写", units: "按次数量" };
+      const samples = computed(()=>imageRates.value?
+        {in_tok:"文字输入",image_input:"图片输入",out_tok:"图片输出",cache_read:"文字缓存读",image_cache_read:"图片缓存读"}:
+        {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读",cache_write:"缓存写",units:"按次数量"});
       let first = true;
       const busy = reactive({ save: false, seed: false, imp: false, sync:false, schedule:false });
       const syncState=ref({}), syncDetails=ref(false);
       const intervals=[{value:0,label:"关闭自动更新"},...[1,6,12,24].map(value=>({value,label:"每 "+value+" 小时"}))];
-      const syncLabel=r=>r.manual?"手动维护":({litellm:"LiteLLM",xingdu:"星渡参考",pending:"等待同步"}[r.sync_source]||"厂商核价");
+      const syncLabel=r=>r.manual?"手动维护":({litellm:"LiteLLM",pending:"等待同步"}[r.sync_source]||"厂商核价");
       const initialQuery = props.target?.model || params.get("model") || "";
       const existing=ref(null);
       const links=ref({});
@@ -1946,7 +1965,7 @@
         syncDetails.value=false;
         openNew();
         p.model_pattern=model;
-        if(model.startsWith("gpt-image-")){p.billing_mode="per_request";p.provider="OpenAI";}
+        if(model.startsWith("gpt-image-")){toggleImage(true);p.provider="OpenAI";}
       };
       if(props.target){
         watch(showEditor,(val,prev)=>{if(prev&&!val)emit("close");});
@@ -2002,6 +2021,8 @@
 
       const save = () => {
         const rules=p.price_rules;
+        if(imageRates.value && [p.input_price,p.output_price,p.cache_read_price,imageRates.value.input_price,imageRates.value.cache_read_price].some(n=>n==null))
+          return msg.warning("请填写文字和图片的输入、缓存读取及图片输出单价");
         const sorted=rules.tiers.slice().sort((a,b)=>a.minimum-b.minimum);
         if(p.billing_mode==="token" && sorted.some((t,i)=>t.minimum==null || t.input_price==null || t.output_price==null ||
           (t.maximum!=null && t.minimum>t.maximum) || (i && (sorted[i-1].maximum??Infinity)>=t.minimum)))
@@ -2037,6 +2058,7 @@
           long_cache_read_price: orNull(p.long_cache_read_price),
           long_cache_write_price: orNull(p.long_cache_write_price),
           price_rules:{official_model:rules.official_model,official_revision:rules.official_revision,
+            image_tokens:imageRates.value||undefined,
             image:p.billing_mode==="per_request"?cleanMap(rules.image):{},
             tiers:p.billing_mode==="token"?sorted:[],effort:p.billing_mode==="token"?cleanMap(rules.effort):{},
             windows:p.billing_mode!=="free"?rules.windows:[]},
@@ -2048,7 +2070,8 @@
         try {
           if(props.official && !officialName.value && !id && rows.value.some(r=>r.model_pattern===rule.model_pattern))
             return msg.warning("该型号已有官方价，请在列表中编辑");
-          const result = await api("POST", path+"/preview", { rule, version:version.value, removing: id != null, ...sample });
+          const inputs=rule.price_rules?.image_tokens ? {...sample,cache_write:0,units:1} : {...sample,image_input:0,image_cache_read:0};
+          const result = await api("POST", path+"/preview", { rule, version:version.value, removing: id != null, ...inputs });
           if (version.value !== result.version) throw new Error("价格已更新，请关闭编辑并刷新列表后重试");
           preview.value = { ...result, rule, id };
         } catch (e) { msg.error(e.message); }
@@ -2060,7 +2083,7 @@
         const batch = matches.slice(), remove_ids = batch.map(r => r.id_str ?? r.id);
         busy.save = true;
         try {
-          const result = await api("POST", "/admin/pricing/preview", { remove_ids, version:version.value, ...sample });
+          const result = await api("POST", "/admin/pricing/preview", { remove_ids, version:version.value, ...sample, image_input:0, image_cache_read:0 });
           if (version.value !== result.version) throw new Error("定价已变化，请刷新列表");
           preview.value = { ...result, batch, remove_ids };
         } catch (e) { msg.error(e.message); }
@@ -2188,7 +2211,7 @@
       const groupRate=computed(()=>groups.value.find(g=>g.id===p.group_id)?.rate_multiplier);
       return Object.assign({ levels, resolutions, selectOpts, addTier, rows, filters, searchText, initialQuery,
         syncState,syncDetails,intervals,syncNow,setSchedule,absTime,fillMissing,priceText,
-        officialName,applyOfficial,manual,groupRate,compareId,compareGroup,compareOptions,
+        officialName,applyOfficial,manual,groupRate,compareId,compareGroup,compareOptions,imageRates,toggleImage,
         cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
         gopts, longCount, save, exportJson, seed, pick, sample, samples, preview, history, confirm, quote, POLICY, rateText,
         MODE_OPTS, nf, fmt, MONO,
@@ -2201,7 +2224,7 @@
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
 <template v-if="official">
-<AdminIntro title="官方定价" note="按厂商维护标准价。绑定后新请求跟随调价，历史账单不变。">
+<AdminIntro title="官方定价" note="同步厂商标准价，星渡仅用于核对型号。绑定后新请求跟随调价，历史账单不变。">
   <n-button secondary @click="history=true">变更记录</n-button>
   <n-button type="primary" @click="openNew">＋ 新增官方定价</n-button>
 </AdminIntro>
@@ -2226,12 +2249,12 @@
       <b>{{syncState.automatic?'自动更新':'手动同步'}} · {{absTime(syncState.last_at)}}</b>
       <span v-if="syncState.last_success">上次完整成功 {{absTime(syncState.last_success)}}</span>
       <p v-if="syncState.errors?.length" class="catalog-danger">{{syncState.errors.join('、')}} 无有效报价，保留已有数据。开启自动更新后将在一小时内重试。</p>
-      <p>LiteLLM 收录的厂商报价 {{syncState.litellm}} 条，星渡官方报价 {{syncState.xingdu}} 条。相同型号优先采用厂商价，忽略渠道折扣与分组倍率。</p>
+      <p>本次取得 {{syncState.litellm}} 条厂商直供报价。星渡只用于核对型号，报价、折扣和分组倍率均不导入。</p>
       <p>新增 {{syncState.added}} 条，更新 {{syncState.changed}} 条，跳过 {{syncState.protected}} 条受保护或不完整的报价。已更新 {{syncState.updated}} 条绑定定价。</p>
-      <b v-if="syncState.plaza_total">星渡 {{syncState.plaza_total}} 个型号中，{{syncState.missing?.length||0}} 个未录入</b>
+      <b v-if="syncState.plaza_total">星渡 {{syncState.plaza_total}} 个型号中，{{syncState.missing?.length||0}} 个已跳过</b>
+      <small v-if="syncState.excluded">另有 {{syncState.excluded}} 个型号缺少可核实的厂商独立报价，未收录。</small>
       <div class="official-missing" v-for="r in syncState.missing" :key="r.model">
         <div><strong>{{r.model}}</strong><small>{{r.reason}}</small>
-          <small v-if="r.image">每百万图片 Token 输入 {{priceText(r.image.input)}} · 输出 {{priceText(r.image.output)}}</small>
         </div>
         <n-button v-if="!rows.some(x=>x.model_pattern===r.model)" size="small" secondary @click="fillMissing(r.model)">手动定价</n-button>
       </div>
@@ -2243,7 +2266,7 @@
   <template #summary>
     <span>美元 / 百万 Token 或美元 / 次</span>
     <span>已绑定 <b>{{ nf(rows.reduce((n,r)=>n+r.bound_count,0)) }}</b> 条定价</span>
-    <span v-if="compareGroup">上行官方基础价，下行按分组倍率折算，仅供参考</span>
+    <span v-if="compareGroup">上行或箭头前为基础价，折算分组价仅供参考</span>
     <span v-else>同步会更新已绑定的价格，保留手动维护及已删除的条目</span>
   </template>
   <template #tools>
@@ -2309,12 +2332,23 @@
       <n-button v-if="flash1214 && !official" type="primary" secondary size="small" @click="applyFlashPrices">填入 Flash 1214 官方峰谷价</n-button>
     </div>
     <small v-if="flash1214 && !official">按 <a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank" rel="noopener noreferrer">DeepSeek 2026 年 12 月报价</a> 手动填入，不跟随官方价目表。缓存写按未命中输入价计。周一至周五 09–12 点、14–18 点 ×2，中国节假日除外。</small>
-    <div class="ae-grid ae-four">
+    <n-checkbox :checked="!!imageRates" @update:checked="toggleImage" :disabled="!!p.long_threshold || !!p.price_rules.tiers.length">按图片 Token 分开计费</n-checkbox>
+    <template v-if="imageRates">
+      <div class="ae-grid">
+        <label>文字输入<n-input-number v-model:value="p.input_price" :min="0" :show-button="false"/></label>
+        <label>文字缓存读<n-input-number v-model:value="p.cache_read_price" :min="0" :show-button="false"/></label>
+        <label>图片输入<n-input-number v-model:value="imageRates.input_price" :min="0" :show-button="false"/></label>
+        <label>图片缓存读<n-input-number v-model:value="imageRates.cache_read_price" :min="0" :show-button="false"/></label>
+        <label>图片输出<n-input-number v-model:value="p.output_price" :min="0" :show-button="false"/></label>
+      </div>
+      <small>按上游返回的实际 Token 结算。输入不含已缓存部分，多张图片按总用量计费。</small>
+    </template>
+    <div v-else class="ae-grid ae-four">
       <label v-for="r in rates" :key="r.key">{{ r.label }}
         <n-input-number v-model:value="p[r.key]" :min="0" :step="r.step" :show-button="false"><template #prefix>$</template></n-input-number>
       </label>
     </div>
-    <template v-if="!p.price_rules.tiers.length">
+    <template v-if="!imageRates && !p.price_rules.tiers.length">
       <div class="ae-threshold">
         <label>长档阈值 <n-input-number v-model:value="p.long_threshold" :clearable="false" :min="0" :step="1000"/></label>
         <small>填 0 关闭长档，单价留空沿用基础价。</small>
@@ -2340,8 +2374,8 @@
   </div>
   <n-collapse class="ae-block" :key="p.billing_mode" :default-expanded-names="expandedRules">
   <n-collapse-item v-if="!p.price_rules.official_model && p.billing_mode!=='free'" name="advanced"
-    :title="p.billing_mode==='token' ? '上下文区间、思考等级与时段倍率' : '时段倍率'">
-  <template v-if="p.billing_mode==='token'">
+    :title="p.billing_mode==='token' && !imageRates ? '上下文区间、思考等级与时段倍率' : '时段倍率'">
+  <template v-if="p.billing_mode==='token' && !imageRates">
     <div class="ae-block">
       <div class="admin-split"><h3>上下文区间定价</h3><n-button size="small" type="primary" secondary @click="addTier" :disabled="p.price_rules.tiers.length>=32">＋ 添加区间</n-button></div>
       <p>按输入和缓存总量匹配，含上下限。区间替代长档，未命中或缓存留空沿用基础价。</p>
@@ -2373,8 +2407,8 @@
   </n-collapse-item>
   <n-collapse-item title="试算用量与请求参数" name="sample">
     <div class="maas-fields">
-      <label>分辨率<n-select v-model:value="sample.size" clearable placeholder="默认单价" :options="selectOpts(resolutions)"/></label>
-      <label>思考等级<n-select v-model:value="sample.effort" clearable placeholder="未指定" :options="selectOpts(levels)"/></label>
+      <label v-if="!imageRates">分辨率<n-select v-model:value="sample.size" clearable placeholder="默认单价" :options="selectOpts(resolutions)"/></label>
+      <label v-if="!imageRates">思考等级<n-select v-model:value="sample.effort" clearable placeholder="未指定" :options="selectOpts(levels)"/></label>
       <label>北京日期<input type="date" :value="sample.date" @change="sample.date=$event.target.value||null"/></label>
       <label>北京时间<input type="time" :value="sample.clock" @change="sample.clock=$event.target.value||null"/></label>
     </div>
@@ -2413,7 +2447,9 @@
     <p v-if="preview.rule.use_own_price">所有分组将停止跟随 {{follows}} 的定价。</p>
     <div class="admin-impact">{{ preview.previous ? rateText(preview.previous) : '新增规则' }} → {{ preview.id ? (official?'删除官方价':'删除并重新匹配') : rateText(preview.rule) }}</div>
     <template v-if="!preview.id">
-      <p v-if="preview.rule.billing_mode==='token'">每百万 Token 缓存读 \${{preview.rule.cache_read_price}}，缓存写 \${{preview.rule.cache_write_price}}</p>
+      <p v-if="preview.image_sample!=null">试算原价 {{priceText(preview.image_sample)}}，未应用分组倍率。</p>
+      <p v-if="preview.rule.price_rules?.image_tokens">每百万 Token 文字缓存读 {{priceText(preview.rule.cache_read_price)}} · 图片缓存读 {{priceText(preview.rule.price_rules.image_tokens.cache_read_price)}}</p>
+      <p v-else-if="preview.rule.billing_mode==='token'">每百万 Token 缓存读 \${{preview.rule.cache_read_price}}，缓存写 \${{preview.rule.cache_write_price}}</p>
       <div v-for="w in preview.rule.price_rules.windows" class="catalog-meta">{{w.calendar==='cn_weekday'?'周一至周五（中国节假日除外）':'每天'}} · 北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</div>
     </template>
     </template>
@@ -2427,7 +2463,8 @@
       </div>
       <p v-if="!preview.impacts.length">目前没有授权型号的有效价格发生变化。保存后，未来匹配的型号仍会使用这条规则。</p>
     </div>
-    <p v-if="!official || preview.impacts.length" class="catalog-meta">试算用量为普通输入 {{sample.in_tok}}、输出 {{sample.out_tok}}、缓存读 {{sample.cache_read}}、缓存写 {{sample.cache_write}}，按次 {{sample.units}} 份。<span v-if="!official">删除后依次匹配分组、全局与参考价，无价则拒绝调用。</span></p>
+    <p v-if="preview.rule?.price_rules?.image_tokens" class="catalog-meta">试算用量为文字输入 {{sample.in_tok}}、图片输入 {{sample.image_input}}、图片输出 {{sample.out_tok}}、文字缓存读 {{sample.cache_read}}、图片缓存读 {{sample.image_cache_read}}。</p>
+    <p v-else-if="!official || preview.impacts.length" class="catalog-meta">试算用量为普通输入 {{sample.in_tok}}、输出 {{sample.out_tok}}、缓存读 {{sample.cache_read}}、缓存写 {{sample.cache_write}}，按次 {{sample.units}} 份。<span v-if="!official">删除后依次匹配分组、全局与参考价，无价则拒绝调用。</span></p>
   </section>
 </AdminEditor>
 
@@ -5429,6 +5466,7 @@
         <n-descriptions-item label="请求 ID"><span :style="MONO" style="font-size:12px">{{ detail.rid || '—' }}</span></n-descriptions-item>
         <n-descriptions-item label="Token">输入 {{ nf(detail.i) }} · 输出 {{ nf(detail.o) }}
           · 计量 {{ detail.tokenSource || '—' }}</n-descriptions-item>
+        <n-descriptions-item v-for="part in detail.imageParts" :key="part.name" :label="part.name">{{ nf(part.count) }} Token · {{usd(part.price)}} /M</n-descriptions-item>
         <n-descriptions-item label="缓存读取">{{ detail.cacheRead == null ? '未记录' : nf(detail.cacheRead) }}</n-descriptions-item>
         <n-descriptions-item label="缓存写入">{{ detail.cacheWrite == null ? '未记录' : nf(detail.cacheWrite) }}</n-descriptions-item>
         <n-descriptions-item v-if="detail.cacheWrite30m != null" label="写入 · 30 分钟">

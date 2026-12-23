@@ -5,7 +5,6 @@ use super::*;
 pub(super) struct Feed {
     pub prices: Catalog,
     pub plaza: BTreeSet<String>,
-    pub images: Catalog,
     pub conflicts: BTreeSet<String>,
 }
 
@@ -92,21 +91,41 @@ fn provider(adapter: &str, name: &str) -> Option<&'static str> {
     })
 }
 
+// A provider tag alone does not make a reseller's quote a vendor price.
+pub(super) fn vendor_source(vendor: &str, source: &str) -> bool {
+    let domains: &[&str] = match vendor {
+        "OpenAI" => &["openai.com"],
+        "Anthropic" => &["anthropic.com", "claude.com"],
+        "Google" => &["ai.google.dev", "cloud.google.com"],
+        "xAI" => &["x.ai"],
+        "Moonshot AI" => &["moonshot.ai", "kimi.ai"],
+        "DeepSeek" => &["deepseek.com"],
+        "Z.ai" => &["z.ai"],
+        "MiniMax" => &["minimax.io"],
+        "Mistral AI" => &["mistral.ai"],
+        "Alibaba Cloud" => &["qwencloud.com", "alibabacloud.com"],
+        "Tencent" => &["tencentcloud.com"],
+        "Meta" => &["developer.meta.com", "meta.ai"],
+        "Sarvam AI" => &["sarvam.ai"],
+        "Cohere" => &["cohere.com"],
+        "AI21" => &["ai21.com"],
+        _ => return false,
+    };
+    url::Url::parse(source).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.domain().is_some_and(|h| {
+                domains
+                    .iter()
+                    .any(|d| h == *d || h.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
+            })
+    })
+}
+
 fn lite_row(name: &str, vendor: &str, v: &Value) -> Option<Value> {
     let url = text(&v["source"]);
-    let url = if url.is_empty() {
-        match vendor {
-            "MiniMax" => "https://platform.minimax.io/docs/pricing/overview",
-            "Moonshot AI" => "https://platform.kimi.ai/docs/pricing/chat",
-            "Anthropic" => "https://platform.claude.com/docs/en/about-claude/pricing",
-            "OpenAI" => "https://developers.openai.com/api/docs/pricing/",
-            "DeepSeek" => "https://api-docs.deepseek.com/quick_start/pricing/",
-            _ => return None,
-        }
-    } else {
-        url
-    };
-    if !url.starts_with("https://") || (!v["currency"].is_null() && v["currency"] != "USD") {
+    if !vendor_source(vendor, url) || (!v["currency"].is_null() && v["currency"] != "USD") {
         return None;
     }
     let mut row = json!({"model_pattern":name,"billing_mode":"token","provider":vendor,
@@ -173,6 +192,46 @@ fn lite_row(name: &str, vendor: &str, v: &Value) -> Option<Value> {
     Some(row)
 }
 
+// These plaza names are response modes, family names or reseller variants,
+// not individually priced API models.
+fn excluded(name: &str) -> bool {
+    matches!(
+        name,
+        "quick-fast"
+            | "quick-balanced"
+            | "quick-smart"
+            | "gpt-image-1k-th"
+            | "gpt-image-2.5"
+            | "gpt-image-2.6"
+    )
+}
+
+pub(in crate::pricing) fn image_row(name: &str, v: &Value) -> Option<Value> {
+    if v["litellm_provider"] != "openai"
+        || v["mode"] != "image_generation"
+        || !crate::channels::openai_image(name)
+        || !vendor_source("OpenAI", text(&v["source"]))
+        || (!v["currency"].is_null() && v["currency"] != "USD")
+    {
+        return None;
+    }
+    // Never substitute the text rate, per-image quotes or Batch discounts.
+    let price = |key: &str| million(&v[key]).filter(|n| *n > 0.);
+    Some(json!({
+        "model_pattern": name, "provider":"OpenAI", "billing_mode":"token",
+        "source_url":format!("https://developers.openai.com/api/docs/models/{name}"),
+        "sync_source":"litellm", "long_threshold":0, "notes":"标准图片 Token 价",
+        "input_price":price("input_cost_per_token")?,
+        "cache_read_price":price("cache_read_input_token_cost")?,
+        "output_price":price("output_cost_per_image_token")?,
+        "cache_write_price":0,
+        "price_rules":{"image_tokens":{
+            "input_price":price("input_cost_per_image_token")?,
+            "cache_read_price":price("cache_read_input_image_token_cost")?
+        }}
+    }))
+}
+
 pub(super) fn litellm(data: &Value) -> Option<Feed> {
     let mut feed = Feed::default();
     for (key, v) in data.as_object()? {
@@ -184,15 +243,14 @@ pub(super) fn litellm(data: &Value) -> Option<Feed> {
         if name.contains('/') || name.starts_with("ft:") || !crate::channels::valid_model(name) {
             continue;
         }
-        if adapter == "openai"
-            && v["mode"] == "image_generation"
-            && let (Some(input), Some(output)) = (
-                million(&v["input_cost_per_image_token"]),
-                million(&v["output_cost_per_image_token"]),
-            )
-        {
-            feed.images
-                .insert(name.to_owned(), json!({"input":input,"output":output}));
+        if excluded(name) {
+            continue;
+        }
+        if name.starts_with("gpt-image-") {
+            if let Some(row) = image_row(name, v) {
+                feed.insert(name, row);
+            }
+            continue;
         }
         if v["mode"] == "chat"
             && let Some(vendor) = provider(adapter, name)
@@ -204,45 +262,7 @@ pub(super) fn litellm(data: &Value) -> Option<Feed> {
     (!feed.prices.is_empty()).then_some(feed)
 }
 
-fn plaza_row(name: &str, m: &Value) -> Option<Value> {
-    let v = &m["official_pricing"];
-    if v["pricing_currency"] != "USD" {
-        return None;
-    }
-    let lower = name.to_ascii_lowercase();
-    let vendor = match lower.split('-').next()? {
-        "kimi" => "Moonshot AI",
-        "glm" => "Z.ai",
-        "minimax" => "MiniMax",
-        "deepseek" => "DeepSeek",
-        "claude" => "Anthropic",
-        "gpt" | "codex" => "OpenAI",
-        "grok" => "xAI",
-        "gemini" => "Google",
-        _ => provider(text(&m["platform"]), name).unwrap_or("星渡"),
-    };
-    let mut row = json!({"model_pattern":name,"billing_mode":"token","provider":vendor,
-        "notes":"星渡官方报价字段，未计分组折扣","source_url":"https://xingdu.site/model-plaza","long_threshold":0,"sync_source":"xingdu"});
-    rates(&mut row, v, &PRICES[..4], "", false)?;
-    if !v["intervals"].is_null() {
-        match v["intervals"].as_array()?.as_slice() {
-            [] => {}
-            [first, last]
-                if first["min_tokens"] == 0
-                    && first["max_tokens"] == last["min_tokens"]
-                    && int(&first["max_tokens"]) > 0
-                    && last["max_tokens"].is_null() =>
-            {
-                row["long_threshold"] = first["max_tokens"].clone();
-                rates(&mut row, first, &PRICES[..4], "", false)?;
-                rates(&mut row, last, &PRICES[..4], "", true)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(row)
-}
-
+// Use the plaza only as a model inventory. Its reference and group rates never enter the catalog.
 pub(super) fn xingdu(data: &Value) -> Option<Feed> {
     let mut feed = Feed::default();
     for group in data["data"]["groups"].as_array()? {
@@ -252,10 +272,7 @@ pub(super) fn xingdu(data: &Value) -> Option<Feed> {
                 continue;
             }
             feed.plaza.insert(name.to_owned());
-            if let Some(row) = plaza_row(name, m) {
-                feed.insert(name, row);
-            }
         }
     }
-    (!feed.prices.is_empty()).then_some(feed)
+    (!feed.plaza.is_empty()).then_some(feed)
 }

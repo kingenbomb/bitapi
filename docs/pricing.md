@@ -34,13 +34,18 @@ bit-api 用**结对单价制**：直接填真实美元单价，不用倍率制�
 
 ### 官方定价
 
-在管理后台的「官方定价」用「一键同步」立即拉取标准价，或选每 1、6、12、24 小时自动更新，也可关闭。首次启用后立即检查，默认每 24 小时同步。页面会显示最近结果和下次时间。「同步详情」列出来源、更新条数、绑定数和星渡未录入的型号，可按需手动定价。
+在管理后台的「官方定价」用「一键同步」立即拉取标准价，或选每 1、6、12、24 小时自动更新，也可关闭。首次启用后立即检查，默认每 24 小时同步。页面会显示最近结果和下次时间。「同步详情」列出来源、更新条数、绑定数和未核实报价的排除数量。
 
-同步按精确模型 ID 去重。优先选 [LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) 收录的厂商直供美元基础价，补充[星渡模型广场](https://xingdu.site/model-plaza) 的 `official_pricing`，不导入分组价、折扣或渠道。星渡参考价有独立的来源标记，不能覆盖已有的厂商价。保留[智谱](https://docs.z.ai/guides/overview/pricing)和 [MiniMax](https://platform.minimax.io/docs/pricing/overview) 等已核对的美元价。图片 Token 不能直接折算为按次价格，缺价和冲突项不会按免费处理。价格源可能滞后，绑定前可点厂商链接核价。
+同步按精确模型 ID 去重。使用 [LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) 收录的厂商直供美元标准价，校验厂商及报价链接域名。[星渡模型广场](https://xingdu.site/model-plaza) 只用于核对型号覆盖，独有报价、平台别名和分组折扣不导入。旧版仅来自星渡或转售平台的自动报价在列表和新绑定中隐藏，保留历史变更和已经生效的价格。来源可能滞后，绑定前可点厂商链接核价。
+
+[OpenAI 图片标准价](https://developers.openai.com/api/docs/pricing?image-pricing-expanded=true) 覆盖 `gpt-image-2` 和 2.5、2.6 各自的 Flare、Sunburst。系列简称没有独立报价。文字输入、文字缓存读、图片输入、图片缓存读、图片输出分别按每百万 Token 5、1.25、8、2、30 美元计费，后续随完整的厂商报价更新。多张图按上游总量结算一次。按张计费仍按自定义的 `per_request` 规则执行。
+
+- 图片生成和编辑沿用 `billing_mode=token`。基础 `input_price` 和 `cache_read_price` 对应文字，`output_price` 对应图片输出。`price_rules.image_tokens` 另存图片的 `input_price` 与 `cache_read_price`。试算用 `in_tok`、`cache_read`、`image_input`、`image_cache_read`、`out_tok` 五项互斥数量，官方价预览的 `image_sample` 不含分组倍率。
+- 使用 [Images API 用量](https://developers.openai.com/api/reference/resources/images/methods/generate/) 中的 `input_tokens_details` 区分文字和图片，先扣除缓存命中再按各自单价计算。混合输入部分命中时需要 `cached_tokens_details` 分项。缺失或矛盾导致无法准确结算时返回 502 并释放预占，不按图片编码长度估算。快照记录图文分项和生效价，输入/缓存总数不重复累计。
 
 同步只更新参考价和显式绑定的定价，不自动上架模型。新请求按新价格计费，已有预占、历史账单不变。调价仍受分组规则、个人倍率、长上下文和时段影响。手动编辑默认锁定价格，勾选「允许下次同步覆盖此价格」后才跟随同名来源。手动删除的条目不会自动恢复。来源缺失或请求失败时保留原价，部分来源可用时单独更新，开启自动更新时一小时后重试。
 
-管理员使用 `POST /api/admin/pricing/official/sync` 立即同步，使用 `PUT /api/admin/pricing/official/schedule` 提交 `{"interval_hours":24}` 设置周期，0 关闭。返回的同步状态与列表的 `sync` 相同。时间采用 Unix 秒，`last_at` 为最近尝试，`last_success` 为上次完整成功，`next_at` 为空表示关闭。并行触发返回 409，全部来源失败返回 502。预览和保存官方价时，`rule.follow_sync` 决定是否允许后续同步覆盖。
+管理员使用 `POST /api/admin/pricing/official/sync` 立即同步，使用 `PUT /api/admin/pricing/official/schedule` 提交 `{"interval_hours":24}` 设置周期，0 关闭。返回的同步状态与列表的 `sync` 相同。时间采用 Unix 秒，`last_at` 为最近尝试，`last_success` 为上次完整成功，`next_at` 为空表示关闭。并行触发返回 409，厂商价格源失败返回 502。`plaza_total` 为对照型号总数，`excluded` 为未核实数量，`missing` 列出删除或冲突项。预览和保存官方价时，`rule.follow_sync` 决定是否允许后续同步覆盖。
 
 初始报价见[官方价目表](../data/official_pricing.json)。[OpenAI](https://developers.openai.com/api/docs/pricing/) 采用标准档及 30 分钟缓存写价。[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) 采用 5 分钟缓存写价。[Google](https://ai.google.dev/gemini-api/docs/pricing) 采用标准档，不另收缓存写和存储费。[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/) 采用闲时基价和北京时间工作日高峰倍率，缓存写按未命中输入价计。
 
@@ -131,7 +136,7 @@ total_ctx = input_tokens + cache_write_tokens + cache_read_tokens   # 不含 out
 
 **逐项回落**：配了阈值但某项长档单价留空时，该项单独回落到普通单价，**绝不算成 0**。所以只想给输入输出配阶梯、缓存维持原价，是被支持的。
 
-`pricing_snapshot` 里会记 `tier`（`official` / `long`）、`total_ctx` 与本次实际生效的四项单价 —— 用户在「调用日志」详情里能看到「长上下文档」标记，出争议时可精确复算。
+`pricing_snapshot` 里会记 `tier`（`official` / `long`）、`total_ctx` 与本次实际生效的各项单价 —— 用户在「调用日志」详情里能看到「长上下文档」标记，出争议时可精确复算。
 
 ## 一键导入内置阶梯价
 

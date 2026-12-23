@@ -494,13 +494,13 @@ test('official pricing updates bound models only, preserves previous bills and r
 });
 
 test('official pricing sync imports vendor costs once, protects manual edits and refreshes bindings atomically', async t => {
-  const { start, listen } = fixture(t);
+  const { start, listen, dir } = fixture(t);
   const login = {email:'price-sync@example.org',password:'price-sync-fixture'};
   const price = '/api/admin/pricing', path = price+'/official';
   const demo = 'demo-source';
   const quote = (name,n) => ({name, platform:'openai', pricing:{input_price:99},
     official_pricing:{pricing_currency:'USD',input_price:n/1e6,output_price:8e-6}});
-  const model = {litellm_provider:'openai',mode:'chat',source:'https://example.org/pricing',
+  const model = {litellm_provider:'openai',mode:'chat',source:'https://developers.openai.com/api/docs/pricing',
     input_cost_per_token:2e-6, output_cost_per_token:10e-6, cache_read_input_token_cost:1e-7,
     input_cost_per_token_above_272k_tokens:4e-6,output_cost_per_token_above_272k_tokens:15e-6};
   const long=quote('tiered-test',1);
@@ -516,7 +516,12 @@ test('official pricing sync imports vendor costs once, protects manual edits and
     if (block) {notify();await block;}
     res.setHeader('content-type','application/json');
     res.end(JSON.stringify(fail.includes(req.url) ? {} : req.url==='/lite' ?
-      {[demo]:model,['openai/'+demo]:{...model,cache_creation_input_token_cost:0}} : plaza));
+      {[demo]:model,['openai/'+demo]:{...model,cache_creation_input_token_cost:0},
+        duplicate:{...model,input_cost_per_token:3e-6},
+        'tiered-test':{...model,input_cost_per_token_above_272k_tokens:3e-6},
+        conflict:model,'openai/conflict':{...model,input_cost_per_token:9e-6},
+        invalid:{...model,source:'https://example.org/reseller'},
+        'no-rate':{...model,source:'https://fakeopenai.com/pricing'}} : plaza));
   }));
   const base='http://127.0.0.1:'+port;
   const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password,
@@ -544,7 +549,13 @@ test('official pricing sync imports vendor costs once, protects manual edits and
   assert.equal(first.sync.next_at-first.sync.last_at,86400);
   assert.equal(first.sync.added,3);
   assert.equal(first.sync.plaza_total,6);
-  assert.deepEqual(first.sync.missing.map(x=>x.model),['conflict','invalid','no-rate']);
+  assert.deepEqual(first.sync.missing.map(x=>x.model),['conflict']);
+  assert.equal(first.sync.excluded,2);
+  for(const name of ['conflict','invalid','no-rate'])assert.equal(row(first,name),undefined);
+  assert.ok(first.pricing.every(r=>r.sync_source!=='xingdu'));
+  plaza.data.groups[0].models.push(quote('plaza-only',3));
+  assert.equal((await sync()).excluded,3);
+  assert.equal(row(await list(),'plaza-only'),undefined);
   assert.equal(row(first).input_price,2);
   assert.equal(row(first).cache_read_price,0.1);
   assert.equal(row(first).long_threshold,272000);
@@ -587,7 +598,8 @@ test('official pricing sync imports vendor costs once, protects manual edits and
   assert.equal((await active()).cache_read_price,0.1);
   model.cache_read_input_token_cost=1e-7;
   fail='/lite';
-  assert.deepEqual((await sync()).errors,['LiteLLM']);
+  await sync(502);
+  assert.deepEqual((await list()).sync.errors,['LiteLLM']);
   assert.equal((await active()).input_price,5);
   fail='/lite/plaza';
   await sync(502);
@@ -597,12 +609,19 @@ test('official pricing sync imports vendor costs once, protects manual edits and
   assert.equal((await sync()).changed,1);
   assert.equal(row(await list(),'duplicate').input_price,3);
   await stop();
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(require('node:path').join(dir,'fixture.db'));
+  try {
+    db.prepare("INSERT INTO catalog_changes(kind,target,actor_id,after_json,created_at) VALUES('official_price','plaza-only',1,?,1)")
+      .run(JSON.stringify({model_pattern:'plaza-only',sync_source:'xingdu',input_price:3}));
+  } finally { db.close(); }
   const next=await start(env);
   const again=(await next.api('/api/login',login)).token;
   const restarted=await next.api(path,null,again);
   assert.equal(restarted.sync.interval_hours,0);
   assert.equal(restarted.sync.automatic,false);
   assert.equal(row(restarted,'tiered-test'),undefined);
+  assert.equal(row(restarted,'plaza-only'),undefined);
   assert.equal(row(restarted).input_price,5);
 });
 
@@ -1028,6 +1047,94 @@ test('permanent plugin deletion survives restart and blocks stale actions',async
   assert(!items.providers.some(p=>p.id===provider));
   await next.api(deployed,{id,action:'enable'},token,404);
   await next.api(path,{action:'install'},token,404);
+});
+
+test('official pricing charges actual image tokens and preserves modality rates on sync', async t => {
+  const {start,listen}=fixture(t);
+  const model='image-alias', id='gpt-image-2.6-flare';
+  const names=["gpt-image-2","gpt-image-2.5-flare","gpt-image-2.5-sunburst","gpt-image-2.6-flare","gpt-image-2.6-sunburst"];
+  const excluded=['quick-fast','quick-smart','quick-balanced','gpt-image-1k-th','gpt-image-2.5','gpt-image-2.6'];
+  const tariff={litellm_provider:'openai',mode:'image_generation',source:'https://developers.openai.com/api/docs/pricing',input_cost_per_token:5e-6,
+    cache_read_input_token_cost:1.25e-6,input_cost_per_image_token:8e-6,
+    cache_read_input_image_token_cost:2e-6,output_cost_per_image_token:30e-6,output_cost_per_image_token_batches:15e-6};
+  const lite={[id]:tariff,'gpt-image-2.5':tariff};
+  const models=[...excluded,...names].map(name=>({name,official_pricing:{pricing_currency:'USD',input_price:1,output_price:2}}));
+  let usage={input_tokens:100,output_tokens:500,input_tokens_details:{text_tokens:30,image_tokens:70,
+    cached_tokens:20,cached_tokens_details:{text_tokens:10,image_tokens:10}}};
+  const port=await listen(http.createServer((req,res)=>{
+    req.resume();
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify(req.url==='/lite'?lite:req.url==='/plaza'?{data:{groups:[{models}]}}:
+      {data:[{b64_json:'iVBORw0KGgo='},{b64_json:'iVBORw0KGgo='}],usage}));
+  }));
+  const login={email:'image-rates@example.org',password:'image-pricing-test'};
+  const base='http://127.0.0.1:'+port;
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password,
+    BITAPI_OFFICIAL_LITELLM_URL:base+'/lite',BITAPI_OFFICIAL_XINGDU_URL:base+'/plaza'});
+  const {token}=await api('/api/login',login);
+  const path='/api/admin/pricing',official=path+'/official';
+  const list=()=>api(official,null,token);
+  const sync=()=>api(official+'/sync',{},token);
+  for(let i=0;i<60 && !(await list()).sync.last_at;i++) await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal((await list()).sync.changed,0);
+  const report=await sync();
+  assert.deepEqual([report.excluded,report.plaza_total,report.missing,report.changed],[6,11,[],0]);
+  const {pricing,version}=await list();
+  const find=n=>pricing.find(r=>r.model_pattern===n);
+  for(const n of names){
+    const r=find(n);
+    assert.equal(r.source_url,'https://developers.openai.com/api/docs/models/'+n);
+    assert.deepEqual([r.input_price,r.cache_read_price,r.output_price],[5,1.25,30]);
+    assert.deepEqual(r.price_rules.image_tokens,{input_price:8,cache_read_price:2});
+  }
+  assert.ok(excluded.every(n=>!find(n)));
+  assert.deepEqual((await api(path,null,token)).pricing,[]);
+  const rule=find(id);
+  const sample={in_tok:20,cache_read:10,image_input:60,image_cache_read:10,out_tok:500,units:2};
+  const original=(20*5+10*1.25+60*8+10*2+500*30)/1e6;
+  const preview=await api(official+'/preview',{version,rule,...sample},token);
+  assert.equal(preview.image_sample,original);
+  await api(official+'/preview',{version,rule:{...rule,price_rules:{image_tokens:{input_price:4}}}},token,400);
+  const group=await api('/api/admin/groups',{name:'images',billing_policy:'balance',rate_multiplier:0.5},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
+  await api('/api/admin/channels',{name:'image-price',type:'openai',api_key:'local-test',base_url:base+'/v1',
+    models:[model],model_map:{[model]:id},account:{group_ids:[group.id]}},token);
+  await api(path,{model_pattern:model,price_rules:{official_model:id,official_revision:rule.revision}},token);
+  const {key}=await api('/api/keys',{name:'image-test',quota:1,allowed_models:[model]},token);
+  const call=(rid,status=200)=>api('/v1/images/generations',{model,prompt:'fixture',n:2},key,status,'POST',{'X-Request-ID':rid});
+  const log=async rid=>(await api('/api/usage?request_id='+rid,null,token)).recent[0];
+  await call('original');
+  const first=await log('original');
+  assert.equal(first.actual_cost,original*0.5);
+  assert.equal(first.token_source,'upstream');
+  const snap=first.pricing_snapshot;
+  assert.deepEqual([first.input_tokens,first.output_tokens,snap.total_ctx,snap.image_input_tokens,
+    snap.text_input_tokens,snap.cache_read_tokens,snap.image_cache_read_tokens,snap.text_cache_read_tokens],[80,500,100,60,20,20,10,10]);
+  tariff.input_cost_per_image_token=10e-6;
+  assert.equal((await sync()).updated,1);
+  delete tariff.cache_read_input_image_token_cost;
+  lite['gpt-image-2']={...tariff,input_cost_per_image_token:8e-6,cache_read_input_image_token_cost:2e-6};
+  assert.equal((await sync()).updated,0);
+  await call('updated');
+  const latest=await log('updated');
+  assert.equal(latest.pricing_snapshot.image_input_price,10);
+  assert.equal(latest.actual_cost,(20*5+10*1.25+60*10+10*2+500*30)/2e6);
+  assert.equal((await log('original')).pricing_snapshot.image_input_price,8);
+  const bill=(await api('/api/wallet?query=original',null,token)).items[0];
+  assert.deepEqual([bill.image_input_price,bill.image_cache_read_price,bill.cache_read_price],[8,2,1.25]);
+  delete usage.input_tokens_details.cached_tokens_details;
+  await call('ambiguous',502);
+  usage=undefined;
+  await call('absent',502);
+  assert.equal((await log('absent')).actual_cost,0);
+  assert.ok(Math.abs((await api('/api/billing',null,token)).balance-(2-first.actual_cost-latest.actual_cost))<1e-9);
+  const edit={kind:'image',model,prompt:'edit',images:[{filename:'ref.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWXkAAAAASUVORK5CYII='}]};
+  usage={input_tokens:50,output_tokens:50,input_tokens_details:{text_tokens:10,image_tokens:40}};
+  const result=await api('/api/playground/media',edit,token);
+  assert.equal((await log(result.request_id)).actual_cost,(10*5+40*10+50*30)/2e6);
+  delete usage.input_tokens_details;
+  await api('/api/playground/media',edit,token,502);
 });
 
 test('image edits preserve files, charge once and never fall back to generation on bad input', async t => {

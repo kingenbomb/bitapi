@@ -250,6 +250,7 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
         } else {
             json!({"source":p["source"],"pattern":p["model_pattern"],"billing_mode":p["billing_mode"],
                 "official_model":p["price_rules"]["official_model"],
+                "price_rules":{"image_tokens":p["price_rules"]["image_tokens"]},
                "input_price":p["input_price"],"output_price":p["output_price"],"per_request_price":p["per_request_price"]})
         }
     };
@@ -396,6 +397,9 @@ pub struct Usage {
     pub input: i64,
     pub output: i64,
     pub read: i64,
+    // Subsets of input and read, respectively. Never add these to the context again.
+    pub image_input: i64,
+    pub image_read: i64,
     pub write: i64,
     pub units: i64,
     pub reported_read: Option<i64>,
@@ -403,6 +407,59 @@ pub struct Usage {
     pub ttls: Option<(i64, i64)>,
 }
 impl Usage {
+    pub(crate) fn image(v: &Value, units: i64, edit: bool) -> Option<Self> {
+        let input = v["input_tokens"].as_i64().filter(|n| *n >= 0)?;
+        let output = v["output_tokens"].as_i64().filter(|n| *n > 0)?;
+        let details = &v["input_tokens_details"];
+        let split = |d: &Value, total: i64, default: Option<i64>| {
+            let image = match (d.get("image_tokens"), d.get("text_tokens")) {
+                (Some(i), _) => i.as_i64()?,
+                (_, Some(t)) => total.checked_sub(t.as_i64()?)?,
+                _ => default?,
+            };
+            ((0..=total).contains(&image)
+                && d.get("text_tokens")
+                    .is_none_or(|t| t.as_i64() == Some(total - image)))
+            .then_some(image)
+        };
+        let images = split(details, input, (!edit || input == 0).then_some(0))?;
+        let cached = &details["cached_tokens_details"];
+        let reported_read = match details
+            .get("cached_tokens")
+            .or_else(|| v.get("cache_read_input_tokens"))
+        {
+            Some(n) => Some(n.as_i64()?),
+            None if cached.is_object() => Some(
+                cached["image_tokens"]
+                    .as_i64()?
+                    .checked_add(cached["text_tokens"].as_i64()?)?,
+            ),
+            None => None,
+        };
+        let read = reported_read.unwrap_or(0);
+        if !(0..=input).contains(&read) {
+            return None;
+        }
+        // A single cached total determines the split only for a single modality
+        // or a fully cached input. Never guess how a mixed partial hit was priced.
+        let low = (read - (input - images)).max(0);
+        let high = read.min(images);
+        let image_read = split(cached, read, (low == high).then_some(low))?;
+        if !(low..=high).contains(&image_read) {
+            return None;
+        }
+        Some(Self {
+            input: input - read,
+            output,
+            read,
+            image_input: images - image_read,
+            image_read,
+            reported_read,
+            units,
+            ..Self::default()
+        })
+    }
+
     pub fn upstream(v: &Value, units: i64) -> Self {
         let input = int(v.get("prompt_tokens").unwrap_or(&v["input_tokens"])).max(0);
         let output = int(v.get("completion_tokens").unwrap_or(&v["output_tokens"])).max(0);
@@ -453,6 +510,7 @@ impl Usage {
             reported_read,
             reported_write,
             ttls,
+            ..Self::default()
         }
     }
 }
@@ -585,7 +643,24 @@ pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
                 tier = "long"
             }
             let mut sum = 0.;
-            for (key, n) in PRICES[..4].iter().zip([u.input, u.output, u.read, u.write]) {
+            let (mut text_input, mut text_read) = (u.input, u.read);
+            let image = &p["price_rules"]["image_tokens"];
+            if image.is_object() {
+                text_input -= u.image_input;
+                text_read -= u.image_read;
+                sum += num(&image["input_price"]) * u.image_input as f64
+                    + num(&image["cache_read_price"]) * u.image_read as f64;
+                snap["image_input_price"] = image["input_price"].clone();
+                snap["image_cache_read_price"] = image["cache_read_price"].clone();
+                snap["image_input_tokens"] = json!(u.image_input);
+                snap["image_cache_read_tokens"] = json!(u.image_read);
+                snap["text_input_tokens"] = json!(text_input);
+                snap["text_cache_read_tokens"] = json!(text_read);
+            }
+            for (key, n) in PRICES[..4]
+                .iter()
+                .zip([text_input, u.output, text_read, u.write])
+            {
                 let special = if is_long {
                     p[format!("long_{key}")].as_f64()
                 } else {
@@ -654,6 +729,21 @@ fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
     let rules = &r["price_rules"];
     if !rules.is_object() {
         return Err(Error::bad("价格规则应为对象"));
+    }
+    if let Some(image) = rules.get("image_tokens")
+        && (r["billing_mode"] != "token"
+            || int(&r["long_threshold"]) != 0
+            || rules["tiers"].as_array().is_some_and(|t| !t.is_empty())
+            || ["input_price", "output_price", "cache_read_price"]
+                .iter()
+                .any(|k| b[*k].is_null())
+            || ["input_price", "cache_read_price"]
+                .iter()
+                .any(|k| image[*k].as_f64().is_none_or(|n| n < 0.)))
+    {
+        return Err(Error::bad(
+            "图片 Token 需完整配置文字和图片单价，不支持上下文分档",
+        ));
     }
     for k in ["image", "effort"] {
         if let Some(v) = rules.get(k)
@@ -985,21 +1075,32 @@ fn price_impacts(
 }
 
 pub fn sample(b: &Value) -> Result<Usage> {
-    let u = Usage {
+    let mut u = Usage {
         input: b["in_tok"].as_i64().unwrap_or(1000),
         output: b["out_tok"].as_i64().unwrap_or(500),
         read: int(&b["cache_read"]),
         write: int(&b["cache_write"]),
+        image_input: int(&b["image_input"]),
+        image_read: int(&b["image_cache_read"]),
         units: b["units"].as_i64().unwrap_or(1),
         ..Usage::default()
     };
-    if [u.input, u.output, u.read, u.write]
-        .iter()
-        .any(|x| !(0..=1_000_000_000).contains(x))
+    if [
+        u.input,
+        u.output,
+        u.read,
+        u.write,
+        u.image_input,
+        u.image_read,
+    ]
+    .iter()
+    .any(|x| !(0..=1_000_000_000).contains(x))
         || !(1..=1_000_000).contains(&u.units)
     {
         return Err(Error::bad("样例用量超出范围"));
     }
+    u.input += u.image_input;
+    u.read += u.image_read;
     Ok(u)
 }
 

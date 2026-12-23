@@ -1444,6 +1444,15 @@ async fn forward(
         }
         return ctx.fail(error).await;
     }
+    if ctx.ticket.price["price_rules"]["image_tokens"].is_object()
+        && ctx.ticket.image_usage(&ctx.out.usage).is_none()
+    {
+        return ctx
+            .fail(Error::upstream(
+                "上游未返回完整的图片 Token 用量，无法准确计费",
+            ))
+            .await;
+    }
     if v.get("model").is_some() {
         v["model"] = json!(ctx.ticket.model);
     }

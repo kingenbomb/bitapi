@@ -559,10 +559,28 @@ pub(crate) fn ensure_models(
     }
     Ok(())
 }
+pub(crate) fn openai_image(model: &str) -> bool {
+    matches!(
+        model,
+        "gpt-image-2"
+            | "gpt-image-2.5-flare"
+            | "gpt-image-2.5-sunburst"
+            | "gpt-image-2.6-flare"
+            | "gpt-image-2.6-sunburst"
+    )
+}
+pub(crate) fn default_model_kind<'a>(ch: &'a Value, model: &str) -> &'a str {
+    if ch["type"] == "openai" && openai_image(ch["model_map"][model].as_str().unwrap_or(model)) {
+        "image"
+    } else {
+        text(&ch["kind"])
+    }
+}
 pub fn model_kind<'a>(ch: &'a Value, model: &str) -> &'a str {
-    crate::edition::current()
-        .channels
-        .map_or_else(|| text(&ch["kind"]), |e| e.model_kind(ch, model))
+    crate::edition::current().channels.map_or_else(
+        || default_model_kind(ch, model),
+        |e| e.model_kind(ch, model),
+    )
 }
 pub fn chat_model(ch: &Value, model: &str) -> bool {
     model_kind(ch, model) == "chat"

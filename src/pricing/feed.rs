@@ -34,6 +34,13 @@ pub(super) fn status(n: usize) -> Value {
 }
 
 fn price(name: &str, row: &Value) -> Option<Value> {
+    let id = name.strip_prefix("openai/").unwrap_or(name);
+    if crate::channels::openai_image(id) {
+        let mut rule = official::sources::image_row(id, row)?;
+        rule["model_pattern"] = json!(name);
+        rule["source"] = json!("litellm");
+        return Some(rule);
+    }
     if name == "sample_spec"
         || !row.is_object()
         || (row["input_cost_per_token"].is_null() && row["output_cost_per_token"].is_null())

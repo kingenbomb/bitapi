@@ -1268,7 +1268,9 @@
               :type="detail.tier === 'long' ? 'warning' : 'default'">
               {{ detail.tier === 'long' ? '长上下文档' : '标准档' }}</n-tag>
           </n-descriptions-item>
-          <template v-if="detail.px">
+          <n-descriptions-item v-for="part in detail.imageParts" :key="part.name" :label="part.name">
+            <span :style="MONO">{{nf(part.count)}} Token · {{pxCell(part.price)}} /M</span></n-descriptions-item>
+          <template v-if="detail.px && !detail.imageParts">
             <n-descriptions-item label="输入单价">
               <span :style="MONO">{{ pxCell(detail.px.i) }} /M</span>
             </n-descriptions-item>
@@ -1552,14 +1554,15 @@
           <p v-else-if="r.subscription_source==='subscription'">余额实扣 {{usd(r.paid)}} · 结算后欠费 {{usd(r.debt)}}</p>
           <p v-else>预占 {{usd(r.reserved)}} · 释放 {{usd(r.released)}}</p>
           <b v-if="r.state!=='legacy'">{{MODE[r.mode]}} · 预估 {{usd(r.estimate)}} · 倍率 {{r.multiplier}}</b>
-          <p v-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，声明输出上限 {{r.output_limit??'未声明，仅估输入'}}。
+          <p v-if="r.image_input_price!=null">每百万 Token 文字输入 {{usd(r.input_price)}} · 图片输入 {{usd(r.image_input_price)}} · 图片输出 {{usd(r.output_price)}} · 文字缓存读 {{usd(r.cache_read_price)}} · 图片缓存读 {{usd(r.image_cache_read_price)}}</p>
+          <p v-else-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，声明输出上限 {{r.output_limit??'未声明，仅估输入'}}。
             基础输入 / 输出单价 {{usd(r.input_price)}} / {{usd(r.output_price)}} 每百万 Token。</p>
           <p v-else-if="r.mode==='per_request' && r.state!=='legacy'">预占 {{r.units}} 份 × {{usd(r.unit_price)}}<span v-if="r.actual_units!=null"> · 实际 {{r.actual_units}} 份</span></p>
           <p>原价 {{usd(r.original)}} · 折算 {{usd(r.rated)}} · 赠款抵扣 {{usd(r.gift_used)}}
             <span v-for="a in r.batches" :key="a.id"> · 批次 #{{a.id}} {{usd(a.spent)}}</span></p>
           <p v-if="r.state==='pending'">已保存计量 · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} · 待扣 {{usd(r.policy==='balance'?r.rated:0)}}</p>
           <p v-if="r.usage_id">用量 #{{r.usage_id}} · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} ·
-            {{({upstream:'上游计量',estimate:'本站估算',per_request:'按次'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
+            {{({upstream:'上游计量',estimate:'本站估算',per_request:'按次',none:'未计量'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
           <p v-if="r.released_at">{{absTime(r.released_at)}} · {{({no_usage:'无用量释放',restart:'服务重启释放',settlement:'结算差额',no_charge:'无扣款'})[r.release_reason]}}
             {{r.settled_at && ['restart','no_usage'].includes(r.release_reason)?' · 迟到用量已结算':''}}</p>
           <p v-if="r.recovered_by===0">系统已自动恢复结算</p>
@@ -2661,6 +2664,7 @@
         ? h("span", MONO_ATTR, "$" + fmt(r.per_request_price, 4) + " /次")
         : stack(h("span", { style: Object.assign({ color: C.in, fontWeight: 600 },
             MONO) }, pxCell(r.input_price)),
+          r.price_rules?.image_tokens ? "图片 "+pxCell(r.price_rules.image_tokens.input_price) :
           r.long_threshold && r.long_input_price != null
             ? pxCell(r.long_input_price) : null, "flex-end")) },
     { title: "输出", key: "output_price", width: 118, align: "right",
@@ -2673,6 +2677,7 @@
       render: (r) => (r.billing_mode === "per_request" ? dash(null)
         : stack(h("span", { style: Object.assign({ color: C.cr }, MONO) },
             pxCell(r.cache_read_price)),
+          r.price_rules?.image_tokens ? "图片 "+pxCell(r.price_rules.image_tokens.cache_read_price) :
           r.long_threshold && r.long_cache_read_price != null
             ? pxCell(r.long_cache_read_price) : null, "flex-end")) },
     { title: "缓存写", key: "cache_write_price", width: 118, align: "right",
@@ -2787,7 +2792,7 @@
       const hasLong = computed(() => prices.value.some((r) => r.long_threshold));
       return Object.assign({ keyword,b, p, policy, quota, prices, models, hasLong,
         plans, cur, bal, onPlan, left, isCur, btnText, specOf, buy, buying,
-        cols: priceCols(), nf, fmt, usd, MONO, POLICY, go, absTime,
+        cols: priceCols(), pxCell, nf, fmt, usd, MONO, POLICY, go, absTime,
         planDur, planKind,
         unitText: computed(() => (b.value.limit_unit === "tokens"
           ? "Token" : "请求次数")) }, s);
@@ -2971,7 +2976,8 @@
         :single-line="false" :scroll-x="930" :max-height="440" virtual-scroll
         :row-key="(r) => r.model_pattern"/>
       <details v-for="r in prices.filter(p=>Object.keys(p.price_rules||{}).length)" :key="r.model_pattern" class="maas-inline-rule">
-        <summary>{{r.model_pattern}} · 分档与倍率</summary>
+        <summary>{{r.model_pattern}} · {{r.price_rules.image_tokens?'图文单价':'分档与倍率'}}</summary>
+        <p v-if="r.price_rules.image_tokens">每百万 Token 文字输入 {{pxCell(r.input_price)}} · 图片输入 {{pxCell(r.price_rules.image_tokens.input_price)}} · 图片输出 {{pxCell(r.output_price)}} · 文字缓存读 {{pxCell(r.cache_read_price)}} · 图片缓存读 {{pxCell(r.price_rules.image_tokens.cache_read_price)}}</p>
         <p v-for="(val,key) in r.price_rules.image">{{key}} · 每张 \${{val}}</p>
         <p v-for="t in r.price_rules.tiers">{{t.minimum}} – {{t.maximum??'不限'}} Token · 输入 \${{t.input_price}} / 输出 \${{t.output_price}}</p>
         <p v-for="(val,key) in r.price_rules.effort">{{key}} × {{val}}</p>
@@ -3018,6 +3024,8 @@
   function priceBrief(r) {
     if (r.billing_mode === "mixed" || (r.variants?.length && r.billing_mode === "token"))
       return "按规格查看价格";
+    if (r.price_rules?.image_tokens)
+      return "文字入 $" + fmt(r.input_price) + " · 图片入 $" + fmt(r.price_rules.image_tokens.input_price) + " · 图片出 $" + fmt(r.output_price) + " / 1M";
     if (r.billing_mode === "token")
       return "$" + fmt(r.input_price) + " 入 · $" + fmt(r.output_price) + " 出 / 1M Token";
     if (r.billing_mode === "free") return r.price_source === "fallback" ? "未配单价" : "免费";
@@ -3177,19 +3185,23 @@
         if (i<0) list.push(v); else list.splice(i,1);
       };
       const compare = ref(false), selection = ref([]), estimates = ref([]), pending = ref(false);
-      const usage = reactive({ effort:null,size:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1 });
-      const fields = {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读",cache_write:"缓存写",units:"按次数量"};
+      const usage = reactive({ effort:null,size:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1, image_input:0, image_cache_read:0 });
+      const images=computed(()=>choices.value.some(v=>selection.value.includes(v.value)&&v.item.price_rules?.image_tokens));
+      const fields=computed(()=>images.value?
+        {in_tok:"文字输入",image_input:"图片输入",out_tok:"输出",cache_read:"文字缓存读",image_cache_read:"图片缓存读",cache_write:"缓存写",units:"按次数量"}:
+        {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读",cache_write:"缓存写",units:"按次数量"});
       const choices = computed(() => rows.value.flatMap(r => (r.variants.length ? r.variants : [r]).map(v =>
         ({ value: v.model, label: (v.title ? v.title + " · " : "") + v.model, item:v }))));
       let revision = 0;
       watch([selection, usage], () => { revision++; estimates.value = []; }, { deep:true, flush:"sync" });
       const estimate = async () => {
         if (!selection.value.length) return msg.warning("请选择至少一个模型");
-        if (Object.values(usage).some(x=>x==null)) return msg.warning("请填写完整用量");
+        if (Object.keys(fields.value).some(k=>usage[k]==null)) return msg.warning("请填写完整用量");
         const id = revision;
         pending.value = true;
         try {
-          const result = await api("POST", "/models/estimate", { models: selection.value, ...usage });
+          const result = await api("POST", "/models/estimate", { models: selection.value, ...usage,
+            ...(!images.value?{image_input:0,image_cache_read:0}:{}) });
           if (id === revision) estimates.value = result.results;
         } catch (e) { msg.error(e.message); }
         finally { pending.value = false; }
@@ -3276,7 +3288,7 @@
       const tableWidth=computed(()=>visibleCols.value.reduce((sum,c)=>sum+(c.width||c.minWidth),0));
       return Object.assign({ d, q, view, sort, detail, list, reset, expanded, filters, facets, filterCount, toggle,
         healthText, timing, noticeText, kindNames, canShowHealth, absTime, visibleCols, tableWidth,
-        compare, compareWith, usage, fields, choices, selection, estimate, estimates, amount, pending,
+        compare, compareWith, usage, fields, choices, images, selection, estimate, estimates, amount, pending,
         showPrices,unitPrice,priceRows, callable, rowProps, tryModel, guideLink, channelFor, modelPath,
         mediaLink:(r,name) => "#/media"+qs({kind:r.media[name],model:name}),
         MODE, MODE_TAG, SRC_TEXT, SORT_OPTS, MONO, fmt, copy, priceBrief, go,
@@ -3396,7 +3408,8 @@
       <label>思考等级<n-select v-model:value="usage.effort" clearable placeholder="未指定" :options="['none','minimal','low','medium','high','xhigh','max'].map(value=>({label:value,value}))"/></label>
       <label>图片分辨率<n-select v-model:value="usage.size" clearable placeholder="默认单价" :options="['1K','2K','4K'].map(value=>({label:value,value}))"/></label>
     </div>
-    <div class="catalog-meta">普通输入不含缓存。按输入与缓存合计选择档位，按当前北京时间匹配时段。</div>
+    <div v-if="images" class="catalog-meta">输入不含缓存。图片按实际 Token 总量计价，张数只影响按次收费项。</div>
+    <div v-else class="catalog-meta">普通输入不含缓存。按输入与缓存合计选择档位，按当前北京时间匹配时段。</div>
     <n-button type="primary" :loading="pending" :disabled="!selection.length" @click="estimate">计算费用</n-button>
     <div class="catalog-estimate" v-for="e in estimates" :key="e.model">
       <div><strong>{{ e.model }}</strong><div class="catalog-meta">{{ MODE[e.mode] }} {{ e.mode==='token' ? (e.tier==='long'?'· 长档':e.tier==='context'?'· 区间价':'· 普通档') : '' }}</div></div>
@@ -3455,6 +3468,7 @@
       某项没配长档价,该项单独回落普通价。
     </n-text>
     <div class="maas-note" v-if="detail.price_rules">
+      <p v-if="detail.price_rules.image_tokens">文字缓存读 {{unitPrice(detail.cache_read_price)}} · 图片缓存读 {{unitPrice(detail.price_rules.image_tokens.cache_read_price)}} / 百万 Token</p>
       <p v-for="(v,k) in detail.price_rules.image">{{k}} · {{unitPrice(v)}} / 张</p>
       <p v-for="t in detail.price_rules.tiers">{{t.minimum}} – {{t.maximum??'不限'}} Token · 输入 {{unitPrice(t.input_price)}} / 输出 {{unitPrice(t.output_price)}} / 缓存读 {{unitPrice(t.cache_read_price??detail.cache_read_price)}} / 缓存写 {{unitPrice(t.cache_write_price??detail.cache_write_price)}}（每百万）</p>
       <p v-for="(v,k) in detail.price_rules.effort">思考等级 {{k}} × {{v}}</p>
@@ -3999,6 +4013,7 @@
           const amount=(kind.value==="image"?r.price_rules?.image?.[tier]:null)??r.per_request_price;
           return "$"+amount+" / 份 × "+n.value+" 份"+(r.price_rules?.windows?.length?" · 另计时段倍率":"");
         }
+        if(r.price_rules?.image_tokens)return priceBrief(r);
         return "每百万 Token 输入 $"+r.input_price+" · 输出 $"+r.output_price;
       });
       const asset=(row,k,output)=>{
@@ -4247,7 +4262,8 @@
         <p>交付方式 · {{spec.service.delivery}}</p><p>不包含 · {{spec.service.exclusions}}</p>
         <p v-if="spec.service.effective_at">生效时间 · {{absTime(spec.service.effective_at)}}</p>
         <p v-for="(r,m) in spec.rates" :key="m">{{m}} ·
-          <template v-if="r.billing_mode==='token'">每百万 Token 输入 {{money(r.input_price)}} / 输出 {{money(r.output_price)}}
+          <template v-if="r.price_rules?.image_tokens">每百万 Token 文字输入 {{money(r.input_price)}} · 图片输入 {{money(r.price_rules.image_tokens.input_price)}} · 图片输出 {{money(r.output_price)}} · 文字缓存读 {{money(r.cache_read_price)}} · 图片缓存读 {{money(r.price_rules.image_tokens.cache_read_price)}}</template>
+          <template v-else-if="r.billing_mode==='token'">每百万 Token 输入 {{money(r.input_price)}} / 输出 {{money(r.output_price)}}
             <span v-if="r.cache_read_price!=null"> · 缓存读取 {{money(r.cache_read_price)}}</span>
             <span v-if="r.cache_write_price!=null"> · 缓存写入 {{money(r.cache_write_price)}}</span>
             <span v-if="r.long_threshold"> · 长上下文阈值 {{r.long_threshold}}，输入 {{money(r.long_input_price??r.input_price)}} / 输出 {{money(r.long_output_price??r.output_price)}} · 缓存读写 {{money(r.long_cache_read_price??r.cache_read_price)}} / {{money(r.long_cache_write_price??r.cache_write_price)}}</span>

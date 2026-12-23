@@ -512,6 +512,9 @@ impl Ticket {
             }
             price = pricing::freeze(p, final_body, at, &cx.path);
         }
+        if price["price_rules"]["image_tokens"].is_object() && !cx.path.contains("/images/") {
+            return Err(Error::bad("图片 Token 定价仅适用于图片生成和编辑接口"));
+        }
         let (_, estimate, _) = pricing::cost(&price, usage, rate)?;
         let quota = num(&key["quota"]);
         if quota > 0. {
@@ -642,6 +645,14 @@ pub struct Outcome {
     pub output: String,
 }
 impl Ticket {
+    pub(crate) fn image_usage(&self, usage: &Value) -> Option<Usage> {
+        Usage::image(
+            usage,
+            self.units,
+            text(&self.price["_dimensions"]["endpoint"]).ends_with("/images/edits"),
+        )
+    }
+
     pub async fn settle(&self, db: &Db, out: Outcome) -> Result<f64> {
         if self.uid == 0 {
             return Ok(0.);
@@ -676,7 +687,16 @@ impl Ticket {
             units: self.units,
             ..Default::default()
         };
-        let source = if reported {
+        let source = if self.price["price_rules"]["image_tokens"].is_object() {
+            if let Some(measured) = self.image_usage(usage) {
+                meter = measured;
+                "upstream"
+            } else {
+                // Invalid image responses follow the gateway's failure path.
+                // Do not estimate tokens from the prompt or encoded image.
+                "none"
+            }
+        } else if reported {
             meter = Usage::upstream(usage, self.units);
             if meter.input == 0 && meter.output == 0 && meter.read == 0 && meter.write == 0 {
                 meter.output = int(&usage["total_tokens"]).max(0);

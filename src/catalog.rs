@@ -289,6 +289,7 @@ pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {
                 "per_request_price",
                 "input_price",
                 "output_price",
+                "cache_read_price",
                 "price_rules",
             ] {
                 item[k] = m["price"][k].clone();
