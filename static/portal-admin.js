@@ -1826,7 +1826,7 @@
       const rows = ref([]);
       const cat = ref({});
       const groups = ref([]);
-      const blank=()=>props.official ? {...NEW_PRICE(),provider:"",source_url:""} : NEW_PRICE();
+      const blank=()=>props.official ? {...NEW_PRICE(),provider:"",source_url:"",follow_sync:false} : NEW_PRICE();
       const p = reactive(blank());
       const officialName=ref("");
       const path=props.official?"/admin/pricing/official":"/admin/pricing";
@@ -1887,7 +1887,10 @@
       };
       const samples = { in_tok: "普通输入", out_tok: "输出", cache_read: "缓存读", cache_write: "缓存写", units: "按次数量" };
       let first = true;
-      const busy = reactive({ save: false, seed: false, imp: false });
+      const busy = reactive({ save: false, seed: false, imp: false, sync:false, schedule:false });
+      const syncState=ref({}), syncDetails=ref(false);
+      const intervals=[{value:0,label:"关闭自动更新"},...[1,6,12,24].map(value=>({value,label:"每 "+value+" 小时"}))];
+      const syncLabel=r=>r.manual?"手动维护":({litellm:"LiteLLM",xingdu:"星渡参考",pending:"等待同步"}[r.sync_source]||"厂商核价");
       const initialQuery = props.target?.model || params.get("model") || "";
       const existing=ref(null);
       const links=ref({});
@@ -1901,6 +1904,7 @@
         rows.value = r[0].pricing || [];
         links.value = r[0].links || {};
         cat.value = r[0].catalog || {};
+        if (props.official) syncState.value = r[0].sync;
         version.value = r[0].version;
         groups.value = r[1].groups || [];
         if (first && initialQuery && !props.official) {
@@ -1918,6 +1922,32 @@
         first = false;
       }));
 
+      const syncNow=async()=>{
+        if(busy.sync||busy.schedule)return;
+        busy.sync=true;
+        try {
+          const result=await api("POST",path+"/sync",{});
+          const summary="新增 "+result.added+" 条，更新 "+result.changed+" 条，联动 "+result.updated+" 条定价";
+          if(result.errors.length)msg.warning(result.errors.join("、")+" 更新失败，其余来源已同步。"+summary);
+          else msg.success("同步完成，"+summary);
+        }catch(e){msg.error(e.message);}
+        finally{await s.reload();busy.sync=false;}
+      };
+      const setSchedule=async interval_hours=>{
+        if(busy.sync||busy.schedule)return;
+        busy.schedule=true;
+        try{
+          syncState.value=await api("PUT",path+"/schedule",{interval_hours});
+          msg.success(interval_hours?"已设为每 "+interval_hours+" 小时同步":"已关闭自动更新");
+        }catch(e){msg.error(e.message);}
+        finally{busy.schedule=false;}
+      };
+      const fillMissing=model=>{
+        syncDetails.value=false;
+        openNew();
+        p.model_pattern=model;
+        if(model.startsWith("gpt-image-")){p.billing_mode="per_request";p.provider="OpenAI";}
+      };
       if(props.target){
         watch(showEditor,(val,prev)=>{if(prev&&!val)emit("close");});
         watch(s.error,e=>{if(e){msg.error(e);emit("close");}});
@@ -1930,7 +1960,8 @@
         return g ? g.name : "#" + id;
       };
       const filters = computed(() => [
-        props.official ? { key:"provider",placeholder:"全部厂商",options:selectOpts([...new Set(rows.value.map(r=>r.provider).filter(Boolean))]) } :
+        ...(props.official ? [{key:"sync_source",placeholder:"全部来源",options:selectOpts([...new Set(rows.value.map(syncLabel))]),read:syncLabel}] : []),
+        props.official ? { key:"provider",placeholder:"全部厂商",options:selectOpts([...new Set(rows.value.map(r=>r.provider).filter(Boolean))].sort()) } :
           { key: "group_id", placeholder: "全部分组", options: gopts.value, read: r => r.group_id || 0 },
         { key: "billing_mode", placeholder: "全部模式", options: MODE_OPTS },
       ]);
@@ -1991,7 +2022,7 @@
         if (!p.model_pattern.trim()) return msg.warning("请填写模型名");
         inspect({
           model_pattern: p.model_pattern.trim(),
-          ...(props.official?{provider:p.provider.trim(),source_url:p.source_url.trim()}:{}),
+          ...(props.official?{provider:p.provider.trim(),source_url:p.source_url.trim(),follow_sync:p.follow_sync}:{}),
           use_own_price: !!follows.value,
           group_id: p.group_id ? p.group_id : null,
           billing_mode: p.billing_mode,
@@ -2150,12 +2181,13 @@
             h("strong",r.model_pattern),
             h("div",{class:"al-detail",title:r.notes},[
               r.source_url?h("a",{href:r.source_url,target:"_blank",rel:"noopener noreferrer",class:"console-text-link"},(r.provider||"来源")+" ↗"):r.provider,
-              r.notes && (r.provider||r.source_url)?" · ":"",r.notes
+              (r.provider||r.source_url)?" · ":"",syncLabel(r),r.notes?" · "+r.notes:""
             ])
           ])
         ])};
       const groupRate=computed(()=>groups.value.find(g=>g.id===p.group_id)?.rate_multiplier);
       return Object.assign({ levels, resolutions, selectOpts, addTier, rows, filters, searchText, initialQuery,
+        syncState,syncDetails,intervals,syncNow,setSchedule,absTime,fillMissing,priceText,
         officialName,applyOfficial,manual,groupRate,compareId,compareGroup,compareOptions,
         cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
         gopts, longCount, save, exportJson, seed, pick, sample, samples, preview, history, confirm, quote, POLICY, rateText,
@@ -2173,13 +2205,46 @@
   <n-button secondary @click="history=true">变更记录</n-button>
   <n-button type="primary" @click="openNew">＋ 新增官方定价</n-button>
 </AdminIntro>
+<section class="official-sync" aria-label="价格同步">
+  <div class="official-sync-status" aria-live="polite">
+    <strong>{{busy.sync?'正在同步价格…':!syncState.available?'价格源已关闭':syncState.last_at?'上次同步 '+absTime(syncState.last_at):'尚未同步'}}</strong>
+    <n-button v-if="syncState.last_at" text type="primary" @click="syncDetails=true">同步详情 ↗</n-button>
+    <span v-if="syncState.errors?.length" class="catalog-danger">{{syncState.errors.join('、')}} 更新失败，已保留原价</span>
+    <span v-else-if="syncState.last_at">新增 {{syncState.added}} · 更新 {{syncState.changed}} · 联动 {{syncState.updated}} 条定价</span>
+    <small v-if="syncState.next_at!=null">{{syncState.next_at?'下次更新 '+absTime(syncState.next_at):'等待首次自动更新'}}</small>
+  </div>
+  <div class="official-sync-controls">
+    <label>自动更新</label>
+    <n-select aria-label="自动更新频率" :options="intervals" :value="syncState.interval_hours" :loading="busy.schedule"
+      :disabled="!syncState.available||busy.sync||busy.schedule" @update:value="setSchedule"/>
+    <n-button type="primary" secondary :loading="busy.sync" :disabled="!syncState.available||busy.schedule" @click="syncNow">一键同步</n-button>
+  </div>
+</section>
+<n-drawer v-model:show="syncDetails" width="min(560px,100vw)">
+  <n-drawer-content title="同步详情" closable>
+    <div class="official-report">
+      <b>{{syncState.automatic?'自动更新':'手动同步'}} · {{absTime(syncState.last_at)}}</b>
+      <span v-if="syncState.last_success">上次完整成功 {{absTime(syncState.last_success)}}</span>
+      <p v-if="syncState.errors?.length" class="catalog-danger">{{syncState.errors.join('、')}} 无有效报价，保留已有数据。开启自动更新后将在一小时内重试。</p>
+      <p>LiteLLM 收录的厂商报价 {{syncState.litellm}} 条，星渡官方报价 {{syncState.xingdu}} 条。相同型号优先采用厂商价，忽略渠道折扣与分组倍率。</p>
+      <p>新增 {{syncState.added}} 条，更新 {{syncState.changed}} 条，跳过 {{syncState.protected}} 条受保护或不完整的报价。已更新 {{syncState.updated}} 条绑定定价。</p>
+      <b v-if="syncState.plaza_total">星渡 {{syncState.plaza_total}} 个型号中，{{syncState.missing?.length||0}} 个未录入</b>
+      <div class="official-missing" v-for="r in syncState.missing" :key="r.model">
+        <div><strong>{{r.model}}</strong><small>{{r.reason}}</small>
+          <small v-if="r.image">每百万图片 Token 输入 {{priceText(r.image.input)}} · 输出 {{priceText(r.image.output)}}</small>
+        </div>
+        <n-button v-if="!rows.some(x=>x.model_pattern===r.model)" size="small" secondary @click="fillMissing(r.model)">手动定价</n-button>
+      </div>
+    </div>
+  </n-drawer-content>
+</n-drawer>
 <AdminList class="official-list" title="官方价格表" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
   :initial-query="initialQuery" placeholder="搜索模型、厂商或备注" empty="暂无官方定价">
   <template #summary>
     <span>美元 / 百万 Token 或美元 / 次</span>
     <span>已绑定 <b>{{ nf(rows.reduce((n,r)=>n+r.bound_count,0)) }}</b> 条定价</span>
     <span v-if="compareGroup">上行官方基础价，下行按分组倍率折算，仅供参考</span>
-    <span v-else>厂商链接可核价，变更需手动保存</span>
+    <span v-else>同步会更新已绑定的价格，保留手动维护及已删除的条目</span>
   </template>
   <template #tools>
     <n-select style="width:164px" v-model:value="compareId" clearable :options="compareOptions" placeholder="对比分组价"/>
@@ -2224,7 +2289,10 @@
       <label>备注<n-input v-model:value="p.notes" placeholder="可选，显示在模型名下方"/></label>
       <label v-if="official" class="official-source">官方报价链接<n-input v-model:value="p.source_url" placeholder="https://"/></label>
     </div>
-    <small v-if="official">此处维护的是厂商原价。只有主动绑定的规则会跟随调整。</small>
+    <div v-if="official">
+      <n-checkbox v-model:checked="p.follow_sync">允许下次同步覆盖此价格</n-checkbox>
+      <small>{{p.follow_sync?'匹配到同名报价后，绑定模型会自动跟随。':'保存后改为手动维护，仍会更新已绑定的定价。'}}</small>
+    </div>
     <small v-else>分组价优先于全局价，精确型号优先于前缀。同名同分组的规则将被覆盖。</small>
     <p v-if="follows" class="admin-impact">保存独立定价后，所有分组将停止跟随 {{follows}}，改用本型号的定价规则。</p>
     <OfficialPicker v-if="!official && showEditor" :model="p.model_pattern.trim()" :upstream="target?.upstream"
@@ -2337,6 +2405,7 @@
     <h3>{{ preview.rule.model_pattern }} · {{ official?'官方定价':gname(preview.rule.group_id) || '全局' }}</h3>
     <template v-if="official">
       <p>将同步更新 {{ preview.bound.length }} 条绑定定价。历史账单保持原价。</p>
+      <p>{{preview.id?'删除后不会被同步任务恢复。':preview.rule.follow_sync?'允许下次同步覆盖此价格。':'此价格将由你手动维护。'}}</p>
       <div v-for="r in preview.bound" class="catalog-meta">{{r.model}} · {{gname(r.group_id)||'全局'}}</div>
     </template>
     <p v-else-if="!preview.id && preview.rule.price_rules.official_model">保存后持续跟随官方定价 {{preview.rule.price_rules.official_model}}。</p>

@@ -9,7 +9,7 @@ use std::{
     sync::RwLock,
     time::Duration,
 };
-const URL: &str =
+pub(super) const URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const LIMIT: usize = 32 * 1024 * 1024;
 

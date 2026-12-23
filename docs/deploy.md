@@ -93,6 +93,8 @@ sudo journalctl -u bit-api.service -n 50
 
 官方价使用现有 `catalog_changes` 与 `model_pricing.price_rules`，无单独迁移。将含初始价目表的服务和 `portal.html`、`static/portal-shared.js`、`static/portal-admin.js`、`static/portal-pages.js`、`static/portal-console.css` 同步上线。用旧版临时库升级，确认未绑定的型号价格不变，绑定的型号在改价后取新价。旧版无法管理官方价绑定。
 
+[官方定价同步](pricing.md#官方定价)使用现有 `settings` 保存周期和最近结果。单实例启动后每分钟检查是否到期，重启沿用上次时间。默认读取 `raw.githubusercontent.com` 的 LiteLLM 价表和 `xingdu.site/api/v1/model-plaza`。可用 `BITAPI_OFFICIAL_LITELLM_URL` 和 `BITAPI_OFFICIAL_XINGDU_URL` 分别指定相同格式的 HTTPS 源，空值关闭该来源。若 `BITAPI_PRICING_URL` 显式为空，两者默认也关闭。离线使用内置报价和已保存的变更。在临时库运行 `node --test --test-name-pattern="official pricing sync" tests/server_e2e.cjs`，使用回环模拟源检查并发、异常响应、保留手动编辑、更新绑定及重启。
+
 启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。用隔离副本确认旧密钥、新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
 
 ## 喜鹊插件运行环境

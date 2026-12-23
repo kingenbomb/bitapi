@@ -3198,6 +3198,29 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .official-identity strong { display:block; overflow-wrap:anywhere; color:var(--console-ink); }
 .official-identity .al-detail { white-space:normal; overflow-wrap:anywhere; }
 .official-list .al-money { font-variant-numeric:tabular-nums; color:var(--console-ink); }
+@media(min-width:1100px) {
+  .official-list .al-filters .al-search { flex-basis:150px; }
+  .official-list .al-filters>.n-select { flex-basis:114px; }
+}
+.official-sync { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px 24px; padding:16px 20px; margin-bottom:16px; border:1px solid var(--console-line); border-radius:14px; background:var(--console-surface); }
+.official-sync-status { display:grid; grid-template-columns:auto max-content; gap:5px 12px; font-size:14px; color:var(--console-secondary); font-variant-numeric:tabular-nums; }
+.official-sync-status strong,.official-report b,.official-missing strong { color:var(--console-ink); }
+.official-sync-status small { text-align:right; }
+.official-sync-controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+.official-sync-controls .n-select { width:152px; }
+.official-report { display:grid; gap:12px; color:var(--console-secondary); line-height:1.65; }
+.official-report p { margin:0; }
+.official-missing { display:flex; align-items:center; justify-content:space-between; gap:12px; border-top:1px solid var(--console-line); padding-top:12px; }
+.official-missing small { display:block; }
+.official-missing strong { overflow-wrap:anywhere; }
+@media(max-width:700px) {
+  .official-sync { padding:14px; }
+  .official-sync-status { width:100%; grid-template-columns:1fr auto; }
+  .official-sync-status span,.official-sync-status small { grid-column:1/-1; text-align:left; }
+  .official-sync-controls { width:100%; }
+  .official-sync-controls label { width:100%; }
+  .official-sync-controls .n-select { flex:1 1 132px; }
+}
 .ae-block h3 {display:flex;align-items:center;gap:12px;margin:0;font-size:15px;font-weight:650;color:var(--console-ink)}
 .ae-block h3:has(.n-switch) {justify-content:space-between}
 .ae-block small,.ae-muted,.ae-block>p {margin:0;color:var(--console-muted);font-weight:400;font-size:12.5px;line-height:1.6}

@@ -493,6 +493,119 @@ test('official pricing updates bound models only, preserves previous bills and r
   assert.ok((await next.api(path,null,again)).pricing.every(r=>r.input_price===1));
 });
 
+test('official pricing sync imports vendor costs once, protects manual edits and refreshes bindings atomically', async t => {
+  const { start, listen } = fixture(t);
+  const login = {email:'price-sync@example.org',password:'price-sync-fixture'};
+  const price = '/api/admin/pricing', path = price+'/official';
+  const demo = 'demo-source';
+  const quote = (name,n) => ({name, platform:'openai', pricing:{input_price:99},
+    official_pricing:{pricing_currency:'USD',input_price:n/1e6,output_price:8e-6}});
+  const model = {litellm_provider:'openai',mode:'chat',source:'https://example.org/pricing',
+    input_cost_per_token:2e-6, output_cost_per_token:10e-6, cache_read_input_token_cost:1e-7,
+    input_cost_per_token_above_272k_tokens:4e-6,output_cost_per_token_above_272k_tokens:15e-6};
+  const long=quote('tiered-test',1);
+  long.official_pricing.intervals=[{min_tokens:0,max_tokens:200000,input_price:1e-6,output_price:8e-6},
+    {min_tokens:200000,max_tokens:null,input_price:3e-6,output_price:12e-6}];
+  const plaza = {data:{groups:[
+    {rate_multiplier:0.1,models:[quote(demo,77),quote('duplicate',3),quote('conflict',1),long]},
+    {models:[quote('duplicate',3),quote('conflict',2),quote('invalid',-1),{name:'no-rate',pricing:{input_price:27}}]}
+  ]}};
+  let fail='',block,notify;
+  const port = await listen(http.createServer(async(req,res)=>{
+    req.resume();
+    if (block) {notify();await block;}
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify(fail.includes(req.url) ? {} : req.url==='/lite' ?
+      {[demo]:model,['openai/'+demo]:{...model,cache_creation_input_token_cost:0}} : plaza));
+  }));
+  const base='http://127.0.0.1:'+port;
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password,
+    BITAPI_OFFICIAL_LITELLM_URL:base+'/lite',BITAPI_OFFICIAL_XINGDU_URL:base+'/plaza'};
+  const { api, stop }=await start(env);
+  const { token }=await api('/api/login',login);
+  const list=()=>api(path,null,token);
+  const row=(data,n=demo)=>data.pricing.find(x=>x.model_pattern===n);
+  const sync=(status=200)=>api(path+'/sync',{},token,status);
+  const schedule=(interval_hours,status=200)=>api(path+'/schedule',{interval_hours},token,status,'PUT');
+  const change=async(rule,removing=false)=>{
+    const {version}=await list();
+    const {confirmation}=await api(path+'/preview',{rule,removing,version},token);
+    await api(path,{version,rule,confirmation},token,200,removing?'DELETE':'POST');
+  };
+  await api(path+'/sync',{},null,401);
+  await api(path+'/schedule',{interval_hours:0},null,401,'PUT');
+  let first=await list();
+  for(let i=0;!first.sync.last_at && i<60;i++){
+    await new Promise(resolve=>setTimeout(resolve,50));
+    first=await list();
+  }
+  assert.ok(first.pricing.length>300);
+  assert.equal(first.sync.automatic,true);
+  assert.equal(first.sync.next_at-first.sync.last_at,86400);
+  assert.equal(first.sync.added,3);
+  assert.equal(first.sync.plaza_total,6);
+  assert.deepEqual(first.sync.missing.map(x=>x.model),['conflict','invalid','no-rate']);
+  assert.equal(row(first).input_price,2);
+  assert.equal(row(first).cache_read_price,0.1);
+  assert.equal(row(first).long_threshold,272000);
+  assert.equal(row(first).long_output_price,15);
+  assert.equal(row(first,'tiered-test').long_input_price,3);
+  assert.equal(row(first,'duplicate').input_price,3);
+  assert.equal((await sync()).changed,0);
+  assert.equal((await list()).version,first.version);
+  assert.deepEqual((await api(price,null,token)).pricing,[]);
+  await schedule(-1,400);
+  const interval=await schedule(6);
+  assert.equal(interval.next_at-interval.last_at,21600);
+  assert.equal((await schedule(0)).next_at,null);
+  const rule={model_pattern:'demo-alias',price_rules:{official_model:demo,official_revision:row(first).revision}};
+  await api(price,rule,token);
+  const active=async()=> (await api(price,null,token)).pricing[0];
+  await change({...row(first,'duplicate'),input_price:9});
+  await change(row(first,'tiered-test'),true);
+  model.input_cost_per_token=5e-6;
+  let release;
+  block=new Promise(resolve=>{release=resolve;});
+  const started=new Promise(resolve=>{notify=resolve;});
+  const running=sync();
+  try{
+    await started;
+    await sync(409);
+  }finally{release();}
+  const result=await running;
+  assert.equal(result.changed,1);
+  assert.equal(result.updated,1);
+  assert.equal((await active()).input_price,5);
+  assert.equal((await active()).model_pattern,'demo-alias');
+  await api(price,rule,token,409);
+  const updated=await list();
+  assert.equal(row(updated,'duplicate').input_price,9);
+  assert.equal(row(updated,'duplicate').manual,true);
+  assert.equal(row(updated,'tiered-test'),undefined);
+  delete model.cache_read_input_token_cost;
+  assert.equal((await sync()).changed,0);
+  assert.equal((await active()).cache_read_price,0.1);
+  model.cache_read_input_token_cost=1e-7;
+  fail='/lite';
+  assert.deepEqual((await sync()).errors,['LiteLLM']);
+  assert.equal((await active()).input_price,5);
+  fail='/lite/plaza';
+  await sync(502);
+  assert.equal((await list()).version,updated.version);
+  fail='';
+  await change({...row(updated,'duplicate'),follow_sync:true});
+  assert.equal((await sync()).changed,1);
+  assert.equal(row(await list(),'duplicate').input_price,3);
+  await stop();
+  const next=await start(env);
+  const again=(await next.api('/api/login',login)).token;
+  const restarted=await next.api(path,null,again);
+  assert.equal(restarted.sync.interval_hours,0);
+  assert.equal(restarted.sync.automatic,false);
+  assert.equal(row(restarted,'tiered-test'),undefined);
+  assert.equal(row(restarted).input_price,5);
+});
+
 test('linked pricing follows changes by group without renaming the upstream model or repricing history', async t => {
   const {start,listen}=fixture(t),seen=[];
   const port=await listen(http.createServer(async(req,res)=>{

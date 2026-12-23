@@ -34,7 +34,13 @@ bit-api 用**结对单价制**：直接填真实美元单价，不用倍率制�
 
 ### 官方定价
 
-进入管理后台的「官方定价」维护厂商标准价格。用厂商链接核对报价，修改前查看绑定清单和试算影响。表中可按分组倍率折算基础价，实际计费还取决于分组规则、个人倍率、长上下文和时段。此表独立于站点定价、内置兜底与 LiteLLM，不自动抓取厂商变价，也不自动上架模型。
+在管理后台的「官方定价」用「一键同步」立即拉取标准价，或选每 1、6、12、24 小时自动更新，也可关闭。首次启用后立即检查，默认每 24 小时同步。页面会显示最近结果和下次时间。「同步详情」列出来源、更新条数、绑定数和星渡未录入的型号，可按需手动定价。
+
+同步按精确模型 ID 去重。优先选 [LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) 收录的厂商直供美元基础价，补充[星渡模型广场](https://xingdu.site/model-plaza) 的 `official_pricing`，不导入分组价、折扣或渠道。星渡参考价有独立的来源标记，不能覆盖已有的厂商价。保留[智谱](https://docs.z.ai/guides/overview/pricing)和 [MiniMax](https://platform.minimax.io/docs/pricing/overview) 等已核对的美元价。图片 Token 不能直接折算为按次价格，缺价和冲突项不会按免费处理。价格源可能滞后，绑定前可点厂商链接核价。
+
+同步只更新参考价和显式绑定的定价，不自动上架模型。新请求按新价格计费，已有预占、历史账单不变。调价仍受分组规则、个人倍率、长上下文和时段影响。手动编辑默认锁定价格，勾选「允许下次同步覆盖此价格」后才跟随同名来源。手动删除的条目不会自动恢复。来源缺失或请求失败时保留原价，部分来源可用时单独更新，开启自动更新时一小时后重试。
+
+管理员使用 `POST /api/admin/pricing/official/sync` 立即同步，使用 `PUT /api/admin/pricing/official/schedule` 提交 `{"interval_hours":24}` 设置周期，0 关闭。返回的同步状态与列表的 `sync` 相同。时间采用 Unix 秒，`last_at` 为最近尝试，`last_success` 为上次完整成功，`next_at` 为空表示关闭。并行触发返回 409，全部来源失败返回 502。预览和保存官方价时，`rule.follow_sync` 决定是否允许后续同步覆盖。
 
 初始报价见[官方价目表](../data/official_pricing.json)。[OpenAI](https://developers.openai.com/api/docs/pricing/) 采用标准档及 30 分钟缓存写价。[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) 采用 5 分钟缓存写价。[Google](https://ai.google.dev/gemini-api/docs/pricing) 采用标准档，不另收缓存写和存储费。[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/) 采用闲时基价和北京时间工作日高峰倍率，缓存写按未命中输入价计。
 

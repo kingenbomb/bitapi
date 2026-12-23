@@ -286,6 +286,7 @@ pub struct App {
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     active: Arc<Mutex<HashMap<String, i64>>>,
     backup_lock: Arc<Mutex<()>>,
+    official_sync: Arc<tokio::sync::Mutex<()>>,
     alerts: Arc<alerts::Alerts>,
     monitor: Arc<monitor::Monitor>,
     mcp: Arc<Mutex<mcp::Pool>>,
@@ -415,6 +416,7 @@ impl App {
             recovery: Default::default(),
             active: Default::default(),
             backup_lock: Default::default(),
+            official_sync: Default::default(),
             alerts: Arc::new(alerts::Alerts::configured()),
             client: http_client().build()?,
             proxy_clients: Default::default(),
@@ -794,6 +796,9 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         None
     };
     let result = match (cx.method.as_str(), cx.path.as_str()) {
+        ("POST", "/api/admin/pricing/official/sync") => {
+            pricing::official::sync::run(&app, Some(int(&user["id"]))).await
+        }
         ("POST", "/api/admin/plugins/magpie/upload") => {
             market::upload::preview(&app, int(&user["id"]), raw.take().unwrap_or_default()).await
         }

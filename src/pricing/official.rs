@@ -2,6 +2,8 @@
 //! Keep effective rates and the binding in model_pricing so every billing path
 //! reads the same snapshot. A price change updates its bindings in one transaction.
 use super::*;
+mod sources;
+pub(crate) mod sync;
 
 type Catalog = BTreeMap<String, Value>;
 
@@ -9,7 +11,7 @@ fn digest(value: &impl serde::Serialize) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(value).expect("JSON")))
 }
 
-fn catalog(c: &Connection) -> Result<Catalog> {
+fn catalog_state(c: &Connection) -> Result<(Catalog, BTreeSet<String>)> {
     static DEFAULTS: LazyLock<Catalog> = LazyLock::new(|| {
         let rows: Vec<Value> =
             serde_json::from_str(include_str!("../../data/official_pricing.json"))
@@ -19,6 +21,7 @@ fn catalog(c: &Connection) -> Result<Catalog> {
             .collect()
     });
     let mut result = DEFAULTS.clone();
+    let mut protected = BTreeSet::new();
     for row in rows(
         c,
         "SELECT target,after_json FROM catalog_changes WHERE id IN
@@ -28,18 +31,48 @@ fn catalog(c: &Connection) -> Result<Catalog> {
         let name = text(&row["target"]);
         if row["after_json"].is_null() {
             result.remove(name);
+            protected.insert(name.into());
         } else {
-            let value =
+            let value: Value =
                 serde_json::from_str(text(&row["after_json"])).map_err(|_| Error::internal())?;
+            // Includes administrator edits saved before synchronization existed.
+            if value["sync_source"].is_null() {
+                protected.insert(name.into());
+            }
             result.insert(name.into(), value);
         }
     }
-    Ok(result)
+    Ok((result, protected))
+}
+
+fn catalog(c: &Connection) -> Result<Catalog> {
+    Ok(catalog_state(c)?.0)
+}
+
+fn record(
+    c: &Connection,
+    uid: i64,
+    name: &str,
+    before: Option<&Value>,
+    next: Option<&Value>,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at)
+        VALUES('official_price',?,?,?,?,?)",
+        params![
+            name,
+            uid,
+            before.map(Value::to_string),
+            next.map(Value::to_string),
+            now()
+        ],
+    )?;
+    Ok(())
 }
 
 fn materialize(c: &Connection, target: &Value, template: &Value) -> Result<Value> {
     let mut row = template.clone();
-    for k in ["provider", "source_url"] {
+    for k in ["provider", "source_url", "sync_source"] {
         row.as_object_mut().unwrap().remove(k);
     }
     for k in ["model_pattern", "group_id", "notes"] {
@@ -112,6 +145,9 @@ fn template(c: &Connection, b: &Value) -> Result<Value> {
     for field in PRICES {
         row[field] = b[field].clone();
     }
+    if b["follow_sync"] == true {
+        row["sync_source"] = json!("pending");
+    }
     validate_fields(c, &row)
 }
 
@@ -119,7 +155,7 @@ pub(super) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
     let b = &cx.body;
     let preview = match (cx.method.as_str(), path) {
         ("GET", []) => {
-            let prices = catalog(c)?;
+            let (prices, protected) = catalog_state(c)?;
             let book = list(c)?;
             let mut counts = BTreeMap::new();
             for rule in &book.rules {
@@ -132,12 +168,14 @@ pub(super) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                 .into_iter()
                 .map(|(name, mut row)| {
                     row["revision"] = json!(digest(&row));
+                    row["manual"] = json!(protected.contains(&name));
                     row["bound_count"] = json!(counts.get(name.as_str()).copied().unwrap_or(0));
                     row
                 })
                 .collect::<Vec<_>>();
-            return Ok(json!({"pricing":items,"version":version}));
+            return Ok(json!({"pricing":items,"version":version,"sync":sync::status(c)?}));
         }
+        ("PUT", ["schedule"]) => return sync::schedule(c, b),
         ("POST", ["preview"]) => true,
         ("POST" | "DELETE", []) => false,
         _ => return Err(Error::missing()),
@@ -200,17 +238,7 @@ pub(super) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
         if b["confirmation"] != confirmation {
             return Err(Error::conflict("变更内容或路由已变化，请重新预览"));
         }
-        tx.execute(
-            "INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at)
-            VALUES('official_price',?,?,?,?,?)",
-            params![
-                name,
-                uid,
-                before.map(Value::to_string),
-                next.as_ref().map(Value::to_string),
-                now()
-            ],
-        )?;
+        record(tx, uid, name, before, next.as_ref())?;
         let count = bound.len();
         for row in bound {
             save_rule(tx, row, uid)?;
