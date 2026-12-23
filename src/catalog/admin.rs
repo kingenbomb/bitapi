@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 pub(crate) fn history(c: &Connection, cx: &Call) -> Result<Value> {
     let kind = cx.query("kind");
-    if !matches!(kind, "model" | "price") {
+    if !matches!(kind, "model" | "price" | "official_price") {
         return Err(Error::bad("未知的记录类型"));
     }
     let target = cx.query("target");
@@ -706,6 +706,10 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         let action = Mapping::Save(from, name);
         routes(tx, &channels, action, route_edits)?;
         let (excluded, mut summary) = grants(tx, action, old, group_edits)?;
+        if let Some(binding) = b.get("official_binding") {
+            pricing::official::apply_global(tx, uid, name, binding)?;
+            summary.push(format!("绑定官方定价 {}", text(&binding["official_model"])));
+        }
         if rename {
             for (id, p) in rules.as_object().unwrap() {
                 if p["replacement"] == from {

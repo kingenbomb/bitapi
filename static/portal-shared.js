@@ -1405,6 +1405,7 @@
     { key: "users", label: "用户管理", icon: "user", group: "访问与计费", description: "查找用户,管理分组、状态与账户余额" },
     { key: "groups", folder: "rates", label: "用户分组", icon: "users", group: "访问与计费", description: "定义模型范围、访问限制与计费策略" },
     { key: "pricing", parent: "models", label: "模型定价", icon: "dollar", group: "运行管理", description: "维护模型费率与上下文计价档位" },
+    { key: "official-pricing", label: "官方定价", icon: "tag", group: "运行管理", description: "维护厂商标准价格，查看绑定和调价影响" },
     { key: "catalog", folder: "rates", label: "商品与收银", icon: "ticket", group: "访问与计费", description: "发布服务和套餐版本，配置收款和订单规则" },
     { key: "referrals", label: "邀请返利", icon: "gift", group: "访问与计费", description: "设置邀请奖励与充值比例，核对消费分成与入账" },
     { key: "ledger", folder: "orders", label: "余额流水", icon: "wallet", group: "访问与计费", description: "核对入账、扣费和变动后余额" },

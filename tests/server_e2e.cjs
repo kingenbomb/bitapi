@@ -410,6 +410,89 @@ test('pricing batch preview binds the exact rules and routes, deletion keeps per
   assert.deepEqual(changes.filter(r=>!r.after && r.before?.model_pattern==='test-price').map(r=>r.target).sort(),ids.map(String).sort());
 });
 
+test('official pricing updates bound models only, preserves previous bills and rejects stale changes', async t => {
+  const {start,listen}=fixture(t);
+  const port=await listen(http.createServer((req,res)=>{
+    req.resume();
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({model:'public-demo',choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+      usage:{prompt_tokens:4,completion_tokens:1}}));
+  }));
+  const login={email:'official@example.org',password:'official-pricing-test'};
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password};
+  const {api,stop}=await start(env);
+  const {token}=await api('/api/login',login);
+  const path='/api/admin/pricing', official=path+'/official', models='/api/admin/models';
+  const list=()=>api(official,null,token);
+  const active=async()=> (await api(path,null,token)).pricing;
+  const model='public-demo', name='vendor/reference';
+  const source=async()=> (await list()).pricing.find(r=>r.model_pattern===name);
+  const prepare=async(rule,removing=false,status=200)=>api(official+'/preview',
+    {rule,version:(await list()).version,removing},token,status);
+  const save=(rule,{version,confirmation},status=200,method='POST')=>
+    api(official,{rule,version,confirmation},token,status,method);
+  const rule={model_pattern:name,provider:'Demo',source_url:'https://example.org/prices',
+    billing_mode:'token',input_price:3,output_price:2,cache_read_price:0.5,cache_write_price:4};
+  await api(official,null,null,401);
+  await prepare({...rule,model_pattern:'demo*'},false,400);
+  await prepare({...rule,source_url:'javascript:void(0)'},false,400);
+  await prepare({...rule,output_price:-1},false,400);
+  await prepare({...rule,group_id:1},false,400);
+  const first=await prepare(rule);
+  await save({...rule,input_price:8},first,409);
+  await save(rule,first);
+  assert.deepEqual(await active(),[]);
+  const original=await source();
+  assert.equal(original.bound_count,0);
+  const ref={official_model:name,official_revision:original.revision};
+  const create={model,revision:0,published:true,display_order:0,disabled_channels:[],official_binding:ref};
+  await api(models,{...create,official_binding:{...ref,official_revision:'outdated'}},token,409);
+  assert.deepEqual((await api(models,null,token)).models,[]);
+  await api(models,create,token);
+  const {group}=await api(models+'/options',{models:[model]},token);
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:[model],
+    api_key:'fixture',account:{group_ids:[group.id]}},token);
+  const {key}=await api('/api/keys',{name:'demo'},token);
+  const chat=content=>api('/v1/chat/completions',{model,messages:[{role:'user',content}]},key);
+  const logs=async()=> (await api('/api/admin/usage',null,token)).logs;
+  await chat('first');
+  const past=(await logs())[0];
+  assert.equal(past.cost,14/1e6);
+  assert.equal(past.pricing_snapshot.official_model,name);
+  const changed={...rule,input_price:7};
+  const stale=await prepare(changed);
+  assert.equal(stale.impacts[0].model,model);
+  const manual={model_pattern:model,billing_mode:'token',input_price:1,output_price:2,group_id:group.id};
+  await api(path,manual,token);
+  await save(changed,stale,409);
+  assert.equal((await prepare(changed)).impacts.length,0);
+  await api(path,{...manual,price_rules:ref,input_price:99},token);
+  assert.equal((await active()).find(r=>r.group_id).input_price,3);
+  assert.equal((await source()).bound_count,2);
+  await prepare(rule,true,409);
+  const fresh=await prepare(changed);
+  assert.equal(fresh.bound.length,2);
+  assert.equal((await save(changed,fresh)).updated,2);
+  assert.ok((await active()).every(r=>r.input_price===7));
+  await api(path,{...manual,price_rules:ref},token,409);
+  await chat('later');
+  const later=await logs();
+  assert.equal(later.find(r=>r.id!==past.id).cost,30/1e6);
+  assert.deepEqual(later.find(r=>r.id===past.id),past);
+  await api(path,manual,token);
+  await api(path,{...manual,group_id:null},token);
+  await save(changed,await prepare(changed,true),200,'DELETE');
+  assert.equal(await source(),undefined);
+  const builtin=(await list()).pricing.find(r=>r.model_pattern==='deepseek-flash');
+  assert.equal(builtin.price_rules.windows.length,2);
+  await save(builtin,await prepare(builtin,true),200,'DELETE');
+  await stop();
+  const next=await start(env);
+  const again=(await next.api('/api/login',login)).token;
+  assert.ok((await next.api(official,null,again)).pricing.every(r=>r.model_pattern!==builtin.model_pattern));
+  assert.ok((await next.api(path,null,again)).pricing.every(r=>r.input_price===1));
+});
+
 test('linked pricing follows changes by group without renaming the upstream model or repricing history', async t => {
   const {start,listen}=fixture(t),seen=[];
   const port=await listen(http.createServer(async(req,res)=>{

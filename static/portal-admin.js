@@ -1347,7 +1347,7 @@
         input_price: "输入", output_price: "输出", cache_read_price: "缓存读", cache_write_price: "缓存写",
         long_threshold: "阶梯阈值", long_input_price: "长输入", long_output_price: "长输出",
         long_cache_read_price: "长缓存读", long_cache_write_price: "长缓存写",
-        per_request_price: "按次", notes: "备注" };
+        per_request_price: "按次", notes: "备注", source_url: "报价链接" };
       const diff = (c) => Object.keys(labels).filter(k =>
         JSON.stringify(c.before?.[k]) !== JSON.stringify(c.after?.[k])).map(k => {
           const text = row => {
@@ -1376,6 +1376,53 @@
     </div>`,
   };
 
+  const OfficialPicker = {
+    props:["model","upstream","selected","inline","multiplier"],
+    emits:["apply","clear"],
+    setup(props) {
+      const rows=ref([]), choice=ref(null);
+      const s=useFetch(()=>api("GET","/admin/pricing/official"), data=>{rows.value=data.pricing;});
+      const options=computed(()=>rows.value.map(r=>({
+        label:[r.model_pattern, r.provider, rateText(r)].filter(Boolean).join(" · "),value:r.model_pattern
+      })));
+      watch(()=>[props.model,props.selected],()=>{choice.value=null;});
+      const picked=computed(()=>{
+        const find=name=>rows.value.find(r=>r.model_pattern===name);
+        if(choice.value || props.selected) return find(choice.value || props.selected);
+        for(const name of [props.model,props.upstream]){
+          if(!name)continue;
+          const exact=find(name);
+          if(exact)return exact;
+          const normalize=x=>x.split("/").pop().toLowerCase().replaceAll(".","-");
+          const matches=rows.value.filter(r=>normalize(r.model_pattern)===normalize(name));
+          if(matches.length===1)return matches[0];
+        }
+      });
+      return {options,choice,picked,rateText,priceText,...s};
+    },
+    template:`
+<section class="official-picker">
+  <div class="admin-split"><strong>官方定价</strong><a href="#/admin?tab=official-pricing" target="_blank" rel="noopener">管理价目表 ↗</a></div>
+  <div v-if="error" role="alert">官方定价加载失败 <n-button text @click="reload">重试</n-button></div>
+  <div v-else class="official-choose">
+    <n-select filterable :options="options" :value="picked?.model_pattern || null" :loading="loading"
+      placeholder="搜索官方模型或厂商" :consistent-menu-width="false" @update:value="v=>choice=v"/>
+    <n-button v-if="!selected || picked?.model_pattern!==selected" secondary type="primary" :disabled="!picked"
+      @click="$emit('apply',picked)">应用官方价</n-button>
+    <n-button v-else secondary @click="$emit('clear')">{{ inline ? '取消应用' : '改为手动定价' }}</n-button>
+  </div>
+  <div v-if="picked" class="official-rate">
+    <b>{{rateText(picked)}}</b>
+    <span v-if="picked.billing_mode==='token'">缓存读 {{priceText(picked.cache_read_price)}} · 写 {{priceText(picked.cache_write_price)}}</span>
+    <span v-if="picked.long_threshold">长档 &gt; {{picked.long_threshold}}</span>
+    <span v-if="multiplier!=null && multiplier!==1">分组 ×{{multiplier}} 后 {{rateText(picked,multiplier)}}</span>
+    <span v-if="picked.notes">{{picked.notes}}</span>
+  </div>
+  <small v-if="selected">已选择 {{selected}}，保存后{{inline?'全局价':''}}将持续跟随该官方价。{{inline?'分组价仍优先。':''}}</small>
+  <small v-else>应用并保存后随官方调价，{{inline?'仅设置尚未配置的全局价。':'可随时切回手动定价。'}}</small>
+</section>`
+  };
+
   const ModelTabs = {
     props:["active"],
     template:`<nav class="maas-tabs catalog-tabs" aria-label="模型管理">
@@ -1384,7 +1431,7 @@
     </nav>`
   };
   const Models = {
-    components: { Load, AdminIntro, AdminEditor, CatalogHistory, ModelTabs, Ic: P.Ic },
+    components: { Load, AdminIntro, AdminEditor, CatalogHistory, ModelTabs, OfficialPicker, Ic: P.Ic },
     setup() {
       const params = adminParams(), q = ref(params.get("model") || params.get("channel") || "");
       const gid = ref(Number(params.get("group_id")) || null), state = ref(null), page = ref(1);
@@ -1446,6 +1493,12 @@
       const target = ref(null), setupIds = ref([]), selected = ref(null), groupFilter = ref("");
       const keys = reactive({ channel:"", q:"", page:1, total:0, rows:[], loading:false, error:"" });
       const id = computed(() => draft.value?.model.trim() || "");
+      const officialBinding=ref(null);
+      watch(id,()=>{ officialBinding.value=null; },{flush:"sync"});
+      const applyOfficial=r=>{
+        if(!id.value) draft.value.model=r.model_pattern;
+        officialBinding.value={official_model:r.model_pattern,official_revision:r.revision};
+      };
       const original = computed(() => draft.value?.original || "");
       const renamed = computed(() => !!original.value && id.value !== original.value);
       const locked = computed(() => bindings.value?.channels.some(a => a.bound && (!a.editable || a.shared)));
@@ -1480,6 +1533,7 @@
       const fields = () => {
         const { title, provider, description, featured, published, disabled_channels, revision, display_order, replacement } = draft.value;
         return { model:id.value,title,provider,description,featured,published,disabled_channels,revision,
+          official_binding:officialBinding.value || undefined,
           display_order:display_order||0,replacement:published?null:replacement,route_changes:routeChanges.value,group_changes:groupChanges.value };
       };
       const baseline=ref("");
@@ -1562,10 +1616,12 @@
         }catch(e){msg.error(e.message);}
         finally{saving.value=false;}
       };
-      const source = p => !p ? (group.value.policy==="free" ? "免费组也需配置定价" : "本组暂无可用定价") : ({ group: group.value.name+" 分组规则", global: "全局规则", builtin: "内置价目", litellm: "参考价目" }[p.source] || "参考价目") +
+      const source = p => !p ? (group.value.policy==="free" ? "免费组也需配置定价" : "本组暂无可用定价") :
+        p.price_rules?.official_model ? "官方定价 · "+p.price_rules.official_model :
+        ({ group: group.value.name+" 分组规则", global: "全局规则", builtin: "内置价目", litellm: "参考价目" }[p.source] || "参考价目") +
         (p.model_pattern ? " · " + p.model_pattern : "");
       return { data, group, q, gid, state, page, states, colors, counts, stateOpts, filtered, rows,
-        draft,saving,edit,save,toggle,remaining,adminLink,rateText,source,select,POLICY,
+        draft,saving,edit,save,toggle,remaining,adminLink,rateText,source,select,POLICY,officialBinding,applyOfficial,
         id,original,tab,bindings,locked,renamed,shownGroups,groupFilter,countGroups,allowed,routes,choices,attach,attached,add,selected,
         close,renaming,price,target,refresh,keys,readKeys,expand,setupIds,dirty,changeKey,saveKey,keyEdit,single,pending,
         chosen,choose,clear,pageCount,remove,busy,deleting,...s };
@@ -1657,6 +1713,9 @@
         <div class="catalog-context"><b>{{ group.name }} · {{ rateText(draft.price,group.rate_multiplier) }}</b><span>{{ source(draft.price) }}</span></div>
         <n-space><n-button :disabled="dirty" @click="price(draft,0)">配置全局价</n-button><n-button :disabled="dirty" @click="price(draft,gid)">配置分组价</n-button></n-space>
       </template>
+      <OfficialPicker v-if="draft.fresh || (!renamed && !bindings.prices && !draft.pricing_model)"
+        :inline="true" :model="id" :selected="officialBinding?.official_model" :multiplier="group.rate_multiplier"
+        @apply="applyOfficial" @clear="officialBinding=null"/>
       <div v-if="draft.fresh || dirty" class="catalog-meta">保存模型后可单独调整 Key 和定价。</div>
     </n-space>
     </n-tab-pane>
@@ -1761,13 +1820,16 @@
     long_cache_read_price: null, long_cache_write_price: null, notes: "" });
 
   const Pricing = {
-    components: { ...listComponents, CatalogHistory, ModelTabs },
-    props: ["target"], emits: ["close","saved"],
+    components: { ...listComponents, CatalogHistory, ModelTabs, OfficialPicker },
+    props: { target:Object, official:Boolean }, emits: ["close","saved"],
     setup(props,{emit}) {
       const rows = ref([]);
       const cat = ref({});
       const groups = ref([]);
-      const p = reactive(NEW_PRICE());
+      const blank=()=>props.official ? {...NEW_PRICE(),provider:"",source_url:""} : NEW_PRICE();
+      const p = reactive(blank());
+      const officialName=ref("");
+      const path=props.official?"/admin/pricing/official":"/admin/pricing";
       const params = adminParams(), version = ref(""), preview = ref(null), history = ref(false);
       const sample = reactive({ size:null,effort:null,date:null,clock:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1 });
       const flash1214 = computed(() => /^(?:deepseek\/)?deepseek-v4\.1-flash-1214(?:-free)?$/i.test(p.model_pattern.trim()));
@@ -1796,7 +1858,17 @@
         tiers.push({minimum:last?last.maximum+1:0, maximum:null, input_price:p.input_price||0, output_price:p.output_price||0, cache_read_price:null,cache_write_price:null});
       };
       const cleanMap=m=>Object.fromEntries(Object.entries(m).filter(([,v])=>v!=null));
+      const compareId=ref(null);
+      const compareGroup=computed(()=>groups.value.find(g=>g.id===compareId.value));
+      const compareOptions=computed(()=>groups.value.map(g=>({label:g.name+" ×"+g.rate_multiplier,value:g.id})));
       const priceCell = (r, key) => {
+        if(compareGroup.value){
+          const value=r.billing_mode==="token" ? r[key] :
+            r.billing_mode==="per_request" && key==="input_price" ? r.per_request_price : null;
+          if(value==null)return "—";
+          const unit=r.billing_mode==="per_request"?" /次":"";
+          return pair(priceText(value)+unit,priceText(value*compareGroup.value.rate_multiplier)+unit);
+        }
         if (r.billing_mode === "per_request" && key === "input_price") return priceText(r.per_request_price) + " /次";
         if (r.billing_mode !== "token") return h("span", { class: "al-subtle" }, "—");
         if (!r.long_threshold || r.price_rules?.tiers?.length) return priceText(r[key]);
@@ -1822,16 +1894,16 @@
       const follows=computed(()=>Object.hasOwn(links.value,p.model_pattern.trim()) ? links.value[p.model_pattern.trim()] : "");
       const file = ref(null);
       const showEditor = ref(false);
-      const openNew = () => { Object.assign(p, NEW_PRICE()); showEditor.value = true; };
+      const openNew = () => { officialName.value=""; Object.assign(p,blank()); showEditor.value = true; };
 
-      const s = useFetch(() => Promise.all([api("GET", "/admin/pricing"),
+      const s = useFetch(() => Promise.all([api("GET", path),
         api("GET", "/admin/groups")]).then((r) => {
         rows.value = r[0].pricing || [];
         links.value = r[0].links || {};
         cat.value = r[0].catalog || {};
         version.value = r[0].version;
         groups.value = r[1].groups || [];
-        if (first && initialQuery) {
+        if (first && initialQuery && !props.official) {
           const gid = props.target?.group_id ?? (Number(params.get("group_id")) || 0);
           const row = rows.value.find(x => x.model_pattern===initialQuery && (x.group_id || 0)===gid)
             || (r[0].case_sensitive===false && rows.value.filter(x => x.model_pattern.toLowerCase() === initialQuery.toLowerCase() && (x.group_id || 0) === gid).sort((a,b)=>a.model_pattern<b.model_pattern?-1:1)[0]);
@@ -1858,10 +1930,11 @@
         return g ? g.name : "#" + id;
       };
       const filters = computed(() => [
-        { key: "group_id", placeholder: "全部分组", options: gopts.value, read: r => r.group_id || 0 },
+        props.official ? { key:"provider",placeholder:"全部厂商",options:selectOpts([...new Set(rows.value.map(r=>r.provider).filter(Boolean))]) } :
+          { key: "group_id", placeholder: "全部分组", options: gopts.value, read: r => r.group_id || 0 },
         { key: "billing_mode", placeholder: "全部模式", options: MODE_OPTS },
       ]);
-      const searchText = r => [r.model_pattern, r.notes].join(" ");
+      const searchText = r => [r.model_pattern, r.provider, r.notes, r.price_rules?.official_model].join(" ");
       const longCount = computed(() =>
         rows.value.filter((r) => r.long_threshold||r.price_rules?.tiers?.length).length);
       const expandedRules = computed(() => {
@@ -1872,15 +1945,28 @@
       });
 
       /* 编辑就是把行灌回表单:后端是 upsert,同 (pattern, group) 再存一次即覆盖。 */
-      const edit = (r) => {
-        Object.assign(p, NEW_PRICE());
+      const fill = (r) => {
+        Object.assign(p, blank());
         Object.keys(p).forEach((k) => {
           if (r[k] !== undefined) p[k] = r[k];
         });
         p.price_rules={...NEW_PRICE().price_rules,...JSON.parse(JSON.stringify(r.price_rules||{}))};
         p.group_id = r.group_id || 0;
         p.notes = r.notes || "";
+      };
+      const edit = (r) => {
+        fill(r);
+        officialName.value=props.official?r.model_pattern:"";
         showEditor.value = true;
+      };
+      const applyOfficial = r => {
+        fill({...r,model_pattern:p.model_pattern.trim()||r.model_pattern,group_id:p.group_id,notes:p.notes});
+        p.price_rules.official_model=r.model_pattern;
+        p.price_rules.official_revision=r.revision;
+      };
+      const manual = () => {
+        delete p.price_rules.official_model;
+        delete p.price_rules.official_revision;
       };
 
       const save = () => {
@@ -1905,6 +1991,7 @@
         if (!p.model_pattern.trim()) return msg.warning("请填写模型名");
         inspect({
           model_pattern: p.model_pattern.trim(),
+          ...(props.official?{provider:p.provider.trim(),source_url:p.source_url.trim()}:{}),
           use_own_price: !!follows.value,
           group_id: p.group_id ? p.group_id : null,
           billing_mode: p.billing_mode,
@@ -1918,7 +2005,8 @@
           long_output_price: orNull(p.long_output_price),
           long_cache_read_price: orNull(p.long_cache_read_price),
           long_cache_write_price: orNull(p.long_cache_write_price),
-          price_rules:{image:p.billing_mode==="per_request"?cleanMap(rules.image):{},
+          price_rules:{official_model:rules.official_model,official_revision:rules.official_revision,
+            image:p.billing_mode==="per_request"?cleanMap(rules.image):{},
             tiers:p.billing_mode==="token"?sorted:[],effort:p.billing_mode==="token"?cleanMap(rules.effort):{},
             windows:p.billing_mode!=="free"?rules.windows:[]},
           notes: p.notes || null,
@@ -1927,13 +2015,15 @@
       const inspect = async (rule, id = null) => {
         busy.save = true;
         try {
-          const result = await api("POST", "/admin/pricing/preview", { rule, removing: id != null, ...sample });
+          if(props.official && !officialName.value && !id && rows.value.some(r=>r.model_pattern===rule.model_pattern))
+            return msg.warning("该型号已有官方价，请在列表中编辑");
+          const result = await api("POST", path+"/preview", { rule, version:version.value, removing: id != null, ...sample });
           if (version.value !== result.version) throw new Error("价格已更新，请关闭编辑并刷新列表后重试");
           preview.value = { ...result, rule, id };
         } catch (e) { msg.error(e.message); }
         finally { busy.save = false; }
       };
-      const del = r => inspect(r, r.id_str ?? r.id);
+      const del = r => inspect(r, props.official?r.model_pattern:r.id_str ?? r.id);
       const inspectRemoval = async matches => {
         if (busy.save || !matches.length) return;
         const batch = matches.slice(), remove_ids = batch.map(r => r.id_str ?? r.id);
@@ -1956,7 +2046,8 @@
             await s.reload();
             return;
           }
-          const result = id ? await api("DELETE", "/admin/pricing/" + id + qs({ version }))
+          const result = props.official ? await api(id?"DELETE":"POST",path,{rule,version,confirmation:preview.value.confirmation})
+            : id ? await api("DELETE", "/admin/pricing/" + id + qs({ version }))
             : await api("POST", "/admin/pricing" + qs({ version }), rule);
           msg.success((id ? "已删除 " : "已保存 ") + rule.model_pattern);
           preview.value = null;
@@ -2036,12 +2127,13 @@
         { title: "模型", key: "model_pattern", cell: "al-main",
           render: r => h("div", { class: "al-identity" }, [
             h("span", { class: "al-logo" }, [P.provIcon(r.model_pattern, 21)]),
-            pair(h("strong", { title: r.model_pattern }, r.model_pattern), r.notes),
+            pair(h("strong", { title: r.model_pattern }, r.model_pattern),
+              r.price_rules?.official_model ? "跟随官方 · "+r.price_rules.official_model : r.notes),
           ]) },
-        { title: "计费 / 范围", key: "billing_mode", width: "110px",
+        { title: props.official?"计费 / 绑定":"计费 / 范围", key: "billing_mode", width: "110px",
           render: r => pair(statusDot(MODE[r.billing_mode] || r.billing_mode,
             r.billing_mode === "free" ? "positive" : r.billing_mode === "per_request" ? "warning" : "accent"),
-            gname(r.group_id) || "全局") },
+            props.official?r.bound_count+" 条绑定":gname(r.group_id) || "全局") },
         ...rates.map(({key, label}) => ({
           title: key === "input_price" ? "输入 / 按次" : label, key, width: "10.5%", cell: "al-money",
           render: r => priceCell(r, key),
@@ -2051,18 +2143,51 @@
           { label: "删除", icon: "trash", danger: true, run: () => del(r) },
         ])),
       ];
+      if(props.official) cols[0]={title:"模型 / 厂商",key:"model_pattern",cell:"al-main",render:r=>
+        h("div",{class:"al-identity official-identity"},[
+          h("span",{class:"al-logo"},[P.provIcon(r.model_pattern,21)]),
+          h("div",{class:"al-pair"},[
+            h("strong",r.model_pattern),
+            h("div",{class:"al-detail",title:r.notes},[
+              r.source_url?h("a",{href:r.source_url,target:"_blank",rel:"noopener noreferrer",class:"console-text-link"},(r.provider||"来源")+" ↗"):r.provider,
+              r.notes && (r.provider||r.source_url)?" · ":"",r.notes
+            ])
+          ])
+        ])};
+      const groupRate=computed(()=>groups.value.find(g=>g.id===p.group_id)?.rate_multiplier);
       return Object.assign({ levels, resolutions, selectOpts, addTier, rows, filters, searchText, initialQuery,
+        officialName,applyOfficial,manual,groupRate,compareId,compareGroup,compareOptions,
         cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
         gopts, longCount, save, exportJson, seed, pick, sample, samples, preview, history, confirm, quote, POLICY, rateText,
         MODE_OPTS, nf, fmt, MONO,
         existing,follows,del,inspectRemoval,MODE,reset: () => {
           const scope=props.target?{model_pattern:p.model_pattern, group_id:p.group_id}:{};
-          Object.assign(p, NEW_PRICE(),scope); msg.info("已清空表单");
+          if(officialName.value)scope.model_pattern=officialName.value;
+          Object.assign(p, blank(),scope); msg.info("已清空表单");
         } }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<template v-if="!target">
+<template v-if="official">
+<AdminIntro title="官方定价" note="按厂商维护标准价。绑定后新请求跟随调价，历史账单不变。">
+  <n-button secondary @click="history=true">变更记录</n-button>
+  <n-button type="primary" @click="openNew">＋ 新增官方定价</n-button>
+</AdminIntro>
+<AdminList class="official-list" title="官方价格表" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
+  :initial-query="initialQuery" placeholder="搜索模型、厂商或备注" empty="暂无官方定价">
+  <template #summary>
+    <span>美元 / 百万 Token 或美元 / 次</span>
+    <span>已绑定 <b>{{ nf(rows.reduce((n,r)=>n+r.bound_count,0)) }}</b> 条定价</span>
+    <span v-if="compareGroup">上行官方基础价，下行按分组倍率折算，仅供参考</span>
+    <span v-else>厂商链接可核价，变更需手动保存</span>
+  </template>
+  <template #tools>
+    <n-select style="width:164px" v-model:value="compareId" clearable :options="compareOptions" placeholder="对比分组价"/>
+    <n-button tag="a" secondary href="#/admin?tab=pricing">模型定价 ↗</n-button>
+  </template>
+</AdminList>
+</template>
+<template v-else-if="!target">
 <AdminIntro title="模型管理" note="美元 / 百万 Token 或美元 / 次，改价仅对新请求生效。">
   <a class="admin-link-btn" href="#/admin?tab=settings&section=features">广场价格展示 ↗</a>
   <n-button secondary @click="history=true"><template #icon><Ic name="clock" :size="16"/></template>价格记录</n-button>
@@ -2088,23 +2213,34 @@
   </template>
 </AdminList>
 </template>
-<AdminEditor v-model:show="showEditor" :wide="true" title="设置模型定价" :busy="busy.save" action="预览改价" @submit="save">
+<AdminEditor v-model:show="showEditor" :wide="true" :title="official?(officialName?'编辑官方定价':'新增官方定价'):'设置模型定价'" :busy="busy.save" action="预览改价" @submit="save">
   <section class="ae-block">
-    <h3>匹配规则</h3>
+    <h3>{{official?'官方型号与来源':'匹配规则'}}</h3>
     <div class="ae-grid">
-      <label>模型名<n-input v-model:value="p.model_pattern" :disabled="!!target" placeholder="精确型号或前缀，如 gpt-*"/></label>
-      <label>适用分组<n-select v-model:value="p.group_id" :disabled="!!target && !target.mapping" :options="gopts"/></label>
-      <label>计费模式<n-select v-model:value="p.billing_mode" :options="MODE_OPTS"/></label>
+      <label>模型名<n-input v-model:value="p.model_pattern" :disabled="!!target || !!officialName" :placeholder="official?'精确模型 ID':'精确型号或前缀，如 gpt-*'"/></label>
+      <label v-if="official">厂商<n-input v-model:value="p.provider" placeholder="厂商名称"/></label>
+      <label v-else>适用分组<n-select v-model:value="p.group_id" :disabled="!!target && !target.mapping" :options="gopts"/></label>
+      <label>计费模式<n-select v-model:value="p.billing_mode" :disabled="!!p.price_rules.official_model" :options="MODE_OPTS"/></label>
       <label>备注<n-input v-model:value="p.notes" placeholder="可选，显示在模型名下方"/></label>
+      <label v-if="official" class="official-source">官方报价链接<n-input v-model:value="p.source_url" placeholder="https://"/></label>
     </div>
-    <small>分组价优先于全局价，精确型号优先于前缀。同名同分组的规则将被覆盖。</small>
+    <small v-if="official">此处维护的是厂商原价。只有主动绑定的规则会跟随调整。</small>
+    <small v-else>分组价优先于全局价，精确型号优先于前缀。同名同分组的规则将被覆盖。</small>
     <p v-if="follows" class="admin-impact">保存独立定价后，所有分组将停止跟随 {{follows}}，改用本型号的定价规则。</p>
+    <OfficialPicker v-if="!official && showEditor" :model="p.model_pattern.trim()" :upstream="target?.upstream"
+      :selected="p.price_rules.official_model" :multiplier="groupRate" @apply="applyOfficial" @clear="manual"/>
   </section>
-  <section class="ae-block" v-if="p.billing_mode==='token'">
+  <section class="ae-block" v-if="p.price_rules.official_model">
+    <h3>跟随 {{p.price_rules.official_model}}</h3>
+    <strong>{{rateText(p)}}</strong>
+    <div v-if="p.long_threshold">长档阈值 {{nf(p.long_threshold)}} Token</div>
+    <div v-for="w in p.price_rules.windows">{{w.start}} – {{w.end}} × {{w.multiplier}}</div>
+  </section>
+  <section class="ae-block" v-else-if="p.billing_mode==='token'">
     <div class="admin-split"><h3>基础价格 <small>美元 / 百万 Token</small></h3>
-      <n-button v-if="flash1214" type="primary" secondary size="small" @click="applyFlashPrices">填入 Flash 1214 官方峰谷价</n-button>
+      <n-button v-if="flash1214 && !official" type="primary" secondary size="small" @click="applyFlashPrices">填入 Flash 1214 官方峰谷价</n-button>
     </div>
-    <small v-if="flash1214">按 <a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank" rel="noopener noreferrer">DeepSeek 2026 年 12 月报价</a> 替换本表单单价和规则。缓存写按未命中输入价计。周一至周五 09–12 点、14–18 点 ×2，中国节假日除外。</small>
+    <small v-if="flash1214 && !official">按 <a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank" rel="noopener noreferrer">DeepSeek 2026 年 12 月报价</a> 手动填入，不跟随官方价目表。缓存写按未命中输入价计。周一至周五 09–12 点、14–18 点 ×2，中国节假日除外。</small>
     <div class="ae-grid ae-four">
       <label v-for="r in rates" :key="r.key">{{ r.label }}
         <n-input-number v-model:value="p[r.key]" :min="0" :step="r.step" :show-button="false"><template #prefix>$</template></n-input-number>
@@ -2124,18 +2260,18 @@
       </div>
     </template>
   </section>
-  <section class="ae-block" v-if="p.billing_mode==='per_request'">
+  <section class="ae-block" v-if="!p.price_rules.official_model && p.billing_mode==='per_request'">
     <div class="ae-grid"><label>默认单价（美元 / 次）
       <n-input-number v-model:value="p.per_request_price" :min="0" :step="0.001"><template #prefix>$</template></n-input-number>
     </label></div>
   </section>
-  <div v-if="p.billing_mode==='per_request'" class="ae-block">
+  <div v-if="!p.price_rules.official_model && p.billing_mode==='per_request'" class="ae-block">
     <h3>图片分辨率定价</h3><p>按请求尺寸的短边归档，1K ≤ 1024，2K ≤ 2048，其余为 4K。留空使用默认单价。</p>
     <div class="maas-fields"><label v-for="k in resolutions" :key="k">{{k}} · 美元 / 张
       <n-input-number :min="0" :show-button="false" clearable placeholder="默认单价" v-model:value="p.price_rules.image[k]"/></label></div>
   </div>
   <n-collapse class="ae-block" :key="p.billing_mode" :default-expanded-names="expandedRules">
-  <n-collapse-item v-if="p.billing_mode!=='free'" name="advanced"
+  <n-collapse-item v-if="!p.price_rules.official_model && p.billing_mode!=='free'" name="advanced"
     :title="p.billing_mode==='token' ? '上下文区间、思考等级与时段倍率' : '时段倍率'">
   <template v-if="p.billing_mode==='token'">
     <div class="ae-block">
@@ -2181,7 +2317,7 @@
   <template #extra><n-button v-if="target&&!target.mapping&&existing" text type="error" :disabled="busy.save" @click="del(existing)">删除定价</n-button><n-button quaternary :disabled="busy.save" @click="reset">清空</n-button></template>
 </AdminEditor>
 <n-drawer v-model:show="history" width="min(540px,100vw)">
-  <n-drawer-content title="价格变更记录" closable><CatalogHistory kind="price"/></n-drawer-content>
+  <n-drawer-content title="价格变更记录" closable><CatalogHistory :kind="official?'official_price':'price'"/></n-drawer-content>
 </n-drawer>
 <AdminEditor :show="!!preview" @update:show="v=>{if(!v)preview=null}" title="确认价格影响" :wide="true"
   :busy="busy.save" :danger="!!(preview?.id || preview?.batch)" cancel="返回"
@@ -2198,9 +2334,15 @@
       </details>
     </template>
     <template v-else>
-    <h3>{{ preview.rule.model_pattern }} · {{ gname(preview.rule.group_id) || '全局' }}</h3>
+    <h3>{{ preview.rule.model_pattern }} · {{ official?'官方定价':gname(preview.rule.group_id) || '全局' }}</h3>
+    <template v-if="official">
+      <p>将同步更新 {{ preview.bound.length }} 条绑定定价。历史账单保持原价。</p>
+      <div v-for="r in preview.bound" class="catalog-meta">{{r.model}} · {{gname(r.group_id)||'全局'}}</div>
+    </template>
+    <p v-else-if="!preview.id && preview.rule.price_rules.official_model">保存后持续跟随官方定价 {{preview.rule.price_rules.official_model}}。</p>
+    <p v-else-if="!preview.id && preview.previous?.price_rules?.official_model">保存后解除与 {{preview.previous.price_rules.official_model}} 的官方价绑定。</p>
     <p v-if="preview.rule.use_own_price">所有分组将停止跟随 {{follows}} 的定价。</p>
-    <div class="admin-impact">{{ preview.previous ? rateText(preview.previous) : '新增规则' }} → {{ preview.id ? '删除并重新匹配' : rateText(preview.rule) }}</div>
+    <div class="admin-impact">{{ preview.previous ? rateText(preview.previous) : '新增规则' }} → {{ preview.id ? (official?'删除官方价':'删除并重新匹配') : rateText(preview.rule) }}</div>
     <template v-if="!preview.id">
       <p v-if="preview.rule.billing_mode==='token'">每百万 Token 缓存读 \${{preview.rule.cache_read_price}}，缓存写 \${{preview.rule.cache_write_price}}</p>
       <div v-for="w in preview.rule.price_rules.windows" class="catalog-meta">{{w.calendar==='cn_weekday'?'周一至周五（中国节假日除外）':'每天'}} · 北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</div>
@@ -2208,7 +2350,7 @@
     </template>
     <p v-if="sample.date||sample.clock">试算时刻 · 北京时间 {{sample.date||'今天'}} {{sample.clock||'当前时间'}}</p>
     <p>共影响 {{ preview.impacts.length }} 项授权组合。试算包含分组倍率，只有余额扣费分组会扣款。历史账单保持原价。</p>
-    <div class="catalog-scroll">
+    <div class="catalog-scroll" v-if="!official || preview.impacts.length">
       <div class="catalog-impact" v-for="item in preview.impacts" :key="item.group.id+'-'+item.model">
         <strong>{{ item.model }}</strong>
         <div class="catalog-meta">{{ item.group.name }} · ×{{ item.group.rate_multiplier }} · {{ POLICY[item.group.policy] }}</div>
@@ -2216,7 +2358,7 @@
       </div>
       <p v-if="!preview.impacts.length">目前没有授权型号的有效价格发生变化。保存后，未来匹配的型号仍会使用这条规则。</p>
     </div>
-    <p class="catalog-meta">试算用量为普通输入 {{sample.in_tok}}、输出 {{sample.out_tok}}、缓存读 {{sample.cache_read}}、缓存写 {{sample.cache_write}}，按次 {{sample.units}} 份。删除后依次匹配分组、全局与参考价，无价则拒绝调用。</p>
+    <p v-if="!official || preview.impacts.length" class="catalog-meta">试算用量为普通输入 {{sample.in_tok}}、输出 {{sample.out_tok}}、缓存读 {{sample.cache_read}}、缓存写 {{sample.cache_write}}，按次 {{sample.units}} 份。<span v-if="!official">删除后依次匹配分组、全局与参考价，无价则拒绝调用。</span></p>
   </section>
 </AdminEditor>
 
@@ -3803,7 +3945,7 @@
       const priceLabel = o => o.price ? h("span",[o.label,h("span",{class:"route-option-rate"},
         " · "+rateText(o.price,group.value?.rate_multiplier))]) : o.label;
       const priceOptions = r => [
-        {value:-1,label:"＋ 设置新价格"},
+        {value:-1,label:"＋ 设置新价格或应用官方价"},
         {value:"",label:"使用自身定价"},
         ...pricingOpts.value.filter(o=>o.value!==r.model)
       ];
@@ -3854,7 +3996,7 @@
       };
       const setPrice = (r,id) => {
         if (id===-1) {
-          editor.value={model:r.model,group_id:0,mapping:true};
+          editor.value={model:r.model,upstream:r.upstream,group_id:0,mapping:true};
           return;
         }
         const source=id||null;
@@ -3887,7 +4029,8 @@
       const problem = computed(()=>routeProblem(props.value));
       const visible = computed(()=>props.value.slice((page.value-1)*10,page.value*10));
       watch(()=>props.value.length,n=>{if((page.value-1)*10>=n)page.value=1;});
-      const source = p=>({group:group.value.name+" 分组价",global:"全局价",builtin:"内置价",litellm:"参考价"})[p?.source]||"定价";
+      const source = p=>p?.official_model?"官方价 · "+p.official_model:
+        ({group:group.value.name+" 分组价",global:"全局价",builtin:"内置价",litellm:"参考价"})[p?.source]||"定价";
       return {choices,selected,publicOpts,known,groupOpts,preview,group,page,typed,manual,search,priceError,rateText,targets,visible,
         priceOptions,priceLabel,linked,quote,setPrice,editor,priceSaved,version,
         pick,add,change,setUpstream,addRow,enter,missing,matches,problem,suggestion,source,adminLink,
@@ -7343,6 +7486,7 @@
 <Announcements v-else-if="tab === 'announcements'"/>
 <Groups v-else-if="tab === 'groups'"/>
 <Pricing v-else-if="tab === 'pricing'"/>
+<Pricing v-else-if="tab === 'official-pricing'" official/>
 <Users v-else-if="tab === 'users'"/>
 <Invites v-else-if="tab === 'invites'"/>
 <Codes v-else-if="tab === 'codes'"/>

@@ -91,6 +91,8 @@ sudo journalctl -u bit-api.service -n 50
 
 号池登录账号删除与定价批量删除依赖新版服务和预览接口。侧栏样式还需同步发布 `static/ui/console.css` 和 `static/studio/console.css`。更新后检查折叠导航及移动端抽屉。用临时库运行 `node --test --test-name-pattern="pricing batch preview" tests/server_e2e.cjs` 验证批量删除范围和变更记录。
 
+官方价使用现有 `catalog_changes` 与 `model_pricing.price_rules`，无单独迁移。将含初始价目表的服务和 `portal.html`、`static/portal-shared.js`、`static/portal-admin.js`、`static/portal-pages.js`、`static/portal-console.css` 同步上线。用旧版临时库升级，确认未绑定的型号价格不变，绑定的型号在改价后取新价。旧版无法管理官方价绑定。
+
 启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。用隔离副本确认旧密钥、新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
 
 ## 喜鹊插件运行环境

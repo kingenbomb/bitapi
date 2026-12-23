@@ -3188,6 +3188,16 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .price-remove-list li { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px 12px; padding:8px 0; }
 .price-remove-list li + li { border-top:1px solid var(--console-line); }
 .price-remove-list span { color:var(--console-secondary); }
+.official-picker { display:grid; gap:10px; margin-top:12px; padding:14px; border-radius:12px; border:1px solid var(--console-line); background:var(--console-soft); }
+.official-picker a { color:var(--console-accent); font-size:13px; }
+.official-picker .official-choose { display:flex; flex-wrap:wrap; gap:10px; }
+.official-choose .n-select { flex:1 1 230px; min-width:0; }
+.official-source { grid-column:1 / -1; }
+.official-rate { display:flex; flex-wrap:wrap; gap:5px 16px; font-variant-numeric:tabular-nums; color:var(--console-secondary); }
+.official-rate b { color:var(--console-ink); }
+.official-identity strong { display:block; overflow-wrap:anywhere; color:var(--console-ink); }
+.official-identity .al-detail { white-space:normal; overflow-wrap:anywhere; }
+.official-list .al-money { font-variant-numeric:tabular-nums; color:var(--console-ink); }
 .ae-block h3 {display:flex;align-items:center;gap:12px;margin:0;font-size:15px;font-weight:650;color:var(--console-ink)}
 .ae-block h3:has(.n-switch) {justify-content:space-between}
 .ae-block small,.ae-muted,.ae-block>p {margin:0;color:var(--console-muted);font-weight:400;font-size:12.5px;line-height:1.6}

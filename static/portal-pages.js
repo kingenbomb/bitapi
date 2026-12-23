@@ -3437,8 +3437,8 @@
     <p v-if="detail.description" style="white-space:pre-wrap;overflow-wrap:anywhere">{{ detail.description }}</p>
     <template v-if="showPrices">
     <n-button v-if="!detail.variants.length" secondary style="margin-bottom:14px" @click="compareWith(detail)">加入费用对比</n-button>
-    <SectionHead icon="dollar" title="生效单价"
-      :sub="(SRC_TEXT[detail.price_source] || '各规格来源不一') +
+    <SectionHead icon="dollar" :title="detail.price_rules?.official_model?'官方定价':'生效单价'"
+      :sub="(detail.price_rules?.official_model || SRC_TEXT[detail.price_source] || '各规格来源不一') +
         ' · 结算再乘分组倍率 ×' + d.rate_multiplier" color="#4a6fa5"/>
 
     <TokenRates v-if="priceRows.length" :row="detail"/>

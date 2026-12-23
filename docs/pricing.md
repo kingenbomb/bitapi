@@ -32,6 +32,17 @@ bit-api 用**结对单价制**：直接填真实美元单价，不用倍率制�
 
 「批量删除」覆盖当前筛选结果的所有页。先用 `POST /api/admin/pricing/preview` 提交列表 `version` 和非空的规则编号数组 `remove_ids`，检查全部待删规则和合并后的价格影响，再向 `DELETE /api/admin/pricing` 提交相同的 `remove_ids` 和预览返回的 `delete_version`。预览后选择范围、价格或相关分组和路由发生变化时，整批拒绝并返回 409。每条删除写入价格记录，历史账单、定价绑定和内置参考价保留。
 
+### 官方定价
+
+进入管理后台的「官方定价」维护厂商标准价格。用厂商链接核对报价，修改前查看绑定清单和试算影响。表中可按分组倍率折算基础价，实际计费还取决于分组规则、个人倍率、长上下文和时段。此表独立于站点定价、内置兜底与 LiteLLM，不自动抓取厂商变价，也不自动上架模型。
+
+初始报价见[官方价目表](../data/official_pricing.json)。[OpenAI](https://developers.openai.com/api/docs/pricing/) 采用标准档及 30 分钟缓存写价。[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) 采用 5 分钟缓存写价。[Google](https://ai.google.dev/gemini-api/docs/pricing) 采用标准档，不另收缓存写和存储费。[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/) 采用闲时基价和北京时间工作日高峰倍率，缓存写按未命中输入价计。
+
+新增模型可直接「应用官方价」补全全局价。已有价格从模型的「定价」或渠道映射的「设置新价格或应用官方价」进入。核对选中型号，保存后新请求持续跟随，已有分组价优先。改回手动时保留当前单价供编辑，保存后停止跟随。删除前须解除所有直接绑定，历史账单不变。
+
+- `GET /api/admin/pricing/official` 返回 `pricing` 与 `version`，每行带 `revision` 和 `bound_count`。管理员向 `POST /api/admin/pricing/official/preview` 传入 `{rule,version,removing}`，预览返回 `bound`、`impacts`、`confirmation`。向 `/api/admin/pricing/official` 提交 `{rule,version,confirmation}`，新增或修改用 POST，删除用 DELETE。型号 ID 精确匹配，变更后旧预览返回 409。
+- `/api/admin/pricing` 的 `price_rules` 和 `/api/admin/models` 的 `official_binding` 均使用 `{official_model,official_revision}`。单价由服务端读取，保存官方价与更新绑定规则共用事务。型号已有全局价或跟随其他型号时，经模型定价预览修改。
+
 ### 广场价格可见性
 
 后台「功能开关 → 官网与模型」控制「展示模型广场价格」和「登录后才能查看价格」。默认公开价格。关闭展示优先于登录限制。广场接口 `GET /api/models` 用 `price_access` 区分 `visible`、`login`、`hidden`。没有查看资格时，主模型和规格都不返回价格、规则或来源，费用试算返回 403。管理员仍可在模型定价页维护价格。

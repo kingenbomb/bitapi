@@ -10,6 +10,7 @@ use time::{
     macros::{format_description, offset},
 };
 mod feed;
+pub(crate) mod official;
 
 static SEED: LazyLock<Value> = LazyLock::new(|| {
     let mut catalog: Value =
@@ -248,6 +249,7 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
             Value::Null
         } else {
             json!({"source":p["source"],"pattern":p["model_pattern"],"billing_mode":p["billing_mode"],
+                "official_model":p["price_rules"]["official_model"],
                "input_price":p["input_price"],"output_price":p["output_price"],"per_request_price":p["per_request_price"]})
         }
     };
@@ -537,6 +539,10 @@ pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
     if let Some(name) = p["pricing_model"].as_str() {
         snap["pricing_model"] = json!(name);
     }
+    if let Some(name) = p["price_rules"]["official_model"].as_str() {
+        snap["official_model"] = json!(name);
+        snap["official_revision"] = p["price_rules"]["official_revision"].clone();
+    }
     let multiplier = rate
         * snap["effort_multiplier"].as_f64().unwrap_or(1.)
         * snap["time_multiplier"].as_f64().unwrap_or(1.);
@@ -607,6 +613,12 @@ pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
     Ok((base, amount, snap))
 }
 fn validate(c: &Connection, b: &Value) -> Result<Value> {
+    if !b["price_rules"]["official_model"].is_null() {
+        return official::bind(c, b);
+    }
+    validate_fields(c, b)
+}
+fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
     let pattern = required(b, "model_pattern")?;
     if pattern.len() > 256
         || pattern.strip_suffix('*').unwrap_or(pattern).contains('*')
@@ -681,6 +693,9 @@ fn validate(c: &Connection, b: &Value) -> Result<Value> {
 }
 fn save(c: &Connection, b: &Value, uid: i64) -> Result<i64> {
     let r = validate(c, b)?;
+    save_rule(c, &r, uid)
+}
+fn save_rule(c: &Connection, r: &Value, uid: i64) -> Result<i64> {
     let before = one(
         c,
         "SELECT * FROM model_pricing WHERE group_id IS ? AND model_pattern=?",
@@ -775,6 +790,9 @@ fn removal(c: &Connection, book: &PriceBook, b: &Value) -> Result<(BTreeSet<i64>
 
 pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     let b = &cx.body;
+    if let ["official", tail @ ..] = path {
+        return official::handle(c, cx, uid, tail);
+    }
     if cx.method == "POST" && path == ["preview"] {
         return preview(c, b);
     }
