@@ -53,7 +53,7 @@ fn key_routes(c: &Connection) -> Result<Vec<Value>> {
 
 // The list and the DELETE transaction use the same snapshot. Usage counters,
 // credential refreshes and other runtime state do not change the version.
-pub(super) fn delete_version(
+pub(crate) fn delete_version(
     c: &Connection,
     groups: &[Value],
     rules: &Value,

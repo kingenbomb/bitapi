@@ -5245,6 +5245,57 @@ async fn pool_preview_matches_filters_and_rejects_stale_changes() {
 }
 
 #[tokio::test]
+async fn pool_login_deletion_requires_current_preview_and_site_ownership() {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "INSERT INTO accounts(channel,identity,account_type,meta) VALUES
+            ('password-demo','a','password','{}'),('oauth-demo','b','oauth','{}'),
+            ('password-demo','c','password','{\"shared_by\":1}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let preview = "admin/pool/preview";
+    let bulk = "admin/pool/bulk";
+    let mut request = json!({"action":"delete","pool_kind":"account","ids":[2,3,4]});
+    assert_eq!(s.post(bulk, request.clone()).await["success"], 0);
+    let snapshot = s
+        .post(preview, json!({"filters":{"pool_kind":"account"}}))
+        .await;
+    assert_eq!(snapshot["count"], 3);
+    for row in snapshot["targets"].as_array().unwrap() {
+        request["versions"][row["id"].to_string()] = row["version"].clone();
+    }
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE accounts SET name='changed' WHERE id=2", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let result = s.post(bulk, request).await;
+    assert_eq!(result["success"], 1, "{result}");
+    assert_eq!(result["results"][1]["id"], 3);
+    assert_eq!(result["results"][1]["ok"], true);
+    assert_eq!(result["failed"], 2);
+    let fresh = s.post(preview, json!({"ids":[2]})).await;
+    let result=s.post(bulk,json!({"action":"delete","pool_kind":"account","ids":[2],"versions":{"2":fresh["targets"][0]["version"]}})).await;
+    assert_eq!(result["success"], 1);
+    let remaining = s
+        .post(preview, json!({"filters":{"pool_kind":"account"}}))
+        .await;
+    assert_eq!(remaining["count"], 1);
+    assert_eq!(remaining["targets"][0]["id"], 4);
+    assert_eq!(s.get("admin/pool?pool_kind=key").await["total"], 1);
+}
+
+#[tokio::test]
 async fn privacy_export_owner_encryption_and_cleanup_scope() {
     use std::io::{Cursor, Read};
     let s = TestSite::new().await;

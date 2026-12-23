@@ -911,7 +911,7 @@ ${Ext.callbackView || ''}
 
   function sidebarOptions(pages) {
     const groups = new Map(), branches = new Map();
-    const icon = name => () => ic(name, 18, undefined, 1.8);
+    const icon = name => () => ic(name, 21, undefined, 1.85);
     for (const page of pages) {
       const {key, label, group, folder} = page;
       if (!groups.has(group)) groups.set(group, {type:"group", key:group, label:group, children:[]});
@@ -955,27 +955,32 @@ ${Ext.callbackView || ''}
         nextTick(reveal);
       }, {immediate:true});
       watch(() => props.collapsed, () => nextTick(reveal));
-      const expand = keys => { expanded.value = keys.slice(-1); };
+      const toggle = item => {
+        if (!item.children) return emit("nav", item.key);
+        if (props.collapsed) emit("expand");
+        expanded.value = !props.collapsed && expanded.value.includes(item.key) ? [] : [item.key];
+      };
       const nodeProps = item => {
         if (item.type === "group") return;
         const branch = !!item.children;
         const open = branch && !props.collapsed && expanded.value.includes(item.key);
         const current = props.active === item.key;
         const marked = current || (activeFolder.value === item.key && !open);
-        return {
+        const attrs = {
           class: marked ? "console-nav-marker" : undefined,
           "aria-label": item.label,
           "aria-current": current ? "page" : undefined,
           "aria-expanded": branch ? open : undefined,
+        };
+        if (!props.collapsed) return attrs;
+        return {
+          ...attrs,
           tabindex: 0,
           onKeydown(e) {
             if (!["Enter", " "].includes(e.key)) return;
             e.preventDefault();
-            if (!branch) emit("nav",item.key);
-            else {
-              if (props.collapsed) emit("expand");
-              expand(open ? [] : [item.key]);
-            }
+            toggle(item);
+            if (branch) nextTick(() => navRoot.value?.querySelector('[aria-expanded="true"]')?.focus());
           }
         };
       };
@@ -991,7 +996,7 @@ ${Ext.callbackView || ''}
         resetCopy = setTimeout(() => { copied.value = false; }, 1800);
       };
       onUnmounted(() => { disposed = true; clearTimeout(resetCopy); });
-      return { navRoot, entries, expanded, expand, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
+      return { navRoot, entries, expanded, toggle, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
     },
     template: `
 <div class="console-sidebar" :class="{'is-collapsed': collapsed}">
@@ -1004,9 +1009,23 @@ ${Ext.callbackView || ''}
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
   <nav ref="navRoot" class="console-navigation" aria-label="主导航">
-    <n-menu :value="active" :options="collapsed && admin ? entries : options" :collapsed="collapsed"
-      :expanded-keys="expanded" :node-props="nodeProps" @update:expanded-keys="expand"
-      :collapsed-width="68" :collapsed-icon-size="19" :indent="14" @update:value="$emit('nav', $event)"/>
+    <n-menu v-if="collapsed" :value="active" :options="admin ? entries : options" collapsed
+      :node-props="nodeProps" :collapsed-width="72" :collapsed-icon-size="21" @update:value="$emit('nav', $event)"/>
+    <template v-else>
+      <section v-for="group in options" :key="group.key" class="console-nav-group">
+        <h2 v-if="group.label">{{ group.label }}</h2>
+        <div v-for="item in group.children" :key="item.key">
+          <button type="button" class="console-nav-row" v-bind="nodeProps(item)" @click="toggle(item)">
+            <component :is="item.icon"/>{{ item.label }}
+            <Ic v-if="item.children" class="console-nav-chevron" name="chevronRight" :size="17"/>
+          </button>
+          <div v-if="item.children && expanded.includes(item.key)" class="console-nav-children">
+            <button v-for="child in item.children" :key="child.key" type="button" class="console-nav-row"
+              v-bind="nodeProps(child)" @click="toggle(child)">{{ child.label }}</button>
+          </div>
+        </div>
+      </section>
+    </template>
   </nav>
   <div class="console-sidebar-foot">
     <button v-if="collapsed && (canManage || staff)" type="button" class="console-rail-link"
@@ -1568,7 +1587,7 @@ ${Ext.callbackView || ''}
 <n-layout v-else class="console-shell" has-sider position="absolute">
   <!-- 桌面保留折叠图标栏；手机以独立抽屉呈现同一套导航。 -->
   <n-layout-sider v-if="!narrow" id="console-desktop-nav" class="console-sider" bordered collapse-mode="width"
-    :collapsed-width="68" :width="240" :collapsed="collapsed"
+    :collapsed-width="72" :width="272" :collapsed="collapsed"
     :native-scrollbar="false"
     @collapse="setSider(true)" @expand="setSider(false)">
     <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed"
@@ -1582,7 +1601,7 @@ ${Ext.callbackView || ''}
     </button>
   </div>
   <!-- 抽屉负责焦点约束、Esc/遮罩关闭与关闭后归还焦点。 -->
-  <n-drawer v-if="narrow" v-model:show="drawer" placement="left" :width="288">
+  <n-drawer v-if="narrow" v-model:show="drawer" placement="left" width="min(312px, 92vw)">
     <n-drawer-content title="导航" closable body-content-style="padding:0">
       <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="false"
         :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @nav="nav"/>

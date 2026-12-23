@@ -84,7 +84,7 @@
         :options="f.options" :placeholder="f.placeholder" :consistent-menu-width="false" clearable/>
       <n-button v-if="filtered" quaternary @click="clear">重置</n-button>
     </div>
-    <div v-if="$slots.tools" class="al-tools"><slot name="tools"/></div>
+    <div v-if="$slots.tools" class="al-tools"><slot name="tools" :matches="matches" :filtered="filtered"/></div>
   </div>
   <table v-if="visible.length" class="al-table" :aria-label="title">
     <colgroup><col v-for="c in columns" :key="c.key" :style="{width:c.width}"/></colgroup>
@@ -1933,11 +1933,29 @@
         } catch (e) { msg.error(e.message); }
         finally { busy.save = false; }
       };
-      const del = r => inspect(r, r.id);
-      const confirm = async () => {
-        const { id, rule, version } = preview.value;
+      const del = r => inspect(r, r.id_str ?? r.id);
+      const inspectRemoval = async matches => {
+        if (busy.save || !matches.length) return;
+        const batch = matches.slice(), remove_ids = batch.map(r => r.id_str ?? r.id);
         busy.save = true;
         try {
+          const result = await api("POST", "/admin/pricing/preview", { remove_ids, version:version.value, ...sample });
+          if (version.value !== result.version) throw new Error("定价已变化，请刷新列表");
+          preview.value = { ...result, batch, remove_ids };
+        } catch (e) { msg.error(e.message); }
+        finally { busy.save = false; }
+      };
+      const confirm = async () => {
+        const { id, rule, version, remove_ids, delete_version } = preview.value;
+        busy.save = true;
+        try {
+          if (remove_ids) {
+            const result = await api("DELETE", "/admin/pricing", { remove_ids, delete_version });
+            msg.success("已删除 " + result.deleted + " 条自定义定价");
+            preview.value = null;
+            await s.reload();
+            return;
+          }
           const result = id ? await api("DELETE", "/admin/pricing/" + id + qs({ version }))
             : await api("POST", "/admin/pricing" + qs({ version }), rule);
           msg.success((id ? "已删除 " : "已保存 ") + rule.model_pattern);
@@ -2037,7 +2055,7 @@
         cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
         gopts, longCount, save, exportJson, seed, pick, sample, samples, preview, history, confirm, quote, POLICY, rateText,
         MODE_OPTS, nf, fmt, MONO,
-        existing,follows,del,reset: () => {
+        existing,follows,del,inspectRemoval,MODE,reset: () => {
           const scope=props.target?{model_pattern:p.model_pattern, group_id:p.group_id}:{};
           Object.assign(p, NEW_PRICE(),scope); msg.info("已清空表单");
         } }, s);
@@ -2059,7 +2077,9 @@
     <span>时段倍率 <b>{{ rows.filter(r=>r.price_rules?.windows?.length).length }}</b></span>
     <span>兜底模型 <b>{{ nf(cat.entries || 0) }}</b></span>
   </template>
-  <template #tools>
+  <template #tools="{matches,filtered}">
+    <n-button secondary type="error" :disabled="!matches.length || busy.imp || busy.seed" :loading="busy.save"
+      @click="inspectRemoval(matches)">{{ filtered ? '删除筛选结果' : '批量删除' }}（{{nf(matches.length)}}）</n-button>
     <n-button secondary :loading="busy.seed" @click="seed">导入种子价目</n-button>
     <n-upload :show-file-list="false" accept=".json" :default-upload="false" @change="d => pick(d.fileList)">
       <n-button secondary :loading="busy.imp">导入 JSON</n-button>
@@ -2164,14 +2184,27 @@
   <n-drawer-content title="价格变更记录" closable><CatalogHistory kind="price"/></n-drawer-content>
 </n-drawer>
 <AdminEditor :show="!!preview" @update:show="v=>{if(!v)preview=null}" title="确认价格影响" :wide="true"
-  :busy="busy.save" :danger="!!preview?.id" cancel="返回" :action="preview?.id ? '确认删除' : '确认保存'" @submit="confirm">
+  :busy="busy.save" :danger="!!(preview?.id || preview?.batch)" cancel="返回"
+  :action="preview?.batch ? '确认删除 '+nf(preview.batch.length)+' 条定价' : preview?.id ? '确认删除' : '确认保存'" @submit="confirm">
   <section class="ae-block ae-preview" v-if="preview">
+    <template v-if="preview.batch">
+      <h3>将删除 {{ nf(preview.batch.length) }} 条自定义定价</h3>
+      <p class="admin-impact">包括所有页面中符合筛选条件的定价。删除后重新匹配剩余规则和参考价，缺价的型号将无法调用。</p>
+      <details class="price-remove-list">
+        <summary>查看待删除的定价</summary>
+        <ul><li v-for="row in preview.batch" :key="row.id_str ?? row.id">
+          <strong>{{row.model_pattern}}</strong><span>{{gname(row.group_id) || '全局'}} · {{MODE[row.billing_mode]}}</span>
+        </li></ul>
+      </details>
+    </template>
+    <template v-else>
     <h3>{{ preview.rule.model_pattern }} · {{ gname(preview.rule.group_id) || '全局' }}</h3>
     <p v-if="preview.rule.use_own_price">所有分组将停止跟随 {{follows}} 的定价。</p>
     <div class="admin-impact">{{ preview.previous ? rateText(preview.previous) : '新增规则' }} → {{ preview.id ? '删除并重新匹配' : rateText(preview.rule) }}</div>
     <template v-if="!preview.id">
       <p v-if="preview.rule.billing_mode==='token'">每百万 Token 缓存读 \${{preview.rule.cache_read_price}}，缓存写 \${{preview.rule.cache_write_price}}</p>
       <div v-for="w in preview.rule.price_rules.windows" class="catalog-meta">{{w.calendar==='cn_weekday'?'周一至周五（中国节假日除外）':'每天'}} · 北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</div>
+    </template>
     </template>
     <p v-if="sample.date||sample.clock">试算时刻 · 北京时间 {{sample.date||'今天'}} {{sample.clock||'当前时间'}}</p>
     <p>共影响 {{ preview.impacts.length }} 项授权组合。试算包含分组倍率，只有余额扣费分组会扣款。历史账单保持原价。</p>

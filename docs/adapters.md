@@ -18,6 +18,8 @@
 
 在管理后台进入「号池管理」，分别查看授权账号和 Key。按渠道、分组与状态筛选后再选择操作对象。批量操作请先预览目标，状态变化导致预览失效时重新选择。导出结果可能含凭据，仅保存在受控位置。渠道或账号使用代理时先在「代理池」建立记录，停用前核查绑定关系。
 
+从账号池删除站点自管的登录账号时，先调用 `POST /api/admin/pool/preview`，再将目标编号和对应的 `versions` 传给 `POST /api/admin/pool/bulk`，操作为 `delete`。按账号检查预览，未预览、已变化或用户贡献的共享账号不会删除。核对每条执行结果。已删除账号的检测计划一并清除，历史用量保留。
+
 账号与模型的实际可用性取决于上架状态、账号凭据、模型白名单、分组、并发和额度。账号资料与维护逻辑见 [账号池](../src/pool.rs) 和 [检测任务](../src/gateway/diagnostics.rs)。
 
 - 文件导入预览不访问上游。GPT 支持 Codex `auth.json`、带账号身份的会话 JSON 和逐行 JWT。确认导入 `POST /api/admin/pool/import` 时传 `setup_models:true` 让新增账号保持待检，普通 Key 返回 `account_ids`，GPT 返回每项的 `account_id`。通过 `POST /api/admin/pool/accounts/{id}/models/detect` 传 `{"preview":true}` 可在不覆盖清单的情况下读取 `upstream_models`。

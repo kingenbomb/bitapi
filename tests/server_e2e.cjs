@@ -372,6 +372,44 @@ test('account groups follow explicit bindings and per-user rates override rather
   assert.equal(calls,3);
 });
 
+test('pricing batch preview binds the exact rules and routes, deletion keeps per-rule history', async t => {
+  const {start}=fixture(t);
+  const login={email:'batch@example.org',password:'batch-price-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const path='/api/admin/pricing';
+  const list=()=>api(path,null,token);
+  const price=(model_pattern,group_id=null)=>({model_pattern,group_id,billing_mode:'token',input_price:1,output_price:2});
+  const {group}=await api('/api/admin/models/options',{models:['test-price']},token);
+  const rules=[price('test-price'),price('test-price',group.id),price('keep')];
+  await api(path+'/import',{pricing:rules},token);
+  const {pricing,version}=await list();
+  const ids=pricing.filter(r=>r.model_pattern==='test-price').map(r=>r.id_str ?? r.id);
+  assert.equal(ids.length,2);
+  const preview=(remove_ids,status=200)=>api(path+'/preview',{remove_ids,version},token,status);
+  const remove=(remove_ids,delete_version,status=200)=>api(path,{remove_ids,delete_version},token,status,'DELETE');
+  await api(path,{remove_ids:ids},null,401,'DELETE');
+  await preview([],400);
+  await preview([String(ids[0])],400);
+  await preview([ids[0],ids[0]],400);
+  await preview([...ids,999],409);
+  const first=await preview(ids);
+  await remove(ids.slice(1),first.delete_version,409);
+  await api('/api/admin/channels',{name:'batch',base_url:'http://127.0.0.1:9900/v1',
+    models:['test-price'],api_key:'fixture',account:{group_ids:[group.id]}},token);
+  await remove(ids,first.delete_version,409);
+  assert.equal((await list()).pricing.length,3);
+  const fresh=await preview(ids);
+  assert.equal(fresh.impacts.length,1);
+  assert.equal(fresh.impacts[0].model,'test-price');
+  assert.equal(fresh.impacts[0].after,null);
+  assert.equal((await remove(ids,fresh.delete_version)).deleted,2);
+  await remove(ids,fresh.delete_version,409);
+  assert.deepEqual((await list()).pricing.map(r=>r.model_pattern),['keep']);
+  const {changes}=await api('/api/admin/catalog/history?kind=price',null,token);
+  assert.deepEqual(changes.filter(r=>!r.after && r.before?.model_pattern==='test-price').map(r=>r.target).sort(),ids.map(String).sort());
+});
+
 test('linked pricing follows changes by group without renaming the upstream model or repricing history', async t => {
   const {start,listen}=fixture(t),seen=[];
   const port=await listen(http.createServer(async(req,res)=>{

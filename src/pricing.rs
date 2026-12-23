@@ -726,6 +726,53 @@ fn save(c: &Connection, b: &Value, uid: i64) -> Result<i64> {
     c.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,after_json,created_at) VALUES('price',?,?,?,?,?)",params![id.to_string(),uid,before.to_string(),r.to_string(),now()])?;
     Ok(id)
 }
+fn remove_rule(tx: &Connection, uid: i64, id: &str) -> Result<()> {
+    let before = one(tx, "SELECT * FROM model_pricing WHERE id=?", [id])?;
+    if before.is_null() {
+        return Err(Error::missing());
+    }
+    tx.execute("DELETE FROM model_pricing WHERE id=?", [id])?;
+    tx.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,created_at) VALUES('price',?,?,?,?)",params![id,uid,before.to_string(),now()])?;
+    Ok(())
+}
+
+// Bind the preview to the complete selection and the catalog that uses it.
+fn removal(c: &Connection, book: &PriceBook, b: &Value) -> Result<(BTreeSet<i64>, String)> {
+    let selection = b["remove_ids"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Error::bad("请选择需要删除的定价"))?;
+    let mut ids = BTreeSet::new();
+    for entry in selection {
+        let id = crate::portal::record_id(entry)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Error::bad("定价编号无效"))?;
+        if !ids.insert(id) {
+            return Err(Error::bad("定价编号重复"));
+        }
+    }
+    if book
+        .rules
+        .iter()
+        .filter(|r| ids.contains(&int(&r["id"])))
+        .count()
+        != ids.len()
+    {
+        return Err(Error::conflict("定价已变化，请刷新列表"));
+    }
+    let catalog = crate::catalog::admin::delete_version(
+        c,
+        &crate::catalog::groups(c)?,
+        &crate::channels::policies(c)?,
+        book,
+        &crate::channels::load(c)?,
+    )?;
+    let version = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(catalog, &ids)).expect("JSON"),
+    ));
+    Ok((ids, version))
+}
+
 pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     let b = &cx.body;
     if cx.method == "POST" && path == ["preview"] {
@@ -738,6 +785,11 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
             .rules
             .iter()
             .filter(|x| gid == 0 || int(&x["group_id"]) == gid)
+            .cloned()
+            .map(|mut row| {
+                crate::portal::preserve_large_ids(&mut row, &["id"]);
+                row
+            })
             .collect::<Vec<_>>();
         return Ok(
             json!({"pricing":filtered,"links":rules.links,"version":rules.version(),"catalog":status(),"case_sensitive":!crate::edition::current().legacy_prices}),
@@ -758,13 +810,18 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                 }
                 Ok(json!({"ok":true,"id":id,"version":list(tx)?.version()}))
             }
-            ("DELETE", [id]) => {
-                let before = one(tx, "SELECT * FROM model_pricing WHERE id=?", [*id])?;
-                if before.is_null() {
-                    return Err(Error::missing());
+            ("DELETE", []) => {
+                let (ids, version) = removal(tx, &old, b)?;
+                if b["delete_version"] != version {
+                    return Err(Error::conflict("价格、分组或路由已改变，请重新预览"));
                 }
-                tx.execute("DELETE FROM model_pricing WHERE id=?", [*id])?;
-                tx.execute("INSERT INTO catalog_changes(kind,target,actor_id,before_json,created_at) VALUES('price',?,?,?,?)",params![id,uid,before.to_string(),now()])?;
+                for id in &ids {
+                    remove_rule(tx, uid, &id.to_string())?;
+                }
+                Ok(json!({"ok":true,"deleted":ids.len(),"version":list(tx)?.version()}))
+            }
+            ("DELETE", [id]) => {
+                remove_rule(tx, uid, id)?;
                 Ok(json!({"ok":true,"version":list(tx)?.version()}))
             }
             ("POST", ["import"]) => {
@@ -816,9 +873,18 @@ fn preview_time(b: &Value) -> Result<i64> {
 }
 
 fn preview(c: &Connection, b: &Value) -> Result<Value> {
-    let rule = validate(c, &b["rule"])?;
     let old = list(c)?;
     let mut new = old.clone();
+    if b.get("remove_ids").is_some() {
+        if b["version"] != old.version() {
+            return Err(Error::conflict("定价已变化，请刷新列表"));
+        }
+        let (ids, version) = removal(c, &old, b)?;
+        new.rules.retain(|r| !ids.contains(&int(&r["id"])));
+        let impacts = price_impacts(c, b, &old, &new, None)?;
+        return Ok(json!({"impacts":impacts,"delete_version":version,"version":old.version()}));
+    }
+    let rule = validate(c, &b["rule"])?;
     let mut prev = Value::Null;
     if let Some(i) = new.rules.iter().position(|row| {
         row["model_pattern"] == rule["model_pattern"] && row["group_id"] == rule["group_id"]
@@ -836,22 +902,34 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
     } else if prev.is_null() {
         return Err(Error::conflict("规则已删除"));
     }
-    let mut names = std::collections::BTreeSet::new();
+    let scope = if unlink {
+        None
+    } else {
+        rule["group_id"].as_i64()
+    };
+    let impacts = price_impacts(c, b, &old, &new, scope)?;
+    Ok(json!({"impacts":impacts,"version":old.version(),"previous":prev}))
+}
+
+fn price_impacts(
+    c: &Connection,
+    b: &Value,
+    old: &PriceBook,
+    new: &PriceBook,
+    scope: Option<i64>,
+) -> Result<Vec<Value>> {
+    let mut names = BTreeSet::new();
     let channels = crate::channels::load(c)?;
     let access = crate::pool::ModelAccess::load(c, &channels)?;
     for ch in &channels {
         names.extend(crate::keys::list_values(&ch["models"])?);
-    }
-    let pattern = text(&rule["model_pattern"]);
-    if !pattern.contains('*') {
-        names.insert(pattern.into());
     }
     let at = preview_time(b)?;
     let u = sample(b)?;
     let mut impacts = vec![];
     let policies = crate::channels::policies(c)?;
     for g in crate::catalog::groups(c)? {
-        if !unlink && !rule["group_id"].is_null() && rule["group_id"] != g["id"] {
+        if scope.is_some_and(|id| g["id"] != id) {
             continue;
         }
         let gid = int(&g["id"]);
@@ -878,14 +956,14 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
             {
                 continue;
             }
-            let before = rate(c, &old, name, gid)?;
-            let after = rate(c, &new, name, gid)?;
+            let before = rate(c, old, name, gid)?;
+            let after = rate(c, new, name, gid)?;
             if before != after {
                 impacts.push(json!({"model":name,"group":crate::catalog::info(&g),"before":quote(before)?,"after":quote(after)?}));
             }
         }
     }
-    Ok(json!({"impacts":impacts,"version":old.version(),"previous":prev}))
+    Ok(impacts)
 }
 
 pub fn sample(b: &Value) -> Result<Usage> {

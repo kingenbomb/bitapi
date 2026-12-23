@@ -260,10 +260,18 @@ pub(super) fn change(c: &Connection, aid: i64, action: &str, b: &Value) -> Resul
             {
                 return Err(Error::conflict("请先删除关联的 Spark 影子账号"));
             }
-            if (!native && kind(&row) != "key")
-                || !decode(&row["meta"], json!({}))["shared_by"].is_null()
-            {
-                return Err(Error::bad("仅支持站点管理的静态 API Key"));
+            if !decode(&row["meta"], json!({}))["shared_by"].is_null() {
+                return Err(Error::bad("不能从号池删除用户贡献的共享账号"));
+            }
+            // A legacy purge has no per-account preview. Only the reviewed
+            // admin batch can retire a managed login without a static Key.
+            if !native && kind(&row) != "key" {
+                if row["channel"] == "gpt" {
+                    return Err(Error::bad("请通过 GPT 授权入口管理此账号"));
+                }
+                if !b["versions"][aid.to_string()].is_string() {
+                    return Err(Error::conflict("删除登录账号前请先预览"));
+                }
             }
             c.execute("DELETE FROM pool_test_plans WHERE account_id=?", [aid])?;
             c.execute("DELETE FROM accounts WHERE id=?", [aid])?;
