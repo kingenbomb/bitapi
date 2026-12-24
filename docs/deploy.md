@@ -111,6 +111,8 @@ sudo journalctl -u bit-api.service -n 50
 
 ## 上线前核对
 
+会话选号与缓存计费升级需同时发布网关、控制台页面及对应静态资源。无需迁移或重算旧账。在隔离环境构建后运行 `node --test --test-name-pattern="upstream cache affinity" tests/server_e2e.cjs`，用模拟上游核对连续调用、切换账号和计费。上线后可在「调用记录 → 缓存命中率」按发布时间筛选新请求。
+
 1. 检查 `/health` 和 `/api/setup/status`，登录后确认管理员、用户组、充值与邮件开关。禁止在对外实例启用 `mock` 支付。
 2. 确认模型的发布范围、分组计费策略、默认渠道和端点。使用隔离的模拟上游检查流式输出、请求号和账本。
 3. 核对插件运行环境、密钥文件权限和备份目录。匿名入口与访问控制见[运维手册](operations.md)。

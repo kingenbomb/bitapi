@@ -888,6 +888,8 @@
       cacheWrite12h: snap.cache_write_ttl_valid ? snap.cache_write_12h_tokens : null,
       cacheWriteUnclassified: snap.cache_write_ttl_valid ? snap.cache_write_unclassified_tokens : null,
       cacheSplit: cacheSplit,
+      cacheMissing: row.token_source === "upstream" && snap.cache_usage_version >= 4 ? "无有效上报" : "未记录",
+      legacyCache: !snap.cache_usage_version && cacheRead == null && cacheWrite == null && ctx != null,
       /* 旧快照只保留合计，不能据此猜测读写分配。 */
       cache: cacheSplit ? cacheRead + cacheWrite
         : ctx == null ? null : Math.max(0, ctx - inTok),
@@ -1001,9 +1003,8 @@
       ] });
   };
   const usageTokens = (r) => {
-    const cache = r.cache == null ? "—" : nf(r.cache);
-    const read = r.cacheRead == null ? "—" : nf(r.cacheRead);
-    const write = r.cacheWrite == null ? "—" : nf(r.cacheWrite);
+    const read = r.cacheRead == null ? r.cacheMissing : nf(r.cacheRead);
+    const write = r.cacheWrite == null ? r.cacheMissing : nf(r.cacheWrite);
     /* 两层账本：上层请求用量，下层缓存读写。方向图标承担标签，数值独立对齐。 */
     const datum = (icon, value, tone, cached) => h("span", {
       class: ["usage-token-datum", cached ? "usage-token-cache" : null,
@@ -1031,7 +1032,7 @@
         tipRow("合计" + (r.cache == null ? "（不含未知缓存）" : ""),
           nf(r.i + r.o + (r.cache || 0)), undefined, true),
         r.cacheSplit ? null : h("div", { class: "usage-tip-note" },
-          "上游未报告或旧记录未保留的缓存读写量显示为 —，不由缓存命中量推算写入量。"),
+          "— 表示缺少有效记录，0 表示上游明确报告为零。未命中的输入不计为缓存写入。"),
       ] });
   };
   const usageCost = (r) => {

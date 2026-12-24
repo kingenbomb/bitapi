@@ -93,6 +93,86 @@ function fixture(t) {
 
 module.exports = { fixture };
 
+test('upstream cache affinity, read accounting and measured coverage survive failover', async t => {
+  const {start,listen}=fixture(t), seen=[];
+  let report={}, reject=0;
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const body=JSON.parse(raw);
+    seen.push(req.headers.authorization);
+    if(reject){
+      res.writeHead(reject,{'content-type':'application/json'});
+      reject=0;
+      return res.end('{"error":{"code":"not_available"}}');
+    }
+    const usage={prompt_tokens:10000,completion_tokens:100,total_tokens:10100,...report};
+    const model=body.model;
+    if(body.stream){
+      assert.equal(body.stream_options.include_usage,true);
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      const event=data=>'data: '+JSON.stringify(data)+'\n\n';
+      return res.end(event({model,choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}]})+
+        event({model,choices:[],usage})+'data: [DONE]\n\n');
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({model,choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage}));
+  }));
+  const login={email:'fixture@example.org',password:'login-screen-demo-1'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const model='cache-demo', account={group_ids:[1]}, endpoint='/api/admin/usage/cache/upstreams';
+  await api('/api/admin/channels',{name:'ag',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture-primary',account},token);
+  await api('/api/admin/channels/ag/keys',{keys:['fixture-secondary','fixture-third'],account},token);
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0.3,output_price:1.2,
+    cache_read_price:0.03,cache_write_price:0.3},token);
+  const key=(await api('/api/keys',{name:'fixture'},token)).key;
+  const send=async (id,fields,stream=false)=>{
+    report=fields;
+    const answer=await api('/v1/chat/completions',{model,messages:[{role:'user',content:'fixed prefix '+id}],
+      ...(stream?{stream,stream_options:{}}:{})},key,200,'POST',{'X-Request-ID':id});
+    if(stream) assert.match(answer,/\[DONE\]/);
+    const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
+    assert.equal(logs.length,1);
+    return logs[0];
+  };
+  const flat={prompt_cache_hit_tokens:8000,prompt_cache_miss_tokens:2000};
+  const a=await send('flat',flat);
+  const b=await send('mixed',{...flat,prompt_tokens_details:{cached_tokens:0}},true);
+  for(const log of [a,b]){
+    assert.equal(log.input_tokens,2000);
+    assert.equal(log.token_source,'upstream');
+    assert.equal(log.pricing_snapshot.cache_read_field,'prompt_cache_hit_tokens');
+    assert.equal(log.pricing_snapshot.cache_read_tokens,8000);
+    assert.equal(log.pricing_snapshot.cache_write_tokens,null);
+    assert.equal(log.pricing_snapshot.total_ctx,10000);
+    assert.ok(Math.abs(log.cost-0.00096)<1e-10);
+  }
+  const missing=await send('missing',{});
+  assert.equal(missing.pricing_snapshot.cache_read_tokens,null);
+  const zero=await send('zero',{prompt_tokens_details:{cached_tokens:0}});
+  assert.equal(zero.pricing_snapshot.cache_read_tokens,0);
+  assert.ok(Math.abs(zero.cost-0.00312)<1e-10);
+  assert.equal(new Set(seen).size,1);
+  for(const status of [429,503]){
+    reject=status;
+    const fallback=await send('fallback-'+status,{});
+    assert.notEqual(fallback.upstream_account_id,a.upstream_account_id);
+    assert.equal(seen.at(-2),seen[0]);
+    assert.notEqual(seen.at(-1),seen[0]);
+  }
+  await api(endpoint,null,null,401);
+  const {items}=await api(endpoint+'?channel=ag&model='+model,null,token);
+  assert.equal(items.length,2);
+  const [first,second]=items;
+  assert.equal(first.upstream_account_id,a.upstream_account_id);
+  assert.deepEqual([first.requests,first.reported,first.cache_read_tokens,first.total_input_tokens],[4,3,16000,30000]);
+  assert.deepEqual([second.requests,second.reported,second.cache_read_tokens,second.total_input_tokens],[2,0,null,null]);
+  assert.deepEqual((await api(endpoint+'?account_id='+first.upstream_account_id,null,token)).items,[first]);
+  assert.deepEqual((await api(endpoint+'?model=other',null,token)).items,[]);
+});
+
 test('model CRUD keeps explicit Key routes, grants, prices and past usage consistent', async t => {
   const {start, listen}=fixture(t), calls=[];
   const port=await listen(http.createServer(async(req,res)=>{
@@ -912,6 +992,7 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   assert.equal(await balance(), 24);
   const own = await api('/api/usage?request_id=once',null,buyer);
   const siteLogs = await api('/api/admin/usage?request_id=once',null,admin);
+  await api('/api/admin/usage/cache/upstreams',null,buyer,403);
   for (const entry of [own.recent[0],siteLogs.logs[0]]) {
     const snap=entry.pricing_snapshot;
     assert.equal(snap.request_id,'once');

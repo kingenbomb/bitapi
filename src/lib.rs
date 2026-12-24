@@ -943,6 +943,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                     | "/api/usage/cache/trend"
                     | "/api/admin/usage/cache"
                     | "/api/admin/usage/cache/trend"
+                    | "/api/admin/usage/cache/upstreams"
                     | "/api/leaderboard"
                     | "/api/site/ranking",
                 ) => {

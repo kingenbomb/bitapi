@@ -412,6 +412,7 @@ pub struct Usage {
     pub write: i64,
     pub units: i64,
     pub reported_read: Option<i64>,
+    pub read_field: Option<&'static str>,
     pub reported_write: Option<i64>,
     pub ttls: Option<(i64, i64)>,
 }
@@ -475,11 +476,6 @@ impl Usage {
         let details = v
             .get("prompt_tokens_details")
             .unwrap_or(&v["input_tokens_details"]);
-        let reported_read = v["cache_read_input_tokens"]
-            .as_i64()
-            .or_else(|| details["cached_tokens"].as_i64())
-            .map(|v| v.max(0));
-        let read = reported_read.unwrap_or(0);
         let split = details
             .get("cache_write_tokens_details")
             .filter(|v| !v.is_null())
@@ -505,7 +501,35 @@ impl Usage {
             })
             .map(|w| w.max(0));
         let write = reported_write.unwrap_or(0);
-        let uncached = if v.get("prompt_tokens").is_some() || details.is_object() {
+        // DeepSeek reports hits as a subset of total prompt tokens. Misses are
+        // ordinary input, never evidence of a cache write. Some proxies also send
+        // a zero placeholder in the OpenAI details alongside the actual hit count.
+        let inclusive = v.get("prompt_tokens").is_some() || details.is_object();
+        let valid_read = |n: &i64| *n >= 0 && (!inclusive || *n <= input - write);
+        let standard = [
+            ("cache_read_input_tokens", &v["cache_read_input_tokens"]),
+            ("cached_tokens", &details["cached_tokens"]),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.as_i64().filter(valid_read).map(|n| (field, n)));
+        let flat = v["prompt_cache_hit_tokens"]
+            .as_i64()
+            .filter(|&n| {
+                n >= 0
+                    && n <= input - write
+                    && v.get("prompt_cache_miss_tokens")
+                        .is_none_or(|m| m.as_i64() == Some(input - n))
+            })
+            .map(|n| ("prompt_cache_hit_tokens", n));
+        // Prefer the first positive measurement, retaining explicit zero when
+        // nothing hit. The same hit may appear in multiple equivalent fields.
+        let measurement = standard
+            .chain(flat)
+            .reduce(|a, b| if a.1 == 0 { b } else { a });
+        let read_field = measurement.map(|(field, _)| field);
+        let reported_read = measurement.map(|(_, n)| n);
+        let read = reported_read.unwrap_or(0);
+        let uncached = if inclusive || read_field == Some("prompt_cache_hit_tokens") {
             input.saturating_sub(read).saturating_sub(write).max(0)
         } else {
             input
@@ -517,6 +541,7 @@ impl Usage {
             write,
             units,
             reported_read,
+            read_field,
             reported_write,
             ttls,
             ..Self::default()
@@ -1116,6 +1141,51 @@ pub fn sample(b: &Value) -> Result<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_hit_aliases_do_not_double_count_or_invent_writes() {
+        let mut u =
+            json!({"prompt_tokens":100,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20});
+        for nested in [Value::Null, json!(0), json!(80)] {
+            u["prompt_tokens_details"]["cached_tokens"] = nested;
+            let m = Usage::upstream(&u, 1);
+            assert_eq!((m.input, m.read, m.reported_write), (20, 80, None));
+        }
+        let measure = |u: Value| {
+            let m = Usage::upstream(&u, 1);
+            (m.input, m.reported_read, m.reported_write)
+        };
+        assert_eq!(
+            measure(json!({"prompt_tokens":100,"prompt_cache_miss_tokens":80})),
+            (100, None, None)
+        );
+        assert_eq!(
+            measure(json!({"prompt_tokens":100,"prompt_cache_hit_tokens":0})),
+            (100, Some(0), None)
+        );
+        assert_eq!(
+            measure(
+                json!({"prompt_tokens":100,"prompt_cache_hit_tokens":80,"cache_write_tokens":10})
+            ),
+            (10, Some(80), Some(10))
+        );
+        assert_eq!(
+            measure(json!({"prompt_tokens":100,"prompt_cache_hit_tokens":101})),
+            (100, None, None)
+        );
+        assert_eq!(
+            measure(
+                json!({"prompt_tokens":100,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":30})
+            ),
+            (100, None, None)
+        );
+        assert_eq!(
+            measure(
+                json!({"input_tokens":20,"cache_read_input_tokens":80,"cache_creation_input_tokens":7})
+            ),
+            (20, Some(80), Some(7))
+        );
+    }
+
     #[test]
     fn peak_prices_follow_beijing_dates_and_leave_daily_windows_unchanged() {
         let mut p = json!({"billing_mode":"token","input_price":0.15,"cache_read_price":0.003,

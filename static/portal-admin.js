@@ -5332,8 +5332,82 @@
 
   /* ---------------- tab 日志:全站用量明细 ---------------- */
 
+  const UpstreamCache = {
+    props: ["filters"], emits: ["close","inspect"], components: { Load },
+    setup(props, { emit }) {
+      const result = ref(null), channel = ref(props.filters.channel || null);
+      const { signal, currentSession } = P.usePageSession(() => { result.value = null; });
+      const state = useFetch(() => api("GET","/admin/usage/cache/upstreams"+qs(props.filters,{keepAll:true}),
+        undefined,{signal, timeout:20000}), data => { if (currentSession()) result.value = data; });
+      const rows = computed(() => {
+        const items = result.value?.items || [];
+        if (channel.value) return items.filter(r => r.channel === channel.value);
+        const channels = new Map();
+        for (const item of items) {
+          const row = channels.get(item.channel) || {channel:item.channel, requests:0, reported:0,
+            cache_read_tokens:0, total_input_tokens:0};
+          for (const k of ["requests","reported","cache_read_tokens","total_input_tokens"]) row[k] += Number(item[k] || 0);
+          channels.set(row.channel,row);
+        }
+        return [...channels.values()].sort((a,b) => b.requests-a.requests);
+      });
+      const page = ref(1);
+      watch(channel, () => { page.value = 1; });
+      const rate = r => r.total_input_tokens ? 100*r.cache_read_tokens/r.total_input_tokens : null;
+      const percent = r => rate(r)==null ? "—" : fmt(rate(r),2)+"%";
+      const account = r => r.upstream_account_id ? "#"+r.upstream_account_id : "未记录";
+      const count = key => r => r.reported ? nf(r[key]) : "—";
+      const link = (text, click) => h(naive.NButton,{text:true,type:"primary",onClick:click},()=>text);
+      const columns = computed(() => [
+        {title:channel.value?"上游账号":"渠道", key:"source", minWidth:144, fixed:"left",
+          render:r=>channel.value ? account(r) :
+            link(r.channel,()=>{channel.value=r.channel;})},
+        {title:"读取命中率",key:"rate",width:126,align:"right",sorter:(a,b)=>(rate(a)??-1)-(rate(b)??-1),
+          render:r=>rate(r)==null ? muted("—") : h("strong",MONO_ATTR,percent(r))},
+        {title:"有效上报 / 成功",key:"reported",width:152,align:"right",render:r=>nf(r.reported)+" / "+nf(r.requests)},
+        {title:"命中 Token",key:"cache_read_tokens",width:130,align:"right",render:count("cache_read_tokens")},
+        {title:"计入输入 Token",key:"total_input_tokens",width:148,align:"right",render:count("total_input_tokens")},
+        {title:"操作",key:"action",width:102,align:"right",render:r=>link("查看记录",()=>emit("inspect",r,result.value))},
+      ]);
+      return {...state, result, channel, columns, rows, absTime, compact:useCompactList(), page, nf, percent, account};
+    },
+    template: `
+<n-modal :show="true" preset="card" title="上游缓存命中率" style="width:min(900px,96vw)" @update:show="v=>{if(!v)$emit('close')}">
+  <Load :loading="loading" :error="error" :on-retry="reload">
+    <n-space vertical :size="14" v-if="result">
+      <div class="admin-split">
+        <div class="record-actions">
+          <n-button v-if="channel && !filters.channel" text type="primary" @click="channel=null">全部渠道</n-button>
+          <strong>{{channel ? channel+' · 上游账号' : '按渠道汇总'}}</strong>
+        </div>
+        <n-text depth="3">{{filters.since?'':'近 24 小时 · '}}{{absTime(result.since)}} 至 {{absTime(result.until)}}</n-text>
+      </div>
+      <div v-if="compact && rows.length" class="admin-mobile-list">
+        <article v-for="r in rows.slice((page-1)*6,page*6)" :key="r.upstream_account_id ?? r.channel">
+          <div class="admin-split">
+            <strong v-if="channel">{{account(r)}}</strong>
+            <n-button v-else text type="primary" @click="channel=r.channel">{{r.channel}}</n-button>
+            <strong>命中率 {{percent(r)}}</strong>
+          </div>
+          <small v-if="r.reported">命中 {{nf(r.cache_read_tokens)}} / {{nf(r.total_input_tokens)}} 个输入 Token</small>
+          <div class="admin-split">
+            <span>有效上报 {{nf(r.reported)}} / 成功 {{nf(r.requests)}}</span>
+            <n-button text type="primary" @click="$emit('inspect',r,result)">查看记录</n-button>
+          </div>
+        </article>
+        <n-pagination v-if="rows.length>6" v-model:page="page" :page-size="6" :item-count="rows.length" simple/>
+      </div>
+      <n-data-table v-else-if="rows.length" :key="channel" :columns="columns" :data="rows" size="small" :bordered="false"
+        :scroll-x="802" :max-height="380" :pagination="rows.length>10?{pageSize:10}:false" />
+      <n-empty v-else description="当前筛选范围内没有成功的上游请求"/>
+      <n-text depth="3">命中率 = 缓存读取 Token ÷ 同批请求的总输入 Token。仅统计成功且上报有效读取量的请求，包含明确上报的 0。缺少数据时显示 —。{{channel?'':'点击渠道名查看各账号。'}}</n-text>
+    </n-space>
+  </Load>
+</n-modal>`,
+  };
+
   const Logs = {
-    components: { Load, Pills, AdminIntro },
+    components: { Load, Pills, AdminIntro, UpstreamCache },
     setup() {
       const rows = ref([]);
       const total = ref(0);
@@ -5366,7 +5440,7 @@
       const threshold = ref(latency.find(t=>t.value===route.get("latency"))?.value || "all");
       const empty = () => ({ ...Object.fromEntries(Object.keys(searchFields).map(k=>[k,null])),keyword:"",client_ip:"",reason:null,email:"",model:"",channel:null,span:null,failed:false,uid:"",rid:"",keyId:"" });
       const f = reactive({...empty(),model:route.get("model") || "",channel:route.get("channel") || null,
-        failed:route.get("end_reason") === "failed", uid:route.get("user_id") || "",
+        failed:route.get("end_reason") === "failed", uid:route.get("user_id") || "", account_id:route.get("account_id") || null,
         rid:route.get("request_id") || "",keyId:route.get("api_key_id") || ""});
       const params = () => ({
         ...Object.fromEntries(Object.keys(searchFields).filter(k=>!["min_ms","min_first_ms"].includes(k))
@@ -5420,12 +5494,24 @@
       const reset = () => { Object.assign(f,empty()); threshold.value="all"; preset.value = 0; query(); };
       const chanOpts = computed(() => chans.value.map(c => ({ label:c.name,value:c.name })));
       const focusUser = r => { f.uid = String(r.userId); f.email = ""; query(); };
+      const cacheFilters = ref(null);
+      watch(s.ready, ready => { if (!ready) cacheFilters.value = null; });
+      const inspectCache = (row, range) => {
+        cacheFilters.value = null;
+        f.channel = row.channel;
+        if (row.upstream_account_id) f.account_id = String(row.upstream_account_id);
+        f.span = [range.since*1000, range.until*1000];
+        preset.value = null;
+        f.reason = "done";
+        f.failed = false;
+        query();
+      };
       const cols = usageColumns(s.openDetail, focusUser, s.ready, s.copyId);
       const rowClass = r => !r.ok ? "row-err" : "";
       const moreCount = computed(() => ["uid","email","keyId","client_ip","reason",...Object.keys(searchFields)]
         .filter(key => f[key] != null && f[key] !== "").length);
       return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,
-        ...P.UI.usageLayout(cols,true),
+        ...P.UI.usageLayout(cols,true), cacheFilters, params, inspectCache,
         ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
         reset, nf, fmt, usd: P.usageAmount, MONO,
         absTime, END_TEXT, tpsOf,
@@ -5445,6 +5531,7 @@
         <MetricsPill label="TPM" tone="tpm" :value="live.tpm?.toFixed(1)??'—'" title="近 5 分钟平均每分钟 Token 数"/>
       </div>
       <div class="record-actions">
+        <n-button :disabled="!ready" @click="cacheFilters=params()">缓存命中率</n-button>
         <n-checkbox v-model:checked="auto">自动刷新速率</n-checkbox>
         <RefreshButton class="record-refresh" :loading="loading" @refresh="refreshMetrics();reload()"/>
       </div>
@@ -5504,6 +5591,7 @@
     </Load>
   </RecordPanel>
 </div>
+<UpstreamCache v-if="cacheFilters" :filters="cacheFilters" @close="cacheFilters=null" @inspect="inspectCache"/>
 <n-drawer class="usage-drawer" :show="!!detail" width="min(440px, 100vw)" placement="right"
   @update:show="(v) => { if (!v) detail = null; }">
   <n-drawer-content v-if="detail" title="请求详情" closable>
@@ -5544,8 +5632,8 @@
         <n-descriptions-item label="Token">输入 {{ nf(detail.i) }} · 输出 {{ nf(detail.o) }}
           · 计量 {{ detail.tokenSource || '—' }}</n-descriptions-item>
         <n-descriptions-item v-for="part in detail.imageParts" :key="part.name" :label="part.name">{{ nf(part.count) }} Token · {{usd(part.price)}} /M</n-descriptions-item>
-        <n-descriptions-item label="缓存读取">{{ detail.cacheRead == null ? '未记录' : nf(detail.cacheRead) }}</n-descriptions-item>
-        <n-descriptions-item label="缓存写入">{{ detail.cacheWrite == null ? '未记录' : nf(detail.cacheWrite) }}</n-descriptions-item>
+        <n-descriptions-item label="缓存读取">{{ detail.cacheRead == null ? detail.cacheMissing : nf(detail.cacheRead) }}</n-descriptions-item>
+        <n-descriptions-item label="缓存写入">{{ detail.cacheWrite == null ? detail.cacheMissing : nf(detail.cacheWrite) }}</n-descriptions-item>
         <n-descriptions-item v-if="detail.cacheWrite30m != null" label="写入 · 30 分钟">
           {{ nf(detail.cacheWrite30m) }} token<span v-if="detail.px?.cw30 != null"> · {{ usd(detail.px.cw30) }} /M</span></n-descriptions-item>
         <n-descriptions-item v-if="detail.cacheWrite12h != null" label="写入 · 12 小时">
@@ -5554,7 +5642,8 @@
           {{ nf(detail.cacheWriteUnclassified) }} token · 基础写入价</n-descriptions-item>
         <n-descriptions-item v-if="detail.cacheWriteTTLValid === false" label="写入分档">
           上游分档不完整或合计不符，按合计和基础写入价结算</n-descriptions-item>
-        <n-descriptions-item v-if="!detail.cacheSplit && detail.cache != null" label="历史缓存">
+        <n-descriptions-item v-if="detail.snapshot.cache_read_field" label="读取字段">{{detail.snapshot.cache_read_field}}</n-descriptions-item>
+        <n-descriptions-item v-if="detail.legacyCache" label="历史缓存">
           合计 {{ nf(detail.cache) }} token，未保存读写明细</n-descriptions-item>
         <n-descriptions-item label="费用">计量 {{ usd(detail.cost) }} · 原价 {{ usd(detail.list) }}
           <template v-if="detail.ratio != null && detail.ratio !== 1"> · 倍率 {{ detail.ratio }}x</template>

@@ -868,18 +868,31 @@ fn codex_cache_session(route: &Route, session: &str) -> String {
     privacy::digest(&format!("{}:{session}", route.aid))
 }
 
-fn prefer_gpt_session(choices: &mut [Route], session: &str, preferred: Option<i64>) {
+fn prefer_cache_session(
+    choices: &mut [Route],
+    session: &str,
+    preferred: Option<i64>,
+    chat_model: Option<&str>,
+) {
     // routes() already orders channels and account priorities. Only break ties within a tier.
     for tier in
         choices.chunk_by_mut(|a, b| a.name == b.name && a.account_priority == b.account_priority)
     {
-        if tier[0].provider != "gpt" {
-            continue;
+        if tier[0].provider == "gpt" {
+            for route in tier.iter_mut() {
+                route.codex_session = codex_cache_session(route, session);
+            }
+            tier.sort_by(|a, b| b.codex_session.cmp(&a.codex_session));
+        } else if let Some(model) = chat_model
+            && tier.len() > 1
+            && matches!(tier[0].provider.as_str(), "openai" | "anthropic-messages")
+        {
+            // Rendezvous hashing keeps the preferred account and the fallback order
+            // stable across last_used_at changes, without storing any prompt data.
+            tier.sort_by_cached_key(|r| {
+                Reverse(privacy::digest(&format!("{}:{session}:{model}", r.aid)))
+            });
         }
-        for route in tier.iter_mut() {
-            route.codex_session = codex_cache_session(route, session);
-        }
-        tier.sort_by(|a, b| b.codex_session.cmp(&a.codex_session));
     }
     // A previous_response_id can only continue on its original account.
     if let Some(id) = preferred {
@@ -1173,8 +1186,16 @@ async fn forward(
                     } else {
                         None
                     };
-                    if preferred.is_some() || choices.iter().any(|r| r.provider == "gpt") {
-                        prefer_gpt_session(&mut choices, &cache_session_key(&q, &who), preferred);
+                    if preferred.is_some()
+                        || choices.iter().any(|r| r.provider == "gpt")
+                        || kind == "chat" && choices.len() > 1
+                    {
+                        prefer_cache_session(
+                            &mut choices,
+                            &cache_session_key(&q, &who),
+                            preferred,
+                            (kind == "chat").then_some(model),
+                        );
                     }
                     let mut options = choices.into_iter();
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)
@@ -1255,8 +1276,12 @@ async fn forward(
                 }
             }
         }
-        if ticket.stream && !route.responses_upstream && attempt["stream_options"].is_null() {
-            attempt["stream_options"] = json!({"include_usage":true});
+        if ticket.stream
+            && !route.responses_upstream
+            && (attempt["stream_options"].is_null() || attempt["stream_options"].is_object())
+            && attempt["stream_options"].get("include_usage").is_none()
+        {
+            attempt["stream_options"]["include_usage"] = json!(true);
         }
         attempt["model"] = json!(route.mapped);
         channels::apply_param_override(&mut attempt, &route.param_override);
@@ -1276,8 +1301,15 @@ async fn forward(
             Err(e) => (e.0.as_u16(), e, None),
         };
         diagnostics::rejected(&app, &route, status).await;
+        // Only fail over on an explicit rejection before output. A transport
+        // error or interrupted stream may already have produced billable tokens.
+        let unavailable = status == 503
+            && failed_response.is_some()
+            && route.provider == "openai"
+            && !route.responses_upstream
+            && continuation.as_ref().is_none_or(|h| h.preferred.is_none());
         if attempts < MAX_ATTEMPTS
-            && matches!(status, 401..=403 | 429)
+            && (matches!(status, 401..=403 | 429) || unavailable)
             && kind == "chat"
             && let Ok((other, acquired, token)) =
                 choose_probe(&app, &mut pending, &route.param_override).await
@@ -1855,18 +1887,54 @@ mod tests {
         ];
         let ids = |r: &[Route]| r.iter().map(|v| v.aid).collect::<Vec<_>>();
         for hint in ["one", "two", "three", "four"] {
-            prefer_gpt_session(&mut routes, hint, None);
+            prefer_cache_session(&mut routes, hint, None, Some("model"));
             let first = ids(&routes);
             assert_eq!((first[0], first[3], first[4]), (7, 3, 8));
             assert!(routes[0].codex_session.is_empty());
             assert_eq!(routes[1].codex_session.len(), 64);
             routes.swap(1, 2);
-            prefer_gpt_session(&mut routes, hint, None);
+            prefer_cache_session(&mut routes, hint, None, Some("model"));
             assert_eq!(ids(&routes), first);
         }
-        prefer_gpt_session(&mut routes, "four", Some(3));
+        prefer_cache_session(&mut routes, "four", Some(3), Some("model"));
         assert_eq!(routes[0].aid, 3);
         assert_eq!(routes[1].aid, 7);
+    }
+
+    #[test]
+    fn compatible_chat_affinity_stays_inside_the_eligible_tier() {
+        for provider in ["openai", "anthropic-messages"] {
+            let route = |name: &str, aid, account_priority| Route {
+                provider: provider.into(),
+                name: name.into(),
+                aid,
+                account_priority,
+                ..Default::default()
+            };
+            let mut routes = [
+                route("ag", 1, 1),
+                route("ag", 2, 1),
+                route("ag", 3, 2),
+                route("backup", 4, 1),
+            ];
+            let mut first = std::collections::HashSet::new();
+            for n in 0..32 {
+                let session = n.to_string();
+                prefer_cache_session(&mut routes, &session, None, Some("model"));
+                let winner = routes[0].aid;
+                first.insert(winner);
+                routes.swap(0, 1);
+                prefer_cache_session(&mut routes, &session, None, None);
+                assert_ne!(routes[0].aid, winner);
+                prefer_cache_session(&mut routes, &session, None, Some("model"));
+                assert_eq!(
+                    (routes[0].aid, routes[2].aid, routes[3].aid),
+                    (winner, 3, 4)
+                );
+                assert!(routes.iter().all(|r| r.codex_session.is_empty()));
+            }
+            assert_eq!(first.len(), 2);
+        }
     }
 
     #[test]

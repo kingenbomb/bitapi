@@ -744,8 +744,11 @@ impl Ticket {
         if !self.subscription.is_null() {
             snap["subscription"] = self.subscription.clone();
         }
-        snap["cache_usage_version"] = json!(3);
+        snap["cache_usage_version"] = json!(4);
         snap["cache_read_tokens"] = json!(meter.reported_read);
+        if let Some(field) = meter.read_field {
+            snap["cache_read_field"] = json!(field);
+        }
         snap["cache_write_tokens"] = json!(meter.reported_write);
         if !self.price["id"].is_null() {
             snap["pricing_id"] = self.price["id"].clone();

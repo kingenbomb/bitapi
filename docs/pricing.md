@@ -103,7 +103,8 @@ actual_cost = cost × group.rate_multiplier × effort_multiplier × time_multipl
 `input_tokens_details.cached_tokens/cache_write_tokens`，以及 Anthropic 的
 `cache_read_input_tokens/cache_creation_input_tokens`。OpenAI 总输入包含缓存，
 结算先扣除缓存部分再分别计价；转为 Anthropic 响应时同样只把普通输入放进 `input_tokens`。
-未上报的缓存量记为 `null`，日志显示 `—`；明确上报的 `0` 保留为 `0`。
+[DeepSeek 缓存用量](https://api-docs.deepseek.com/zh-cn/guides/kv_cache/)中的 `prompt_cache_hit_tokens` 计入缓存读取。若同时提供 `prompt_cache_miss_tokens`，两项之和须与总输入一致。未命中量不推算为写入量。相同命中量只计一次，兼容字段为零且有有效的正数命中时采用正数。
+有效读取量的来源字段记入 `pricing_snapshot.cache_read_field`。未上报的缓存量记为 `null`，日志显示 `—`。明确上报的 `0` 保留为 `0`。
 旧记录中无法区分来源的写入 `0` 显示为未知，不再从首次缓存命中推算写入，也不据此补扣历史费用。
 
 OpenAI `cache_write_tokens_details.ttl_30m_tokens/ttl_12h_tokens` 在 Chat、Responses、

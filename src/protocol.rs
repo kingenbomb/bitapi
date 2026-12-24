@@ -239,9 +239,15 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
     } else {
         let total = i.saturating_add(count.read).saturating_add(count.write);
         let mut v = json!({"input_tokens":total,"output_tokens":o,"total_tokens":total.saturating_add(o),
-            "input_tokens_details":{"cached_tokens":count.read},"output_tokens_details":{"reasoning_tokens":0}});
+            "input_tokens_details":{},"output_tokens_details":{"reasoning_tokens":0}});
         if u["prompt_tokens_details"].is_object() {
             v["input_tokens_details"] = u["prompt_tokens_details"].clone();
+        }
+        if let Some(read) = count.reported_read {
+            v["input_tokens_details"]["cached_tokens"] = json!(read);
+        }
+        if let Some(write) = count.reported_write {
+            v["input_tokens_details"]["cache_write_tokens"] = json!(write);
         }
         if u["completion_tokens_details"].is_object() {
             v["output_tokens_details"] = u["completion_tokens_details"].clone();

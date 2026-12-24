@@ -146,10 +146,18 @@ fn usage(v: &Value) -> Value {
     let (Some(i), Some(o)) = (v["input_tokens"].as_u64(), v["output_tokens"].as_u64()) else {
         return Value::Null;
     };
-    let read = v["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    let write = v["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-    let input = i.saturating_add(read).saturating_add(write);
-    json!({"prompt_tokens":input,"completion_tokens":o,"total_tokens":input.saturating_add(o),"prompt_tokens_details":{"cached_tokens":read,"cache_write_tokens":write}})
+    let mut input = i;
+    let mut details = json!({});
+    for (source, target) in [
+        ("cache_read_input_tokens", "cached_tokens"),
+        ("cache_creation_input_tokens", "cache_write_tokens"),
+    ] {
+        if let Some(count) = v[source].as_u64() {
+            input = input.saturating_add(count);
+            details[target] = json!(count);
+        }
+    }
+    json!({"prompt_tokens":input,"completion_tokens":o,"total_tokens":input.saturating_add(o),"prompt_tokens_details":details})
 }
 fn stop(v: &Value) -> Result<&'static str> {
     Ok(match text(v) {

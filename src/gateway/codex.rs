@@ -205,8 +205,14 @@ fn usage(u: &Value) -> Value {
     if !u.is_object() {
         return Value::Null;
     }
-    json!({"prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],"total_tokens":u["total_tokens"],
-        "prompt_tokens_details":u["input_tokens_details"],"completion_tokens_details":u["output_tokens_details"]})
+    let mut chat = json!({"prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],"total_tokens":u["total_tokens"],
+        "prompt_tokens_details":u["input_tokens_details"],"completion_tokens_details":u["output_tokens_details"]});
+    for field in ["prompt_cache_hit_tokens", "prompt_cache_miss_tokens"] {
+        if let Some(value) = u.get(field) {
+            chat[field] = value.clone();
+        }
+    }
+    chat
 }
 fn finish(r: &Value) -> &'static str {
     if r["status"] == "incomplete" {

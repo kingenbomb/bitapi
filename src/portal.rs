@@ -229,7 +229,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("PUT", ["wallet", "warning"]) => statements::warning(c, uid, &cx.body),
         (_, ["ops", path @ ..]) => staff::handle(c, cx, u, path),
         ("GET", ["usage"]) => reports::usage(c, cx, Some(uid)),
-        ("GET", ["admin", "usage"]) => reports::usage(c, cx, None),
+        ("GET", ["admin", "usage"]) | ("GET", ["admin", "usage", "cache", "upstreams"]) => {
+            reports::usage(c, cx, None)
+        }
         ("GET", ["admin", "stats"]) => reports::stats(c, cx.n("days", 14).clamp(1, 90)),
         ("GET", ["usage", "live"]) => reports::live(c, Some(uid)),
         ("GET", ["admin", "usage", "live"]) => reports::live(c, None),

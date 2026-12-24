@@ -12,6 +12,8 @@
 
 原生 GPT 按用户、密钥和分组隔离会话。客户端可传 `prompt_cache_key`，或依次使用 `session_id`、`x-session-id`、`x-codex-session-id` 请求头。网关取首个非空值，结合授权范围和上游账号生成会话标识，未指定时按授权范围生成。相同会话优先复用同渠道、同优先级内的账号，`previous_response_id` 续聊优先使用原账号。上游是否命中提示缓存以实际用量为准。
 
+OpenAI 兼容和 Anthropic Messages 对话在同一渠道、同一优先级内优先复用账号。网关按用户、密钥、分组和对外模型区分请求，再取 `prompt_cache_key` 或请求头 `session_id`、`x-session-id`、`x-codex-session-id` 中首个非空值区分会话。未传时按上述授权范围与模型选号。渠道权重、并发、限速、分组、可用状态和额度仍然生效。普通 Chat 上游在输出前明确返回 HTTP 503 时也可换号，网络超时或输出中断不重放。复用账号不能保证上游命中缓存。
+
 原生 GPT 的 WebSocket 默认关闭。在号池中编辑账号，选择「跨轮重连」可逐轮建立上游连接，选择「保持上游连接」只在同一客户端连接内复用。切换会话、账号、凭据、代理或覆盖请求头时重新连接。网页专用生图和部分自定义传输选项不受支持。生图请使用支持该能力的兼容渠道。运行 `cargo test --locked --test rust_gateway native_authorization_single_use_and_streaming` 可用本地模拟服务检查会话隔离、连接复用和扣费。
 
 ## 账号管理

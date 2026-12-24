@@ -12,6 +12,13 @@ const old = context.normUsage(row);
 assert.equal(old.cacheRead, 32000);
 assert.equal(old.cacheWrite, null, "old default zero must not pretend to be a reported write counter");
 assert.equal(old.cache, 32000);
+const measured = context.normUsage({ ...row, token_source: "upstream",
+  pricing_snapshot: { cache_usage_version: 4, total_ctx: 179, cache_read_tokens: 0, cache_write_tokens: null } });
+assert.equal(measured.cacheRead, 0);
+assert.equal(measured.cacheWrite, null);
+assert.equal(measured.cacheMissing, "无有效上报");
+assert.equal(measured.legacyCache, false);
+assert.equal(old.cacheMissing, "未记录");
 for (const write of [0, 100, null]) {
   const current = context.normUsage({ ...row, pricing_snapshot: { ...row.pricing_snapshot, cache_usage_version: 2, cache_write_tokens: write } });
   assert.equal(current.cacheWrite, write);

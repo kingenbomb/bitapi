@@ -1215,11 +1215,11 @@
               {{ nf(detail.o) }}</span></n-descriptions-item>
           <n-descriptions-item label="缓存读取 token">
             <span :style="MONO" style="color:#3f6b8a;font-weight:650">
-              {{ detail.cacheRead == null ? '—' : nf(detail.cacheRead) }}</span>
+              {{ detail.cacheRead == null ? detail.cacheMissing : nf(detail.cacheRead) }}</span>
           </n-descriptions-item>
           <n-descriptions-item label="缓存写入 token">
             <span :style="MONO" style="color:#97882f;font-weight:650">
-              {{ detail.cacheWrite == null ? '—' : nf(detail.cacheWrite) }}</span>
+              {{ detail.cacheWrite == null ? detail.cacheMissing : nf(detail.cacheWrite) }}</span>
           </n-descriptions-item>
           <n-descriptions-item label="判定量 ctx">
             <span :style="MONO" style="color:#4a6fa5;font-weight:650">
@@ -1247,7 +1247,7 @@
         </n-descriptions>
         <n-text depth="3" v-if="!detail.cacheSplit && detail.mode!=='unmetered'"
           style="font-size:11px;display:block;margin-top:5px">
-          此记录未保存缓存读写明细。<template v-if="detail.cache != null">
+          缺少的读写数据不按零计算命中率。<template v-if="detail.legacyCache">
             缓存合计 {{ nf(detail.cache) }} token。</template>
         </n-text>
       </div>

@@ -191,8 +191,16 @@ fn range(cx: &Call) -> (&str, i64) {
 pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
     let admin = uid.is_none();
     let (span, default) = range(cx);
-    let since = cx.n("since", if admin { 0 } else { default });
-    let until = cx.n("until", 0);
+    let upstream_cache = admin && cx.path.ends_with("/cache/upstreams");
+    let (since, until) = if upstream_cache {
+        let until = cx.n("until", now() + 1);
+        (cx.n("since", until.saturating_sub(DAY)), until)
+    } else {
+        (
+            cx.n("since", if admin { 0 } else { default }),
+            cx.n("until", 0),
+        )
+    };
     let (mut w, mut p) = scope(uid, since);
     let exporting = cx.path.ends_with("/export.csv");
     let (limit, offset) = if exporting {
@@ -294,6 +302,26 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         let request_key = usage_id_sql!("", "");
         w.push_str(&format!(" AND (instr(lower(l.model),lower(?))>0 OR instr({request_key},?)>0 OR l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?))>0 OR instr(lower(display_name),lower(?))>0) OR l.api_key_id IN (SELECT id FROM api_keys WHERE instr(lower(name),lower(?))>0))"));
         p.extend(vec![json!(keyword); 5]);
+    }
+    if upstream_cache {
+        // Use the same filters as the log list, before pagination. Daily totals
+        // cannot tell us which inputs had a measured read (including a real 0).
+        let sql = format!("WITH calls AS (
+            SELECT l.channel,l.upstream_account_id,
+                CASE WHEN l.token_source='upstream' THEN json_extract({SNAP},'$.cache_read_tokens') END rd,
+                json_extract({SNAP},'$.total_ctx') inputs
+            FROM usage_logs l WHERE {w} AND {reason}='done' AND coalesce(l.channel,'')<>''
+        ), measured AS (
+            SELECT *,inputs>0 AND rd BETWEEN 0 AND inputs AS known FROM calls
+        )
+        SELECT channel,upstream_account_id,count(*) requests,count(*) FILTER(WHERE known) reported,
+            sum(rd) FILTER(WHERE known) cache_read_tokens,sum(inputs) FILTER(WHERE known) total_input_tokens
+        FROM measured GROUP BY channel,upstream_account_id ORDER BY channel,requests DESC,upstream_account_id");
+        let mut items = rows(c, &sql, params_from_iter(p.iter().map(bind)))?;
+        for row in &mut items {
+            portal::preserve_large_ids(row, &["upstream_account_id"]);
+        }
+        return Ok(json!({"items":items, "since":since, "until":until}));
     }
     let tx = c.unchecked_transaction()?;
     let mut totals = if exporting {
