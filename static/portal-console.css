@@ -1284,6 +1284,21 @@ html.dark .console-primary-nav a:is(:hover,[aria-current]) { color:var(--console
 .request-copy svg { vertical-align:middle; }
 
 /* 模型管理与对比费用 */
+.pool-upstreams { padding:0 18px 16px; }
+.pool-upstream-head { padding:9px 0 12px; }
+.pool-upstreams .admin-identity { display:inline-flex; gap:6px; align-items:center; }
+.pool-upstream-head .admin-identity { font-size:15px; }
+.pool-upstream-head .admin-identity b { color:var(--console-muted); font-size:13px; font-variant-numeric:tabular-nums; }
+.pool-upstreams button.console-text-link { background:none; border:0; padding:0; cursor:pointer; font:inherit; }
+.pool-upstreams .admin-channel-cards { max-height:min(460px,58vh); overflow:auto; }
+.pool-upstreams .admin-channel-url { display:block; max-width:min(36vw,490px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pool-upstreams .admin-channel-cards .admin-channel-url { max-width:100%; }
+.pool-upstreams + .pool-table-toolbar { border-top:1px solid var(--console-line); }
+@media(max-width:760px) {
+  .pool-upstreams { padding:0 12px 12px; }
+  .pool-upstreams .admin-channel-cards article { padding:12px; }
+  .pool-upstreams .admin-channel-cards article > div:last-child { overflow-x:auto; }
+}
 .pool-channel-tools,.price-rule-tools {margin-bottom:18px}
 .pool-channel-scopes {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:16px}
 .pool-channel-scopes button {font:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:7px;min-height:36px;padding:6px 12px;border:1px solid var(--console-line);background:var(--console-surface);color:var(--console-muted);border-radius:8px}

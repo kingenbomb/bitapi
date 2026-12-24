@@ -908,8 +908,13 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
             return Err(Error::conflict("该渠道不可修改"));
         }
     } else {
-        c.execute("INSERT INTO channels(name,type,base_url,chat_path,models,model_map,headers,param_override,timeout,key_concurrency,notes,video_specs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        let added = c.execute("INSERT INTO channels(name,type,base_url,chat_path,models,model_map,headers,param_override,timeout,key_concurrency,notes,video_specs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING",
             params![name,typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),over.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),now()])?;
+        if added == 0 {
+            return Err(Error::conflict(format!(
+                "渠道 {name} 已存在，请在号池对应行导入 Key 或编辑渠道"
+            )));
+        }
         if let Some(k) = b["api_key"].as_str().filter(|k| !k.is_empty())
             && import(c, &name, k.trim(), &b["account"])?.is_none()
         {
@@ -923,7 +928,15 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
     Ok(json!({"ok":true,"name":name,"channel":row}))
 }
 pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<String>> {
-    market::lifecycle::check(c, &format!("channel.{name}"))?;
+    // A removed built-in plugin does not own a custom channel that reuses its name.
+    if scalar(
+        c,
+        "SELECT count(*) FROM channels WHERE name=? AND type<>'gpt'",
+        [name],
+    )? == 0
+    {
+        market::lifecycle::check(c, &format!("channel.{name}"))?;
+    }
     let mut disabled = crate::keys::list_values(&setting(c, "disabled_channels", json!([]))?)?;
     disabled.retain(|n| n != name);
     if off {

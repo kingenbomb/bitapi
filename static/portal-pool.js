@@ -84,8 +84,8 @@
     components: { Load, AdminIntro, Channels, AccountSetup, KeyModels, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
     setup() {
       const query = new URLSearchParams(typeof location==="undefined" ? "" : location.hash.split("?")[1] || "");
-      const entry = query.get("connect")==="1" || query.has("provider") ? "connect" : query.get("section")==="channels" ? "manage" : "";
-      const channelMode = ref(entry);
+      const connect = query.get("connect")==="1" || query.has("provider");
+      const channelPanel = ref(null);
       const rows = ref([]), total = ref(0), summary = ref({ totals: {}, channels: [] });
       const options = ref({ channels: [], groups: [], proxies: [] });
       const filters = reactive(Object.assign({ q: "", pool_kind: "account", channel: null, account_type: null, status: null, group_id: null, schedulable: null, privacy_mode: null }, readPreference("filters-v2", {})));
@@ -170,8 +170,12 @@
       let initialized = false;
       const initPool = async () => {
         await loadOptions();
-        const requested = entry ? null : query.get("channel");
+        const requested = query.get("channel");
         const channels = options.value.channels;
+        if (connect || query.get("section")==="channels") {
+          resetFilters();
+          switchPool("key");
+        }
         const target = channels.find(c => c.name === (requested || filters.channel));
         if (requested) { preferInventory = false; resetFilters(); }
         if (filters.channel && !target) {
@@ -188,15 +192,20 @@
         clearTimeout(reloadTimer);
         initialized = true;
       };
-      const reload = async (forceSync = false) => {
+      const reload = async (forceSync = false, refreshChannels = true) => {
         const seq = ++requestSeq;
         loading.value = true; error.value = "";
         try {
           if (!initialized) await initPool();
+          else if (refreshChannels) {
+            channelPanel.value?.reload();
+            if (forceSync === true) await loadOptions();
+          }
           if (seq !== requestSeq || destroyed) return;
           const [list, counts] = await Promise.all([api("GET", root + qs(params())), api("GET", root + "/summary" + qs({...filters,status:null}))]);
           if (seq !== requestSeq || destroyed) return;
-          if (preferInventory && !hasFilters.value && !list.total && counts.categories?.key && filters.pool_kind==="account") {
+          if (preferInventory && !hasFilters.value && !list.total && filters.pool_kind==="account" &&
+              (counts.categories?.key || options.value.channels.some(c=>c.pool_kinds?.includes("key")))) {
             preferInventory=false;
             switchPool("key");
             return;
@@ -210,7 +219,7 @@
         } catch (e) { if (seq === requestSeq) error.value = e.message; }
         finally { if (seq === requestSeq) loading.value = false; }
       };
-      const queueReload = (delay = 0) => { clearTimeout(reloadTimer); reloadTimer = setTimeout(reload, delay); };
+      const queueReload = (delay = 0) => { clearTimeout(reloadTimer); reloadTimer = setTimeout(()=>reload(false,false), delay); };
       const clearSelection = () => { selected.value = []; allResults.value = false; };
       watch(() => JSON.stringify(filters), () => {
         page.value = 1; clearSelection(); writePreference("filters-v2", filters); queueReload(300);
@@ -219,26 +228,30 @@
       watch(() => JSON.stringify(sort), () => { page.value = 1; queueReload(); });
       watch(autoSecs, (v) => { countdown.value = v; writePreference("auto", v); });
       watch(hidden, (v) => writePreference("hidden-v2-" + filters.pool_kind, v), { deep: true });
-      const closeChannels = async (changed, keyChannel) => {
-        channelMode.value="";
-        if (entry) {
-          location.replace("#/"+P.adminPath("pool",keyChannel ? {channel:keyChannel} : {}));
-          return;
-        }
-        if (!changed) return;
+      const focusChannel = (name) => {
+        const target=options.value.channels.find(c=>c.name===name);
+        if (target?.pool_kinds?.length && !target.pool_kinds.includes(filters.pool_kind)) switchPool(target.pool_kinds[0]);
+        resetFilters();
+        filters.channel=name;
+        page.value=1;
+        clearSelection();
+      };
+      const channelsChanged = async (name) => {
         try {
           await loadOptions();
-          if (keyChannel) {
-            switchPool("key");
-            resetFilters();
-            filters.channel=keyChannel;
-          } else if (!channelOptions.value.some(o=>o.value===filters.channel)) filters.channel=null;
+          if (name) focusChannel(name);
+          else if (!channelOptions.value.some(o=>o.value===filters.channel)) filters.channel=null;
           await Vue.nextTick();
           clearTimeout(reloadTimer);
-          await reload();
+          await reload(false,false);
         } catch(e) { error.value=e.message; }
       };
-      const modalOpen = computed(() => channelMode.value || editor.show || detail.show || test.show || batch.show || transfer.show || proxy.show || pausing.show || oauth.show);
+      const closeConnect = name => {
+        if (connect) location.replace("#/"+P.adminPath("pool",name ? {channel:name} : {}));
+      };
+      const channelsOnly = computed(()=>!loading.value && !error.value && !total.value && channelPanel.value?.view?.length &&
+        !filters.status && !filters.account_type && !filters.group_id && !filters.schedulable && !filters.privacy_mode && !filters.q);
+      const modalOpen = computed(() => channelPanel.value?.busy || editor.show || detail.show || test.show || batch.show || transfer.show || proxy.show || pausing.show || oauth.show);
       watch(() => detail.tab, (tab) => { if (tab === "tests" && detail.show) loadTestModels(detail.row); });
       onMounted(async () => {
         await reload();
@@ -415,13 +428,13 @@
         }
         catch (e) { msg.error(e.message); } finally { busy.value = ""; }
       };
-      const openEditor = (row) => {
+      const openEditor = (row, channel) => {
         keyPairs.value=[];
         editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
         editor.form = Object.assign(blankForm(), row || {}, { credentials: "" });
         editor.form.gpt_settings = JSON.parse(JSON.stringify(row?.gpt_settings || {})); editKey.value++;
         if (!row) {
-          editor.form.channel = filters.channel || channelOptions.value[0]?.value || "";
+          editor.form.channel = channel || filters.channel || channelOptions.value[0]?.value || "";
           editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editor.form.channel === "gpt" ? "oauth" : "token";
         }
         editor.show = true;
@@ -756,7 +769,7 @@
       const expiryMillis = computed({ get: () => editor.form.account_expires_at ? editor.form.account_expires_at * 1000 : null,
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
-        channelMode,closeChannels,setupIds,keyPairs,syncMappings,setupImported,importAccounts,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
+        channelPanel,channelsChanged,closeConnect,focusChannel,channelsOnly,setupIds,keyPairs,syncMappings,setupImported,importAccounts,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
         autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, transfer, proxy, pausing,
         showGpt: computed(() => filters.pool_kind === "account" && (!filters.channel || filters.channel === "gpt") &&
           channelOptions.value.some(c => c.value === "gpt")),
@@ -774,19 +787,16 @@
     <n-button secondary :loading="loading" @click="reload(true)">刷新</n-button>
     <n-button v-if="showGpt" secondary @click="queueVisibleSync(rows,true)">同步当前页 GPT 账号</n-button>
     <n-button secondary tag="a" href="#/admin?tab=groups">用户分组</n-button>
-    <n-button secondary @click="importAccounts">{{filters.pool_kind==='key'?'导入 Key':'导入账号'}}</n-button>
+    <n-button secondary @click="importAccounts">{{filters.pool_kind==='key'?'批量导入':'导入账号'}}</n-button>
     <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :loading="busy==='export'">导出</n-button></template>
       导出{{ selected.length ? '选中的 '+selected.length+' 个账号' : '当前筛选的全部账号' }}，文件包含访问凭据，请妥善保管。
     </n-popconfirm>
     <n-button secondary tag="a" href="#/ops?tab=proxies">代理池</n-button>
     <n-button v-if="showGpt" secondary @click="openOAuth()">GPT OAuth 授权</n-button>
     <n-button v-if="showGpt" secondary @click="patShow=true">Codex PAT</n-button>
-    <n-button v-if="filters.pool_kind==='key'" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建 Key</n-button>
-    <n-button v-else-if="!showGpt" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建账号</n-button>
-    <n-button secondary @click="channelMode='manage'">渠道设置</n-button>
-    <n-button type="primary" @click="channelMode='connect'">接入上游渠道</n-button>
+    <n-button v-if="filters.pool_kind==='account' && !showGpt" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建账号</n-button>
+    <n-button type="primary" @click="channelPanel.openNew()">接入上游渠道</n-button>
   </AdminIntro>
-  <Channels v-if="channelMode" :connect-only="channelMode==='connect'" @close="closeChannels"/>
   <div class="pool-category-tabs" role="tablist" aria-label="池分类">
     <button v-for="kind in ['account','key']" :key="kind" role="tab" :aria-selected="filters.pool_kind===kind" :class="{active:filters.pool_kind===kind}" @click="switchPool(kind)">
       <strong>{{ kind==='account' ? '账号池' : 'Key 池' }}</strong><span>{{ summary.categories ? nf(summary.categories[kind]) : '—' }}</span>
@@ -819,6 +829,9 @@
       </template>
     </div>
 
+    <Channels ref="channelPanel" :pool-kind="filters.pool_kind" :channel="filters.channel" :layout="layout"
+      @changed="channelsChanged" @close="closeConnect" @focus-channel="focusChannel" @advanced-import="name=>openEditor(null,name)"/>
+    <template v-if="!channelsOnly">
     <div class="pool-table-toolbar">
       <n-text depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
       <n-space :size="8" align="center">
@@ -846,7 +859,7 @@
         <n-button v-if="hasFilters" @click="resetFilters">清空筛选</n-button>
         <n-button v-else-if="filters.pool_kind==='account' && summary.categories?.key" @click="switchPool('key')">查看 {{summary.categories.key}} 把 Key</n-button>
         <n-button v-else-if="filters.pool_kind==='key' && summary.categories?.account" @click="switchPool('account')">查看 {{summary.categories.account}} 个账号</n-button>
-        <n-button v-else-if="!channelOptions.length" @click="channelMode='connect'">接入上游渠道</n-button>
+        <n-button v-else-if="!channelOptions.length" @click="channelPanel.openNew()">接入上游渠道</n-button>
         <n-button v-else @click="importAccounts">批量导入</n-button>
       </template>
     </n-empty>
@@ -870,10 +883,11 @@
     <div class="pool-table-footer"><InfoTip label="号池统计说明">逐号用量从 {{clock(summary.tracking_since)}} 起记录。今天有 {{nf(summary.unassigned_today)}} 条日志未归属账号。最后使用与巡检时间分别记录。账号倍率仅用于账号成本统计，用户扣费按分组规则计算。</InfoTip>
       <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="total" :page-slot="5" show-size-picker :page-sizes="[20,50,100,200]"/>
     </div>
+    </template>
   </div>
 
 
-  <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : filters.pool_kind==='key'?'新建 Key':'新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
+  <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : filters.pool_kind==='key'?'导入并设置限额':'新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
     <n-alert v-if="editor.error" type="error" :show-icon="false" style="margin-bottom:16px">{{ editor.error }}</n-alert>
     <n-form label-placement="top" :show-feedback="false" class="pool-form-grid">
       <n-form-item label="渠道"><n-select v-model:value="editor.form.channel" :options="channelOptions" :disabled="!!editor.id || !!editor.sourceId" placeholder="选择已有渠道"/></n-form-item>

@@ -96,9 +96,11 @@ context.window.BitPortal = { api, qs: value => "?" + new URLSearchParams(Object.
   tag: (type, label) => { assert(["success", "warning", "error", "info", "default"].includes(type)); return V.h("span", null, label); },
   absTime: n => String(n), relTime: n => String(n), BarChart: passthrough };
 context.window.BitPortalPages = { Load: passthrough };
-context.window.BitPortalAdmin = { AdminIntro: passthrough, Channels: { props:["connectOnly"], render() {
-  return V.h("section",null,this.connectOnly ? "Fixture connect" : "Fixture settings");
-} }, Admin: { components: {} } };
+context.window.BitPortalAdmin = { AdminIntro: passthrough, Channels: {
+  props:["poolKind","channel"], data:()=>({busy:false,view:[{name:"empty-upstream"}]}),
+  methods:{ openNew(){ this.busy=true; }, reload(){} },
+  render() { return V.h("section",null,this.busy ? "Fixture connect" : this.poolKind+" upstream "+(this.channel||"all")); }
+}, Admin: { components: {} } };
 vm.runInContext(fs.readFileSync(path.join(repo, "static/portal-gpt.js"), "utf8"), context);
 vm.runInContext(fs.readFileSync(path.join(repo, "static/portal-pool.js"), "utf8"), context);
 const component = context.window.BitPortalPool.Pool;
@@ -139,15 +141,14 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   const instance = app.mount(target);
   await new Promise(resolve => setImmediate(resolve)); await V.nextTick();
   assert(textOf(target).includes("Fixture account 1"), "account name must render");
-  for (const [mode,label] of [["connect","Fixture connect"],["manage","Fixture settings"]]) {
-    instance.channelMode=mode;
-    await V.nextTick();
-    assert(textOf(target).includes(label));
-    await instance.closeChannels(false);
-    await V.nextTick();
-    assert(!textOf(target).includes(label));
-    assert.equal(context.location.hash,"#/admin?tab=pool");
-  }
+  assert(textOf(target).includes("account upstream all"));
+  instance.channelPanel.openNew();
+  await V.nextTick();
+  assert(textOf(target).includes("Fixture connect"));
+  instance.channelPanel.busy=false;
+  await V.nextTick();
+  assert(!textOf(target).includes("Fixture connect"));
+  assert.equal(context.location.hash,"#/admin?tab=pool");
   assert(textOf(target).includes("892"));
   assert(textOf(target).includes("7"));
   for (const expected of ["账号池", "Key 池", "Plus", "5h", "7d", "18%", "1910000000", "1920000000"]) {
@@ -323,6 +324,20 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.equal(instance.rows[0].id, 4, "late GPT sync must not reinsert an account into key pool");
   await instance.selectAllResults();
   assert.deepEqual(Array.from(instance.selected), [4]);
+  instance.filters.status="dead";
+  await instance.channelsChanged("empty-upstream");
+  await V.nextTick();
+  assert(textOf(target).includes("key upstream empty-upstream"));
+  assert(!textOf(target).includes("还没有添加 Key"));
+  assert(!textOf(target).includes("新建 Key") && !textOf(target).includes("渠道设置"));
+  assert.equal(instance.filters.status,null);
+  assert.equal(instance.total,0);
+  assert.equal(instance.selected.length,0);
+  assert(instance.channelsOnly);
+  instance.focusChannel(null);
+  await instance.reload();
+  assert.equal(instance.total,1);
+  assert(!instance.channelsOnly);
   app.unmount();
   console.log("Production Vue compile, GPT row fields, category scope, late sync, cross-page selection, preview, batch execution and details passed.");
 })().catch(error => { console.error(error.name + ": " + error.message); process.exitCode = 1; });

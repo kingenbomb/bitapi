@@ -3947,7 +3947,7 @@
 <div class="console-workspace-grid admin-trend-pair">
     <DailyTrend :series="d.series || []" v-model:days="days"/>
     <n-card size="small" title="渠道资源池">
-      <template #header-extra><a class="console-text-link" href="#/admin?tab=pool&section=channels">渠道设置</a></template>
+      <template #header-extra><a class="console-text-link" href="#/admin?tab=pool&section=channels">号池管理</a></template>
       <n-alert v-if="poolError" type="warning" :show-icon="false">渠道资源读取失败：{{ poolError }}。可刷新重试。</n-alert>
       <template v-else>
 
@@ -4274,13 +4274,15 @@
       const ready=computed(()=>key.value && !/[\s,]/.test(key.value) && props.channel?.name);
       const fetcher=discovery(()=>api("POST","/admin/channels/discover",{channel:props.channel.name,api_key:key.value}),
         ()=>ready.value && [key.value,props.channel.name],()=>emit("update:value",[]));
-      return {...fetcher,ready};
+      const defaults=computed(()=>props.channel.config?.default_models || props.channel.default_models || props.channel.models || []);
+      return {...fetcher,ready,defaults};
     },
     template:`<div class="key-models">
       <b>此 Key 的可用模型</b>
       <ModelBindings :value="value" @update:value="v=>$emit('update:value',v)" :available="available" :can-fetch="!!ready"
         :groups="groups" :group-ids="groupIds" :disabled="disabled" :loading="loading" :error="error" @fetch="fetchModels"/>
-      <small v-if="!value.length">未单独选择时，沿用渠道默认的 {{channel.default_models?.length || 0}} 个模型。</small>
+      <small v-if="!value.length && defaults.length">未单独选择时，沿用渠道默认的 {{defaults.length}} 个模型。</small>
+      <small v-else-if="!value.length" class="admin-warning">该渠道没有默认模型。请拉取或手动添加模型，否则导入后仍无法调用。</small>
     </div>`
   };
   const importedIds = result => [...new Set(result.account_ids || (result.items||[])
@@ -4625,11 +4627,14 @@
 
   const Channels = {
     components: { Load, AdminIntro, ChannelTests, ModelBindings, AccountSetup, KeyModels, Ic:P.Ic },
-    props: { connectOnly: Boolean },
-    emits: ["close"],
+    props: { poolKind: String, channel: String, layout: String },
+    emits: ["close", "changed", "focus-channel", "advanced-import"],
     setup(props,{emit}) {
       const rows = ref([]), params = adminParams(), bind = ref(params.get("bind") || "");
-      const filter = ref(params.get("channel") || params.get("model") || ""), scope = ref(null);
+      const filter = ref(params.get("model") || ""), scope = ref(null);
+      const tools = ref(!!filter.value), folded = ref(false);
+      const upstreams = computed(()=>rows.value.filter(r=>
+        (r.stateless_keys ? "key" : "account")===props.poolKind && (!props.channel || r.name===props.channel)));
       const source = ref(null), kind = ref(null);
       const sources = [{label:"控制台创建",value:"data"},{label:"内置渠道",value:"code"}];
       const typeLabels = reactive({openai:"对话与兼容接口",image:"图片",video:"视频",speech:"语音"});
@@ -4640,7 +4645,7 @@
         {label:"同步视频 · /videos/generations",value:"video"},{label:"语音合成 · /audio/speech",value:"speech"},
         ...providers.value.map(p=>({label:p.name+(p.enabled?"":"（未启用）"),value:p.id,disabled:!p.enabled})),
       ]);
-      const kinds = computed(() => [...new Set(rows.value.map(r => r.type))].map(value => ({value,label:typeLabels[value] || value})));
+      const kinds = computed(() => [...new Set(upstreams.value.map(r => r.type))].map(value => ({value,label:typeLabels[value] || value})));
       const noStock = r => !r.proxy && !r.pool.active;
       const scopes = [
         {label:"全部",value:null,match:() => true},
@@ -4652,14 +4657,13 @@
       ];
       const eligible = computed(() => {
         const value = (filter.value || "").trim().toLowerCase();
-        return rows.value.filter(r => (!source.value || source.value === r.source) &&
+        return upstreams.value.filter(r => (!source.value || source.value === (r.source==="data"?"data":"code")) &&
           (!kind.value || kind.value === r.type) && (!value || [r.name,...r.models,r.config?.base_url || ""].join(" ").toLowerCase().includes(value)));
       });
       const counts = computed(() => scopes.map(o => ({...o,count:eligible.value.filter(o.match).length})));
       const view = computed(() => eligible.value.filter(scopes.find(o => o.value === scope.value).match));
       const reset = () => { scope.value = kind.value = source.value = null; filter.value = ""; };
-      const layout = ref(localStorage.getItem("bitapi_channel_layout") || (window.innerWidth <= 800 ? "cards" : "list"));
-      watch(layout, v => localStorage.setItem("bitapi_channel_layout",v));
+      watch([()=>props.channel,()=>props.poolKind],()=>{ reset(); folded.value=false; });
       const editing = ref(null);        // null=关;{}=新建;带 name=编辑
       const isNew = ref(true);
       const form = reactive(blankChannel());
@@ -4674,11 +4678,18 @@
         catch(e){msg.error(e.message);}
       };
       const keyChannel=computed(()=>rows.value.find(r=>r.name===keyDlg.value));
-      const fastKeys=computed(()=>keyChannel.value?.source==="data" && !keyChannel.value?.shared_key &&
-        ["openai","image","speech","video"].includes(keyChannel.value.type));
+      const supportsMappings=r=>r?.source==="data" && !r.shared_key && ["openai","image","speech","video"].includes(r.type);
+      const fastKeys=computed(()=>supportsMappings(keyChannel.value));
+      const duplicate=computed(()=>isNew.value && rows.value.find(r=>r.name===(form.name.trim()||picker.suggested.value).toLowerCase()));
+      const canAppend=computed(()=>{
+        const r=duplicate.value;
+        return supportsMappings(r) && r.type===form.type && !!discoveryKey.value.trim() &&
+          r.config.base_url===picker.finalBase() && kvText(r.config.headers)===form.headers &&
+          (r.type!=="openai" || r.config.chat_path===form.chat_path.trim());
+      });
       const manyKeys=computed(()=>keyText.value.trim().split(/[\n,]/).filter(s=>s.trim()).length>1);
-      let connect=props.connectOnly && !requestedProvider;
-      let created="", importedKey="";
+      let connect=params.get("connect")==="1" && !requestedProvider;
+      let created="";
       const singleKey = ref(false);
       const selectType = type => {
         const previous = provider.value;
@@ -4741,7 +4752,7 @@
         const plan = testDlg.value;
         testDlg.value = null;
         if (plan.bulk) lastHealth.value = plan;
-        if (plan.batch) s.reload();
+        if (plan.batch) changed();
       }
 
       const s = useFetch(() => Promise.all([api("GET","/admin/channels"),api("GET","/admin/groups")]),([r,g]) => {
@@ -4759,12 +4770,14 @@
         }
       });
 
-      if (props.connectOnly) {
-        watch(()=>!!(editing.value || keyDlg.value || setupIds.value.length), (active, wasActive)=>{
-          if(wasActive && !active) emit("close",!!created,importedKey);
-        });
-        watch(s.error, error=>{if(error){msg.error(error);emit("close",false);}});
-      }
+      const routing = ref(null), savingRoute = ref(false);
+      const busy=computed(()=>!!(editing.value || keyDlg.value || setupIds.value.length || testDlg.value || gptDlg.value || routing.value));
+      if (connect || requestedProvider) watch(busy,active=>{ if (!active) emit("close",created); });
+      const changed = name => {
+        if (name) { reset(); folded.value=false; }
+        emit("changed", name);
+        return s.reload();
+      };
       const openNew = () => {
         Object.assign(form, blankChannel());
         Object.assign(account,freshAccount());
@@ -4796,6 +4809,7 @@
       const save = () => {
         if (saving.value || discovering.value) return;
         picker.normalizeBase();
+        if (duplicate.value && !canAppend.value) return msg.warning("渠道已存在，请使用已有渠道或修改名称");
         if (!pairs.value.length || routeProblem(pairs.value)) return msg.warning(routeProblem(pairs.value)||"请选择可用模型");
         const pluginCreate = isNew.value && provider.value;
         const pendingKey = isNew.value ? discoveryKey.value.trim() : "";
@@ -4811,21 +4825,24 @@
           body.api_key=pendingKey;
           body.account={...account,name:account.name.trim(),concurrency:account.concurrency??0,base_rpm:account.base_rpm??0,priority:account.priority??50};
         }
+        const append = canAppend.value && duplicate.value;
         saving.value = true;
-        (isNew.value ? api("POST", "/admin/channels", body)
+        (append ? api("POST", "/admin/channels/"+append.name+"/keys", {
+          key:pendingKey, account:{...body.account,model_routes:toRoutes(pairs.value)}, ...mappingChanges(pairs.value)
+        }) : isNew.value ? api("POST", "/admin/channels", body)
           : api("PATCH", "/admin/channels/" + form.name, body))
           .then((result) => {
-            msg.success(pluginCreate ? "渠道已下线保存，请确认导入 Key" : !isNew.value ? "渠道已更新" :
+            if (append && !result.imported) return msg.warning("该 Key 已存在，原配置保持不变");
+            msg.success(append ? "已向 "+append.name+" 导入 1 把 Key" : pluginCreate ? "渠道已下线保存，请确认导入 Key" : !isNew.value ? "渠道已更新" :
               pendingKey ? "渠道已创建，已导入 1 把 Key" : "渠道已创建，可继续导入 Key");
-            if (isNew.value || bind.value) reset();
-            if (bind.value || pluginCreate) filter.value = result.name || form.name;
+            if (isNew.value && !pluginCreate && (append || result.channel)?.disabled)
+              msg.warning("渠道当前已下线，请在号池中打开对应行的开关");
+            const focus=isNew.value || bind.value;
             bind.value = "";
-            created=result.name || form.name;
-            if(pendingKey && !pluginCreate) importedKey=created;
+            created=result.name || append?.name || form.name;
             editing.value = null;
             if (pluginCreate) openKeys({name:result.name},pendingKey);
-            else if (props.connectOnly) return;
-            return s.reload();
+            return changed(focus ? created : undefined);
           })
           .catch((e) => msg.error(e.message))
           .then(() => { saving.value = false; });
@@ -4835,10 +4852,10 @@
         content: channelImpact(r) + "同时删除号池中的 " + (r.pool.total || 0) + " 个账号。如需保留账号，可先下线。",
         positiveText: "删除", negativeText: "取消",
         onPositiveClick: () => api("DELETE", "/admin/channels/" + r.name)
-          .then((x) => { msg.success("已删除,清理账号 " + x.accounts_deleted + " 个"); return s.reload(); })
+          .then((x) => { msg.success("已删除,清理账号 " + x.accounts_deleted + " 个"); return changed(); })
           .catch((e) => msg.error(e.message)),
       });
-      const setOn = (r, on) => switchChannel(r, on, busyCh, s.reload);
+      const setOn = (r, on) => switchChannel(r, on, busyCh, changed);
       const openKeys = (r,key="") => { keyPairs.value=[];keyGroups.value=[];keyDlg.value = r.name; keyText.value=key; singleKey.value=!!key; };
       const closeKeys = () => { keyDlg.value=null; keyText.value=""; singleKey.value=false; };
       const doImport = () => {
@@ -4857,7 +4874,7 @@
             const name=keyDlg.value;
             if(fastKeys.value && manyKeys.value)setupIds.value=importedIds(x);
             closeKeys();
-            await s.reload();
+            await changed(name);
             const row=rows.value.find(r=>r.name===name);
             if (row && providerFor(row.type) && !row.plugin_blocked && x.pool.active) openTest(row);
           })
@@ -4909,13 +4926,12 @@
             if (x.failed === x.total) msg.error(summary);
             else if (x.failed) msg.warning(summary);
             else msg.success(summary);
-            return s.reload();
+            return changed("gpt");
           })
           .catch((e) => { gptError.value = e.message; msg.error(e.message); })
           .then(() => { gptBusy.value = false; });
       };
 
-      const routing = ref(null), savingRoute = ref(false);
       const openRoute = r => { routing.value = {row:r,priority:r.priority,weight:r.weight,model:r.shared_models?.[0] || r.models[0]}; };
       const routeChanged = computed(() => {
         const v = routing.value;
@@ -4949,38 +4965,46 @@
       };
       const poolText = (p) => {
         const parts = [];
-        if (p.active) parts.push(p.active + " 可用");
         if (p.cooldown) parts.push(p.cooldown + " 冷却");
         if (p.exhausted) parts.push(p.exhausted + " 耗尽");
         if (p.dead) parts.push(p.dead + " 失效");
         if (p.unchecked) parts.push(p.unchecked + " 待验");
-        return parts.length ? parts.join(" · ") : "空";
+        return parts.join(" · ");
       };
       const canTest = r => !r.plugin_blocked && (r.test_models?.length ?? (r.capabilities?.includes("chat") && r.models.length));
       const actions = r => [
         ...(providerFor(r.type) ? [{key:"plugin",label:"管理反代插件"}] : []),
-        ...(r.source === "data" && !r.plugin_blocked ? [{key:"edit",label:bind.value && !r.models.includes(bind.value) ? "绑定型号" : "编辑渠道"}] : []),
+        ...(r.stateless_keys && !r.shared_key && !r.plugin_blocked ? [{key:"advanced",label:"导入并设置限额"}] : []),
         {key:"routing",label:"调整路由"},
         ...((r.circuit && r.circuit.state !== "closed") ? [{key:"circuit-reset",label:"重置熔断"}] : []),
         {key:"models",label:"查看模型"},
-        {key:"pool",label:"查看号池"},
+        ...(!r.pool.total ? [] : [{key:"pool",label:r.stateless_keys?"查看 Key":"查看账号"}]),
         {key:"logs",label:"调用记录"},
-        {key:"import",label:r.name === "gpt" ? "导入账号" : "导入 Key"},
         ...(r.source === "data" ? [{type:"divider",key:"line"},{key:"remove",label:"删除渠道"}] : []),
       ];
       const runAction = (r,k) => {
         if (k === "plugin") { location.hash = adminLink("plugins",{provider:r.type}); return; }
-        if (k === "edit") return openEdit(r);
+        if (k === "advanced") return emit("advanced-import",r.name);
+        if (k === "pool") return emit("focus-channel",r.name);
         if (k === "routing") return openRoute(r);
         if (k === "circuit-reset") return resetCircuit(r);
-        if (k === "import") return r.name === "gpt" ? openGPT() : openKeys(r);
         if (k === "remove") return remove(r);
         location.hash = adminLink(k,{channel:r.name});
       };
+      const RowActions = ({row:r}) => h(naive.NSpace,{align:"center",size:12,wrap:false},()=>[
+        !r.shared_key && !r.plugin_blocked && (r.stateless_keys || r.name==="gpt") ?
+          h(naive.NButton,{size:"small",type:"primary",secondary:true,onClick:()=>r.name==="gpt"?openGPT():openKeys(r)},
+            ()=>r.name==="gpt"?"导入账号":"导入 Key") : null,
+        r.source==="data" && !r.plugin_blocked ? h(naive.NButton,{text:true,type:"primary",onClick:()=>openEdit(r)},
+          ()=>bind.value && !r.models.includes(bind.value) ? "绑定型号" : "编辑渠道") : null,
+        canTest(r) ? h(naive.NButton,{text:true,onClick:()=>openTest(r)},()=>"测试") : null,
+        h(naive.NDropdown,{trigger:"click",options:actions(r),onSelect:k=>runAction(r,k)},()=>
+          h(naive.NButton,{text:true,"aria-label":r.name+" 更多操作"},()=>["更多",ic("chevronDown",14)])),
+      ]);
       const cols = [
         { title: "渠道", key: "name", minWidth: 214, render: (r) => stack(
             h(naive.NSpace, { size: 5, align: "center" }, () => [
-              h("span", { style: Object.assign({ fontWeight: 600 }, MONO) }, r.name),
+              h("span", { style: Object.assign({}, MONO, { fontWeight: 600, fontSize: "14px" }) }, r.name),
               tag(r.source === "data" ? "info" : "default", r.source === "data" ? "自建" : "内置"),
               r.shared_key ? tag("info", "共享 Key") : null,
               providerFor(r.type) ? h("a",{href:adminLink("plugins",{provider:r.type}),class:"console-text-link"},"反代插件") : null,
@@ -5008,25 +5032,20 @@
         { title:"优先级 / 权重", key:"priority", width:122, render:r =>
           h("button",{class:"admin-identity",onClick:()=>openRoute(r),"aria-label":"调整路由 " + r.name},
             [r.priority + " / " + r.weight + " ",ic("pencil",13)]) },
-        { title:"号池",key:"pool",minWidth:148, render:r => r.proxy && !r.pool.total ? muted("转发渠道") :
-          stack(h("a",{class:"console-text-link",href:adminLink("pool",{channel:r.name})},
-            nf(r.pool.active || 0) + " / " + nf(r.pool.total || 0) + " 可用"),poolText(r.pool)) },
-        { title:"状态",key:"disabled",width:80, render:r =>
-          h(naive.NSwitch,{size:"small",value:!r.disabled,"aria-label":"切换渠道 "+r.name,
-            loading:busyCh.value === r.name,disabled:!!busyCh.value||r.plugin_blocked,onUpdateValue:v=>setOn(r,v)}) },
-        { title:"操作",key:"act",width:160,fixed:"right",render:r =>
-          h(naive.NSpace,{align:"center",size:14,wrap:false},()=>[
-            bind.value && r.source === "data" && !r.plugin_blocked && !r.models.includes(bind.value) ?
-              h(naive.NButton,{text:true,type:"primary",onClick:()=>openEdit(r)},()=>"绑定型号") :
-              canTest(r) ? h(naive.NButton,{text:true,type:"primary",onClick:()=>openTest(r)},()=>"测试") :
-                h("a",{class:"console-text-link",href:adminLink("logs",{channel:r.name})},"调用"),
-            h(naive.NDropdown,{trigger:"click",options:actions(r),onSelect:k=>runAction(r,k)},()=>
-              h(naive.NButton,{text:true},()=>["管理",ic("chevronDown",14)])),
-          ]) },
+        { title:"号池",key:"pool",minWidth:130, render:r => !r.pool.total ?
+          muted(r.proxy ? "转发渠道" : r.stateless_keys ? "未导入 Key" : "未导入账号") :
+          stack(h("button",{class:"console-text-link",onClick:()=>emit("focus-channel",r.name)},
+            nf(r.pool.active || 0) + " / " + nf(r.pool.total) + " 可用"),poolText(r.pool)) },
+        { title:"状态",key:"disabled",width:88, render:r =>
+          stack(h(naive.NSwitch,{size:"small",value:!r.disabled,"aria-label":"切换渠道 "+r.name,
+            loading:busyCh.value === r.name,disabled:!!busyCh.value||r.plugin_blocked,onUpdateValue:v=>setOn(r,v)}),
+            r.plugin_blocked?"插件未启用":r.disabled?"已下线":"已上线") },
+        { title:"操作",key:"act",width:268,fixed:"right",render:row=>h(RowActions,{row}) },
       ];
       return Object.assign({ rows, editing, isNew, form, saving, save, openNew, filter, view, bind, scope, counts, delta,
-        ...tableView("channels",cols,["name","act","disabled"]),source,kind,sources,kinds,typeLabels,reset,layout,adminLink,
-        canTest,openTest,actions,runAction,setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,
+        ...tableView("channels",cols,["name","act","disabled"]),source,kind,sources,kinds,typeLabels,reset,adminLink,
+        RowActions,upstreams,tools,folded,busy,changed,duplicate,canAppend,openEdit,openKeys,
+        setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,
         keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, startHealth, lastHealth, closeTest,
         provider,providerFor,typeOptions,selectType,...picker,
         singleKey,closeKeys,nf, MONO,groups,groupOpts,refreshGroups,account,keyPairs,keyGroups,keyChannel,fastKeys,manyKeys,setupIds,routeProblem,
@@ -5037,19 +5056,23 @@
       }, s);
     },
     template: `
-<n-drawer v-if="!connectOnly" :show="true" width="min(1280px, 100vw)" @update:show="v=>{if(!v)$emit('close',true)}">
-<n-drawer-content title="渠道设置" closable :native-scrollbar="false">
+<section v-if="upstreams.length || bind || error" class="pool-upstreams" aria-label="上游渠道">
 <Load :loading="loading" :error="error" :on-retry="reload">
-<n-space align="center" justify="end" class="pool-channel-tools">
-  <n-button tag="a" href="#/admin?tab=models" secondary>模型管理</n-button>
-  <n-button v-if="rows.some(r=>r.name==='gpt')" secondary @click="openGPT">导入 GPT 账号</n-button>
-  <span style="display:inline-flex;align-items:center;gap:6px">渠道熔断
-    <n-switch :value="circuitEnabled" :loading="circuitBusy" aria-label="渠道熔断总开关" @update:value="toggleCircuit"/></span>
-  <n-button type="primary" @click="openNew">接入上游渠道</n-button>
-</n-space>
+<div class="admin-split pool-upstream-head">
+  <n-space align="center" :size="10">
+    <button class="admin-identity" :aria-expanded="!folded" @click="folded=!folded">
+      <Ic :name="folded?'chevronRight':'chevronDown'" :size="16"/>上游渠道 <b>{{view.length}}</b>
+    </button>
+    <n-button v-if="channel" text type="primary" @click="$emit('focus-channel',null)">显示全部渠道</n-button>
+  </n-space>
+  <n-space v-if="!folded" align="center" :size="12">
+    <n-button text :aria-expanded="tools" @click="tools=!tools">{{tools?'收起工具':'筛选与测活'}}</n-button>
+    <ColumnPicker v-if="layout==='list'" :options="columnOptions" @select="toggleColumn"/>
+  </n-space>
+</div>
+<template v-if="!folded">
 <n-alert v-if="bind" style="margin-bottom:14px" type="info" closable @close="bind=''">正在接入 {{bind}}。可选择已有渠道的「绑定型号」，也可点击「接入上游渠道」。</n-alert>
-
-<div class="admin-surface admin-list">
+<div v-if="tools" class="pool-channel-tools">
   <div class="pool-channel-scopes" role="group" aria-label="渠道状态">
     <button v-for="o in counts" type="button" :key="o.label" :aria-pressed="scope===o.value" @click="scope=o.value">
       {{o.label}} <b>{{nf(o.count)}}</b>
@@ -5067,46 +5090,40 @@
       <button :aria-pressed="healthScope==='first'" @click="healthScope='first'">每渠道 1 个</button>
       <button :aria-pressed="healthScope==='all'" @click="healthScope='all'">全部模型</button>
     </div>
-    <span>{{view.length===rows.length?'全部':'筛选内'}}上线渠道 · {{healthCount}} 次请求，消耗上游额度</span>
+    <span>渠道熔断 <n-switch :value="circuitEnabled" :loading="circuitBusy" aria-label="渠道熔断总开关" @update:value="toggleCircuit"/></span>
+    <span>列表内上线渠道 · {{healthCount}} 次请求，消耗上游额度</span>
     <n-button v-if="lastHealth" text type="primary" @click="testDlg=lastHealth">上次结果</n-button>
     <n-button v-if="!healthCount && view.length" size="small" secondary @click="startHealth">查看跳过原因</n-button>
     <n-button v-else size="small" type="primary" secondary :disabled="!healthCount || !!busyCh || !!testDlg" @click="startHealth">
       <template #icon><Ic name="pulse" :size="17"/></template>一键测活
     </n-button>
   </div>
-  <div class="admin-split admin-list-meta">
-    <div><b>{{view.length}} 个渠道</b><InfoTip label="渠道路由说明" text="点击优先级与权重调整路由。渠道下线保留账号和配置，删除渠道会同时清空其号池。"/></div>
-    <div class="admin-split">
-      <ColumnPicker :compact="layout!=='list'" :options="columnOptions" @select="toggleColumn"/>
-      <div class="admin-segments"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button>
-        <button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
-    </div>
-  </div>
-  <n-empty v-if="!view.length" style="padding:42px 0" :description="rows.length?'没有匹配的渠道':'尚未接入渠道'">
-    <template #extra><n-button v-if="rows.length" @click="reset">清空筛选</n-button><n-button v-else @click="openNew">接入上游渠道</n-button></template>
+</div>
+  <n-button v-else-if="filter || scope || source || kind" size="small" @click="reset">清除渠道筛选</n-button>
+  <n-empty v-if="!view.length" style="padding:20px 0" :description="upstreams.length?'没有匹配的渠道':'尚未接入渠道'">
+    <template #extra><n-button v-if="upstreams.length" @click="reset">清空筛选</n-button><n-button v-else @click="openNew">接入上游渠道</n-button></template>
   </n-empty>
   <n-data-table v-else-if="layout==='list'" :columns="cols" :data="view" size="small" :bordered="false"
-    :single-line="true" :scroll-x="tableWidth" :row-key="r=>r.name"/>
+    :single-line="true" :scroll-x="tableWidth" :max-height="330" :row-key="r=>r.name"/>
   <div v-else class="admin-channel-cards">
     <article v-for="r in view" :key="r.name">
       <div class="admin-split"><b>{{r.name}}</b>
         <n-switch :value="!r.disabled" :aria-label="'切换渠道 '+r.name" :loading="busyCh===r.name" :disabled="!!busyCh||r.plugin_blocked" @update:value="v=>setOn(r,v)"/></div>
       <p>{{r.source==='data'?'控制台创建':'内置渠道'}} · {{typeLabels[r.type]||r.type}} {{r.shared_key?' · 共享 Key':''}} {{r.plugin_blocked?' · 插件未启用':r.disabled?' · 已下线':''}}</p>
+      <p v-if="r.source==='data'" class="admin-channel-url">{{r.config?.base_url}}</p>
       <p v-if="circuitText(r)"><n-tag size="small" :type="r.circuit.state==='open'?'error':'warning'">{{circuitText(r)}}</n-tag></p>
       <div class="admin-split"><span>模型</span><a :href="adminLink('models',{channel:r.name})">{{r.models.length}} 个 · {{r.last_route.length}} 个唯一</a></div>
-      <div class="admin-split"><span>可用账号</span><a :href="adminLink('pool',{channel:r.name})">{{r.proxy && !r.pool.total?'转发渠道':(r.pool.active||0)+' / '+(r.pool.total||0)}}</a></div>
+      <div class="admin-split"><span>{{r.stateless_keys?'可用 Key':'可用账号'}}</span>
+        <n-button v-if="r.pool.total" text type="primary" @click="$emit('focus-channel',r.name)">{{r.pool.active||0}} / {{r.pool.total}}</n-button>
+        <span v-else>{{r.proxy?'转发渠道':r.stateless_keys?'未导入 Key':'未导入账号'}}</span></div>
       <div class="admin-split"><span>优先级 / 权重</span><button class="admin-identity" @click="openRoute(r)">{{r.priority}} / {{r.weight}} · 调整</button></div>
-      <div class="admin-split"><a :href="adminLink('logs',{channel:r.name})">调用记录 ↗</a>
-        <n-space><n-button v-if="canTest(r)" text @click="openTest(r)">测试</n-button>
-          <n-dropdown trigger="click" :options="actions(r)" @select="k=>runAction(r,k)"><n-button text type="primary">管理 ▾</n-button></n-dropdown></n-space></div>
+      <div><component :is="RowActions" :row="r"/></div>
     </article>
   </div>
 
-</div>
+</template>
 </Load>
-</n-drawer-content>
-</n-drawer>
-<n-spin v-else-if="loading && !editing && !keyDlg" size="small" aria-label="正在准备渠道配置"/>
+</section>
 <n-modal :show="!!routing" preset="card" title="调整渠道路由" style="width:min(540px,calc(100vw - 28px))"
   :closable="!savingRoute" :mask-closable="false" :close-on-esc="!savingRoute" @update:show="v=>{if(!v)routing=null}">
   <div v-if="routing" class="admin-routing">
@@ -5146,6 +5163,18 @@
           <n-select :value="form.type" :disabled="!!editing.shared_key || (!isNew && !!provider) || saving"
             :options="typeOptions.map(o=>({...o,disabled:o.disabled||(!isNew && !!providerFor(o.value))}))" @update:value="selectType"/>
         </label>
+        <n-alert v-if="duplicate" class="ae-full" type="warning" :show-icon="false">
+          渠道「{{duplicate.name}}」已存在。{{duplicate.config?.base_url}}
+          <div v-if="canAppend">可将当前 Key、模型映射和分组导入该渠道，渠道默认配置保持不变。</div>
+          <div v-else>
+            <span v-if="duplicate.source!=='data'">该名称已由内置渠道使用，请换一个名称。</span>
+            <span v-else>请更换名称，或直接操作已有渠道。切换后需重新填写 Key。</span>
+            <n-button v-if="duplicate.stateless_keys && !duplicate.shared_key && !duplicate.plugin_blocked" text type="primary"
+              :disabled="saving" @click="openKeys(duplicate);editing=null">导入 Key</n-button>
+            <n-button v-if="duplicate.source==='data' && !duplicate.plugin_blocked" text type="primary"
+              :disabled="saving" @click="openEdit(duplicate)">编辑渠道</n-button>
+          </div>
+        </n-alert>
         <div v-if="provider" class="admin-plugin-state ae-full">
           <b>{{provider.name}}</b>
           <p>{{isNew?'默认下线，导入 Key 并测试后手动上线。':'上游地址和协议已锁定。'}}</p>
@@ -5219,14 +5248,15 @@
     </div>
     <template #footer><n-space justify="end">
       <n-button :disabled="saving" @click="editing = null">取消</n-button>
-      <n-button type="primary" :loading="saving" :disabled="discovering || !!routeProblem(pairs) || !form.base_url.trim() || !selected.size || (isNew && !form.name.trim() && !suggested)" @click="save">
-        {{ !isNew ? '保存' : provider || discoveryKey.trim() ? '保存接入' : '创建渠道' }}
+      <n-button type="primary" :loading="saving" :disabled="(!!duplicate && !canAppend) || discovering || !!routeProblem(pairs) || !form.base_url.trim() || !selected.size || (isNew && !form.name.trim() && !suggested)" @click="save">
+        {{ !isNew ? '保存' : canAppend ? '导入到已有渠道' : provider || discoveryKey.trim() ? '保存接入' : '仅创建渠道' }}
       </n-button>
     </n-space></template>
 </n-modal>
-<AccountSetup v-if="setupIds.length" :ids="setupIds" @close="setupIds=[]" @saved="reload()"/>
+<AccountSetup v-if="setupIds.length" :ids="setupIds" @close="setupIds=[]" @saved="changed()"/>
 <n-modal :show="!!keyDlg" preset="card" :title="'导入 Key · ' + keyDlg" class="admin-editor ae-wide"
   :mask-closable="false" :closable="!importing" @update:show="v=>{if(!v && !importing)closeKeys()}">
+  <p v-if="keyChannel?.source==='data'" class="admin-channel-url">{{keyChannel.config?.base_url}}</p>
   <template v-if="singleKey">
     <p>确认将刚才填写的上游 Key 导入此渠道的号池。取消后仍保留已创建的渠道。</p>
     <n-input v-model:value="keyText" type="password" :input-props="{'aria-label':'待导入的 Key', autocomplete:'off'}"/>
