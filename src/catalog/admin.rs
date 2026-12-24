@@ -174,6 +174,35 @@ fn record(
     Ok(c.last_insert_rowid())
 }
 
+// Only an administrator explicitly mapping a previously removed ID can add it
+// back. Keep discovery, shared submissions and stale editors behind the tombstone.
+pub(crate) fn restore_mappings(c: &Connection, b: &Value, models: &Value, uid: i64) -> Result<()> {
+    let Some(request) = b.get("restore_models") else {
+        return Ok(());
+    };
+    let entries = request
+        .as_object()
+        .ok_or_else(|| Error::bad("请检查重新添加的型号"))?;
+    let policies = channels::policies(c)?;
+    for (name, revision) in entries {
+        if !channels::has(models, name) && !models.as_object().is_some_and(|m| m.contains_key(name))
+        {
+            return Err(Error::bad("只能重新添加本次映射的对外模型"));
+        }
+        let old = &policies[name];
+        if old["deleted"] != true || old["revision"] != *revision {
+            return Err(Error::conflict(format!(
+                "型号 {name} 已变更，请重新打开映射"
+            )));
+        }
+        let next = policy(
+            &json!({"model":name,"published":true,"revision":revision,"disabled_channels":[]}),
+        )?;
+        record(c, name, uid, old, Some(&next))?;
+    }
+    Ok(())
+}
+
 fn changes<'a>(b: &'a Value, field: &str) -> Result<&'a [Value]> {
     match b.get(field) {
         None => Ok(&[]),

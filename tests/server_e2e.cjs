@@ -259,6 +259,19 @@ test('model batch deletion checks one snapshot before removing routes, grants an
   const {revision,version:single}=await bindings('other');
   await api(path,{model:'other',revision,version:single},token,200,'DELETE');
   assert.deepEqual((await account()).model_routes,{});
+  const {deleted}=await api(path+'/options',{models:names},token);
+  const addKey=(key,status)=>api('/api/admin/channels/west/keys',{key,account:{model_routes:{one:'new-1'}},
+    restore_models:{one:deleted.one}},token,status);
+  await addKey('demo-batch',409);
+  assert.deepEqual((await list()).models.map(m=>m.model),['held']);
+  const originalId=(await account()).id;
+  await addKey('demo-other',200);
+  await api('/api/admin/pool/accounts/'+originalId,{model_routes:{two:'new-2'},
+    restore_models:{two:deleted.two}},token,200,'PATCH');
+  const updated=(await list()).models;
+  assert.deepEqual(updated.map(m=>m.model).sort(),['held','one','two']);
+  assert.equal(updated.find(m=>m.model==='held').published,false);
+  assert.equal(updated.find(m=>m.model==='one').price.input_price,1);
 });
 
 test('model availability distinguishes a paused account from missing pricing in a free group', async t => {
@@ -449,9 +462,26 @@ test('official pricing updates bound models only, preserves previous bills and r
   await api(models,{...create,official_binding:{...ref,official_revision:'outdated'}},token,409);
   assert.deepEqual((await api(models,null,token)).models,[]);
   await api(models,create,token);
-  const {group}=await api(models+'/options',{models:[model]},token);
-  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:[model],
-    api_key:'fixture',account:{group_ids:[group.id]}},token);
+  const before=await api(models,null,token);
+  await api(models,{models:[model],version:before.delete_version},token,200,'DELETE');
+  const preview=()=>api(models+'/options',{models:[model]},token);
+  const {group,deleted,options}=await preview();
+  assert.ok(deleted[model]>0);
+  assert.equal(options.find(o=>o.id===model).price.official_model,name);
+  const channel={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:[model],
+    api_key:'fixture',account:{group_ids:[group.id]}};
+  const connect=(extra,status)=>api('/api/admin/channels',{...channel,...extra},token,status);
+  await connect({},409);
+  await connect({restore_models:{[model]:deleted[model]+1}},409);
+  await connect({restore_models:deleted,models:['other']},400);
+  await connect({restore_models:deleted,model_map:{missing:'vendor'}},400);
+  assert.deepEqual((await preview()).deleted,deleted);
+  assert.deepEqual((await api(models,null,token)).models,[]);
+  await connect({restore_models:deleted},200);
+  const restored=(await api(models,null,token)).models[0];
+  assert.equal(restored.state,'listed');
+  assert.equal(restored.price.price_rules.official_model,name);
+  assert.equal((await preview()).deleted[model],undefined);
   const {key}=await api('/api/keys',{name:'demo'},token);
   const chat=content=>api('/v1/chat/completions',{model,messages:[{role:'user',content}]},key);
   const logs=async()=> (await api('/api/admin/usage',null,token)).logs;

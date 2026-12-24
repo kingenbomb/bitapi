@@ -266,7 +266,16 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
         }
         options.push(item);
     }
-    Ok(json!({"options":options,"group":crate::catalog::info(group),"version":rules.version()}))
+    let deleted: BTreeMap<_, _> = policies
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, p)| p["deleted"] == true)
+        .map(|(id, p)| (id, &p["revision"]))
+        .collect();
+    Ok(
+        json!({"options":options,"deleted":deleted,"group":crate::catalog::info(group),"version":rules.version()}),
+    )
 }
 fn best<'a>(
     rows: &'a [Value],

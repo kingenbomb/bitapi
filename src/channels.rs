@@ -553,7 +553,7 @@ pub(crate) fn ensure_models(
         .find(|name| rules[name.as_ref()]["deleted"] == true)
     {
         return Err(Error::conflict(format!(
-            "型号 {} 已删除，请先在模型管理中重新新增",
+            "型号 {} 已删除，请重新打开编辑器并添加映射",
             name.as_ref()
         )));
     }
@@ -977,6 +977,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
         }
         match (cx.method.as_str(), path) {
             ("POST", []) | ("PATCH", [_]) => {
+                crate::catalog::admin::restore_mappings(tx, b, &b["models"], uid)?;
                 let result = save(tx, b, path.first().copied())?;
                 crate::pricing::apply_links(tx, b, &b["models"], uid)?;
                 Ok(result)
@@ -997,6 +998,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 if keys.is_empty() {
                     return Err(Error::bad("请填写 API Key"));
                 }
+                crate::catalog::admin::restore_mappings(tx, b, &b["account"]["model_routes"], uid)?;
                 let mut ids = Vec::new();
                 for k in &keys {
                     if let Some(id) = import(tx, name, k, &b["account"])? {
@@ -1009,6 +1011,13 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 let n = ids.len();
                 if n > 0 {
                     crate::pricing::apply_links(tx, b, &b["account"]["model_routes"], uid)?;
+                } else if b["restore_models"]
+                    .as_object()
+                    .is_some_and(|m| !m.is_empty())
+                {
+                    return Err(Error::conflict(
+                        "Key 已存在，未重新添加模型，请直接编辑该 Key 的映射",
+                    ));
                 }
                 let pool = one(
                     tx,

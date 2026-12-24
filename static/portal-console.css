@@ -1284,7 +1284,13 @@ html.dark .console-primary-nav a:is(:hover,[aria-current]) { color:var(--console
 .request-copy svg { vertical-align:middle; }
 
 /* 模型管理与对比费用 */
-.catalog-tabs { margin:0 0 var(--ui-space,18px); }
+.pool-channel-tools,.price-rule-tools {margin-bottom:18px}
+.pool-channel-scopes {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:16px}
+.pool-channel-scopes button {font:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:7px;min-height:36px;padding:6px 12px;border:1px solid var(--console-line);background:var(--console-surface);color:var(--console-muted);border-radius:8px}
+.pool-channel-scopes b {font-variant-numeric:tabular-nums;color:var(--console-ink)}
+.pool-channel-scopes button:hover,.pool-channel-scopes button[aria-pressed="true"] {color:var(--console-accent);background:var(--console-accent-soft);border-color:currentColor}
+.pool-channel-scopes button[aria-pressed="true"] b {color:inherit}
+.catalog-empty .n-empty {padding:48px 0;text-align:center;line-height:1.7}
 .catalog-toolbar,.catalog-row,.catalog-pair,.catalog-samples,.catalog-estimate { display:grid; gap:12px; align-items:center; min-width:0; }
 .catalog-toolbar { grid-template-columns:minmax(200px,1fr) minmax(140px,22%) minmax(140px,20%) auto; }
 .catalog-context,.catalog-route { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; font-size:13px; }
@@ -3135,6 +3141,8 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .n-card.n-modal.admin-editor>.n-card__footer {padding:15px 24px;border-top:1px solid var(--console-line)}
 .channel-editor.connect-form {gap:0;padding:4px 0 16px}
 .connect-part {display:grid;grid-template-columns:128px minmax(0,1fr);align-items:start;gap:16px;padding:20px 0}
+.n-card.n-modal.admin-editor.channel-connect {width:min(1040px,calc(100vw - 28px))}
+.connect-part.connect-mappings {grid-template-columns:minmax(0,1fr);gap:12px}
 .connect-part:first-child {padding-top:6px}
 .connect-part+.connect-part,.connect-form>.channel-advanced {border-top:1px solid var(--console-line)}
 .connect-part h3 {font-size:15px;font-weight:650;margin:3px 0 0;color:var(--console-ink)}
@@ -3150,6 +3158,8 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .route-preview .n-select {flex:1;min-width:120px;max-width:260px}
 .route-entry {grid-template-columns:minmax(0,1fr) 12px minmax(0,1fr) minmax(0,1.1fr) auto;gap:8px}
 .route-entry>div {min-width:0}
+.route-entry .n-auto-complete {width:100%}
+.route-entry .n-input input {font-weight:400}
 .route-entry .route-option-rate {display:none}
 .route-entry>.n-button,.route-arrow {align-self:start;margin-top:9px;color:var(--console-muted)}
 .route-head {color:var(--console-muted);font-weight:500}

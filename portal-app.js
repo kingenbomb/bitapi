@@ -96,7 +96,7 @@
   const personalTop = [], adminTop = [], compactTop = {};
   const destinations = new Map(NAV.filter(n => n.fields).map(n => [n.key, n.fields]));
   destinations.set("ops", ["tab", "model", "channel", "user_id", "request_id"]);
-  destinations.set("admin", ["tab", "section", "user_id", "uid"]);
+  destinations.set("admin", ["tab", "section", "user_id", "uid", "connect", "bind", "channel", "provider", "model", "group_id"]);
   const logDestination = ["tab", "user_id", "request_id", "api_key_id", "model", "channel", "end_reason", "hours", "latency"];
 
   function adminSection(query) {
@@ -1156,6 +1156,12 @@ ${Ext.callbackView || ''}
       const guard = () => {
         syncIdentity();
         const r = parseHash(location.hash);
+        if (r.path==="admin" && ["channels","pricing"].includes(r.query.get("tab"))) {
+          const channels=r.query.get("tab")==="channels";
+          r.query.set("tab",channels?"pool":"models");
+          r.query.set("section",channels?"channels":"pricing");
+          history.replaceState(null,"","#/admin?"+r.query);
+        }
         if(r.path==="billing"){
           history.replaceState(null, "", "#/subscriptions?tab=billing");
           r.path="subscriptions";r.query=new URLSearchParams("tab=billing");

@@ -899,6 +899,11 @@ pub(crate) fn handle(
             Ok(json!({"plan":plan,"history":history}))
         }
         ("POST", ["accounts"]) | ("PATCH", ["accounts", _]) => write(c, |tx| {
+            let routes = cx
+                .body
+                .get("model_routes")
+                .unwrap_or(&cx.body["gpt_settings"]["model_mapping"]);
+            crate::catalog::admin::restore_mappings(tx, &cx.body, routes, uid)?;
             let aid = save(
                 tx,
                 &cx.body,
@@ -909,6 +914,13 @@ pub(crate) fn handle(
                 },
             )?;
             let mut data = list(app, tx, cx, Some(aid))?;
+            if let Some(restored) = cx.body["restore_models"].as_object()
+                && restored
+                    .keys()
+                    .any(|name| !channels::has(&data["account"]["models"], name))
+            {
+                return Err(Error::bad("重新添加的型号必须在本次账号映射中"));
+            }
             crate::pricing::apply_links(tx, &cx.body, &data["account"]["models"], uid)?;
             data["ok"] = json!(true);
             Ok(data)

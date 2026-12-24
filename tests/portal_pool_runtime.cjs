@@ -6,7 +6,7 @@ const assert = require("assert/strict");
 const path = require("path");
 const repo = path.resolve(__dirname, "..");
 process.on("uncaughtException", error => { console.error(error.stack); process.exit(1); });
-const context = { console, window: {},
+const context = { console, window: {}, URLSearchParams, location: { hash:"#/admin?tab=pool" },
   localStorage: { getItem: () => null, setItem() {} },
   setTimeout, clearTimeout, AbortController, TextDecoder, setInterval: () => 0, clearInterval() {} };
 vm.createContext(context);
@@ -96,7 +96,9 @@ context.window.BitPortal = { api, qs: value => "?" + new URLSearchParams(Object.
   tag: (type, label) => { assert(["success", "warning", "error", "info", "default"].includes(type)); return V.h("span", null, label); },
   absTime: n => String(n), relTime: n => String(n), BarChart: passthrough };
 context.window.BitPortalPages = { Load: passthrough };
-context.window.BitPortalAdmin = { AdminIntro: passthrough, Admin: { components: {} } };
+context.window.BitPortalAdmin = { AdminIntro: passthrough, Channels: { props:["connectOnly"], render() {
+  return V.h("section",null,this.connectOnly ? "Fixture connect" : "Fixture settings");
+} }, Admin: { components: {} } };
 vm.runInContext(fs.readFileSync(path.join(repo, "static/portal-gpt.js"), "utf8"), context);
 vm.runInContext(fs.readFileSync(path.join(repo, "static/portal-pool.js"), "utf8"), context);
 const component = context.window.BitPortalPool.Pool;
@@ -137,6 +139,15 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   const instance = app.mount(target);
   await new Promise(resolve => setImmediate(resolve)); await V.nextTick();
   assert(textOf(target).includes("Fixture account 1"), "account name must render");
+  for (const [mode,label] of [["connect","Fixture connect"],["manage","Fixture settings"]]) {
+    instance.channelMode=mode;
+    await V.nextTick();
+    assert(textOf(target).includes(label));
+    await instance.closeChannels(false);
+    await V.nextTick();
+    assert(!textOf(target).includes(label));
+    assert.equal(context.location.hash,"#/admin?tab=pool");
+  }
   assert(textOf(target).includes("892"));
   assert(textOf(target).includes("7"));
   for (const expected of ["账号池", "Key 池", "Plus", "5h", "7d", "18%", "1910000000", "1920000000"]) {

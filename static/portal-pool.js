@@ -7,7 +7,7 @@
   const { api, qs, msg, nf, usd, MONO, C, stack, tag, absTime, relTime, BarChart, ic, Ic, usageHint } = P;
   const { Load } = window.BitPortalPages;
   const naive = window.naive;
-  const {AdminIntro, AccountSetup, KeyModels, importedIds, toRoutes, priceLinks, routeProblem} = window.BitPortalAdmin;
+  const {AdminIntro, Channels, AccountSetup, KeyModels, importedIds, toRoutes, mappingChanges, routeProblem} = window.BitPortalAdmin;
   const { Settings: GPTSettings, Operations: GPTOperations, PAT: GPTPAT } = window.BitPortalGPT;
   const root = "/admin/pool";
   const TYPE = { oauth: "OAuth", apikey: "API Key", password: "邮箱密码", token: "Token / Cookie" };
@@ -81,8 +81,11 @@
     paused: false, note: "", credentials: "" });
 
   const Pool = {
-    components: { Load, AdminIntro, AccountSetup, KeyModels, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
+    components: { Load, AdminIntro, Channels, AccountSetup, KeyModels, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
     setup() {
+      const query = new URLSearchParams(typeof location==="undefined" ? "" : location.hash.split("?")[1] || "");
+      const entry = query.get("connect")==="1" || query.has("provider") ? "connect" : query.get("section")==="channels" ? "manage" : "";
+      const channelMode = ref(entry);
       const rows = ref([]), total = ref(0), summary = ref({ totals: {}, channels: [] });
       const options = ref({ channels: [], groups: [], proxies: [] });
       const filters = reactive(Object.assign({ q: "", pool_kind: "account", channel: null, account_type: null, status: null, group_id: null, schedulable: null, privacy_mode: null }, readPreference("filters-v2", {})));
@@ -167,8 +170,7 @@
       let initialized = false;
       const initPool = async () => {
         await loadOptions();
-        const requested = typeof location === "undefined" ? null :
-          new URLSearchParams(location.hash.split("?")[1] || "").get("channel");
+        const requested = entry ? null : query.get("channel");
         const channels = options.value.channels;
         const target = channels.find(c => c.name === (requested || filters.channel));
         if (requested) { preferInventory = false; resetFilters(); }
@@ -217,7 +219,26 @@
       watch(() => JSON.stringify(sort), () => { page.value = 1; queueReload(); });
       watch(autoSecs, (v) => { countdown.value = v; writePreference("auto", v); });
       watch(hidden, (v) => writePreference("hidden-v2-" + filters.pool_kind, v), { deep: true });
-      const modalOpen = computed(() => editor.show || detail.show || test.show || batch.show || transfer.show || proxy.show || pausing.show || oauth.show);
+      const closeChannels = async (changed, keyChannel) => {
+        channelMode.value="";
+        if (entry) {
+          location.replace("#/"+P.adminPath("pool",keyChannel ? {channel:keyChannel} : {}));
+          return;
+        }
+        if (!changed) return;
+        try {
+          await loadOptions();
+          if (keyChannel) {
+            switchPool("key");
+            resetFilters();
+            filters.channel=keyChannel;
+          } else if (!channelOptions.value.some(o=>o.value===filters.channel)) filters.channel=null;
+          await Vue.nextTick();
+          clearTimeout(reloadTimer);
+          await reload();
+        } catch(e) { error.value=e.message; }
+      };
+      const modalOpen = computed(() => channelMode.value || editor.show || detail.show || test.show || batch.show || transfer.show || proxy.show || pausing.show || oauth.show);
       watch(() => detail.tab, (tab) => { if (tab === "tests" && detail.show) loadTestModels(detail.row); });
       onMounted(async () => {
         await reload();
@@ -423,7 +444,7 @@
             if(!editor.sourceId && selectedChannel.value?.discoverable && keyPairs.value.length){
               if(routeProblem(keyPairs.value))throw Error(routeProblem(keyPairs.value));
               body.model_routes=toRoutes(keyPairs.value);
-              body.pricing_links=priceLinks(keyPairs.value);
+              Object.assign(body,mappingChanges(keyPairs.value));
               body.status="active";
             }
           }
@@ -735,7 +756,7 @@
       const expiryMillis = computed({ get: () => editor.form.account_expires_at ? editor.form.account_expires_at * 1000 : null,
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
-        setupIds,keyPairs,syncMappings,setupImported,importAccounts,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
+        channelMode,closeChannels,setupIds,keyPairs,syncMappings,setupImported,importAccounts,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
         autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, transfer, proxy, pausing,
         showGpt: computed(() => filters.pool_kind === "account" && (!filters.channel || filters.channel === "gpt") &&
           channelOptions.value.some(c => c.value === "gpt")),
@@ -762,8 +783,10 @@
     <n-button v-if="showGpt" secondary @click="patShow=true">Codex PAT</n-button>
     <n-button v-if="filters.pool_kind==='key'" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建 Key</n-button>
     <n-button v-else-if="!showGpt" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建账号</n-button>
-    <n-button type="primary" tag="a" href="#/admin?tab=channels&connect=1">接入上游渠道</n-button>
+    <n-button secondary @click="channelMode='manage'">渠道设置</n-button>
+    <n-button type="primary" @click="channelMode='connect'">接入上游渠道</n-button>
   </AdminIntro>
+  <Channels v-if="channelMode" :connect-only="channelMode==='connect'" @close="closeChannels"/>
   <div class="pool-category-tabs" role="tablist" aria-label="池分类">
     <button v-for="kind in ['account','key']" :key="kind" role="tab" :aria-selected="filters.pool_kind===kind" :class="{active:filters.pool_kind===kind}" @click="switchPool(kind)">
       <strong>{{ kind==='account' ? '账号池' : 'Key 池' }}</strong><span>{{ summary.categories ? nf(summary.categories[kind]) : '—' }}</span>
@@ -823,7 +846,7 @@
         <n-button v-if="hasFilters" @click="resetFilters">清空筛选</n-button>
         <n-button v-else-if="filters.pool_kind==='account' && summary.categories?.key" @click="switchPool('key')">查看 {{summary.categories.key}} 把 Key</n-button>
         <n-button v-else-if="filters.pool_kind==='key' && summary.categories?.account" @click="switchPool('account')">查看 {{summary.categories.account}} 个账号</n-button>
-        <a v-else-if="!channelOptions.length" class="console-text-link" href="#/admin?tab=channels">先接入渠道 ↗</a>
+        <n-button v-else-if="!channelOptions.length" @click="channelMode='connect'">接入上游渠道</n-button>
         <n-button v-else @click="importAccounts">批量导入</n-button>
       </template>
     </n-empty>
