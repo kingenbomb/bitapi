@@ -110,7 +110,7 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let mut hash = Sha256::new();
-    hash.update(json!([model, groups]).to_string());
+    hash.update(json!([model, groups, channels::key_groups(c)?]).to_string());
     let bound_channels: BTreeMap<_, _> = channels
         .iter()
         .filter(|ch| channels::has(&ch["models"], model))
@@ -134,7 +134,7 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
             }
         }
         // Changing a channel binding resets all its key selections.
-        hash.update(json!([key["id"], channel, routes]).to_string());
+        hash.update(json!([key["id"], channel, routes, key["group_ids"]]).to_string());
     }
     let mut options = vec![];
     for ch in &channels {
@@ -229,6 +229,7 @@ enum Mapping<'a> {
 // deletions must preserve unrelated restrictions, including empty selections.
 fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Value]) -> Result<()> {
     let mut updates = BTreeMap::new();
+    let limits = channels::key_groups(c)?;
     for edit in edits {
         let name = required(edit, "channel")?;
         let id = match edit.get("upstream") {
@@ -255,7 +256,13 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
             }
             continue;
         }
-        let edit = updates.get(channel);
+        let edit = updates.get(channel).copied().filter(|requested| {
+            let Mapping::Save(old, _) = action else {
+                return false;
+            };
+            let current = channels::has(&ch["models"], old).then(|| upstream(ch, old));
+            *requested != current
+        });
         if edit.is_none() && matches!(action,Mapping::Save(old,new) if new==old) {
             continue;
         }
@@ -281,7 +288,7 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
                 if !models.iter().any(|s| s == old) && edit.is_none() {
                     continue;
                 }
-                let dest = edit.copied().unwrap_or_else(|| Some(upstream(ch, old)));
+                let dest = edit.unwrap_or_else(|| Some(upstream(ch, old)));
                 map.remove(old);
                 if let Some(id) = dest {
                     if let Some(at) = models.iter().position(|s| s == old) {
@@ -307,7 +314,7 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
             ],
         )?;
         if edit.is_some() {
-            channels::reset_key_models(c, channel)?;
+            channels::reset_key_overrides(c, channel, &limits[channel])?;
         }
     }
     if matches!(action,Mapping::Save(old,new) if new==old) {

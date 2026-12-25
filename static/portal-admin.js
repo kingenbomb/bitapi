@@ -998,7 +998,8 @@
           const map=new Map(options.value.filter(o=>keep.has(o.value) || (kind==="users" && Object.hasOwn(g.user_rates,o.value))).map(o=>[o.value,o]));
           for(const row of items) {
             if(typeof row.id!=="string")P.restoreRecordIds(row, ["id"]);
-            map.set(row.id,{value:row.id,label:label(row)});
+            const blocked=kind==="accounts" && !canBindAccount(row);
+            map.set(row.id,{value:row.id,label:label(row)+(blocked?" · 渠道未开放此组":""),disabled:blocked});
           }
           for(const value of g[field])if(!map.has(value))map.set(value,{value,label:"#"+value});
           options.value=[...map.values()];
@@ -1019,7 +1020,13 @@
       const accounts=lookup("account_ids","/admin/pool","accounts",a=>(a.name||a.identity)+" · "+a.channel+" #"+a.id);
       const users=lookup("key_user_ids","/admin/users","users",u=>u.email+" #"+u.id);
       const channel=ref(null), selecting=ref(false);
-      const channelOptions=computed(()=>chans.value.map(c=>({value:c.channel,label:c.channel+" · "+c.total+" 个账号"})));
+      const allowsGroup=c=>!c?.group_ids || c.group_ids.includes(editing.value?.id);
+      const canBindAccount=row=>!(row.managed || row.can_map_models && row.channel!=="gpt") ||
+        allowsGroup(chans.value.find(c=>c.channel===row.channel));
+      const channelOptions=computed(()=>chans.value.map(c=>{
+        const total=allowsGroup(c)?c.total:c.total-c.managed;
+        return {value:c.channel,label:c.channel+(total?" · "+total+" 个账号":" · 渠道未开放此组"),disabled:!total};
+      }));
       const pickChannel=async add=>{
         if(!channel.value || selecting.value || linking.value || busy.value)return;
         const token=revision;
@@ -1027,7 +1034,7 @@
         try {
           const result=await api("GET","/admin/groups/accounts"+qs({channel:channel.value}));
           if(token!==revision || !show.value)return;
-          const entries=result.accounts;
+          const entries=add?result.accounts.filter(canBindAccount):result.accounts;
           for(const item of entries)P.restoreRecordIds(item,["id"]);
           const selected=new Set(g.account_ids);
           const before=selected.size;
@@ -1261,7 +1268,7 @@
     </div>
     <n-select v-model:value="g.account_ids" multiple clearable filterable remote :loading="accounts.loading || linking" :disabled="linking || selecting || !!readError"
       :options="accounts.options" @search="accounts.search" aria-label="绑定上游账号" placeholder="搜索账号名称、标识或编号" max-tag-count="responsive"/>
-    <small :class="{'ae-warn':!g.account_ids.length}">{{g.account_ids.length?'模型随所选账号的映射更新。批量选择只包含渠道当前已有的账号。':'没有绑定账号，该组将没有可用模型。'}}</small>
+    <small :class="{'ae-warn':!g.account_ids.length}">{{g.account_ids.length?'模型随所选账号的映射更新。批量选择只包含渠道当前允许绑定的账号。':'没有绑定账号，该组将没有可用模型。'}}</small>
     <small v-if="unbinding" class="ae-warn">移除账号最后一个分组会暂停该账号的调度。</small>
   </section>
   <section class="ae-block">
@@ -1733,7 +1740,7 @@
     <n-tab-pane name="routes" tab="渠道与 Key">
       <div class="catalog-context"><b>绑定已有渠道</b><a :href="adminLink('pool',{connect:1})" target="_blank" rel="noopener">接入新渠道 ↗</a></div>
       <n-select v-model:value="selected" filterable :options="choices" placeholder="选择渠道，添加模型映射" @update:value="add"/>
-      <p class="catalog-meta">修改渠道映射会覆盖该渠道普通 Key 的单独选择。只需调整某把 Key 时，请点「查看 Key」。</p>
+      <p class="catalog-meta">修改渠道映射后，普通 Key 会重新跟随渠道模型和分组。只需调整某把 Key 时，请点「查看 Key」。</p>
       <n-empty v-if="!routes.length" description="还没有绑定渠道"/>
       <section class="catalog-binding" v-for="a in routes" :key="a.name">
         <div class="catalog-context">
@@ -3989,7 +3996,7 @@
   /* 后端收结构化值也收文本;表单里用文本(多行 / a=b),回填时把对象拍平成文本。 */
   const kvText = (obj) => Object.keys(obj || {}).map((k) => k + "=" + obj[k]).join("\n");
   const blankChannel = () => ({ type: "openai", video_specs:"", name: "", base_url: "", chat_path: "/chat/completions",
-    models: "", model_map: "", headers: "", param_override: "", timeout: 0, key_concurrency: 0, notes: "" });
+    models: "", model_map: "", headers: "", param_override: "", timeout: 0, key_concurrency: 0, notes: "", group_ids: [] });
 
   const channelBase = (value) => {
     let base = value.trim().replace(/\/+$/, "");
@@ -4274,7 +4281,10 @@
         inherit.value=selected.size===defaults.value.length;
         changed.value=true;
       };
-      const groups=computed(()=>groupOptions(opts.value.groups));
+      const channelGroups=computed(()=>ch.value?.group_ids);
+      const followsGroups=computed(()=>channelGroups.value?.length===groupIds.value.length &&
+        groupIds.value.every(id=>channelGroups.value.includes(id)));
+      const groups=computed(()=>groupOptions(opts.value.groups.filter(g=>!channelGroups.value || channelGroups.value.includes(g.id))));
       const fetcher=discovery(()=>api("POST",path()+"/models/detect",{preview:true},{timeout:32000}),()=>false);
       let seq=0;
       const read=async()=>{
@@ -4306,6 +4316,10 @@
         try{
           const [r,o]=await Promise.all([api("GET",path()),api("GET","/admin/pool/options")]);
           if(row.value!==a)return;
+          if(JSON.stringify(channelGroups.value)!==JSON.stringify(o.channels.find(c=>c.name===a.channel)?.group_ids)){
+            error.value="渠道分组已变化，请重新读取";
+            return;
+          }
           const current=r.account.group_ids;
           const keep=groupIds.value.filter(id=>current.includes(id) || !a.group_ids.includes(id));
           groupIds.value=[...keep,...current.filter(id=>!a.group_ids.includes(id) && !keep.includes(id))];
@@ -4336,7 +4350,7 @@
         } catch(e){error.value=e.message;}
         finally{saving.value=false;}
       };
-      return {row,pos,pairs,error,groupIds,groups,saving,loading,inherit,activate,defaults,choices,pickModels,
+      return {row,pos,pairs,error,groupIds,groups,channelGroups,followsGroups,saving,loading,inherit,activate,defaults,choices,pickModels,
         ...{available:fetcher.available,detecting:fetcher.loading,detectError:fetcher.error,fetchModels:fetcher.fetchModels},
         opts,next,read,refreshGroups,save,adminLink,routeProblem,previous,reusable,changed,update:v=>{
           if(v.length!==pairs.value.length || v.some((r,i)=>r.model!==pairs.value[i].model || r.upstream!==pairs.value[i].upstream)){
@@ -4353,8 +4367,12 @@
       <div v-if="row" class="channel-editor connect-form">
         <section class="connect-part"><h3>上游账号</h3><div>
           <strong>{{row.name || row.identity}} · {{row.channel}}</strong>
-          <label>允许的用户分组<n-select multiple clearable filterable v-model:value="groupIds" :options="groups" :disabled="saving" placeholder="请选择分组，留空不对用户开放"/></label>
-          <small>仅所选分组可以使用此账号。<a class="console-text-link" :href="adminLink('groups',{account:row.id})" target="_blank" rel="noopener">新建分组并绑定 ↗</a>　<button type="button" class="channel-action" :disabled="loading || saving" @click="refreshGroups">刷新分组</button></small>
+          <label>允许的用户分组（可多选）<n-select multiple clearable filterable v-model:value="groupIds" :options="groups" :disabled="saving || channelGroups?.length===0" aria-label="允许的用户分组" placeholder="请选择分组，留空不对用户开放"/></label>
+          <div v-if="channelGroups" class="channel-row">
+            <small>{{!channelGroups.length?'渠道未开放用户分组。请先编辑渠道。':followsGroups?'跟随渠道全部分组':'保存渠道会覆盖此 Key 的单独分组。'}}</small>
+            <button v-if="!followsGroups" class="channel-action" type="button" :disabled="saving" @click="groupIds=[...channelGroups]">跟随渠道分组</button>
+          </div>
+          <small v-else>仅所选分组可以使用此账号。<a class="console-text-link" :href="adminLink('groups',{account:row.id})" target="_blank" rel="noopener">新建分组并绑定 ↗</a>　<button type="button" class="channel-action" :disabled="loading || saving" @click="refreshGroups">刷新分组</button></small>
           <n-checkbox v-if="row.status==='unchecked' && !row.paused" v-model:checked="activate">保存后启用调度，未保存时保持待检</n-checkbox>
           <small v-if="row.paused">账号已暂停，保存设置会保留暂停状态。</small>
         </div></section>
@@ -4664,7 +4682,7 @@
       const picker = useChannelModels(form, editing, isNew, provider, rows);
       const {discoveryKey, discovering, selected, pairs, duplicate, canAppend} = picker;
       const groups=ref([]), setupIds=ref([]);
-      const account=reactive({}), freshAccount=()=>({name:"",group_ids:[],concurrency:0,base_rpm:0,priority:50,paused:false});
+      const account=reactive({}), freshAccount=()=>({name:"",concurrency:0,base_rpm:0,priority:50,paused:false});
       const groupOpts=computed(()=>groupOptions(groups.value));
       const refreshGroups=async()=>{
         try{groups.value=(await api("GET","/admin/groups")).groups;msg.success("已刷新分组");}
@@ -4773,7 +4791,7 @@
           chat_path: c.chat_path || "/chat/completions", headers: kvText(c.headers),
           param_override: c.param_override && Object.keys(c.param_override).length ? JSON.stringify(c.param_override, null, 2) : "",
           timeout: c.timeout || 0, key_concurrency: c.key_concurrency || 0,
-          notes: c.notes || "" });
+          notes: c.notes || "", group_ids:[...(c.group_ids||[])] });
         pairs.value=modelPairs(c.default_models||r.models,c.model_map||{}).map(p=>({...p,fetched:false}));
         if (bind.value && !selected.value.has(bind.value)) pairs.value.push({model:bind.value,upstream:bind.value});
         isNew.value = false;
@@ -4790,7 +4808,7 @@
       });
       const postKeys = (name,key) => api("POST","/admin/channels/"+name+"/keys",{key});
       const saveChannel = (pendingKey,pluginCreate) => {
-        const body = { type: form.type, base_url: picker.finalBase(), chat_path: form.chat_path.trim(),
+        const body = { type: form.type, base_url: picker.finalBase(), chat_path: form.chat_path.trim(), group_ids:form.group_ids,
           models: [...selected.value], model_map: toRoutes(pairs.value.filter(p=>p.model!==p.upstream)), headers: form.headers,
           ...mappingChanges(pairs.value),
           param_override: form.param_override,
@@ -4798,6 +4816,7 @@
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
         if (form.type === "video") body.video_specs = form.video_specs.split(/[，,\s]+/).filter(Boolean);
         if (isNew.value) body.name = form.name.trim() || picker.suggested.value;
+        else body.expected_group_ids = editing.value.config.group_ids ?? null;
         if (pendingKey && !pluginCreate) {
           body.api_key=pendingKey;
           body.account={...account,name:account.name.trim(),concurrency:account.concurrency??0,base_rpm:account.base_rpm??0,priority:account.priority??50};
@@ -5137,7 +5156,7 @@
         </label>
         <n-alert v-if="duplicate" class="ae-full" type="warning" :show-icon="false">
           渠道「{{duplicate.name}}」已存在。{{duplicate.config?.base_url}}
-          <div v-if="canAppend">只导入当前 Key，沿用已有渠道的模型。</div>
+          <div v-if="canAppend">只导入当前 Key，沿用已有渠道的分组和模型。</div>
           <div v-else>
             <span v-if="duplicate.source!=='data'">该名称已由内置渠道使用，请换一个名称。</span>
             <span v-else>请更换名称，或直接操作已有渠道。切换后需重新填写 Key。</span>
@@ -5163,7 +5182,7 @@
         </label>
         <label :class="{'ae-full':form.type!=='openai'}">上游 API Key
           <n-input type="password" v-model:value="discoveryKey" :disabled="saving" show-password-on="click"
-            :placeholder="fromPool ? '使用号池已有 Key' : isNew ? '填入后自动拉取模型' : '输入临时 Key'"
+            :placeholder="canAppend ? '只导入 Key，沿用渠道分组和模型' : fromPool ? '使用号池已有 Key' : isNew ? '填入后自动拉取模型' : '输入临时 Key'"
             :input-props="{id:'channel-api-key','aria-label':'上游 API Key',autocomplete:'new-password',autocapitalize:'off',spellcheck:false}"
             @keydown.enter.prevent="discover"/>
         </label>
@@ -5171,21 +5190,31 @@
           '临时 Key 仅用于拉取模型。'}}</small>
       </div>
     </section>
+    <section v-if="!canAppend" class="connect-part">
+      <h3>用户分组</h3>
+      <div>
+        <n-select v-model:value="form.group_ids" multiple filterable clearable :options="groupOpts" :disabled="saving"
+          placeholder="选择分组（可多选），留空不对用户开放" aria-label="允许的用户分组"/>
+        <small>新 Key 自动继承所选分组，单把 Key 只能在此范围内调整。</small>
+        <div class="channel-row">
+          <a href="#/admin?tab=groups" class="console-text-link" target="_blank" rel="noopener">管理分组 ↗</a>
+          <button type="button" class="channel-action" :disabled="saving" @click="refreshGroups">刷新分组</button>
+        </div>
+        <div v-if="!isNew && editing.pool?.total" class="admin-impact">保存会覆盖此渠道所有普通 Key 的分组和模型选择，保留调度设置。<strong v-if="!form.group_ids.length">未选分组，保存后所有用户分组都无法使用这些 Key。</strong></div>
+      </div>
+    </section>
     <section v-if="!canAppend" class="connect-part connect-mappings">
       <h3>模型映射</h3>
       <div>
-        <div v-if="!isNew && editing.pool?.total" class="admin-impact">保存后，该渠道的所有普通 Key 都会使用下方模型，覆盖每把 Key 的单独选择。分组和调度设置保持不变。</div>
-        <ModelBindings :value="pairs" @update:value="updatePairs" :groups="groups" :group-ids="isNew&&!provider?account.group_ids:[]"
+        <ModelBindings :value="pairs" @update:value="updatePairs" :groups="groups" :group-ids="form.group_ids"
           :available="available" :error="discoveryError" :loading="discovering" :can-fetch="canFetch" :disabled="saving" @fetch="discover"/>
         <div v-if="delta" class="admin-impact">{{ delta }}</div>
       </div>
     </section>
     <section v-if="isNew && discoveryKey.trim() && !provider && !canAppend" class="connect-part">
-      <h3>分组与调度</h3>
+      <h3>首把 Key 调度</h3>
       <div class="ae-grid">
-        <label>账号名称<n-input v-model:value="account.name" placeholder="选填，默认使用账号标识"/></label>
-        <label>允许的用户分组<n-select v-model:value="account.group_ids" multiple filterable clearable :options="groupOpts" placeholder="请选择分组，留空不对用户开放" aria-label="允许的用户分组"/></label>
-        <small class="ae-full">仅所选分组可以使用此账号。<a href="#/admin?tab=groups" class="console-text-link" target="_blank" rel="noopener">管理分组 ↗</a>　<button type="button" class="channel-action" :disabled="saving" @click="refreshGroups">刷新分组</button></small>
+        <label class="ae-full">账号名称<n-input v-model:value="account.name" placeholder="选填，默认使用账号标识"/></label>
         <label>账号共享并发上限<n-input-number v-model:value="account.concurrency" :min="0" :max="10000" :precision="0"/></label>
         <label>每分钟请求上限（RPM）<n-input-number v-model:value="account.base_rpm" :min="0" :max="100000" :precision="0"/></label>
         <small class="ae-full">此账号下的所有模型共用上限。0 表示不额外限制。</small>

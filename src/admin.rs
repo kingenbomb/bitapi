@@ -81,12 +81,13 @@ fn bind_accounts(c: &Connection, id: i64, b: &Value) -> Result<()> {
     // credentials, mappings or provider-specific fields when selecting a channel.
     let changed = rows(
         c,
-        "SELECT id,group_ids,meta FROM accounts WHERE id IN (SELECT value FROM json_each(?))",
+        "SELECT id,channel,group_ids,meta,json_type(secret,'$.api_key') credential FROM accounts WHERE id IN (SELECT value FROM json_each(?))",
         [json!(changes).to_string()],
     )?;
     if changed.len() != changes.len() {
         return Err(Error::conflict("账号列表已变化，请重新选择"));
     }
+    let limits = channels::key_groups(c)?;
     for row in changed {
         let aid = int(&row["id"]);
         let mut groups = decode(&row["group_ids"], Value::Null);
@@ -95,6 +96,11 @@ fn bind_accounts(c: &Connection, id: i64, b: &Value) -> Result<()> {
             .ok_or_else(|| Error::conflict("账号不存在或分组异常"))?;
         list.retain(|v| *v != id);
         if selected.contains(&aid) {
+            if row["credential"] == "text"
+                && decode(&row["meta"], Value::Null)["shared_by"].is_null()
+            {
+                channels::check_key_groups(&limits[text(&row["channel"])], &[json!(id)])?;
+            }
             if list.len() >= 200 {
                 return Err(Error::bad("账号绑定的用户分组不能超过 200 个"));
             }
@@ -171,13 +177,18 @@ pub(crate) fn groups(
     if cx.method == "GET" && path == ["accounts"] {
         let channel = cx.query("channel");
         if channel.is_empty() {
-            return Ok(
-                json!({"channels":rows(c,"SELECT channel,count(*) total FROM accounts GROUP BY channel ORDER BY channel",[])?}),
-            );
+            let limits = channels::key_groups(c)?;
+            let mut options = rows(c, "SELECT channel,count(*) total,
+                SUM(CASE WHEN json_type(secret,'$.api_key')='text' AND json_extract(meta,'$.shared_by') IS NULL THEN 1 ELSE 0 END) managed
+                FROM accounts GROUP BY channel ORDER BY channel", [])?;
+            for row in &mut options {
+                row["group_ids"] = limits[text(&row["channel"])].clone();
+            }
+            return Ok(json!({"channels":options}));
         }
         let mut accounts = rows(
             c,
-            "SELECT id,channel,name,identity FROM accounts WHERE channel=? ORDER BY id",
+            "SELECT id,channel,name,identity,CASE WHEN json_type(secret,'$.api_key')='text' AND json_extract(meta,'$.shared_by') IS NULL THEN 1 ELSE 0 END managed FROM accounts WHERE channel=? ORDER BY id",
             [channel],
         )?;
         for account in &mut accounts {
@@ -240,6 +251,15 @@ pub(crate) fn groups(
                         || !group_accounts(tx, int(&g["id"]))?.is_empty()
                     {
                         return Err(Error::conflict("请先解除分组的密钥和上游账号绑定"));
+                    }
+                    if let Some((name, _)) =
+                        channels::key_groups(tx)?.as_object().and_then(|limits| {
+                            limits.iter().find(|(_, ids)| {
+                                ids.as_array().is_some_and(|ids| ids.contains(&g["id"]))
+                            })
+                        })
+                    {
+                        return Err(Error::conflict(format!("请先从渠道「{name}」移除此分组")));
                     }
                     tx.execute("DELETE FROM model_pricing WHERE group_id=?", [*id])?;
                     tx.execute(

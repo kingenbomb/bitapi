@@ -86,7 +86,7 @@ const api = async (method, url, body, options) => {
   if (/\/accounts\/\d+$/.test(pathname)) return { account: fixtures[0] };
   return { accounts: matching, total: matching.length, generated_at: 1 };
 };
-context.window.BitPortal = { api, qs: value => "?" + new URLSearchParams(Object.entries(value).filter(([, v]) => v != null && v !== "")), msg: { success() {}, error(e) { throw Error(e); } },
+context.window.BitPortal = { api, narrow: V.ref(false), qs: value => "?" + new URLSearchParams(Object.entries(value).filter(([, v]) => v != null && v !== "")), msg: { success() {}, error(e) { throw Error(e); } },
   BASE: "", token: () => "cookie", authHeaders: () => ({ "X-CSRF-Token": "fixture-csrf" }), clearToken() {},
   nf: n => String(n || 0), usd: n => "$" + Number(n || 0).toFixed(4), MONO: {}, C: {},
   ic: name => V.h("svg", { "data-icon": name }),

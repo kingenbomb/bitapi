@@ -271,8 +271,20 @@
       const proxyOptions = computed(() => options.value.proxies.map((p) => ({ label: p.name + " · " + p.address, value: p.id, disabled: !p.enabled })));
       const groupNames = (ids) => ids.length ? ids.map((id) => (options.value.groups.find((g) => g.id === id) || {}).name || "#" + id).join("、") : "未绑定分组";
       const selectedChannel = computed(() => options.value.channels.find((c) => c.name === editor.form.channel));
+      const editorGroups=computed(()=>{
+        const ids=selectedChannel.value?.group_ids;
+        return ids?groupOptions.value.filter(o=>ids.includes(o.value)):groupOptions.value;
+      });
+      const batchGroups=computed(()=>{
+        const names=new Set(batch.targets.map(row=>row.channel));
+        const limits=options.value.channels.filter(c=>names.has(c.name) && c.group_ids).map(c=>new Set(c.group_ids));
+        return groupOptions.value.filter(o=>limits.every(ids=>ids.has(o.value)));
+      });
       watch(() => editor.form.channel, (channel) => {
-        if (!editor.id) editor.form.account_type = filters.pool_kind === "key" ? "apikey" : channel === "gpt" ? "oauth" : "token";
+        if (!editor.id && !editor.sourceId) {
+          editor.form.account_type = filters.pool_kind === "key" ? "apikey" : channel === "gpt" ? "oauth" : "token";
+          editor.form.group_ids=[...(selectedChannel.value?.group_ids||[])];
+        }
       });
       const counts = computed(() => summary.value.totals || {});
       const setFilterStatus = (s) => { filters.status = filters.status === s ? null : s; };
@@ -428,10 +440,12 @@
       };
       const openEditor = (row) => {
         editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
-        editor.form = Object.assign(blankForm(), row || {}, { credentials: "" });
+        editor.beforeGroups = [...(row?.group_ids || [])];
+        editor.form = Object.assign(blankForm(), row || {}, { credentials: "", group_ids:[...editor.beforeGroups] });
         editor.form.gpt_settings = JSON.parse(JSON.stringify(row?.gpt_settings || {})); editKey.value++;
         if (!row) {
           editor.form.channel = filters.channel || channelOptions.value[0]?.value || "";
+          editor.form.group_ids=[...(selectedChannel.value?.group_ids||[])];
           editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editor.form.channel === "gpt" ? "oauth" : "token";
         }
         editor.show = true;
@@ -440,6 +454,7 @@
         editor.saving = true; editor.error = "";
         try {
           const body = {};
+          if (editor.id) body.expected_group_ids=editor.beforeGroups;
           if (editor.form.channel === "gpt" && editor.id) body.gpt_settings = editor.form.gpt_settings;
           Object.keys(blankForm()).forEach((k) => { if (!["credentials", "channel", "identity"].includes(k)) body[k] = editor.form[k]; });
           if (editor.form.credentials.trim()) {
@@ -467,6 +482,8 @@
         const seq = ++batchRequestSeq;
         batch.action = action; batch.targets = []; batch.results = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
         batch.pool_kind = filters.pool_kind;
+        batchFields.group_ids=false;
+        batchForm.group_ids=[];
         batch.show = true; busy.value = "preview";
         try {
           const body = filtered ? { filters: { ...filters } } : { ids: ids || selected.value.slice(), filters: { pool_kind: batch.pool_kind } };
@@ -481,6 +498,7 @@
           const changes = {};
           if (batch.action === "edit") Object.keys(batchFields).filter((k) => batchFields[k]).forEach((k) => { changes[k] = batchForm[k]; });
           if (batch.action === "edit" && !Object.keys(changes).length) throw new Error("请选择至少一个要修改的字段");
+          if (changes.group_ids?.some(id=>!batchGroups.value.some(g=>g.value===id))) throw new Error("只能选择所有目标渠道都允许的用户分组");
           const chunkSize = ["sync", "usage", "refresh", "test", "privacy", "balance"].includes(batch.action) ? 1 : 100;
           for (let start = 0; start < batch.targets.length; start += chunkSize) {
             const part = batch.targets.slice(start, start + chunkSize), versions = {};
@@ -631,7 +649,8 @@
           msg.success(data.action === "skipped" ? "此账号已存在" : "授权凭据已保存"); await reload();
         } catch (e) { oauth.error = e.message; } finally { oauth.running = false; }
       };
-      const menuOptions = (r) => [
+      const menuOptions = (r, compact=false) => [
+        ...(compact ? [{ key:"edit", label:"编辑" }, { key:"test", label:"测试", disabled:!canTest(r) }] : []),
         { key: "gpt", label: "重置券 / 邀请 / Spark", disabled: r.channel !== "gpt" },
         { key: "sync", label: "同步 GPT 账号资料与用量", disabled: r.channel !== "gpt" },
         { key: "duplicate", label: "复制账号", disabled: r.account_type !== "apikey" },
@@ -648,7 +667,7 @@
         !r.schedulable && r.status_label === "可用" ? "不可调度" : r.status_label;
       const allColumns = computed(() => [
         { type: "selection", key: "select", width: 38, fixed: "left" },
-        { title: filters.pool_kind==="key"?"Key 名称":"账号名称", key: "name", width: 220, fixed: "left", sorter: true, render: (r) =>
+        { title: filters.pool_kind==="key"?"Key 名称":"账号名称", key: "name", width: 220, fixed: P.narrow.value ? undefined : "left", sorter: true, render: (r) =>
           h("button", { class: "pool-account-name", onClick: () => openDetails(r), title: r.identity }, [
             h("strong", r.name), r.email && r.email !== r.name ? h("span", r.email) : null,
             h("span", "#" + r.id)]) },
@@ -688,11 +707,11 @@
           h("small", r.expires_at ? "凭据：" + clock(r.expires_at) : "凭据未提供到期")]) },
         { title: "创建时间", key: "created", width: 150, render: (r) => clock(r.created_at) },
         { title: "备注", key: "note", width: 170, ellipsis: { tooltip: true }, render: (r) => r.note || "—" },
-        { title: "操作", key: "actions", width: 234, fixed: "right", render: (r) => h(naive.NSpace, { size: 5, wrap: false }, () => [
-          r.can_map_models ? h(naive.NButton, { size:"tiny", secondary:true,type:"primary", onClick:()=>{setupIds.value=[r.id]} },()=>"模型 · "+r.models.length):null,
-          h(naive.NButton, { size: "tiny", secondary: true, onClick: () => openEditor(r) }, () => "编辑"),
-          h(naive.NButton, { size: "tiny", secondary: true, disabled: !canTest(r), onClick: () => openTest(r) }, () => "测试"),
-          h(naive.NDropdown, { trigger: "click", options: menuOptions(r), onSelect: (key) => rowAction(key, r) }, () =>
+        { title: "操作", key: "actions", width: P.narrow.value ? 144 : 234, fixed: "right", render: (r) => h(naive.NSpace, { size: 5, wrap: false }, () => [
+          r.can_map_models ? h(naive.NButton, { size:"tiny", secondary:true,type:"primary", onClick:()=>{setupIds.value=[r.id]} },()=>P.narrow.value?"模型与分组":"模型 · "+r.models.length):null,
+          !P.narrow.value && h(naive.NButton, { size: "tiny", secondary: true, onClick: () => openEditor(r) }, () => "编辑"),
+          !P.narrow.value && h(naive.NButton, { size: "tiny", secondary: true, disabled: !canTest(r), onClick: () => openTest(r) }, () => "测试"),
+          h(naive.NDropdown, { trigger: "click", options: menuOptions(r,P.narrow.value), onSelect: (key) => rowAction(key, r) }, () =>
             h(naive.NButton, { size: "tiny", quaternary: true, "aria-label": r.name + "的更多操作" }, () => "•••"))]) },
       ]);
       const columns = computed(() => allColumns.value.filter((c) => c.key === "platform" || !hidden.value.includes(c.key)).map((c) => Object.assign({}, c,
@@ -734,7 +753,7 @@
         autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, proxy, pausing,
         showGpt: computed(() => filters.pool_kind === "account" && (!filters.channel || filters.channel === "gpt") &&
           channelOptions.value.some(c => c.value === "gpt")),
-        channelOptions, typeOptions, groupOptions, proxyOptions, selectedChannel, counts, columns, columnOptions, scrollWidth, chartItems,
+        channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, counts, columns, columnOptions, scrollWidth, chartItems,
         failedResults, expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
@@ -855,7 +874,7 @@
       <n-form-item label="优先级（越小越优先）"><n-input-number v-model:value="editor.form.priority" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="最大并发（0 为不限）"><n-input-number v-model:value="editor.form.concurrency" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="账号计费倍率"><n-input-number v-model:value="editor.form.rate_multiplier" :min="0" :step="0.1"/></n-form-item>
-      <n-form-item label="允许的用户分组"><n-select v-model:value="editor.form.group_ids" multiple clearable :options="groupOptions" placeholder="请选择分组，留空不对用户开放"/></n-form-item>
+      <n-form-item label="允许的用户分组（可多选）"><n-select v-model:value="editor.form.group_ids" multiple clearable filterable :options="editorGroups" :disabled="selectedChannel?.group_ids?.length===0" aria-label="允许的用户分组" :placeholder="selectedChannel?.group_ids?.length===0?'请先在渠道中设置分组':'请选择分组，留空不对用户开放'"/></n-form-item>
       <n-form-item label="账号到期时间"><n-date-picker v-model:value="expiryMillis" type="datetime" clearable/></n-form-item>
       <n-form-item label="到期策略"><n-checkbox v-model:checked="editor.form.auto_pause_on_expired">到期自动暂停调度</n-checkbox></n-form-item>
       <n-form-item label="总成本额度（0 为不限）"><n-input-number v-model:value="editor.form.quota_limit" :min="0"/></n-form-item>
@@ -878,7 +897,7 @@
     <div v-if="batch.edit && !batch.results.length" class="pool-batch-fields">
       <p>只修改勾选的字段，其他设置保持原值。</p>
       <div v-for="key in ['priority','concurrency','rate_multiplier','quota_daily_limit']" :key="key"><n-checkbox v-model:checked="batchFields[key]">{{ {priority:'优先级',concurrency:'最大并发',rate_multiplier:'账号倍率',quota_daily_limit:'每日成本额度'}[key] }}</n-checkbox><n-input-number v-model:value="batchForm[key]" :disabled="!batchFields[key]" :min="0"/></div>
-      <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple :disabled="!batchFields.group_ids" :options="groupOptions" placeholder="请选择分组，留空不对用户开放"/></div>
+      <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple filterable clearable :disabled="!batchFields.group_ids" :options="batchGroups" placeholder="仅可选各渠道共有分组，留空清除绑定"/></div>
       <div><n-checkbox v-model:checked="batchFields.proxy_id">代理</n-checkbox><n-select v-model:value="batchForm.proxy_id" clearable :disabled="!batchFields.proxy_id" :options="proxyOptions" placeholder="直连"/></div>
       <div><n-checkbox v-model:checked="batchFields.note">备注</n-checkbox><n-input v-model:value="batchForm.note" :disabled="!batchFields.note"/></div>
     </div>

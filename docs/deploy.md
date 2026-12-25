@@ -95,7 +95,7 @@ sudo journalctl -u bit-api.service -n 50
 
 [官方定价同步](pricing.md#官方定价)使用现有 `settings` 保存周期和最近结果。单实例启动后每分钟检查是否到期，重启沿用上次时间。默认读取 `raw.githubusercontent.com` 的 LiteLLM 厂商直供价，`xingdu.site/api/v1/model-plaza` 仅作型号核对。可用 `BITAPI_OFFICIAL_LITELLM_URL` 和 `BITAPI_OFFICIAL_XINGDU_URL` 分别指定相同格式的 HTTPS 源，关闭厂商源会停止同步，关闭星渡只停止覆盖对照。图片 Token 规则随服务、价目表与门户脚本一起发布，旧服务不能按图文拆分计费。若 `BITAPI_PRICING_URL` 显式为空，两者默认也关闭。离线使用内置报价和已保存的变更。在临时库运行 `node --test --test-name-pattern="official pricing" tests/server_e2e.cjs`，使用回环模拟源检查并发、异常响应、保留手动编辑、更新绑定及重启。
 
-启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。发布前核对独立映射，保存渠道会让该渠道的普通 Key 重新跟随全部模型。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
+启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。渠道分组保存在现有 `settings` 表，无需迁移，升级时不改写已有账号。首次保存旧渠道前请核对所选分组。保存将覆盖该渠道普通 Key 的分组和模型选择，分组留空会撤销这些 Key 的分组绑定。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
 
 ## 喜鹊插件运行环境
 

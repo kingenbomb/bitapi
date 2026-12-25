@@ -716,8 +716,44 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
     }
     Ok(list)
 }
+// Absent means this channel predates group configuration. An explicit [] grants
+// no groups. Account membership itself remains in accounts.group_ids.
+const KEY_GROUPS: &str = "channel_key_groups";
+
+pub(crate) fn key_groups(c: &Connection) -> Result<Value> {
+    setting(c, KEY_GROUPS, json!({}))
+}
+
+pub(crate) fn check_groups(c: &Connection, ids: &Value) -> Result<()> {
+    let values = ids.as_array().ok_or_else(|| Error::bad("分组格式无效"))?;
+    if values.len() > 200
+        || values.iter().any(|id| !id.is_i64())
+        || scalar(
+            c,
+            "SELECT count(*) FROM groups WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
+            [ids.to_string()],
+        )? != values.len() as i64
+    {
+        return Err(Error::bad("用户分组不存在、重复或超过 200 个"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_key_groups(allowed: &Value, ids: &[Value]) -> Result<()> {
+    if let Some(groups) = allowed.as_array()
+        && ids.iter().any(|id| !groups.contains(id))
+    {
+        return Err(Error::bad("只能选择渠道已允许的用户分组，请先编辑渠道"));
+    }
+    Ok(())
+}
+
 pub fn list(c: &Connection) -> Result<Value> {
-    let channels = load(c)?;
+    let mut channels = load(c)?;
+    let limits = key_groups(c)?;
+    for ch in &mut channels {
+        ch["group_ids"] = limits[text(&ch["name"])].clone();
+    }
     let circuit_states = circuits(c)?;
     let mut pools = json!({});
     for row in rows(
@@ -754,7 +790,7 @@ pub fn list(c: &Connection) -> Result<Value> {
             .collect();
         let test_models: Vec<_> = models.iter().filter(|m| chat_model(ch, text(m))).collect();
         let pool = pools.get(name).cloned().unwrap_or(json!({"total":0}));
-        out.push(json!({"name":name,"type":ch["type"],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
+        out.push(json!({"name":name,"type":ch["type"],"group_ids":ch["group_ids"],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
             "shared_models":shared,"last_route":last,"paused_models":ch["paused_models"],"shared_key":int(&ch["shared_key"])!=0,
             "circuit":circuit_view(&circuit_states[name],now()),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
     }
@@ -764,17 +800,27 @@ pub fn list(c: &Connection) -> Result<Value> {
     }
     Ok(json!({"channels":out,"providers":providers,"circuit_enabled":circuit_enabled(c)?}))
 }
-fn import(c: &Connection, name: &str, key: &str) -> Result<Option<i64>> {
+fn import(c: &Connection, name: &str, key: &str, groups: &str) -> Result<Option<i64>> {
     if !key_valid(key) {
         return Err(Error::bad("请填写单个有效的上游 API Key"));
     }
     let id = import_identity(c, name, key, false)?;
-    let count = c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?) ON CONFLICT(channel,identity) DO NOTHING",
-        params![name,id,json!({"api_key":key}).to_string(),now(),now()])?;
+    let count = c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,group_ids,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?,?) ON CONFLICT(channel,identity) DO NOTHING",
+        params![name,id,json!({"api_key":key}).to_string(),groups,now(),now()])?;
     Ok((count != 0).then(|| c.last_insert_rowid()))
 }
-fn first_account(c: &Connection, name: &str, key: &str, settings: &Value) -> Result<()> {
-    let aid = import(c, name, key)?.ok_or_else(|| Error::conflict("密钥已存在"))?;
+fn first_account(
+    c: &Connection,
+    name: &str,
+    key: &str,
+    groups: &Value,
+    settings: &Value,
+) -> Result<()> {
+    if groups.is_array() && settings.get("group_ids").is_some_and(|ids| ids != groups) {
+        return Err(Error::bad("首把 Key 自动继承渠道分组，请在导入后单独修改"));
+    }
+    let aid = import(c, name, key, &group_defaults(groups))?
+        .ok_or_else(|| Error::conflict("密钥已存在"))?;
     if !settings.is_null() {
         let fields = settings
             .as_object()
@@ -798,7 +844,22 @@ fn first_account(c: &Connection, name: &str, key: &str, settings: &Value) -> Res
     }
     Ok(())
 }
-pub(crate) fn reset_key_models(c: &Connection, name: &str) -> Result<()> {
+fn group_defaults(groups: &Value) -> String {
+    if groups.is_null() {
+        "[]".into()
+    } else {
+        groups.to_string()
+    }
+}
+
+pub(crate) fn reset_key_overrides(c: &Connection, name: &str, groups: &Value) -> Result<()> {
+    if groups.is_array() {
+        c.execute(
+            "UPDATE accounts SET group_ids=?1,updated_at=?2 WHERE channel=?3 AND group_ids<>?1
+             AND json_type(secret,'$.api_key')='text' AND json_extract(meta,'$.shared_by') IS NULL",
+            params![groups.to_string(), now(), name],
+        )?;
+    }
     // Never turn a donor's verified subset into unrestricted inheritance.
     c.execute(
         r#"UPDATE accounts SET meta=json_patch(meta,'{"model_routes":null}'),updated_at=?
@@ -931,6 +992,17 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
             return Err(Error::conflict("模型与渠道名冲突"));
         }
     }
+    let mut limits = key_groups(c)?;
+    if let Some(expected) = b.get("expected_group_ids")
+        && expected != &limits[&name]
+    {
+        return Err(Error::conflict("渠道分组已变化，请重新打开渠道"));
+    }
+    if let Some(ids) = b.get("group_ids") {
+        check_groups(c, ids)?;
+        limits[&name] = ids.clone();
+        put_setting(c, KEY_GROUPS, &limits)?;
+    }
     let specs = b.get("video_specs").cloned().unwrap_or(json!([]));
     if editing.is_some() {
         let changed=c.execute("UPDATE channels SET type=?,base_url=?,chat_path=?,models=?,model_map=?,headers=?,param_override=?,timeout=?,key_concurrency=?,notes=?,video_specs=?,updated_at=? WHERE name=? AND shared_key=0 AND (type IN ('openai','image','video','speech') OR (type=?1 AND base_url=?2))",
@@ -938,7 +1010,7 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         if changed == 0 {
             return Err(Error::conflict("该渠道不可修改"));
         }
-        reset_key_models(c, &name)?;
+        reset_key_overrides(c, &name, &limits[&name])?;
     } else {
         let added = c.execute("INSERT INTO channels(name,type,base_url,chat_path,models,model_map,headers,param_override,timeout,key_concurrency,notes,video_specs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING",
             params![name,typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),over.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),now()])?;
@@ -948,13 +1020,14 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
             )));
         }
         if let Some(k) = b["api_key"].as_str().filter(|k| !k.is_empty()) {
-            first_account(c, &name, k.trim(), &b["account"])?;
+            first_account(c, &name, k.trim(), &limits[&name], &b["account"])?;
         }
     }
-    let row = load(c)?
+    let mut row = load(c)?
         .into_iter()
         .find(|v| v["name"] == name)
         .ok_or_else(Error::missing)?;
+    row["group_ids"] = limits[&name].clone();
     Ok(json!({"ok":true,"name":name,"channel":row}))
 }
 pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<String>> {
@@ -1028,6 +1101,14 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
             ("DELETE", [name]) => {
                 let n = tx.execute("DELETE FROM accounts WHERE channel=?", [*name])?;
                 tx.execute("DELETE FROM channels WHERE name=?", [*name])?;
+                let mut limits = key_groups(tx)?;
+                if limits
+                    .as_object_mut()
+                    .and_then(|m| m.remove(*name))
+                    .is_some()
+                {
+                    put_setting(tx, KEY_GROUPS, &limits)?;
+                }
                 reset_circuit(tx, name)?;
                 Ok(json!({"ok":true,"accounts_deleted":n}))
             }
@@ -1046,9 +1127,10 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 if keys.is_empty() {
                     return Err(Error::bad("请填写 API Key"));
                 }
+                let groups = group_defaults(&key_groups(tx)?[*name]);
                 let mut ids = Vec::new();
                 for k in &keys {
-                    if let Some(id) = import(tx, name, k)? {
+                    if let Some(id) = import(tx, name, k, &groups)? {
                         ids.push(id);
                     }
                 }

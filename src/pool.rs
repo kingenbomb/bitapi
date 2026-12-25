@@ -170,6 +170,7 @@ fn windows(c: &Connection, ids: &[i64], start: i64) -> Result<HashMap<i64, Value
         .collect())
 }
 fn options(c: &Connection) -> Result<Value> {
+    let limits = channels::key_groups(c)?;
     let mut channels = BTreeMap::new();
     for ch in channels::load(c)? {
         let name = text(&ch["name"]);
@@ -182,7 +183,7 @@ fn options(c: &Connection) -> Result<Value> {
         }
         channels.insert(
             name.to_owned(),
-            json!({"name":name,"loaded":ch["disabled"]==false,"models":ch["models"],
+            json!({"name":name,"loaded":ch["disabled"]==false,"models":ch["models"],"group_ids":limits[name],
             "default_models":ch.get("default_models").unwrap_or(&ch["models"]),"model_map":ch["model_map"],
             "capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"can_proxy":int(&ch["shared_key"])==0,"pool_kinds":[if ch["stateless_keys"]==false{"account"}else{"key"}]}),
         );
@@ -597,6 +598,15 @@ pub(crate) fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i
         }
         sec["api_key"] = json!(key);
     }
+    if sec["api_key"].is_string() && (existing.is_none() || b.get("group_ids").is_some()) {
+        let limits = channels::key_groups(c)?;
+        let allowed = &limits[text(&row["channel"])];
+        if let Some(ids) = b["group_ids"].as_array() {
+            channels::check_key_groups(allowed, ids)?;
+        } else if existing.is_none() && allowed.is_array() {
+            row["group_ids"] = allowed.clone();
+        }
+    }
     if !b["paused"].is_null() {
         meta["admin_paused"] = json!(
             b["paused"]
@@ -715,19 +725,7 @@ pub(crate) fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i
             {
                 return Err(Error::bad("请选择已启用的代理"));
             }
-            "group_ids" => {
-                let groups = value.as_array().ok_or_else(|| Error::bad("分组格式无效"))?;
-                if groups.len() > 200
-                    || groups.iter().any(|g| !g.is_i64())
-                    || scalar(
-                        c,
-                        "SELECT count(*) FROM json_each(?) WHERE value NOT IN (SELECT id FROM groups)",
-                        [value.to_string()],
-                    )? > 0
-                {
-                    return Err(Error::bad("用户分组无效"));
-                }
-            }
+            "group_ids" => channels::check_groups(c, value)?,
             _ => (),
         }
         row[k] = value.clone();
