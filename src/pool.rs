@@ -26,15 +26,18 @@ fn account_models(ch: &Value, meta: &Value) -> Value {
                 .filter(|id| channels::has(&ch["models"], id))
                 .collect::<Vec<_>>()
         )
-    } else if let Some(routes) = meta["model_routes"].as_object() {
-        json!(
-            routes
-                .keys()
-                .filter(|m| channels::has(&ch["models"], m))
-                .collect::<Vec<_>>()
-        )
-    } else {
+    } else if meta["model_routes"].is_null() {
         ch.get("default_models").unwrap_or(&ch["models"]).clone()
+    } else {
+        Value::Array(
+            ch["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| channels::key_target(ch, &meta["model_routes"], text(m)).is_some())
+                .cloned()
+                .collect(),
+        )
     }
 }
 
@@ -70,7 +73,7 @@ impl ModelAccess {
             let meta = if ch["type"] == "gpt" {
                 decode(&row["native_meta"], json!({}))
             } else {
-                json!({"model_routes":decode(&row["routes"],Value::Null)})
+                json!({"model_routes":channels::key_routes(&row["routes"])})
             };
             let ids = decode(&row["group_ids"], Value::Null);
             let names = keys::list_values(&account_models(ch, &meta))?;
@@ -181,7 +184,6 @@ fn options(c: &Connection) -> Result<Value> {
             name.to_owned(),
             json!({"name":name,"loaded":ch["disabled"]==false,"models":ch["models"],
             "default_models":ch.get("default_models").unwrap_or(&ch["models"]),"model_map":ch["model_map"],
-            "discoverable":ch["private"]!=true && int(&ch["shared_key"])==0 && matches!(text(&ch["type"]),"openai"|"image"|"video"|"speech"),
             "capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"can_proxy":int(&ch["shared_key"])==0,"pool_kinds":[if ch["stateless_keys"]==false{"account"}else{"key"}]}),
         );
     }
@@ -445,9 +447,7 @@ fn list(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Value> 
         item["can_map_models"] = json!(ch.is_some_and(|v| int(&v["shared_key"]) == 0
             && meta["shared_by"].is_null()
             && (v["type"] == "gpt" && !meta["parent_account_id"].is_i64()
-                || v["private"] != true
-                    && matches!(text(&v["type"]), "openai" | "image" | "speech" | "video")
-                    && sec["api_key"].is_string())));
+                || v["private"] != true && v["type"] != "gpt" && sec["api_key"].is_string())));
         let gpt = row["channel"] == "gpt" && native_parent(&row, &sec);
         if gpt || meta["parent_account_id"].is_i64() {
             item["can_usage"] = json!(true);
@@ -613,15 +613,13 @@ pub(crate) fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i
         {
             return Err(Error::conflict("Key 的模型映射已变化，请重新读取"));
         }
-        if native
-            || !sec["api_key"].is_string()
-            || scalar(
-                c,
-                "SELECT count(*) FROM channels WHERE name=? AND shared_key=0 AND type IN ('openai','image','speech','video')",
-                [text(&row["channel"])],
-            )? == 0
-        {
-            return Err(Error::bad("仅兼容渠道的独立 Key 支持模型映射"));
+        let mut ch = one(
+            c,
+            "SELECT models,model_map FROM channels WHERE name=? AND shared_key=0 AND type<>'gpt'",
+            [text(&row["channel"])],
+        )?;
+        if native || !sec["api_key"].is_string() || ch.is_null() {
+            return Err(Error::bad("仅自建渠道的普通 API Key 可以选择渠道模型"));
         }
         if routes.is_null() {
             meta.as_object_mut().unwrap().remove("model_routes");
@@ -646,6 +644,13 @@ pub(crate) fn save(c: &Connection, b: &Value, existing: Option<i64>) -> Result<i
                 ));
             }
             channels::ensure_models(c, map.keys())?;
+            let models = decode(&ch["models"], json!([]));
+            ch["model_map"] = decode(&ch["model_map"], json!({}));
+            if map.keys().any(|id| {
+                !channels::has(&models, id) || channels::key_target(&ch, routes, id).is_none()
+            }) {
+                return Err(Error::bad("只能选择该渠道已配置的模型和对应上游 ID"));
+            }
             meta["model_routes"] = routes.clone();
         }
     }

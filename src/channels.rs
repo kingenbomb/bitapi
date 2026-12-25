@@ -588,14 +588,36 @@ pub fn chat_model(ch: &Value, model: &str) -> bool {
             .channels
             .is_none_or(|e| e.supports(ch, "chat", model))
 }
+// Only the absence of a selection means inheritance. A non-null legacy
+// value that cannot be decoded must not grant the entire channel.
+pub(crate) fn key_routes(raw: &Value) -> Value {
+    let selection = decode(raw, Value::Null);
+    if !raw.is_null() && !selection.is_object() {
+        json!({})
+    } else {
+        selection
+    }
+}
+// Callers check membership in the channel first. Ordinary keys can only
+// select its mappings. A shared endpoint has per-donor verified targets.
+pub(crate) fn key_target<'a>(ch: &'a Value, routes: &'a Value, model: &'a str) -> Option<&'a str> {
+    let target = ch["model_map"][model].as_str().unwrap_or(model);
+    if routes.is_null() {
+        return (!ch["default_models"].is_array() || has(&ch["default_models"], model))
+            .then_some(target);
+    }
+    let selected = routes[model].as_str()?;
+    (int(&ch["shared_key"]) != 0 || selected == target).then_some(selected)
+}
 pub fn load(c: &Connection) -> Result<Vec<Value>> {
     let mut list = rows(c, "SELECT * FROM channels ORDER BY name", [])?;
-    // Include account-only aliases in the channel inventory, but never
-    // propagate them to a sibling key inheriting the channel defaults.
+    // Only dedicated shared endpoints build their inventory from donations.
     let mut extra = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
     for row in rows(
         c,
-        "SELECT DISTINCT channel,json_extract(meta,'$.model_routes') routes FROM accounts WHERE json_extract(meta,'$.model_routes') IS NOT NULL",
+        "SELECT DISTINCT a.channel,json_extract(a.meta,'$.model_routes') routes
+         FROM accounts a JOIN channels ch ON ch.name=a.channel
+         WHERE ch.shared_key=1 AND json_extract(a.meta,'$.model_routes') IS NOT NULL",
         [],
     )? {
         if let Some(routes) = decode(&row["routes"], Value::Null).as_object() {
@@ -742,17 +764,17 @@ pub fn list(c: &Connection) -> Result<Value> {
     }
     Ok(json!({"channels":out,"providers":providers,"circuit_enabled":circuit_enabled(c)?}))
 }
-fn import(c: &Connection, name: &str, key: &str, settings: &Value) -> Result<Option<i64>> {
+fn import(c: &Connection, name: &str, key: &str) -> Result<Option<i64>> {
     if !key_valid(key) {
         return Err(Error::bad("请填写单个有效的上游 API Key"));
     }
     let id = import_identity(c, name, key, false)?;
     let count = c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?) ON CONFLICT(channel,identity) DO NOTHING",
         params![name,id,json!({"api_key":key}).to_string(),now(),now()])?;
-    if count == 0 {
-        return Ok(None);
-    }
-    let aid = c.last_insert_rowid();
+    Ok((count != 0).then(|| c.last_insert_rowid()))
+}
+fn first_account(c: &Connection, name: &str, key: &str, settings: &Value) -> Result<()> {
+    let aid = import(c, name, key)?.ok_or_else(|| Error::conflict("密钥已存在"))?;
     if !settings.is_null() {
         let fields = settings
             .as_object()
@@ -767,7 +789,6 @@ fn import(c: &Connection, name: &str, key: &str, settings: &Value) -> Result<Opt
                     | "priority"
                     | "rate_multiplier"
                     | "paused"
-                    | "model_routes"
             )
         }) || text(&settings["name"]).contains(key)
         {
@@ -775,7 +796,17 @@ fn import(c: &Connection, name: &str, key: &str, settings: &Value) -> Result<Opt
         }
         crate::pool::save(c, settings, Some(aid))?;
     }
-    Ok(Some(aid))
+    Ok(())
+}
+pub(crate) fn reset_key_models(c: &Connection, name: &str) -> Result<()> {
+    // Never turn a donor's verified subset into unrestricted inheritance.
+    c.execute(
+        r#"UPDATE accounts SET meta=json_patch(meta,'{"model_routes":null}'),updated_at=?
+           WHERE channel=? AND json_extract(meta,'$.model_routes') IS NOT NULL
+             AND json_extract(meta,'$.shared_by') IS NULL"#,
+        params![now(), name],
+    )?;
+    Ok(())
 }
 // Keep both historical naming conventions searchable. Reuse an existing
 // account across the two import screens without renaming or merging rows.
@@ -907,6 +938,7 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         if changed == 0 {
             return Err(Error::conflict("该渠道不可修改"));
         }
+        reset_key_models(c, &name)?;
     } else {
         let added = c.execute("INSERT INTO channels(name,type,base_url,chat_path,models,model_map,headers,param_override,timeout,key_concurrency,notes,video_specs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING",
             params![name,typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),over.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),now()])?;
@@ -915,10 +947,8 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
                 "渠道 {name} 已存在，请在号池对应行导入 Key 或编辑渠道"
             )));
         }
-        if let Some(k) = b["api_key"].as_str().filter(|k| !k.is_empty())
-            && import(c, &name, k.trim(), &b["account"])?.is_none()
-        {
-            return Err(Error::conflict("密钥已存在"));
+        if let Some(k) = b["api_key"].as_str().filter(|k| !k.is_empty()) {
+            first_account(c, &name, k.trim(), &b["account"])?;
         }
     }
     let row = load(c)?
@@ -1007,31 +1037,22 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 {
                     return Err(Error::bad("共享渠道请从共享 Key 页面提交"));
                 }
+                if b.as_object().is_some_and(|fields| {
+                    fields.keys().any(|k| !matches!(k.as_str(), "key" | "keys"))
+                }) {
+                    return Err(Error::bad("导入只需填写 Key，其他设置请在导入后编辑"));
+                }
                 let keys = crate::keys::list_values(b.get("keys").unwrap_or(&b["key"]))?;
                 if keys.is_empty() {
                     return Err(Error::bad("请填写 API Key"));
                 }
-                crate::catalog::admin::restore_mappings(tx, b, &b["account"]["model_routes"], uid)?;
                 let mut ids = Vec::new();
                 for k in &keys {
-                    if let Some(id) = import(tx, name, k, &b["account"])? {
-                        if b["setup_models"] == true {
-                            tx.execute("UPDATE accounts SET status='unchecked' WHERE id=?", [id])?;
-                        }
+                    if let Some(id) = import(tx, name, k)? {
                         ids.push(id);
                     }
                 }
                 let n = ids.len();
-                if n > 0 {
-                    crate::pricing::apply_links(tx, b, &b["account"]["model_routes"], uid)?;
-                } else if b["restore_models"]
-                    .as_object()
-                    .is_some_and(|m| !m.is_empty())
-                {
-                    return Err(Error::conflict(
-                        "Key 已存在，未重新添加模型，请直接编辑该 Key 的映射",
-                    ));
-                }
                 let pool = one(
                     tx,
                     "SELECT COUNT(*) total,SUM(status='active') active FROM accounts WHERE channel=?",

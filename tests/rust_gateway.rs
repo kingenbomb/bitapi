@@ -3545,6 +3545,17 @@ async fn installed_chat_provider_pool_probes_use_its_protocol_and_enabled_state(
         .unwrap();
     assert_eq!(r.status(), 400);
     s.post(plugin, json!({"action":"enable"})).await;
+    let account = "admin/pool/accounts/1";
+    assert_eq!(s.get(account).await["account"]["can_map_models"], true);
+    let select = |target: &str| {
+        s.client
+            .patch(format!("{}/api/{account}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"model_routes":{"local":target}}))
+    };
+    assert_eq!(select("other").send().await.unwrap().status(), 400);
+    let saved = value(select("upstream").send().await.unwrap()).await;
+    assert_eq!(saved["account"]["models"], json!(["local"]));
     assert_eq!(
         s.get("admin/pool/accounts/1/models").await["models"][0]["id"],
         "local"

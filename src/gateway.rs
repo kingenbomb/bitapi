@@ -215,18 +215,11 @@ fn routes(
             let plugin = text(&ch["type"]).starts_with("mp-");
             let native = ch["type"] == "gpt";
             let mut policy = Value::Null;
-            let mut mapped = ch["model_map"][model].as_str().unwrap_or(model).to_owned();
-            if !account["model_routes"].is_null() {
-                let routes = decode(&account["model_routes"], Value::Null);
-                let Some(target) = routes[model].as_str() else {
-                    continue;
-                };
-                mapped = target.to_string();
-            } else if ch["default_models"].is_array()
-                && !channels::has(&ch["default_models"], model)
-            {
+            let routes = channels::key_routes(&account["model_routes"]);
+            let Some(target) = channels::key_target(&ch, &routes, model) else {
                 continue;
-            }
+            };
+            let mut mapped = target.to_owned();
             if native {
                 if !account["routing_meta"].is_string()
                     || ch["name"] != "gpt"

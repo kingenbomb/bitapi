@@ -91,6 +91,7 @@ fn report(c: &Connection, b: &Value) -> Result<Value> {
         for k in [
             "shared_by",
             "shared_key",
+            "model_routes",
             "magpie",
             "parent_account_id",
             "admin_paused",
@@ -183,22 +184,22 @@ async fn detect(app: &App, id: i64, preview: bool) -> Result<Value> {
     if preview {
         return Ok(json!({"upstream_models":result["models"],"source":"upstream"}));
     }
-    let map = decode(&row["routes"], decode(&row["model_map"], json!({})));
-    let configured = if row["routes"].is_null() {
-        decode(&row["models"], json!([]))
-    } else {
-        json!(
-            map.as_object()
-                .ok_or_else(Error::internal)?
-                .keys()
-                .collect::<Vec<_>>()
-        )
-    };
+    let ch = json!({"models":decode(&row["models"], json!([])),
+        "model_map":decode(&row["model_map"], json!({}))});
+    let configured = account_models(
+        &ch,
+        &json!({"model_routes":channels::key_routes(&row["routes"])}),
+    );
     let available = configured
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| channels::has(&result["models"], text(map.get(text(m)).unwrap_or(m))))
+        .filter(|m| {
+            channels::has(
+                &result["models"],
+                ch["model_map"][text(m)].as_str().unwrap_or(text(m)),
+            )
+        })
         .map(|m| json!({"id":m,"name":m,"description":"","origin":"upstream"}))
         .collect::<Vec<_>>();
     let value =

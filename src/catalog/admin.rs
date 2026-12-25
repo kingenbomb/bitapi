@@ -111,28 +111,36 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
         .collect::<Vec<_>>();
     let mut hash = Sha256::new();
     hash.update(json!([model, groups]).to_string());
+    let bound_channels: BTreeMap<_, _> = channels
+        .iter()
+        .filter(|ch| channels::has(&ch["models"], model))
+        .map(|ch| (text(&ch["name"]), ch))
+        .collect();
     let mut counts = BTreeMap::<String, (usize, usize, usize, usize)>::new();
     for key in key_routes(c)? {
-        let count = counts.entry(text(&key["channel"]).to_string()).or_default();
+        let channel = text(&key["channel"]);
+        let count = counts.entry(channel.to_string()).or_default();
         count.0 += 1;
-        let routes = decode(&key["routes"], Value::Null);
+        let routes = channels::key_routes(&key["routes"]);
         if !routes.is_object() {
             count.1 += 1;
-        } else if routes.get(model).is_some() {
+        } else if bound_channels
+            .get(channel)
+            .is_some_and(|ch| channels::key_target(ch, &routes, model).is_some())
+        {
             count.2 += 1;
             if !key["shared_by"].is_null() {
                 count.3 += 1;
             }
         }
-        hash.update(
-            json!([key["id"], key["channel"], routes.is_object(), routes[model]]).to_string(),
-        );
+        // Changing a channel binding resets all its key selections.
+        hash.update(json!([key["id"], channel, routes]).to_string());
     }
     let mut options = vec![];
     for ch in &channels {
         let name = text(&ch["name"]);
         let (keys, inheriting, overrides, shared) = counts.get(name).copied().unwrap_or_default();
-        let bound = channels::has(&ch["models"], model);
+        let bound = bound_channels.contains_key(name);
         let default = channels::has(ch.get("default_models").unwrap_or(&ch["models"]), model);
         options.push(
             json!({"name":name,"type":ch["type"],"editable":editable(ch),"bound":bound,
@@ -217,8 +225,8 @@ enum Mapping<'a> {
     Remove(&'a BTreeSet<&'a str>),
 }
 
-// Modify the channel defaults separately from explicit per-Key overrides.
-// An empty override means no models. Removing that object would grant all defaults.
+// Explicit channel edits replace key selections. Catalog-only renames and
+// deletions must preserve unrelated restrictions, including empty selections.
 fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Value]) -> Result<()> {
     let mut updates = BTreeMap::new();
     for edit in edits {
@@ -251,7 +259,7 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
         if edit.is_none() && matches!(action,Mapping::Save(old,new) if new==old) {
             continue;
         }
-        // Do not write the computed union of channel defaults and Key aliases.
+        // Preserve any hidden entries when editing just one catalog model.
         let raw = one(
             c,
             "SELECT models,model_map FROM channels WHERE name=?",
@@ -298,6 +306,9 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
                 channel
             ],
         )?;
+        if edit.is_some() {
+            channels::reset_key_models(c, channel)?;
+        }
     }
     if matches!(action,Mapping::Save(old,new) if new==old) {
         return Ok(());
@@ -498,7 +509,11 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         .as_bool()
         .ok_or_else(|| Error::bad("请选择是否映射此模型"))?;
     write(c, |tx| {
-        let row = one(tx, "SELECT channel,meta FROM accounts WHERE id=?", [aid])?;
+        let row = one(
+            tx,
+            "SELECT channel,meta FROM accounts WHERE id=? AND json_type(secret,'$.api_key')='text'",
+            [aid],
+        )?;
         let channels = channels::load(tx)?;
         let old = channels::policies(tx)?[name].clone();
         if old["deleted"] == true
@@ -508,11 +523,7 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         }
         let ch = channels
             .iter()
-            .find(|ch| {
-                ch["name"] == row["channel"]
-                    && editable(ch)
-                    && matches!(text(&ch["type"]), "openai" | "video" | "image" | "speech")
-            })
+            .find(|ch| ch["name"] == row["channel"] && editable(ch))
             .ok_or_else(|| Error::conflict("此 Key 未绑定对应渠道"))?;
         let mut meta = decode(&row["meta"], Value::Null);
         if !meta["shared_by"].is_null()
@@ -522,23 +533,26 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         {
             return Err(Error::conflict("Key 或模型已变化，请重新读取"));
         }
+        if !channels::has(&ch["models"], name) {
+            return Err(Error::bad("请先在渠道中绑定该模型"));
+        }
         let mut routes = meta["model_routes"].clone();
         if routes.is_null() {
             routes = json!({});
-            for id in keys::list_values(ch.get("default_models").unwrap_or(&ch["models"]))? {
+            for id in keys::list_values(&ch["models"])? {
                 routes[&id] = json!(upstream(ch, &id));
             }
         }
         let map = routes.as_object_mut().ok_or_else(Error::internal)?;
+        map.retain(|id, target| channels::has(&ch["models"], id) && target == upstream(ch, id));
         if map.contains_key(name) == add {
             return Err(Error::conflict("Key 映射已变化，请刷新"));
         }
         if add {
-            let dest = if b.get("upstream").is_some() {
-                required(b, "upstream")?
-            } else {
-                upstream(ch, name)
-            };
+            let dest = upstream(ch, name);
+            if b.get("upstream").is_some_and(|v| v != dest) {
+                return Err(Error::bad("上游 ID 须与渠道映射一致"));
+            }
             map.insert(name.to_owned(), json!(dest));
         } else {
             map.remove(name);

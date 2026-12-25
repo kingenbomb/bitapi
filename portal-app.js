@@ -901,34 +901,14 @@ ${Ext.callbackView || ''}
 </n-modal>`,
   };
 
-  // 只组织已授权的页面，父菜单不占用路由。无 tab 的旧链接按侧栏顺序进入首个可用工具。
+  // 只展示已授权的页面。无 tab 的旧链接按侧栏顺序进入首个可用工具。
   const teamPriority = ["staff","desk","customers","requests","finance","funds"];
   const teamShortcuts = tools => teamPriority.map(tab => tools.find(t => t.tab === tab)).filter(Boolean);
-  const folders = {
-    team: ["团队协作", "users"],
-    rates: ["计费配置", "dollar"], orders: ["交易与账务", "wallet"], site: ["站点与注册", "layers"], config:["后台设置","gear"],
-  };
-
   function sidebarOptions(pages) {
-    const groups = new Map(), branches = new Map();
-    const icon = name => () => ic(name, 21, undefined, 1.85);
-    for (const page of pages) {
-      const {key, label, group, folder} = page;
+    const groups = new Map();
+    for (const {key, label, group, icon} of pages) {
       if (!groups.has(group)) groups.set(group, {type:"group", key:group, label:group, children:[]});
-      const items = groups.get(group).children;
-      const leaf = {key, label, icon:icon(page.icon)};
-      if (!folder) { items.push(leaf); continue; }
-      if (!branches.has(folder)) {
-        const [title, glyph] = folders[folder];
-        const branch = {key:"folder-"+folder, label:title, icon:icon(glyph), children:[]};
-        branches.set(folder, branch);
-        items.push(branch);
-      }
-      branches.get(folder).children.push(leaf);
-    }
-    // 单一可见工具保持直达，避免岗位受限时出现空组或多余点击。
-    for (const group of groups.values()) {
-      group.children = group.children.map(item => item.children?.length === 1 ? item.children[0] : item);
+      groups.get(group).children.push({key, label, icon:() => ic(icon, 18, undefined, 1.85)});
     }
     return [...groups.values()];
   }
@@ -936,13 +916,11 @@ ${Ext.callbackView || ''}
   const ConsoleSidebar = {
     components: { Ic: P.Ic },
     props: ["options", "active", "collapsed", "admin", "canManage", "staff"],
-    emits: ["nav","expand"],
+    emits: ["nav"],
     setup(props, {emit}) {
-      const navRoot = ref(null), expanded = ref([]), copied = ref(false), copying = ref(false);
+      const navRoot = ref(null), copied = ref(false), copying = ref(false);
       let resetCopy = 0, disposed = false;
-      // Naive UI 只有根层子菜单支持折叠时的悬浮列表。
       const entries = computed(() => props.options.flatMap(group => group.children));
-      const activeFolder = computed(() => entries.value.find(item => item.children?.some(child => child.key === props.active))?.key);
       const reveal = () => {
         const nav = navRoot.value, selected = nav?.querySelector(".console-nav-marker");
         if (!selected) return;
@@ -950,27 +928,13 @@ ${Ext.callbackView || ''}
         if (item.bottom > box.bottom || item.top < box.top)
           nav.scrollTop += item.top - box.top - (box.height - item.height) / 2;
       };
-      watch([() => props.active, activeFolder], ([,folder]) => {
-        expanded.value = folder ? [folder] : [];
-        nextTick(reveal);
-      }, {immediate:true});
-      watch(() => props.collapsed, () => nextTick(reveal));
-      const toggle = item => {
-        if (!item.children) return emit("nav", item.key);
-        if (props.collapsed) emit("expand");
-        expanded.value = !props.collapsed && expanded.value.includes(item.key) ? [] : [item.key];
-      };
+      watch([() => props.active, () => props.collapsed, entries], () => nextTick(reveal), {immediate:true});
       const nodeProps = item => {
-        if (item.type === "group") return;
-        const branch = !!item.children;
-        const open = branch && !props.collapsed && expanded.value.includes(item.key);
         const current = props.active === item.key;
-        const marked = current || (activeFolder.value === item.key && !open);
         const attrs = {
-          class: marked ? "console-nav-marker" : undefined,
+          class: current ? "console-nav-marker" : undefined,
           "aria-label": item.label,
           "aria-current": current ? "page" : undefined,
-          "aria-expanded": branch ? open : undefined,
         };
         if (!props.collapsed) return attrs;
         return {
@@ -979,8 +943,7 @@ ${Ext.callbackView || ''}
           onKeydown(e) {
             if (!["Enter", " "].includes(e.key)) return;
             e.preventDefault();
-            toggle(item);
-            if (branch) nextTick(() => navRoot.value?.querySelector('[aria-expanded="true"]')?.focus());
+            emit("nav", item.key);
           }
         };
       };
@@ -996,7 +959,7 @@ ${Ext.callbackView || ''}
         resetCopy = setTimeout(() => { copied.value = false; }, 1800);
       };
       onUnmounted(() => { disposed = true; clearTimeout(resetCopy); });
-      return { navRoot, entries, expanded, toggle, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
+      return { navRoot, entries, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
     },
     template: `
 <div class="console-sidebar" :class="{'is-collapsed': collapsed}">
@@ -1009,21 +972,15 @@ ${Ext.callbackView || ''}
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
   <nav ref="navRoot" class="console-navigation" aria-label="主导航">
-    <n-menu v-if="collapsed" :value="active" :options="admin ? entries : options" collapsed
-      :node-props="nodeProps" :collapsed-width="72" :collapsed-icon-size="21" @update:value="$emit('nav', $event)"/>
+    <n-menu v-if="collapsed" :value="active" :options="entries" collapsed
+      :node-props="nodeProps" :collapsed-width="72" :collapsed-icon-size="18" @update:value="$emit('nav', $event)"/>
     <template v-else>
       <section v-for="group in options" :key="group.key" class="console-nav-group">
         <h2 v-if="group.label">{{ group.label }}</h2>
-        <div v-for="item in group.children" :key="item.key">
-          <button type="button" class="console-nav-row" v-bind="nodeProps(item)" @click="toggle(item)">
-            <component :is="item.icon"/>{{ item.label }}
-            <Ic v-if="item.children" class="console-nav-chevron" name="chevronRight" :size="17"/>
-          </button>
-          <div v-if="item.children && expanded.includes(item.key)" class="console-nav-children">
-            <button v-for="child in item.children" :key="child.key" type="button" class="console-nav-row"
-              v-bind="nodeProps(child)" @click="toggle(child)">{{ child.label }}</button>
-          </div>
-        </div>
+        <button v-for="item in group.children" :key="item.key" type="button" class="console-nav-row"
+          v-bind="nodeProps(item)" @click="$emit('nav', item.key)">
+          <component :is="item.icon"/>{{ item.label }}
+        </button>
       </section>
     </template>
   </nav>
@@ -1235,7 +1192,7 @@ ${Ext.callbackView || ''}
         : isAdmin.value && ["settings","governance"].includes(adminTab.value)
           ? P.SETTINGS_NAV.find(n=>n.tab===adminTab.value && n.key===route.value.query.get("section"))?.target ||
             P.SETTINGS_NAV.find(n=>n.tab===adminTab.value)?.target
-          : isAdmin.value ? "admin?tab=" + (P.ADMIN_NAV.find(n=>n.key===adminTab.value)?.parent || adminTab.value) : path.value);
+          : isAdmin.value ? "admin?tab=" + adminTab.value : path.value);
       const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(opsTab.value==="desk"?{manage:canManage.value}:{}) }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
@@ -1378,20 +1335,20 @@ ${Ext.callbackView || ''}
         if (canManage.value) pages.push({...P.ADMIN_NAV.find(n=>n.key==="stats"),key:"admin?tab=stats"});
         if (tools.length) {
           const primary = primaryTools.value;
-          for (const tool of primary) pages.push({...tool, group:"平台管理", folder:"team"});
+          for (const tool of primary) pages.push({...tool, group:"团队协作"});
           for (const tool of tools) {
             if (primary.includes(tool) || tool.tab === "terms") continue;
-            pages.push({...tool, group:"平台管理", folder:null});
+            pages.push(tool);
           }
         }
         if (canManage.value) {
           for (const page of P.ADMIN_NAV) {
-            if(!page.parent && !["stats","settings","governance"].includes(page.key)) pages.push({...page, key:"admin?tab="+page.key});
+            if(!["stats","settings","governance"].includes(page.key)) pages.push({...page, key:"admin?tab="+page.key});
           }
-          for (const item of P.SETTINGS_NAV) pages.push({...item,group:"站点运营",folder:"config",key:item.target});
+          for (const item of P.SETTINGS_NAV) pages.push({...item,group:"后台设置",key:item.target});
         }
         const terms = tools.find(tool => tool.tab==="terms");
-        if (terms) pages.push({...terms, group:"站点运营", folder:"site"});
+        if (terms) pages.push({...terms, group:"站点运营"});
         return pages;
       });
       const topOptions = computed(() => {
@@ -1597,7 +1554,7 @@ ${Ext.callbackView || ''}
     :native-scrollbar="false"
     @collapse="setSider(true)" @expand="setSider(false)">
     <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed"
-      :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @expand="setSider(false)" @nav="nav"/>
+      :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @nav="nav"/>
   </n-layout-sider>
   <div v-if="!narrow" class="console-fold-anchor">
     <button class="console-fold" type="button" aria-controls="console-desktop-nav"

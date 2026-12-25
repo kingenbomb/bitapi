@@ -124,7 +124,8 @@ test('upstream cache affinity, read accounting and measured coverage survive fai
   const model='cache-demo', account={group_ids:[1]}, endpoint='/api/admin/usage/cache/upstreams';
   await api('/api/admin/channels',{name:'ag',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'fixture-primary',account},token);
-  await api('/api/admin/channels/ag/keys',{keys:['fixture-secondary','fixture-third'],account},token);
+  const imported=await api('/api/admin/channels/ag/keys',{keys:['fixture-secondary','fixture-third']},token);
+  for(const id of imported.account_ids)await api('/api/admin/pool/accounts/'+id,account,token,200,'PATCH');
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0.3,output_price:1.2,
     cache_read_price:0.03,cache_write_price:0.3},token);
   const key=(await api('/api/keys',{name:'fixture'},token)).key;
@@ -171,6 +172,103 @@ test('upstream cache affinity, read accounting and measured coverage survive fai
   assert.deepEqual([second.requests,second.reported,second.cache_read_tokens,second.total_input_tokens],[2,0,null,null]);
   assert.deepEqual((await api(endpoint+'?account_id='+first.upstream_account_id,null,token)).items,[first]);
   assert.deepEqual((await api(endpoint+'?model=other',null,token)).items,[]);
+});
+
+test('channel models bound every key and editing the channel resets only its own selections', async t => {
+  const {start,listen,dir}=fixture(t), calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const {model}=JSON.parse(raw);
+    calls.push([req.headers.authorization,model]);
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({model,choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+      usage:{prompt_tokens:3,completion_tokens:1}}));
+  }));
+  const login={email:'models@example.org',password:'local-fixture-test'};
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password};
+  const site=await start(env);
+  const admin=(await site.api('/api/login',login)).token;
+  const channels='/api/admin/channels', pool='/api/admin/pool/accounts/';
+  const config={base_url:'http://127.0.0.1:'+port+'/v1',models:['alpha','beta'],model_map:{alpha:'remote-a'}};
+  for(const name of ['west','east'])await site.api(channels,{...config,name},admin);
+  const imported=await site.api(channels+'/west/keys',{key:'demo-first, demo-next\ndemo-last'},admin);
+  assert.equal(imported.imported,3);
+  const [first,next,last]=imported.account_ids;
+  const [invalid]=(await site.api(channels+'/west/keys',{key:'legacy-invalid'},admin)).account_ids;
+  const [east]=(await site.api(channels+'/east/keys',{key:'demo-east'},admin)).account_ids;
+  await site.stop();
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    db.prepare('UPDATE accounts SET meta=? WHERE id=?').run(JSON.stringify({
+      model_routes:{alpha:'remote-a',beta:'other-target',extra:'legacy'}
+    }),first);
+    db.prepare('UPDATE accounts SET meta=?,group_ids=? WHERE id=?')
+      .run(JSON.stringify({model_routes:'invalid'}),'[1]',invalid);
+  } finally {db.close();}
+  const {api}=await start(env);
+  const {token}=await api('/api/login',login);
+  const account=async id=>(await api(pool+id,null,token)).account;
+  const patch=(target,body,code=200)=>api(target,body,token,code,'PATCH');
+  const inventory=async()=>(await api(channels,null,token)).channels.find(ch=>ch.name==='west').models;
+  assert.deepEqual(await inventory(),config.models);
+  assert.deepEqual((await account(first)).models,['alpha']);
+  assert.deepEqual((await account(invalid)).models,[]);
+  for(const id of [next,last,east]) {
+    const row=await account(id);
+    assert.deepEqual(row.models,config.models);
+    assert.equal(row.model_routes,null);
+    assert.equal(row.status,'active');
+    assert.deepEqual(row.group_ids,[]);
+  }
+  const subset={beta:'beta'};
+  await patch(pool+next,{model_routes:subset,paused:true,note:'preserve',priority:23});
+  await patch(pool+east,{model_routes:subset});
+  await patch(pool+first,{group_ids:[1]});
+  await api(channels+'/west/keys',{key:'demo-stale',account:{group_ids:[1]},setup_models:true},token,400);
+  const again=await api(channels+'/west/keys',{key:'demo-next'},token);
+  assert.equal(again.skipped,1);
+  assert.equal(again.pool.total,4);
+  for(const model_pattern of ['alpha','beta','extra','new-model']) {
+    await api('/api/admin/pricing',{model_pattern,billing_mode:'token',input_price:1,output_price:2},token);
+  }
+  const {key}=await api('/api/keys',{name:'consumer'},token);
+  const list=async()=>(await api('/v1/models',null,key)).data.map(m=>m.id);
+  const chat=(model,status=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:'check'}]},key,status);
+  assert.deepEqual(await list(),['alpha']);
+  await chat('alpha');
+  await chat('beta',503);
+  await chat('extra',503);
+  assert.deepEqual(calls,[['Bearer demo-first','remote-a']]);
+  await patch(pool+invalid,{group_ids:[]});
+  const edit={base_url:config.base_url,models:['beta','new-model'],model_map:{beta:'new-b'}};
+  await patch(channels+'/west/routing',{priority:1,weight:2});
+  await patch(channels+'/west',{...edit,pricing_links:[{model:'beta',version:'stale'}]},409);
+  assert.deepEqual(await inventory(),config.models);
+  assert.deepEqual((await account(next)).model_routes,subset);
+  await patch(channels+'/west',edit);
+  assert.deepEqual(await inventory(),edit.models);
+  for(const id of [first,next,last,invalid]) {
+    const row=await account(id);
+    assert.deepEqual(row.models,edit.models);
+    assert.equal(row.model_routes,null);
+  }
+  const saved=await account(next);
+  assert.equal(saved.paused,true);
+  assert.equal(saved.priority,23);
+  assert.equal(saved.note,'preserve');
+  assert.deepEqual((await account(first)).group_ids,[1]);
+  assert.deepEqual((await account(east)).model_routes,subset);
+  assert.deepEqual(await list(),edit.models);
+  await chat('alpha',503);
+  await chat('beta');
+  assert.deepEqual(calls.at(-1),['Bearer demo-first','new-b']);
+  await patch(pool+next,{expected_model_routes:subset,model_routes:subset},409);
+  await patch(pool+first,{model_routes:{beta:'new-b'}});
+  assert.deepEqual(await list(),['beta']);
+  await patch(channels+'/west',{...edit,notes:'save again'});
+  assert.deepEqual(await list(),edit.models);
 });
 
 test('model CRUD keeps explicit Key routes, grants, prices and past usage consistent', async t => {
@@ -255,8 +353,10 @@ test('model CRUD keeps explicit Key routes, grants, prices and past usage consis
   const remove=async model=>({model,confirm:model,...await version(model)});
   const stale=await remove(dest);
   await post({...stale,confirm:'wrong'},'DELETE',400);
-  await api('/api/admin/pool/accounts/'+account_id,{model_routes:{[dest]:'vendor/replaced'}},token,200,'PATCH');
+  await api('/api/admin/pool/accounts/'+account_id,{model_routes:{[dest]:'vendor/replaced'}},token,400,'PATCH');
+  await api('/api/admin/pool/accounts/'+account_id,{model_routes:{[dest]:'vendor/example',other:'vendor/original'}},token,200,'PATCH');
   await post(stale,'DELETE',409);
+  await patch('other',{account_id,allowed:false,expected_model_routes:(await acct()).model_routes,...await version('other')});
   await post(await remove(dest),'DELETE');
   await chat(dest,403);
   await api('/api/admin/pool/accounts/'+account_id,{model_routes:{[dest]:'vendor/stale'}},token,409,'PATCH');
@@ -272,10 +372,17 @@ test('model CRUD keeps explicit Key routes, grants, prices and past usage consis
   assert.deepEqual((await api('/api/usage',null,token)).recent.find(r=>r.id===originalLog.id),originalLog);
   await post(await remove('other'),'DELETE');
   await post({...basic,model:'single'});
-  await patch('single',{account_id,allowed:true,expected_model_routes:{},upstream:'vendor/single',...await version('single')});
+  await patch('single',{account_id,allowed:true,expected_model_routes:{},upstream:'vendor/single',...await version('single')},400);
   const west=(await read('single')).channels.find(ch=>ch.name==='west');
   assert.equal(west.default,false);
-  assert.equal(west.overrides,1);
+  assert.equal(west.overrides,0);
+  assert.deepEqual((await acct()).model_routes,{});
+  await edit('single',{route_changes:[{channel:'west',upstream:'vendor/single'}]});
+  assert.equal((await acct()).model_routes,null);
+  await patch('single',{account_id,allowed:false,expected_model_routes:null,...await version('single')});
+  await patch('single',{account_id,allowed:true,expected_model_routes:{},upstream:'vendor/other',...await version('single')},400);
+  await patch('single',{account_id,allowed:true,expected_model_routes:{},...await version('single')});
+  assert.equal((await read('single')).channels.find(ch=>ch.name==='west').overrides,1);
   assert.deepEqual((await acct()).model_routes,{single:'vendor/single'});
   await post(await remove('single'),'DELETE');
   assert.deepEqual((await acct()).model_routes,{});
@@ -303,8 +410,8 @@ test('model batch deletion checks one snapshot before removing routes, grants an
   const list=()=>api(path,null,token);
   const remove=(models,version,status=200)=>api(path,{models,version},token,status,'DELETE');
   const bindings=model=>api(path+'/bindings?model='+model,null,token);
-  const upstream={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['one','two','other'],
-    model_map:{one:'remote-1',two:'remote-2',other:'keep'},api_key:'demo-batch'};
+  const upstream={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['one','two','key-only','other'],
+    model_map:{one:'r1',two:'r2','key-only':'r3',other:'keep'},api_key:'demo-batch'};
   await api('/api/admin/channels',upstream,token);
   const basic={revision:0,published:false,display_order:0,disabled_channels:[],replacement:'one'};
   await api(path,{...basic,model:'held'},token);
@@ -340,14 +447,24 @@ test('model batch deletion checks one snapshot before removing routes, grants an
   await api(path,{model:'other',revision,version:single},token,200,'DELETE');
   assert.deepEqual((await account()).model_routes,{});
   const {deleted}=await api(path+'/options',{models:names},token);
-  const addKey=(key,status)=>api('/api/admin/channels/west/keys',{key,account:{model_routes:{one:'new-1'}},
-    restore_models:{one:deleted.one}},token,status);
-  await addKey('demo-batch',409);
+  const addKey=(key,extra={},status=200)=>api('/api/admin/channels/west/keys',{key,...extra},token,status);
+  const removed={account:{model_routes:{one:'new-1'}},restore_models:{one:deleted.one}};
+  await addKey('demo-batch',removed,400);
+  assert.equal((await addKey('demo-batch')).skipped,1);
   assert.deepEqual((await list()).models.map(m=>m.model),['held']);
   const originalId=(await account()).id;
-  await addKey('demo-other',200);
+  await addKey('demo-other',removed,400);
+  assert.equal((await addKey('demo-other')).imported,1);
   await api('/api/admin/pool/accounts/'+originalId,{model_routes:{two:'new-2'},
-    restore_models:{two:deleted.two}},token,200,'PATCH');
+    restore_models:{two:deleted.two}},token,400,'PATCH');
+  assert.deepEqual((await list()).models.map(m=>m.model),['held']);
+  const restore={base_url:upstream.base_url,models:['one','two'],model_map:{one:'new-1',two:'new-2'},
+    restore_models:{one:deleted.one,two:deleted.two}};
+  await api('/api/admin/channels/west',{...restore,model_map:{extra:'invalid'}},token,400,'PATCH');
+  assert.deepEqual((await list()).models.map(m=>m.model),['held']);
+  await api('/api/admin/channels/west',restore,token,200,'PATCH');
+  assert.deepEqual((await account()).models,['one','two']);
+  assert.equal((await account()).model_routes,null);
   const updated=(await list()).models;
   assert.deepEqual(updated.map(m=>m.model).sort(),['held','one','two']);
   assert.equal(updated.find(m=>m.model==='held').published,false);
@@ -426,6 +543,10 @@ test('account groups follow explicit bindings and per-user rates override rather
   assert.deepEqual(billing.supported_models,['dynamic']);
   assert.equal((await api('/api/models/estimate',{models:['dynamic']},token)).results[0].amount,0.5);
   assert.equal((await api('/api/models')).rate_multiplier,3);
+  await api('/api/admin/pool/accounts/'+ids[0],{model_routes:{changed:'vendor/name'}},token,400,'PATCH');
+  await api(adminPath+'/west',{base_url:first.base_url,models:['dynamic','changed'],model_map:{changed:'vendor/name'}},token,200,'PATCH');
+  for(const account of ids)await api('/api/admin/pool/accounts/'+account,{model_routes:{dynamic:'dynamic'}},token,200,'PATCH');
+  assert.deepEqual(await listing(key),['dynamic']);
   await api('/api/admin/pool/accounts/'+ids[0],{model_routes:{changed:'vendor/name'}},token,200,'PATCH');
   assert.deepEqual(await listing(key),['changed','dynamic']);
   const spec={name:'dedicated',key_access:'exclusive',account_ids:ids.slice(1),user_rates:{1:0.25},
@@ -758,8 +879,8 @@ test('linked pricing follows changes by group without renaming the upstream mode
   await api(pricing,rule('public-a',9),token);
   const {group,version}=await options();
   const link={model:'public-a',pricing_model:'price-b',version,group_id:group.id};
-  const channel={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['public-a','price-b'],
-    model_map:{'public-a':'vendor/target'},api_key:'pricing-test',account:{group_ids:[group.id]}};
+  const channel={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['public-a','price-b','key-alias','import-alias'],
+    model_map:{'public-a':'vendor/target','key-alias':'remote','import-alias':'remote-another'},api_key:'pricing-test',account:{group_ids:[group.id]}};
   const create=(links,status)=>api('/api/admin/channels',{...channel,pricing_links:links},token,status);
   await create([{...link,pricing_model:'unknown-price'}],400);
   await create([{...link,model:'outside'}],400);
@@ -807,8 +928,13 @@ test('linked pricing follows changes by group without renaming the upstream mode
   const wildcard=await api(pricing,rule('remote-*',6),token);
   const available=await options();
   assert.equal(available.options.find(r=>r.id==='remote-*').known,false);
-  await api('/api/admin/channels/west/keys',{key:'test-key-import',account:{model_routes:{'import-alias':'remote-another'}},
-    pricing_links:[{...link,model:'import-alias',pricing_model:'remote-*',version:available.version}]},token);
+  const keyPath='/api/admin/channels/west/keys';
+  const selection={model_routes:{'import-alias':'remote-another'}};
+  const pricing_links=[{...link,model:'import-alias',pricing_model:'remote-*',version:available.version}];
+  await api(keyPath,{key:'test-key-import',account:selection,pricing_links},token,400);
+  const added=await api(keyPath,{key:'test-key-import'},token);
+  assert.equal(added.imported,1);
+  await api('/api/admin/pool/accounts/'+added.account_ids[0],{...selection,pricing_links},token,200,'PATCH');
   assert.equal((await catalog()).find(r=>r.model==='import-alias').price.input_price,6);
   await api(pricing+'/'+wildcard.id,null,token,200,'DELETE');
   assert.equal((await catalog()).find(r=>r.model==='import-alias').price,null);
@@ -1125,6 +1251,11 @@ test('shared keys discover aliases, probe one model without rewards and only rou
   assert.equal(calls.length,before);
   await chat("second",200);
   assert.deepEqual(calls.at(-1),["Bearer fixture-share","beta"]);
+  await api('/api/admin/channels/fixture',{base_url:'http://127.0.0.1:'+port+'/v1',models:['first','second'],
+    model_map:{first:'alpha',second:'beta'}},token,200,'PATCH');
+  assert.deepEqual((await api('/api/admin/pool/accounts/'+shared.id,null,token)).account.models,['second']);
+  await chat("first",503);
+  await chat("third",503);
   await api(plugin,{action:"delete",confirm:"other"},token,400);
   assert.equal((await read()).rewarded_count,1);
   await api(plugin,{action:"delete",confirm:"shared-key"},token);

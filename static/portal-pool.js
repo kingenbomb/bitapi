@@ -7,7 +7,7 @@
   const { api, qs, msg, nf, usd, MONO, C, stack, tag, absTime, relTime, BarChart, ic, Ic, usageHint } = P;
   const { Load } = window.BitPortalPages;
   const naive = window.naive;
-  const {AdminIntro, Channels, AccountSetup, KeyModels, importedIds, toRoutes, mappingChanges, routeProblem} = window.BitPortalAdmin;
+  const {AdminIntro, Channels, AccountSetup, importedIds} = window.BitPortalAdmin;
   const { Settings: GPTSettings, Operations: GPTOperations, PAT: GPTPAT } = window.BitPortalGPT;
   const root = "/admin/pool";
   const TYPE = { oauth: "OAuth", apikey: "API Key", password: "邮箱密码", token: "Token / Cookie" };
@@ -81,7 +81,7 @@
     paused: false, note: "", credentials: "" });
 
   const Pool = {
-    components: { Load, AdminIntro, Channels, AccountSetup, KeyModels, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
+    components: { Load, AdminIntro, Channels, AccountSetup, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
     setup() {
       const query = new URLSearchParams(typeof location==="undefined" ? "" : location.hash.split("?")[1] || "");
       const connect = query.get("connect")==="1" || query.has("provider");
@@ -105,14 +105,13 @@
       const syncQueue = [], syncPending = new Map();
       let syncActive = 0;
       const editor = reactive({ show: false, id: null, sourceId: null, form: blankForm(), error: "", saving: false });
-      const setupIds=ref([]), keyPairs=ref([]);
+      const setupIds=ref([]);
       const setupImported=result=>{ setupIds.value=importedIds(result); };
       const syncMappings=async id=>{
         delete modelCatalog[id];
         await Promise.all([reload(),loadOptions()]);
         if(detail.show && detail.row)detail.row=(await api("GET",root+"/accounts/"+detail.row.id)).account;
       };
-      const importAccounts=()=>{transfer.channel=filters.channel || (filters.pool_kind==="account" && channelOptions.value.some(o=>o.value==="gpt")?"gpt":null);transfer.show=true;};
       const patShow = ref(false), editKey = ref(0), resetRow = ref(null);
       const detail = reactive({ show: false, row: null, tab: "info", loading: false, error: "", stats: null, history: [], plan: null });
       const test = reactive({ show: false, row: null, model: null, kind: "chat", prompt: "画一只坐在窗边的橘猫，柔和自然光，简洁插画风格，不要文字。", result: null, running: false, elapsed: 0, progress: "", error: "" });
@@ -158,7 +157,6 @@
       const batchFields = reactive({ priority: false, concurrency: false, rate_multiplier: false, group_ids: false,
         proxy_id: false, account_expires_at: false, auto_pause_on_expired: false, quota_daily_limit: false, note: false });
       const batchForm = reactive(blankForm());
-      const transfer = reactive({ show: false, content: "", contents: [], filenames: [], channel: null, update_existing: false, result: null, running: false, error: "" });
       const pausing = reactive({ show: false, row: null, minutes: 60, reason: "" });
       const proxy = reactive({ show: false, name: "", url: "", running: false, error: "" });
       const proxyTests = reactive({});
@@ -251,7 +249,7 @@
       };
       const channelsOnly = computed(()=>!loading.value && !error.value && !total.value && channelPanel.value?.view?.length &&
         !filters.status && !filters.account_type && !filters.group_id && !filters.schedulable && !filters.privacy_mode && !filters.q);
-      const modalOpen = computed(() => channelPanel.value?.busy || editor.show || detail.show || test.show || batch.show || transfer.show || proxy.show || pausing.show || oauth.show);
+      const modalOpen = computed(() => channelPanel.value?.busy || editor.show || detail.show || test.show || batch.show || proxy.show || pausing.show || oauth.show);
       watch(() => detail.tab, (tab) => { if (tab === "tests" && detail.show) loadTestModels(detail.row); });
       onMounted(async () => {
         await reload();
@@ -428,13 +426,12 @@
         }
         catch (e) { msg.error(e.message); } finally { busy.value = ""; }
       };
-      const openEditor = (row, channel) => {
-        keyPairs.value=[];
+      const openEditor = (row) => {
         editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
         editor.form = Object.assign(blankForm(), row || {}, { credentials: "" });
         editor.form.gpt_settings = JSON.parse(JSON.stringify(row?.gpt_settings || {})); editKey.value++;
         if (!row) {
-          editor.form.channel = channel || filters.channel || channelOptions.value[0]?.value || "";
+          editor.form.channel = filters.channel || channelOptions.value[0]?.value || "";
           editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editor.form.channel === "gpt" ? "oauth" : "token";
         }
         editor.show = true;
@@ -454,16 +451,9 @@
             body.identity = editor.form.identity.trim();
             if (!body.name.trim()) body.name = body.identity;
             body.pool_kind = filters.pool_kind;
-            if(!editor.sourceId && selectedChannel.value?.discoverable && keyPairs.value.length){
-              if(routeProblem(keyPairs.value))throw Error(routeProblem(keyPairs.value));
-              body.model_routes=toRoutes(keyPairs.value);
-              Object.assign(body,mappingChanges(keyPairs.value));
-              body.status="active";
-            }
           }
           const path = editor.sourceId ? "/accounts/" + editor.sourceId + "/duplicate" : "/accounts" + (editor.id ? "/" + editor.id : "");
-          const saved=await api(editor.id ? "PATCH" : "POST",root+path,body);
-          if(saved.account?.can_map_models && body.credentials && !body.model_routes)setupIds.value=[saved.account.id];
+          await api(editor.id ? "PATCH" : "POST",root+path,body);
           editor.show = false; msg.success("账号已保存"); await reload();
           if (detail.show && detail.row?.id === editor.id) detail.row = (await api("GET", root + "/accounts/" + editor.id)).account;
         } catch (e) { editor.error = e.message; } finally { editor.saving = false; }
@@ -598,35 +588,6 @@
         busy.value = "temporary";
         try { await api("PATCH", root + "/accounts/" + pausing.row.id, { temp_until: Math.floor(Date.now() / 1000) + pausing.minutes * 60, temp_reason: pausing.reason }); pausing.show = false; await reload(); }
         catch (e) { msg.error(e.message); } finally { busy.value = ""; }
-      };
-      const previewImport = async (apply = false) => {
-        transfer.running = true; transfer.error = "";
-        try {
-          transfer.result = await api("POST", root + (apply ? "/import" : "/import/preview"), { setup_models:true,content: transfer.content, contents: transfer.contents, channel: transfer.channel, update_existing: transfer.update_existing, pool_kind: filters.pool_kind });
-          if (apply) {
-            const result = transfer.result;
-            result.applied = true;
-            setupImported(result);
-            const summary = "新增 " + result.imported + " · 更新 " + result.updated + " · 跳过 " + result.skipped + " · 失败 " + result.failed;
-            if (!result.failed) {
-              transfer.show = false;
-              Object.assign(transfer, { content: "", contents: [], filenames: [], result: null });
-              msg.success("导入完成：" + summary);
-            } else {
-              msg.warning("部分导入失败：" + summary + "，请查看失败明细");
-            }
-            await Promise.all([reload(), loadOptions()]);
-          }
-        } catch (e) { transfer.error = e.message; } finally { transfer.running = false; }
-      };
-      watch(() => [transfer.content, transfer.contents, transfer.channel, transfer.update_existing], () => { transfer.result = null; });
-      const readFiles = async (event) => {
-        const files = Array.from(event.target.files || []); event.target.value = "";
-        if (files.reduce((n, f) => n + f.size, 0) > 10 * 1024 * 1024) return (transfer.error = "文件合计不能超过 10 MB");
-        transfer.running = true;
-        try { transfer.contents = await Promise.all(files.map((f) => f.text())); transfer.filenames = files.map((f) => f.name); }
-        catch (e) { transfer.error = "读取文件失败：" + e.message; }
-        finally { transfer.running = false; }
       };
       const exportAccounts = async () => {
         busy.value = "export";
@@ -769,8 +730,8 @@
       const expiryMillis = computed({ get: () => editor.form.account_expires_at ? editor.form.account_expires_at * 1000 : null,
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
-        channelPanel,channelsChanged,closeConnect,focusChannel,channelsOnly,setupIds,keyPairs,syncMappings,setupImported,importAccounts,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
-        autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, transfer, proxy, pausing,
+        channelPanel,channelsChanged,closeConnect,focusChannel,channelsOnly,setupIds,syncMappings,setupImported,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
+        autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, proxy, pausing,
         showGpt: computed(() => filters.pool_kind === "account" && (!filters.channel || filters.channel === "gpt") &&
           channelOptions.value.some(c => c.value === "gpt")),
         channelOptions, typeOptions, groupOptions, proxyOptions, selectedChannel, counts, columns, columnOptions, scrollWidth, chartItems,
@@ -778,7 +739,7 @@
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
         reload, clearSelection, selectAllResults, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
-        openBatch, runBatch, openDetails, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, saveTemporary, previewImport, readFiles, exportAccounts,
+        openBatch, runBatch, openDetails, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, saveTemporary, exportAccounts,
         saveProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
     template: `
@@ -786,12 +747,9 @@
   <AdminIntro title="号池管理" :note="filters.pool_kind==='account' ? '管理账号、调度与上游用量。点击名称可查看账号资料。' : '管理 API Key 的库存与调度。点击名称可查看用量和调用详情。'">
     <n-button secondary :loading="loading" @click="reload(true)">刷新</n-button>
     <n-button v-if="showGpt" secondary @click="queueVisibleSync(rows,true)">同步当前页 GPT 账号</n-button>
-    <n-button secondary tag="a" href="#/admin?tab=groups">用户分组</n-button>
-    <n-button secondary @click="importAccounts">{{filters.pool_kind==='key'?'批量导入':'导入账号'}}</n-button>
     <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :loading="busy==='export'">导出</n-button></template>
       导出{{ selected.length ? '选中的 '+selected.length+' 个账号' : '当前筛选的全部账号' }}，文件包含访问凭据，请妥善保管。
     </n-popconfirm>
-    <n-button secondary tag="a" href="#/ops?tab=proxies">代理池</n-button>
     <n-button v-if="showGpt" secondary @click="openOAuth()">GPT OAuth 授权</n-button>
     <n-button v-if="showGpt" secondary @click="patShow=true">Codex PAT</n-button>
     <n-button v-if="filters.pool_kind==='account' && !showGpt" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建账号</n-button>
@@ -830,7 +788,7 @@
     </div>
 
     <Channels ref="channelPanel" :pool-kind="filters.pool_kind" :channel="filters.channel" :layout="layout"
-      @changed="channelsChanged" @close="closeConnect" @focus-channel="focusChannel" @advanced-import="name=>openEditor(null,name)"/>
+      @changed="channelsChanged" @close="closeConnect" @focus-channel="focusChannel"/>
     <template v-if="!channelsOnly">
     <div class="pool-table-toolbar">
       <n-text depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
@@ -856,11 +814,11 @@
     <n-empty v-if="!rows.length && !loading && !error" style="padding:44px 0"
       :description="hasFilters?'没有匹配的记录':filters.pool_kind==='key'?'还没有添加 Key':'还没有添加账号'">
       <template #extra>
-        <n-button v-if="hasFilters" @click="resetFilters">清空筛选</n-button>
+        <n-button v-if="showGpt && (!hasFilters || filters.channel==='gpt' && !channelPanel?.upstreams?.length)" @click="channelPanel.openGPT()">导入 GPT / Codex 账号</n-button>
+        <n-button v-else-if="hasFilters" @click="resetFilters">清空筛选</n-button>
         <n-button v-else-if="filters.pool_kind==='account' && summary.categories?.key" @click="switchPool('key')">查看 {{summary.categories.key}} 把 Key</n-button>
         <n-button v-else-if="filters.pool_kind==='key' && summary.categories?.account" @click="switchPool('account')">查看 {{summary.categories.account}} 个账号</n-button>
         <n-button v-else-if="!channelOptions.length" @click="channelPanel.openNew()">接入上游渠道</n-button>
-        <n-button v-else @click="importAccounts">批量导入</n-button>
       </template>
     </n-empty>
     <div v-else-if="layout==='cards' && rows.length" class="admin-channel-cards pool-cards">
@@ -887,7 +845,7 @@
   </div>
 
 
-  <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : filters.pool_kind==='key'?'导入并设置限额':'新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
+  <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : '新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
     <n-alert v-if="editor.error" type="error" :show-icon="false" style="margin-bottom:16px">{{ editor.error }}</n-alert>
     <n-form label-placement="top" :show-feedback="false" class="pool-form-grid">
       <n-form-item label="渠道"><n-select v-model:value="editor.form.channel" :options="channelOptions" :disabled="!!editor.id || !!editor.sourceId" placeholder="选择已有渠道"/></n-form-item>
@@ -909,8 +867,6 @@
       <n-form-item label="调度开关"><n-checkbox v-model:checked="editor.form.paused">管理员停用调度</n-checkbox></n-form-item>
       <n-form-item label="备注" class="pool-span-2"><n-input v-model:value="editor.form.note" type="textarea" :autosize="{minRows:2,maxRows:4}" maxlength="2000"/></n-form-item>
       <n-form-item v-if="!editor.form.parent_account_id" :label="editor.id ? '更新凭据（留空保留现有凭据）' : editor.sourceId ? '访问凭据（留空复制来源账号的静态凭据）' : '访问凭据'" class="pool-span-2"><n-input v-model:value="editor.form.credentials" type="textarea" :autosize="{minRows:4,maxRows:9}" placeholder='粘贴 API Key、access_token，或完整 JSON 凭据对象；支持 Agent Identity' :input-props="{spellcheck:false,autocomplete:'off'}"/></n-form-item>
-      <KeyModels v-if="editor.show && !editor.id && !editor.sourceId && selectedChannel?.discoverable" class="pool-span-2"
-        :channel="selectedChannel" :secret="editor.form.credentials" v-model:value="keyPairs" :disabled="editor.saving" :groups="options.groups" :group-ids="editor.form.group_ids"/>
       <GPTSettings v-if="editor.form.channel==='gpt' && editor.id" :key="editKey" v-model:value="editor.form.gpt_settings" :shadow="editor.form.parent_account_id" class="pool-span-2"/>
     </n-form>
     <template #footer><n-space justify="end"><n-button :disabled="editor.saving" @click="editor.show=false">取消</n-button><n-button type="primary" :loading="editor.saving" @click="saveEditor">保存账号</n-button></n-space></template>
@@ -1045,21 +1001,6 @@
   </n-modal>
   <AccountSetup v-if="setupIds.length" :ids="setupIds" @close="setupIds=[]" @saved="syncMappings"/>
   <GPTPAT v-model:show="patShow" :proxies="proxyOptions" @saved="r=>{setupImported(r);reload()}"/>
-  <n-modal v-model:show="transfer.show" preset="card" :title="filters.pool_kind==='key'?'导入 Key':'导入账号'" class="pool-editor-modal" :mask-closable="!transfer.running" :close-on-esc="!transfer.running" :closable="!transfer.running">
-    <p class="pool-stat-note">接受 bit-api / sub2api 账号导出、Codex auth.json、JSON 数组或逐行 Key。新导入的账号默认待检，确认后逐个拉取上游模型、绑定定价与分组。预览不会请求上游。</p>
-    <n-space vertical :size="14"><n-select v-model:value="transfer.channel" :disabled="transfer.running" clearable :options="channelOptions" placeholder="自动识别渠道；裸 Key 需选择目标渠道"/>
-      <input type="file" accept=".json,.jsonl,.txt" multiple :disabled="transfer.running" @change="readFiles" aria-label="选择账号导入文件"/>
-      <n-space v-if="transfer.filenames.length"><n-tag v-for="(name,index) in transfer.filenames" :key="index" :closable="!transfer.running" @close="()=>{transfer.filenames.splice(index,1);transfer.contents=transfer.contents.filter((_,i)=>i!==index)}">{{ name }}</n-tag></n-space>
-      <n-input v-model:value="transfer.content" type="textarea" :disabled="transfer.running" :autosize="{minRows:8,maxRows:14}" placeholder="粘贴导出内容或凭据文本" :input-props="{spellcheck:false,autocomplete:'off'}"/>
-      <n-checkbox v-model:checked="transfer.update_existing" :disabled="transfer.running">更新已有账号的凭据与设置（默认跳过）</n-checkbox>
-      <n-alert v-if="transfer.error" type="error" :show-icon="false">{{ transfer.error }}</n-alert>
-      <template v-if="transfer.result"><n-alert :type="transfer.result.failed ? 'warning' : 'success'" :show-icon="false">{{ transfer.result.applied ? '导入结果' : '预览结果' }}：新增 {{ transfer.result.imported }} · 更新 {{ transfer.result.updated }} · 跳过 {{ transfer.result.skipped }} · 失败 {{ transfer.result.failed }}</n-alert>
-        <div class="pool-operation-results"><div v-for="r in transfer.result.items" :key="r.index">#{{ r.index }} {{ r.name || '' }} · {{ {imported:'新增',updated:'更新',skipped:'跳过',failed:'失败'}[r.action] }} {{ r.message }}</div></div>
-      </template>
-    </n-space>
-    <template #footer><n-space justify="end"><n-button :loading="transfer.running" :disabled="!transfer.content.trim() && !transfer.contents.length" @click="previewImport(false)">预览导入</n-button><n-button type="primary" :loading="transfer.running" :disabled="!transfer.result || transfer.result.applied || !transfer.result.imported && !transfer.result.updated" @click="previewImport(true)">确认导入</n-button></n-space></template>
-  </n-modal>
-  <n-modal v-model:show="pausing.show" preset="card" title="临时暂停调度" class="pool-editor-modal"><n-space vertical :size="16"><n-input-number v-model:value="pausing.minutes" :min="1" :max="43200"><template #suffix>分钟</template></n-input-number><n-input v-model:value="pausing.reason" placeholder="暂停原因" maxlength="500"/><n-button type="primary" :loading="busy==='temporary'" @click="saveTemporary">确认暂停</n-button></n-space></n-modal>
   <n-modal v-model:show="oauth.show" preset="card" :title="oauth.row ? '重新授权 · '+oauth.row.name : '添加 GPT OAuth 账号'" class="pool-editor-modal" :mask-closable="!oauth.running" :close-on-esc="!oauth.running" :closable="!oauth.running">
     <n-space vertical :size="16">
       <n-alert v-if="oauth.error" type="error" :show-icon="false">{{ oauth.error }}</n-alert>

@@ -1395,7 +1395,7 @@
     return "admin?" + new URLSearchParams({tab, ...params});
   }
   const OPS_NAV = [
-    ["proxies", "代理池", "network", "平台管理", "管理代理地址、有效期和连通性，核对账号绑定"],
+    ["proxies", "代理池", "network", "运行管理", "管理代理地址、有效期和连通性，核对账号绑定"],
     ["customers", "客户与密钥", "user", "业务处理", "查询客户状态，申请冻结、恢复或首次签发密钥"],
     ["requests", "操作复核", "doc", "业务处理", "跟踪申请结果，敏感操作需要另一名管理员确认"],
     ["funds", "钱包与结算", "wallet", "业务处理", "按账户或请求核对资金，查看预占、结算及资金申请"],
@@ -1413,16 +1413,16 @@
     { key: "models", label: "模型管理", icon: "grid", group: "运行管理", description: "维护模型资料、发布状态、渠道映射与模型定价" },
     { key: "pool", label: "号池管理", icon: "database", group: "运行管理", description: "接入上游渠道、配置路由，管理账号与 Key 的调度和用量" },
     { key: "users", label: "用户管理", icon: "user", group: "访问与计费", description: "查找用户,管理分组、状态与账户余额" },
-    { key: "groups", folder: "rates", label: "用户分组", icon: "users", group: "访问与计费", description: "定义模型范围、访问限制与计费策略" },
+    { key: "groups", label: "用户分组", icon: "users", group: "访问与计费", description: "定义模型范围、访问限制与计费策略" },
     { key: "official-pricing", label: "官方定价", icon: "tag", group: "运行管理", description: "维护厂商标准价格，查看绑定和调价影响" },
-    { key: "catalog", folder: "rates", label: "商品与收银", icon: "ticket", group: "访问与计费", description: "发布服务和套餐版本，配置收款和订单规则" },
+    { key: "catalog", label: "商品与收银", icon: "ticket", group: "交易与财务", description: "发布服务和套餐版本，配置收款和订单规则" },
     { key: "referrals", label: "邀请返利", icon: "gift", group: "访问与计费", description: "设置邀请奖励与充值比例，核对消费分成与入账" },
-    { key: "ledger", folder: "orders", label: "余额流水", icon: "wallet", group: "访问与计费", description: "核对入账、扣费和变动后余额" },
-    { key: "trade", folder: "orders", label: "订单与订阅", icon: "wallet", group: "访问与计费", description: "核对收款、履约、异常回款和订阅用量" },
-    { key: "governance", folder: "site", label: "通用设置", icon: "gear", group: "后台设置", description: "管理站点资料" },
-    { key: "announcements", folder: "site", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
-    { key: "invites", folder: "site", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },
-    { key: "codes", folder: "orders", label: "兑换码管理", icon: "gift", group: "访问与计费", description: "核对兑换用户、使用时间与对应流水" },
+    { key: "ledger", label: "余额流水", icon: "wallet", group: "交易与财务", description: "核对入账、扣费和变动后余额" },
+    { key: "trade", label: "订单与订阅", icon: "wallet", group: "交易与财务", description: "核对收款、履约、异常回款和订阅用量" },
+    { key: "governance", label: "通用设置", icon: "gear", group: "后台设置", description: "管理站点资料" },
+    { key: "announcements", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
+    { key: "invites", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },
+    { key: "codes", label: "兑换码管理", icon: "gift", group: "交易与财务", description: "核对兑换用户、使用时间与对应流水" },
     { key: "plugins", label: "插件商城", icon: "puzzle", group: "站点运营", description: "反代渠道、共享 Key 和部署插件" },
     { key: "settings", label: "系统设置", icon: "gear", group: "站点运营", description: "查看配置状态，管理注册、奖励、支付、发信与备份" },
   ];

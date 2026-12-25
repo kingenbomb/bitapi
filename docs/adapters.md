@@ -24,11 +24,16 @@ OpenAI 兼容和 Anthropic Messages 对话在同一渠道、同一优先级内�
 
 账号与模型的实际可用性取决于上架状态、账号凭据、模型白名单、分组、并发和额度。账号资料与维护逻辑见 [账号池](../src/pool.rs) 和 [检测任务](../src/gateway/diagnostics.rs)。
 
+在「号池管理 → Key 池」的渠道行点「导入 Key」，粘贴一把或多把 Key，可按行或逗号分隔。新 Key 跟随渠道的全部模型，默认不绑定用户分组。需要对用户开放时，在「用户分组」绑定账号，或在 Key 行点「模型」设置分组和可用模型。重复导入保留原设置和用量。
+
+「编辑渠道」中的模型清单决定普通 Key 可选的对外 ID 和对应上游 ID。保存渠道会覆盖该渠道所有普通 Key 的单独选择，包括暂停和待检的 Key。分组、调度状态和其他渠道保持不变。单独切换渠道开关、调整优先级或权重不会覆盖选择。用户贡献的共享 Key 仍限于已验活的映射。
+
+- `POST /api/admin/channels/{name}/keys` 只接受 `key` 或 `keys`，可传字符串或字符串数组。返回 `imported`、`skipped` 和新增的 `account_ids`。附带分组、映射、定价或待检设置会返回 400。
 - 文件导入预览不访问上游。GPT 支持 Codex `auth.json`、带账号身份的会话 JSON 和逐行 JWT。确认导入 `POST /api/admin/pool/import` 时传 `setup_models:true` 让新增账号保持待检，普通 Key 返回 `account_ids`，GPT 返回每项的 `account_id`。通过 `POST /api/admin/pool/accounts/{id}/models/detect` 传 `{"preview":true}` 可在不覆盖清单的情况下读取 `upstream_models`。
-- `PATCH /api/admin/pool/accounts/{id}` 可同时设置 `group_ids` 和模型映射，待检账号传 `status:"active"` 启用。兼容渠道 Key 使用 `model_routes`（对外 ID 映射至上游 ID），传 `null` 恢复渠道默认。GPT 主账号用 `gpt_settings.model_whitelist` 和 `model_mapping`。
+- `PATCH /api/admin/pool/accounts/{id}` 可同时设置 `group_ids` 和模型映射，待检账号传 `status:"active"` 启用。自建渠道普通 API Key 的 `model_routes` 只能是渠道映射的子集（对外 ID 映射至上游 ID），传 `null` 恢复跟随渠道。GPT 主账号用 `gpt_settings.model_whitelist` 和 `model_mapping`。
 - `POST /api/admin/models/options` 传 `group_id`、`models`，查看所选组的授权、发布状态和有效定价。返回 `version`、各项的 `price` 和绑定来源 `pricing_model`。已绑定的型号还返回 `own_price`。对外模型可以选择已有定价的型号或手填 ID，定价可以单独选择或新建。
-- 映射编辑器打开时从 `/api/admin/models/options` 的 `deleted` 读取已删除的型号和修订号。手填或选择这些 ID 后，保存时提交 `restore_models`，以本次映射的对外 ID 为键、删除修订号为值。仅在映射保存成功后重新收录。版本过期、映射不符或没有导入新 Key 时不会恢复。既有定价和历史记录保留，主动下架的模型仍保持下架。
-- 新建或修改渠道、通过 `POST /api/admin/channels/{name}/keys` 导入带独立映射的 Key、创建或修改号池账号时，可传 `pricing_links` 数组。每项含本次映射的 `model`、`pricing_model`、预览的 `group_id` 和 `version`。来源填已有定价的型号或通配规则，填 `null` 恢复自身定价，未提交的绑定保持原样。同一个对外 ID 在各渠道共用绑定，按实际分组持续跟价。无效来源、循环绑定或版本冲突会使整次映射保存失败。
+- 映射编辑器打开时从 `/api/admin/models/options` 的 `deleted` 读取已删除的型号和修订号。手填或选择这些 ID 后，保存时提交 `restore_models`，以本次映射的对外 ID 为键、删除修订号为值。仅在映射保存成功后重新收录。版本过期或映射不符时不会恢复。导入 Key 不会恢复已删除型号。既有定价和历史记录保留，主动下架的模型仍保持下架。
+- 创建或修改渠道、号池账号时，可传 `pricing_links` 数组。每项含本次映射的 `model`、`pricing_model`、预览的 `group_id` 和 `version`。来源填已有定价的型号或通配规则，填 `null` 恢复自身定价，未提交的绑定保持原样。同一个对外 ID 在各渠道共用绑定，按实际分组持续跟价。无效来源、循环绑定或版本冲突会使整次映射保存失败。
 - 「用户分组」用 `key_access` 选择按用户或套餐分配（`assigned`）、公开（`public`）或专属（`exclusive`）。管理端从 `GET /api/admin/groups/{id}/bindings` 读账号和用户，保存分组时用 `account_ids`、`key_user_ids` 设置关联。专属组必须明确绑定账号和授权用户。
 - 所有分组只使用明确绑定的上游账号。未绑定账号的组没有模型，未分组账号不向用户组提供模型。账号的模型映射变更后自动生效。旧的 `groups.supported_models` 保留用于兼容，不参与访问判断。模型的分组开关、密钥自身限制、上架状态及有效定价仍须满足。从分组中移除最后一个绑定会暂停该账号。
 - 「用户分组」可按渠道批量选择，也可以逐个搜索账号。`GET /api/admin/groups/accounts` 返回渠道及账号数，传 `channel` 读取该渠道当前的全部账号摘要。保存 `account_ids` 时带上原始 `expected_account_ids`，按渠道选择不会自动绑定今后新增的账号。账号编辑器可用 `expected_group_ids` 校验原绑定。
@@ -60,8 +65,8 @@ OpenAI 兼容和 Anthropic Messages 对话在同一渠道、同一优先级内�
 
 - `GET /api/admin/models?group_id=…` 按指定分组检查上架、授权、渠道和价格，默认使用默认组。分组已授权但无可用账号时显示无可用路由，`account_issue=pending` 表示账号均已停用或待检，`scope` 提示检查账号分组与映射。价格独立显示。状态不保证即时库存或请求成功。`GET /api/admin/models/bindings?model=…` 返回渠道、Key 数量、分组、精确定价条数、替代引用、模型修订号 `revision` 和绑定版本 `version`。新增时省略查询参数。
 - `POST /api/admin/models` 新建，重复 ID 返回 409。`PUT /api/admin/models` 提交完整资料并带 `original_model`，只修改展示名不影响 API。新建请求使用修订号 0，自动收录且未配置策略的型号修订号为 0。修改 ID 会同步普通渠道与独立 Key 映射、分组授权、精确自定义价格、定价绑定及替代引用，保留上游实际 ID。插件和共享来源的固定 ID 不可改名。客户端和用户密钥白名单需自行更新，通配价格与内置价格按新 ID 匹配。
-- 同一次保存可提交 `route_changes`，每项含 `channel` 和 `upstream`，后者为 `null` 仅解绑渠道默认。用 `disabled_channels` 暂停该渠道上的全部对应映射。`group_changes` 每项含 `id` 和布尔值 `allowed`，可在指定组中暂停或恢复单个型号。开启型号仍须绑定相应账号。
-- `PATCH /api/admin/models/key` 提交 `account_id`、`model`、`allowed`、`expected_model_routes` 和 `version`。可用 `upstream` 指定实际上游 ID。从继承改为独立时保留其他映射。在「单把 Key」中可以选择尚未绑定的渠道，只给选中的 Key 添加映射。移除最后一项保留空映射，恢复继承须在「模型与分组」主动选择「使用渠道默认」。
+- 同一次保存可提交 `route_changes`，每项含 `channel` 和 `upstream`，后者为 `null` 时从渠道解绑该模型。显式修改渠道映射会重置该渠道普通 Key 的模型选择。用 `disabled_channels` 暂停该渠道上的全部对应映射。`group_changes` 每项含 `id` 和布尔值 `allowed`，可在指定组中暂停或恢复单个型号。开启型号仍须绑定相应账号。
+- `PATCH /api/admin/models/key` 提交 `account_id`、`model`、`allowed`、`expected_model_routes` 和 `version`。仅能切换渠道已绑定的模型，若传 `upstream` 须与渠道映射一致。移除最后一项保留空映射。在「模型与分组」选择「跟随渠道」即可恢复全部模型。
 - `DELETE /api/admin/models` 提交非空且不重复的 `models` 数组，`version` 取列表返回的 `delete_version`。单条和批量按钮均立即执行，作用于所有分组。任一型号或版本失效时整批不执行。兼容单条请求 `model`、`revision` 和绑定 `version`，可省略 `confirm`。删除移除普通渠道和独立 Key 上的对应映射、旧分组中的精确条目与替代引用，并阻止固定来源自动重新收录。保留账号、密钥、定价、账单和变更记录。再次新增同一 ID 可复用原价格。仅需临时停用时选择下架。
 - 改名和调整绑定时提交最新的 `revision` 与 `version`。版本冲突返回 409，请重新读取再核对。`GET /api/admin/catalog/history?kind=model&target=…` 查询变更，`kind=price` 查询价格变更。用 `before` 传上页末条记录 ID 继续查询。
 - `PATCH /api/admin/channels/{name}/switch` 接收 `{"disabled":true}` 或 `{"disabled":false}`。全渠道下线保留账号、定价与单型号开关。`GET /api/admin/channels` 的 `last_route` 列出失去最后一条已启用路由的型号，`paused_models` 包含已下架或逐渠道暂停的型号。
@@ -74,7 +79,7 @@ OpenAI 兼容和 Anthropic Messages 对话在同一渠道、同一优先级内�
 
 - 管理员调用 `POST /api/admin/channels/discover`，传入 `base_url` 和可选的 `api_key`、`headers`。服务端只向公网 HTTPS 上游读取 `/models`，不跟随跳转。新建时用 `try_v1=true` 可让纯域名先试 `/v1/models`，遇到 404 或 405 再试 `/models`。响应为 `base_url` 和去重后的 `models`。获取列表不会导入凭据或发起推理。
 - 编辑时可以只传 `channel`，使用已保存的地址、请求头和号池中可直连的 Key。共享 Key、代理账号和反代插件不走这条路径。另填临时 Key 只用于本次获取。上游没有列表接口时可直接输入模型 ID。
-- `POST /api/admin/channels` 可携带单个 `api_key` 和 `account` 设置，普通兼容渠道与首个账号在同一事务中创建。留空时只创建渠道。没有 Key 的渠道仍显示在「号池管理 → Key 池」，可直接「导入 Key」或「编辑渠道」。渠道行不计入凭据统计与批量选择。同名创建返回 409。兼容渠道的地址、接口类型、协议和请求头相同时，可明确选择「导入到已有渠道」，用 `POST /api/admin/channels/{name}/keys` 保存该 Key 的模型映射和分组，保留渠道默认配置。反代插件继续单独确认导入，默认下线。
+- `POST /api/admin/channels` 可携带单个 `api_key` 和 `account` 设置，普通兼容渠道与首个账号在同一事务中创建。留空时只创建渠道。没有 Key 的渠道仍显示在「号池管理 → Key 池」，可直接「导入 Key」或「编辑渠道」。渠道行不计入凭据统计与批量选择。同名创建返回 409。兼容渠道的地址、接口类型、协议和请求头相同时，可明确选择「导入到已有渠道」，只追加 Key，沿用已有渠道的模型。反代插件继续单独确认导入，默认下线。
 
 配置和发现入口见 [channels.rs](../src/channels.rs)。`model_map` 的键为对外模型名，值为上游实际型号。密钥存入账号池，新增、编辑和发现模型是不同操作。若临时密钥只用于发现，保存渠道时还需提供可调用的账号。
 

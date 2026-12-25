@@ -87,7 +87,7 @@ sudo journalctl -u bit-api.service -n 50
 
 首页由 [站点脚本](../static/landing.js) 读取公开设置和模型目录，[首页交互](../static/ui/home.js) 将首屏选择与接入示例联动。更新后从 `/` 点选模型图标，核对代码、试调与密钥链接中的型号。关闭公开目录或没有匹配的对话模型时，图标仅作演示。
 
-升级前检查渠道名称是否适合公开。将服务和控制台资源一起发布，核对广场的渠道搜索、多选和重置。在「模型管理」选择分组后，「编辑」应打开当前模型的资料、绑定与授权，「定价」应带入同一型号的分组或全局规则。旧渠道、定价链接分别进入号池和模型管理。更新时同步发布 `portal.html`、`static/portal-admin.js`、`static/portal-pool.js` 和 `static/portal-console.css`。用临时库创建无 Key 渠道，核对列表和卡片中的导入、编辑、开关和同名提示。模型改名、批量删除、授权例外和定价绑定使用现有 `catalog_changes` 表，无需单独迁移。服务需与 `portal.html`、`portal-app.js`、`portal-shared.js`、`portal-pages.js`、`portal-admin.js`、`portal-pool.js` 和 `portal-console.css` 一起发布。新版本立即按明确绑定的账号提供模型，未绑定账号的组将没有可用模型。发布前核对各组的账号范围。无需改写历史白名单或账单，专属倍率使用现有 `settings` 表。回退时须确保目标版本支持相同的账号范围、定价绑定和个人倍率。用 `node --test --test-name-pattern="model CRUD|model batch deletion|model availability|account groups|linked pricing|official pricing updates" tests/server_e2e.cjs` 在临时库验证改名、批量删除、映射恢复、可见性、持续绑定和历史用量。
+升级前检查渠道名称是否适合公开。将服务和控制台资源一起发布，核对广场的渠道搜索、多选和重置。在「模型管理」选择分组后，「编辑」应打开当前模型的资料、绑定与授权，「定价」应带入同一型号的分组或全局规则。旧渠道、定价链接分别进入号池和模型管理。更新时同步发布 `portal.html`、`portal-app.js`、`static/portal-shared.js`、`static/portal-admin.js`、`static/portal-pool.js` 和 `static/portal-console.css`。用临时库创建无 Key 渠道，核对列表和卡片中的导入、编辑、开关和同名提示。模型改名、批量删除、授权例外和定价绑定使用现有 `catalog_changes` 表，无需单独迁移。服务需与 `portal.html`、`portal-app.js`、`portal-shared.js`、`portal-pages.js`、`portal-admin.js`、`portal-pool.js` 和 `portal-console.css` 一起发布。新版本立即按明确绑定的账号提供模型，未绑定账号的组将没有可用模型。发布前核对各组的账号范围。无需改写历史白名单或账单，专属倍率使用现有 `settings` 表。回退时须确保目标版本支持相同的账号范围、定价绑定和个人倍率。用 `node --test --test-name-pattern="channel models|model CRUD|model batch deletion|model availability|account groups|linked pricing|official pricing updates" tests/server_e2e.cjs` 在临时库验证改名、批量删除、映射恢复、可见性、持续绑定和历史用量。
 
 号池登录账号删除与定价批量删除依赖新版服务和预览接口。侧栏样式还需同步发布 `static/ui/console.css` 和 `static/studio/console.css`。更新后检查折叠导航及移动端抽屉。用临时库运行 `node --test --test-name-pattern="pricing batch preview" tests/server_e2e.cjs` 验证批量删除范围和变更记录。
 
@@ -95,7 +95,7 @@ sudo journalctl -u bit-api.service -n 50
 
 [官方定价同步](pricing.md#官方定价)使用现有 `settings` 保存周期和最近结果。单实例启动后每分钟检查是否到期，重启沿用上次时间。默认读取 `raw.githubusercontent.com` 的 LiteLLM 厂商直供价，`xingdu.site/api/v1/model-plaza` 仅作型号核对。可用 `BITAPI_OFFICIAL_LITELLM_URL` 和 `BITAPI_OFFICIAL_XINGDU_URL` 分别指定相同格式的 HTTPS 源，关闭厂商源会停止同步，关闭星渡只停止覆盖对照。图片 Token 规则随服务、价目表与门户脚本一起发布，旧服务不能按图文拆分计费。若 `BITAPI_PRICING_URL` 显式为空，两者默认也关闭。离线使用内置报价和已保存的变更。在临时库运行 `node --test --test-name-pattern="official pricing" tests/server_e2e.cjs`，使用回环模拟源检查并发、异常响应、保留手动编辑、更新绑定及重启。
 
-启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。用隔离副本确认旧密钥、新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
+启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。发布前核对独立映射，保存渠道会让该渠道的普通 Key 重新跟随全部模型。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
 
 ## 喜鹊插件运行环境
 

@@ -21,7 +21,7 @@ Rust 的[可退本金核对](../src/principal.rs)按到账次序追溯已核实�
 
 管理员在「后台设置 → 功能开关」分别控制新充值、余额码兑换、购买与续费、开票与重开。关闭后对应入口和后端新增操作同时受限，暂停前生成且尚未确认的报价不可直接成交。既有订单的查询、回执核验、履约、已有订阅额度、撤销授权、历史票据与售后查询保持可用。到期时若仍暂停购买，自动续费记录失败原因并关闭授权，不扣余额。站点开关不会改变原支付渠道配置。
 
-在「商品与收银」发布服务版本和商品版本。`GET /api/admin/catalog` 返回版本记录、在用模型和当前设置。`POST /api/admin/catalog/services` 和 `POST /api/admin/catalog/products` 使用稳定编号 `code` 和当前 `revision` 发布新版，新编号传 0。`PUT /api/admin/catalog/listings/{version_id}` 按版本和修订号修改排序或销售状态。旧订单始终指向原商品和约定。服务生效前，引用它的套餐不可购买。
+在左侧「交易与财务」下打开「商品与收银」，发布服务版本和商品版本。`GET /api/admin/catalog` 返回版本记录、在用模型和当前设置。`POST /api/admin/catalog/services` 和 `POST /api/admin/catalog/products` 使用稳定编号 `code` 和当前 `revision` 发布新版，新编号传 0。`PUT /api/admin/catalog/listings/{version_id}` 按版本和修订号修改排序或销售状态。旧订单始终指向原商品和约定。服务生效前，引用它的套餐不可购买。
 
 `PUT /api/admin/checkout/rules` 保存收款标题、订单有效秒数、待付笔数和每小时取消上限，两个上限为 0 时不限。充值和订阅各有外部渠道白名单，空列表沿用站点启用项。第三方扩展继续走原充值接口 `POST /api/orders`。内置渠道按以下顺序处理。
 
