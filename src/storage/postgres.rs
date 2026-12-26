@@ -12,6 +12,10 @@ use tokio_postgres::{
     types::{self, Format, IsNull, Type},
 };
 
+// Independent inventory updates and wallet bookings must both enter this
+// shared lock before taking any rows also touched by administrative writes.
+pub(crate) const SHARED_BUSINESS_LOCK: &str = "pg_advisory_xact_lock_shared(186699102,1)";
+
 // Drive sockets independently of the caller's runtime, including synchronous
 // startup and current-thread runtimes. Only the existing blocking jobs wait.
 static IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -93,21 +97,38 @@ impl Pg {
         block_on(self.client.batch_execute(sql))?;
         Ok(())
     }
-    pub(super) fn begin(&self, write: bool) -> Result<()> {
+    pub(super) fn begin(&self, mode: TransactionMode, timeout: Option<Duration>) -> Result<()> {
         if self.in_transaction.replace(true) {
             return Err(Error::internal());
         }
-        // Preserve BEGIN IMMEDIATE's ordering for multi-statement decisions,
-        // including idempotent callbacks. Acquire before the first snapshot.
-        // Plain statements and stable read snapshots remain independent.
-        self.batch(if write && self.privacy {
+        let (begin, lock) = match mode {
+            TransactionMode::Snapshot => {
+                return self.batch("BEGIN ISOLATION LEVEL REPEATABLE READ");
+            }
+            // Acquire before touching any account row. The statement trigger
+            // for direct updates can reacquire this same transaction lock.
+            TransactionMode::AccountUpdate => {
+                ("BEGIN ISOLATION LEVEL READ COMMITTED", SHARED_BUSINESS_LOCK)
+            }
+            // Preserve BEGIN IMMEDIATE ordering for multi-statement decisions.
             // A business transaction may consult the vault through another session.
-            "BEGIN; SELECT pg_advisory_xact_lock(186699102,2)"
-        } else if write {
-            "BEGIN; SELECT pg_advisory_xact_lock(186699102,1)"
+            TransactionMode::ExclusiveWrite if self.privacy => {
+                ("BEGIN", "pg_advisory_xact_lock(186699102,2)")
+            }
+            TransactionMode::ExclusiveWrite => ("BEGIN", "pg_advisory_xact_lock(186699102,1)"),
+        };
+        if let Some(timeout) = timeout {
+            // The advisory lock itself must fit in the remaining budget.
+            let ms = timeout.as_millis().max(1);
+            let sql = format!("{begin}; SET LOCAL statement_timeout={ms}; SELECT {lock}");
+            if let Err(e) = self.batch(&sql) {
+                self.finish(false)?;
+                return Err(e);
+            }
+            Ok(())
         } else {
-            "BEGIN ISOLATION LEVEL REPEATABLE READ"
-        })
+            self.batch(&format!("{begin}; SELECT {lock}"))
+        }
     }
     // Lock the payer and all potential reward recipients in a stable order
     // before inspecting holds or balances. Other payers may book in parallel.
@@ -117,7 +138,7 @@ impl Pg {
             return Err(Error::internal());
         }
         self.batch(&format!(
-            "BEGIN; SELECT pg_advisory_xact_lock_shared(186699102,1);
+            "BEGIN; SELECT {SHARED_BUSINESS_LOCK};
             SELECT id FROM users WHERE id={uid}
                 OR id=(SELECT inviter_id FROM users WHERE id={uid})
                 OR id=(SELECT owner FROM referral_tasks WHERE invitee={uid} AND result='waiting')

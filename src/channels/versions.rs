@@ -3,7 +3,7 @@
 use super::*;
 use rusqlite::types::ValueRef;
 use sha2::Sha256;
-use std::cell::OnceCell;
+use std::{borrow::Cow, cell::OnceCell, collections::HashMap};
 
 pub(crate) enum Scope<'a> {
     ChannelEdit(&'a [&'a str]),
@@ -18,13 +18,29 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    pub fn version(&self) -> Option<&str> {
+    fn version(&self) -> Option<&str> {
         if self.routes.is_null() {
             return None;
         }
         Some(
             self.digest
                 .get_or_init(|| crate::privacy::digest(&self.routes.to_string())),
+        )
+    }
+
+    pub fn full(&self) -> Projection<'_> {
+        Projection::Full(self.version().map(Cow::Borrowed))
+    }
+
+    pub fn detail(&self, model: &str) -> Projection<'_> {
+        Projection::Detail(self.routes.is_object(), Cow::Borrowed(&self.routes[model]))
+    }
+
+    pub fn deletion<'a>(&'a self, keys: &Keys<'a>) -> Projection<'a> {
+        Projection::Deletion(
+            self.version().map(Cow::Borrowed),
+            keys.pending,
+            keys.shared_by.map(Cow::Borrowed),
         )
     }
 }
@@ -40,18 +56,18 @@ impl Selections {
     }
 }
 
-pub(crate) struct Keys {
-    pub channel: String,
-    pub groups: Option<String>,
+pub(crate) struct Keys<'a> {
+    pub channel: &'a str,
+    pub groups: Option<&'a str>,
     pub pending: i64,
-    pub shared_by: Option<String>,
-    pub ids: Vec<i64>,
+    pub shared_by: Option<&'a str>,
+    pub ids: &'a [i64],
 }
 
 pub(crate) fn visit(
     c: &Connection,
     scope: Scope<'_>,
-    mut apply: impl FnMut(&Keys, &Selection) -> Result<()>,
+    mut apply: impl FnMut(&Keys<'_>, &Selection, &mut MemberDigests) -> Result<()>,
 ) -> Result<()> {
     let (names, editing) = match scope {
         Scope::Catalog => (None, false),
@@ -105,19 +121,119 @@ pub(crate) fn visit(
     let mut stmt = c.prepare_cached(&sql)?;
     let mut rows = stmt.query(crate::storage::params_from_iter(param.iter()))?;
     let mut selections = Selections::default();
+    let mut digests = MemberDigests::default();
+    let mut grouped = Vec::new();
     while let Some(row) = rows.next_row()? {
-        let mut ids = Vec::with_capacity(1);
-        selections::visit_ids(row.get_ref(5)?, |id| ids.push(id))?;
+        let raw = row.get_ref(5)?;
+        let ids = match &raw {
+            ValueRef::Integer(id) => std::slice::from_ref(id),
+            _ => {
+                grouped.clear();
+                selections::visit_ids(raw, |id| grouped.push(id))?;
+                &grouped
+            }
+        };
         let keys = Keys {
-            channel: row.get(0)?,
-            groups: row.get(1)?,
+            channel: row.get_ref(0)?.as_str().map_err(|_| Error::internal())?,
+            groups: row
+                .get_ref(1)?
+                .as_str_or_null()
+                .map_err(|_| Error::internal())?,
             pending: row.get(2)?,
-            shared_by: row.get(3)?,
+            shared_by: row
+                .get_ref(3)?
+                .as_str_or_null()
+                .map_err(|_| Error::internal())?,
             ids,
         };
-        apply(&keys, selections.selection(row.get_ref(4)?))?;
+        apply(&keys, selections.selection(row.get_ref(4)?), &mut digests)?;
     }
     Ok(())
+}
+
+// The discriminant separates lookups but must never enter the version bytes.
+#[derive(PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum Projection<'a> {
+    Full(Option<Cow<'a, str>>),
+    Detail(bool, Cow<'a, Value>),
+    Deletion(Option<Cow<'a, str>>, i64, Option<Cow<'a, str>>),
+}
+
+fn own(s: Cow<'_, str>) -> Cow<'static, str> {
+    Cow::Owned(s.into_owned())
+}
+
+impl Projection<'_> {
+    fn into_owned(self) -> Projection<'static> {
+        match self {
+            Self::Full(version) => Projection::Full(version.map(own)),
+            Self::Detail(explicit, target) => {
+                Projection::Detail(explicit, Cow::Owned(target.into_owned()))
+            }
+            Self::Deletion(version, pending, shared) => {
+                Projection::Deletion(version.map(own), pending, shared.map(own))
+            }
+        }
+    }
+}
+
+type MemberKey<'a> = (Cow<'a, str>, Option<Cow<'a, str>>, Projection<'a>);
+
+// Borrow every attribute on hits. Keep only small projected fields on misses,
+// with a single budget for all channels and projections in this query.
+#[derive(Default)]
+pub(crate) struct MemberDigests {
+    scratch: Vec<u8>,
+    cache: HashMap<MemberKey<'static>, [u8; 32]>,
+    bytes: usize,
+    #[cfg(test)]
+    serialized: usize,
+    #[cfg(test)]
+    computed: usize,
+}
+
+impl MemberDigests {
+    fn resolve(&mut self, keys: &Keys<'_>, fields: Projection<'_>) -> Result<[u8; 32]> {
+        const MAX_BYTES: usize = 1 << 20;
+        let key = (
+            Cow::Borrowed(keys.channel),
+            keys.groups.map(Cow::Borrowed),
+            fields,
+        );
+        let cache: &HashMap<MemberKey<'_>, _> = &self.cache;
+        if let Some(digest) = cache.get(&key) {
+            return Ok(*digest);
+        }
+        #[cfg(test)]
+        {
+            self.serialized += 1;
+        }
+        self.scratch.clear();
+        serde_json::to_writer(&mut self.scratch, &key).map_err(|_| Error::internal())?;
+        #[cfg(test)]
+        {
+            self.computed += 1;
+        }
+        let digest = Sha256::digest(&self.scratch).into();
+        if self.scratch.len() > MAX_BYTES {
+            self.scratch = Vec::new();
+            return Ok(digest);
+        }
+        // Legacy JSON targets can compare equal but serialize differently
+        // (for example 0.0 and -0.0). Only cache string targets and absence.
+        if matches!(&key.2, Projection::Detail(_, v) if !v.is_null() && !v.is_string()) {
+            return Ok(digest);
+        }
+        if self.cache.len() >= 1024 || self.bytes + self.scratch.len() > MAX_BYTES {
+            self.cache.clear();
+            self.bytes = 0;
+        }
+        self.bytes += self.scratch.len();
+        self.cache
+            .insert((own(key.0), key.1.map(own), key.2.into_owned()), digest);
+        Ok(digest)
+    }
 }
 
 // Membership, not the query plan, grouping or JSON key order, defines a
@@ -126,11 +242,13 @@ pub(crate) fn visit(
 pub(crate) struct Members(Vec<(i64, [u8; 32])>);
 
 impl Members {
-    pub fn add(&mut self, keys: &Keys, fields: impl serde::Serialize) -> Result<()> {
-        let mut state = Sha256::new();
-        serde_json::to_writer(&mut state, &(&keys.channel, &keys.groups, fields))
-            .map_err(|_| Error::internal())?;
-        let digest: [u8; 32] = state.finalize().into();
+    pub fn add(
+        &mut self,
+        keys: &Keys<'_>,
+        fields: Projection<'_>,
+        digests: &mut MemberDigests,
+    ) -> Result<()> {
+        let digest = digests.resolve(keys, fields)?;
         self.0.extend(keys.ids.iter().map(|&id| (id, digest)));
         Ok(())
     }
@@ -182,18 +300,142 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_serializes_and_hashes_each_projection_once_for_repeated_keys() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(
+            r#"CREATE TABLE accounts(id INTEGER PRIMARY KEY,channel TEXT,group_ids TEXT,status TEXT,meta TEXT);
+               WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<10000)
+               INSERT INTO accounts SELECT n,'demo','[7]','unchecked',
+                   '{"model_routes":{"m":"target"},"shared_by":"owner"}' FROM ids"#,
+        )?;
+        let mut full = Members::default();
+        let mut detail = Members::default();
+        let mut delete = Members::default();
+        let mut serialized = [0; 3];
+        let mut computed = [0; 3];
+        visit(&c, Scope::Catalog, |keys, selection, digests| {
+            assert_eq!(keys.ids.len(), 1);
+            for (index, (members, projection)) in [
+                (&mut full, selection.full()),
+                (&mut detail, selection.detail("m")),
+                (&mut delete, selection.deletion(keys)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let before = (digests.serialized, digests.computed);
+                members.add(keys, projection, digests)?;
+                serialized[index] += digests.serialized - before.0;
+                computed[index] += digests.computed - before.1;
+            }
+            Ok(())
+        })?;
+        assert_eq!(serialized, [1; 3]);
+        assert_eq!(computed, [1; 3]);
+
+        // Compare each output to the original JSON + numeric ID byte stream.
+        let version = crate::privacy::digest(r#"{"m":"target"}"#);
+        for (members, fields) in [
+            (full, json!(version)),
+            (detail, json!([true, "target"])),
+            (delete, json!([version, 1, "owner"])),
+        ] {
+            let digest = Sha256::digest(json!(["demo", "[7]", fields]).to_string());
+            let mut expected = Sha256::new();
+            for id in 1_i64..=10_000 {
+                expected.update(id.to_be_bytes());
+                expected.update(digest);
+            }
+            let mut actual = Sha256::new();
+            members.write(&mut actual);
+            assert_eq!(actual.finalize(), expected.finalize());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn member_digests_distinguish_projected_attributes_and_bound_retained_keys() -> Result<()> {
+        let keys = Keys {
+            channel: "demo",
+            groups: None,
+            pending: 0,
+            shared_by: None,
+            ids: &[1],
+        };
+        let mut digests = MemberDigests::default();
+        let selection = Selection {
+            routes: json!({"m":"a"}),
+            ..Selection::default()
+        };
+        let other = Selection {
+            routes: json!({"m":"b"}),
+            ..Selection::default()
+        };
+        let mut delete = |k: &Keys<'_>| digests.resolve(k, selection.deletion(k));
+        let base = delete(&keys)?;
+        for changed in [
+            Keys {
+                channel: "other",
+                ..keys
+            },
+            Keys {
+                groups: Some("[]"),
+                ..keys
+            },
+            Keys { pending: 1, ..keys },
+            Keys {
+                shared_by: Some("owner"),
+                ..keys
+            },
+        ] {
+            assert_ne!(delete(&changed)?, base);
+        }
+        assert_ne!(digests.resolve(&keys, other.deletion(&keys))?, base);
+        assert_ne!(
+            digests.resolve(&keys, Selection::default().detail("missing"))?,
+            digests.resolve(&keys, selection.detail("missing"))?
+        );
+        assert_ne!(
+            digests.resolve(&keys, selection.detail("m"))?,
+            digests.resolve(&keys, other.detail("m"))?
+        );
+        let legacy = Selection {
+            routes: json!({"m":0.0, "n":-0.0}),
+            ..Selection::default()
+        };
+        assert_ne!(
+            digests.resolve(&keys, legacy.detail("m"))?,
+            digests.resolve(&keys, legacy.detail("n"))?
+        );
+        for n in 0..1100 {
+            let value = n.to_string();
+            digests.resolve(&keys, Projection::Full(Some(Cow::Borrowed(&value))))?;
+            assert!(digests.cache.len() <= 1024);
+        }
+        assert_eq!(digests.resolve(&keys, selection.deletion(&keys))?, base);
+        Ok(())
+    }
+
+    #[test]
     fn key_membership_uses_numeric_ids_and_ignores_group_emission_order() {
         let fingerprint = |groups: Vec<(Vec<i64>, &str)>| {
             let mut members = Members::default();
+            let mut digests = MemberDigests::default();
             for (ids, value) in groups {
                 let keys = Keys {
-                    channel: "demo".into(),
+                    channel: "demo",
                     groups: None,
                     pending: 0,
                     shared_by: None,
-                    ids,
+                    ids: &ids,
                 };
-                members.add(&keys, value).unwrap();
+                members
+                    .add(
+                        &keys,
+                        Projection::Full(Some(Cow::Borrowed(value))),
+                        &mut digests,
+                    )
+                    .unwrap();
             }
             let mut hash = Sha256::new();
             members.write(&mut hash);

@@ -3,7 +3,7 @@
 use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 // Bound the number of real, potentially billable probes in one submission.
 const MAX_MODELS: usize = 16;
@@ -33,15 +33,19 @@ pub(crate) fn supports_protocol(ch: &Value) -> bool {
 fn supported(ch: &Value) -> bool {
     supports_protocol(ch) && ch["disabled"] == false && ch["models"][0].is_string()
 }
-// A donation may use a site's public chat aliases, never another account's
-// private mapping. The client does not receive the site's upstream names.
-fn choices(ch: &Value) -> impl Iterator<Item = &str> {
-    ch.get("default_models")
-        .unwrap_or(&ch["models"])
+// Match key_target: only an array restricts inheritance, including an empty one.
+fn inherited_models(ch: &Value) -> impl Iterator<Item = &str> {
+    ch["default_models"]
         .as_array()
+        .or_else(|| ch["models"].as_array())
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+}
+// A donation may use a site's public chat aliases, never another account's
+// private mapping. The client does not receive the site's upstream names.
+fn choices(ch: &Value) -> impl Iterator<Item = &str> {
+    inherited_models(ch)
         .filter(|m| channels::chat_model(ch, m) && !channels::has(&ch["paused_models"], m))
 }
 fn allowed(rules: &Value, ch: &Value) -> bool {
@@ -144,17 +148,37 @@ fn count(c: &Connection, uid: i64) -> Result<Value> {
     )
 }
 fn items(c: &Connection, uid: Option<i64>, limit: i64) -> Result<Vec<Value>> {
-    let mut records=rows(c,"SELECT channel,identity,status,json_extract(meta,'$.shared_by') shared_by,
-        coalesce(json_extract(meta,'$.shared_at'),created_at) shared_at,coalesce(json_extract(meta,'$.probe_model'),'') probe_model,
-        json_extract(meta,'$.shared_key') shared_key,json_extract(meta,'$.shared_models') shared_models
-        FROM accounts WHERE json_valid(meta)
-        AND json_extract(meta,'$.shared_by') IS NOT NULL AND (?1 IS NULL OR json_extract(meta,'$.shared_by')=?1)
-        ORDER BY shared_at DESC,id DESC LIMIT ?2",params![uid,limit])?;
+    // Compare and display the same spelling. json_extract alone turns true
+    // into user 1 and SQLite rounds integers outside the signed 64-bit range.
+    let owner = if c.is_postgres() {
+        "meta::json->>'shared_by'"
+    } else {
+        "CASE json_type(meta,'$.shared_by')
+            WHEN 'text' THEN json_extract(meta,'$.shared_by')
+            WHEN 'null' THEN NULL ELSE meta->'$.shared_by' END"
+    };
+    let sql = format!(
+        "SELECT channel,identity,status,shared_by,
+            coalesce(json_extract(meta,'$.shared_at'),created_at) shared_at,
+            coalesce(json_extract(meta,'$.probe_model'),'') probe_model,
+            json_extract(meta,'$.shared_key') shared_key,json_extract(meta,'$.shared_models') shared_models
+         FROM (SELECT id,channel,identity,status,created_at,meta,
+            CASE WHEN json_valid(meta) THEN {owner} END shared_by FROM accounts) history
+         WHERE shared_by IS NOT NULL AND (?1 IS NULL OR shared_by=CAST(?1 AS TEXT))
+         ORDER BY shared_at DESC,id DESC LIMIT ?2"
+    );
+    let mut records = rows(c, &sql, params![uid, limit])?;
     for r in &mut records {
         r["shared_key"] = json!(int(&r["shared_key"]) != 0);
         r["shared_models"] = decode(&r["shared_models"], Value::Null);
         if uid.is_some() {
             r.as_object_mut().unwrap().remove("shared_by");
+        } else if let Ok(id) = text(&r["shared_by"]).parse::<i64>()
+            && id > 0
+            && id.to_string() == text(&r["shared_by"])
+        {
+            r["shared_by"] = json!(id);
+            portal::preserve_large_ids(r, &["shared_by"]);
         }
     }
     Ok(records)
@@ -573,22 +597,263 @@ pub async fn handle(app: &App, uid: i64, cx: &Call) -> Result<Value> {
         .await
 }
 
+// Historical contributors may be identified by a string. Treat the marker
+// as text for eligibility only, without casting an unknown owner to a number.
+macro_rules! donated_sql {
+    ($meta:literal) => {
+        concat!(
+            "coalesce(CAST(json_extract(",
+            $meta,
+            ",'$.shared_by') AS TEXT),'') NOT IN ('','0')"
+        )
+    };
+}
+pub(crate) use donated_sql;
+
+pub(crate) fn contributed(owner: &Value) -> bool {
+    !owner.is_null() && owner != 0 && owner != false && owner != "" && owner != "0"
+}
+
+// Both single-channel queries bind shared_key at ?5. Multi-channel views
+// read that flag from the account. Project only the verification fields.
+pub(crate) fn probe_meta_sql(postgres: bool) -> String {
+    verification_sql(postgres, "?5")
+}
+
+pub(crate) fn inventory_meta_sql(postgres: bool) -> String {
+    verification_sql(postgres, "coalesce(json_extract(meta,'$.shared_key'),0)")
+}
+
+fn verification_sql(postgres: bool, shared: &str) -> String {
+    let fields = if postgres {
+        "jsonb_build_object('needs_verification',1,'shared_models',doc->'shared_models',
+            'verified_models',doc->'verified_models','probe_model',doc->'probe_model')::text"
+    } else {
+        "json_object('needs_verification',1,
+            'shared_models',json_extract(meta,'$.shared_models'),
+            'verified_models',json_extract(meta,'$.verified_models'),
+            'probe_model',json_extract(meta,'$.probe_model'))"
+    };
+    let donated = donated_sql!("meta");
+    format!("CASE WHEN {shared}<>0 OR {donated} THEN {fields} END")
+}
+
+pub(crate) fn requires_verification(ch: &Value, meta: &Value) -> bool {
+    int(&ch["shared_key"]) != 0 || contributed(&meta["shared_by"])
+}
+
+pub(crate) fn probe_meta(ch: &Value, account: &Value) -> Option<Value> {
+    if account["routing_meta"].is_null() && int(&ch["shared_key"]) == 0 {
+        return None;
+    }
+    let meta = decode(&account["routing_meta"], Value::Null);
+    (meta["needs_verification"] == 1 || requires_verification(ch, &meta)).then_some(meta)
+}
+
 // Older shared endpoints may hold several keys with distinct verified
 // upstream models. Single-model records store the public alias instead.
-pub(crate) fn verified_for_test(ch: &Value, meta: &Value, model: &str) -> bool {
-    if meta["shared_models"].is_array() {
-        channels::has(&meta["shared_models"], model)
-    } else if meta["verified_models"].is_array() {
-        let mapped = ch["model_map"][model].as_str().unwrap_or(model);
-        channels::has(&meta["verified_models"], mapped)
-    } else {
-        meta["probe_model"] == model
+// Legacy verified_models names upstream targets. shared_models and
+// probe_model name public aliases. Never substitute the channel's default
+// mapping for the actual target chosen by a donor.
+pub(crate) enum Verified<'a> {
+    Aliases(&'a [Value]),
+    Targets(&'a [Value]),
+}
+impl<'a> Verified<'a> {
+    // Both callers walk an account's selection. Inherited candidates already
+    // belong to its default catalog; explicit mappings still need validation.
+    pub(crate) fn selected_target(
+        self,
+        ch: &'a Value,
+        routes: &'a Value,
+    ) -> impl Fn(&'a str) -> Option<&'a str> + 'a {
+        let (aliases, ids) = match self {
+            Self::Aliases(ids) => (true, ids),
+            Self::Targets(ids) => (false, ids),
+        };
+        let verified: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
+        move |model: &'a str| {
+            if aliases && !verified.contains(model) {
+                return None;
+            }
+            let target = if routes.is_null() {
+                channels::channel_target(ch, model)
+            } else {
+                channels::key_target(ch, routes, model)?
+            };
+            (aliases || verified.contains(target)).then_some(target)
+        }
     }
+}
+
+pub(crate) fn verification(meta: &Value) -> Verified<'_> {
+    if let Some(ids) = meta["shared_models"].as_array() {
+        Verified::Aliases(ids)
+    } else if let Some(ids) = meta["verified_models"].as_array() {
+        Verified::Targets(ids)
+    } else {
+        Verified::Aliases(std::slice::from_ref(&meta["probe_model"]))
+    }
+}
+pub(crate) fn verified_model(meta: &Value, model: &str, target: &str) -> bool {
+    match verification(meta) {
+        Verified::Aliases(ids) => ids.iter().any(|v| v == model),
+        Verified::Targets(ids) => ids.iter().any(|v| v == target),
+    }
+}
+
+// Convert only a donated selection into an explicit, verified subset. An
+// empty result must stay explicit: null would restore channel inheritance.
+pub(crate) fn verified_routes(ch: &Value, routes: &Value, meta: &Value) -> Value {
+    let mut selected = serde_json::Map::new();
+    if !supports_protocol(ch) {
+        return Value::Object(selected);
+    }
+    let mut consider = |model: &str, target: &str| {
+        if channels::chat_model(ch, model) {
+            selected.insert(model.to_owned(), json!(target));
+        }
+    };
+    let verified = verification(meta);
+    // Sparse aliases can be looked up directly unless each lookup would
+    // rescan the default catalog.
+    if let Verified::Aliases(ids) = &verified
+        && (ids.len() <= 1 || !routes.is_null() || !ch["default_models"].is_array())
+    {
+        for model in ids.iter().filter_map(Value::as_str) {
+            if let Some(target) = channels::key_target(ch, routes, model) {
+                consider(model, target);
+            }
+        }
+        return Value::Object(selected);
+    }
+    let target = verified.selected_target(ch, routes);
+    if routes.is_null() {
+        for model in inherited_models(ch) {
+            if let Some(mapped) = target(model) {
+                consider(model, mapped);
+            }
+        }
+    } else {
+        for model in routes.as_object().into_iter().flat_map(|map| map.keys()) {
+            if let Some(mapped) = target(model) {
+                consider(model, mapped);
+            }
+        }
+    }
+    Value::Object(selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contribution_history_matches_only_exact_user_ids() -> Result<()> {
+        let c = match std::env::var("BITAPI_PG_TEST_URL") {
+            Ok(url) => Connection::postgres(&url)?,
+            Err(_) => Connection::open_in_memory()?,
+        };
+        let _fixture = c.unchecked_transaction()?;
+        if c.is_postgres() {
+            if !crate::storage::schema::exists(&c)? {
+                crate::storage::schema::create(&c)?;
+            }
+            c.execute_batch("CREATE TEMP TABLE accounts (LIKE bitapi.accounts INCLUDING ALL)")?;
+        } else {
+            c.execute_batch(include_str!("schema.sql"))?;
+        }
+        const LARGE: i64 = (1 << 53) + 1;
+        let cases = [
+            (json!(9), json!(9)),
+            (json!("9"), json!(9)),
+            (json!("009"), json!("009")),
+            (json!("+9"), json!("+9")),
+            (json!("0"), json!("0")),
+            (json!("-9"), json!("-9")),
+            (json!("legacy-owner"), json!("legacy-owner")),
+            (json!(true), json!("true")),
+            (json!(LARGE), json!(LARGE)),
+            (json!(LARGE.to_string()), json!(LARGE)),
+            (json!(i64::MAX.to_string()), json!(i64::MAX)),
+            (json!(u64::MAX), json!(u64::MAX.to_string())),
+            (json!(u64::MAX.to_string()), json!(u64::MAX.to_string())),
+        ];
+        for (raw, _) in &cases {
+            c.execute(
+                "INSERT INTO accounts(channel,identity,meta) VALUES('demo',?,?)",
+                params![raw.to_string(), json!({"shared_by":raw}).to_string()],
+            )?;
+        }
+        let admin = items(&c, None, 100)?;
+        assert_eq!(admin.len(), cases.len());
+        for (row, (raw, expected)) in admin.iter().rev().zip(&cases) {
+            assert_eq!(&row["shared_by"], expected, "{raw}");
+            if expected.as_i64().is_some_and(|id| id >= 1 << 53) {
+                assert_eq!(row["shared_by_str"], expected.to_string());
+            } else {
+                assert!(row.get("shared_by_str").is_none());
+            }
+        }
+        for uid in [1, 9, LARGE, i64::MAX] {
+            let mine = items(&c, Some(uid), 100)?;
+            let expected = cases
+                .iter()
+                .rev()
+                .filter(|(_, owner)| owner.as_i64() == Some(uid))
+                .map(|(raw, _)| raw.to_string())
+                .collect::<Vec<_>>();
+            let identities: Vec<_> = mine.iter().map(|r| text(&r["identity"])).collect();
+            assert_eq!(identities, expected);
+            assert!(
+                mine.iter()
+                    .all(|r| r.get("shared_by").is_none() && r.get("shared_by_str").is_none())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verification_scope_matches_injected_and_stored_legacy_markers() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        let ch = json!({"type":"openai","shared_key":0});
+        let sql = format!(
+            "SELECT {} routing_meta FROM (SELECT ? meta)",
+            inventory_meta_sql(false)
+        );
+        let mut first = None;
+        for (owner, donated) in [
+            (json!(9), true),
+            (json!("9"), true),
+            (json!("legacy-owner"), true),
+            (Value::Null, false),
+            (json!(0), false),
+            (json!("0"), false),
+            (json!(false), false),
+            (json!(""), false),
+        ] {
+            let meta = json!({"shared_by":owner,"probe_model":"A"});
+            let stored = one(&c, &sql, [meta.to_string()])?;
+            let injected = json!({"routing_meta":meta});
+            for account in [&stored, &injected] {
+                let scope = probe_meta(&ch, account);
+                assert_eq!(scope.is_some(), donated, "{owner}");
+                if let Some(meta) = scope {
+                    assert!(verified_model(&meta, "A", "target"));
+                    assert!(!verified_model(&meta, "B", "target"));
+                }
+            }
+            if donated {
+                assert_eq!(first.get_or_insert_with(|| stored.clone()), &stored);
+                assert!(
+                    decode(&stored["routing_meta"], Value::Null)
+                        .get("shared_by")
+                        .is_none()
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn self_hosted_contributions_keep_separate_verified_models() -> Result<()> {
@@ -633,8 +898,8 @@ mod tests {
             &one(&c, "SELECT meta FROM accounts WHERE id=2", [])?["meta"],
             Value::Null,
         );
-        assert!(verified_for_test(&ch, &meta, "shared/custom/third"));
-        assert!(!verified_for_test(&ch, &meta, "shared/custom/first"));
+        assert!(verified_model(&meta, "shared/custom/third", "third"));
+        assert!(!verified_model(&meta, "shared/custom/first", "first"));
         Ok(())
     }
 }

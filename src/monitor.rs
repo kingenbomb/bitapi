@@ -6,6 +6,123 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) mod incidents;
 
 type Pair = (String, String);
+
+// A failed probe has no chosen account whose snapshot can be checked. Track
+// changes to eligibility by channel. Wallet writes to last_used_at and other
+// samples must not invalidate a whole round of independent observations.
+pub(crate) fn install_inventory(c: &Connection) -> Result<()> {
+    let fields =
+        "id,channel,status,identity,secret,token,token_exp,proxy_id,meta,concurrency,base_rpm,
+        temp_until,upstream_until,auto_pause_on_expired,account_expires_at,quota_reset_log_id,
+        quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit";
+    // UPDATE OF checks the assignment list, even for status='active' on an
+    // already active account. Compare only eligibility fields, including NULLs.
+    let different = if c.is_postgres() {
+        "IS DISTINCT FROM"
+    } else {
+        "IS NOT"
+    };
+    let changed = fields
+        .split(',')
+        .map(str::trim)
+        .map(|field| format!("OLD.{field} {different} NEW.{field}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    // Older installations already have the counters. Replace only their
+    // unconditional update logic, once, inside the existing startup transaction.
+    let installed = if c.is_postgres() {
+        "SELECT EXISTS(SELECT 1 FROM pg_proc
+            WHERE oid=to_regprocedure('bitapi.monitor_inventory_changed()') AND strpos(prosrc,?)>0)
+            AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='bitapi.usage_logs'::regclass
+                AND tgname='monitor_cost_credit')
+         FROM pg_tables WHERE schemaname='bitapi' AND tablename='monitor_inventory'"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+            AND name='monitor_account_changed' AND instr(sql,?)>0)
+            AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='monitor_cost_credit')
+         FROM sqlite_schema WHERE type='table' AND name='monitor_inventory'"
+    };
+    let existing = c.query_optional(installed, [&changed], |r| r.get::<bool>(0))?;
+    if existing == Some(true) {
+        return Ok(());
+    }
+    if existing.is_none() {
+        c.execute_batch(
+            "CREATE TABLE monitor_inventory(channel TEXT PRIMARY KEY, revision BIGINT NOT NULL);",
+        )?;
+    }
+    let bump = |channel: &str| {
+        format!(
+            "INSERT INTO monitor_inventory(channel,revision) VALUES({channel},1)
+         ON CONFLICT(channel) DO UPDATE SET revision=monitor_inventory.revision+1;"
+        )
+    };
+    let old = bump("OLD.channel");
+    let new = bump("NEW.channel");
+    // Ordinary charges cannot restore quota. Only corrections, including
+    // negative inserts, can make an exhausted account eligible again.
+    let common = bump("''");
+    if c.is_postgres() {
+        // A standalone credential rotation or rejection must not lock B
+        // while a group edit already owns A and the same channel revision.
+        // Lock in the statement trigger before any account row is touched.
+        let shared = crate::storage::SHARED_BUSINESS_LOCK;
+        c.execute_batch(&format!(
+            "CREATE OR REPLACE FUNCTION monitor_inventory_changed() RETURNS trigger LANGUAGE plpgsql
+             SET search_path=pg_catalog,bitapi,pg_temp AS $$
+             BEGIN
+               IF TG_WHEN='BEFORE' THEN PERFORM {shared};
+               ELSIF TG_TABLE_NAME <> 'accounts' THEN {common}
+               ELSIF TG_OP='DELETE' THEN {old}
+               ELSIF TG_OP='UPDATE' AND NOT ({changed}) THEN RETURN NULL;
+               ELSE
+                 IF TG_OP='UPDATE' AND OLD.channel<>NEW.channel THEN {old} END IF;
+                 {new}
+               END IF;
+               RETURN NULL;
+             END $$;
+             CREATE OR REPLACE TRIGGER monitor_cost_credit AFTER INSERT ON usage_logs
+                 FOR EACH ROW WHEN (NEW.account_cost < 0) EXECUTE FUNCTION monitor_inventory_changed();"
+        ))?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        return c.execute_batch(&format!(
+            "CREATE TRIGGER monitor_account_start BEFORE INSERT OR UPDATE OF {fields} OR DELETE ON accounts
+                 FOR EACH STATEMENT EXECUTE FUNCTION monitor_inventory_changed();
+             CREATE TRIGGER monitor_account_changed AFTER INSERT OR UPDATE OF {fields} OR DELETE ON accounts
+                 FOR EACH ROW EXECUTE FUNCTION monitor_inventory_changed();
+             CREATE TRIGGER monitor_proxy_changed AFTER INSERT OR UPDATE OR DELETE ON pool_proxies
+                 FOR EACH STATEMENT EXECUTE FUNCTION monitor_inventory_changed();
+             CREATE TRIGGER monitor_cost_changed AFTER UPDATE OR DELETE ON usage_logs
+                 FOR EACH STATEMENT EXECUTE FUNCTION monitor_inventory_changed();"
+        ));
+    }
+    c.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS monitor_cost_credit AFTER INSERT ON usage_logs
+         WHEN NEW.account_cost < 0 BEGIN {common} END;"
+    ))?;
+    let update = format!(
+        "CREATE TRIGGER monitor_account_changed AFTER UPDATE OF {fields} ON accounts
+         WHEN {changed} BEGIN {new} END;"
+    );
+    if existing.is_some() {
+        return c.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS monitor_account_changed; {update}"
+        ));
+    }
+    c.execute_batch(&format!(
+        "CREATE TRIGGER monitor_account_added AFTER INSERT ON accounts BEGIN {new} END;
+         {update}
+         CREATE TRIGGER monitor_account_moved AFTER UPDATE OF channel ON accounts WHEN OLD.channel<>NEW.channel BEGIN {old} END;
+         CREATE TRIGGER monitor_account_removed AFTER DELETE ON accounts BEGIN {old} END;
+         CREATE TRIGGER monitor_proxy_added AFTER INSERT ON pool_proxies BEGIN {common} END;
+         CREATE TRIGGER monitor_proxy_changed AFTER UPDATE ON pool_proxies BEGIN {common} END;
+         CREATE TRIGGER monitor_proxy_removed AFTER DELETE ON pool_proxies BEGIN {common} END;
+         CREATE TRIGGER monitor_cost_changed AFTER UPDATE ON usage_logs BEGIN {common} END;
+         CREATE TRIGGER monitor_cost_removed AFTER DELETE ON usage_logs BEGIN {common} END;"
+    ))
+}
 #[derive(Default)]
 pub(crate) struct Monitor {
     state: Mutex<State>,
@@ -42,19 +159,29 @@ pub fn config(c: &Connection) -> Result<Value> {
     }
     Ok(v)
 }
+fn target_channel(ch: &Value) -> bool {
+    ch["disabled"] == false && ch["kind"] == "chat" && int(&ch["shared_key"]) == 0
+}
+fn channel_models(ch: &Value) -> impl Iterator<Item = &str> {
+    let mut seen = BTreeSet::new();
+    ch["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(move |&model| seen.insert(model))
+}
+fn target_model(ch: &Value, model: &str) -> bool {
+    channels::chat_model(ch, model) && !channels::has(&ch["paused_models"], model)
+}
 fn targets(c: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
     let mut options = BTreeMap::<String, Vec<String>>::new();
     for ch in channels::load(c)? {
-        if ch["disabled"] != false || ch["kind"] != "chat" || int(&ch["shared_key"]) != 0 {
+        if !target_channel(&ch) {
             continue;
         }
-        for m in ch["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if channels::chat_model(&ch, m) && !channels::has(&ch["paused_models"], m) {
+        for m in channel_models(&ch) {
+            if target_model(&ch, m) {
                 options
                     .entry(m.to_owned())
                     .or_default()
@@ -64,10 +191,35 @@ fn targets(c: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
     }
     Ok(options)
 }
+fn included(cfg: &Value, model: &str) -> bool {
+    cfg["models"].is_null() || channels::has(&cfg["models"], model)
+}
+pub(crate) fn tracks(c: &Connection, model: &str) -> Result<bool> {
+    // Selection and commit both recheck these settings per sample. Match
+    // portal::site's boolean override without reading unrelated site data.
+    let published = setting(c, "published_site", Value::Null)?;
+    let monitor = setting(c, "plaza_monitor", Value::Null)?;
+    let enabled = published["features"]["probes"]
+        .as_bool()
+        .unwrap_or(edition::current().site_defaults);
+    Ok(enabled && included(&monitor, model))
+}
+pub(crate) fn target(
+    c: &Connection,
+    channel: &str,
+    model: &str,
+) -> Result<Option<channels::ProbeChannel>> {
+    Ok(
+        channels::probe_channel(c, channel, model)?.filter(|target| {
+            let ch = &target.channel;
+            target_channel(ch) && channels::has(&ch["models"], model) && target_model(ch, model)
+        }),
+    )
+}
 fn selected(c: &Connection, cfg: &Value) -> Result<Vec<Pair>> {
     let mut pairs = vec![];
     for (model, items) in targets(c)? {
-        if cfg["models"].is_null() || channels::has(&cfg["models"], &model) {
+        if included(cfg, &model) {
             for ch in items {
                 pairs.push((ch, model.clone()));
             }
@@ -409,5 +561,123 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
             Ok(json!({"interval":cfg["interval"],"running":running,"rows":items}))
         }
         _ => Err(Error::missing()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inventory_replaces_old_account_trigger_once_without_resetting_revisions() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        write(&c, install_inventory)?;
+        c.execute_batch(
+            "INSERT INTO accounts(channel,identity,status) VALUES('local','fixture','active');
+             DROP TRIGGER monitor_account_changed;
+             CREATE TRIGGER monitor_account_changed AFTER UPDATE OF status ON accounts BEGIN
+                 UPDATE monitor_inventory SET revision=revision+1 WHERE channel=NEW.channel;
+             END;
+             UPDATE accounts SET status='active';",
+        )?;
+        let revision = || {
+            scalar(
+                &c,
+                "SELECT revision FROM monitor_inventory WHERE channel='local'",
+                [],
+            )
+        };
+        assert_eq!(revision()?, 2);
+        write(&c, install_inventory)?;
+        c.execute("UPDATE accounts SET status='active',last_check=1", [])?;
+        assert_eq!(revision()?, 2);
+        c.execute("UPDATE accounts SET status='cooldown',last_check=1", [])?;
+        assert_eq!(revision()?, 3);
+        let schema = scalar(&c, "PRAGMA schema_version", [])?;
+        write(&c, install_inventory)?;
+        assert_eq!(scalar(&c, "PRAGMA schema_version", [])?, schema);
+        Ok(())
+    }
+
+    #[test]
+    fn tracking_reads_only_published_probes_and_model_selection() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)")?;
+        let default = edition::current().site_defaults;
+        assert_eq!(tracks(&c, "m")?, default);
+        let publish = |probes: Value| {
+            put_setting(&c, "published_site", &json!({"features":{"probes":probes}}))
+        };
+        publish(json!(1))?;
+        assert_eq!(tracks(&c, "m")?, default);
+        publish(json!(true))?;
+        assert!(tracks(&c, "m")?);
+        put_setting(&c, "plaza_monitor", &json!({"models":["m"]}))?;
+        assert!(tracks(&c, "m")?);
+        assert!(!tracks(&c, "other")?);
+        publish(json!(false))?;
+        assert!(!tracks(&c, "m")?);
+        c.execute(
+            "UPDATE settings SET value='invalid' WHERE key='plaza_monitor'",
+            [],
+        )?;
+        assert!(tracks(&c, "m").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_probe_rechecks_only_its_channel_and_model() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        // No account inventory. Unrelated catalog and plugin records must
+        // never be decoded in the sample's write transaction.
+        c.execute_batch(
+            r#"CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+               CREATE TABLE channels(name TEXT PRIMARY KEY,type TEXT,models TEXT,model_map TEXT,shared_key INTEGER);
+               CREATE TABLE catalog_changes(id INTEGER PRIMARY KEY,kind TEXT,target TEXT,after_json TEXT);
+               INSERT INTO channels VALUES
+                   ('local','openai','["m","picture","other"]','{"picture":"gpt-image-2"}',0),
+                   ('shared','openai','["m"]','{}',1),
+                   ('plugin','anthropic-messages','["m"]','{}',0);
+               INSERT INTO settings VALUES('magpie_packages','invalid');
+               INSERT INTO catalog_changes(kind,target,after_json) VALUES('model','other','invalid');"#,
+        )?;
+        let eligible = |name, model| write(&c, |tx| Ok(target(tx, name, model)?.is_some()));
+        assert!(eligible("local", "m")?);
+        assert!(!eligible("local", "picture")?);
+        assert!(!eligible("local", "absent")?);
+        assert!(!eligible("missing", "m")?);
+        assert!(!eligible("shared", "m")?);
+        assert!(!eligible("plugin", "m")?);
+        put_setting(
+            &c,
+            "provider_plugin.anthropic-messages",
+            &json!({"enabled":true,"version":"1.0.0"}),
+        )?;
+        assert!(eligible("plugin", "m")?);
+        let before = target(&c, "plugin", "m")?.unwrap();
+        put_setting(
+            &c,
+            "provider_plugin.anthropic-messages",
+            &json!({"enabled":true,"version":"1.0.0","activation_revision":"reactivated"}),
+        )?;
+        let resumed = target(&c, "plugin", "m")?.unwrap();
+        assert_eq!(before.channel, resumed.channel);
+        assert!(before != resumed);
+        put_setting(&c, "disabled_channels", &json!(["plugin"]))?;
+        assert!(!eligible("plugin", "m")?);
+        for (policy, expected) in [
+            (Some(r#"{"disabled_channels":["local"]}"#), false),
+            (Some(r#"{"published":false}"#), false),
+            (Some("{}"), true),
+            (None, false),
+        ] {
+            c.execute(
+                "INSERT INTO catalog_changes(kind,target,after_json) VALUES('model','m',?)",
+                [policy],
+            )?;
+            assert_eq!(eligible("local", "m")?, expected);
+        }
+        Ok(())
     }
 }

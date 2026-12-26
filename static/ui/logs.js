@@ -240,7 +240,7 @@
       h("button",{class:"admin-identity",onClick:()=>user(r),title:r.email},(r.display||r.email.split("@")[0])+" #"+r.userId),r.email)});
     return [
       ...(user?[c.email]:[]), c.key, c.model, c.end,
-      ...(user?[{title:"上游账号 / 渠道",key:"channel",width:146,render:r=>P.stack(r.accountId?"#"+r.accountId:"—",r.channel||"—")}]:[]),
+      ...(user?[{title:"上游账号 / 渠道",key:"channel",width:146,render:r=>P.stack(r.accountName,r.channel||"—")}]:[]),
       c.i,c.ms,c.cost,
       {title:"分组",key:"group",width:90,render:r=>r.group?usageHint(r.group,badge(r.group,"group")):"—"},
       {title:"类型",key:"stream",width:80,render:r=>badge(r.stream?"流式":"非流式","stream")},

@@ -42,6 +42,25 @@ test("channel checks skip models without a matching key and preserve active stat
   assert.equal(west.pool.active, 2);
 });
 
+test("injected probe models replace inventory for manual and bulk plans without changing counts", ()=>{
+  const {probePlan, availableCount} = probes();
+  const mount = {name:"mounted", models:["alpha","beta","beta","gamma"], source:"plugin",
+    pool:{total:0,available:0}, available_models:[], probe_models:["beta","gamma"]};
+  const withdrawn = {name:"withdrawn", models:["alpha"], source:"plugin", proxy:true,
+    pool:{active:1,available:1}, available_models:["alpha"], probe_models:[]};
+  for (const scope of ["first","all","channel"]) {
+    const plan = probePlan([mount,withdrawn],scope);
+    assert.deepEqual(ready(plan), scope==="first" ? ["mounted/beta"] : ["mounted/beta","mounted/gamma"]);
+    assert.equal(plan.rows.find(r=>r.channel==="withdrawn").skip, "无可用账号");
+    assert.equal(plan.rows.find(r=>r.primary).model, "beta");
+  }
+  const offline = {...mount,disabled:true};
+  assert.deepEqual(ready(probePlan([offline],"first")), []);
+  assert.deepEqual(ready(probePlan([offline],"channel")), ["mounted/beta","mounted/gamma"]);
+  assert.equal(availableCount(mount), 0);
+  assert.equal(availableCount(withdrawn), 1);
+});
+
 test("channel checks respect the concurrency cap, retain failures and stop dispatching queued probes",async ()=>{
   const active = new Set(), calls = [];
   let peak = 0;

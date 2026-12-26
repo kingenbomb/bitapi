@@ -9,6 +9,14 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { Failure, login, methodsOf } from "./magpie_login.mjs";
 
+// A local authorization conflict can have the same code as a provider reply.
+class UpstreamHttpFailure extends Failure {
+  constructor(status, credentialMatches) {
+    super(status,"喜鹊插件上游请求失败");
+    this.credentialMatches=credentialMatches;
+  }
+}
+
 const root = resolve(process.argv[2], "package");
 const target = process.argv[3];
 if (process.argv[4]) process.env.HOME=process.env.USERPROFILE=process.argv[4];
@@ -34,8 +42,42 @@ const send = async (id, fields) => {
   if (!write(JSON.stringify({id, ...fields}) + "\n")) await once(process.stdout, "drain");
 };
 const running = new Map();
+const pendingDispatch = new Map();
+
+// The parent must commit every preceding credential update before this
+// request is allowed to reach the model. Cancellation never grants access.
+async function waitForDispatch(id, signal) {
+  signal.throwIfAborted();
+  const {promise,resolve,reject} = Promise.withResolvers();
+  const abort = () => reject(signal.reason);
+  pendingDispatch.set(id,resolve);
+  signal.addEventListener("abort",abort,{once:true});
+  try {
+    await Promise.all([send(id,{ready:true}),promise]);
+    signal.throwIfAborted();
+  } finally {
+    pendingDispatch.delete(id);
+    signal.removeEventListener("abort",abort);
+  }
+}
+
 const scope = new AsyncLocalStorage();
 const getAuth = async () => scope.getStore()?.auth;
+function credentialHeader(current, messages, override) {
+  const key=override ?? (current.type==="oauth" ? current.access : current.key);
+  const api=messages && current.type==="api";
+  const field=api ? "x-api-key" : "authorization";
+  const value=api ? key : key && "Bearer "+key;
+  if (!value) return [field,value];
+  // Compare the value fetch actually sends, including HTTP whitespace rules.
+  // A stored value may still be replaced by a loader refresh or override.
+  try { return [field,new Headers([[field,value]]).get(field)]; }
+  catch { return [field,value]; }
+}
+function credentialState(auth, messages) {
+  const [field,value]=credentialHeader(auth,messages);
+  return {field,value,messages,matched:new WeakSet()};
+}
 const context = {
   client: {
     auth: {
@@ -45,7 +87,12 @@ const context = {
         if (!state?.managed || path?.id!==target || state.signal.aborted ||
             !["api","oauth"].includes(body?.type)) throw new Error("invalid account");
         state.auth=body;
-        if (state.persist) await send(state.id,{auth:body});
+        if (state.persist) {
+          // Pending fetches keep their original set, even if the same key
+          // is installed again before their responses arrive.
+          state.credential=credentialState(body,state.credential.messages);
+          await send(state.id,{auth:body});
+        }
         return {data:true};
       }
     },
@@ -54,11 +101,27 @@ const context = {
   directory: root, worktree: root, project: {id:"bit-api", worktree:root}
 };
 const network = globalThis.fetch;
+// A custom fetch can send several requests and return any one of their
+// responses. Only the actual response proves which credential was rejected.
+async function modelFetch(input, init, credential) {
+  // Explicit init.headers replaces, rather than extends, Request.headers.
+  // Normalize once so an iterable is not consumed twice.
+  if (init.headers!==undefined) init.headers=new Headers(init.headers);
+  const headers=init.headers ?? (input instanceof Request ? input.headers : undefined);
+  const {field,value,matched}=credential;
+  const other=field==="authorization" ? "x-api-key" : "authorization";
+  const matches=value && headers?.get(field)===value && !headers.has(other);
+  const response=await network(input,init);
+  if (matches) matched.add(response);
+  return response;
+}
 globalThis.fetch = (input, init = {}) => {
   const active = scope.getStore();
   if (!active) throw new Error("network unavailable during inspection");
   const signals = [active.signal, init.signal, input?.signal].filter(Boolean);
-  return network(input, {...init, redirect:"error", signal:AbortSignal.any(signals)});
+  const options={...init, redirect:"error", signal:AbortSignal.any(signals)};
+  return active.dispatched && active.credential ?
+    modelFetch(input,options,active.credential) : network(input,options);
 };
 
 function entry(value) {
@@ -86,6 +149,37 @@ function asProvider(id, config) {
         ...(typeof model.api === "object" ? model.api : {})}};
   }
   return provider;
+}
+
+// An explicit assignment of the old value still overrides the default.
+// Keep the hook's objects cloneable. Deleting or redefining the property
+// removes the getter, while writing even the same value sets the flag.
+async function applyHeaderHook(hooks, input, headers, field) {
+  const output={headers};
+  let value=headers[field], written=false;
+  const read=()=>value;
+  const hadDefault=Object.hasOwn(headers,field);
+  if (hadDefault) {
+    Object.defineProperty(headers,field,{
+      configurable:true,enumerable:true,get:read,
+      set(next) { written=true; value=next; }
+    });
+  }
+  await hooks["chat.headers"](input,output);
+  const final=output.headers;
+  const overridden=final!==headers || written ||
+    (hadDefault ? Object.getOwnPropertyDescriptor(headers,field)?.get!==read : Object.hasOwn(headers,field)) ||
+    Object.keys(headers).some(name=>name!==field && name.toLowerCase()===field);
+  if (final instanceof Headers || Array.isArray(final))
+    return {headers:Object.fromEntries(new Headers(final)),overridden};
+  // A hook may put Authorization before ...headers. Mixed-case fields
+  // override lowercase defaults in their original enumeration order.
+  const defaults=[], overrides=[];
+  for (const [name,v] of Object.entries(final ?? {})) {
+    const key=name.toLowerCase();
+    (key===name ? defaults : overrides).push([key,v]);
+  }
+  return {headers:Object.fromEntries(defaults.concat(overrides)),overridden};
 }
 
 async function load() {
@@ -130,14 +224,15 @@ async function load() {
 
 async function call(request, id, signal, provider) {
   const {info,hooks,meta} = provider;
-  const auth = await getAuth();
   const spec = asProvider(meta.id, info);
   if (request.operation === "refresh") {
+    const auth = await getAuth();
     const update=await hooks.auth.refresh(auth,spec);
     if (!update) return null;
     return {...auth,...update,type:"oauth"};
   }
   if (request.operation === "models") {
+    const auth = await getAuth();
     const models = await hooks.provider?.models?.(spec, {auth,signal}) ?? spec.models;
     return available(models,meta.messages).slice(0,1000);
   }
@@ -156,28 +251,45 @@ async function call(request, id, signal, provider) {
   // Apply case-insensitive overrides in order. Never forward the caller's site credentials.
   const baseHeaders = new Headers({"Content-Type":"application/json",
     "Accept":request.stream?"text/event-stream":"application/json"});
-  const credential=options.apiKey ?? auth.key ?? auth.access;
+  // The loader may have replaced the managed credential via client.auth.set.
+  const auth=await getAuth();
+  const [field,credential]=credentialHeader(auth,meta.messages,options.apiKey);
   if (meta.messages) baseHeaders.set("anthropic-version","2023-06-01");
-  if (credential) {
-    if (meta.messages && auth.type==="api") baseHeaders.set("x-api-key", credential);
-    else baseHeaders.set("authorization","Bearer "+credential);
-  }
+  let overridden=options.apiKey!=null;
   for (const extra of [info.options?.headers, model.headers, options.headers]) {
-    if (extra) new Headers(extra).forEach((value,key)=>baseHeaders.set(key,value));
+    if (extra) new Headers(extra).forEach((value,key)=>{
+      if (key===field) overridden=true;
+      baseHeaders.set(key,value);
+    });
   }
-  const output={headers:Object.fromEntries(baseHeaders)};
-  await hooks["chat.headers"]?.({model,agent:"build",provider:{info:spec}},output);
-  for (const [key,value] of Object.entries(output.headers)) {
-    if (key.toLowerCase()!==key) {
-      output.headers[key.toLowerCase()]=value;
-      delete output.headers[key];
-    }
+  if (credential && !baseHeaders.has(field)) baseHeaders.set(field,credential);
+  let headers=Object.fromEntries(baseHeaders);
+  if (hooks["chat.headers"]) {
+    const result=await applyHeaderHook(hooks,
+      {model,agent:"build",provider:{info:spec}},headers,field);
+    headers=result.headers;
+    overridden ||= result.overridden;
   }
-  const response = await (options.fetch || fetch)(path,{
-    method:"POST",headers:output.headers,body:JSON.stringify(body),signal});
+  // The headers hook can also rotate auth. Replace only an untouched default.
+  const [nextField,nextValue]=credentialHeader(await getAuth(),meta.messages);
+  if (!overridden && headers[field]===credential &&
+      (nextField!==field || nextValue!==credential)) {
+    delete headers[field];
+    if (nextValue) headers[nextField] ??= nextValue;
+  }
+  const fetchModel = options.fetch || fetch;
+  const init = {method:"POST",headers,body:JSON.stringify(body),signal};
+  if (typeof fetchModel !== "function") throw new Error("invalid fetch");
+  await waitForDispatch(id,signal);
+  const state=scope.getStore();
+  state.dispatched=true;
+  const response = await fetchModel(path,init);
   if (!response.ok) {
-    await response.body?.cancel();
-    throw new Failure(response.status>=400 && response.status<=599 ? response.status : 502,"喜鹊插件上游请求失败");
+    const status = response.status;
+    try { await response.body?.cancel(); } catch { /* The HTTP status is already known. */ }
+    if (Number.isInteger(status) && status>=400 && status<=599)
+      throw new UpstreamHttpFailure(status,state.credential?.matched.has(response)===true);
+    throw new Failure(502,"喜鹊插件上游请求失败");
   }
   if (!request.stream) {
     const reply = await response.json();
@@ -238,6 +350,7 @@ async function dispatch(id, request) {
     if (!provider) throw new Error("missing provider");
     const state = {id,auth:request.auth||{type:"api", key:request.key},signal:ctrl.signal,
       managed:!!request.auth,persist:!!request.persist};
+    if (state.persist) state.credential=credentialState(state.auth,provider.meta.messages);
     if (["begin","finish"].includes(request.operation)) {
       const result=await scope.run(state,()=>login(provider,request,ctrl.signal));
       await send(id,{result});
@@ -254,7 +367,8 @@ async function dispatch(id, request) {
   } catch (e) {
     const failure = e instanceof Failure ? e : ctrl.signal.aborted ?
       new Failure(504,"插件请求超时") : new Failure(502,"喜鹊插件加载失败或返回了不完整的响应");
-    await send(id,{error:failure.code,message:failure.message});
+    await send(id,{error:failure.code,message:failure.message,upstream_http:failure instanceof UpstreamHttpFailure,
+      credential_matches:failure.credentialMatches});
   } finally {
     clearTimeout(timer);
     running.delete(id);
@@ -265,6 +379,7 @@ const lines = createInterface({input:process.stdin,crlfDelay:Infinity});
 for await (const line of lines) {
   const command = JSON.parse(line);
   if ("cancel" in command) running.get(command.cancel)?.abort();
+  else if ("dispatch" in command) pendingDispatch.get(command.dispatch)?.();
   else void dispatch(command.id, command.request);
 }
 for (const ctrl of running.values()) ctrl.abort();

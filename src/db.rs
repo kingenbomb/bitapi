@@ -146,6 +146,11 @@ impl Db {
                         }
                     }
                 }
+                // Indexing existing usage history can exceed the query timeout.
+                // SET LOCAL expires before this connection enters the pool.
+                if tx.is_postgres() {
+                    tx.execute_batch("SET LOCAL statement_timeout=0")?;
+                }
                 Self::install_reports(tx)
             })?;
         }
@@ -168,6 +173,8 @@ impl Db {
     }
     pub(crate) fn install_reports(c: &Connection) -> Result<()> {
         c.execute_batch(include_str!("report_indexes.sql"))?;
+        crate::pool::install_origin_indexes(c)?;
+        crate::monitor::install_inventory(c)?;
         crate::pool::native::install_shadow_index(c)?;
         crate::reports::daily::install(c)
     }

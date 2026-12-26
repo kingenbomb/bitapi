@@ -12,6 +12,7 @@ pub(crate) mod import;
 mod postgres;
 pub(crate) mod schema;
 use postgres::Pg;
+pub(crate) use postgres::SHARED_BUSINESS_LOCK;
 
 pub trait Params {
     fn values(self) -> Result<Vec<Value>>;
@@ -56,6 +57,11 @@ pub fn params_from_iter<T: ToSql>(items: impl IntoIterator<Item = T>) -> impl Pa
 enum Driver {
     Local(rusqlite::Connection),
     Postgres(Box<Pg>),
+}
+enum TransactionMode {
+    Snapshot,
+    ExclusiveWrite,
+    AccountUpdate,
 }
 pub struct Connection(Driver);
 
@@ -145,10 +151,10 @@ impl Connection {
         rows.next_row()?.as_ref().map(f).transpose()
     }
     pub fn unchecked_transaction(&self) -> Result<Transaction<'_>> {
-        self.begin(false)
+        self.begin(TransactionMode::Snapshot, None)
     }
     pub fn write_transaction(&self) -> Result<Transaction<'_>> {
-        self.begin(true)
+        self.begin(TransactionMode::ExclusiveWrite, None)
     }
     pub(crate) fn wallet_transaction(&self, uid: i64) -> Result<Transaction<'_>> {
         match &self.0 {
@@ -162,10 +168,55 @@ impl Connection {
             _ => self.write_transaction(),
         }
     }
-    fn begin(&self, write: bool) -> Result<Transaction<'_>> {
+    pub(crate) fn with_write_lock_timeout<T>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_timed_write(TransactionMode::ExclusiveWrite, timeout, f)
+    }
+    // Only for a single conditional UPDATE of accounts. PostgreSQL takes
+    // the shared business lock before handing the transaction to the caller.
+    pub(crate) fn with_account_update_timeout<T>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_timed_write(TransactionMode::AccountUpdate, timeout, f)
+    }
+    // Bound the initial lock wait. SQLite's busy handler is session-wide,
+    // so restore it on both success and error before returning to the pool.
+    fn with_timed_write<T>(
+        &self,
+        mode: TransactionMode,
+        timeout: Duration,
+        f: impl FnOnce(Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         match &self.0 {
-            Driver::Local(c) => c.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?,
-            Driver::Postgres(p) => p.begin(write)?,
+            Driver::Postgres(_) => f(self.begin(mode, Some(timeout))?),
+            Driver::Local(c) => {
+                let ms = c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                let saved = Duration::from_millis(ms);
+                c.busy_timeout(saved.min(timeout))?;
+                let result = self.begin(mode, None).and_then(|tx| {
+                    // A reader must not hold COMMIT past the deadline.
+                    c.busy_timeout(Duration::ZERO)?;
+                    f(tx)
+                });
+                c.busy_timeout(saved)?;
+                result
+            }
+        }
+    }
+    fn begin(&self, mode: TransactionMode, timeout: Option<Duration>) -> Result<Transaction<'_>> {
+        match &self.0 {
+            Driver::Local(c) => c.execute_batch(match mode {
+                TransactionMode::Snapshot => "BEGIN",
+                TransactionMode::ExclusiveWrite | TransactionMode::AccountUpdate => {
+                    "BEGIN IMMEDIATE"
+                }
+            })?,
+            Driver::Postgres(p) => p.begin(mode, timeout)?,
         }
         Ok(Transaction {
             connection: self,

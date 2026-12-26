@@ -285,6 +285,10 @@ fn traces(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         }
         if channels::has(&p, "services") {
             row["account_id"] = v["upstream_account_id"].clone();
+            if let Some(exact) = v.get("upstream_account_id_str") {
+                row["account_id_str"] = exact.clone();
+            }
+            row["injected_account_id"] = v["injected_account_id"].clone();
             row["attempts"] = snap["attempts"].clone()
         }
         if amounts {
@@ -305,6 +309,25 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         ("since".into(), (now() - 86400).to_string()),
     ]);
     let sums = summary(&reports::usage(c, &call, None)?["totals"]);
+    // Take one snapshot of both permit namespaces. Injected IDs are local to
+    // a channel and must not contribute to the count of stored accounts.
+    let mut stored = HashMap::new();
+    let mut injected = HashMap::<String, i64>::new();
+    {
+        let active = app.active.lock().map_err(|_| Error::internal())?;
+        for (key, &count) in active.iter() {
+            use crate::gateway::AccountBucket;
+            match AccountBucket::from_active(key) {
+                Some(AccountBucket::Injected(name, _)) => {
+                    *injected.entry(name.to_owned()).or_default() += count
+                }
+                Some(AccountBucket::Inventory(id)) => {
+                    stored.insert(id, count);
+                }
+                None => continue,
+            }
+        }
+    }
     let mut items = vec![];
     for ch in channels::load(c)? {
         if ch["disabled"] == true {
@@ -313,19 +336,12 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         let name = text(&ch["name"]);
         let accounts = rows(c, "SELECT id,status FROM accounts WHERE channel=?", [name])?;
         let active = accounts.iter().filter(|v| v["status"] == "active").count();
-        let inflight: i64 = {
-            let a = app.active.lock().map_err(|_| Error::internal())?;
-            accounts
+        let inflight = injected.get(name).copied().unwrap_or_default()
+            + accounts
                 .iter()
-                .map(|v| a.get(&format!("account:{}", v["id"])).copied().unwrap_or(0))
-                .sum()
-        };
-        for model in ch["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
+                .filter_map(|v| stored.get(&int(&v["id"])))
+                .sum::<i64>();
+        for model in channel_models(&ch) {
             if channels::has(&ch["paused_models"], model) {
                 continue;
             }

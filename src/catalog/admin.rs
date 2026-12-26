@@ -82,8 +82,8 @@ pub(crate) fn delete_version(
         );
     }
     let mut members = versions::Members::default();
-    versions::visit(c, versions::Scope::Catalog, |keys, selection| {
-        members.add(keys, (selection.version(), keys.pending, &keys.shared_by))
+    versions::visit(c, versions::Scope::Catalog, |keys, selection, digests| {
+        members.add(keys, selection.deletion(keys), digests)
     })?;
     members.write(&mut hash);
     Ok(hex::encode(hash.finalize()))
@@ -131,9 +131,12 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
     };
     let mut full_members = versions::Members::default();
     let mut detail_members = versions::Members::default();
-    versions::visit(c, scope, |keys, selection| {
-        let channel = keys.channel.as_str();
-        let count = counts.entry(keys.channel.clone()).or_default();
+    versions::visit(c, scope, |keys, selection, digests| {
+        let channel = keys.channel;
+        let count = match counts.get_mut(channel) {
+            Some(count) => count,
+            None => counts.entry(channel.to_owned()).or_default(),
+        };
         let n = keys.ids.len();
         count.0 += n;
         let routes = &selection.routes;
@@ -159,10 +162,10 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
         }
         // Changing a channel binding resets all its key selections.
         if !details_only {
-            full_members.add(keys, selection.version())?;
+            full_members.add(keys, selection.full(), digests)?;
         }
         if bound_channels.contains_key(channel) {
-            detail_members.add(keys, (routes.is_object(), &routes[model]))?;
+            detail_members.add(keys, selection.detail(model), digests)?;
         }
         Ok(())
     })?;

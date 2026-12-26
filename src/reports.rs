@@ -1,3 +1,4 @@
+use crate::pool::{INJECTED_ID, INJECTED_PREFIX, UNASSIGNED, injected_index_key};
 use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
@@ -5,7 +6,10 @@ use time::{Duration as Span, OffsetDateTime};
 pub(crate) mod daily;
 const DAY: i64 = 86400;
 pub fn today() -> i64 {
-    (now() + 28800) / DAY * DAY - 28800
+    day_start(now())
+}
+pub(crate) fn day_start(at: i64) -> i64 {
+    (at + 28800) / DAY * DAY - 28800
 }
 fn local(epoch: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(epoch).unwrap() + Span::hours(8)
@@ -242,6 +246,33 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     // Only dimensions in the daily key can be filtered after aggregation.
     // New filters default to examining individual logs.
     let mut by_day = true;
+    if admin {
+        match (
+            cx.query("account_id"),
+            cx.q.get("injected_account_id").map(String::as_str),
+            cx.query("account_source"),
+        ) {
+            (_, None, "") => (),
+            ("", None, "unknown") => {
+                by_day = false;
+                w.push_str(" AND ");
+                w.push_str(&UNASSIGNED);
+            }
+            ("", Some(id), "") if pool::has_injected_id(id) => {
+                by_day = false;
+                let key = injected_index_key(c);
+                w.push_str(&format!(
+                    " AND l.upstream_account_id IS NULL AND ({INJECTED_ID}) IS NOT NULL AND ({key})=?"
+                ));
+                if c.is_postgres() && id.len() >= INJECTED_PREFIX {
+                    p.push(json!(id.chars().take(INJECTED_PREFIX).collect::<String>()));
+                    w.push_str(&format!(" AND ({INJECTED_ID})=?"));
+                }
+                p.push(json!(id));
+            }
+            _ => return Err(Error::bad("上游账号筛选条件无效或冲突")),
+        }
+    }
     for (k, expr) in [
         ("channel", "l.channel"),
         ("mode", "l.billing_mode"),
@@ -303,20 +334,24 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         w.push_str(&format!(" AND (instr(lower(l.model),lower(?))>0 OR instr({request_key},?)>0 OR l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?))>0 OR instr(lower(display_name),lower(?))>0) OR l.api_key_id IN (SELECT id FROM api_keys WHERE instr(lower(name),lower(?))>0))"));
         p.extend(vec![json!(keyword); 5]);
     }
+    // A stored inventory ID, including zero, takes precedence over any
+    // snapshot marker. Keep the original admin snapshot intact for inspection.
+    let injected = format!("CASE WHEN l.upstream_account_id IS NULL THEN {INJECTED_ID} END");
     if upstream_cache {
         // Use the same filters as the log list, before pagination. Daily totals
         // cannot tell us which inputs had a measured read (including a real 0).
         let sql = format!("WITH calls AS (
-            SELECT l.channel,l.upstream_account_id,
+            SELECT l.channel,l.upstream_account_id,{injected} injected_account_id,
                 CASE WHEN l.token_source='upstream' THEN json_extract({SNAP},'$.cache_read_tokens') END rd,
                 json_extract({SNAP},'$.total_ctx') inputs
             FROM usage_logs l WHERE {w} AND {reason}='done' AND coalesce(l.channel,'')<>''
         ), measured AS (
             SELECT *,inputs>0 AND rd BETWEEN 0 AND inputs AS known FROM calls
         )
-        SELECT channel,upstream_account_id,count(*) requests,count(*) FILTER(WHERE known) reported,
+        SELECT channel,upstream_account_id,injected_account_id,count(*) requests,count(*) FILTER(WHERE known) reported,
             sum(rd) FILTER(WHERE known) cache_read_tokens,sum(inputs) FILTER(WHERE known) total_input_tokens
-        FROM measured GROUP BY channel,upstream_account_id ORDER BY channel,requests DESC,upstream_account_id");
+        FROM measured GROUP BY channel,upstream_account_id,injected_account_id
+        ORDER BY channel,requests DESC,upstream_account_id,injected_account_id");
         let mut items = rows(c, &sql, params_from_iter(p.iter().map(bind)))?;
         for row in &mut items {
             portal::preserve_large_ids(row, &["upstream_account_id"]);
@@ -348,7 +383,11 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     };
     p.push(json!(limit));
     p.push(json!(offset));
-    let columns = if admin { ",u.email,u.display_name" } else { "" };
+    let columns = if admin {
+        format!(",u.email,u.display_name,{injected} injected_account_id")
+    } else {
+        String::new()
+    };
     // Drive lookups from this page. A reordered join scans the entire log a
     // second time just to satisfy ORDER BY, even with LIMIT 1.
     let sql=format!("WITH page AS MATERIALIZED (
@@ -382,6 +421,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
                 map.remove("ledger_key");
                 map.remove("attempts");
                 map.remove("upstream_request_id");
+                map.remove("injected_account_id");
             }
         }
         if !exporting {
@@ -836,6 +876,9 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
         "http_status",
         "failure_reason",
     ]);
+    if admin {
+        fields.push("injected_account_id");
+    }
     let mut data = fields.join(",");
     data.push_str("\r\n");
     let logs = usage(c, cx, uid)?;
@@ -865,6 +908,16 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
                 }
                 "first_token_ms" => csv_field(&snap["frt_ms"]),
                 "price_source" => csv_field(&snap["source"]),
+                "injected_account_id" => {
+                    // A signed ID is numeric. Keep the CSV formula guard for all other text.
+                    let value = &log["injected_account_id"];
+                    let raw = text(value);
+                    if raw.parse::<i64>().is_ok_and(|id| id.to_string() == raw) {
+                        raw.to_owned()
+                    } else {
+                        csv_field(value)
+                    }
+                }
                 key => csv_field(log.get(key).unwrap_or(&snap[key])),
             };
             data.push_str(&v);

@@ -115,12 +115,18 @@
     });
   }
 
+  // 记录传输中断的来源，保留调用方收到的原始错误及 HTTP 状态。
+  const transportErrors = new WeakSet();
   /* 只清理发出请求的会话，避免另一标签页重新登录后被旧响应登出。 */
-  function api(method, path, body, { timeout = 0, timeoutMessage, challengeToken, signal } = {}) {
+  function api(method, path, body, { timeout = 0, timeoutMessage, challengeToken, signal, reportBodyInterruptions = false } = {}) {
     const opts = { method: method, headers: authHeaders(), credentials: "same-origin", signal };
     const controller = timeout ? new AbortController() : null;
     let expired = false;
-    const timeoutError = () => new Error(timeoutMessage || "测试请求等待超时，请稍后重试；可在测试记录中查看结果");
+    const timeoutError = () => {
+      const error = new Error(timeoutMessage || "测试请求等待超时，请稍后重试；可在测试记录中查看结果");
+      transportErrors.add(error);
+      return error;
+    };
     if (challengeToken) opts.headers["X-Bitapi-Turnstile"] = challengeToken;
     if (body instanceof Blob) {
       opts.headers["Content-Type"] = "application/octet-stream";
@@ -137,7 +143,18 @@
     }
     const timer = controller ? setTimeout(() => { expired = true; controller.abort(); }, timeout) : null;
     return fetch(BASE + "/api" + path, opts).then((r) =>
-      r.json().catch(() => { if (expired) throw timeoutError(); return {}; }).then((j) => {
+      r.json().catch(error => {
+        // 已收到明确的 HTTP 失败状态，错误正文未读完也要继续处理该状态。
+        if (reportBodyInterruptions && !r.ok) return {};
+        if (expired) throw timeoutError();
+        // 只为需要核对传输结果的调用方报告正文断流，保留空响应和 JSON 解析失败的原行为。
+        if (reportBodyInterruptions && !opts.signal?.aborted &&
+            (error?.name === "TypeError" || error?.name === "NetworkError")) {
+          transportErrors.add(error);
+          throw error;
+        }
+        return {};
+      }).then((j) => {
         if (!r.ok) {
           const d = j && j.detail;
           if (!challengeToken && r.status === 403 && d?.code === "turnstile_required") {
@@ -150,7 +167,7 @@
             check();
             return solveChallenge(d, scope).then(value => {
               check();
-              return api(method, path, body, {timeout,timeoutMessage,signal,challengeToken:value});
+              return api(method, path, body, {timeout,timeoutMessage,signal,challengeToken:value,reportBodyInterruptions});
             });
           }
           const msg = d && typeof d === "object"
@@ -166,7 +183,12 @@
             path.startsWith("/admin/groups/accounts"))
           restorePoolIds(path.split("?")[0], j);
         return j;
-      })).catch((error) => { if (expired) throw timeoutError(); throw error; })
+      }), error => {
+        if (expired) throw timeoutError();
+        if (!opts.signal?.aborted && error && typeof error === "object" && error.name !== "AbortError" && !error.status)
+          transportErrors.add(error);
+        throw error;
+      })
       .finally(() => {
         if (timer !== null) clearTimeout(timer);
         if (controller) signal?.removeEventListener("abort", cancel);
@@ -2012,7 +2034,7 @@
     LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
     selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, useAdminDraftGuard, userLookup, adminPath,
     isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreMemberIds, keyRecords, loadKeys, poolStateLabel,
-    BASE: BASE, api: api, qs: qs, download: download,
+    BASE: BASE, api: api, qs: qs, download: download, isTransportError: error => transportErrors.has(error),
     token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders, captureSession,
     usePageSession, sessionSignal, resetSessionUI,
     themeOverrides: themeOverrides,

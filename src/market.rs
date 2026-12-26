@@ -109,18 +109,42 @@ fn state_key(id: &str) -> String {
 pub(crate) fn provider_state(c: &Connection, id: &str) -> Result<Value> {
     setting(c, &state_key(id), json!({}))
 }
+fn set_provider_state(
+    c: &Connection,
+    id: &str,
+    version: &Value,
+    enabled: Option<bool>,
+) -> Result<()> {
+    let state = provider_state(c, id)?;
+    // A package update preserves each provider's previous activation.
+    let enabled = enabled.unwrap_or_else(|| state["enabled"] == true);
+    if state["version"] == *version && state["enabled"] == enabled {
+        return Ok(());
+    }
+    // A disable and re-enable can finish before the same probe returns.
+    put_setting(
+        c,
+        &state_key(id),
+        &json!({"version":version,"enabled":enabled,"activation_revision":auth::random_hex::<16>()}),
+    )
+}
 fn native() -> Value {
     json!({"id":NATIVE,"name":"Anthropic Messages 反代","version":"1.0.0","base_url":"https://api.anthropic.com/v1","path":"/messages","summary":"接入 Messages 上游，支持流式响应、工具调用与缓存用量。"})
 }
-pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
+fn provider_definitions(c: &Connection, only: Option<&str>) -> Result<Vec<Value>> {
     let mut items = Vec::new();
-    if lifecycle::plugin_enabled(c, NATIVE)? {
+    if only.is_none_or(|id| id == NATIVE) && lifecycle::plugin_enabled(c, NATIVE)? {
         items.push(native());
+    }
+    if only == Some(NATIVE) {
+        return Ok(items);
     }
     let all = setting(c, PACKAGES, json!({}))?;
     for (package, record) in all.as_object().into_iter().flatten() {
         for (id, p) in record["providers"].as_object().into_iter().flatten() {
-            if id != &format!("mp-{}", hash(&format!("{package}/{}", text(&p["remote"])))) {
+            if only.is_some_and(|selected| id != selected)
+                || id != &format!("mp-{}", hash(&format!("{package}/{}", text(&p["remote"]))))
+            {
                 continue;
             }
             let mut v = p.clone();
@@ -141,14 +165,49 @@ pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
             items.push(v);
         }
     }
+    Ok(items)
+}
+fn provider_enabled(v: &Value, state: &Value) -> bool {
+    state["version"] == v["version"] && state["enabled"] == true
+}
+pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
+    let mut items = provider_definitions(c, None)?;
     for v in &mut items {
         let state = provider_state(c, text(&v["id"]))?;
         v["installed"] = json!(state["version"].is_string());
         v["installed_version"] = state["version"].clone();
-        v["enabled"] = json!(state["version"] == v["version"] && state["enabled"] == true);
+        v["enabled"] = json!(provider_enabled(v, &state));
         v["update_available"] = json!(v["installed"] == true && state["version"] != v["version"]);
     }
     Ok(items)
+}
+// Selection can reuse the exact states read while normalizing its channel.
+// A later transaction must always resolve the current provider revision.
+pub(crate) fn selected_provider_state(
+    c: &Connection,
+    id: &str,
+    selected: Option<&Value>,
+) -> Result<Value> {
+    match selected.and_then(|providers| providers.get(id)) {
+        Some(state) => Ok(state.clone()),
+        None => probe_provider_state(c, id),
+    }
+}
+
+pub(crate) fn probe_provider_state(c: &Connection, id: &str) -> Result<Value> {
+    let v = provider_definitions(c, Some(id))?
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
+    let state = provider_state(c, id)?;
+    // GitHub updates can replace an enabled bundle without changing its version.
+    Ok(json!({
+        "id":id, "enabled":!v.is_null() && provider_enabled(&v, &state),
+        "version":v["version"], "installed_version":state["version"],
+        "package":v["package"], "bundle":v["bundle"],
+        "integrity":v["integrity"], "revision":v["revision"],
+        "activation_revision":state["activation_revision"]
+    }))
 }
 fn provider(c: &Connection, id: &str) -> Result<Value> {
     providers(c)?
@@ -240,20 +299,17 @@ pub fn plugins(app: &App, c: &Connection, uid: i64) -> Result<Value> {
 fn change(c: &Connection, app: &App, id: &str, b: &Value) -> Result<Value> {
     write(c, |tx| {
         let v = provider(tx, id)?;
-        let key = state_key(id);
         let action = required(b, "action")?;
         if id != NATIVE && action == "enable" {
             root(app, &v)?;
         }
         match action {
             "install" | "upgrade" if id == NATIVE => {
-                put_setting(tx, &key, &json!({"version":v["version"],"enabled":false}))?
+                set_provider_state(tx, id, &v["version"], Some(false))?
             }
-            "enable" | "disable" if v["installed"] == true => put_setting(
-                tx,
-                &key,
-                &json!({"version":v["version"],"enabled":action=="enable"}),
-            )?,
+            "enable" | "disable" if v["installed"] == true => {
+                set_provider_state(tx, id, &v["version"], Some(action == "enable"))?
+            }
             "uninstall" | "delete"
                 if action == "delete" || (v["installed"] == true && v["enabled"] != true) =>
             {
@@ -267,7 +323,7 @@ fn change(c: &Connection, app: &App, id: &str, b: &Value) -> Result<Value> {
                     lifecycle::confirm(b, id)?;
                     lifecycle::delete(tx, id)?;
                 }
-                tx.execute("DELETE FROM settings WHERE key=?", [key])?;
+                tx.execute("DELETE FROM settings WHERE key=?", [state_key(id)])?;
                 if let Some(package) = v["package"].as_str() {
                     let mut all = setting(tx, PACKAGES, json!({}))?;
                     let p = all[package]["providers"]
@@ -380,5 +436,70 @@ impl App {
                 eprintln!("Plugin update checks failed: {e}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_probe_tracks_only_its_release_and_activation() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)")?;
+        let pkg = "github:example/providers";
+        let id = format!("mp-{}", hash(&format!("{pkg}/chat")));
+        let other = format!("mp-{}", hash(&format!("{pkg}/other")));
+        let mut packages = json!({});
+        packages[pkg] = json!({
+            "version":"1.0.0", "bundle":"old", "revision":"a", "integrity":"digest-a",
+            "providers":{}
+        });
+        packages[pkg]["providers"][&id] = json!({"remote":"chat","name":"Example"});
+        packages[pkg]["providers"][&other] = json!({"remote":"other"});
+        put_setting(&c, PACKAGES, &packages)?;
+        let legacy = json!({"version":"1.0.0","enabled":true,"token":"mock-private"});
+        put_setting(&c, &state_key(&id), &legacy)?;
+        let snapshot = || probe_provider_state(&c, &id);
+        let before = snapshot()?;
+        assert_eq!(before["enabled"], true);
+        assert!(!before.to_string().contains("mock-private"));
+
+        set_provider_state(&c, &other, &legacy["version"], Some(true))?;
+        set_provider_state(&c, &id, &legacy["version"], None)?;
+        packages[pkg]["summary"] = json!("Edited description");
+        put_setting(&c, PACKAGES, &packages)?;
+        assert_eq!(snapshot()?, before);
+
+        for (key, value) in [
+            ("revision", "b"),
+            ("integrity", "digest-b"),
+            ("bundle", "new"),
+        ] {
+            let previous = snapshot()?;
+            packages[pkg][key] = json!(value);
+            put_setting(&c, PACKAGES, &packages)?;
+            let updated = snapshot()?;
+            assert_eq!(updated["enabled"], true);
+            assert_eq!(updated["version"], before["version"]);
+            assert_ne!(updated, previous, "{key}");
+        }
+        let active = snapshot()?;
+        set_provider_state(&c, &id, &legacy["version"], Some(false))?;
+        assert_eq!(snapshot()?["enabled"], false);
+        set_provider_state(&c, &id, &legacy["version"], Some(true))?;
+        let resumed = snapshot()?;
+        assert_eq!(resumed["enabled"], true);
+        assert_ne!(
+            resumed["activation_revision"],
+            active["activation_revision"]
+        );
+
+        packages[pkg]["version"] = json!("1.1.0");
+        put_setting(&c, PACKAGES, &packages)?;
+        assert_eq!(snapshot()?["enabled"], false);
+        put_setting(&c, PACKAGES, &json!({}))?;
+        assert_eq!(snapshot()?["enabled"], false);
+        Ok(())
     }
 }

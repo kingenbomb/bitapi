@@ -833,6 +833,12 @@ pub(crate) fn visible(meta: &Value) -> Vec<String> {
 // Credentials and updated_at change on a normal token refresh. The authorization
 // revision, owner, transport, policy and requested model remain stable.
 pub(crate) fn probe_snapshot(c: &Connection, id: i64, model: Option<&str>) -> Result<Value> {
+    Ok(probe_state(c, id, model)?.0)
+}
+
+// Return the current model list separately for the extension's account
+// lookup. Only visibility of the probed model belongs in the comparison.
+pub(crate) fn probe_state(c: &Connection, id: i64, model: Option<&str>) -> Result<(Value, Value)> {
     let mut state = one(
         c,
         "SELECT a.identity,a.status,a.group_ids,a.meta,
@@ -872,7 +878,7 @@ pub(crate) fn probe_snapshot(c: &Connection, id: i64, model: Option<&str>) -> Re
     ] {
         state[key] = meta[key].clone();
     }
-    Ok(state)
+    Ok((state, models))
 }
 
 pub(super) fn rebuild(c: &Connection) -> Result<()> {

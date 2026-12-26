@@ -15,12 +15,45 @@ use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use rusqlite::params;
-use std::{cmp::Reverse, time::Instant};
+use std::{cmp::Reverse, sync::Once, time::Instant};
 use tokio::sync::mpsc;
+
+// Count reservations for admission, but not in the pool's recent timestamps.
+// Each guard owns one interchangeable marker in its account's bucket.
+const PENDING_PROBE: i64 = i64::MIN;
+
+struct ProbeRpm {
+    limits: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    key: String,
+    settled: Once,
+}
+
+impl ProbeRpm {
+    // A cloned route may retry or race cancellation. Only the first outcome
+    // changes the bucket, under the same lock as live request admission.
+    fn settle(&self, dispatched_at: impl FnOnce() -> Option<i64>) {
+        self.settled.call_once(|| {
+            if let Ok(mut limits) = self.limits.lock()
+                && let Some(hits) = limits.get_mut(&self.key)
+                && let Some(index) = hits.iter().rposition(|&hit| hit == PENDING_PROBE)
+            {
+                if let Some(at) = dispatched_at() {
+                    hits[index] = at;
+                } else {
+                    hits.remove(index);
+                    if hits.is_empty() {
+                        limits.remove(&self.key);
+                    }
+                }
+            }
+        });
+    }
+}
 
 struct Permit {
     app: App,
     key: String,
+    pending_probe: Option<Arc<ProbeRpm>>,
 }
 impl Permit {
     fn acquire(app: &App, key: String, cap: i64) -> Result<Self> {
@@ -33,11 +66,15 @@ impl Permit {
         Ok(Self {
             app: app.clone(),
             key,
+            pending_probe: None,
         })
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
+        if let Some(probe) = &self.pending_probe {
+            probe.settle(|| None);
+        }
         if let Ok(mut active) = self.app.active.lock()
             && let Some(n) = active.get_mut(&self.key)
         {
@@ -57,20 +94,24 @@ pub(crate) fn prune_throttles(limits: &mut HashMap<String, Vec<i64>>, at: i64) {
             _ => 3600, // longest non-gateway window; each caller trims its own hits
         };
         hits.iter().any(|t| *t > at - window)
+            || (key.starts_with("pool:") && hits.contains(&PENDING_PROBE))
     });
 }
 pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
+    record_hit(app, key, limit, now(), false)
+}
+fn record_hit(app: &App, key: String, limit: i64, at: i64, pending: bool) -> Result<()> {
     if limit <= 0 {
         return Ok(());
     }
-    let at = now();
+    let pool = key.starts_with("pool:");
     let mut map = app.throttle.lock().map_err(|_| Error::internal())?;
     let history = map.entry(key).or_default();
-    history.retain(|x| *x > at - 60);
+    history.retain(|x| *x > at - 60 || (pool && *x == PENDING_PROBE));
     if history.len() as i64 >= limit {
         return Err(Error::limited());
     }
-    history.push(at);
+    history.push(if pending { PENDING_PROBE } else { at });
     Ok(())
 }
 #[derive(Clone)]
@@ -78,6 +119,7 @@ pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
 pub struct Route {
     provider: String,
     policy: Value,
+    probe_rpm: Option<Arc<ProbeRpm>>,
     mounted_renewal: Option<Arc<std::sync::OnceLock<diagnostics::MountedRenewal>>>,
     pub base: String,
     sealed: bool,
@@ -95,12 +137,71 @@ pub struct Route {
     responses_upstream: bool,
     pub timeout: u64,
     pub aid: i64,
+    injected: bool,
     account_priority: i64,
     codex_session: String,
     concurrency: i64,
     rpm: i64,
     multiplier: f64,
 }
+
+// Inventory IDs are global. A mounted credential's ID belongs to one
+// channel, which may itself contain a colon.
+#[derive(Clone, Copy)]
+pub(crate) enum AccountBucket<'a> {
+    Inventory(i64),
+    Injected(&'a str, i64),
+}
+impl<'a> AccountBucket<'a> {
+    fn key(self, prefix: &str) -> String {
+        match self {
+            Self::Inventory(id) => format!("{prefix}:{id}"),
+            Self::Injected(name, id) => format!("{prefix}:injected:{name}:{id}"),
+        }
+    }
+    pub(crate) fn active_key(self) -> String {
+        self.key("account")
+    }
+    pub(crate) fn rpm_key(self) -> String {
+        self.key("pool")
+    }
+    pub(crate) fn from_active(key: &'a str) -> Option<Self> {
+        let value = key.strip_prefix("account:")?;
+        if let Some(s) = value.strip_prefix("injected:") {
+            let (name, id) = s.rsplit_once(':')?;
+            Some(Self::Injected(name, id.parse().ok()?))
+        } else {
+            Some(Self::Inventory(value.parse().ok()?))
+        }
+    }
+}
+
+impl Route {
+    fn account_bucket(&self) -> AccountBucket<'_> {
+        if self.injected {
+            AccountBucket::Injected(&self.name, self.aid)
+        } else {
+            AccountBucket::Inventory(self.aid)
+        }
+    }
+
+    pub fn mark_probe_dispatched(&self) {
+        if let Some(probe) = &self.probe_rpm {
+            probe.settle(|| Some(now()));
+        }
+    }
+
+    pub async fn send_request(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let (client, request) = builder.build_split();
+        let request = request?;
+        self.mark_probe_dispatched();
+        client.execute(request).await
+    }
+}
+
 // Zero-weight channels are fallback candidates within their priority tier.
 fn route_rank(priority: i64, weight: i64, draw: f64) -> (Reverse<i64>, bool, u64) {
     let rank = -(-draw).ln_1p() / weight.max(1) as f64;
@@ -110,7 +211,11 @@ fn route_rank(priority: i64, weight: i64, draw: f64) -> (Reverse<i64>, bool, u64
 enum RouteFor<'a> {
     User(&'a Value),
     AdminTest(Option<i64>),
-    AdminFallback(&'a diagnostics::ProbeOrder<'a>),
+    MountedProbe(Option<&'a [Value]>, Option<Instant>),
+    MountedMonitor(Option<&'a [Value]>, i64),
+    // Revalidate a dispatched credential without charging subsequent usage
+    // against the original admission decision.
+    Recheck(&'a [Value], bool),
     Monitor,
 }
 
@@ -172,6 +277,7 @@ fn postgres_route_limits(
     ch: &Value,
     group: Option<&Value>,
     model: &str,
+    at: i64,
 ) -> String {
     let mut param = |value| {
         args.push(value);
@@ -191,71 +297,451 @@ fn postgres_route_limits(
         channels::key_target(ch, &Value::Null, model).is_some()
     ));
     let key = param(json!(model));
-    let route = format!("(json_extract(meta,'$.model_routes')::jsonb ->> {key}::text)");
-    let selected = if int(&ch["shared_key"]) != 0 {
-        format!("{route} IS NOT NULL")
+    let comparison = if int(&ch["shared_key"]) != 0 {
+        "IS NOT NULL".to_owned()
     } else {
-        let target = param(json!(ch["model_map"][model].as_str().unwrap_or(model)));
-        format!("{route}={target}")
+        let target = param(json!(channels::channel_target(ch, model)));
+        format!("= {target}")
     };
-    let limits = pool::quota_conditions(args);
+    // Object selections are already parsed. Only legacy JSON encoded as
+    // a string needs validation before the cast.
+    let limits = pool::quota_conditions_at(args, at);
     format!(
         " AND CASE WHEN {}
         THEN CASE WHEN {groups} AND CASE
-            WHEN json_extract(meta,'$.model_routes') IS NULL THEN {inherited}
-            WHEN json_valid(json_extract(meta,'$.model_routes')) THEN {selected}
+            WHEN selection.model_routes IS NULL THEN {inherited}
+            WHEN jsonb_typeof(base.raw_routes)='object'
+                THEN (base.raw_routes ->> {key}::text) {comparison}
+            WHEN jsonb_typeof(base.raw_routes)='string' AND json_valid(selection.model_routes)
+                THEN (selection.model_routes::jsonb ->> {key}::text) {comparison}
             ELSE FALSE END THEN TRUE {limits} ELSE FALSE END
         ELSE TRUE END",
         *pool::HAS_LIMITS
     )
 }
 
-// Native eligibility depends on the account manifest, aliases and delegation.
-// Once the first limited route is reached, keep its successors in order until
-// the cursor closes. A probe can stop after the small prefix as before.
-fn visit_deferred_native(
+// Keep flags before the ordered probe window. OFFSET 0 keeps the planner
+// from expanding the wide document at each reference. Only the three flags
+// go through the text json_extract conversion, leaving base.meta intact.
+fn postgres_route_source(source: &str) -> String {
+    let verification = sharing::probe_meta_sql(true);
+    format!(
+        "(SELECT * FROM {source}) base
+         CROSS JOIN LATERAL (
+             SELECT doc->'model_routes' raw_routes,{verification} verification
+             FROM (SELECT doc,base.proxy_id,
+                          jsonb_build_object('admin_paused',doc->'admin_paused',
+                              'shared_by',doc->'shared_by','shared_key',doc->'shared_key')::text meta
+                   FROM (SELECT CASE WHEN json_valid(base.meta) THEN base.meta::jsonb END doc
+                         OFFSET 0) parsed
+                   OFFSET 0) flags
+             WHERE {ACCOUNT_FLAGS} OFFSET 0
+         ) selected"
+    )
+}
+
+// Keep successors of the first limited account in order. SQLite can flush
+// inside a streaming read. PostgreSQL native routes wait for a closed cursor.
+fn visit_deferred_accounts(
     c: &Connection,
-    pending: &mut Vec<(Route, bool)>,
-    visit: &mut impl FnMut(Route) -> bool,
+    pending: &mut Vec<(AccountRoute<'_>, bool)>,
+    at: i64,
+    deadline: Option<Instant>,
+    visit: &mut impl FnMut(Route) -> Result<bool>,
 ) -> Result<bool> {
-    if pending.is_empty() {
-        return Ok(true);
+    // A PostgreSQL native cursor can defer the entire remaining inventory.
+    // Bound the work between deadline checks without changing live batches.
+    let mut pending = pending.drain(..);
+    while !pending.as_slice().is_empty() {
+        let size = if deadline.is_some() {
+            pending.len().min(256)
+        } else {
+            pending.len()
+        };
+        let ids = pending.as_slice()[..size]
+            .iter()
+            .filter_map(|(route, limited)| limited.then_some(route.credential.aid))
+            .collect::<Vec<_>>();
+        let blocked = if ids.is_empty() {
+            Default::default()
+        } else {
+            diagnostics::check_query_budget(c, deadline)?;
+            pool::over_limit_ids(c, &ids, at)?
+        };
+        for (route, _) in pending.by_ref().take(size) {
+            diagnostics::check_deadline(deadline)?;
+            if !blocked.contains(&route.credential.aid) && !visit(route.finish())? {
+                return Ok(false);
+            }
+        }
     }
-    let ids = pending
-        .iter()
-        .filter_map(|(route, limited)| limited.then_some(route.aid))
-        .collect::<Vec<_>>();
-    let blocked = pool::over_limit_ids(c, &ids)?;
-    Ok(pending
-        .drain(..)
-        .all(|(route, _)| blocked.contains(&route.aid) || visit(route)))
+    Ok(true)
+}
+
+const ACCOUNT_ORDER: &str = "priority,last_used_at,last_check,id";
+const READY_ACCOUNT: &str = "(coalesce(proxy_id,0)=0 OR EXISTS(SELECT 1 FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1 AND p.url!=''))
+    AND temp_until<=?2 AND upstream_until<=?2 AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?2)";
+const ACCOUNT_FLAGS: &str = concat!(
+    "coalesce(json_extract(meta,'$.admin_paused'),0)=0 AND (NOT (",
+    sharing::donated_sql!("meta"),
+    ") OR ?4) AND coalesce(json_extract(meta,'$.shared_key'),0)=?5 AND (?5=0 OR coalesce(proxy_id,0)=0)"
+);
+
+// Both credential queries use the same proxy, account and secret projection.
+// Ranked probes have already checked the account and its mapping, so they
+// need neither routing metadata nor the original model selection.
+fn credential_columns(private: &str) -> String {
+    let api_key = pool::STATIC_KEY_SQL;
+    format!("id,identity,priority,concurrency,rate_multiplier,base_rpm,
+        coalesce({api_key},case when {private} then token end) api_key,
+        CASE WHEN json_type(secret,'$.magpie')='text' THEN json_extract(secret,'$.magpie') END magpie,
+        proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1) proxy")
+}
+
+// Decide from the actual transport. Native HTTP and WebSocket requests load
+// credentials by inventory ID. Managed plugin refreshes write back by ID.
+// An explicit site adapter owns its own credential handling.
+fn account_provider<'a>(
+    channel_type: &'a str,
+    transport: Option<&'a str>,
+    injected: bool,
+    sealed: bool,
+) -> Option<&'a str> {
+    let provider = transport.unwrap_or(channel_type);
+    if injected && (provider == "gpt" || (sealed && provider.starts_with("mp-"))) {
+        return None;
+    }
+    Some(provider)
+}
+
+// Only routes that have passed group, model, contribution and credential
+// checks enter a quota query. Keep adapter order across duplicate IDs, and
+// don't delay an unlimited first candidate behind later limited accounts.
+struct InjectedBatch<'a> {
+    db: &'a Connection,
+    channel: &'a str,
+    accounts: &'a [Value],
+    at: i64,
+    deadline: Option<Instant>,
+    pending: Vec<(usize, usize, AccountRoute<'a>)>,
+    size: usize,
+}
+impl<'a> InjectedBatch<'a> {
+    fn new(
+        db: &'a Connection,
+        channel: &'a str,
+        accounts: &'a [Value],
+        at: i64,
+        deadline: Option<Instant>,
+        single_probe: bool,
+    ) -> Self {
+        Self {
+            db,
+            channel,
+            accounts,
+            at,
+            deadline,
+            pending: Vec::new(),
+            size: if single_probe {
+                1
+            } else {
+                diagnostics::INITIAL_QUOTA_BATCH
+            },
+        }
+    }
+
+    fn push(
+        &mut self,
+        index: usize,
+        rank: usize,
+        route: AccountRoute<'a>,
+        mut visit: impl FnMut(usize, Route) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.pending.is_empty() && !pool::has_limits(&self.accounts[index]) {
+            return visit(rank, route.finish());
+        }
+        self.pending.push((index, rank, route));
+        if self.pending.len() < self.size {
+            return Ok(true);
+        }
+        self.flush(visit)
+    }
+
+    fn flush(&mut self, mut visit: impl FnMut(usize, Route) -> Result<bool>) -> Result<bool> {
+        if self.pending.is_empty() {
+            return Ok(true);
+        }
+        diagnostics::check_query_budget(self.db, self.deadline)?;
+        let blocked = pool::injected_over_limits(
+            self.db,
+            self.channel,
+            self.pending
+                .iter()
+                .map(|(index, _, _)| &self.accounts[*index]),
+            self.at,
+        )?;
+        if self.size == 1 {
+            self.size = diagnostics::INITIAL_QUOTA_BATCH;
+        } else if self.db.is_postgres() && self.pending.len() == self.size {
+            self.size = (self.size * 4).min(256);
+        }
+        for (position, (_, rank, route)) in self.pending.drain(..).enumerate() {
+            diagnostics::check_deadline(self.deadline)?;
+            if !blocked.contains(&position) && !visit(rank, route.finish())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+struct AccountCredential<'a> {
+    aid: i64,
+    provider: &'a str,
+    sealed: bool,
+    ext: Option<&'static dyn edition::Channels>,
+    transport: Option<&'static str>,
+}
+
+// A quota batch can outlive the current SQL row. Keep its account fields
+// but borrow the channel until we know the route will actually be visited.
+struct AccountRoute<'a> {
+    ch: &'a Value,
+    kind: &'a str,
+    credential: AccountCredential<'a>,
+    mapped: String,
+    policy: Value,
+    injected: bool,
+    identity: String,
+    proxy: String,
+    secret: String,
+    priority: i64,
+    concurrency: i64,
+    rpm: i64,
+    multiplier: f64,
+}
+
+// Resolve adapter policy once for this normalized channel, across quota batches.
+struct ChannelCredentials<'a> {
+    channel: &'a Value,
+    kind: &'a str,
+    channel_type: &'a str,
+    ext: Option<&'static dyn edition::Channels>,
+    transport: Option<&'static str>,
+    needs_key: bool,
+    plugin: bool,
+}
+
+impl<'a> ChannelCredentials<'a> {
+    fn new(channel: &'a Value, kind: &'a str) -> Self {
+        let transport = edition::current()
+            .channels
+            .filter(|_| channel["private"] == true)
+            .and_then(|e| e.transport(channel));
+        Self::with_transport(channel, kind, transport)
+    }
+
+    fn with_transport(channel: &'a Value, kind: &'a str, transport: Option<&'static str>) -> Self {
+        let ext = edition::current()
+            .channels
+            .filter(|_| channel["private"] == true);
+        let channel_type = text(&channel["type"]);
+        Self {
+            channel,
+            kind,
+            channel_type,
+            ext,
+            transport,
+            needs_key: channel_type != "gpt" && ext.is_none_or(|e| e.needs_key(channel)),
+            plugin: channels::magpie_channel(channel),
+        }
+    }
+
+    fn credential(&self, account: &Value, injected: bool) -> Option<AccountCredential<'a>> {
+        let aid = account["id"].as_i64()?;
+        let sealed = account["magpie"].is_string();
+        let provider = account_provider(self.channel_type, self.transport, injected, sealed)?;
+        if (self.plugin && (self.kind != "chat" || int(&account["proxy_id"]) != 0))
+            || (sealed && (!self.plugin || text(&account["magpie"]).is_empty()))
+            || (!sealed && self.needs_key && text(&account["api_key"]).is_empty())
+        {
+            return None;
+        }
+        Some(AccountCredential {
+            aid,
+            provider,
+            sealed,
+            ext: self.ext,
+            transport: self.transport,
+        })
+    }
+
+    fn route(
+        &self,
+        account: &Value,
+        mapped: String,
+        policy: Value,
+        injected: bool,
+    ) -> Option<AccountRoute<'a>> {
+        let credential = self.credential(account, injected)?;
+        let key = if credential.sealed {
+            "magpie"
+        } else {
+            "api_key"
+        };
+        Some(AccountRoute {
+            ch: self.channel,
+            kind: self.kind,
+            credential,
+            mapped,
+            policy,
+            injected,
+            identity: text(&account["identity"]).into(),
+            proxy: text(&account["proxy"]).into(),
+            secret: text(&account[key]).into(),
+            priority: int(&account["priority"]),
+            concurrency: int(&account["concurrency"]),
+            rpm: int(&account["base_rpm"]),
+            multiplier: account["rate_multiplier"].as_f64().unwrap_or(1.),
+        })
+    }
+}
+
+// Catalog membership uses the same adapter credential rules as dispatch,
+// without allocating routes or consulting transient quota state.
+pub(crate) fn injected_credential_filter(ch: &Value) -> impl Fn(&Value) -> bool + '_ {
+    let credentials = ChannelCredentials::new(ch, text(&ch["kind"]));
+    move |account| credentials.credential(account, true).is_some()
+}
+
+fn route_url(ch: &Value, kind: &str, ext: Option<&dyn edition::Channels>) -> String {
+    if let Some(url) = ext.and_then(|e| e.url(kind)) {
+        return url.to_owned();
+    }
+    format!(
+        "{}/{}",
+        text(&ch["base_url"]).trim_end_matches('/'),
+        match kind {
+            "embeddings" => "embeddings",
+            "image" if ch["type"] == "openai" => "images/generations",
+            "compact" => "responses/compact",
+            "transcription" => "audio/transcriptions",
+            _ => text(&ch["chat_path"]).trim_start_matches('/'),
+        }
+    )
+}
+
+fn uses_responses(ch: &Value, kind: &str, transport: Option<&str>) -> bool {
+    kind == "chat"
+        && ch["type"] == "openai"
+        && transport.is_none()
+        && text(&ch["chat_path"])
+            .trim()
+            .trim_end_matches('/')
+            .ends_with("/responses")
+}
+
+fn native_policy(meta: &Value) -> Value {
+    let mut policy = meta["gpt_settings"].clone();
+    if meta["quota_dimension"] == "spark" {
+        policy["image_tool"] = json!("disabled");
+    }
+    policy
+}
+
+fn native_target<'a>(policy: &'a Value, kind: &str, model: &'a str) -> &'a str {
+    let compact = if kind == "compact" {
+        policy["compact_model_mapping"][model].as_str()
+    } else {
+        None
+    };
+    compact
+        .or_else(|| policy["model_mapping"][model].as_str())
+        .unwrap_or(model)
+}
+
+impl AccountRoute<'_> {
+    fn finish(self) -> Route {
+        let (ch, kind) = (self.ch, self.kind);
+        let AccountCredential {
+            aid,
+            provider,
+            sealed,
+            ext,
+            transport,
+        } = self.credential;
+        let timeout = match int(&ch["timeout"]) {
+            0 => 180,
+            t => t.clamp(1, 3600) as u64,
+        };
+        Route {
+            provider: provider.into(),
+            probe_rpm: None,
+            mounted_renewal: None,
+            base: text(&ch["base_url"]).into(),
+            sealed,
+            identity: self.identity,
+            shared: int(&ch["shared_key"]) != 0,
+            proxy: self.proxy,
+            name: text(&ch["name"]).into(),
+            url: route_url(ch, kind, ext),
+            mapped: self.mapped,
+            policy: self.policy,
+            secret: self.secret,
+            headers: ch["headers"].clone(),
+            param_override: ch["param_override"].clone(),
+            responses_upstream: uses_responses(ch, kind, transport),
+            timeout,
+            aid,
+            injected: self.injected,
+            account_priority: self.priority,
+            codex_session: String::new(),
+            concurrency: if self.concurrency > 0 {
+                self.concurrency
+            } else {
+                int(&ch["key_concurrency"])
+            },
+            rpm: self.rpm,
+            multiplier: self.multiplier,
+        }
+    }
 }
 
 // Live requests keep the whole failover order. A diagnostic probe needs only
 // one permit and can stop before loading any more account credentials.
-fn visit_routes(
+fn visit_routes<T: std::borrow::Borrow<Value>>(
     c: &Connection,
     audience: RouteFor<'_>,
     model: &str,
     kind: &str,
-    candidates: impl IntoIterator<Item = Value>,
+    candidates: impl IntoIterator<Item = T>,
     mut visit: impl FnMut(Route) -> bool,
 ) -> Result<()> {
     // Explicit admin tests may spend a contributed key's upstream quota.
     // Automatic model monitoring must never use these keys.
-    let testing = matches!(
-        audience,
-        RouteFor::AdminTest(_) | RouteFor::AdminFallback(_)
-    );
-    let (group, test_account, allow_shared, fallback) = match audience {
-        RouteFor::User(id) => (Some(id), None, kind == "chat", None),
-        RouteFor::AdminTest(id) => (None, id, kind == "chat", None),
-        RouteFor::AdminFallback(order) => (None, None, kind == "chat", Some(order)),
-        RouteFor::Monitor => (None, None, false, None),
+    let (group, test_account, allow_shared) = match audience {
+        RouteFor::User(id) => (Some(id), None, kind == "chat"),
+        RouteFor::AdminTest(id) => (None, id, kind == "chat"),
+        RouteFor::MountedProbe(..) | RouteFor::Recheck(_, false) => (None, None, kind == "chat"),
+        RouteFor::Monitor | RouteFor::MountedMonitor(..) | RouteFor::Recheck(_, true) => {
+            (None, None, false)
+        }
+    };
+    let deadline = match audience {
+        RouteFor::MountedProbe(_, deadline) => deadline,
+        _ => None,
+    };
+    diagnostics::check_deadline(deadline)?;
+    // Eligibility and quota checks can outlive a sweep's outer future.
+    // Check again immediately before the visitor reserves a permit.
+    let mut visit = |route| {
+        diagnostics::check_deadline(deadline)?;
+        Ok(visit(route))
     };
     let mut chs = candidates
         .into_iter()
-        .filter(|r| {
+        .filter(|item| {
+            let r = item.borrow();
             edition::current()
                 .channels
                 .is_none_or(|e| e.supports(r, kind, model))
@@ -276,106 +762,156 @@ fn visit_routes(
     // Circuit gating happens only after account eligibility is known, so an
     // account-less half-open channel can never consume a probe lease.
     // Exponential races give a weighted permutation within a priority tier.
-    chs.sort_by_cached_key(|r| route_rank(int(&r["priority"]), int(&r["weight"]), rand::random()));
-    for ch in chs {
+    chs.sort_by_cached_key(|item| {
+        let r = item.borrow();
+        route_rank(int(&r["priority"]), int(&r["weight"]), rand::random())
+    });
+    let at = match audience {
+        RouteFor::MountedMonitor(_, at) => at,
+        _ => now(),
+    };
+    for item in chs {
+        let ch = item.borrow();
         let private = ch["private"] == true;
-        let ext = edition::current().channels.filter(|_| private);
-        let transport = ext.and_then(|e| e.transport(&ch));
-        let injected = ext
-            .filter(|_| test_account.is_none())
-            .and_then(|e| e.accounts(&ch));
-        let assigned = if ch["type"] == "gpt" {
+        // A mounted diagnostic has already resolved its account source for
+        // all models. None means inventory and Some([]) means no candidates.
+        let fetched;
+        let injected = if let RouteFor::Recheck(accounts, _) = audience {
+            Some(accounts)
+        } else if let RouteFor::MountedProbe(accounts, _) | RouteFor::MountedMonitor(accounts, _) =
+            audience
+        {
+            accounts
+        } else {
+            fetched = edition::current()
+                .channels
+                .filter(|_| private && test_account.is_none())
+                .and_then(|e| e.accounts(ch));
+            fetched.as_deref()
+        };
+        let assigned = if injected.is_none() && ch["type"] == "gpt" {
+            diagnostics::check_query_budget(c, deadline)?;
             pool::native::assigned_parents(c, model)?
         } else {
             Default::default()
         };
         let postgres = injected.is_none() && c.is_postgres();
         let batch_native = postgres && ch["type"] == "gpt";
+        let batch_stock = injected.is_none() && !postgres;
+        // A sparse selection may have only one eligible account. Try its
+        // quota before walking the tail, then batch subsequent candidates.
+        let mut batch_size = if group.is_some() { 256 } else { 1 };
         let mut deferred = Vec::new();
         let mut stmt;
         let mut pending = None;
         let mut cursor = None;
+        let mut prefix = Vec::new();
         let mut buffered = if let Some(list) = injected {
-            list.into_iter()
+            list.iter()
         } else {
             let include_unassigned = group.is_none_or(|g| g["id"] == 0);
             let mut args = vec![
                 ch["name"].clone(),
-                json!(now()),
+                json!(at),
                 json!(test_account),
-                json!(allow_shared && sharing::supports_protocol(&ch)),
+                json!(allow_shared && sharing::supports_protocol(ch)),
                 json!(int(&ch["shared_key"])),
                 json!(private),
                 json!(edition::current().legacy_accounts),
-                json!(testing),
                 json!(include_unassigned),
             ];
-            let (accounts, order) = if let Some(plan) = fallback {
-                args.push(Value::String(
-                    serde_json::to_string(&plan.ranks).map_err(|_| Error::internal())?,
-                ));
+            // A combined OR prevents SQLite from proving the partial
+            // schedule index applies. Keep the same parameter positions.
+            let scope = if test_account.is_some() {
+                "id=?3"
+            } else {
+                "status='active' AND ?3 IS NULL"
+            };
+            let source = format!(
+                "accounts base WHERE channel=?1 AND {scope}
+                AND (?8 OR group_ids<>'[]') AND {READY_ACCOUNT}"
+            );
+            let (source, selection, join, limits) = if postgres && !batch_native {
+                // Match json_extract(text,text) for booleans and embedded JSON
+                // strings. Share the text projection with the quota guard.
                 (
-                    "accounts base JOIN (SELECT CAST(key AS BIGINT) picked_id, CAST(value AS INTEGER) model_rank FROM json_each(?10)) picked ON base.id=picked.picked_id",
-                    "model_rank,priority,last_used_at,last_check,id",
+                    postgres_route_source(&source),
+                    "selection.model_routes",
+                    "CROSS JOIN LATERAL (
+                        SELECT CASE base.raw_routes WHEN 'true'::jsonb THEN '1'
+                            WHEN 'false'::jsonb THEN '0' ELSE base.raw_routes #>> '{}' END model_routes
+                        OFFSET 0) selection",
+                    postgres_route_limits(&mut args, ch, group, model, at),
                 )
             } else {
-                ("accounts base", "priority,last_used_at,last_check,id")
+                (
+                    format!("{source} AND {ACCOUNT_FLAGS}"),
+                    "json_extract(meta,'$.model_routes') model_routes",
+                    "",
+                    String::new(),
+                )
             };
-            let limits = if !postgres || batch_native {
-                String::new()
-            } else if fallback.is_some() {
-                // Membership was resolved on this snapshot before ranking.
-                pool::quota_conditions(&mut args)
+            let fields = credential_columns("?6");
+            let verification = if batch_native {
+                "NULL".to_owned()
+            } else if postgres {
+                "base.verification".to_owned()
             } else {
-                postgres_route_limits(&mut args, &ch, group, model)
+                sharing::probe_meta_sql(false)
             };
-            let api_key = pool::STATIC_KEY_SQL;
-            let columns = format!("SELECT id,identity,priority,group_ids,json_extract(meta,'$.model_routes') model_routes,concurrency,rate_multiplier,base_rpm,{},quota_reset_log_id,
-            coalesce({api_key},case when ?6 then token end) api_key,
-            CASE WHEN json_type(secret,'$.magpie')='text' THEN json_extract(secret,'$.magpie') END magpie,
-            CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta WHEN ?8 AND ?5=1 THEN meta END routing_meta,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1) proxy", *pool::QUOTA_COLUMNS);
-            let source = format!("{accounts} WHERE channel=?1
-            AND ((?3 IS NULL AND status='active') OR id=?3)
-            AND (?9 OR group_ids<>'[]')
-            AND (coalesce(proxy_id,0)=0 OR EXISTS(SELECT 1 FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1 AND p.url!='')) AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
-            AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR ?4)
-            AND coalesce(json_extract(meta,'$.shared_key'),0)=?5 AND (?5=0 OR coalesce(proxy_id,0)=0)
-            AND temp_until<=?2 AND upstream_until<=?2 AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?2)");
-            let mut prefix = Vec::new();
+            let columns = format!("SELECT {fields},group_ids,{selection},{},quota_reset_log_id,
+                CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta ELSE {verification} END routing_meta", *pool::QUOTA_COLUMNS);
+            let query = |window: &str| {
+                format!(
+                    "{columns} FROM (SELECT * FROM {source} {window}) base {join}
+                    WHERE TRUE {limits} ORDER BY {ACCOUNT_ORDER}"
+                )
+            };
             let sql = if postgres && group.is_none() && test_account.is_none() {
-                // PostgreSQL can evaluate quota sums before sorting the full pool.
-                // Try the first candidates in order, then stream the remainder
-                // on the same snapshot only if no permit has been obtained.
+                // Try an ordered prefix before evaluating usage for the rest.
                 const FIRST: usize = 16;
-                let page = |window: &str| {
-                    format!(
-                        "{columns} FROM (SELECT * FROM {source} ORDER BY {order} {window}) base
-                     WHERE TRUE {limits} ORDER BY {order}"
-                    )
-                };
+                diagnostics::check_query_budget(c, deadline)?;
                 prefix = rows(
                     c,
-                    &page(&format!("LIMIT {FIRST}")),
+                    &query(&format!("ORDER BY {ACCOUNT_ORDER} LIMIT {FIRST}")),
                     crate::storage::params_from_iter(args.iter().map(bind)),
                 )?;
-                page(&format!("OFFSET {FIRST}"))
+                query(&format!("ORDER BY {ACCOUNT_ORDER} OFFSET {FIRST}"))
             } else {
-                format!("{columns} FROM {source} {limits} ORDER BY {order}")
+                query("")
             };
+            diagnostics::check_deadline(deadline)?;
             stmt = c.prepare_cached(&sql)?;
             pending = Some((&mut stmt, args));
-            prefix.into_iter()
+            prefix.iter()
         };
-        let mut attempted = None;
+
+        let credentials = ChannelCredentials::new(ch, kind);
         let mut selections = channels::selections::SelectionCache::default();
-        loop {
+        let mut injected_batch = injected
+            .filter(|_| !matches!(audience, RouteFor::Recheck(..)))
+            .map(|accounts| {
+                InjectedBatch::new(
+                    c,
+                    text(&ch["name"]),
+                    accounts,
+                    at,
+                    deadline,
+                    group.is_none(),
+                )
+            });
+        // Advance the position even when eligibility checks skip a credential.
+        for index in 0.. {
+            diagnostics::check_deadline(deadline)?;
+            let loaded;
             let account = if let Some(account) = buffered.next() {
                 account
             } else {
                 if let Some((stmt, args)) = pending.take() {
-                    if !visit_deferred_native(c, &mut deferred, &mut visit)? {
+                    if !visit_deferred_accounts(c, &mut deferred, at, deadline, &mut visit)? {
                         return Ok(());
                     }
+                    diagnostics::check_query_budget(c, deadline)?;
                     cursor =
                         Some(stmt.query(crate::storage::params_from_iter(args.iter().map(bind)))?);
                 }
@@ -383,40 +919,27 @@ fn visit_routes(
                 let Some(record) = data.next_row()? else {
                     break;
                 };
-                row(&record)?
+                loaded = row(&record)?;
+                &loaded
             };
-            let model = if let Some(plan) = fallback {
-                let id = plan.model(int(&account["id"]))?;
-                // Busy Keys on the earliest eligible model must still yield 429.
-                if attempted.is_some_and(|prior| prior != id) {
-                    return Ok(());
-                }
-                id
-            } else {
-                model
-            };
-            if testing
-                && int(&ch["shared_key"]) != 0
-                && !sharing::verified_for_test(
-                    &ch,
-                    &decode(&account["routing_meta"], Value::Null),
-                    model,
-                )
-            {
-                continue;
-            }
             let groups = decode(&account["group_ids"], Value::Null);
             if group.is_some_and(|g| !pool::permits(g, &groups)) {
                 continue;
             }
-            let sealed = account["magpie"].is_string();
-            let plugin = channels::magpie_channel(&ch);
             let native = ch["type"] == "gpt";
             let mut policy = Value::Null;
             let routes = selections.routes(&account["model_routes"]);
-            let Some(target) = channels::key_target(&ch, routes, model) else {
+            let Some(target) = channels::key_target(ch, routes, model) else {
                 continue;
             };
+            if (!native || injected.is_some())
+                && let Some(meta) = sharing::probe_meta(ch, account)
+                && (!allow_shared
+                    || !sharing::supports_protocol(ch)
+                    || !sharing::verified_model(&meta, model, target))
+            {
+                continue;
+            }
             let mut mapped = target.to_owned();
             if native {
                 if !account["routing_meta"].is_string()
@@ -429,103 +952,168 @@ fn visit_routes(
                 if !pool::native::visible(&meta).iter().any(|s| s == model) {
                     continue;
                 }
-                policy = meta["gpt_settings"].clone();
-                if meta["quota_dimension"] == "spark" {
-                    policy["image_tool"] = json!("disabled");
-                }
+                policy = native_policy(&meta);
                 if kind == "compact" && policy["compact_mode"] == "disabled" {
                     continue;
                 }
-                let override_name = if kind == "compact" {
-                    policy["compact_model_mapping"][model].as_str()
-                } else {
-                    None
-                };
-                mapped = override_name
-                    .or_else(|| policy["model_mapping"][model].as_str())
-                    .unwrap_or(model)
-                    .to_owned();
+                mapped = native_target(&policy, kind, model).to_owned();
             }
-            if (plugin && (kind != "chat" || int(&account["proxy_id"]) != 0))
-                || (sealed && (!plugin || text(&account["magpie"]).is_empty()))
-                || (!native
-                    && !sealed
-                    && ext.is_none_or(|e| e.needs_key(&ch))
-                    && text(&account["api_key"]).is_empty())
-            {
+            let Some(route) = credentials.route(account, mapped, policy, injected.is_some()) else {
+                continue;
+            };
+            if let Some(batch) = &mut injected_batch {
+                if !batch.push(index, 0, route, |_, route| visit(route))? {
+                    return Ok(());
+                }
                 continue;
             }
-            if !postgres && pool::over_limit(c, &account)? {
-                continue;
-            }
-            let timeout = match int(&ch["timeout"]) {
-                0 => 180,
-                t => t.clamp(1, 3600) as u64,
-            };
-            let limit = int(&account["concurrency"]);
-            let route = Route {
-                provider: transport.unwrap_or_else(|| text(&ch["type"])).into(),
-                mounted_renewal: None,
-                base: text(&ch["base_url"]).into(),
-                sealed,
-                identity: text(&account["identity"]).into(),
-                shared: int(&ch["shared_key"]) != 0,
-                proxy: text(&account["proxy"]).into(),
-                name: text(&ch["name"]).into(),
-                url: if let Some(url) = ext.and_then(|e| e.url(kind)) {
-                    url.to_owned()
-                } else {
-                    format!(
-                        "{}/{}",
-                        text(&ch["base_url"]).trim_end_matches('/'),
-                        match kind {
-                            "embeddings" => "embeddings",
-                            "image" if ch["type"] == "openai" => "images/generations",
-                            "compact" => "responses/compact",
-                            "transcription" => "audio/transcriptions",
-                            _ => text(&ch["chat_path"]).trim_start_matches('/'),
-                        }
-                    )
-                },
-                mapped,
-                policy,
-                secret: text(&account[if sealed { "magpie" } else { "api_key" }]).into(),
-                headers: ch["headers"].clone(),
-                param_override: ch["param_override"].clone(),
-                responses_upstream: kind == "chat"
-                    && ch["type"] == "openai"
-                    && transport.is_none()
-                    && text(&ch["chat_path"])
-                        .trim()
-                        .trim_end_matches('/')
-                        .ends_with("/responses"),
-                timeout,
-                aid: int(&account["id"]),
-                account_priority: int(&account["priority"]),
-                codex_session: String::new(),
-                concurrency: if limit > 0 {
-                    limit
-                } else {
-                    int(&ch["key_concurrency"])
-                },
-                rpm: int(&account["base_rpm"]),
-                multiplier: account["rate_multiplier"].as_f64().unwrap_or(1.),
-            };
-            attempted = Some(model);
-            let limited = batch_native && pool::has_limits(&account);
+            let limited = (batch_native || batch_stock) && pool::has_limits(account);
             if limited || !deferred.is_empty() {
                 deferred.push((route, limited));
-            } else if !visit(route) {
+                if batch_stock && deferred.len() == batch_size {
+                    if !visit_deferred_accounts(c, &mut deferred, at, deadline, &mut visit)? {
+                        return Ok(());
+                    }
+                    batch_size = batch_size.max(diagnostics::INITIAL_QUOTA_BATCH);
+                }
+            } else if !visit(route.finish())? {
                 return Ok(());
             }
         }
         drop(cursor);
-        if !visit_deferred_native(c, &mut deferred, &mut visit)? {
+        if let Some(batch) = &mut injected_batch
+            && !batch.flush(|_, route| visit(route))?
+        {
+            return Ok(());
+        }
+        if !visit_deferred_accounts(c, &mut deferred, at, deadline, &mut visit)? {
             return Ok(());
         }
     }
     Ok(())
 }
+
+#[test]
+fn probes_try_the_first_limited_account_before_batching_sparse_successors() -> Result<()> {
+    let ch = json!({
+        "name":"east","type":"openai","disabled":false,"kind":"chat","models":["alpha"],
+        "base_url":"https://example.invalid/v1/","chat_path":"/responses",
+        "headers":{"x-test":"fixture"},"param_override":{"temperature":0.5}
+    });
+    let injected = (1..=68)
+        .map(|id| {
+            let mut key = json!({"id":id,"api_key":"fixture","quota_limit":1});
+            if (2..=65).contains(&id) {
+                key["model_routes"] = json!({});
+            }
+            key
+        })
+        .collect::<Vec<_>>();
+    let group = json!({"id":1});
+    for audience in [
+        RouteFor::AdminTest(None),
+        RouteFor::Monitor,
+        RouteFor::MountedProbe(Some(&injected), None),
+        RouteFor::User(&group),
+    ] {
+        let live = matches!(audience, RouteFor::User(_));
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            r#"WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<68)
+               INSERT INTO accounts(id,channel,identity,secret,status,group_ids,quota_limit,meta)
+               SELECT n,'east','fixture-'||n,'{"api_key":"fixture"}','active','[1]',1,
+                      CASE WHEN n BETWEEN 2 AND 65 THEN '{"model_routes":{}}' ELSE '{}' END
+               FROM seq"#,
+        )?;
+        let mut seen = Vec::new();
+        visit_routes(&c, audience, "alpha", "chat", [&ch], |route| {
+            assert_eq!(route.headers, ch["headers"]);
+            assert_eq!(route.param_override, ch["param_override"]);
+            assert_eq!(route.url, "https://example.invalid/v1/responses");
+            assert!(route.responses_upstream);
+            seen.push(route.aid);
+            // A probe sees the first change when continuing past a busy
+            // credential. The second change comes after the rest were batched.
+            if matches!(route.aid, 1 | 67) {
+                let next = if route.aid == 1 { 66 } else { 68 };
+                c.execute(
+                    "INSERT INTO usage_logs(user_id,channel,model,created_at,upstream_account_id,account_cost,pricing_snapshot)
+                     VALUES(1,'east','alpha',1,?,1,?)",
+                    params![
+                        (!route.injected).then_some(next),
+                        json!({"injected_account_id":next.to_string()}).to_string()
+                    ],
+                )
+                .unwrap();
+            }
+            true
+        })?;
+        if live {
+            assert_eq!(seen, [1, 66, 67, 68]);
+        } else {
+            assert_eq!(seen, [1, 67, 68]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn injected_routes_read_quota_once_after_the_first_eligible_limited_key() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    let ch = json!({
+        "name":"east","type":"openai","disabled":false,"kind":"chat","models":["alpha"]
+    });
+    let accounts = [
+        json!({"api_key":"missing","quota_limit":1}),
+        json!({"id":"0","api_key":"string","quota_limit":1}),
+        json!({"id":u64::MAX,"api_key":"overflow","quota_limit":1}),
+        json!({"id":1,"quota_limit":1}),
+        json!({"id":2,"api_key":"mock","quota_limit":1,"model_routes":{}}),
+        json!({"id":3,"api_key":"unlimited"}),
+        json!({"id":0,"api_key":"zero","quota_limit":1}),
+        json!({"id":7,"api_key":"blocked","quota_limit":1}),
+        json!({"id":7,"api_key":"allowed","quota_limit":2}),
+        json!({"id":8,"api_key":"last","quota_limit":1}),
+    ];
+    let mut seen = Vec::new();
+    visit_routes(
+        &c,
+        RouteFor::MountedProbe(Some(&accounts), None),
+        "alpha",
+        "chat",
+        [&ch],
+        |route| {
+            // No usage table until the unlimited candidate has been visited.
+            if route.aid == 3 {
+                // Accounts 1 and 2 lack a credential or a matching model.
+                // Summing either one's irrelevant history would overflow.
+                c.execute_batch(
+                    r#"CREATE TEMP TABLE usage_logs(id,upstream_account_id,channel,
+                          created_at,account_cost,pricing_snapshot);
+                       INSERT INTO usage_logs VALUES
+                          (3,NULL,'east',1,9223372036854775807,'{"injected_account_id":"1"}'),
+                          (4,NULL,'east',1,1,'{"injected_account_id":"1"}'),
+                          (5,NULL,'east',1,9223372036854775807,'{"injected_account_id":"2"}'),
+                          (6,NULL,'east',1,1,'{"injected_account_id":"2"}');
+                       INSERT INTO usage_logs VALUES(1,NULL,'east',1,1,'{"injected_account_id":"7"}')"#,
+                )
+                .unwrap();
+            } else if route.aid == 7 {
+                // A second query would incorrectly exclude the last candidate.
+                c.execute_batch(
+                    r#"INSERT INTO usage_logs VALUES(2,NULL,'east',1,1,'{"injected_account_id":"8"}')"#,
+                )
+                .unwrap();
+            }
+            seen.push(route.secret);
+            true
+        },
+    )?;
+    assert_eq!(seen, ["unlimited", "zero", "allowed", "last"]);
+    Ok(())
+}
+
 async fn route_client(app: &App, route: &Route) -> Result<reqwest::Client> {
     if route.shared {
         channels::public_client(&channels::base(&route.url)?).await
@@ -830,14 +1418,33 @@ impl Events {
         Ok(event)
     }
 }
-fn reserve_account(app: &App, route: &Route) -> Result<Permit> {
-    let slot = Permit::acquire(app, format!("account:{}", route.aid), route.concurrency)?;
-    throttle(app, format!("pool:{}", route.aid), route.rpm)?;
+#[derive(PartialEq, Eq, Hash)]
+enum AccountLimit {
+    Concurrency(String),
+    Rpm(String),
+}
+type Reservation = std::result::Result<Permit, (Error, AccountLimit)>;
+fn reserve_account(app: &App, route: &Route, probe: bool) -> Reservation {
+    let bucket = route.account_bucket();
+    let mut slot = Permit::acquire(app, bucket.active_key(), route.concurrency)
+        .map_err(|err| (err, AccountLimit::Concurrency(bucket.active_key())))?;
+    if route.rpm > 0 {
+        let key = bucket.rpm_key();
+        record_hit(app, key.clone(), route.rpm, now(), probe)
+            .map_err(|err| (err, AccountLimit::Rpm(key.clone())))?;
+        if probe {
+            slot.pending_probe = Some(Arc::new(ProbeRpm {
+                limits: app.throttle.clone(),
+                key,
+                settled: Once::new(),
+            }));
+        }
+    }
     Ok(slot)
 }
 fn choose(app: &App, routes: impl Iterator<Item = Route>) -> Result<(Route, Permit)> {
     for route in routes {
-        if let Ok(slot) = reserve_account(app, &route) {
+        if let Ok(slot) = reserve_account(app, &route, false) {
             return Ok((route, slot));
         }
     }
@@ -908,6 +1515,7 @@ fn provider_error(error: Error, detail: &Value) -> Error {
     }
 }
 pub(crate) async fn http_failure(res: reqwest::Response, error: Error) -> Error {
+    let error = error.with_upstream_http();
     let status = res.status().as_u16();
     let Ok(Ok(raw)) = tokio::time::timeout(
         Duration::from_millis(200),
@@ -931,14 +1539,7 @@ async fn plugin(
     renewal: Option<market::Renewal>,
 ) -> Result<reqwest::Response> {
     if r.provider == "anthropic-messages" {
-        return anthropic::send(
-            proxies::client(app, &r.proxy)?,
-            &r.url,
-            &r.secret,
-            r.timeout,
-            body,
-        )
-        .await;
+        return anthropic::send(proxies::client(app, &r.proxy)?, r, body).await;
     }
     market::send(
         app,
@@ -953,6 +1554,7 @@ async fn plugin(
             body,
             timeout: r.timeout,
         },
+        || r.mark_probe_dispatched(),
     )
     .await
 }
@@ -990,7 +1592,7 @@ async fn compatible_request(
     limit: usize,
 ) -> Result<reqwest::Response> {
     let client = route_client(app, route).await?;
-    let send = |body: &Value| {
+    let build = |body: &Value| {
         let req = client
             .post(url)
             .bearer_auth(&route.secret)
@@ -1009,7 +1611,10 @@ async fn compatible_request(
             "无法连接上游"
         })
     };
-    let res = send(&payload)?.send().await.map_err(failure)?;
+    let res = route
+        .send_request(build(&payload)?)
+        .await
+        .map_err(failure)?;
     let status = res.status();
     if !allow_stream_retry || payload["stream"] == true || !matches!(status.as_u16(), 400 | 422) {
         return Ok(res);
@@ -1030,7 +1635,10 @@ async fn compatible_request(
     }
     payload["stream"] = json!(true);
     payload["stream_options"] = json!({"include_usage":true});
-    let res = send(&payload)?.send().await.map_err(failure)?;
+    let res = route
+        .send_request(build(&payload)?)
+        .await
+        .map_err(failure)?;
     if !res.status().is_success() {
         return Ok(res);
     }
@@ -1153,7 +1761,7 @@ impl UpstreamTrace {
 
 async fn send_attempt(
     app: &App,
-    route: &Route,
+    route: &mut Route,
     cx: &Call,
     image_edit: Option<&image_edit::Upload>,
     wire: Wire,
@@ -1189,7 +1797,14 @@ async fn send_attempt(
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
         }
-        return plugin(app, route, &attempt, None).await;
+        let renewal = route.sealed.then(|| market::Renewal::new(None));
+        let result = plugin(app, route, &attempt, renewal.clone()).await;
+        // A retry has its own route. Apply this rejection only to the
+        // credential used by the current attempt, even after a refresh.
+        if let Some(secret) = renewal.and_then(|v| v.for_result(result.is_ok())) {
+            route.secret = secret;
+        }
+        return result;
     }
     if route.responses_upstream {
         attempt = if wire == Wire::Responses {
@@ -1481,8 +2096,16 @@ async fn forward(
         }
         attempt["model"] = json!(route.mapped);
         channels::apply_param_override(&mut attempt, &route.param_override);
-        let result =
-            send_attempt(&app, &route, &cx, image_edit.as_ref(), wire, kind, attempt).await;
+        let result = send_attempt(
+            &app,
+            &mut route,
+            &cx,
+            image_edit.as_ref(),
+            wire,
+            kind,
+            attempt,
+        )
+        .await;
         trace = result
             .as_ref()
             .map(UpstreamTrace::from_response)
@@ -1546,6 +2169,7 @@ async fn forward(
             usage: Value::Null,
             channel: route.name.clone(),
             account: route.aid,
+            injected: route.injected,
             multiplier: route.multiplier,
         },
         circuit_token: probe_token,
@@ -1982,43 +2606,272 @@ pub(crate) async fn playground(app: &App, mut cx: Call, user: Value) -> Result<R
 // the model it reached, even when it could not make an upstream call.
 struct ProbeCandidate {
     route: Route,
-    permit: Result<Permit>,
+    permit: Reservation,
 }
 impl ProbeCandidate {
+    fn reserve(app: &App, mut route: Route) -> Self {
+        let permit = reserve_account(app, &route, true);
+        route.probe_rpm = permit
+            .as_ref()
+            .ok()
+            .and_then(|slot| slot.pending_probe.clone());
+        Self { route, permit }
+    }
+
+    fn busy(&self) -> bool {
+        matches!(&self.permit, Err((e,_)) if e.0 == StatusCode::TOO_MANY_REQUESTS)
+    }
+
     fn permitted(self) -> Result<(Route, Permit)> {
-        Ok((self.route, self.permit?))
+        Ok((self.route, self.permit.map_err(|(err, _)| err)?))
     }
 }
-fn probe_candidate(
+fn probe_candidate<T: std::borrow::Borrow<Value>>(
     app: &App,
     c: &Connection,
     audience: RouteFor<'_>,
     model: &str,
-    candidates: impl IntoIterator<Item = Value>,
+    candidates: impl IntoIterator<Item = T>,
 ) -> Result<Option<ProbeCandidate>> {
     let mut choice = None;
     visit_routes(c, audience, model, "chat", candidates, |route| {
-        let permit = reserve_account(app, &route);
-        let busy = matches!(&permit, Err(e) if e.0 == StatusCode::TOO_MANY_REQUESTS);
-        choice = Some(ProbeCandidate { route, permit });
+        let candidate = ProbeCandidate::reserve(app, route);
+        let busy = candidate.busy();
+        choice = Some(candidate);
         busy
     })?;
     Ok(choice)
 }
 
-fn monitor_choice(
+// Check only the buckets which refused a reservation. The highest limit
+// must still be reached when several mounted credentials share one bucket.
+#[derive(Default)]
+struct BusyAccounts {
+    concurrency: HashMap<String, i64>,
+    rpm: HashMap<String, i64>,
+}
+
+fn still_busy(app: &App, busy: &BusyAccounts) -> Result<bool> {
+    // Keep a consistent snapshot for mixed refusals. Take the RPM lock only
+    // after checking concurrency and skip either lock when it is irrelevant.
+    let _active = if busy.concurrency.is_empty() {
+        None
+    } else {
+        let active = app.active.lock().map_err(|_| Error::internal())?;
+        if busy
+            .concurrency
+            .iter()
+            .any(|(key, &limit)| active.get(key).copied().unwrap_or(0) < limit)
+        {
+            return Ok(false);
+        }
+        Some(active)
+    };
+    if busy.rpm.is_empty() {
+        return Ok(true);
+    }
+    // record_hit pruned the bucket before refusal and Unavailable::record
+    // only accepts the result within the same second.
+    let limits = app.throttle.lock().map_err(|_| Error::internal())?;
+    Ok(busy.rpm.iter().all(|(key, &limit)| {
+        limits
+            .get(key)
+            .is_some_and(|hits| hits.len() as i64 >= limit)
+    }))
+}
+
+fn mounted_accounts(ch: &Value) -> Option<Vec<Value>> {
+    edition::current()
+        .channels
+        .filter(|_| ch["private"] == true)
+        .and_then(|e| e.accounts(ch))
+}
+
+fn monitor_choice<T: std::borrow::Borrow<Value>>(
     app: &App,
     c: &Connection,
+    at: i64,
     model: &str,
-    candidates: impl IntoIterator<Item = Value>,
+    candidates: impl IntoIterator<Item = T>,
+    injected: Option<&[Value]>,
+    busy: &mut BusyAccounts,
 ) -> Result<std::result::Result<(Route, Permit), &'static str>> {
-    let selected = probe_candidate(app, c, RouteFor::Monitor, model, candidates)?;
-    match selected.map(ProbeCandidate::permitted).transpose() {
-        Ok(Some(choice)) => Ok(Ok(choice)),
-        Ok(None) => Ok(Err("暂无可用账号")),
-        Err(e) if e.0 == StatusCode::TOO_MANY_REQUESTS => Ok(Err("账号繁忙")),
-        Err(e) => Err(e),
+    let mut selected = None;
+    visit_routes(
+        c,
+        RouteFor::MountedMonitor(injected, at),
+        model,
+        "chat",
+        candidates,
+        |route| {
+            let candidate = ProbeCandidate::reserve(app, route);
+            selected = Some(match candidate.permit {
+                Err((err, bucket)) if err.0 == StatusCode::TOO_MANY_REQUESTS => {
+                    let (entry, limit) = match bucket {
+                        AccountLimit::Concurrency(key) => {
+                            (busy.concurrency.entry(key), candidate.route.concurrency)
+                        }
+                        AccountLimit::Rpm(key) => (busy.rpm.entry(key), candidate.route.rpm),
+                    };
+                    let highest = entry.or_default();
+                    *highest = (*highest).max(limit);
+                    return true;
+                }
+                Err((err, _)) => Err(err),
+                Ok(permit) => Ok((candidate.route, permit)),
+            });
+            false
+        },
+    )?;
+    match selected {
+        Some(result) => result.map(Ok),
+        None if busy.concurrency.is_empty() && busy.rpm.is_empty() => Ok(Err("暂无可用账号")),
+        None => Ok(Err("账号繁忙")),
     }
+}
+
+// Same-second spend can only narrow an already unavailable selection.
+// Revisions cover eligibility changes and corrections that can release quota.
+fn monitor_revision(c: &Connection, channel: &str) -> Result<Value> {
+    one(
+        c,
+        "SELECT
+        (SELECT revision FROM monitor_inventory WHERE channel=?1) inventory,
+        (SELECT revision FROM monitor_inventory WHERE channel='') common_revision",
+        [channel],
+    )
+}
+
+struct Unavailable {
+    reason: &'static str,
+    observed_at: i64,
+    revision: Value,
+    busy: BusyAccounts,
+    target: channels::ProbeChannel,
+    accounts: Option<Vec<Value>>,
+}
+
+impl Unavailable {
+    fn current(&self, app: &App, tx: &Connection, channel: &str, model: &str) -> Result<bool> {
+        if !monitor::tracks(tx, model)? || monitor_revision(tx, channel)? != self.revision {
+            return Ok(false);
+        }
+        let current = monitor::target(tx, channel, model)?;
+        if current.as_ref() != Some(&self.target)
+            || mounted_accounts(&self.target.channel) != self.accounts
+        {
+            return Ok(false);
+        }
+        still_busy(app, &self.busy)
+    }
+
+    fn record(
+        &self,
+        app: &App,
+        tx: &Connection,
+        channel: &str,
+        model: &str,
+    ) -> Result<Option<MonitorOutcome>> {
+        if now() != self.observed_at
+            || !self.current(app, tx, channel, model)?
+            || now() != self.observed_at
+        {
+            return Ok(None);
+        }
+        let event = store_sample(tx, channel, model, -1, 0, self.reason)?;
+        Ok(Some(MonitorOutcome::Recorded(event)))
+    }
+}
+
+type MonitorRoute = Box<(Route, Permit, Value)>;
+enum MonitorOutcome {
+    Ready(MonitorRoute),
+    Recorded(Option<i64>),
+}
+enum MonitorPlan {
+    Ready(MonitorRoute),
+    Unavailable(Box<Unavailable>),
+    Skip,
+}
+fn select_monitor(
+    app: &App,
+    c: &Connection,
+    channel: &str,
+    model: &str,
+    at: i64,
+) -> Result<MonitorPlan> {
+    read_snapshot(c, |tx| {
+        if !monitor::tracks(tx, model)? {
+            return Ok(MonitorPlan::Skip);
+        }
+        let Some(target) = monitor::target(tx, channel, model)? else {
+            return Ok(MonitorPlan::Skip);
+        };
+        let accounts = mounted_accounts(&target.channel);
+        let mut busy = BusyAccounts::default();
+        let choice = monitor_choice(
+            app,
+            tx,
+            at,
+            model,
+            [&target.channel],
+            accounts.as_deref(),
+            &mut busy,
+        )?;
+        Ok(match choice {
+            Ok((route, permit)) => {
+                let before =
+                    diagnostics::probe_snapshot(tx, &route, model, Some(&target.providers))?;
+                MonitorPlan::Ready(Box::new((route, permit, before)))
+            }
+            Err(reason) => MonitorPlan::Unavailable(Box::new(Unavailable {
+                reason,
+                observed_at: at,
+                revision: monitor_revision(tx, channel)?,
+                busy,
+                target,
+                accounts,
+            })),
+        })
+    })
+}
+
+fn store_sample(
+    tx: &Connection,
+    channel: &str,
+    model: &str,
+    ok: i64,
+    elapsed: i64,
+    message: &str,
+) -> Result<Option<i64>> {
+    tx.execute("INSERT INTO model_status(channel,model,ok,latency_ms,error,checked_at) VALUES(?,?,?,?,?,?)",
+        params![channel,model,ok,elapsed,(!message.is_empty()).then_some(message),now()])?;
+    monitor::incidents::observe(tx, tx.last_insert_rowid())
+}
+
+fn prepare_monitor(
+    app: &App,
+    c: &Connection,
+    channel: &str,
+    model: &str,
+) -> Result<MonitorOutcome> {
+    // Cooldowns and rolling quotas can expire without a database write.
+    // Rescan once outside the lock if the clock crossed a tick or an
+    // eligibility change could have made a credential available.
+    for _ in 0..2 {
+        let pending = match select_monitor(app, c, channel, model, now())? {
+            MonitorPlan::Ready(plan) => return Ok(MonitorOutcome::Ready(plan)),
+            MonitorPlan::Skip => break,
+            MonitorPlan::Unavailable(pending) => pending,
+        };
+        if now() != pending.observed_at {
+            continue;
+        }
+        if let Some(outcome) = write(c, |tx| pending.record(app, tx, channel, model))? {
+            return Ok(outcome);
+        }
+    }
+    Ok(MonitorOutcome::Recorded(None))
 }
 
 /// Health checks share route eligibility, account permits and network settings
@@ -2034,48 +2887,61 @@ pub(crate) async fn probe(
     let target = model.clone();
     let route = app
         .db
-        .run(move |c| {
-            read_snapshot(c, |c| {
-                if portal::site(c)?["features"]["probes"] != true {
-                    return Ok(None);
-                }
-                let choice = monitor_choice(
-                    &worker,
-                    c,
-                    &target,
-                    channels::load(c)?
-                        .into_iter()
-                        .filter(|ch| ch["name"] == tag),
-                )?;
-                Ok(Some(choice))
-            })
-        })
+        .run(move |c| prepare_monitor(&worker, c, &tag, &target))
         .await?;
-    let Some(route) = route else { return Ok(()) };
-    let started = Instant::now();
-    let (ok, message) = match route {
-        Err(reason) => (-1, reason.to_owned()),
-        Ok((route, _guard)) => {
-            let report = diagnostics::ping(
+    let event = match route {
+        MonitorOutcome::Recorded(event) => event,
+        MonitorOutcome::Ready(ready) => {
+            let (mut route, guard, mut before) = *ready;
+            let started = Instant::now();
+            let report = match diagnostics::ping(
                 app,
-                &route,
+                &mut route,
+                &mut before,
                 text(&options["prompt"]),
                 int(&options["max_tokens"]),
             )
-            .await?;
-            if report["ok"] == true {
+            .await
+            {
+                Err(e) if e.0 == StatusCode::CONFLICT => return Ok(()),
+                result => result?,
+            };
+            drop(guard);
+            let (ok, message) = if report["ok"] == true {
                 (1, String::new())
             } else {
-                (0, text(&report["error"]).to_owned())
-            }
+                // Provider error text can contain credentials or prompt data.
+                let message = report["error_code"].as_u64().map_or_else(
+                    || "上游请求失败".to_owned(),
+                    |code| format!("上游返回 HTTP {code}"),
+                );
+                (0, message)
+            };
+            let elapsed = started.elapsed().as_millis() as i64;
+            app.db
+                .run(move |c| {
+                    write(c, |tx| {
+                        if !monitor::tracks(tx, &model)? {
+                            return Ok(None);
+                        }
+                        diagnostics::lock_probe_accounts(tx, &route, Some(&before))?;
+                        match diagnostics::check_probe(
+                            tx,
+                            &route,
+                            &model,
+                            RouteFor::Monitor,
+                            true,
+                            Some(&before),
+                        ) {
+                            Err(e) if e.0 == StatusCode::CONFLICT => return Ok(None),
+                            result => result?,
+                        }
+                        store_sample(tx, &channel, &model, ok, elapsed, &message)
+                    })
+                })
+                .await?
         }
     };
-    let elapsed = started.elapsed().as_millis() as i64;
-    let event=app.db.run(move|c|write(c,|tx|{
-        let at=now();
-        tx.execute("INSERT INTO model_status(channel,model,ok,latency_ms,error,checked_at) VALUES(?,?,?,?,?,?)",params![channel,model,ok,elapsed,(!message.is_empty()).then_some(message),at])?;
-        monitor::incidents::observe(tx,tx.last_insert_rowid())
-    })).await?;
     if let Some(id) = event {
         monitor::incidents::notify(app, id, None).await?;
     }
@@ -2086,13 +2952,37 @@ pub(crate) async fn probe(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn monitor_and_model_list_read_one_inventory_during_channel_reset() -> Result<()> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("monitor.db");
-        let app = App::open(Config {
+    fn still_unavailable(
+        app: &App,
+        tx: &Connection,
+        channel: &str,
+        model: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        let Some(target) = monitor::target(tx, channel, model)? else {
+            return Ok(false);
+        };
+        let mut busy = BusyAccounts::default();
+        let choice = monitor_choice(
+            app,
+            tx,
+            now(),
+            model,
+            [&target.channel],
+            mounted_accounts(&target.channel).as_deref(),
+            &mut busy,
+        )?;
+        Ok(matches!(choice, Err(current) if current == reason) && still_busy(app, &busy)?)
+    }
+
+    pub(super) fn gateway_test_app(path: &std::path::Path) -> App {
+        App::open(gateway_test_config(path)).unwrap()
+    }
+
+    fn gateway_test_config(path: &std::path::Path) -> Config {
+        Config {
             bind: "127.0.0.1:0".into(),
-            path: path.clone(),
+            path: path.to_owned(),
             assets: env!("CARGO_MANIFEST_DIR").into(),
             auto_setup: false,
             email: String::new(),
@@ -2103,8 +2993,321 @@ mod tests {
             api_key: String::new(),
             secure: false,
             ttl: 3600,
+        }
+    }
+
+    fn limited_route(aid: i64) -> Route {
+        Route {
+            aid,
+            rpm: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn injected_credentials_follow_the_selected_transport() {
+        let injected = |ty, transport, sealed| account_provider(ty, transport, true, sealed);
+        assert_eq!(injected("gpt", None, false), None);
+        assert_eq!(injected("openai", Some("gpt"), false), None);
+        assert_eq!(
+            injected("gpt", Some("site-local"), false),
+            Some("site-local")
+        );
+        assert_eq!(injected("mp-test", None, true), None);
+        assert_eq!(injected("mp-test", None, false), Some("mp-test"));
+        assert_eq!(account_provider("gpt", None, false, false), Some("gpt"));
+        assert_eq!(
+            account_provider("mp-test", None, false, true),
+            Some("mp-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_probe_candidate_skips_native_inventory_and_injected_quota() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_test_app(&dir.path().join("probe.db"));
+        // No tables. A stale job must stop before either inventory or usage SQL.
+        let c = Connection::open_in_memory()?;
+        let accounts = [json!({"id":1,"api_key":"mock","quota_limit":1})];
+        for (kind, injected) in [("gpt", None), ("openai", Some(accounts.as_slice()))] {
+            let ch = json!({
+                "type":kind,"name":kind,"disabled":false,"kind":"chat","models":["alpha"]
+            });
+            let audience = RouteFor::MountedProbe(injected, Some(Instant::now()));
+            let result = probe_candidate(&app, &c, audience, "alpha", [&ch]);
+            assert!(matches!(result, Err(e) if e.1 == "测活超时（15 秒）"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mounted_probe_stops_between_quota_batches_before_another_reservation() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        let ch = json!({
+            "name":"east","type":"openai","disabled":false,"kind":"chat","models":["alpha"]
+        });
+        let accounts = [
+            json!({"id":1,"api_key":"first"}),
+            json!({"id":2,"api_key":"limited","quota_limit":1}),
+            json!({"id":3,"api_key":"last"}),
+        ];
+        let end = Instant::now() + Duration::from_millis(100);
+        let audience = RouteFor::MountedProbe(Some(&accounts), Some(end));
+        let mut seen = Vec::new();
+        let result = visit_routes(&c, audience, "alpha", "chat", [&ch], |route| {
+            seen.push(route.aid);
+            // The first permit is busy when the budget runs out. Continuing
+            // to the next account would touch the missing usage table.
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
+            true
+        });
+        assert_eq!(seen, [1]);
+        assert_eq!(result.unwrap_err().1, "测活超时（15 秒）");
+        Ok(())
+    }
+
+    #[test]
+    fn mounted_probes_skip_inventory_lookups_and_keep_shared_verification() -> Result<()> {
+        // No tables: loading stored credentials or delegated parents must fail.
+        let c = Connection::open_in_memory()?;
+        let mut ch = json!({
+            "name":"gpt","type":"gpt","private":true,"disabled":false,
+            "kind":"chat","models":["alpha"]
+        });
+        let collect = |ch: &Value, accounts: &[Value]| {
+            let mut ids = Vec::new();
+            visit_routes(
+                &c,
+                RouteFor::MountedProbe(Some(accounts), None),
+                "alpha",
+                "chat",
+                [ch],
+                |r| {
+                    assert!(r.injected);
+                    ids.push(r.aid);
+                    true
+                },
+            )?;
+            Ok::<_, Error>(ids)
+        };
+        let native = json!({
+            "id":7,"api_key":"mock",
+            "routing_meta":json!({"pool_gpt_manifest":{"models":["alpha"]}}).to_string()
+        });
+        assert!(collect(&ch, &[native])?.is_empty());
+        ch["type"] = json!("openai");
+        ch["name"] = json!("shared");
+        ch["shared_key"] = json!(1);
+        let accounts = [
+            json!({"id":7,"api_key":"mock","routing_meta":r#"{"shared_models":["beta"]}"#}),
+            json!({"id":8,"api_key":"mock","routing_meta":r#"{"shared_models":["alpha"]}"#}),
+        ];
+        assert_eq!(collect(&ch, &accounts)?, [8]);
+        assert!(collect(&ch, &[])?.is_empty());
+        ch["model_map"] = json!({"alpha":"default-target"});
+        let accounts = [
+            json!({"id":9,"api_key":"mock","model_routes":{"alpha":"custom-target"},
+                "routing_meta":r#"{"verified_models":["default-target"]}"#}),
+            json!({"id":10,"api_key":"mock","model_routes":{"alpha":"custom-target"},
+                "routing_meta":r#"{"verified_models":["custom-target"]}"#}),
+            json!({"id":11,"api_key":"mock",
+                "routing_meta":r#"{"verified_models":["default-target"]}"#}),
+        ];
+        assert_eq!(collect(&ch, &accounts)?, [10, 11]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abandoned_probe_releases_rpm_until_dispatch_but_live_traffic_keeps_it() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.db");
+        let app = gateway_test_app(&path);
+        let reserve = || ProbeCandidate::reserve(&app, limited_route(7));
+        let first = reserve();
+        assert!(first.permit.is_ok());
+        assert!(reserve().busy());
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        assert!(sender.send(first).is_ok());
+        drop(receiver);
+        assert!(!app.throttle.lock().unwrap().contains_key("pool:7"));
+
+        let reader = Connection::open(&path)?;
+        let failed: Result<()> = read_snapshot(&reader, |_| {
+            let selected = reserve();
+            assert!(selected.permit.is_ok());
+            Err(Error::internal())
+        });
+        assert!(failed.is_err());
+        let selected = reserve();
+        assert!(selected.permit.is_ok());
+        let stalled = async move {
+            let _selected = selected;
+            std::future::pending::<()>().await;
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, stalled)
+                .await
+                .is_err()
+        );
+        assert!(!app.active.lock().unwrap().contains_key("account:7"));
+        drop(reserve().permitted()?);
+        let (route, permit) = reserve().permitted()?;
+        assert!(route.send_request(app.client.get("invalid")).await.is_err());
+        drop(permit);
+        let (route, permit) = reserve().permitted()?;
+        let adapter = route.clone();
+        adapter.mark_probe_dispatched();
+        adapter.mark_probe_dispatched();
+        drop(permit);
+        assert!(reserve().busy());
+        drop(choose(&app, [limited_route(8)].into_iter())?);
+        assert!(ProbeCandidate::reserve(&app, limited_route(8)).busy());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_removes_only_one_hit_in_its_account_and_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_test_app(&dir.path().join("probe.db"));
+        let first = ProbeCandidate::reserve(&app, limited_route(7));
+        let waiting = ProbeCandidate::reserve(&app, limited_route(8));
+        let at = now();
+        let later = at + 60;
+        {
+            let mut limits = app.throttle.lock().unwrap();
+            limits.get_mut("pool:7").unwrap().extend([at, at + 1]);
+            prune_throttles(&mut limits, later);
+            limits.get_mut("pool:8").unwrap().push(later);
+        }
+        drop(first);
+        drop(waiting);
+        let limits = app.throttle.lock().unwrap();
+        assert_eq!(limits["pool:7"], [at, at + 1]);
+        assert_eq!(limits["pool:8"], [later]);
+    }
+
+    #[tokio::test]
+    async fn probe_rpm_window_starts_at_first_dispatch() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_test_app(&dir.path().join("probe.db"));
+        let start = now();
+        let (route, permit) = ProbeCandidate::reserve(&app, limited_route(7)).permitted()?;
+        assert!(choose(&app, [limited_route(7)].into_iter()).is_err());
+        let probe = route.probe_rpm.as_ref().unwrap();
+        probe.settle(|| Some(start + 20));
+        probe.settle(|| Some(start + 30));
+        drop(permit);
+        prune_throttles(&mut app.throttle.lock().unwrap(), start + 60);
+        assert_eq!(app.throttle.lock().unwrap()["pool:7"], [start + 20]);
+        let admit = |elapsed| record_hit(&app, "pool:7".into(), 1, start + elapsed, false);
+        assert!(admit(60).is_err());
+        assert!(admit(79).is_err());
+        admit(80)?;
+
+        let (cancelled, pending) = ProbeCandidate::reserve(&app, limited_route(8)).permitted()?;
+        prune_throttles(&mut app.throttle.lock().unwrap(), start + 120);
+        assert!(record_hit(&app, "pool:8".into(), 1, start + 120, false).is_err());
+        drop(pending);
+        let replacement = ProbeCandidate::reserve(&app, limited_route(8));
+        assert!(replacement.permit.is_ok());
+        cancelled.mark_probe_dispatched();
+        drop(replacement);
+        assert!(!app.throttle.lock().unwrap().contains_key("pool:8"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn injected_account_limits_are_separate_per_channel_and_origin() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_test_app(&dir.path().join("probe.db"));
+        let stored = Route {
+            concurrency: 1,
+            ..limited_route(7)
+        };
+        let _live = choose(&app, [stored].into_iter())?;
+        for aid in [0, 7] {
+            let east = Route {
+                name: "east".into(),
+                injected: true,
+                concurrency: 1,
+                ..limited_route(aid)
+            };
+            let (route, permit) = ProbeCandidate::reserve(&app, east.clone()).permitted()?;
+            let concurrent = Route {
+                rpm: 0,
+                ..east.clone()
+            };
+            assert!(ProbeCandidate::reserve(&app, concurrent).busy());
+            route.mark_probe_dispatched();
+            drop(permit);
+            assert!(choose(&app, [east.clone()].into_iter()).is_err());
+            let west = Route {
+                name: "west".into(),
+                ..east
+            };
+            drop(choose(&app, [west].into_iter())?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stock_quota_batches_preserve_order_windows_and_resets() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quota.db");
+        let app = gateway_test_app(&path);
+        let c = Connection::open(&path)?;
+        write(&c, |tx| {
+            channels::save(
+                tx,
+                &json!({"name":"west","base_url":"http://127.0.0.1:1/v1","models":["alpha"]}),
+                None,
+            )?;
+            tx.execute_batch(r#"
+                WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<520)
+                INSERT INTO accounts(id,channel,identity,secret,status,group_ids,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit)
+                SELECT n,'west','fixture-'||n,'{"api_key":"mock-key"}','active','[1]',
+                       CASE WHEN n%2=1 THEN 2 ELSE 0 END, n=256, n=257, n=512 FROM seq;
+                UPDATE accounts SET quota_limit=0 WHERE id=257;
+            "#)?;
+            let at = now();
+            for (id, elapsed) in [
+                (1, 8 * 86400),
+                (256, 0),
+                (257, 6 * 86400),
+                (511, 0),
+                (512, 10),
+                (519, 0),
+            ] {
+                tx.execute("INSERT INTO usage_logs(user_id,model,upstream_account_id,account_cost,created_at) VALUES(1,'alpha',?,2,?)", params![id,at-elapsed])?;
+            }
+            tx.execute("UPDATE accounts SET quota_reset_log_id=(SELECT max(id) FROM usage_logs) WHERE id=511", [])?;
+            let group = json!({"id":1});
+            let expected = (1..=520)
+                .filter(|id| ![1, 256, 257, 512, 519].contains(id))
+                .collect::<Vec<_>>();
+            for audience in [RouteFor::User(&group), RouteFor::Monitor] {
+                let routes = routes(tx, audience, "alpha", "chat", channels::load(tx)?)?;
+                assert_eq!(routes.iter().map(|r| r.aid).collect::<Vec<_>>(), expected);
+            }
+            tx.execute_batch(
+                "UPDATE accounts SET concurrency=1,quota_limit=3,
+                 quota_daily_limit=3,quota_weekly_limit=3,window_cost_limit=3",
+            )?;
+            let mut occupied = (1..=520)
+                .map(|id| Permit::acquire(&app, format!("account:{id}"), 1))
+                .collect::<Result<Vec<_>>>()?;
+            assert!(still_unavailable(&app, tx, "west", "alpha", "账号繁忙")?);
+            drop(occupied.pop());
+            assert!(!still_unavailable(&app, tx, "west", "alpha", "账号繁忙")?);
+            Ok(())
         })
-        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_and_model_list_read_one_inventory_during_channel_reset() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitor.db");
+        let app = gateway_test_app(&path);
         let reader = Connection::open(&path)?;
         let writer = Connection::open(&path)?;
         let mut config =
@@ -2169,7 +3372,15 @@ mod tests {
         let mut held = (1..=34).map(reserve).collect::<Result<Vec<_>>>()?;
         let pick = || {
             read_snapshot(&reader, |tx| {
-                monitor_choice(&app, tx, "alpha", channels::load(tx)?)
+                monitor_choice(
+                    &app,
+                    tx,
+                    now(),
+                    "alpha",
+                    channels::load(tx)?,
+                    None,
+                    &mut BusyAccounts::default(),
+                )
             })
         };
         assert_eq!(pick()?.unwrap().0.aid, 35);
@@ -2214,6 +3425,156 @@ mod tests {
         assert!(matches!(pick()?, Err("账号繁忙")));
         drop(held.swap_remove(0));
         assert_eq!(pick()?.unwrap().0.aid, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monitor_preserves_unavailable_model_during_other_model_spend() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitor.db");
+        let cfg = gateway_test_config(&path);
+        let (app, c, other) = if let Ok(url) = std::env::var("BITAPI_PG_TEST_URL") {
+            let target = crate::test_postgres::test_database(&url).await;
+            let url = target.as_str();
+            (
+                App::open_postgres(cfg, url).unwrap(),
+                Connection::postgres(url)?,
+                Connection::postgres(url)?,
+            )
+        } else {
+            (
+                App::open(cfg).unwrap(),
+                Connection::open(&path)?,
+                Connection::open(&path)?,
+            )
+        };
+        put_setting(&c, "published_site", &json!({"features":{"probes":true}}))?;
+        c.execute_batch(r#"
+            INSERT INTO channels(name,type,base_url,models)
+                VALUES('west','openai','http://127.0.0.1:1/v1','["alpha","beta"]');
+            INSERT INTO accounts(channel,identity,secret,status,meta)
+                VALUES('west','fixture','{"api_key":"mock"}','active','{"model_routes":{"beta":"beta"}}');"#)?;
+        let select = |model| -> Result<_> {
+            let MonitorPlan::Unavailable(pending) = select_monitor(&app, &c, "west", model, now())?
+            else {
+                panic!("expected unavailable model {model}");
+            };
+            Ok(pending)
+        };
+        let charge = |cost: i64| {
+            other.execute(
+            "INSERT INTO usage_logs(user_id,channel,model,upstream_account_id,account_cost,created_at)
+             VALUES(1,'west','beta',1,?,?)", params![cost,now()])
+        };
+        let alpha = select("alpha")?;
+        charge(1)?;
+        assert!(write(&c, |tx| alpha.current(&app, tx, "west", "alpha"))?);
+        // A correction that frees quota must still invalidate an observation.
+        other.execute("UPDATE accounts SET quota_limit=1 WHERE id=1", [])?;
+        let beta = select("beta")?;
+        charge(-1)?;
+        assert!(!write(&c, |tx| beta.current(&app, tx, "west", "beta"))?);
+        assert!(matches!(
+            prepare_monitor(&app, &c, "west", "beta")?,
+            MonitorOutcome::Ready(_)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monitor_rechecks_empty_and_busy_before_recording() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitor.db");
+        let app = gateway_test_app(&path);
+        let c = Connection::open(&path)?;
+        c.execute(
+            "INSERT INTO channels(name,type,base_url,models) VALUES('west','openai','http://127.0.0.1:1/v1','[\"alpha\"]')",
+            [],
+        )?;
+        let confirm = |reason| {
+            write(&c, |tx| {
+                still_unavailable(&app, tx, "west", "alpha", reason)
+            })
+        };
+        assert!(confirm("暂无可用账号")?);
+        put_setting(&c, "published_site", &json!({"features":{"probes":true}}))?;
+        let MonitorPlan::Unavailable(empty) = select_monitor(&app, &c, "west", "alpha", now() - 1)?
+        else {
+            panic!("expected an empty channel")
+        };
+        assert!(write(&c, |tx| empty.record(&app, tx, "west", "alpha"))?.is_none());
+        assert_eq!(scalar(&c, "SELECT count(*) FROM model_status", [])?, 0);
+        let other = Connection::open(&path)?;
+        other.execute(
+            "INSERT INTO accounts(channel,identity,secret,status,concurrency,base_rpm)
+             VALUES('west','test','{\"api_key\":\"mock\"}','active',1,1)",
+            [],
+        )?;
+        assert!(!write(&c, |tx| empty.current(&app, tx, "west", "alpha"))?);
+        // Only the clock changes between the eligibility scan and the write.
+        let ready = now();
+        other.execute("UPDATE accounts SET temp_until=? WHERE id=1", [ready])?;
+        let MonitorPlan::Unavailable(cooling) =
+            select_monitor(&app, &c, "west", "alpha", ready - 1)?
+        else {
+            panic!("should still be cooling down at selection time")
+        };
+        assert_eq!(cooling.observed_at, ready - 1);
+        assert!(write(&c, |tx| cooling.record(&app, tx, "west", "alpha"))?.is_none());
+        assert!(matches!(
+            prepare_monitor(&app, &c, "west", "alpha")?,
+            MonitorOutcome::Ready(_)
+        ));
+        assert_eq!(scalar(&c, "SELECT count(*) FROM model_status", [])?, 0);
+        assert_eq!(scalar(&c, "SELECT count(*) FROM service_incidents", [])?, 0);
+        assert!(!confirm("暂无可用账号")?);
+        let stored = Permit::acquire(&app, "account:1".into(), 1)?;
+        assert!(confirm("账号繁忙")?);
+        let MonitorPlan::Unavailable(occupied) = select_monitor(&app, &c, "west", "alpha", now())?
+        else {
+            panic!("expected a busy channel")
+        };
+        assert!(write(&c, |tx| occupied.current(&app, tx, "west", "alpha"))?);
+        let injected = |name: &str| {
+            reserve_account(
+                &app,
+                &Route {
+                    name: name.into(),
+                    aid: 1,
+                    injected: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .map_err(|(e, _)| e)
+        };
+        let _west = injected("west")?;
+        let _east = injected("east")?;
+        let call = Call {
+            method: "GET".into(),
+            path: "/api/ops/services".into(),
+            q: Default::default(),
+            headers: Default::default(),
+            ip: "127.0.0.1".parse().unwrap(),
+            body: Value::Null,
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: None,
+        };
+        let services =
+            monitor::incidents::handle(&app, &c, &call, &json!({"role":"admin"}), "services", &[])?;
+        let west = &services["items"][0];
+        assert_eq!(west["channel"], "west");
+        assert_eq!(west["accounts"], 1);
+        assert_eq!(west["active"], 1);
+        assert_eq!(west["inflight"], 2);
+        drop(stored);
+        assert!(!confirm("账号繁忙")?);
+        assert!(!write(&c, |tx| occupied.current(&app, tx, "west", "alpha"))?);
+        assert!(!app.throttle.lock().unwrap().contains_key("pool:1"));
+        assert!(!app.active.lock().unwrap().contains_key("account:1"));
         Ok(())
     }
 

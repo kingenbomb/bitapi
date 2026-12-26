@@ -9,7 +9,9 @@ use rusqlite::{Connection as Source, OpenFlags};
 use std::collections::BTreeSet;
 
 fn tables(c: &Source, privacy: bool) -> anyhow::Result<BTreeSet<String>> {
-    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? OR name NOT IN ('usage_daily','usage_totals'))")?;
+    // Rebuild derived counters in the destination, including the local probe
+    // revision. No request survives an offline import.
+    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? OR name NOT IN ('usage_daily','usage_totals','monitor_inventory'))")?;
     Ok(s.query_map([privacy], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }

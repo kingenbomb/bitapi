@@ -1,3 +1,10 @@
+-- Announcement edits advance past the most recent acknowledgement.
+CREATE INDEX IF NOT EXISTS ix_annread_version ON announcement_reads(announcement_id, read_at);
+
+-- Stream the first probe batch even when all active accounts share a priority.
+CREATE INDEX IF NOT EXISTS ix_probe_schedule ON accounts(channel, priority, last_used_at, last_check, id)
+    WHERE status='active';
+
 -- Directory versions use the most recent approval for one target.
 CREATE INDEX IF NOT EXISTS ix_review_target ON staff_requests(target_id, id) WHERE state='approved';
 CREATE INDEX IF NOT EXISTS ix_review_queue ON staff_requests((state='pending') DESC, id DESC);

@@ -5,7 +5,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::IpAddr,
     time::Duration,
 };
@@ -466,9 +466,10 @@ pub(crate) async fn discover(app: &App, cx: &Call) -> Result<Value> {
         } else {
             app.db.run(move|c|{
             let api_key = crate::pool::STATIC_KEY_SQL;
+            let donated = crate::sharing::donated_sql!("a.meta");
             let v=one(c,&format!("SELECT ch.base_url,ch.headers,{api_key} AS api_key FROM channels ch JOIN accounts a ON a.channel=ch.name
                 WHERE ch.name=? AND ch.type IN ('openai','image','video','speech') AND ch.shared_key=0 AND a.status='active'
-                AND coalesce(a.proxy_id,0)=0 AND coalesce(json_extract(a.meta,'$.shared_by'),0)=0 AND coalesce(json_extract(a.meta,'$.admin_paused'),0)=0
+                AND coalesce(a.proxy_id,0)=0 AND NOT ({donated}) AND coalesce(json_extract(a.meta,'$.admin_paused'),0)=0
                 AND a.temp_until<=? AND a.upstream_until<=? AND (a.auto_pause_on_expired=0 OR a.account_expires_at=0 OR a.account_expires_at>?)
                 AND {api_key} IS NOT NULL
                 ORDER BY a.priority,a.last_check,a.id LIMIT 1"),params![name,now(),now(),now()])?;
@@ -694,11 +695,12 @@ pub(crate) fn key_routes(raw: &Value) -> Value {
 pub(crate) fn ordinary_channel(ch: &Value) -> bool {
     !ch.is_null() && ch["type"] != "gpt" && int(&ch["shared_key"]) == 0 && ch["private"] != true
 }
-// Static mounts share the gateway's model checks, but only an ordinary
+// Static mounts and donated Keys share the gateway's model checks, but only an ordinary
 // channel lets the operator edit a Key's model selection. Some mounts also
 // accept a Key at sign-in and then route with a renewable session instead.
 pub(crate) fn key_inventory_channel(ch: &Value) -> bool {
     ordinary_channel(ch)
+        || (ch["private"] != true && int(&ch["shared_key"]) != 0)
         || (ch["private"] == true
             && ch["stateless_keys"] == true
             && crate::edition::current()
@@ -714,10 +716,13 @@ pub(crate) fn requires_provider(ch: &Value) -> bool {
         "openai" | "image" | "speech" | "video" | "gpt"
     )
 }
+pub(crate) fn channel_target<'a>(ch: &'a Value, model: &'a str) -> &'a str {
+    ch["model_map"][model].as_str().unwrap_or(model)
+}
 // Callers check membership in the channel first. Ordinary keys can only
 // select its mappings. A shared endpoint has per-donor verified targets.
 pub(crate) fn key_target<'a>(ch: &'a Value, routes: &'a Value, model: &'a str) -> Option<&'a str> {
-    let target = ch["model_map"][model].as_str().unwrap_or(model);
+    let target = channel_target(ch, model);
     if routes.is_null() {
         return (!ch["default_models"].is_array() || has(&ch["default_models"], model))
             .then_some(target);
@@ -771,26 +776,32 @@ pub(crate) fn paused_models(item: &Value, rules: &Value, name: &str) -> Value {
     )
 }
 
+fn installed_channel(ch: &Value, states: &Value) -> bool {
+    (ch["private"] != true && ch["type"] != "gpt")
+        || states[format!("channel.{}", text(&ch["name"]))] != "deleted"
+}
+
 fn mount_channels(c: &Connection, list: &mut Vec<Value>) -> Result<()> {
     if let Some(ext) = crate::edition::current().channels {
         ext.mount(c, list)?;
         let states = market::lifecycle::states(c)?;
-        list.retain(|ch| {
-            (ch["private"] != true && ch["type"] != "gpt")
-                || states[format!("channel.{}", text(&ch["name"]))] != "deleted"
-        });
+        list.retain(|ch| installed_channel(ch, &states));
     }
     Ok(())
+}
+
+fn mounted(c: &Connection, name: &str) -> Result<Option<Value>> {
+    let mut list = Vec::new();
+    mount_channels(c, &mut list)?;
+    Ok(list
+        .into_iter()
+        .find(|ch| ch["name"] == name && ch["private"] == true))
 }
 
 // Called only after the account lookup found no stored channel. Reapply the
 // same lifecycle rules at selection and commit, including a removed mount.
 pub(crate) fn mounted_definition(c: &Connection, name: &str) -> Result<Value> {
-    let mut list = Vec::new();
-    mount_channels(c, &mut list)?;
-    list.into_iter()
-        .find(|ch| ch["name"] == name && ch["private"] == true)
-        .ok_or_else(|| Error::conflict("挂载渠道已变化，请重新读取"))
+    mounted(c, name)?.ok_or_else(|| Error::conflict("挂载渠道已变化，请重新读取"))
 }
 
 // The private edition can mount GPT without inserting a channels row.
@@ -826,17 +837,18 @@ fn configured(c: &Connection, routing_only: bool) -> Result<Vec<Value>> {
     mount_channels(c, &mut list)?;
     let routing = setting(c, "channel_routing", json!({}))?;
     for item in &mut list {
-        let route = &routing[text(&item["name"])];
-        let priority = int(&route["priority"]);
-        let weight = route["weight"].as_i64().unwrap_or(1);
         if routing_only {
-            *item = json!({"name":item["name"],"priority":priority,"weight":weight});
-        } else {
-            item["priority"] = json!(priority);
-            item["weight"] = json!(weight);
+            *item = json!({"name":item["name"]});
         }
+        apply_routing(item, &routing);
     }
     Ok(list)
+}
+
+fn apply_routing(item: &mut Value, routing: &Value) {
+    let route = &routing[text(&item["name"])];
+    item["priority"] = json!(int(&route["priority"]));
+    item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
 }
 
 fn decode_config(item: &mut Value) {
@@ -848,17 +860,195 @@ fn decode_config(item: &mut Value) {
     }
 }
 
-pub fn load(c: &Connection) -> Result<Vec<Value>> {
-    let mut list = configured(c, false)?;
-    // Only dedicated shared endpoints build their inventory from donations.
-    let mut extra = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-    for row in rows(
-        c,
-        "SELECT DISTINCT a.channel,json_extract(a.meta,'$.model_routes') routes
+fn apply_policies(item: &mut Value, rules: &Value, disabled: &Value, plugin: Option<&Value>) {
+    filter_deleted(item, rules);
+    let mut exceptions = json!({});
+    for model in item["models"].as_array().into_iter().flatten().map(text) {
+        if let Some(ids) = rules[model]["excluded_groups"]
+            .as_array()
+            .filter(|ids| !ids.is_empty())
+        {
+            exceptions[model] = json!(ids);
+        }
+    }
+    item["model_exclusions"] = exceptions;
+    let blocked = requires_provider(item) && plugin.is_none_or(|p| p["enabled"] != true);
+    item["plugin_blocked"] = json!(blocked);
+    item["disabled"] = json!(has(disabled, text(&item["name"])) || blocked);
+    item["kind"] = if matches!(text(&item["type"]), "openai" | "gpt") || plugin.is_some() {
+        json!("chat")
+    } else {
+        item["type"].clone()
+    };
+    if item["type"] == "openai"
+        && let Some(models) = item["models"].as_array()
+    {
+        let mut kinds = Vec::new();
+        for model in models {
+            let kind = model_kind(item, text(model));
+            if !kinds.contains(&kind) {
+                kinds.push(kind)
+            }
+        }
+        if kinds.contains(&"image") {
+            item["capabilities"] = json!(kinds);
+        }
+    }
+    item["paused_models"] = paused_models(item, rules, text(&item["name"]));
+}
+
+// A mount can use a plugin transport in addition to its declared provider.
+pub(crate) fn transport_provider<'a>(ch: &Value, transport: &'a str) -> Option<&'a str> {
+    (ch["type"] != transport && (transport == "anthropic-messages" || transport.starts_with("mp-")))
+        .then_some(transport)
+}
+
+fn apply_transport(
+    ch: &mut Value,
+    enabled: impl FnOnce(&str) -> Result<bool>,
+) -> Result<Option<&'static str>> {
+    if ch["private"] != true || ch["plugin_blocked"] == true {
+        return Ok(None);
+    }
+    // An offline mount can only be dispatched by an explicit admin test,
+    // which presents it to the extension as enabled.
+    let offline = ch["disabled"] == true;
+    if offline {
+        ch["disabled"] = json!(false);
+    }
+    let transport = crate::edition::current()
+        .channels
+        .and_then(|ext| ext.transport(ch));
+    if offline {
+        ch["disabled"] = json!(true);
+    }
+    if let Some(id) = transport.and_then(|id| transport_provider(ch, id))
+        && !enabled(id)?
+    {
+        ch["plugin_blocked"] = json!(true);
+        ch["disabled"] = json!(true);
+    }
+    Ok(transport)
+}
+
+// Recheck one probe without loading account inventory or unrelated policies.
+// Stored channels shadow mounts. A stored GPT channel still follows the
+// extension's lifecycle, just as it does in mount_channels.
+pub(crate) fn probe_source(c: &Connection, name: &str) -> Result<Option<Value>> {
+    let mut ch = one(c, "SELECT * FROM channels WHERE name=?", [name])?;
+    if ch.is_null() {
+        let Some(item) = mounted(c, name)? else {
+            return Ok(None);
+        };
+        ch = item;
+    } else if ch["type"] == "gpt"
+        && crate::edition::current().channels.is_some()
+        && !installed_channel(&ch, &market::lifecycle::states(c)?)
+    {
+        return Ok(None);
+    }
+    Ok(Some(ch))
+}
+
+// Reuse load's exact extension input for one mount or monitor target.
+// Dedicated stored shared channels are excluded from monitoring, so no
+// donation inventory is needed here.
+pub(crate) fn normalize_probe(
+    c: &Connection,
+    ch: &mut Value,
+    plugin: Option<&Value>,
+) -> Result<()> {
+    normalize_probe_for(c, ch, plugin, None)
+}
+
+fn normalize_probe_for(
+    c: &Connection,
+    ch: &mut Value,
+    plugin: Option<&Value>,
+    model: Option<&str>,
+) -> Result<()> {
+    apply_routing(ch, &setting(c, "channel_routing", json!({}))?);
+    decode_config(ch);
+    if model.is_none() && ch["shared_key"] == 1 && ch["private"] != true {
+        let name = text(&ch["name"]);
+        let aliases = donation_aliases(c, Some(name))?.remove(name);
+        include_aliases(ch, aliases)?;
+    }
+    // Extension hooks can inspect the whole normalized mount. A stored
+    // channel needs only the monitored model, including its tombstone.
+    let rules = if let Some(model) = model {
+        if let Some(models) = ch["models"].as_array_mut() {
+            models.retain(|m| m == model);
+        }
+        if let Some(map) = ch["model_map"].as_object_mut() {
+            map.retain(|id, _| id == model);
+        }
+        policies_for(c, &[model])?
+    } else {
+        policies_for(c, &import_policy_ids(ch))?
+    };
+    let disabled = setting(c, "disabled_channels", json!([]))?;
+    apply_policies(ch, &rules, &disabled, plugin);
+    Ok(())
+}
+
+#[derive(PartialEq)]
+pub(crate) struct ProbeChannel {
+    pub channel: Value,
+    pub providers: Value,
+    pub transport: Option<&'static str>,
+}
+
+pub(crate) fn probe_channel(
+    c: &Connection,
+    name: &str,
+    model: &str,
+) -> Result<Option<ProbeChannel>> {
+    resolve_probe(c, name, Some(model))
+}
+
+fn resolve_probe(c: &Connection, name: &str, model: Option<&str>) -> Result<Option<ProbeChannel>> {
+    let Some(mut ch) = probe_source(c, name)? else {
+        return Ok(None);
+    };
+    let mut providers = Value::Null;
+    let id = text(&ch["type"]);
+    if requires_provider(&ch) {
+        providers[id] = market::probe_provider_state(c, id)?;
+    }
+    let model = model.filter(|_| ch["private"] != true);
+    let plugin = providers.get(id);
+    normalize_probe_for(c, &mut ch, plugin, model)?;
+    let transport = apply_transport(&mut ch, |id| {
+        providers[id] = market::probe_provider_state(c, id)?;
+        Ok(providers[id]["enabled"] == true)
+    })?;
+    Ok(Some(ProbeChannel {
+        channel: ch,
+        providers,
+        transport,
+    }))
+}
+
+// Re-read the chosen channel in the selection snapshot. Other channels can
+// change during a batch without making this probe reload the entire catalog.
+pub(crate) fn load_for_probe(c: &Connection, name: &str) -> Result<ProbeChannel> {
+    resolve_probe(c, name, None)?.ok_or_else(Error::missing)
+}
+
+fn donation_aliases(
+    c: &Connection,
+    name: Option<&str>,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    const SELECT: &str = "SELECT DISTINCT a.channel,json_extract(a.meta,'$.model_routes') routes
          FROM accounts a JOIN channels ch ON ch.name=a.channel
-         WHERE ch.shared_key=1 AND json_extract(a.meta,'$.model_routes') IS NOT NULL",
-        [],
-    )? {
+         WHERE ch.shared_key=1 AND json_extract(a.meta,'$.model_routes') IS NOT NULL";
+    let mappings = match name {
+        Some(name) => rows(c, &format!("{SELECT} AND a.channel=?"), [name])?,
+        None => rows(c, SELECT, [])?,
+    };
+    let mut extra = BTreeMap::<String, BTreeSet<String>>::new();
+    for row in mappings {
         if let Some(routes) = decode(&row["routes"], Value::Null).as_object() {
             extra
                 .entry(text(&row["channel"]).into())
@@ -866,55 +1056,38 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
                 .extend(routes.keys().cloned());
         }
     }
+    Ok(extra)
+}
+
+fn include_aliases(ch: &mut Value, aliases: Option<BTreeSet<String>>) -> Result<()> {
+    if let Some(mut aliases) = aliases {
+        ch["default_models"] = ch["models"].clone();
+        let models = ch["models"].as_array_mut().ok_or_else(Error::internal)?;
+        for value in models.iter() {
+            aliases.remove(text(value));
+        }
+        models.extend(aliases.into_iter().map(Value::String));
+    }
+    Ok(())
+}
+
+pub fn load(c: &Connection) -> Result<Vec<Value>> {
+    let mut list = configured(c, false)?;
+    let mut extra = donation_aliases(c, None)?;
     let disabled = setting(c, "disabled_channels", json!([]))?;
     let rules = policies(c)?;
     let plugins = market::providers(c)?;
     for item in &mut list {
-        let name = text(&item["name"]).to_string();
         decode_config(item);
-        if let Some(mut aliases) = extra.remove(&name) {
-            item["default_models"] = item["models"].clone();
-            let models = item["models"].as_array_mut().ok_or_else(Error::internal)?;
-            for value in models.iter() {
-                aliases.remove(text(value));
-            }
-            models.extend(aliases.into_iter().map(Value::String));
-        }
-        filter_deleted(item, &rules);
-        let mut exceptions = json!({});
-        for model in item["models"].as_array().into_iter().flatten().map(text) {
-            if let Some(ids) = rules[model]["excluded_groups"]
-                .as_array()
-                .filter(|ids| !ids.is_empty())
-            {
-                exceptions[model] = json!(ids);
-            }
-        }
-        item["model_exclusions"] = exceptions;
+        let aliases = extra.remove(text(&item["name"]));
+        include_aliases(item, aliases)?;
         let plugin = plugins.iter().find(|p| p["id"] == item["type"]);
-        let blocked = requires_provider(item) && plugin.is_none_or(|p| p["enabled"] != true);
-        item["plugin_blocked"] = json!(blocked);
-        item["disabled"] = json!(has(&disabled, &name) || blocked);
-        item["kind"] = if matches!(text(&item["type"]), "openai" | "gpt") || plugin.is_some() {
-            json!("chat")
-        } else {
-            item["type"].clone()
-        };
-        if item["type"] == "openai"
-            && let Some(models) = item["models"].as_array()
-        {
-            let mut kinds = Vec::new();
-            for model in models {
-                let kind = model_kind(item, text(model));
-                if !kinds.contains(&kind) {
-                    kinds.push(kind)
-                }
-            }
-            if kinds.contains(&"image") {
-                item["capabilities"] = json!(kinds);
-            }
-        }
-        item["paused_models"] = paused_models(item, &rules, &name);
+        apply_policies(item, &rules, &disabled, plugin);
+        apply_transport(item, |id| {
+            Ok(plugins
+                .iter()
+                .any(|p| p["id"] == id && p["enabled"] == true))
+        })?;
     }
     Ok(list)
 }
@@ -968,6 +1141,30 @@ pub(crate) fn check_key_groups(allowed: &Value, ids: &[Value]) -> Result<()> {
         return Err(Error::bad("只能选择渠道已允许的用户分组，请先编辑渠道"));
     }
     Ok(())
+}
+
+// A legacy mapping or a mount's inherited list can outlive its entry in
+// models. Include every list that filter_deleted inspects.
+pub(crate) fn policy_model_ids(config: &Value) -> impl Iterator<Item = &str> {
+    config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(config["default_models"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .chain(
+            config["model_map"]
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.keys().map(String::as_str)),
+        )
+}
+
+fn import_policy_ids(config: &Value) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    policy_model_ids(config)
+        .filter(|id| seen.insert(*id))
+        .collect()
 }
 
 // Only the destination and inherited settings affect a new Key. Another
@@ -1029,12 +1226,17 @@ fn key_versions(
         serde_json::to_writer(hash, &(&config, &limits[name])).map_err(|_| Error::internal())?;
     }
     let mut members = BTreeMap::<String, versions::Members>::new();
-    versions::visit(c, versions::Scope::ChannelEdit(names), |keys, selection| {
-        members
-            .entry(keys.channel.clone())
-            .or_default()
-            .add(keys, selection.version())
-    })?;
+    versions::visit(
+        c,
+        versions::Scope::ChannelEdit(names),
+        |keys, selection, digests| {
+            let group = match members.get_mut(keys.channel) {
+                Some(group) => group,
+                None => members.entry(keys.channel.to_owned()).or_default(),
+            };
+            group.add(keys, selection.full(), digests)
+        },
+    )?;
     for (name, keys) in members {
         keys.write(versions.entry(name).or_default());
     }
@@ -1050,10 +1252,11 @@ pub fn list(c: &Connection) -> Result<Value> {
 
 fn list_view(c: &Connection, stock_only: bool) -> Result<Value> {
     read_snapshot(c, |tx| {
+        let at = now();
         let channels = load(tx)?;
-        let stock = crate::pool::key_stock(tx, &channels, !stock_only)?;
+        let stock = crate::pool::key_stock(tx, &channels, !stock_only, at)?;
         if !stock_only {
-            return list_in(tx, channels, stock);
+            return list_in(tx, channels, stock, at);
         }
         // The overview shows counts. Avoid scanning every Key again for
         // editor versions or returning complete configuration and model IDs.
@@ -1063,7 +1266,7 @@ fn list_view(c: &Connection, stock_only: bool) -> Result<Value> {
             .map(|ch| {
                 let name = text(&ch["name"]);
                 json!({"name":name,"disabled":ch["disabled"],
-                "model_count":ch["models"].as_array().map_or(0,Vec::len),
+                "model_count":ch["models"].as_array().map_or(0, |ids| ids.iter().map(text).collect::<HashSet<_>>().len()),
                 "pool":pools.get(name).cloned().unwrap_or_else(|| json!({"total":0}))})
             })
             .collect::<Vec<_>>();
@@ -1094,8 +1297,9 @@ fn pool_counts(c: &Connection, stock: &crate::pool::KeyInventory) -> Result<Valu
 
 pub(crate) fn list_in(
     c: &Connection,
-    mut channels: Vec<Value>,
+    channels: Vec<Value>,
     stock: crate::pool::KeyInventory,
+    at: i64,
 ) -> Result<Value> {
     let limits = key_groups(c)?;
     let editable = channels
@@ -1104,33 +1308,47 @@ pub(crate) fn list_in(
         .map(|ch| text(&ch["name"]))
         .collect::<Vec<_>>();
     let versions = key_versions(c, &editable, &limits)?;
-    for ch in &mut channels {
-        ch["group_ids"] = limits[text(&ch["name"])].clone();
-        crate::portal::preserve_large_ids(ch, &["group_ids"]);
-    }
     let circuit_states = circuits(c)?;
     let pools = pool_counts(c, &stock)?;
     let mut counts = BTreeMap::new();
+    let mut catalogs = Vec::with_capacity(channels.len());
     for ch in &channels {
-        for m in ch["models"].as_array().into_iter().flatten() {
-            let n = counts.entry(text(m)).or_insert((0, 0));
+        // Count each model once per channel, keeping its first position.
+        // Editing and version checks still use the original configuration.
+        let source = ch["models"].as_array().ok_or_else(Error::internal)?;
+        let mut seen = HashSet::with_capacity(source.len());
+        let mut models = Vec::with_capacity(source.len());
+        let mut paused = Vec::new();
+        let paused_ids = ch["paused_models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<HashSet<_>>();
+        for m in source {
+            let id = text(m);
+            if !seen.insert(id) {
+                continue;
+            }
+            models.push(m);
+            let n = counts.entry(id).or_insert((0, 0));
             n.0 += 1;
-            if ch["disabled"] == false && !has(&ch["paused_models"], text(m)) {
+            if paused_ids.contains(id) {
+                paused.push(m);
+            } else if ch["disabled"] == false {
                 n.1 += 1
             }
         }
+        catalogs.push((ch, models, paused, paused_ids));
     }
     let mut out = vec![];
-    for ch in &channels {
+    for (ch, models, paused, paused_ids) in catalogs {
         let name = text(&ch["name"]);
-        let models = ch["models"].as_array().ok_or_else(Error::internal)?;
         let shared: Vec<_> = models.iter().filter(|m| counts[text(m)].0 > 1).collect();
         let last: Vec<_> = models
             .iter()
             .filter(|m| {
-                counts[text(m)].1 == 1
-                    && ch["disabled"] == false
-                    && !has(&ch["paused_models"], text(m))
+                counts[text(m)].1 == 1 && ch["disabled"] == false && !paused_ids.contains(text(m))
             })
             .collect();
         let test_models: Vec<_> = models.iter().filter(|m| chat_model(ch, text(m))).collect();
@@ -1144,12 +1362,17 @@ pub(crate) fn list_in(
                 .filter(|m| keys.models.contains(text(m)))
                 .collect::<Vec<_>>()
         });
-        let mut item = json!({"name":name,"type":ch["type"],"group_ids":ch["group_ids"],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
+        let mut item = json!({"name":name,"type":ch["type"],"group_ids":limits[name],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
             "available_models":available,
             "key_version":versions.get(name).map_or("empty", String::as_str),
             "import_version":import_version(ch,&limits[name]),
-            "shared_models":shared,"last_route":last,"paused_models":ch["paused_models"],"shared_key":int(&ch["shared_key"])!=0,
-            "circuit":circuit_view(&circuit_states[name],now()),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]});
+            "shared_models":shared,"last_route":last,"paused_models":paused,"shared_key":int(&ch["shared_key"])!=0,
+            "circuit":circuit_view(&circuit_states[name],at),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]});
+        if let Some(probes) = crate::gateway::diagnostics::injected_probe_models(c, ch, at)? {
+            item["probe_models"] = probes;
+        }
+        item["config"]["group_ids"] = limits[name].clone();
+        crate::portal::preserve_large_ids(&mut item["config"], &["group_ids"]);
         crate::portal::preserve_large_ids(&mut item, &["group_ids"]);
         out.push(item);
     }
@@ -1513,19 +1736,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                     }
                     if !expected.is_empty() {
                         decode_config(&mut config);
-                        let ids = config["models"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(text)
-                            .chain(
-                                config["model_map"]
-                                    .as_object()
-                                    .into_iter()
-                                    .flat_map(|map| map.keys().map(String::as_str)),
-                            )
-                            .collect::<Vec<_>>();
-                        let rules = policies_for(tx, &ids)?;
+                        let rules = policies_for(tx, &import_policy_ids(&config))?;
                         filter_deleted(&mut config, &rules);
                     }
                     config
@@ -1581,6 +1792,91 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn single_probe_reloads_only_its_channel_and_donated_aliases() -> Result<()> {
+        let c = match std::env::var("BITAPI_PG_TEST_URL") {
+            Ok(url) => {
+                let target = crate::test_postgres::test_database(&url).await;
+                let c = Connection::postgres(target.as_str())?;
+                crate::storage::schema::create(&c)?;
+                c
+            }
+            Err(_) => {
+                let c = Connection::open_in_memory()?;
+                c.execute_batch(include_str!("schema.sql"))?;
+                c
+            }
+        };
+        c.execute_batch(
+            r#"INSERT INTO channels(name,base_url,models,shared_key)
+               VALUES('east','https://east.invalid','["base"]',1),
+                     ('west','https://west.invalid','["other"]',1),
+                     ('plain','https://plain.invalid','["plain"]',0);
+               INSERT INTO accounts(channel,identity,meta)
+               VALUES('east','first','{"model_routes":{"extra":"x","base":"b","gone":"z"}}'),
+                     ('west','second','{"model_routes":{"unrelated":"y"}}');
+               INSERT INTO catalog_changes(kind,target,actor_id,after_json,created_at)
+               VALUES('model','extra',1,'{"published":false}',1),('model','gone',1,NULL,1);"#,
+        )?;
+        put_setting(&c, "channel_routing", &json!({"east":{"weight":4}}))?;
+        for ch in load(&c)? {
+            assert_eq!(load_for_probe(&c, text(&ch["name"]))?.channel, ch);
+        }
+        let east = load_for_probe(&c, "east")?.channel;
+        assert_eq!(east["default_models"], json!(["base"]));
+        assert_eq!(east["models"], json!(["base", "extra"]));
+        assert_eq!(east["paused_models"], json!(["extra"]));
+        // An unrelated policy that cannot be decoded must not break this probe.
+        c.execute_batch(
+            r#"INSERT INTO catalog_changes(kind,target,actor_id,after_json,created_at)
+               VALUES('model','unrelated',1,'[]',2);
+               UPDATE accounts SET meta='{"model_routes":{"replacement":"a"}}' WHERE channel='east';"#,
+        )?;
+        assert!(load_for_probe(&c, "west").is_err());
+        let updated = load_for_probe(&c, "east")?.channel;
+        assert_eq!(updated["models"], json!(["base", "replacement"]));
+        assert_eq!(updated["weight"], 4);
+        Ok(())
+    }
+
+    #[test]
+    fn import_policy_ids_query_each_fully_mapped_model_once() {
+        let models: Vec<_> = (0..1000).map(|n| format!("m{n}")).collect();
+        let mut config = json!({"models":models,"model_map":{}});
+        for id in &models {
+            config["model_map"][id] = json!(format!("upstream-{id}"));
+        }
+        assert_eq!(import_policy_ids(&config), models);
+    }
+
+    #[test]
+    fn import_policy_ids_skip_non_string_models() {
+        let config = json!({"models":[null,"current",7,false],"model_map":{"legacy":"target"}});
+        assert_eq!(import_policy_ids(&config), ["current", "legacy"]);
+    }
+
+    #[test]
+    fn import_version_changes_when_a_mapping_only_model_is_deleted() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute(
+            "CREATE TABLE catalog_changes(id INTEGER PRIMARY KEY,kind TEXT,target TEXT,after_json TEXT)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO catalog_changes(kind,target) VALUES('model','legacy')",
+            [],
+        )
+        .unwrap();
+        let mut config = json!({"models":["current"],"model_map":{"legacy":"old-target"}});
+        let expected = import_version(&config, &Value::Null);
+        let rules = policies_for(&c, &import_policy_ids(&config)).unwrap();
+        filter_deleted(&mut config, &rules);
+        assert_eq!(config["model_map"], json!({}));
+        assert_eq!(config["models"], json!(["current"]));
+        assert_ne!(import_version(&config, &Value::Null), expected);
+    }
 
     #[test]
     fn param_override_merges_and_protects_model_stream() {

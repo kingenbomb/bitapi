@@ -49,6 +49,7 @@ fn config(path: &Path) -> Config {
 #[derive(Clone, Default)]
 struct Mock {
     count: Arc<AtomicUsize>,
+    responses: Arc<AtomicUsize>,
     inside: Arc<Notify>,
     go: Arc<Notify>,
 }
@@ -115,24 +116,15 @@ async fn value(r: reqwest::Response) -> Value {
     assert!(status.is_success(), "{status}: {v}");
     v
 }
-// Destructive fixtures are confined to randomly named databases in a
-// disposable local PostgreSQL container. The server disappears with its tmpfs.
-async fn test_database(url: &str) -> url::Url {
-    let mut target = url::Url::parse(url).unwrap();
-    assert!(target.query().is_none() && target.fragment().is_none());
-    let config: tokio_postgres::Config = url.parse().unwrap();
-    assert!(matches!(config.get_hosts(),[tokio_postgres::config::Host::Tcp(h)] if h=="127.0.0.1"));
-    assert!(config.get_hostaddrs().is_empty());
-    assert_eq!(config.get_dbname(), Some("postgres"));
-    let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    let name = format!("test_{:032x}", rand::random::<u128>());
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .unwrap();
-    target.set_path(&name);
-    target
+#[path = "support/postgres.rs"]
+mod postgres;
+use postgres::test_database;
+
+fn long_injected_id() -> String {
+    // A repeated character would compress into a PostgreSQL B-tree entry.
+    (0..128)
+        .map(|_| format!("{:032x}", rand::random::<u128>()))
+        .collect()
 }
 
 #[tokio::test]
@@ -142,10 +134,14 @@ async fn offline_postgres_import_is_atomic_and_keeps_history() {
     let target = test_database(&std::env::var("BITAPI_PG_TEST_URL").unwrap()).await;
     let path = config(dir.path()).path;
     let source = App::open(config(dir.path())).unwrap();
-    source.db.run(|c|db::write(c,|tx|{
+    let legacy_id = long_injected_id();
+    let snapshot = json!({"injected_account_id":legacy_id}).to_string();
+    source.db.run(move |c|db::write(c,|tx|{
         tx.execute("INSERT INTO case_files VALUES(77,'name','digest',3,X'FF000A')",[])?;
         tx.execute("INSERT INTO usage_logs(user_id,model,input_tokens,output_tokens,actual_cost,created_at,pricing_snapshot)
             VALUES(1,'x',5,7,0.0125,100,'legacy'),(1,'x',6,4,NULL,101,NULL)",[])?;
+        tx.execute("INSERT INTO usage_logs(user_id,channel,model,actual_cost,created_at,pricing_snapshot)
+            VALUES(1,'east','long-marker',0.125,102,?)",[snapshot])?;
         tx.execute("UPDATE sqlite_sequence SET seq=90 WHERE name='usage_logs'",[])?;
         tx.execute("UPDATE users SET display_name='invalid'||char(0)||'text'",[])?;
         Ok(())
@@ -213,18 +209,21 @@ async fn offline_postgres_import_is_atomic_and_keeps_history() {
     );
     vault.execute("INSERT INTO guard_queue(owner,revision,expires,state,payload) SELECT owner,revision,expires,state,payload FROM guard_queue",[]).unwrap();
     assert_eq!(vault.last_insert_rowid(), 46);
-    app.db.run(|c|{
-        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,2);
+    app.db.run(move |c|{
+        let long = db::one(c,"SELECT actual_cost,json_extract(pricing_snapshot,'$.injected_account_id') marker FROM usage_logs WHERE id=3",[])?;
+        assert_eq!(long["marker"], legacy_id);
+        assert_eq!(long["actual_cost"], 0.125);
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,3);
         assert_eq!(db::scalar(c,"SELECT count(*) FROM usage_logs WHERE actual_cost IS NULL",[])?,1);
         assert_eq!(db::one(c,"SELECT actual_cost FROM usage_logs WHERE id=1",[])?["actual_cost"],0.0125);
         assert_eq!(c.query_row("SELECT content FROM case_files",[],|r|r.get::<Vec<u8>>(0))?,[255,0,10]);
         c.execute("INSERT INTO usage_logs(user_id,model,input_tokens,output_tokens,created_at) VALUES(1,'x',1,1,110)",[])?;
         assert_eq!(c.last_insert_rowid(),91);
-        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,3);
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,4);
         c.execute("UPDATE usage_logs SET model='changed' WHERE id=1",[])?;
         assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_daily WHERE model='changed'",[])?,1);
         c.execute("DELETE FROM usage_logs WHERE id=91",[])?;
-        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,2);
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,3);
         Ok(())
     }).await.unwrap();
     let old =
@@ -262,9 +261,12 @@ impl TestSite {
         };
         let mock = Mock::default();
         let m = mock.clone();
+        let responses = mock.responses.clone();
         let upstream = spawn(
             Router::new()
-                .route("/v1/responses",post(|h:HeaderMap,Json(b):Json<Value>|async move {
+                .route("/v1/responses",post(move|h:HeaderMap,Json(b):Json<Value>|{
+                    responses.fetch_add(1, Ordering::SeqCst);
+                    async move {
                     assert_eq!(h["authorization"], "Bearer fake-upstream");
                     assert_eq!(b["model"],"upstream");
                     assert_eq!(b["input"],"test");
@@ -273,7 +275,7 @@ impl TestSite {
                         let event=json!({"type":"response.completed","response":response});
                         ([("content-type","text/event-stream")],format!("data: {event}\n\n")).into_response()
                     }else{Json(response).into_response()}
-                }))
+                }}))
                 .route("/v1/responses/compact",post(|Json(b):Json<Value>|async move{
                     assert_eq!(b["model"],"upstream");
                     Json(json!({"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"sample"}],"usage":{"input_tokens":1,"output_tokens":1}}))
@@ -391,7 +393,15 @@ async fn usage_and_keys_preserve_adjacent_large_ids_without_exposing_private_ids
                         rusqlite::params![id, id, bit_api::now(), id, json!({
                             "request_id": format!("history-{id}"),
                             "upstream_request_id": format!("internal-{id}"),
+                            "injected_account_id": (id + 100).to_string(),
                         }).to_string()],
+                    )?;
+                }
+                // PostgreSQL identity sequences do not advance on explicit fixture IDs.
+                if tx.is_postgres() {
+                    tx.execute_batch(
+                        "SELECT setval(pg_get_serial_sequence('api_keys','id'),max(id)) FROM api_keys;
+                         SELECT setval(pg_get_serial_sequence('usage_logs','id'),max(id)) FROM usage_logs;",
                     )?;
                 }
                 Ok(())
@@ -436,8 +446,15 @@ async fn usage_and_keys_preserve_adjacent_large_ids_without_exposing_private_ids
             if field == "recent" {
                 assert!(row.get("upstream_account_id").is_none());
                 assert!(row.get("upstream_account_id_str").is_none());
+                assert!(row["pricing_snapshot"].get("injected_account_id").is_none());
+                assert!(!csv.contains("injected_account_id"));
+                assert!(!csv.contains(&(id + 100).to_string()));
             } else {
                 assert_eq!(row["upstream_account_id_str"].as_str(), exact.as_deref());
+                assert_eq!(
+                    row["pricing_snapshot"]["injected_account_id"],
+                    (id + 100).to_string()
+                );
             }
         }
     }
@@ -463,9 +480,17 @@ async fn usage_and_keys_preserve_adjacent_large_ids_without_exposing_private_ids
     assert_eq!(keys["keys"][0]["id"], chosen);
     close(&keys["keys"][0]["used_quota"], 0.3);
     close(&keys["keys"][1]["used_quota"], 0.0);
+    let usage = s.get(&format!("usage?api_key_id={chosen}")).await;
+    assert_eq!(usage["total"], 2);
+    let latest = &usage["recent"][0];
+    assert_eq!(latest["id"], FIRST + 2);
+    assert_eq!(latest["id_str"], (FIRST + 2).to_string());
+    assert_eq!(latest["api_key_id"], chosen);
+    let previous = &usage["recent"][1];
+    assert_eq!(previous["id"], chosen);
     assert_eq!(
-        s.get(&format!("usage?api_key_id={chosen}")).await["total"],
-        2
+        previous["pricing_snapshot"]["request_id"],
+        format!("history-{chosen}")
     );
     assert_eq!(
         s.get(&format!("usage?api_key_id={FIRST}")).await["total"],
@@ -553,6 +578,7 @@ async fn admin_usage_links_preserve_the_user_and_ledger_entry() {
     let referrals = s
         .get(&format!("admin/checkout/referrals/users?owner={ID}"))
         .await;
+    assert_eq!(referrals["total"], 1);
     assert_eq!(referrals["items"][0]["id_str"], ID.to_string());
     let queue = s.get("ops/funds").await;
     assert_eq!(queue["items"][0]["id_str"], ID.to_string());
@@ -1219,6 +1245,212 @@ async fn pool_quota_applies_to_detail_filter_and_summary() {
 }
 
 #[tokio::test]
+async fn responses_conversion_failure_preserves_rpm_until_chat_is_sent() {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE accounts SET base_rpm=1 WHERE id=1", [])?;
+            c.execute(
+                "UPDATE channels SET param_override=? WHERE name='demo'",
+                [json!({"tools":[{"type":"web_search"}]}).to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let probe = |endpoint: &str| {
+        s.client
+            .post(format!("{}/api/admin/channels/demo/test", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"endpoint":endpoint}))
+            .send()
+    };
+    let failed = value(probe("responses").await.unwrap()).await;
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["error"], "原生工具请使用 Responses 接口");
+    assert_eq!(s.mock.responses.load(Ordering::SeqCst), 0);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+
+    let chat = value(probe("chat").await.unwrap()).await;
+    assert_eq!(chat["ok"], true);
+    assert_eq!(chat["reply"], "ok");
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe("chat").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn rejected_image_preflight_leaves_the_account_rpm_for_a_chat_probe() {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| c.execute("UPDATE accounts SET base_rpm=1 WHERE id=1", []))
+        .await
+        .unwrap();
+    let probe = |action: &str| {
+        s.client
+            .post(format!("{}/api/admin/pool/accounts/1/{action}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"model":"local","prompt":"fixture"}))
+            .send()
+    };
+    let image = probe("test-image").await.unwrap();
+    assert_eq!(image.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+
+    let chat = value(probe("test").await.unwrap()).await;
+    assert_eq!(chat["ok"], true);
+    assert_eq!(chat["reply"], "ok");
+    assert_eq!(chat["account_id"], 1);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe("test").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn ranked_probe_batches_wide_selections_and_keeps_the_first_busy_model() {
+    let s = TestSite::new().await;
+    let mut models = vec!["missing".to_owned(), "local".to_owned(), "last".to_owned()];
+    models.extend((0..997).map(|n| format!("alias-{n}")));
+    let mut routes = json!({"local":"upstream","last":"upstream"});
+    for id in &models[3..] {
+        routes[id] = json!(id);
+    }
+    assert_eq!(routes.as_object().unwrap().len(), 999);
+    let expected = s.app.db.run(move |c| db::write(c, |tx| {
+        tx.execute(r#"UPDATE channels SET models=?,model_map='{"local":"upstream","last":"upstream"}' WHERE name='demo'"#,
+            [json!(models).to_string()])?;
+        // The last model has higher account priority than every local Key.
+        tx.execute(r#"UPDATE accounts SET priority=1,meta='{"model_routes":{"last":"upstream"}}' WHERE id=1"#,[])?;
+        let members = (1..=66).collect::<Vec<_>>();
+        tx.execute(r#"INSERT INTO accounts(channel,identity,status,secret,meta,priority,quota_limit,base_rpm,group_ids)
+            SELECT 'demo','ranked-'||value,'active','{"api_key":"fake-upstream"}',?,2,1,1,'[1]' FROM json_each(?)"#,
+            rusqlite::params![json!({"model_routes":routes}).to_string(),json!(members).to_string()])?;
+        tx.execute("INSERT INTO usage_logs(user_id,upstream_account_id,account_cost,created_at,model)
+            SELECT 1,id,1,unixepoch(),'local' FROM accounts WHERE id BETWEEN 2 AND 66",[])?;
+        tx.execute(r#"INSERT INTO accounts(channel,identity,status,secret,meta)
+            VALUES('demo','paused','active','{"api_key":"unused"}','{"admin_paused":true}'),
+                  ('demo','stale','active','{"api_key":"unused"}','{"model_routes":{"missing":"stale"}}')"#,[])?;
+        db::one(tx, "SELECT (SELECT identity FROM accounts WHERE id=67) local_identity,
+                            (SELECT identity FROM accounts WHERE id=1) last_identity", [])
+    })).await.unwrap();
+    let path = "admin/channels/demo/test";
+    let first = s.post(path, json!({})).await;
+    assert_eq!(first["model"], "local");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["reply"], "ok");
+    assert_eq!(
+        first["identity"],
+        expected["local_identity"].as_str().unwrap()
+    );
+    let busy = s
+        .client
+        .post(format!("{}/api/{path}", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "INSERT INTO usage_logs(user_id,upstream_account_id,account_cost,created_at,model)
+            VALUES(1,67,1,unixepoch(),'local')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let last = s.post(path, json!({})).await;
+    assert_eq!(last["model"], "last");
+    assert_eq!(last["ok"], true);
+    assert_eq!(last["reply"], "ok");
+    assert_eq!(
+        last["identity"],
+        expected["last_identity"].as_str().unwrap()
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn wide_key_limits_keep_exact_targets_and_reject_invalid_selections() {
+    let s = TestSite::new().await;
+    let mut routes = json!({});
+    for i in 0..998 {
+        routes[format!("alias-{i}")] = json!("mapped");
+    }
+    let set = |selection: Value| {
+        s.app.db.run(move |c| {
+            c.execute(
+                "UPDATE accounts SET quota_limit=0.001,meta=? WHERE id=1",
+                [json!({"model_routes":selection}).to_string()],
+            )?;
+            Ok(())
+        })
+    };
+    routes["local"] = json!("stale");
+    for (rid, selection) in [
+        ("mismatch", routes.clone()),
+        ("malformed", json!("{")),
+        ("empty", json!({})),
+    ] {
+        set(selection).await.unwrap();
+        let reply = s
+            .call(rid, "invalid selection", false, 20)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    routes["local"] = json!("upstream");
+    let encoded = json!(routes.to_string());
+    set(routes).await.unwrap();
+    value(
+        s.call("wide-match", "match", false, 20)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let blocked = s
+        .call("wide-blocked", "different", false, 20)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    set(encoded).await.unwrap();
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+        "UPDATE accounts SET quota_reset_log_id=(SELECT max(id) FROM usage_logs) WHERE id=1", []
+    )
+        })
+        .await
+        .unwrap();
+    value(
+        s.call("legacy-string-match", "encoded selection", false, 20)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn pool_stock_and_versions_group_identical_routes_without_losing_member_state() {
     let s = TestSite::new().await;
     s.post(
@@ -1534,6 +1766,42 @@ async fn provider_failure_retains_safe_reason_without_provider_text() {
     );
     assert!(!usage.to_string().contains("private provider text"));
     close(&s.get("billing").await["balance"], 1.);
+}
+
+#[tokio::test]
+async fn team_key_filters_distinguish_ids_across_the_int32_boundary() {
+    const TEAM: i64 = i32::MAX as i64 + 1;
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            db::write(c, |tx| {
+                for id in [TEAM - 1, TEAM] {
+                    tx.execute(
+                        "INSERT INTO teams(id,name,owner_id,created) VALUES(?,'fixture',1,?)",
+                        [id, bit_api::now()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO team_members(team_id,user_id,joined) VALUES(?,1,?)",
+                        [id, bit_api::now()],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    for id in [TEAM - 1, TEAM] {
+        s.post(&format!("teams/{id}/keys"), json!({"name":id.to_string()}))
+            .await;
+    }
+    for id in [TEAM - 1, TEAM] {
+        let page = s.get(&format!("keys?team_id={id}")).await;
+        assert_eq!(page["team_scopes"].as_object().unwrap().len(), 1);
+        assert_eq!(page["stats"]["total"], 1);
+        assert_eq!(page["keys"][0]["team_id"], id);
+        assert_eq!(page["keys"][0]["name"], id.to_string());
+    }
 }
 
 #[tokio::test]
@@ -2466,8 +2734,293 @@ async fn duration_cards_and_redacted_audit() {
 }
 
 #[tokio::test]
+async fn monitor_records_upstream_http_409_but_discards_local_conflicts() {
+    let s = TestSite::new().await;
+    let plugin = "admin/plugins/providers/anthropic-messages";
+    s.post(plugin, json!({"action":"install"})).await;
+    s.post(plugin, json!({"action":"enable"})).await;
+    let address = spawn(Router::new().route(
+        "/messages",
+        post(|h: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(h["x-api-key"], "fake-upstream");
+            assert_eq!(body["model"], "upstream");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error":{"code":"model_not_found","message":"private provider text"}})),
+            )
+        }),
+    ))
+    .await;
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE channels SET type='anthropic-messages',base_url=?,chat_path='/messages' WHERE name='demo'",
+                [address],
+            )?;
+            // This credential fails the local authorization check before
+            // dispatch. Its conflict must not become a provider incident.
+            c.execute_batch(
+                r#"INSERT INTO channels(name,type,base_url,models)
+                   VALUES('gpt','gpt','http://127.0.0.1:1/v1','["local"]');
+                   INSERT INTO accounts(channel,identity,status,secret,meta)
+                   VALUES('gpt','fixture','active','{"native":"invalid"}','{"pool_gpt_manifest":{"models":["local"]}}');"#,
+            )?;
+            db::put_setting(c, "published_site", &json!({"features":{"probes":true}}))
+        })
+        .await
+        .unwrap();
+    assert_only_upstream_conflict_recorded(&s, "gpt").await;
+}
+
+#[tokio::test]
+async fn successful_account_probe_preserves_other_models_inventory_revision() {
+    let s = TestSite::new().await;
+    let (read, ready) = tokio::sync::oneshot::channel();
+    let (completed, wait) = std::sync::mpsc::channel();
+    let observe = s.app.db.run(move |c| {
+        db::write(c, |tx| {
+            tx.execute_batch(
+                r#"UPDATE channels SET models='["unavailable","local"]' WHERE name='demo';
+                   UPDATE accounts SET status='active',last_error='previous',token=NULL,
+                       meta='{"model_routes":{"local":"upstream"}}' WHERE id=1;"#,
+            )
+        })?;
+        let revision = |name: &str| {
+            db::scalar(
+                c,
+                "SELECT revision FROM monitor_inventory WHERE channel=?",
+                [name],
+            )
+        };
+        // Keep the monitor's connection, but release its read snapshot before
+        // the other connection probes the only credential (local only).
+        let before = revision("demo")?;
+        read.send(()).unwrap();
+        wait.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(revision("demo")?, before);
+        assert_eq!(
+            db::scalar(
+                c,
+                "SELECT count(*) FROM accounts WHERE id=1 AND last_check>0 AND last_error=''",
+                []
+            )?,
+            1
+        );
+        db::write(c, |tx| {
+            // Same check time, two real changes through NULL and a no-op.
+            tx.execute(
+                "UPDATE accounts SET token='fixture',last_check=42 WHERE id=1",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE accounts SET token=NULL,last_check=42 WHERE id=1",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE accounts SET token=NULL,status=status WHERE id=1",
+                [],
+            )?;
+            assert_eq!(revision("demo")?, before + 2);
+            tx.execute(
+                "UPDATE accounts SET channel='moved',status='cooldown' WHERE id=1",
+                [],
+            )?;
+            assert_eq!(revision("demo")?, before + 3);
+            assert_eq!(revision("moved")?, 1);
+            tx.execute(
+                "INSERT INTO accounts(channel,identity) VALUES('moved','extra')",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM accounts WHERE channel='moved' AND identity='extra'",
+                [],
+            )?;
+            assert_eq!(revision("moved")?, 3);
+            Ok(())
+        })
+    });
+    let probe = async {
+        ready.await.unwrap();
+        let result = s
+            .post("admin/pool/accounts/1/test", json!({"model":"local"}))
+            .await;
+        assert_eq!(result["ok"], true);
+        completed.send(()).unwrap();
+    };
+    let (observed, ()) = tokio::join!(observe, probe);
+    observed.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires BITAPI_PG_TEST_URL on a disposable PostgreSQL 16+ server"]
+async fn postgres_inventory_writer_waits_before_taking_the_second_account() {
+    let s = TestSite::new().await;
+    let url = s.postgres.as_ref().unwrap();
+    let (live, connection) = tokio_postgres::connect(url.as_str(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let pid: i32 = live
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    live.batch_execute(
+        "SET lock_timeout='5s';
+        INSERT INTO bitapi.accounts(channel,identity,status) VALUES
+            ('test-lock','A','active'),('test-lock','B','active')",
+    )
+    .await
+    .unwrap();
+    let (signal, held) = tokio::sync::oneshot::channel();
+    let admin = s.app.db.run(move |c| {
+        db::write(c, |tx| {
+            // Hold A and its channel's revision. The concurrent rejection of B
+            // must wait at the statement boundary, before acquiring B itself.
+            assert_eq!(
+                tx.execute(
+                    "UPDATE accounts SET meta='{}' WHERE channel='test-lock' AND identity='A'",
+                    []
+                )?,
+                1
+            );
+            signal.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while db::scalar(
+                tx,
+                "SELECT count(*) FROM pg_locks WHERE pid=? AND NOT granted AND locktype='advisory'",
+                [pid],
+            )? == 0
+            {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(3),
+                    "standalone update did not wait for the administrative transaction"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                tx.execute(
+                    "UPDATE accounts SET meta='{}' WHERE channel='test-lock' AND identity='B'",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+    });
+    let reject = async {
+        held.await.unwrap();
+        live.execute("UPDATE bitapi.accounts SET status='cooldown' WHERE channel='test-lock' AND identity='B'", &[]).await
+    };
+    let (admin, rejected) = tokio::join!(admin, reject);
+    admin.unwrap();
+    assert_eq!(rejected.unwrap(), 1);
+    let row = live
+        .query_one(
+            "SELECT meta,status FROM bitapi.accounts WHERE channel='test-lock' AND identity='B'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "{}");
+    assert_eq!(row.get::<_, String>(1), "cooldown");
+}
+
+#[tokio::test]
+async fn monitor_records_parallel_unavailable_channels() {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            db::write(c, |tx| {
+                db::put_setting(tx, "published_site", &json!({"features":{"probes":true}}))?;
+                db::put_setting(tx, "disabled_channels", &json!(["demo"]))?;
+                for i in 1..=24 {
+                    tx.execute(
+                        "INSERT INTO channels(name,type,base_url,models) VALUES(?,'openai','http://127.0.0.1:1/v1','[\"alpha\"]')",
+                        [format!("empty-{i}")],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    for n in 1..=2 {
+        run_monitor(&s).await;
+        s.app
+            .db
+            .run(move |c| {
+                assert_eq!(
+                    db::scalar(c, "SELECT count(*) FROM model_status WHERE ok=-1", [])?,
+                    n * 24
+                );
+                assert_eq!(
+                    db::scalar(
+                        c,
+                        "SELECT count(DISTINCT channel) FROM model_status WHERE ok=-1",
+                        []
+                    )?,
+                    24
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+}
+
+async fn run_monitor(s: &TestSite) {
+    let run = s.post("admin/model-status/run", json!({})).await;
+    assert_eq!(run["started"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while s.get("admin/model-status").await["running"] != false {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_only_upstream_conflict_recorded(s: &TestSite, local: &str) {
+    let settings = s.get("admin/model-status/settings").await;
+    assert_eq!(settings["targets"][0]["channels"], json!(["demo", local]));
+    run_monitor(s).await;
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(
+                db::rows(c, "SELECT channel,ok,error FROM model_status", [])?,
+                vec![json!({"channel":"demo","ok":0,"error":"上游返回 HTTP 409"})]
+            );
+            assert_eq!(
+                db::rows(c, "SELECT channel,signal FROM service_incidents", [])?,
+                vec![json!({"channel":"demo","signal":"failed"})]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
     let s = TestSite::new().await;
+    // A legacy manifest may list the same model more than once.
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE channels SET models=? WHERE name='demo'",
+                [json!(["local", "other", "local"]).to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let manual = || {
         s.client
             .post(format!("{}/api/admin/model-status/run", s.root))
@@ -2479,6 +3032,7 @@ async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
     );
     let before = s.get("admin/model-status/settings").await;
     assert_eq!(before["targets"][0]["model"], "local");
+    assert_eq!(before["targets"][0]["channels"], json!(["demo"]));
     let save = |b: &Value| {
         s.client
             .put(format!("{}/api/admin/model-status/settings", s.root))
@@ -2508,6 +3062,8 @@ async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     }
     let latest = s.get("admin/model-status").await;
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(latest["rows"].as_array().unwrap().len(), 1);
     assert_eq!(latest["rows"][0]["ok"], 1);
     assert_eq!(latest["rows"][0]["heartbeats"][23]["grade"], 1);
     let guest = || s.client.get(format!("{}/api/models", s.root));
@@ -2524,6 +3080,86 @@ async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
     let public = value(guest().send().await.unwrap()).await;
     assert_eq!(public["data"][0]["status"]["ok"], 1);
     assert!(public["data"][0]["status"].get("channels").is_none());
+
+    // An in-flight sample must not enter history or change incidents once
+    // the selected channel goes offline, even if the upstream replies 200.
+    assert_eq!(value(manual().send().await.unwrap()).await["started"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), s.mock.inside.notified())
+        .await
+        .unwrap();
+    s.app
+        .db
+        .run(|c| db::put_setting(c, "disabled_channels", &json!(["demo"])))
+        .await
+        .unwrap();
+    s.mock.go.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while s.get("admin/model-status").await["running"] != false {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(db::scalar(c, "SELECT count(*) FROM model_status", [])?, 1);
+            assert_eq!(
+                db::scalar(c, "SELECT count(*) FROM service_incidents", [])?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // A transport error is a failed sample, including when no HTTP response
+    // was received. The monitor stores a safe message and opens one incident.
+    let broken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", broken.local_addr().unwrap());
+    s.app
+        .db
+        .run(move |c| {
+            db::put_setting(c, "disabled_channels", &json!([]))?;
+            c.execute("UPDATE channels SET base_url=? WHERE name='demo'", [url])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(value(manual().send().await.unwrap()).await["started"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        drop(broken.accept().await.unwrap());
+        drop(broken);
+        while s.get("admin/model-status").await["running"] != false {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(db::scalar(c, "SELECT count(*) FROM model_status", [])?, 2);
+            assert_eq!(
+                db::one(
+                    c,
+                    "SELECT ok,error FROM model_status ORDER BY id DESC LIMIT 1",
+                    [],
+                )?,
+                json!({"ok":0,"error":"上游请求失败"})
+            );
+            assert_eq!(
+                db::one(
+                    c,
+                    "SELECT state,signal,occurrences FROM service_incidents",
+                    [],
+                )?,
+                json!({"state":"open","signal":"failed","occurrences":1})
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert_eq!(s.get("usage").await["total"], 0);
     close(&s.get("wallet").await["summary"]["balance"], 1.);
 }
@@ -2974,7 +3610,8 @@ async fn shared_key_requires_successful_probe_and_awards_once() {
         .run(|c| {
             db::scalar(
                 c,
-                "SELECT id FROM accounts WHERE json_extract(meta,'$.shared_by')=1",
+                "SELECT id FROM accounts WHERE json_type(meta,'$.shared_by')='integer'
+                 AND CAST(json_extract(meta,'$.shared_by') AS TEXT)='1'",
                 [],
             )
         })
@@ -3583,6 +4220,282 @@ async fn channel_probes_check_stream_completion_and_keep_offline_routes_private(
 }
 
 #[tokio::test]
+async fn ordinary_channel_probes_respect_each_contributions_verified_models() {
+    let s = TestSite::new().await;
+    let channel = "admin/channels/demo/test";
+    let account = "admin/pool/accounts/1/test";
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                r#"UPDATE channels SET models='["other","local"]' WHERE name='demo'"#,
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Price both models and use an unrestricted user Key, so only the
+    // contribution's verification scope can exclude the second model.
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"other","billing_mode":"per_request","per_request_price":0.01}),
+    )
+    .await;
+    let key = s.post("keys", json!({"name":"check-donations"})).await;
+    let key = key["key"].as_str().unwrap();
+    let other = || {
+        s.client
+            .post(format!("{}/v1/chat/completions", s.root))
+            .bearer_auth(key)
+            .json(&json!({"model":"other","messages":[{"role":"user","content":"hello"}],"max_tokens":1}))
+            .send()
+    };
+    for meta in [
+        json!({"shared_by":9,"probe_model":"local"}),
+        json!({"shared_by":"9","probe_model":"local"}),
+        json!({"shared_by":"legacy-owner","probe_model":"local"}),
+        json!({"shared_by":9,"probe_model":"other","verified_models":["upstream"]}),
+        json!({"shared_by":9,"shared_key":false,"shared_models":["local"],
+            "model_routes":{"other":"other","local":"upstream"}}),
+    ] {
+        let owner = if meta["shared_by"] == "legacy-owner" {
+            json!("legacy-owner")
+        } else {
+            json!(9)
+        };
+        s.app
+            .db
+            .run(move |c| c.execute("UPDATE accounts SET meta=? WHERE id=1", [meta.to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get("admin/share/contributions").await["contributions"][0]["shared_by"],
+            owner
+        );
+        assert_eq!(
+            s.get("admin/pool/accounts/1").await["account"]["shared_key"],
+            true
+        );
+        assert_eq!(
+            s.get("admin/pool/accounts/1").await["account"]["test_models"],
+            json!(["local"])
+        );
+        let models = s.get("admin/pool/accounts/1/models").await;
+        assert_eq!(models["models"].as_array().unwrap().len(), 1);
+        assert_eq!(models["models"][0]["id"], "local");
+        assert_eq!(
+            s.get("admin/channels").await["channels"][0]["available_models"],
+            json!(["local"])
+        );
+        assert_eq!(s.get("keys").await["available_models"], json!(["local"]));
+        let public = value(
+            s.client
+                .get(format!("{}/v1/models", s.root))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(public["data"].as_array().unwrap().len(), 1);
+        assert_eq!(public["data"][0]["id"], "local");
+        assert_eq!(
+            other().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for (path, status) in [(account, 400), (channel, 503)] {
+            let rejected = s
+                .client
+                .post(format!("{}/api/{path}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({"model":"other"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), status);
+            let report = s.post(path, json!({})).await;
+            assert_eq!(report["model"], "local", "{report}");
+            assert_eq!(report["ok"], true, "{report}");
+        }
+        let explicit = s.post(channel, json!({"model":"local"})).await;
+        assert_eq!(explicit["reply"], "ok", "{explicit}");
+    }
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 15);
+    let local = value(
+        s.call("verified-local", "hello", false, 1)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(local["choices"][0]["message"]["content"], "ok");
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                r#"UPDATE accounts SET meta='{"shared_by":9,"probe_model":"removed"}' WHERE id=1"#,
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    let stock = s.get("admin/channels").await;
+    assert_eq!(stock["channels"][0]["available_models"], json!([]));
+    assert_eq!(stock["channels"][0]["pool"]["available"], 0);
+    assert_eq!(s.get("admin/pool?schedulable=true").await["total"], 0);
+    assert_eq!(
+        s.get("admin/pool/accounts/1").await["account"]["schedulable"],
+        false
+    );
+    assert_eq!(s.get("keys").await["available_models"], json!([]));
+
+    // The donor and an ordinary Key both inherit the same channel mappings.
+    // Verification of a public alias applies only to the donor, not its peers.
+    s.app.db.run(|c| {
+        c.execute(r#"UPDATE channels SET model_map='{"other":"upstream","local":"upstream"}' WHERE name='demo'"#, [])?;
+        c.execute(r#"UPDATE accounts SET priority=1,meta='{"shared_by":9,"probe_model":"local"}' WHERE id=1"#, [])?;
+        c.execute(r#"INSERT INTO accounts(channel,identity,status,priority,secret,group_ids)
+            VALUES('demo','ordinary','active',2,'{"api_key":"fake-upstream"}','[1]')"#, [])?;
+        Ok(())
+    }).await.unwrap();
+    let report = s.post(channel, json!({})).await;
+    assert_eq!(report["model"], "other", "{report}");
+    assert_eq!(report["identity"], "ordinary");
+    assert_eq!(report["ok"], true);
+    assert_eq!(
+        s.get("keys").await["available_models"],
+        json!(["local", "other"])
+    );
+    assert_eq!(
+        s.get("admin/channels").await["channels"][0]["available_models"],
+        json!(["other", "local"])
+    );
+    value(other().await.unwrap()).await;
+    let routed = s
+        .app
+        .db
+        .run(|c| {
+            db::one(
+                c,
+                "SELECT identity FROM usage_logs l JOIN accounts a ON a.id=l.upstream_account_id
+            WHERE l.model='other' ORDER BY l.id DESC LIMIT 1",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed["identity"], "ordinary");
+}
+
+#[tokio::test]
+async fn dedicated_shared_stock_requires_the_selected_target_to_be_verified() {
+    let s = TestSite::new().await;
+    let proxy_id = s
+        .app
+        .db
+        .run(|c| {
+            c.execute("UPDATE channels SET shared_key=1 WHERE name='demo'", [])?;
+            c.execute(
+                "INSERT INTO pool_proxies(name,url,enabled) VALUES('fixture','http://127.0.0.1:1',1)",
+                [],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+        .unwrap();
+    for (verified, limit, kind, proxy) in [
+        ("old", 0, "apikey", None),
+        ("old", 1, "apikey", None),
+        ("new", 1, "apikey", None),
+        ("new", 0, "apikey", None),
+        ("new", 0, "oauth", None),
+        ("new", 1, "oauth", None),
+        ("new", 0, "oauth", Some(proxy_id)),
+        ("new", 1, "oauth", Some(proxy_id)),
+        ("new", 0, "apikey", Some(proxy_id)),
+    ] {
+        let meta = json!({"shared_key":1,"shared_by":"9","model_routes":{"local":"new"},
+            "verified_models":[verified]});
+        s.app
+            .db
+            .run(move |c| {
+                c.execute(
+                    "UPDATE accounts SET meta=?,quota_limit=?,account_type=?,proxy_id=? WHERE id=1",
+                    rusqlite::params![meta.to_string(), limit, kind, proxy],
+                )
+            })
+            .await
+            .unwrap();
+        let ready = verified == "new" && proxy.is_none();
+        let count = i64::from(ready);
+        let available = if ready { json!(["local"]) } else { json!([]) };
+        if !ready {
+            let probe = s
+                .client
+                .post(format!("{}/api/admin/channels/demo/test", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(probe.status(), 503);
+        }
+        let detail = s.get("admin/pool/accounts/1").await;
+        assert_eq!(detail["account"]["account_type"], kind);
+        assert_eq!(detail["account"]["schedulable"], ready);
+        assert_eq!(s.get("keys").await["available_models"], available);
+        let stock = s.get("admin/channels").await;
+        assert_eq!(stock["channels"][0]["available_models"], available);
+        assert_eq!(stock["channels"][0]["pool"]["available"], count);
+        assert_eq!(s.get("admin/pool?schedulable=true").await["total"], count);
+        assert_eq!(
+            s.get("admin/pool?schedulable=false").await["total"],
+            1 - count
+        );
+        assert_eq!(
+            s.get("admin/pool/summary").await["totals"]["schedulable"],
+            count
+        );
+        let board = s.get("admin/pool?view=dashboard&schedulable=true").await;
+        assert_eq!(board["total"], count);
+        assert_eq!(board["summary"]["totals"]["schedulable"], count);
+        assert_eq!(board["channel_report"], stock);
+        for ids_only in [false, true] {
+            let preview = s
+                .post(
+                    "admin/pool/preview",
+                    json!({"ids_only":ids_only,"filters":{"channel":"demo","schedulable":true}}),
+                )
+                .await;
+            assert_eq!(preview["count"], count);
+            let items = &preview[if ids_only { "ids" } else { "targets" }];
+            assert_eq!(items.as_array().unwrap().len(), count as usize);
+        }
+        if proxy.is_some() {
+            let probe = s
+                .client
+                .post(format!("{}/api/admin/pool/accounts/1/test", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({"model":"local"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(probe.status(), 503);
+            let request = s.call(&format!("shared-proxy-{kind}-{limit}"), "hello", false, 1);
+            assert_eq!(request.send().await.unwrap().status(), 503);
+        } else if kind == "oauth" {
+            let probe = s
+                .post("admin/pool/accounts/1/test", json!({"model":"local"}))
+                .await;
+            assert_eq!(probe["model"], "local");
+            assert_eq!(probe["error"], "请使用公网 HTTPS 地址");
+        }
+    }
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn shared_endpoint_probes_keep_public_address_and_endpoint_checks() {
     let s = TestSite::new().await;
     // Convert only the temporary local fixture. The loopback server must
@@ -3629,6 +4542,9 @@ async fn shared_endpoint_probes_keep_public_address_and_endpoint_checks() {
         assert_eq!(report["error"], "请使用公网 HTTPS 地址");
         assert!(!report.to_string().contains("fake-upstream"));
     }
+    let fallback = s.post("admin/channels/demo/test", json!({})).await;
+    assert_eq!(fallback["model"], "local");
+    assert_eq!(fallback["error"], "请使用公网 HTTPS 地址");
     let r = s
         .client
         .post(format!("{}/api/admin/channels/demo/test", s.root))
@@ -3830,6 +4746,8 @@ async fn native_authorization_single_use_and_streaming() {
         let invite = posts.clone();
         let sessions = Arc::new(AtomicUsize::new(0));
         let connections = sessions.clone();
+        let spark_requests = Arc::new(AtomicUsize::new(0));
+        let spark_hits = spark_requests.clone();
         let cache_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = cache_keys.clone();
         let mock=spawn(Router::new()
@@ -3918,6 +4836,7 @@ async fn native_authorization_single_use_and_streaming() {
             Json(json!({"models":[{"slug":"local"}]}))
         })).route("/responses",post(move|h:HeaderMap,Json(body):Json<Value>|{
             let observed=observed.clone();
+            let spark_hits=spark_hits.clone();
             async move{
             assert_eq!(h["authorization"],"Bearer fixture-renewed");
             assert_eq!(h["chatgpt-account-id"],"demo-id");
@@ -3926,7 +4845,13 @@ async fn native_authorization_single_use_and_streaming() {
                 assert_eq!(cache.len(),64);
                 observed.lock().unwrap().push(cache.to_owned());
             }
-            assert_eq!(body["model"],"local");
+            if body["model"]=="rpm-spark" {
+                assert_eq!(spark_hits.fetch_add(1,Ordering::SeqCst),0);
+                assert!(body.get("tools").is_none());
+                assert_eq!(body["input"][0]["content"][0]["text"],"hi");
+            } else {
+                assert_eq!(body["model"],"local");
+            }
             assert_eq!(body["store"],false);
             assert_eq!(body["stream"],true);
             let mut output=vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]})];
@@ -3963,6 +4888,7 @@ async fn native_authorization_single_use_and_streaming() {
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
         assert_eq!(posts.load(Ordering::SeqCst), 2);
         assert_eq!(sessions.load(Ordering::SeqCst), 5);
+        assert_eq!(spark_requests.load(Ordering::SeqCst), 1);
         let keys = cache_keys.lock().unwrap();
         assert_eq!(keys.len(), 3);
         assert_eq!(keys[0], keys[1]);
@@ -4277,6 +5203,7 @@ async fn native_authorization_single_use_and_streaming() {
             .contains("恢复")
     );
     verify_native_ws(&s, aid).await;
+    verify_native_spark_probe_rpm(&s, aid).await;
     s.app
         .db
         .run(move |c| {
@@ -4287,6 +5214,56 @@ async fn native_authorization_single_use_and_streaming() {
         .unwrap();
     assert_eq!(s.get(&target).await["account"]["schedulable"], false);
     assert_eq!(s.get(&spark).await["account"]["schedulable"], false);
+}
+
+async fn verify_native_spark_probe_rpm(s: &TestSite, aid: i64) {
+    // Use the primary account so the image request reaches native tool validation.
+    let account = format!("{}/api/admin/pool/accounts/{aid}", s.root);
+    value(
+        s.client
+            .patch(&account)
+            .bearer_auth(&s.admin)
+            .json(&json!({"base_rpm":1,"gpt_settings":{
+                "image_tool":"auto","model_mapping":{"local":"rpm-spark"}
+            }}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let probe = |action: &str| {
+        s.client
+            .post(format!("{account}/{action}"))
+            .bearer_auth(&s.admin)
+            .json(&json!({"model":"local","prompt":"fixture"}))
+            .send()
+    };
+    let image = probe("test-image")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(image.contains("event: result"), "{image}");
+    let data = image
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let result: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"], "该账号或模型不支持图片生成工具");
+
+    let chat = value(probe("test").await.unwrap()).await;
+    assert_eq!(chat["account_id"], aid);
+    assert_eq!(chat["ok"], true, "{chat}");
+    assert_eq!(chat["reply"], "answer");
+    assert_eq!(
+        probe("test").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }
 
 async fn verify_native_ws(s: &TestSite, aid: i64) {
@@ -4582,6 +5559,29 @@ async fn incident_recovery_needs_fresh_probe_and_expected_revision() {
     .await;
     assert_eq!(status["items"][0]["notice"], "restored", "{status}");
     assert_eq!(s.get("ops/traces").await["total"], 0);
+}
+
+#[tokio::test]
+async fn inspection_filters_distinguish_groups_across_the_int32_boundary() {
+    const GROUP: i64 = i32::MAX as i64 + 1;
+    let s = TestSite::new().await;
+    let now = bit_api::now();
+    let vault = s.vault();
+    for id in [GROUP - 1, GROUP] {
+        vault
+            .execute(
+                "INSERT INTO inspection(group_id,model,rid,flag,at,expires)
+                 VALUES(?,'local',?,'contact',?,?)",
+                rusqlite::params![id, id.to_string(), now, now + 3600],
+            )
+            .unwrap();
+    }
+    for id in [GROUP - 1, GROUP] {
+        let page = s.get(&format!("admin/site/inspection?group_id={id}")).await;
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["group_id"], id);
+        assert_eq!(page["items"][0]["rid"], id.to_string());
+    }
 }
 
 #[tokio::test]
@@ -5160,6 +6160,691 @@ async fn local_provider_upgrade_is_atomic_and_preserves_distinct_switches() {
 }
 
 #[tokio::test]
+async fn marketplace_probe_charges_rpm_only_when_model_fetch_starts() {
+    let s = TestSite::new().await;
+    let local = s
+        .app
+        .db
+        .run(|c| db::one(c, "SELECT base_url FROM channels WHERE name='demo'", []))
+        .await
+        .unwrap();
+    // The managed provider sends credential updates on both sides of the
+    // dispatch handshake. Only the successful preflight reaches the local mock.
+    let script = r#"export default async ({client}) => {
+      const rotate = key => client.auth.set({
+        path:{id:"example"}, body:{type:"api",key}
+      });
+      return {
+        config(cfg) {
+          cfg.provider.example = {api:"https://mock.invalid/v1",models:{blocked:{},upstream:{}}};
+        },
+        async "chat.headers"({model}) {
+          if (model.id === "blocked") throw new Error("local preflight failed");
+          const {data}=await client.auth.get();
+          data.key="fake-upstream";
+          await client.auth.set({path:{id:"example"},body:data});
+        },
+        auth:{provider:"example",methods:[{type:"api"}],async loader() {
+          await rotate("before-header-hook");
+          return {baseURL:LOCAL_MOCK,async fetch(url,init) {
+            const response = await globalThis.fetch(url,init);
+            await rotate("after-response");
+            return response;
+          }};
+        }}
+      };
+    };"#
+    .replace("LOCAL_MOCK", &local["base_url"].to_string());
+    let installed = s.install_local("provider", "1.0.0", &script, true).await;
+    let provider = &installed["providers"][0];
+    let id = provider["id"].as_str().unwrap();
+    s.post(
+        &format!("admin/plugins/providers/{id}"),
+        json!({"action":"enable"}),
+    )
+    .await;
+    let connected = value(
+        s.magpie(
+            "connect",
+            json!({"provider":id,"integrity":provider["integrity"],"method":0,
+                "key":"fake-upstream","inputs":{}}),
+        )
+        .await,
+    )
+    .await;
+    let channel = connected["channel"].as_str().unwrap().to_owned();
+    let url = format!("{}/api/admin/channels/{channel}/test", s.root);
+    let selected = channel.clone();
+    let changed = s
+        .app
+        .db
+        .run(move |c| c.execute("UPDATE accounts SET base_rpm=1 WHERE channel=?", [selected]))
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    let probe = |model: &str| {
+        s.client
+            .post(&url)
+            .bearer_auth(&s.admin)
+            .json(&json!({"model":model}))
+            .send()
+    };
+    let failed = value(probe("blocked").await.unwrap()).await;
+    assert_eq!(failed["ok"], false);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+
+    // Suppress one credential update to make the loader lose its conditional
+    // write, just as it would after a concurrent reconnect. No timing race.
+    let selected = channel.clone();
+    s.app
+        .db
+        .run(move |c| {
+            c.execute_batch(if c.is_postgres() {
+                "CREATE FUNCTION skip_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RETURN NULL; END $$;
+                 CREATE TRIGGER skip_rotation BEFORE UPDATE OF secret ON accounts
+                    FOR EACH ROW WHEN (OLD.name='conflict') EXECUTE FUNCTION skip_rotation()"
+            } else {
+                "CREATE TRIGGER skip_rotation BEFORE UPDATE OF secret ON accounts
+                    WHEN OLD.name='conflict' BEGIN SELECT RAISE(IGNORE); END;"
+            })?;
+            c.execute(
+                "UPDATE accounts SET name='conflict' WHERE channel=?",
+                [selected],
+            )
+        })
+        .await
+        .unwrap();
+    let conflict = value(probe("upstream").await.unwrap()).await;
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["error"], "账号已更新，请重试");
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    s.app
+        .db
+        .run(move |c| c.execute("UPDATE accounts SET name='' WHERE channel=?", [channel]))
+        .await
+        .unwrap();
+    let sent = value(probe("upstream").await.unwrap()).await;
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["reply"], "ok");
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe("upstream").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
+async fn marketplace_rejection_fixture(
+    s: &TestSite,
+    script: &str,
+    headers: Arc<std::sync::Mutex<Vec<String>>>,
+) -> (String, i64) {
+    let messages = headers.clone();
+    let local = spawn(
+        Router::new()
+            .route(
+                "/chat/completions",
+                post(move |h: HeaderMap, Json(body): Json<Value>| {
+                    let headers = headers.clone();
+                    async move {
+                        let sent = h
+                            .get("authorization")
+                            .map_or("<absent>", |v| v.to_str().unwrap());
+                        headers.lock().unwrap().push(sent.to_owned());
+                        if sent.starts_with("Bearer empty-") {
+                            return Json(
+                                json!({"choices":[{"message":{"role":"assistant","content":""}}]}),
+                            )
+                            .into_response();
+                        }
+                        match body["messages"][0]["content"].as_str() {
+                            Some("exhaust") => StatusCode::PAYMENT_REQUIRED,
+                            Some("forbidden") => StatusCode::FORBIDDEN,
+                            _ => StatusCode::UNAUTHORIZED,
+                        }
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/messages",
+                post(move |h: HeaderMap| {
+                    let messages = messages.clone();
+                    async move {
+                        messages
+                            .lock()
+                            .unwrap()
+                            .push(h["x-api-key"].to_str().unwrap().to_owned());
+                        StatusCode::PAYMENT_REQUIRED
+                    }
+                }),
+            ),
+    )
+    .await;
+    let script = script.replace("LOCAL_MOCK", &json!(local).to_string());
+    let installed = s.install_local("provider", "1.0.0", &script, true).await;
+    let provider = &installed["providers"][0];
+    let id = provider["id"].as_str().unwrap();
+    s.post(
+        &format!("admin/plugins/providers/{id}"),
+        json!({"action":"enable"}),
+    )
+    .await;
+    let connected = value(
+        s.magpie(
+            "connect",
+            json!({"provider":id,"integrity":provider["integrity"],"method":0,
+                "key":"initial","inputs":{}}),
+        )
+        .await,
+    )
+    .await;
+    let channel = connected["channel"].as_str().unwrap().to_owned();
+    let selected = channel.clone();
+    let aid = s
+        .app
+        .db
+        .run(move |c| {
+            db::put_setting(c, "disabled_channels", &json!(["demo"]))?;
+            db::put_setting(c, "published_site", &json!({"features":{"probes":true}}))?;
+            c.execute(
+                "UPDATE accounts SET group_ids='[1]' WHERE channel=?",
+                [&selected],
+            )?;
+            db::scalar(c, "SELECT id FROM accounts WHERE channel=?", [selected])
+        })
+        .await
+        .unwrap();
+    (channel, aid)
+}
+
+#[tokio::test]
+async fn marketplace_explicit_headers_do_not_reject_rotated_credentials() {
+    let s = TestSite::new().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let script = r#"export default async ({client}) => {
+      const rotate = key => client.auth.set({path:{id:"example"},body:{type:"api",key}});
+      return {
+        config(cfg) {
+          cfg.provider.example = {api:"https://mock.invalid/v1",models:{local:{},unchanged:{}}};
+        },
+        auth:{provider:"example",methods:[{type:"api"}],async loader(getAuth) {
+          const {key}=await getAuth();
+          if (key==="initial") return {baseURL:LOCAL_MOCK,apiKey:key};
+          return {baseURL:LOCAL_MOCK,headers:{Authorization:"Bearer "+key}};
+        }},
+        async "chat.headers"({model},output) {
+          if (model.id==="unchanged") {
+            output.headers.Authorization="Bearer explicit";
+            return;
+          }
+          const {key}=(await client.auth.get()).data;
+          await rotate("intermediate");
+          await rotate(key+"-next");
+        }
+      };
+    };"#;
+    let (channel, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
+    let state = || {
+        s.app.db.run(move |c| {
+            db::one(
+                c,
+                "SELECT status,last_error,last_check FROM accounts WHERE id=?",
+                [aid],
+            )
+        })
+    };
+    let before = state().await.unwrap();
+    for (prompt, status) in [
+        ("deny", StatusCode::UNAUTHORIZED),
+        ("exhaust", StatusCode::PAYMENT_REQUIRED),
+    ] {
+        let live = s.call(prompt, prompt, false, 12).send().await.unwrap();
+        assert_eq!(live.status(), status);
+        assert_eq!(state().await.unwrap(), before);
+    }
+    let account = format!("admin/pool/accounts/{aid}");
+    let stale = s
+        .client
+        .post(format!("{}/api/{account}/test", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"model":"local"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        s.get(&format!("{account}/tests")).await["history"],
+        json!([])
+    );
+    s.app
+        .db
+        .run(|c| {
+            db::put_setting(
+                c,
+                "plaza_monitor",
+                &json!({"models":["local"],"prompt":"forbidden"}),
+            )
+        })
+        .await
+        .unwrap();
+    run_monitor(&s).await;
+    assert_eq!(state().await.unwrap(), before);
+    let samples = s
+        .app
+        .db
+        .run(|c| db::scalar(c, "SELECT count(*) FROM model_status", []))
+        .await
+        .unwrap();
+    assert_eq!(samples, 0);
+
+    // An explicit header without a rotation is still a valid account test.
+    let probe = s
+        .post(
+            &format!("admin/channels/{channel}/test"),
+            json!({"model":"unchanged","prompt":"exhaust"}),
+        )
+        .await;
+    assert_eq!(probe["error_code"], 402, "{probe}");
+    assert_eq!(state().await.unwrap()["status"], "exhausted");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [
+            "Bearer initial",
+            "Bearer initial-next",
+            "Bearer initial-next-next",
+            "Bearer initial-next-next-next",
+            "Bearer explicit",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn marketplace_empty_reply_after_preflight_refresh_records_a_failure() {
+    let s = TestSite::new().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let script = r#"export default async ({client}) => ({
+      config(cfg) {
+        cfg.provider.example = {api:"https://mock.invalid/v1",models:{local:{}}};
+      },
+      auth:{provider:"example",methods:[{type:"api"}],async loader(getAuth) {
+        const key = "before-hook-" + (await getAuth()).key.trimEnd() + "  ";
+        await client.auth.set({path:{id:"example"},body:{type:"api",key}});
+        return {baseURL:LOCAL_MOCK};
+      }},
+      async "chat.headers"(_,output) {
+        const old = (await client.auth.get()).data.key;
+        if (output.headers.authorization !== "Bearer " + old.trimEnd()) throw new Error("unexpected header");
+        const key = old.replace("before-hook-", "empty-");
+        await client.auth.set({path:{id:"example"},body:{type:"api",key}});
+      }
+    });"#;
+    let (_, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
+    let account = format!("admin/pool/accounts/{aid}");
+    let report = s
+        .post(&format!("{account}/test"), json!({"model":"local"}))
+        .await;
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["error"], "上游响应无有效内容");
+    assert_eq!(report["status_after"], "active");
+    let tests = s.get(&format!("{account}/tests")).await;
+    assert_eq!(tests["history"].as_array().unwrap().len(), 1);
+    run_monitor(&s).await;
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(
+                db::rows(c, "SELECT ok,error FROM model_status", [])?,
+                vec![json!({"ok":0,"error":"上游请求失败"})]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        ["Bearer empty-initial", "Bearer empty-empty-initial"]
+    );
+}
+
+#[tokio::test]
+async fn marketplace_custom_fetch_tracks_the_returned_response_after_rotation() {
+    let s = TestSite::new().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let script = r#"export default async ({client}) => {
+      const rotate = key => client.auth.set({path:{id:"example"},body:{type:"api",key}});
+      const cases = ["initial","lower","define","replace","remove","prefix","suffix","init","request","override",
+                     "first","clone","synthetic","current","final"];
+      const next = key => cases[cases.indexOf(key)+1];
+      return {
+        config(cfg) {
+          cfg.provider.example = {api:"https://mock.invalid/v1",models:{local:{}}};
+        },
+        auth:{provider:"example",methods:[{type:"api"}],async loader(getAuth) {
+          const {key}=await getAuth();
+          if (cases.indexOf(key)<cases.indexOf("init")) return {baseURL:LOCAL_MOCK};
+          await rotate(next(key));
+          return {baseURL:LOCAL_MOCK,async fetch(url,init) {
+            const headers=new Headers(structuredClone(init.headers));
+            headers.set("authorization","Bearer "+key);
+            const old={...init,headers};
+            switch (key) {
+              case "init": return fetch(url,old);
+              case "request": return fetch(new Request(url,old));
+              case "override": return fetch(new Request(url,init),{headers});
+              case "first": {
+                const first=await fetch(url,old);
+                await (await fetch(url,init)).body?.cancel();
+                return first;
+              }
+              case "clone": {
+                const first=await fetch(url,old);
+                await (await fetch(url,init)).body?.cancel();
+                const copy=first.clone();
+                void first.body?.cancel();
+                return copy;
+              }
+              case "synthetic": {
+                const response=await fetch(url,init);
+                return new Response(response.body,{status:response.status});
+              }
+              case "current": return fetch(new Request(url,init));
+            }
+          }};
+        }},
+        async "chat.headers"(_,out) {
+          const {key}=(await client.auth.get()).data;
+          const value="Bearer "+key;
+          switch (key) {
+            case "initial": out.headers.Authorization=value; break;
+            case "lower": out.headers.authorization=value; break;
+            case "define": Object.defineProperty(out.headers,"authorization",{value}); break;
+            case "replace": out.headers=structuredClone(out).headers; break;
+            case "remove": delete out.headers.authorization; break;
+            case "prefix": out.headers={Authorization:"Bearer chosen-first",...out.headers}; break;
+            case "suffix": out.headers={...out.headers,Authorization:"Bearer chosen-last"}; break;
+            default: return;
+          }
+          await rotate(next(key));
+        }
+      };
+    };"#;
+    let (_, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
+    let state = || {
+        s.app.db.run(move |c| {
+            db::one(
+                c,
+                "SELECT status,last_error,last_check FROM accounts WHERE id=?",
+                [aid],
+            )
+        })
+    };
+    let before = state().await.unwrap();
+    for case in [
+        "initial",
+        "lower",
+        "define",
+        "replace",
+        "remove",
+        "prefix",
+        "suffix",
+        "init",
+        "request",
+        "override",
+        "first",
+        "clone",
+        "synthetic",
+        "current",
+    ] {
+        let response = s.call(case, "exhaust", false, 12).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{case}");
+        let account = state().await.unwrap();
+        if case == "current" {
+            assert_eq!(account["status"], "exhausted");
+        } else {
+            assert_eq!(account, before, "{case}");
+        }
+    }
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [
+            "Bearer initial",
+            "Bearer lower",
+            "Bearer define",
+            "Bearer replace",
+            "<absent>",
+            "Bearer chosen-first",
+            "Bearer chosen-last",
+            "Bearer init",
+            "Bearer request",
+            "Bearer override",
+            "Bearer first",
+            "Bearer clone",
+            "Bearer clone",
+            "Bearer synthetic",
+            "Bearer current",
+            "Bearer final",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn marketplace_messages_matches_rotation_inside_custom_fetch() {
+    let s = TestSite::new().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let script = r#"export default async ({client}) => {
+      const rotate = key => client.auth.set({path:{id:"example"},body:{type:"api",key}});
+      return {
+        config(cfg) {
+          cfg.provider.example = {api:"https://mock.invalid/v1",npm:"@ai-sdk/anthropic",models:{local:{}}};
+        },
+        auth:{provider:"example",methods:[{type:"api"}],async loader(getAuth) {
+          const {key}=await getAuth();
+          return {baseURL:LOCAL_MOCK,async fetch(url,init) {
+            const headers=structuredClone(init.headers);
+            if (key==="second") {
+              await rotate("third  ");
+              headers["x-api-key"]="third";
+            }
+            return fetch(url,{...init,headers});
+          }};
+        }},
+        async "chat.headers"(_,out) {
+          if (out.headers["x-api-key"]==="initial") {
+            out.headers["X-Api-Key"]="initial";
+            await rotate("prefix");
+          } else if (out.headers["x-api-key"]==="prefix") {
+            out.headers={"X-Api-Key":"chosen-first",...out.headers};
+            await rotate("suffix");
+          } else if (out.headers["x-api-key"]==="suffix") {
+            out.headers={...out.headers,"X-Api-Key":"chosen-last"};
+            await rotate("second");
+          }
+        }
+      };
+    };"#;
+    let (_, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
+    for (case, expected) in [
+        ("old", "active"),
+        ("prefix", "active"),
+        ("suffix", "active"),
+        ("new", "exhausted"),
+    ] {
+        let response = s.call(case, "exhaust", false, 12).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{case}");
+        let row = s
+            .app
+            .db
+            .run(move |c| db::one(c, "SELECT status FROM accounts WHERE id=?", [aid]))
+            .await
+            .unwrap();
+        assert_eq!(row["status"], expected);
+    }
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        ["initial", "chosen-first", "chosen-last", "third"]
+    );
+}
+
+#[tokio::test]
+async fn marketplace_rejections_follow_the_dispatched_credential() {
+    let s = TestSite::new().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let script = r#"export default async ({client}) => {
+      const rotate = key => client.auth.set({path:{id:"example"},body:{type:"api",key}});
+      return {
+        config(cfg) {
+          cfg.provider.example = {api:"https://mock.invalid/v1",models:{local:{}}};
+        },
+        auth:{provider:"example",methods:[{type:"api"}],async loader(getAuth) {
+          await rotate((await getAuth()).key + "-sent");
+          return {baseURL:LOCAL_MOCK,async fetch(url,init) {
+            const response = await globalThis.fetch(url,init);
+            if (response.status === 401) await rotate("rotated");
+            return response;
+          }};
+        }}
+      };
+    };"#;
+    let (channel, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
+    let state = || {
+        s.app.db.run(move |c| {
+            db::one(
+                c,
+                "SELECT status,last_error,last_check FROM accounts WHERE id=?",
+                [aid],
+            )
+        })
+    };
+    let before = state().await.unwrap();
+    // The 401 was received before a further rotation. Discard the stale
+    // diagnostic, leave the new credential active and omit its history.
+    let account = format!("admin/pool/accounts/{aid}");
+    let stale = s
+        .client
+        .post(format!("{}/api/{account}/test", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        s.get(&format!("{account}/tests")).await["history"],
+        json!([])
+    );
+    assert_eq!(state().await.unwrap(), before);
+    let stale = s.call("rotated", "deny", false, 12).send().await.unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(state().await.unwrap(), before);
+    run_monitor(&s).await;
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(db::scalar(c, "SELECT count(*) FROM model_status", [])?, 0);
+            db::put_setting(c, "plaza_monitor", &json!({"prompt":"exhaust"}))
+        })
+        .await
+        .unwrap();
+
+    // Without a later rotation the 402 belongs to the loader's new key.
+    run_monitor(&s).await;
+    s.app
+        .db
+        .run(|c| {
+            assert_eq!(
+                db::rows(c, "SELECT ok,error FROM model_status", [])?,
+                vec![json!({"ok":0,"error":"上游返回 HTTP 402"})]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let probe = s
+        .post(
+            &format!("admin/channels/{channel}/test"),
+            json!({"prompt":"exhaust"}),
+        )
+        .await;
+    assert_eq!(probe["error_code"], 402, "{probe}");
+    assert_eq!(state().await.unwrap()["status"], "exhausted");
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE accounts SET status='active',last_error='' WHERE id=?",
+                [aid],
+            )
+        })
+        .await
+        .unwrap();
+    let live = s
+        .call("exhausted", "exhaust", false, 12)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::PAYMENT_REQUIRED);
+    let exhausted = state().await.unwrap();
+    assert_eq!(exhausted["status"], "exhausted");
+    assert_eq!(exhausted["last_error"], "HTTP 402");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [
+            "Bearer initial-sent",
+            "Bearer rotated-sent",
+            "Bearer rotated-sent",
+            "Bearer rotated-sent",
+            "Bearer rotated-sent-sent",
+            "Bearer rotated-sent-sent-sent",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn marketplace_monitor_records_upstream_http_409() {
+    let s = TestSite::new().await;
+    // Run the actual Node worker. Its mock fetch never opens a network connection.
+    let script = r#"export default async () => ({
+      config(cfg) {
+        cfg.provider.example = {api:"https://mock.invalid/v1",models:{upstream:{}}};
+      },
+      auth:{provider:"example", methods:[{type:"api"}], loader() {
+        return {fetch: async () => new Response("private provider text", {status:409})};
+      }}
+    });"#;
+    let installed = s.install_local("provider", "1.0.0", script, true).await;
+    let provider = &installed["providers"][0];
+    let id = provider["id"].as_str().unwrap().to_owned();
+    s.post(
+        &format!("admin/plugins/providers/{id}"),
+        json!({"action":"enable"}),
+    )
+    .await;
+    let base = provider["base_url"].as_str().unwrap().to_owned();
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE channels SET type=?,base_url=? WHERE name='demo'",
+                [id, base],
+            )?;
+            // The same provider also has a stale managed credential. Its
+            // local conflict must not create a second sample or incident.
+            c.execute_batch(
+                r#"INSERT INTO channels(name,type,base_url,models,model_map)
+                   SELECT 'stale',type,base_url,models,model_map FROM channels WHERE name='demo';
+                   INSERT INTO accounts(channel,identity,status,secret)
+                   VALUES('stale','fixture','active','{"magpie":"invalid"}');"#,
+            )?;
+            db::put_setting(c, "published_site", &json!({"features":{"probes":true}}))
+        })
+        .await
+        .unwrap();
+    assert_only_upstream_conflict_recorded(&s, "stale").await;
+}
+
+#[tokio::test]
 async fn marketplace_provider_connect() {
     let s = TestSite::new().await;
     let src = r#"export default async ()=>({
@@ -5173,7 +6858,11 @@ async fn marketplace_provider_connect() {
    async loader(getAuth){
      const a=await getAuth();
      const content=a.type==="api"||a.access==="local-renewed"?"pong":"not-renewed";
-     return {fetch:async()=>Response.json({choices:[{message:{role:"assistant",content},finish_reason:"stop"}]})}
+     const apiKey=a.type==="api"?"explicit-override":undefined;
+     return {apiKey,fetch:async(url,init)=>{
+       if(init.headers.authorization!=="Bearer "+(apiKey??"local-renewed")) throw new Error("wrong credential");
+       return Response.json({choices:[{message:{role:"assistant",content},finish_reason:"stop"}]});
+     }}
    },
    methods:[{type:"api",label:"Test"},{type:"oauth",label:"code",async authorize(){return {method:"code",url:"https://example.org/login",callback:async code=>code==="ok"?{type:"success",access:"only-sample",refresh:"only-refresh",expires:Date.now()+30000}:{type:"failed"}}}}]}
  });"#;
@@ -6755,5 +8444,233 @@ async fn mixed_login_model_changes_follow_the_same_edition_rule_in_both_editors(
         let current = &s.get(&path).await["account"];
         assert_eq!(current["model_routes"], alpha);
         assert_eq!(current["models"], json!(["alpha"]));
+    }
+}
+
+#[tokio::test]
+async fn notice_edit_advances_past_old_reads_without_touching_other_notices() {
+    let s = TestSite::new().await;
+    let create = |title: &str| {
+        s.post(
+            "admin/announcements",
+            json!({"title":title,"body":"original"}),
+        )
+    };
+    let notice = create("edit").await;
+    let id = notice["announcement"]["id"].as_str().unwrap();
+    assert_eq!(
+        notice["announcement"]["edited_at"],
+        notice["announcement"]["created_at"]
+    );
+    create("unchanged").await;
+    assert_eq!(s.post("announcements/read", json!({})).await["marked"], 2);
+    // Freeze a later read than publication, ahead of wall time so slow CI
+    // cannot accidentally make the old code pass by crossing a second.
+    let read_at = bit_api::now() + 3600;
+    let target = id.to_owned();
+    s.app.db.run(move|c| {
+        c.execute("UPDATE announcement_reads SET read_at=CASE WHEN announcement_id=?1 THEN CAST(?2 AS BIGINT) ELSE CAST(?3 AS BIGINT) END",
+            rusqlite::params![target,read_at,read_at+60])?;
+        Ok(())
+    }).await.unwrap();
+    let edit = || {
+        s.client
+            .patch(format!("{}/api/admin/announcements/{id}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"body":"edited"}))
+            .send()
+    };
+    for version in [read_at + 1, read_at + 2] {
+        let before = bit_api::now();
+        let edited = value(edit().await.unwrap()).await;
+        assert_eq!(edited["announcement"]["updated_at"], version);
+        let edited_at = edited["announcement"]["edited_at"].as_i64().unwrap();
+        assert!((before..=bit_api::now()).contains(&edited_at));
+        let members = s.get("announcements").await;
+        assert_eq!(members["unread"], 1);
+        for item in members["announcements"].as_array().unwrap() {
+            assert_eq!(item["unread"], item["id"] == id);
+            if item["id"] == id {
+                assert_eq!(item["edited_at"], edited_at);
+            }
+            assert_eq!(
+                item["read_at"],
+                if item["id"] == id {
+                    version - 1
+                } else {
+                    read_at + 60
+                }
+            );
+        }
+        let admin = s.get("admin/announcements").await;
+        for item in admin["announcements"].as_array().unwrap() {
+            assert_eq!(item["read_count"], if item["id"] == id { 0 } else { 1 });
+        }
+        let history = s.get(&format!("admin/site/notices?id={id}")).await;
+        assert_eq!(history["items"][0]["snapshot"]["updated_at"], version);
+        assert_eq!(history["items"][0]["at"], edited_at);
+        assert_eq!(
+            s.post("announcements/read", json!({"ids":[id]})).await["marked"],
+            1
+        );
+        assert_eq!(s.get("announcements").await["unread"], 0);
+        assert!(
+            s.get("admin/announcements").await["announcements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["read_count"] == 1)
+        );
+    }
+    let set_read = |at: i64| {
+        let target = id.to_owned();
+        s.app.db.run(move |c| {
+            c.execute(
+                "UPDATE announcement_reads SET read_at=? WHERE announcement_id=?",
+                rusqlite::params![at, target],
+            )?;
+            Ok(())
+        })
+    };
+    // Consecutive edits can look identical as JS numbers. Dismissing the
+    // first unread version must not acknowledge the second one.
+    let first = 1_i64 << 53;
+    set_read(first - 1).await.unwrap();
+    let displayed = |list: &Value| {
+        list["announcements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    value(edit().await.unwrap()).await;
+    let old = displayed(&s.get("announcements").await);
+    assert_eq!(old["version"], first.to_string());
+    assert_eq!(old["unread"], true);
+    value(edit().await.unwrap()).await;
+    let latest = s.get("announcements").await;
+    let current = displayed(&latest);
+    assert_eq!(current["version"], (first + 1).to_string());
+    assert_eq!(current["unread"], true);
+    for ids in [
+        json!(id),
+        json!([id, id]),
+        json!([id, ""]),
+        json!([" "]),
+        json!(null),
+    ] {
+        let rejected = s
+            .client
+            .post(format!("{}/api/announcements/read", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"ids":ids, "version":current["version"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(s.get("announcements").await, latest);
+    let acknowledge = |item: &Value| {
+        s.post(
+            "announcements/read",
+            json!({"ids":[id],"version":item["version"]}),
+        )
+    };
+    assert_eq!(acknowledge(&old).await["marked"], 0);
+    assert_eq!(s.get("announcements").await, latest);
+    assert_eq!(
+        displayed(&s.get("admin/announcements").await)["read_count"],
+        0
+    );
+    assert_eq!(acknowledge(&current).await["marked"], 1);
+    assert_eq!(s.get("announcements").await["unread"], 0);
+    set_read(i64::MAX).await.unwrap();
+    let history = format!("admin/site/notices?id={id}");
+    let before = s.get(&history).await;
+    let visible = s.get("announcements").await;
+    assert_eq!(edit().await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(s.get(&history).await, before);
+    assert_eq!(s.get("announcements").await, visible);
+}
+
+#[tokio::test]
+async fn historical_injected_ids_keep_their_full_values_across_prefix_collisions() {
+    let s = TestSite::new().await;
+    let long = long_injected_id();
+    let keys = vec![long[..64].to_owned(), long.clone(), format!("{long}x")];
+    let rows = keys.clone();
+    s.app
+        .db
+        .run(move |c| {
+            for key in rows {
+                c.execute(
+                    "INSERT INTO usage_logs(user_id,channel,model,created_at,pricing_snapshot)
+                VALUES (1,'demo','local',unixepoch(),?)",
+                    [json!({"injected_account_id":key}).to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for key in keys {
+        let logs = s
+            .get(&format!("admin/usage?injected_account_id={key}"))
+            .await;
+        assert_eq!(logs["total"], 1);
+        assert_eq!(logs["logs"][0]["injected_account_id"], key);
+    }
+}
+
+#[tokio::test]
+async fn cache_usage_keeps_injected_and_inventory_ids_distinct_across_databases() {
+    let s = TestSite::new().await;
+    s.app.db.run(|c| {
+        c.execute_batch(r#"INSERT INTO usage_logs(user_id,channel,model,created_at,upstream_account_id,token_source,pricing_snapshot)
+           VALUES (1,'demo','local',unixepoch(),0,'upstream','{"total_ctx":10,"cache_read_tokens":2}'),
+                  (1,'demo','local',unixepoch(),9007199254740993,'upstream','{"total_ctx":10,"cache_read_tokens":4}'),
+                  (1,'demo','local',unixepoch(),NULL,'upstream','{"total_ctx":10,"cache_read_tokens":3,"injected_account_id":"0"}'),
+                  (1,'demo','local',unixepoch(),NULL,'upstream','{"total_ctx":10,"cache_read_tokens":5,"injected_account_id":"9007199254740993"}'),
+                  (1,'demo','local',unixepoch(),NULL,'upstream','{"total_ctx":10,"cache_read_tokens":7}')"#)?;
+        Ok(())
+    }).await.unwrap();
+    let cache = "admin/usage/cache/upstreams?channel=demo";
+    assert_eq!(s.get(cache).await["items"].as_array().unwrap().len(), 5);
+    let traces = s.get("ops/traces?channel=demo").await;
+    assert_eq!(traces["total"], 5);
+    for (filter, hits) in [
+        ("account_id=0", 2),
+        ("account_id=9007199254740993", 4),
+        ("injected_account_id=0", 3),
+        ("injected_account_id=9007199254740993", 5),
+        ("account_source=unknown", 7),
+    ] {
+        let groups = s.get(&format!("{cache}&{filter}")).await;
+        assert_eq!(groups["items"].as_array().unwrap().len(), 1);
+        assert_eq!(groups["items"][0]["cache_read_tokens"], hits);
+        let usage = s.get(&format!("admin/usage?channel=demo&{filter}")).await;
+        assert_eq!(usage["total"], 1);
+        assert_eq!(
+            usage["logs"][0]["pricing_snapshot"]["cache_read_tokens"],
+            hits
+        );
+        let log = &usage["logs"][0];
+        let trace = traces["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == log["id"])
+            .unwrap();
+        assert_eq!(trace.get("account_id"), Some(&log["upstream_account_id"]));
+        assert_eq!(
+            trace.get("account_id_str"),
+            log.get("upstream_account_id_str")
+        );
+        assert_eq!(
+            trace.get("injected_account_id"),
+            Some(&log["injected_account_id"])
+        );
     }
 }

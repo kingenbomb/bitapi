@@ -64,7 +64,6 @@ pub(crate) fn statement(sql: &str) -> String {
             | "checked_at"
             | "started"
             | "shared_at"
-            | "shared_by"
             | "admin_paused"
             | "auto_reset"
             | "automatic"

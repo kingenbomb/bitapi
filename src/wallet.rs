@@ -638,6 +638,7 @@ pub struct Outcome {
     pub upstream_request_id: Option<String>,
     pub channel: String,
     pub account: i64,
+    pub injected: bool,
     pub multiplier: f64,
     pub elapsed: i64,
     pub first: Option<i64>,
@@ -760,11 +761,19 @@ impl Ticket {
         if snap["policy"] == "balance" && actual > 0. {
             snap["ledger_key"] = json!(format!("usage-v2:{}:{}", self.uid, self.rid));
         }
+        // Keep the extension's ID exact in the pending event and final log.
+        // Only inventory IDs may participate in account joins or updates.
+        let account = if out.injected {
+            snap["injected_account_id"] = json!(out.account.to_string());
+            None
+        } else {
+            Some(out.account)
+        };
         Ok(
             json!({"user_id":self.uid,"api_key_id":(self.kid>0).then_some(self.kid),"channel":out.channel,"model":self.model,
             "input_tokens":meter.input,"output_tokens":meter.output,
             "cost":base,"actual_cost":actual,"billing_mode":self.price["billing_mode"],"pricing_snapshot":snap,
-            "token_source":source,"stream":self.stream,"duration_ms":out.elapsed,"upstream_account_id":out.account,"account_cost":base*out.multiplier}),
+            "token_source":source,"stream":self.stream,"duration_ms":out.elapsed,"upstream_account_id":account,"account_cost":base*out.multiplier}),
         )
     }
     fn finish(&self, c: &Connection, log: &Value) -> Result<()> {
@@ -798,6 +807,11 @@ impl Ticket {
                 json!({"request_id":self.rid,"model":self.model,"channel":log["channel"],"gift":gift}),
             )?;
         }
+        // A pending injected event may still contain the old placeholder 0.
+        // An unmarked numeric ID, including 0, belongs to inventory.
+        let account = log["upstream_account_id"]
+            .as_i64()
+            .filter(|_| !pool::has_injected_id(text(&snap["injected_account_id"])));
         let values = params![
             self.uid,
             (self.kid > 0).then_some(self.kid),
@@ -813,7 +827,7 @@ impl Ticket {
             self.stream,
             int(&log["duration_ms"]),
             at,
-            int(&log["upstream_account_id"]),
+            account,
             num(&log["account_cost"])
         ];
         let request_id = (!self.rid.is_empty()).then_some(&self.rid);
@@ -858,8 +872,10 @@ impl Ticket {
         {
             return Err(Error::conflict("团队成员记录不存在"));
         }
-        c.prepare_cached("UPDATE accounts SET last_used_at=? WHERE id=?")?
-            .execute(params![at, int(&log["upstream_account_id"])])?;
+        if let Some(id) = account {
+            c.prepare_cached("UPDATE accounts SET last_used_at=? WHERE id=?")?
+                .execute(params![at, id])?;
+        }
         let debt = if amount > 0. {
             num(&funds(c, self.uid)?["debt"])
         } else {
@@ -1068,6 +1084,166 @@ pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovering_injected_usage_bills_once_without_touching_inventory() -> Result<()> {
+        const ID: i64 = (1 << 53) + 1;
+        let c = match std::env::var("BITAPI_PG_TEST_URL") {
+            Ok(url) => {
+                let target = crate::test_postgres::test_database(&url).await;
+                let c = Connection::postgres(target.as_str())?;
+                crate::storage::schema::create(&c)?;
+                c
+            }
+            Err(_) => {
+                let c = Connection::open_in_memory()?;
+                c.execute_batch(include_str!("schema.sql"))?;
+                #[cfg(feature = "indexed-usage")]
+                c.execute_batch(crate::db::INDEXED_USAGE)?;
+                c
+            }
+        };
+        c.execute_batch(
+            "INSERT INTO users(email,password_hash,aff_code) VALUES('test@example.org','mock','test');
+             INSERT INTO api_keys(user_id,key) VALUES(1,'mock-key');",
+        )?;
+        write(&c, |tx| {
+            credit(tx, 1, 10., "admin", "test-credit", json!({}))
+        })?;
+        for id in [0, ID] {
+            c.execute(
+                "INSERT INTO accounts(id,channel,identity,last_used_at) VALUES(?,'demo',?,77)",
+                params![id, format!("stored-{id}")],
+            )?;
+        }
+        let ticket = Ticket {
+            id: 1,
+            uid: 1,
+            kid: 1,
+            rid: "injected".into(),
+            price: json!({"billing_mode":"per_request","per_request_price":2}),
+            group: json!({"billing_policy":"balance","rate_multiplier":1.5}),
+            model: "model".into(),
+            input: 0,
+            units: 1,
+            stream: false,
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            team: Value::Null,
+            subscription: Value::Null,
+        };
+        let log = ticket.meter(Outcome {
+            reason: "done",
+            failure_reason: None,
+            http_status: None,
+            user_agent: String::new(),
+            upstream_endpoint: None,
+            upstream_request_id: None,
+            channel: "demo".into(),
+            account: ID,
+            injected: true,
+            multiplier: 2.,
+            elapsed: 10,
+            first: None,
+            usage: Value::Null,
+            output: String::new(),
+        })?;
+        assert_eq!(log.get("upstream_account_id"), Some(&Value::Null));
+        c.execute(
+            "INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
+                units,estimate,reserved,gift_reserved,key_reserved,state,payload)
+             VALUES(1,1,'injected','model','balance','{}',1,1,3,3,0,3,'pending',?)",
+            [log.to_string()],
+        )?;
+        let settled = retry(&c, ticket.id, 1)?;
+        assert_eq!(retry(&c, ticket.id, 1)?, settled);
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 1);
+        let row = one(&c, "SELECT * FROM usage_logs", [])?;
+        assert_eq!(row["channel"], "demo");
+        assert_eq!(row["upstream_account_id"], Value::Null);
+        let snap = decode(&row["pricing_snapshot"], Value::Null);
+        assert_eq!(snap["injected_account_id"], ID.to_string());
+        assert_eq!(num(&row["actual_cost"]), 3.);
+        assert_eq!(num(&row["account_cost"]), 4.);
+        let accounts = [0, ID].map(|id| json!({"id":id,"quota_limit":4}));
+        for account in &accounts {
+            assert!(!pool::over_limit(&c, account)?);
+        }
+        assert_eq!(
+            pool::injected_over_limits(&c, "demo", accounts.iter(), now())?,
+            [1].into_iter().collect()
+        );
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM accounts WHERE last_used_at=77",
+                []
+            )?,
+            2
+        );
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM credit_ledger WHERE reason='usage' AND amount=-3",
+                []
+            )?,
+            1
+        );
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM api_keys WHERE used_quota=3", [])?,
+            1
+        );
+        // A legacy placeholder, a real zero and a blank marker on inventory
+        // must remain distinguishable when replaying pending events.
+        for (rid, aid, marker, expected) in [
+            ("placeholder", 0, Some(i64::MIN.to_string()), Value::Null),
+            ("blank", ID, Some(" \u{feff}\u{3000}".to_owned()), json!(ID)),
+            ("zero", 0, None, json!(0)),
+        ] {
+            let mut event = log.clone();
+            event["upstream_account_id"] = json!(aid);
+            let snap = &mut event["pricing_snapshot"];
+            snap["request_id"] = json!(rid);
+            snap["ledger_key"] = json!(format!("usage-v2:1:{rid}"));
+            if let Some(value) = marker {
+                snap["injected_account_id"] = json!(value);
+            } else {
+                snap.as_object_mut().unwrap().remove("injected_account_id");
+            }
+            c.execute(
+                "INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
+                    units,estimate,reserved,gift_reserved,key_reserved,state,payload)
+                 VALUES(1,1,?,'model','balance','{}',1,1,3,3,0,3,'pending',?)",
+                params![rid, event.to_string()],
+            )?;
+            let hold = c.last_insert_rowid();
+            let receipt = retry(&c, hold, 1)?;
+            assert_eq!(retry(&c, hold, 1)?, receipt);
+            let usage = one(
+                &c,
+                "SELECT upstream_account_id FROM usage_logs WHERE id=?",
+                [int(&receipt["usage_id"])],
+            )?;
+            assert_eq!(usage["upstream_account_id"], expected);
+            assert_eq!(
+                scalar(&c, "SELECT last_used_at FROM accounts WHERE id=?", [aid])? != 77,
+                expected.is_number()
+            );
+        }
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 4);
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM credit_ledger WHERE reason='usage' AND amount=-3",
+                []
+            )?,
+            4
+        );
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM api_keys WHERE used_quota=12", [])?,
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn recovery_moves_past_bad_events_and_backs_off_per_database() -> Result<()> {

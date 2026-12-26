@@ -7,6 +7,9 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(test)]
+mod probe_tests;
+
 pub use crate::gateway::{Route, read_response, throttle};
 pub use crate::market::lifecycle::plugin_enabled;
 pub use crate::proxies::client as proxy_client;
@@ -131,6 +134,20 @@ pub trait Channels: Sync {
         route: &'a Route,
         body: &'a Value,
     ) -> BoxFuture<'a, Result<reqwest::Response>>;
+    /// Legacy extensions count a diagnostic when it enters their send method.
+    /// Override this to defer RPM consumption until model dispatch. Use
+    /// Route::send_request for the model HTTP request or mark_probe_dispatched
+    /// at the equivalent transport boundary. Login, refresh and polling do
+    /// not dispatch a model request.
+    fn send_probe<'a>(
+        &self,
+        app: &'a App,
+        route: &'a Route,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<reqwest::Response>> {
+        route.mark_probe_dispatched();
+        self.send(app, route, body)
+    }
     fn endpoint(&self, call: &mut Call) -> Option<&'static str>;
     fn url(&self, kind: &str) -> Option<&'static str>;
 }

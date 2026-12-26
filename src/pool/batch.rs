@@ -532,7 +532,12 @@ pub(super) fn accounts_by_id(
         .collect())
 }
 
-fn apply_chunk(tx: &Connection, ids: &[i64], body: &Value) -> Result<Vec<Value>> {
+fn apply_chunk(
+    tx: &Connection,
+    ids: &[i64],
+    body: &Value,
+    previous: BatchChannels,
+) -> Result<(Vec<Value>, BatchChannels)> {
     let action = text(&body["action"]);
     let pause = json!({"paused":action=="pause"});
     let patch = match action {
@@ -555,12 +560,14 @@ fn apply_chunk(tx: &Connection, ids: &[i64], body: &Value) -> Result<Vec<Value>>
     let edit = patch.map(|b| AccountFields::parse(tx, b)).transpose()?;
     let mut accounts = accounts_by_id(tx, ids, action == "delete")?;
     let mut catalog = KeyCatalog::default();
-    if body["versions"].is_object()
+    let inputs = if body["versions"].is_object()
         || body["changes"].get("proxy_id").is_some()
         || body["changes"]["status"] == "active"
     {
-        catalog.preload(tx, accounts.values())?;
-    }
+        catalog.load_channels(tx, accounts.values(), Some(previous))?
+    } else {
+        HashMap::new()
+    };
     // Only independent static Keys can share a delete. Preserve caller order
     // for mixed chunks and for login accounts with pending or parent checks.
     let delete_keys = action == "delete"
@@ -624,7 +631,13 @@ fn apply_chunk(tx: &Connection, ids: &[i64], body: &Value) -> Result<Vec<Value>>
         }
     }
     deletions.finish(tx)?;
-    Ok(results)
+    let current = BatchChannels {
+        inputs,
+        resolved: catalog.channels,
+        #[cfg(test)]
+        builds: catalog.builds,
+    };
+    Ok((results, current))
 }
 
 pub(crate) async fn bulk(app: &App, call: Arc<Call>) -> Result<Value> {
@@ -650,15 +663,22 @@ pub(crate) async fn bulk(app: &App, call: Arc<Call>) -> Result<Value> {
     } else {
         // Bound the duration of the write lock. Every chunk verifies its
         // own versions and publishes results only after the commit succeeds.
+        // Retain at most the previous chunk's definitions for this request.
+        // A failed commit drops them along with the unpublished results.
+        let mut channels = BatchChannels::default();
         for chunk in selected.chunks(32) {
             let cx = call.clone();
             let ids = chunk.to_vec();
+            let previous = std::mem::take(&mut channels);
             let changed = app
                 .db
-                .run(move |c| write(c, |tx| apply_chunk(tx, &ids, &cx.body)))
+                .run(move |c| write(c, |tx| apply_chunk(tx, &ids, &cx.body, previous)))
                 .await;
             match changed {
-                Ok(items) => results.extend(items),
+                Ok((items, current)) => {
+                    channels = current;
+                    results.extend(items);
+                }
                 Err(e) => results.extend(
                     chunk
                         .iter()
@@ -691,5 +711,78 @@ fn verify(c: &Connection, row: &Value, b: &Value, catalog: &mut KeyCatalog) -> R
     {
         return Err(Error::conflict("账号在预览后发生变化，请重新预览"));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn bulk_reuses_unchanged_channels_and_rechecks_models_and_pauses() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("../schema.sql"))?;
+    c.execute_batch(
+        r#"INSERT INTO channels(name,base_url,models,model_map,updated_at)
+           VALUES('demo','', '["alpha"]','{"alpha":"first"}',1),
+                 ('other','', '["alpha"]','{}',1);
+           WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<104)
+           INSERT INTO accounts(id,channel,identity,secret)
+           SELECT id,CASE WHEN id=103 THEN 'other' ELSE 'demo' END,id,'{"api_key":"fixture"}' FROM ids;"#,
+    )?;
+    let pause = |ids: &[i64]| -> Result<Value> {
+        let rows = accounts_by_id(&c, ids, false)?;
+        let mut catalog = KeyCatalog::default();
+        catalog.preload(&c, rows.values())?;
+        let mut body = json!({"action":"pause","pool_kind":"key","versions":{}});
+        for (id, row) in rows {
+            let ch = catalog.channel(&c, text(&row["channel"]))?;
+            body["versions"][id.to_string()] = json!(version(&row, ch));
+        }
+        Ok(body)
+    };
+    let ids = (1..=101).collect::<Vec<_>>();
+    let request = pause(&ids)?;
+    let mut previous = BatchChannels::default();
+    let mut builds = 0;
+    for chunk in ids[..100].chunks(32) {
+        let (results, current) = write(&c, |tx| apply_chunk(tx, chunk, &request, previous))?;
+        assert!(results.iter().all(|r| r["ok"] == true), "{results:?}");
+        builds += current.builds;
+        previous = current;
+    }
+    assert_eq!(builds, 1);
+
+    // Same timestamp, same public ID, different upstream mapping.
+    c.execute(
+        r#"UPDATE channels SET model_map='{"alpha":"second"}' WHERE name='demo'"#,
+        [],
+    )?;
+    let (results, previous) = write(&c, |tx| apply_chunk(tx, &[101], &request, previous))?;
+    assert_eq!(results[0]["ok"], false);
+    assert_eq!(previous.builds, 1);
+
+    let request = pause(&[102, 103])?;
+    c.execute(
+        r#"INSERT INTO catalog_changes(kind,target,actor_id,after_json,created_at)
+           VALUES('model','alpha',1,'{"disabled_channels":["demo"]}',1)"#,
+        [],
+    )?;
+    let (results, previous) = write(&c, |tx| apply_chunk(tx, &[102, 103], &request, previous))?;
+    assert_eq!(results[0]["ok"], false);
+    assert_eq!(results[1]["ok"], true);
+
+    let request = pause(&[104])?;
+    c.execute(
+        "INSERT INTO catalog_changes(kind,target,actor_id,created_at) VALUES('model','alpha',1,1)",
+        [],
+    )?;
+    let (results, _) = write(&c, |tx| apply_chunk(tx, &[104], &request, previous))?;
+    assert_eq!(results[0]["ok"], false);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM accounts WHERE json_extract(meta,'$.admin_paused')=1",
+            []
+        )?,
+        101
+    );
     Ok(())
 }

@@ -41,6 +41,9 @@ mod pricing;
 mod principal;
 mod privacy;
 pub mod storage;
+#[cfg(test)]
+#[path = "../tests/support/postgres.rs"]
+mod test_postgres;
 
 mod protocol;
 mod proxies;
@@ -113,6 +116,7 @@ struct ErrorInfo {
     code: Option<&'static str>,
     request_id: Option<String>,
     log_reason: Option<String>,
+    upstream_http: Option<StatusCode>,
 }
 #[derive(Debug, Clone)]
 pub struct Error(pub StatusCode, pub String, Option<Box<ErrorInfo>>);
@@ -140,6 +144,19 @@ impl Error {
     fn with_request_id(mut self, id: String) -> Self {
         self.2.get_or_insert_with(Default::default).request_id = Some(id);
         self
+    }
+    /// Marks an HTTP error received from the dispatched model request.
+    pub fn with_upstream_http(self) -> Self {
+        let status = self.0;
+        self.with_upstream_http_status(status)
+    }
+    /// Retain the model response status when an adapter maps the public error.
+    pub fn with_upstream_http_status(mut self, status: StatusCode) -> Self {
+        self.2.get_or_insert_with(Default::default).upstream_http = Some(status);
+        self
+    }
+    fn upstream_http_status(&self) -> Option<StatusCode> {
+        self.2.as_ref().and_then(|info| info.upstream_http)
     }
     // Extension messages can contain request or provider data. Keep their public
     // response unchanged, but only persist a gateway-authored explanation.

@@ -97,7 +97,8 @@
   const destinations = new Map(NAV.filter(n => n.fields).map(n => [n.key, n.fields]));
   destinations.set("ops", ["tab", "model", "channel", "user_id", "request_id"]);
   destinations.set("admin", ["tab", "section", "user_id", "uid", "connect", "bind", "channel", "provider", "model", "group_id"]);
-  const logDestination = ["tab", "user_id", "request_id", "api_key_id", "model", "channel", "end_reason", "hours", "latency"];
+  const logDestination = ["tab", "user_id", "request_id", "api_key_id", "model", "channel", "end_reason", "hours", "latency",
+    "account_id", "injected_account_id", "account_source"];
 
   function adminSection(query) {
     const key = query.get("tab");
@@ -139,7 +140,8 @@
         if (!userDestinations.some(([page,, field, options]) =>
           page === tab && field === name && P.userLookup("#" + value, options))) continue;
       }
-      if (value) params.set(name, value);
+      // 账号条件由日志页一起校验。显式空注入编号或冲突条件在回跳时丢失会扩大查询范围。
+      if (value || (logs && name === "injected_account_id" && value === "")) params.set(name, value);
     }
     return route.path + (params.size ? "?" + params : "");
   }
@@ -688,8 +690,8 @@ ${Ext.callbackView || ''}
 
   /* 顶栏公告铃铛。已读状态在后端(announcement_reads 表),不放 localStorage ——
      换设备或清缓存不该让人重看一遍公告,而且「谁读过哪条」站长也要看。
-     点条目标这一条,点头部按钮标全部;未读高亮用打开那一刻的快照,
-     否则条目会在眼前褪色。 */
+     点条目标这一条，点头部按钮标全部。本次打开期间出现过的未读版本保留高亮，
+     关闭面板或切换版本时清除。 */
   const Bell = {
     props: ["items", "unread"],
     emits: ["refresh", "read"],
@@ -697,16 +699,18 @@ ${Ext.callbackView || ''}
     setup(props, ctx) {
       const show = ref(false);
       const fresh = ref({});
-      watch(show, (v) => {
-        if (!v) return;
-        ctx.emit("refresh");
+      const list = computed(() => props.items || []);
+      const highlighted = a => a.unread || (Object.hasOwn(fresh.value, a.id) && fresh.value[a.id] === a.version);
+      watch([show, list], ([open, items], [wasOpen]) => {
         const m = {};
-        (props.items || []).forEach((a) => { if (a.unread) m[a.id] = 1; });
+        if (open) {
+          if (!wasOpen) ctx.emit("refresh");
+          for (const a of items) if (highlighted(a)) m[a.id] = a.version;
+        }
         fresh.value = m;
       });
-      const list = computed(() => props.items || []);
-      const hit = (a) => { if (a.unread) ctx.emit("read", [a.id]); };
-      return { show, fresh, list, hit, ANN_LEVEL, relTime,
+      const hit = (a) => { if (a.unread) ctx.emit("read", a); };
+      return { show, highlighted, list, hit, ANN_LEVEL, relTime,
         readAll: () => ctx.emit("read", null) };
     },
     template: `
@@ -735,8 +739,8 @@ ${Ext.callbackView || ''}
       <div v-if="!list.length" class="annempty">
         <n-text depth="3" style="font-size:12.5px">暂无公告</n-text>
       </div>
-      <div v-for="a in list" :key="a.id" class="annitem"
-        :class="{ annnew: fresh[a.id] }" @click="hit(a)">
+      <div v-for="a in list" :key="a.id + ':' + a.version" class="annitem"
+        :class="{ annnew: highlighted(a) }" @click="hit(a)">
         <div class="annrow">
           <n-tag size="small" round :bordered="false" :type="a.level">
             {{ ANN_LEVEL[a.level] || a.level }}</n-tag>
@@ -747,7 +751,7 @@ ${Ext.callbackView || ''}
         <div class="annbody">{{ a.body }}</div>
     <a v-if="a.link" class="console-text-link" :href="a.link" target="_blank" rel="noopener noreferrer">查看详情 ↗</a>
         <n-text depth="3" style="font-size:11px">
-          {{ relTime(a.updated_at || a.created_at) }}</n-text>
+          {{ relTime(a.edited_at ?? (a.updated_at || a.created_at)) }}</n-text>
       </div>
     </n-scrollbar>
   </div>
@@ -890,7 +894,7 @@ ${Ext.callbackView || ''}
       <n-tag size="small" round :bordered="false" :type="item.level">
         {{ ANN_LEVEL[item.level] || item.level }}</n-tag>
       <n-text depth="3" style="font-size:11.5px">
-        {{ relTime(item.updated_at || item.created_at) }}</n-text>
+        {{ relTime(item.edited_at ?? (item.updated_at || item.created_at)) }}</n-text>
     </n-space>
     <div class="annbody" style="font-size:13px;opacity:.85">{{ item.body }}</div>
     <a v-if="item.link" class="console-text-link" :href="item.link" target="_blank" rel="noopener noreferrer">查看详情 ↗</a>
@@ -1083,9 +1087,10 @@ ${Ext.callbackView || ''}
       const bill = ref(null);
       const anns = ref([]);
       const annUnread = ref(0);
-      const popQueue = ref([]);
       const popup = ref(null);
-      const shown = new Set();   // 本会话已弹过的公告 id,不入队第二次
+      const shown = new Map();   // 本会话每条公告实际弹过的最新版本
+      let popupTimer = null, popupReady = false;
+      let announcementReads = { pending: 0, needsRefresh: false };
       const collapsed = ref(localStorage.getItem("bitapi_sider") === "1");
       /* 手机用带焦点约束的抽屉；不覆盖桌面侧栏的折叠偏好。
          narrow 与 portal-console.css 的断点一致。 */
@@ -1250,38 +1255,83 @@ ${Ext.callbackView || ''}
       };
       /* 公告与 me 分开拉:铃铛面板每次打开都重取一次,而 /me 不必跟着重取。
          unread 由后端算(它才知道 read_at),前端不再自己判。 */
-      const loadAnn = () => {
-        const current = ++announcementLoad;
-        if (!token()) { anns.value = []; annUnread.value = 0; return; }
-        api("GET", "/announcements").then((r) => {
-          if (!token() || current !== announcementLoad || !ownsIdentity() || window.BitSite.features.announcements === false) return;
-          anns.value = r.announcements || [];
-          annUnread.value = r.unread || 0;
-          /* popup 模式的未读公告登录后弹一次。本会话内弹过的记在 shown 里,
-             不重复入队 —— 面板每次打开都会重取公告,否则同一条会反复弹。 */
-          (anns.value || []).forEach((a) => {
-            if (a.notify_mode === "popup" && a.unread && !shown.has(a.id)) {
-              shown.add(a.id);
-              popQueue.value.push(a);
-            }
-          });
-          if (!popup.value && popQueue.value.length)
-            popup.value = popQueue.value.shift();
-        }).catch(() => {});
+      const resetAnnouncements = () => {
+        announcementLoad++;
+        clearTimeout(popupTimer);
+        popupTimer = null;
+        announcementReads = { pending: 0, needsRefresh: false };
+        popupReady = false;
+        anns.value = [];
+        annUnread.value = 0;
+        popup.value = null;
       };
-      /* ids=null 表示全部已读。标完重取,让 unread 与红点由后端口径决定。 */
-      const markRead = (ids) => {
-        if (!token()) return;
-        api("POST", "/announcements/read", { ids: ids })
-          .then(loadAnn).catch(() => {});
+      const nextPopup = () => {
+        if (popup.value || popupTimer !== null || !popupReady || !ownsIdentity()) return;
+        // 保留正在阅读的快照，待弹内容始终从最近一次刷新结果中选取。
+        const next = anns.value.find(a =>
+          a.notify_mode === "popup" && a.unread && (!shown.has(a.id) || shown.get(a.id) !== a.version));
+        if (next) {
+          shown.set(next.id, next.version);
+          popup.value = next;
+        }
+      };
+      const loadAnn = async () => {
+        if (!token()) { resetAnnouncements(); return; }
+        const current = ++announcementLoad;
+        const options = { timeout: 20000, timeoutMessage: "公告列表加载超时", signal: P.sessionSignal(), reportBodyInterruptions: true };
+        const active = () => current === announcementLoad && !options.signal.aborted && token()
+          && ownsIdentity() && window.BitSite.features.announcements !== false;
+        // 已读请求完成前发起的查询可以更新铃铛，但不能放行下一条弹窗。
+        const canPopup = announcementReads.pending === 0;
+        popupReady = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let r;
+          try {
+            r = await api("GET", "/announcements", undefined, options);
+          } catch (error) {
+            if (!active() || !P.isTransportError(error)) return;
+            continue;
+          }
+          if (!active() || !Array.isArray(r?.announcements)) return;
+          anns.value = r.announcements;
+          annUnread.value = r.unread || 0;
+          popupReady = canPopup && announcementReads.pending === 0;
+          // 只有最新的写后查询真正生效，才能清除前面已读操作的刷新需求。
+          if (popupReady) announcementReads.needsRefresh = false;
+          nextPopup();
+          return;
+        }
+      };
+      /* 只有明确点击“全部已读”才不校验展示版本。旧版本未命中也要刷新。 */
+      const markRead = async (item) => {
+        if (!checkSession() || !token()) return;
+        // 三个已读入口共用同一批写入。先作废旧查询，保留正在阅读的弹窗。
+        const reads = announcementReads;
+        reads.pending++;
+        announcementLoad++;
+        popupReady = false;
+        const body = item === null ? { ids: null } : { ids: [item.id], version: item.version };
+        const options = { timeout: 20000, timeoutMessage: "公告已读确认超时", signal: P.sessionSignal(), reportBodyInterruptions: true };
+        try {
+          await api("POST", "/announcements/read", body, options);
+          reads.needsRefresh = true;
+        } catch (error) {
+          // 超时或断网时写入可能已提交，只查最新列表。明确失败的项由用户从铃铛重试。
+          if (!options.signal.aborted && P.isTransportError(error)) reads.needsRefresh = true;
+        } finally {
+          reads.pending--;
+          if (reads === announcementReads && !reads.pending && reads.needsRefresh && ownsIdentity()) {
+            loadAnn();
+          }
+        }
       };
       const closePopup = () => {
         const cur = popup.value;
+        if (!cur || !checkSession()) return;
         popup.value = null;
-        if (cur) markRead([cur.id]);
-        /* 队列里还有就接着弹,但等当前这个 modal 收完动画,避免两个叠在一起。 */
-        if (popQueue.value.length)
-          setTimeout(() => { popup.value = popQueue.value.shift(); }, 320);
+        // 动画与已读后的刷新均完成才接着弹。
+        popupTimer = setTimeout(() => { popupTimer = null; nextPopup(); }, 320);
+        markRead(cur);
       };
       /* 资料页改了昵称或头像要立刻反映到顶栏。用事件而不是让资料页直接改
          App 的 me:资料页是路由组件,拿不到外壳的 ref,走事件两边解耦。 */
@@ -1307,8 +1357,7 @@ ${Ext.callbackView || ''}
           Object.assign(window.BitSite, data);
           document.title = data.name + " · 控制台";
           if (data.features.announcements === false) {
-            announcementLoad++;
-            anns.value = []; popup.value = null; popQueue.value = []; annUnread.value = 0;
+            resetAnnouncements();
           } else if (old === false) loadAnn();
           guard();
         } catch {
@@ -1404,7 +1453,7 @@ ${Ext.callbackView || ''}
       window.addEventListener("keydown", onShortcut);
       onUnmounted(() => {
         identityLoad++;
-        announcementLoad++;
+        resetAnnouncements();
         window.removeEventListener("keydown", onShortcut);
         window.removeEventListener("hashchange", guard);
         window.removeEventListener("bitapi:me-changed", refreshIdentity);
@@ -1421,13 +1470,9 @@ ${Ext.callbackView || ''}
         loadingIdentity = false;
         refreshQueued = false;
         checkingIdentity.value = !!token();
-        announcementLoad++;
         me.value = null;
         bill.value = null;
-        anns.value = [];
-        annUnread.value = 0;
-        popQueue.value = [];
-        popup.value = null;
+        resetAnnouncements();
         shown.clear();
         finder.value = false;
       };

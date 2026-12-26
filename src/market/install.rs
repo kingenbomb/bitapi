@@ -281,13 +281,8 @@ fn publish(app: &App, c: &Connection, meta: &Value) -> Result<Value> {
     put_setting(c, PACKAGES, &all)?;
     let mut items = vec![];
     for id in meta["providers"].as_object().unwrap().keys() {
-        let enabled =
-            meta["mode"].is_string() && setting(c, &state_key(id), json!({}))?["enabled"] == true;
-        put_setting(
-            c,
-            &state_key(id),
-            &json!({"version":meta["version"],"enabled":enabled}),
-        )?;
+        let enabled = (!meta["mode"].is_string()).then_some(false);
+        set_provider_state(c, id, &meta["version"], enabled)?;
         items.push(describe(c, provider(c, id)?)?);
     }
     Ok(json!({"providers":items}))

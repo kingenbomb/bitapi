@@ -150,8 +150,18 @@ impl Worker {
     pub(super) async fn write(&mut self, mut req: Value, secs: u64) -> Result<()> {
         self.seq += 1;
         req["timeout"] = json!(secs);
-        let mut payload =
-            serde_json::to_vec(&json!({"id":self.seq,"request":req})).map_err(|_| invalid())?;
+        self.command(json!({"id":self.seq,"request":req})).await
+    }
+    pub(super) async fn grant_dispatch(&mut self, dispatched: impl FnOnce()) -> Result<()> {
+        // Continue the current RPC without incrementing its sequence. Once
+        // the grant is written, settle RPM before yielding to cancellation.
+        self.command(json!({"dispatch":self.seq})).await?;
+        dispatched();
+        Ok(())
+    }
+    async fn command(&mut self, frame: Value) -> Result<()> {
+        let mut payload = serde_json::to_vec(&frame).map_err(|_| invalid())?;
+        drop(frame);
         payload.push(b'\n');
         self.child
             .stdin
@@ -162,16 +172,17 @@ impl Worker {
             .map_err(|_| invalid())?;
         Ok(())
     }
-    pub(super) async fn frame(&mut self) -> Result<Value> {
+    pub(super) async fn frame(&mut self, rejection: impl FnOnce(bool)) -> Result<Value> {
         let v = self.line().await?;
         if v["id"] != self.seq {
             return Err(invalid());
         }
         if let Some(code) = v["error"].as_u64() {
-            return Err(Error::new(
+            let error = Error::new(
                 match code {
                     400 => StatusCode::BAD_REQUEST,
                     401 => StatusCode::UNAUTHORIZED,
+                    402 if v["upstream_http"] == true => StatusCode::PAYMENT_REQUIRED,
                     403 => StatusCode::FORBIDDEN,
                     409 => StatusCode::CONFLICT,
                     422 => StatusCode::UNPROCESSABLE_ENTITY,
@@ -179,14 +190,20 @@ impl Worker {
                     _ => StatusCode::BAD_GATEWAY,
                 },
                 "插件执行失败，请检查授权和输入".into(),
-            ));
+            );
+            return Err(if v["upstream_http"] == true {
+                rejection(v["credential_matches"] == true);
+                error.with_upstream_http()
+            } else {
+                error
+            });
         }
         Ok(v)
     }
     pub(super) async fn invoke(&mut self, req: Value, secs: u64) -> Result<Value> {
         timeout(Duration::from_secs(secs + 1), async {
             self.write(req, secs).await?;
-            let v = self.frame().await?;
+            let v = self.frame(|_| {}).await?;
             v.get("result").cloned().ok_or_else(invalid)
         })
         .await

@@ -2,6 +2,7 @@
 //! They do not create wallet reservations or bill users.
 use super::*;
 use futures_util::stream;
+use rusqlite::types::ValueRef;
 
 pub(super) struct MountedRenewal {
     previous: Value,
@@ -57,7 +58,7 @@ fn update_failure(c: &Connection, r: &Route, code: u16) -> Result<()> {
 }
 
 pub(super) async fn rejected(app: &App, r: &Route, code: u16) {
-    if !matches!(code, 401..=403 | 429) {
+    if r.injected || !matches!(code, 401..=403 | 429) {
         return;
     }
     let route = r.clone();
@@ -117,8 +118,71 @@ async fn chat_events(res: reqwest::Response) -> Result<Value> {
     Err(invalid())
 }
 
-pub(super) async fn ping(app: &App, r: &Route, prompt: &str, max: i64) -> Result<Value> {
-    probe(app, r, prompt, max, "auto", false, None).await
+fn prepare_renewal(r: &mut Route, deadline: Option<Instant>) -> Option<market::Renewal> {
+    if !r.injected && r.provider.starts_with("site-") {
+        r.mounted_renewal = Some(Default::default());
+    }
+    r.sealed.then(|| market::Renewal::new(deadline))
+}
+
+fn accept_renewal(
+    r: &mut Route,
+    expected: &mut Value,
+    renewal: Option<market::Renewal>,
+    success: bool,
+) -> Result<()> {
+    if let Some(secret) = renewal.and_then(|v| v.for_result(success)) {
+        // Accept only this probe's own refresh. A concurrent reconnect still
+        // changes the snapshot and must not receive the old probe's result.
+        expected["secret"]["magpie"] = json!(secret);
+        r.secret = secret;
+    }
+    if let Some(update) = r.mounted_renewal.as_ref().and_then(|v| v.get()) {
+        // The adapter obtains its credential under a separate lock. Another
+        // request may have changed it after selection but before our refresh.
+        let old = &update.previous;
+        if expected["secret"] != decode(&old["secret"], Value::Null)
+            || expected["mounted_token"] != old["token"]
+            || expected["mounted_expiry"] != old["token_exp"]
+            || expected["proxy_id"] != old["proxy_id"]
+        {
+            return Err(Error::conflict("测试期间账号已变化"));
+        }
+        expected["secret"] = update.secret.clone();
+        expected["mounted_token"] = json!(update.token);
+        expected["mounted_expiry"] = json!(update.expiry);
+        if text(&update.secret["api_key"]).is_empty() {
+            r.secret.clone_from(&update.token);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn ping(
+    app: &App,
+    r: &mut Route,
+    before: &mut Value,
+    prompt: &str,
+    max: i64,
+) -> Result<Value> {
+    let renewal = prepare_renewal(r, None);
+    // A transport can refresh its credential before the model request fails.
+    // Still verify that transition before the monitor records the failure.
+    let report = probe(app, r, prompt, max, "auto", false, renewal.clone()).await;
+    let success = report.as_ref().is_ok_and(|v| v["ok"] == true);
+    accept_renewal(r, before, renewal, success)?;
+    match report {
+        // An adapter may return an upstream HTTP 409 as an Error. Only a
+        // local conflict invalidates the sample before the snapshot recheck.
+        Err(e) => match e.upstream_http_status() {
+            Some(status) if matches!(status.as_u16(), 401..=403 | 409 | 429) => {
+                Ok(json!({"ok":false,"error_code":status.as_u16()}))
+            }
+            None if e.0 == StatusCode::CONFLICT => Err(e),
+            _ => Ok(json!({"ok":false})),
+        },
+        Ok(report) => Ok(report),
+    }
 }
 
 async fn probe(
@@ -148,7 +212,7 @@ async fn probe(
         edition::current()
             .channels
             .ok_or_else(Error::missing)?
-            .send(app, r, &input)
+            .send_probe(app, r, &input)
             .await?
     } else if r.provider.starts_with("mp-") || r.provider == "anthropic-messages" {
         super::plugin(app, r, &input, renewal).await?
@@ -244,61 +308,738 @@ fn test_models(ch: &Value) -> impl Iterator<Item = &str> {
         })
 }
 
-// Only channels with a Key inventory use this fallback. Inherited Keys and selections
-// covering the first model already failed the same account-wide checks.
-// Rank each remaining Key once, without reading credentials or usage logs.
-pub(super) struct ProbeOrder<'a> {
-    models: Vec<&'a str>,
-    pub(super) ranks: HashMap<i64, usize>,
+// Fetch only the scheduled IDs, growing the page after each miss. The
+// PostgreSQL cursor is scoped to select()'s read transaction. Each FETCH
+// completes before running nested queries on the same connection.
+const MAX_PG_PAGE: usize = 4096;
+fn visit_schedule(
+    c: &Connection,
+    name: &Value,
+    at: i64,
+    deadline: Option<Instant>,
+    mut visit: impl FnMut(&[i64]) -> Result<bool>,
+) -> Result<bool> {
+    let sql = format!(
+        "SELECT id FROM accounts base WHERE channel=?1 AND {READY_ACCOUNT}
+                       AND status='active' ORDER BY {ACCOUNT_ORDER}"
+    );
+    let mut size = 16;
+    let mut ids = Vec::with_capacity(size);
+    check_query_budget(c, deadline)?;
+    if c.is_postgres() {
+        c.execute(
+            &format!("DECLARE probe_ids NO SCROLL CURSOR FOR {sql}"),
+            params![text(name), at],
+        )?;
+        loop {
+            check_query_budget(c, deadline)?;
+            let mut stmt = c.prepare_cached(&format!("FETCH FORWARD {size} FROM probe_ids"))?;
+            let mut records = stmt.query([])?;
+            while let Some(row) = records.next_row()? {
+                check_deadline(deadline)?;
+                ids.push(row.get(0)?);
+            }
+            drop(records);
+            if !ids.is_empty() && !visit(&ids)? {
+                return Ok(false);
+            }
+            if ids.len() < size {
+                return Ok(true);
+            }
+            ids.clear();
+            size = (size * 4).min(MAX_PG_PAGE);
+        }
+    }
+    let mut stmt = c.prepare_cached(&sql)?;
+    let mut records = stmt.query(params![text(name), at])?;
+    while let Some(row) = records.next_row()? {
+        ids.push(row.get(0)?);
+        if ids.len() == size {
+            if !visit(&ids)? {
+                return Ok(false);
+            }
+            ids.clear();
+            size = (size * 4).min(256);
+        }
+    }
+    if ids.is_empty() {
+        Ok(true)
+    } else {
+        visit(&ids)
+    }
 }
 
-impl<'a> ProbeOrder<'a> {
-    fn remaining(c: &Connection, ch: &Value, first: &str, models: Vec<&'a str>) -> Result<Self> {
-        let mut ranks = HashMap::new();
-        if !models.is_empty() {
-            let positions: HashMap<_, _> = models
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(i, id)| (id, i))
-                .collect();
-            let mut cache = channels::selections::SelectionCache::default();
-            channels::selections::visit_explicit(
-                c,
-                "SELECT id,channel,meta FROM accounts WHERE channel=? AND status='active'",
-                std::slice::from_ref(&ch["name"]),
-                |channel, raw, ids| {
-                    let rank = cache.resolve(channel, raw, |routes| {
-                        if channels::key_target(ch, &routes, first).is_some() {
-                            return None;
-                        }
-                        routes
-                            .as_object()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|(id, _)| positions.get(id.as_str()))
-                            .filter(|&&i| channels::key_target(ch, &routes, models[i]).is_some())
-                            .copied()
-                            .min()
-                    });
-                    if let Some(rank) = *rank {
-                        channels::selections::visit_ids(ids, |id| {
-                            ranks.insert(id, rank);
-                        })?;
-                    }
-                    Ok(())
-                },
-            )?;
+fn selection_query(postgres: bool) -> String {
+    let verification = sharing::probe_meta_sql(postgres);
+    if postgres {
+        let source = "accounts WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))
+                      AND channel=?2 AND status=?3";
+        let docs = channels::pg_key_documents(
+            "proxy_id,group_concat(CAST(id AS TEXT),',') members",
+            source,
+            "proxy_id",
+        );
+        format!("SELECT routes,members,{verification} FROM ({docs}) selected WHERE {ACCOUNT_FLAGS}")
+    } else {
+        // Drive each page from the bounded ID list, not the channel index.
+        format!("SELECT json_extract(meta,'$.model_routes'),id,{verification} FROM
+                 (SELECT CAST(value AS INTEGER) picked FROM json_each(?1)) page
+                 CROSS JOIN accounts ON id=picked WHERE channel=?2 AND status=?3 AND {ACCOUNT_FLAGS}")
+    }
+}
+
+// Return one row per requested ID, with a null account if over quota.
+// SQLite can stop stepping the ordered JSON input on the first free Key,
+// without aggregating the usage of any successors. PostgreSQL materializes
+// the bounded quota results before joining to prevent nested-loop rescans.
+fn probe_credentials_sql(postgres: bool, limits: &str) -> String {
+    let fields = credential_columns("?2");
+    if postgres {
+        format!("{}, admitted AS MATERIALIZED (
+                SELECT id requested_id, CASE WHEN TRUE {limits} THEN id END available_id FROM eligible base)
+            SELECT requested_id,{fields} FROM admitted LEFT JOIN accounts base ON base.id=admitted.available_id",
+            *pool::QUOTA_CANDIDATES)
+    } else {
+        format!(
+            "SELECT requested_id,{fields} FROM
+            (SELECT CAST(value AS INTEGER) requested_id FROM json_each(?1)) requested
+            LEFT JOIN accounts base ON base.id=requested_id {limits}"
+        )
+    }
+}
+
+// A batch may span many models. Keep the model rank alongside each ID and
+// consume the admitted rows in this order, independent of the query plan.
+pub(super) const INITIAL_QUOTA_BATCH: usize = 32;
+fn probe_batches<T>(
+    ranks: &mut [Vec<T>],
+    size: &mut usize,
+    postgres: bool,
+    mut visit: impl FnMut(&[(usize, T)]) -> Result<bool>,
+) -> Result<bool> {
+    let mut batch = Vec::with_capacity(*size);
+    for (rank, members) in ranks.iter_mut().enumerate() {
+        for id in members.drain(..) {
+            batch.push((rank, id));
+            if batch.len() == *size {
+                if !visit(&batch)? {
+                    return Ok(false);
+                }
+                batch.clear();
+                // Keep the initial attempt small. Only pay for wider quota
+                // batches after PostgreSQL has exhausted the smaller ones.
+                if postgres {
+                    *size = (*size * 4).min(MAX_PG_PAGE);
+                }
+            }
         }
-        Ok(Self { models, ranks })
+    }
+    if batch.is_empty() {
+        Ok(true)
+    } else {
+        visit(&batch)
+    }
+}
+
+pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(Error::upstream("测活超时（15 秒）"));
+    }
+    Ok(())
+}
+
+// The outer timeout cannot cancel a database job already being executed.
+// Refresh the transaction-local limit before each expensive statement.
+pub(super) fn check_query_budget(c: &Connection, deadline: Option<Instant>) -> Result<()> {
+    check_deadline(deadline)?;
+    if let Some(end) = deadline
+        && c.is_postgres()
+    {
+        let ms = end
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1);
+        c.execute_batch(&format!("SET LOCAL statement_timeout={ms}"))?;
+    }
+    Ok(())
+}
+
+// A plain Key has the same target as its channel. A shared Key can have a
+// donor-specific target. Carry that verified target through quota filtering.
+#[derive(Clone)]
+struct ProbeKey<T> {
+    value: T,
+    target: Option<Arc<str>>,
+}
+
+enum InjectedTarget {
+    Key(Option<Arc<str>>),
+    Native { mapped: String, policy: Value },
+}
+
+struct ModelOrder<'a> {
+    channel: &'a Value,
+    models: &'a [&'a str],
+    positions: HashMap<&'a str, usize>,
+    defaults: std::cell::OnceCell<std::collections::HashSet<&'a str>>,
+    inherited_targets: std::cell::OnceCell<HashMap<&'a str, usize>>,
+}
+impl<'a> ModelOrder<'a> {
+    fn new(channel: &'a Value, models: &'a [&'a str]) -> Self {
+        Self {
+            channel,
+            models,
+            positions: pool::model_positions(models.iter().copied()),
+            defaults: Default::default(),
+            inherited_targets: Default::default(),
+        }
     }
 
-    pub(super) fn model(&self, aid: i64) -> Result<&'a str> {
-        self.ranks
-            .get(&aid)
-            .and_then(|&i| self.models.get(i))
-            .copied()
-            .ok_or_else(Error::internal)
+    fn target<'b>(&'b self, routes: &'b Value, i: usize) -> Option<&'b str> {
+        let model = self.models[i];
+        if routes.is_null() {
+            self.inherited_target(i)
+        } else {
+            channels::key_target(self.channel, routes, model)
+        }
+    }
+
+    fn inherited_target(&self, i: usize) -> Option<&'a str> {
+        let model = self.models[i];
+        if let Some(ids) = self.channel["default_models"].as_array()
+            && !self
+                .defaults
+                .get_or_init(|| ids.iter().filter_map(Value::as_str).collect())
+                .contains(model)
+        {
+            return None;
+        }
+        Some(channels::channel_target(self.channel, model))
+    }
+
+    // Only legacy donations verified by upstream ID need this reverse index.
+    fn inherited_targets(&self) -> &HashMap<&'a str, usize> {
+        self.inherited_targets.get_or_init(|| {
+            let mut targets = HashMap::new();
+            for i in 0..self.models.len() {
+                if let Some(target) = self.inherited_target(i) {
+                    targets.entry(target).or_insert(i);
+                }
+            }
+            targets
+        })
+    }
+
+    fn shared(
+        &self,
+        meta: &Value,
+        routes: &Value,
+        first: bool,
+    ) -> Option<(usize, Option<Arc<str>>)> {
+        let target = |i: usize| self.target(routes, i);
+        let rank = match sharing::verification(meta) {
+            sharing::Verified::Aliases(ids) => ids
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|alias| self.positions.get(alias).copied())
+                .filter(|&i| (!first || i == 0) && target(i).is_some())
+                .min(),
+            sharing::Verified::Targets(ids) if routes.is_null() => ids
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|id| self.inherited_targets().get(id).copied())
+                .min(),
+            sharing::Verified::Targets(ids) => {
+                let verified = ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<std::collections::HashSet<_>>();
+                routes
+                    .as_object()?
+                    .keys()
+                    .filter_map(|m| self.positions.get(m.as_str()).copied())
+                    .filter(|&i| {
+                        (!first || i == 0) && target(i).is_some_and(|t| verified.contains(t))
+                    })
+                    .min()
+            }
+        }?;
+        if first && rank != 0 {
+            return None;
+        }
+        Some((rank, Some(Arc::from(target(rank)?))))
+    }
+
+    // A mounted GPT account can match many models, but its quota and
+    // reservation are per account. Rank it once at its first visible model.
+    fn native(
+        &self,
+        account: &Value,
+        routes: &Value,
+        first: bool,
+    ) -> Option<(usize, InjectedTarget)> {
+        if self.channel["name"] != "gpt" || !account["routing_meta"].is_string() {
+            return None;
+        }
+        let meta = decode(&account["routing_meta"], Value::Null);
+        if meta["needs_verification"] == 1 || sharing::requires_verification(self.channel, &meta) {
+            return None;
+        }
+        let rank = pool::native::visible(&meta)
+            .iter()
+            .filter_map(|id| self.positions.get(id.as_str()).copied())
+            .filter(|&i| (!first || i == 0) && self.target(routes, i).is_some())
+            .min()?;
+        let policy = native_policy(&meta);
+        let mapped = native_target(&policy, "chat", self.models[rank]).to_owned();
+        Some((rank, InjectedTarget::Native { mapped, policy }))
+    }
+
+    fn rank(&self, routes: &Value, only_first: bool) -> Option<usize> {
+        let matches = |i: usize| self.target(routes, i).is_some();
+        if matches(0) {
+            return Some(0);
+        }
+        if only_first {
+            return None;
+        }
+        if routes.is_null() {
+            return (1..self.models.len()).find(|&i| matches(i));
+        }
+        routes
+            .as_object()?
+            .keys()
+            .filter_map(|id| self.positions.get(id.as_str()).copied())
+            .filter(|&i| matches(i))
+            .min()
+    }
+}
+
+// Channel plans follow the adapter's credential source without changing
+// inventory counts or reserving a request slot. None delegates to stock.
+pub(crate) fn injected_probe_models(c: &Connection, ch: &Value, at: i64) -> Result<Option<Value>> {
+    if ch["private"] != true || ch["plugin_blocked"] == true {
+        return Ok(None);
+    }
+    let mut offline;
+    let ch = if ch["disabled"] == true {
+        // Only the explicit channel test may use this plan while offline.
+        offline = ch.clone();
+        offline["disabled"] = json!(false);
+        &offline
+    } else {
+        ch
+    };
+    let Some(accounts) = edition::current().channels.and_then(|ext| ext.accounts(ch)) else {
+        return Ok(None);
+    };
+    let models = test_models(ch).collect::<Vec<_>>();
+    if models.is_empty()
+        || accounts.is_empty()
+        || (int(&ch["shared_key"]) != 0 && !sharing::supports_protocol(ch))
+    {
+        return Ok(Some(json!([])));
+    }
+    let positions = pool::model_positions(models.iter().copied());
+    let mut inherited: Vec<usize> = match ch["default_models"].as_array() {
+        Some(defaults) => defaults
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|id| positions.get(id).copied())
+            .collect(),
+        None => positions.values().copied().collect(),
+    };
+    let explicit = |routes: &Value| -> Vec<usize> {
+        routes
+            .as_object()
+            .into_iter()
+            .flat_map(|v| v.keys())
+            .filter_map(|id| positions.get(id.as_str()).copied())
+            .filter(|&i| channels::key_target(ch, routes, models[i]).is_some())
+            .collect()
+    };
+    let credentials = ChannelCredentials::new(ch, "chat");
+    let mut selections = channels::selections::SelectionCache::default();
+    let mut ready = std::collections::HashSet::<usize>::new();
+    // Keep candidate positions distinct for repeated IDs with different resets.
+    // None borrows the common inherited list. Consume that list only once,
+    // after the first eligible inheriting account passes its quota check.
+    for chunk in accounts.chunks(256) {
+        let mut pending = Vec::new();
+        for account in chunk {
+            if credentials.credential(account, true).is_none() {
+                continue;
+            }
+            let routes = selections.routes(&account["model_routes"]);
+            let ranks = if let Some(meta) = sharing::probe_meta(ch, account) {
+                if !sharing::supports_protocol(ch) {
+                    continue;
+                }
+                Some(explicit(&sharing::verified_routes(ch, routes, &meta)))
+            } else if ch["type"] == "gpt" {
+                if ch["name"] != "gpt" || !account["routing_meta"].is_string() {
+                    continue;
+                }
+                let meta = decode(&account["routing_meta"], json!({}));
+                Some(
+                    pool::native::visible(&meta)
+                        .iter()
+                        .filter_map(|m| positions.get(m.as_str()).copied())
+                        .filter(|&i| channels::key_target(ch, routes, models[i]).is_some())
+                        .collect(),
+                )
+            } else if routes.is_null() {
+                while inherited.last().is_some_and(|i| ready.contains(i)) {
+                    inherited.pop();
+                }
+                None
+            } else {
+                Some(explicit(routes))
+            };
+            if ranks.as_ref().map_or(inherited.is_empty(), |ids| {
+                ids.iter().all(|i| ready.contains(i))
+            }) {
+                continue;
+            }
+            if pool::has_limits(account) {
+                pending.push((account, ranks));
+            } else {
+                ready.extend(ranks.unwrap_or_else(|| std::mem::take(&mut inherited)));
+                if ready.len() == positions.len() {
+                    break;
+                }
+            }
+        }
+        if ready.len() == positions.len() {
+            break;
+        }
+        let blocked =
+            pool::injected_over_limits(c, text(&ch["name"]), pending.iter().map(|(a, _)| *a), at)?;
+        for (i, (_, ranks)) in pending.into_iter().enumerate() {
+            if !blocked.contains(&i) {
+                ready.extend(ranks.unwrap_or_else(|| std::mem::take(&mut inherited)));
+            }
+        }
+        if ready.len() == positions.len() {
+            break;
+        }
+    }
+    Ok(Some(Value::Array(
+        models
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| ready.contains(i))
+            .map(|(_, id)| json!(id))
+            .collect(),
+    )))
+}
+
+fn default_key_probe(
+    app: &App,
+    c: &Connection,
+    ch: &Value,
+    transport: Option<&'static str>,
+    models: &[&str],
+    injected: Option<&[Value]>,
+    deadline: Option<Instant>,
+) -> Result<Option<(ProbeCandidate, String)>> {
+    if matches!(injected, Some([])) {
+        return Ok(None);
+    }
+    // Native GPT eligibility also depends on the account's manifest.
+    let shared = int(&ch["shared_key"]) != 0;
+    if shared && !sharing::supports_protocol(ch) {
+        return Ok(None);
+    }
+    if ch["type"] == "gpt" && injected.is_none() {
+        for &model in models {
+            let audience = RouteFor::MountedProbe(injected, deadline);
+            if let Some(candidate) = probe_candidate(app, c, audience, model, [ch])? {
+                return Ok(Some((candidate, model.to_owned())));
+            }
+        }
+        return Ok(None);
+    }
+    let order = ModelOrder::new(ch, models);
+    let at = now();
+    let credentials = ChannelCredentials::with_transport(ch, "chat", transport);
+    let mut probe = KeyProbe::new(app, c, credentials, models, deadline, at);
+    if let Some(accounts) = injected {
+        probe.try_injected(&order, accounts)?;
+        return Ok(probe
+            .choice
+            .map(|(rank, candidate)| (candidate, models[rank].to_owned())));
+    }
+    let mut args = [
+        Value::Null,
+        ch["name"].clone(),
+        json!("active"),
+        json!(sharing::supports_protocol(ch)),
+        json!(int(&ch["shared_key"])),
+    ];
+    let selections = selection_query(c.is_postgres());
+    let mut cache = channels::selections::SelectionCache::default();
+    let mut ranked = vec![Vec::<ProbeKey<i64>>::new(); models.len()];
+    let mut size = INITIAL_QUOTA_BATCH;
+    let postgres = c.is_postgres();
+    let exhausted = visit_schedule(c, &ch["name"], at, deadline, |ids| {
+        check_query_budget(c, deadline)?;
+        let only_first = probe.choice.is_some();
+        if only_first {
+            ranked.truncate(1);
+        }
+        args[0] = json!(ids);
+        let mut stmt = c.prepare_cached(&selections)?;
+        let mut records = stmt.query(crate::storage::params_from_iter(args.iter().map(bind)))?;
+        let mut matches = HashMap::with_capacity(ids.len());
+        while let Some(row) = records.next_row()? {
+            check_deadline(deadline)?;
+            // Identical selections may belong to donors with different verified
+            // models, or to ordinary Keys without any verification restriction.
+            let verification = row
+                .get_ref(2)?
+                .as_str_or_null()
+                .map_err(|_| Error::internal())?;
+            let choice = cache.resolve(verification.unwrap_or(""), row.get_ref(0)?, |routes| {
+                match verification {
+                    Some(raw) => {
+                        order.shared(&serde_json::from_str(raw).ok()?, &routes, only_first)
+                    }
+                    None => order.rank(&routes, only_first).map(|i| (i, None)),
+                }
+            });
+            let Some((rank, target)) = choice.as_ref().filter(|(i, _)| *i < ranked.len()) else {
+                continue;
+            };
+            channels::selections::visit_ids(row.get_ref(1)?, |id| {
+                matches.insert(id, (*rank, target.clone()));
+            })?;
+        }
+        drop(records);
+        for id in ids {
+            if let Some((rank, target)) = matches.remove(id) {
+                ranked[rank].push(ProbeKey { value: *id, target });
+            }
+        }
+        probe_batches(&mut ranked[..1], &mut size, postgres, |batch| {
+            probe.try_batch(batch)
+        })
+    })?;
+    // Only an exhausted primary with no eligible account allows fallback.
+    if exhausted && probe.choice.is_none() {
+        // Success on the first fallback is independent of primary exhaustion.
+        let mut size = INITIAL_QUOTA_BATCH;
+        probe_batches(&mut ranked, &mut size, postgres, |batch| {
+            probe.try_batch(batch)
+        })?;
+    }
+    Ok(probe
+        .choice
+        .map(|(rank, candidate)| (candidate, models[rank].to_owned())))
+}
+
+struct KeyProbe<'a> {
+    app: &'a App,
+    db: &'a Connection,
+    credentials: ChannelCredentials<'a>,
+    targets: Vec<&'a str>,
+    at: i64,
+    deadline: Option<Instant>,
+    sql: String,
+    args: Vec<Value>,
+    choice: Option<(usize, ProbeCandidate)>,
+}
+impl<'a> KeyProbe<'a> {
+    fn new(
+        app: &'a App,
+        db: &'a Connection,
+        credentials: ChannelCredentials<'a>,
+        models: &'a [&'a str],
+        deadline: Option<Instant>,
+        at: i64,
+    ) -> Self {
+        let channel = credentials.channel;
+        let mut args = vec![Value::Null, json!(channel["private"] == true)];
+        let limits = pool::quota_conditions_at(&mut args, at);
+        let sql = probe_credentials_sql(db.is_postgres(), &limits);
+        Self {
+            app,
+            db,
+            credentials,
+            at,
+            targets: models
+                .iter()
+                .map(|m| channels::channel_target(channel, m))
+                .collect(),
+            deadline,
+            sql,
+            args,
+            choice: None,
+        }
+    }
+
+    // Preserve adapter order. Try an unlimited primary immediately.
+    // Defer lower-ranked accounts until the primary has been exhausted.
+    fn try_injected(&mut self, order: &ModelOrder<'_>, accounts: &[Value]) -> Result<()> {
+        let channel = self.credentials.channel;
+        let mut deferred = Vec::new();
+        deferred.resize_with(order.models.len(), Vec::new);
+        let mut shared_cache = channels::selections::SelectionCache::default();
+        let mut cache = channels::selections::SelectionCache::default();
+        let make_batch = {
+            let (db, name, at, deadline) =
+                (self.db, text(&channel["name"]), self.at, self.deadline);
+            move || InjectedBatch::new(db, name, accounts, at, deadline, true)
+        };
+        let mut batch = make_batch();
+        for (index, account) in accounts.iter().enumerate() {
+            check_deadline(self.deadline)?;
+            let first = self.choice.is_some();
+            let raw = &account["model_routes"];
+            let chosen = if channel["type"] == "gpt" {
+                order.native(account, shared_cache.routes(raw), first)
+            } else if let Some(meta) = sharing::probe_meta(channel, account) {
+                if !sharing::supports_protocol(channel) {
+                    continue;
+                }
+                let routes = shared_cache.routes(raw);
+                order
+                    .shared(&meta, routes, first)
+                    .map(|(rank, target)| (rank, InjectedTarget::Key(target)))
+            } else {
+                match raw {
+                    Value::Null => *cache.resolve("", ValueRef::Null, |r| order.rank(&r, first)),
+                    Value::String(s) => {
+                        *cache.resolve("", ValueRef::Text(s.as_bytes()), |r| order.rank(&r, first))
+                    }
+                    other => order.rank(other, first),
+                }
+                .map(|i| (i, InjectedTarget::Key(None)))
+            };
+            let Some((i, target)) = chosen else {
+                continue;
+            };
+            if i == 0 {
+                if !self.try_injected_key(&mut batch, i, index, target)? {
+                    return Ok(());
+                }
+            } else if !first {
+                deferred[i].push((index, target));
+            }
+        }
+        if !batch.flush(|rank, route| self.reserve(rank, route))? || self.choice.is_some() {
+            return Ok(());
+        }
+        let mut batch = make_batch();
+        for (rank, keys) in deferred.into_iter().enumerate().skip(1) {
+            if self.choice.is_some() {
+                break;
+            }
+            for (index, target) in keys {
+                if !self.try_injected_key(&mut batch, rank, index, target)? {
+                    return Ok(());
+                }
+            }
+        }
+        batch.flush(|rank, route| self.reserve(rank, route))?;
+        Ok(())
+    }
+
+    fn try_injected_key<'batch>(
+        &mut self,
+        batch: &mut InjectedBatch<'batch>,
+        rank: usize,
+        index: usize,
+        target: InjectedTarget,
+    ) -> Result<bool>
+    where
+        'a: 'batch,
+    {
+        check_deadline(self.deadline)?;
+        let account = &batch.accounts[index];
+        let route = match target {
+            InjectedTarget::Key(target) => self.key_route(rank, account, target.as_deref(), true),
+            InjectedTarget::Native { mapped, policy } => {
+                self.credentials.route(account, mapped, policy, true)
+            }
+        };
+        let Some(route) = route else {
+            return Ok(true);
+        };
+        batch.push(index, rank, route, |rank, route| self.reserve(rank, route))
+    }
+
+    fn key_route(
+        &self,
+        rank: usize,
+        account: &Value,
+        target: Option<&str>,
+        injected: bool,
+    ) -> Option<AccountRoute<'a>> {
+        self.credentials.route(
+            account,
+            target.unwrap_or(self.targets[rank]).to_owned(),
+            Value::Null,
+            injected,
+        )
+    }
+
+    fn reserve(&mut self, rank: usize, route: Route) -> Result<bool> {
+        if self.choice.as_ref().is_some_and(|(i, _)| *i != rank) {
+            return Ok(false);
+        }
+        check_deadline(self.deadline)?;
+        let candidate = ProbeCandidate::reserve(self.app, route);
+        let busy = candidate.busy();
+        self.choice = Some((rank, candidate));
+        Ok(busy)
+    }
+
+    fn try_batch(&mut self, batch: &[(usize, ProbeKey<i64>)]) -> Result<bool> {
+        if self.choice.as_ref().is_some_and(|(i, _)| *i != batch[0].0) {
+            return Ok(false);
+        }
+        check_query_budget(self.db, self.deadline)?;
+        self.args[0] = json!(batch.iter().map(|(_, key)| key.value).collect::<Vec<_>>());
+        let mut stmt = self.db.prepare_cached(&self.sql)?;
+        let mut records =
+            stmt.query(crate::storage::params_from_iter(self.args.iter().map(bind)))?;
+        // SQL join order need not match scheduling order. Keep only rows
+        // received ahead of the ID we are currently trying to reserve.
+        let mut pending = HashMap::new();
+        for (rank, key) in batch {
+            let (rank, id) = (*rank, key.value);
+            if self.choice.as_ref().is_some_and(|(i, _)| *i != rank) {
+                return Ok(false);
+            }
+            check_deadline(self.deadline)?;
+            let account = loop {
+                if let Some(saved) = pending.remove(&id) {
+                    break saved;
+                }
+                check_deadline(self.deadline)?;
+                let record = records.next_row()?.ok_or_else(Error::internal)?;
+                let requested: i64 = record.get(0)?;
+                let value = if record.get::<Option<i64>>(1)?.is_some() {
+                    Some(row(&record)?)
+                } else {
+                    None
+                };
+                if requested == id {
+                    break value;
+                }
+                pending.insert(requested, value);
+            };
+            let Some(account) = account else {
+                continue;
+            };
+            if let Some(route) = self.key_route(rank, &account, key.target.as_deref(), false)
+                && !self.reserve(rank, route.finish())?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -328,7 +1069,8 @@ impl ProbePlan {
     }
 
     fn exhausted(ch: &Value) -> Self {
-        if channels::ordinary_channel(ch) {
+        if ch["private"] != true {
+            // Published models exist, but no stored Key can serve them.
             Self::Skip(no_route())
         } else {
             // Static mounts expose only the models available from their Keys.
@@ -343,6 +1085,7 @@ async fn select(
     aid: Option<i64>,
     b: &Value,
     requested: String,
+    deadline: Option<Instant>,
 ) -> Result<ProbePlan> {
     let worker = app.clone();
     let online_only = b["online_only"] == true;
@@ -350,15 +1093,18 @@ async fn select(
     let selection = json!({"versions":b["versions"],"pool_kind":b["pool_kind"]});
     app.db
         .run(move |c| {
+            check_deadline(deadline)?;
             let snapshot = c.unchecked_transaction()?;
             let c = &*snapshot;
-            let mut ch = if let Some(id) = aid {
-                pool::test_channel(c, id, &selection)?
+            check_query_budget(c, deadline)?;
+            let channels::ProbeChannel {
+                channel: mut ch,
+                providers,
+                transport,
+            } = if let Some(id) = aid {
+                pool::test_probe_channel(c, id, &selection)?
             } else {
-                channels::load(c)?
-                    .into_iter()
-                    .find(|v| Some(text(&v["name"])) == channel.as_deref())
-                    .ok_or_else(Error::missing)?
+                channels::load_for_probe(c, channel.as_deref().ok_or_else(Error::missing)?)?
             };
             if override_endpoint
                 && (aid.is_some()
@@ -376,56 +1122,70 @@ async fn select(
             }
             // Only an explicit admin test may probe an offline channel.
             ch["disabled"] = json!(false);
-            let default_key =
-                channels::key_inventory_channel(&ch) && aid.is_none() && requested.is_empty();
-            let mut models = test_models(&ch);
-            let mut model = if requested.is_empty() {
-                let Some(id) = models.next() else {
+            let (candidate, model) = if aid.is_none() && requested.is_empty() {
+                let mut models = test_models(&ch).peekable();
+                let Some(&first) = models.peek() else {
                     return Ok(ProbePlan::no_model());
                 };
-                id.to_owned()
-            } else if !channels::has(&ch["models"], &requested)
-                || !channels::chat_model(&ch, &requested)
-            {
-                return Err(Error::bad("该渠道不支持此模型"));
-            } else if channels::has(&ch["paused_models"], &requested) {
-                return Err(Error::bad("该模型已暂停"));
-            } else {
-                requested
-            };
-            let candidate = match probe_candidate(
-                &worker,
-                c,
-                RouteFor::AdminTest(aid),
-                &model,
-                [ch.clone()],
-            )? {
-                Some(choice) => choice,
-                None if !default_key => return Err(no_route()),
-                None => {
-                    let order = ProbeOrder::remaining(c, &ch, &model, models.collect())?;
-                    if order.ranks.is_empty() {
-                        return Ok(ProbePlan::exhausted(&ch));
-                    }
-                    let Some(choice) = probe_candidate(
+                // Injected accounts can restrict models even on a keyless mount.
+                // Resolve the source once, including a decision to use inventory.
+                let injected = edition::current()
+                    .channels
+                    .filter(|_| ch["private"] == true)
+                    .and_then(|ext| ext.accounts(&ch));
+                if injected.is_some() || channels::key_inventory_channel(&ch) {
+                    let models = models.collect::<Vec<_>>();
+                    let Some(choice) = default_key_probe(
                         &worker,
                         c,
-                        RouteFor::AdminFallback(&order),
-                        &model,
-                        [ch.clone()],
+                        &ch,
+                        transport,
+                        &models,
+                        injected.as_deref(),
+                        deadline,
                     )?
                     else {
                         return Ok(ProbePlan::exhausted(&ch));
                     };
-                    model = order.model(choice.route.aid)?.to_owned();
                     choice
+                } else {
+                    let audience = RouteFor::MountedProbe(None, deadline);
+                    let candidate = probe_candidate(&worker, c, audience, first, [&ch])?
+                        .ok_or_else(no_route)?;
+                    (candidate, first.to_owned())
                 }
+            } else {
+                let model = if requested.is_empty() {
+                    let Some(id) = test_models(&ch).next() else {
+                        return Ok(ProbePlan::no_model());
+                    };
+                    id.to_owned()
+                } else if !channels::has(&ch["models"], &requested)
+                    || !channels::chat_model(&ch, &requested)
+                {
+                    return Err(Error::bad("该渠道不支持此模型"));
+                } else if channels::has(&ch["paused_models"], &requested) {
+                    return Err(Error::bad("该模型已暂停"));
+                } else {
+                    requested
+                };
+                let candidate =
+                    probe_candidate(&worker, c, RouteFor::AdminTest(aid), &model, [&ch])?
+                        .ok_or_else(no_route)?;
+                (candidate, model)
             };
-            // Only injected routes lack a persisted account. Both static Keys
-            // and stored session accounts can receive a probe result.
-            let before = (candidate.permit.is_ok() && candidate.route.aid > 0)
-                .then(|| probe_snapshot(c, &candidate.route, &model))
-                .transpose()?;
+            let before = if candidate.permit.is_ok() {
+                check_query_budget(c, deadline)?;
+                Some(probe_snapshot(
+                    c,
+                    &candidate.route,
+                    &model,
+                    Some(&providers),
+                )?)
+            } else {
+                None
+            };
+            check_deadline(deadline)?;
             snapshot.commit()?;
             Ok(ProbePlan::Ready(Box::new(Selection {
                 candidate,
@@ -460,12 +1220,17 @@ pub(crate) async fn manual(
     if prompt.chars().count() > 500 {
         return Err(Error::bad("提示词过长"));
     }
-    let choice = select(app, channel, aid, b, requested).await?.required()?;
+    let choice = select(app, channel, aid, b, requested, None)
+        .await?
+        .required()?;
     run_probe(
         app,
         choice,
-        aid,
-        b["online_only"] == true,
+        ProbeTarget {
+            aid,
+            online_only: b["online_only"] == true,
+            deadline: None,
+        },
         prompt,
         endpoint,
         stream,
@@ -473,29 +1238,33 @@ pub(crate) async fn manual(
     .await
 }
 
+struct ProbeTarget {
+    aid: Option<i64>,
+    online_only: bool,
+    deadline: Option<Instant>,
+}
+
 async fn run_probe(
     app: &App,
     choice: Selection,
-    aid: Option<i64>,
-    online_only: bool,
+    target: ProbeTarget,
     prompt: &str,
     endpoint: &str,
     stream: bool,
 ) -> Result<Value> {
+    check_deadline(target.deadline)?;
     let Selection {
         candidate,
         model,
         mut before,
     } = choice;
     let (mut r, _permit) = candidate.permitted()?;
-    if r.provider.starts_with("site-") && before.is_some() {
-        r.mounted_renewal = Some(Default::default());
-    }
-    let renewal = r.sealed.then(|| market::Renewal::new(None));
     let start = Instant::now();
-    let max = if aid.is_some() { 256 } else { 32 };
-    let mut report = match tokio::time::timeout(
-        Duration::from_secs(30),
+    let end = start + Duration::from_secs(30);
+    let renewal = prepare_renewal(&mut r, Some(target.deadline.map_or(end, |d| d.min(end))));
+    let max = if target.aid.is_some() { 256 } else { 32 };
+    let mut report = match tokio::time::timeout_at(
+        end.into(),
         probe(app, &r, prompt, max, endpoint, stream, renewal.clone()),
     )
     .await
@@ -507,115 +1276,281 @@ async fn run_probe(
         Ok(Err(e)) => json!({"ok":false,"error":e.1}),
         Err(_) => json!({"ok":false,"error":"测试超时（30 秒）"}),
     };
-    if let Some(expected) = before.as_mut()
-        && let Some(secret) = renewal.and_then(|v| v.borrow().clone())
-    {
-        // Accept only this probe's own refresh. A concurrent reconnect still
-        // changes the snapshot and must not receive the old probe's result.
-        expected["secret"]["magpie"] = json!(secret);
-        r.secret = secret;
-    }
-    if let Some(expected) = before.as_mut()
-        && let Some(update) = r.mounted_renewal.as_ref().and_then(|v| v.get())
-    {
-        // The adapter obtains its credential under a separate lock. Another
-        // request may have changed it after selection but before our refresh.
-        let old = &update.previous;
-        if expected["secret"] != decode(&old["secret"], Value::Null)
-            || expected["mounted_token"] != old["token"]
-            || expected["mounted_expiry"] != old["token_exp"]
-            || expected["proxy_id"] != old["proxy_id"]
-        {
-            return Err(Error::conflict("测试期间账号已变化"));
-        }
-        expected["secret"] = update.secret.clone();
-        expected["mounted_token"] = json!(update.token);
-        expected["mounted_expiry"] = json!(update.expiry);
-        if text(&update.secret["api_key"]).is_empty() {
-            r.secret.clone_from(&update.token);
-        }
+    check_deadline(target.deadline)?;
+    if let Some(expected) = before.as_mut() {
+        accept_renewal(&mut r, expected, renewal, report["ok"] == true)?;
     }
     report["elapsed_ms"] = json!(start.elapsed().as_millis() as i64);
     report["model"] = json!(model);
     report["channel"] = json!(r.name);
     report["identity"] = json!(r.identity);
     app.db
-        .run(move |c| {
-            write(c, |tx| {
-                record_probe(tx, &r, &model, aid, online_only, before, report)
-            })
-        })
+        .run(move |c| record_probe(c, &r, &model, target, before.as_ref(), report))
         .await
 }
 
-fn probe_snapshot(c: &Connection, r: &Route, model: &str) -> Result<Value> {
-    if r.provider == "gpt" {
-        pool::native::probe_snapshot(c, r.aid, Some(model))
-    } else {
-        pool::key_probe_snapshot(c, r.aid, false)
-    }
+pub(super) fn probe_snapshot(
+    c: &Connection,
+    r: &Route,
+    model: &str,
+    providers: Option<&Value>,
+) -> Result<Value> {
+    Ok(probe_state(c, r, model, providers)?.0)
 }
 
-fn check_probe(
+fn probe_state(
+    c: &Connection,
+    r: &Route,
+    model: &str,
+    providers: Option<&Value>,
+) -> Result<(Value, Value)> {
+    let mut snapshot = if r.injected {
+        let mount = channels::probe_source(c, &r.name)?
+            .filter(|ch| ch["private"] == true)
+            .ok_or_else(|| Error::conflict("挂载渠道已变化，请重新读取"))?;
+        json!({"mount":mount})
+    } else if r.provider == "gpt" {
+        return pool::native::probe_state(c, r.aid, Some(model));
+    } else {
+        pool::key_probe_state(c, r.aid, false, providers)?
+    };
+    // A private mount can depend on a configured provider as well as the
+    // actual transport selected by the extension. Only track relevant plugins.
+    if let Some(mount) = snapshot.get("mount") {
+        let required = [
+            channels::requires_provider(mount).then(|| text(&mount["type"])),
+            channels::transport_provider(mount, &r.provider),
+        ];
+        let mut states = Value::Null;
+        for id in required.into_iter().flatten() {
+            let state = market::selected_provider_state(c, id, providers)?;
+            if state["enabled"] != true {
+                return Err(Error::conflict("测试期间供应商插件已变化"));
+            }
+            states[id] = state;
+        }
+        if !states.is_null() {
+            snapshot["provider_states"] = states;
+        }
+    }
+    Ok((snapshot, Value::Null))
+}
+
+fn mounted_inventory_matches(
+    c: &Connection,
+    ch: &Value,
+    state: &Value,
+    r: &Route,
+    model: &str,
+) -> Result<bool> {
+    // The snapshot already accounts for this probe's own credential renewal.
+    // Resolve only the endpoint again: extension hooks can depend on routing
+    // settings or adapter state absent from the raw mount definition.
+    let credentials = ChannelCredentials::new(ch, "chat");
+    if !channels::chat_model(ch, model)
+        || credentials.transport.unwrap_or(credentials.channel_type) != r.provider
+        || route_url(ch, "chat", credentials.ext) != r.url
+        || uses_responses(ch, "chat", credentials.transport) != r.responses_upstream
+    {
+        return Ok(false);
+    }
+    if ch["type"] != "gpt" {
+        return Ok(channels::key_target(ch, &state["routes"], model) == Some(r.mapped.as_str()));
+    }
+    if r.provider == "gpt" {
+        return Ok(native_target(&state["gpt_settings"], "chat", model) == r.mapped);
+    }
+    // A site transport on a GPT mount uses the ordinary inventory snapshot,
+    // which does not include the account's native model policy.
+    let row = one(c, "SELECT meta FROM accounts WHERE id=?", [r.aid])?;
+    let meta = decode(&row["meta"], Value::Null);
+    Ok(pool::native::visible(&meta).iter().any(|id| id == model)
+        && !pool::native::delegated(c, r.aid, model)?
+        && native_target(&meta["gpt_settings"], "chat", model) == r.mapped)
+}
+
+fn probe_source_matches(
+    c: &Connection,
+    mut ch: Value,
+    state: &Value,
+    r: &Route,
+    model: &str,
+    audience: RouteFor<'_>,
+) -> Result<bool> {
+    // Mirror explicit offline channel selection after normalizing the mount.
+    ch["disabled"] = json!(false);
+    // An explicit inventory test bypasses only the injected account source.
+    let Some(mut accounts) = edition::current()
+        .channels
+        .filter(|_| !matches!(audience, RouteFor::AdminTest(Some(_))))
+        .and_then(|ext| ext.accounts(&ch))
+    else {
+        return Ok(!r.injected && mounted_inventory_matches(c, &ch, state, r, model)?);
+    };
+    // Some([]) also replaces inventory, as does a matching injected ID.
+    if !r.injected {
+        return Ok(false);
+    }
+    accounts.retain(|a| a["id"].as_i64() == Some(r.aid) && text(&a["identity"]) == r.identity);
+    let mut found = false;
+    visit_routes(
+        c,
+        RouteFor::Recheck(&accounts, matches!(audience, RouteFor::Monitor)),
+        model,
+        "chat",
+        [ch],
+        |current| {
+            found = current.secret == r.secret
+                && current.sealed == r.sealed
+                && current.provider == r.provider
+                && current.proxy == r.proxy
+                && current.url == r.url
+                && current.responses_upstream == r.responses_upstream
+                && current.mapped == r.mapped;
+            !found
+        },
+    )?;
+    Ok(found)
+}
+
+// Some credential rotations and live HTTP rejections update the inventory
+// directly. Take row locks before the final snapshot in a writing transaction.
+// Lock a native child and its authorization owner in the same order.
+pub(super) fn lock_probe_accounts(
+    tx: &Connection,
+    r: &Route,
+    before: Option<&Value>,
+) -> Result<()> {
+    if tx.is_postgres() && !r.injected {
+        let owner = before.and_then(|s| s["owner_id"].as_i64()).unwrap_or(r.aid);
+        let mut stmt = tx.prepare_cached(
+            "SELECT id FROM accounts WHERE id=? OR id=? ORDER BY id FOR NO KEY UPDATE",
+        )?;
+        let mut locked = stmt.query([r.aid, owner])?;
+        while locked.next_row()?.is_some() {}
+    }
+    Ok(())
+}
+
+pub(super) fn check_probe(
     tx: &Connection,
     r: &Route,
     model: &str,
+    audience: RouteFor<'_>,
     online_only: bool,
     before: Option<&Value>,
 ) -> Result<()> {
-    // Publishing and online state apply to every provider, including
-    // those whose credential rotation precludes an ordinary Key snapshot.
+    let conflict = || Error::conflict("测试期间账号、渠道或模型已变化");
+    if !r.injected && r.provider == "gpt" && pool::native::delegated(tx, r.aid, model)? {
+        return Err(conflict());
+    }
+    if let Some(expected) = before {
+        let (mut current, models) = probe_state(tx, r, model, None)?;
+        if expected != &current {
+            return Err(conflict());
+        }
+        let mut mount = if current["channel"]["private"] == true {
+            let mut ch = current["channel"].take();
+            ch["models"] = models;
+            ch
+        } else {
+            current["mount"].take()
+        };
+        if !mount.is_null() {
+            let plugin = current["provider_states"].get(text(&mount["type"]));
+            channels::normalize_probe(tx, &mut mount, plugin)?;
+            if (online_only && mount["disabled"] == true)
+                || !channels::has(&mount["models"], model)
+                || channels::has(&mount["paused_models"], model)
+                || !probe_source_matches(tx, mount, &current, r, model, audience)?
+            {
+                return Err(conflict());
+            }
+            return Ok(());
+        }
+    }
     let rule = &channels::policies_for(tx, &[model])?[model];
-    let changed = match before {
-        Some(expected) => expected != &probe_snapshot(tx, r, model)?,
-        None => false,
-    };
-    if changed
-        || rule["deleted"] == true
+    if rule["deleted"] == true
         || channels::model_paused(rule, &r.name)
         || (online_only && channels::has(&setting(tx, "disabled_channels", json!([]))?, &r.name))
-        || (r.provider == "gpt" && pool::native::delegated(tx, r.aid, model)?)
     {
-        return Err(Error::conflict("测试期间账号、渠道或模型已变化"));
+        return Err(conflict());
     }
     Ok(())
 }
 
 fn record_probe(
-    tx: &Connection,
+    c: &Connection,
     r: &Route,
     model: &str,
-    aid: Option<i64>,
-    online_only: bool,
-    before: Option<Value>,
+    target: ProbeTarget,
+    before: Option<&Value>,
     mut report: Value,
 ) -> Result<Value> {
-    check_probe(tx, r, model, online_only, before.as_ref())?;
-    let at = now();
-    if let Some(code) = report["error_code"].as_u64() {
-        update_failure(tx, r, code as u16)?;
-    } else if aid.is_some() {
-        let passed = report["ok"] == true;
-        update_result(
-            tx,
-            r,
-            text(&report["error"]),
-            if passed { "active" } else { "" },
-        )?;
+    let ProbeTarget {
+        aid,
+        online_only,
+        deadline,
+    } = target;
+    check_deadline(deadline)?;
+    let check = |tx: &Connection| {
+        check_query_budget(tx, deadline)?;
+        check_probe(tx, r, model, RouteFor::AdminTest(aid), online_only, before)?;
+        check_query_budget(tx, deadline)
+    };
+    let code = report["error_code"].as_u64();
+    // A channel probe may use a stored account without recording its history.
+    // Only HTTP failures need to update that account.
+    if r.injected || (aid.is_none() && code.is_none()) {
+        read_snapshot(c, check)?;
+        return Ok(report);
     }
-    if let Some(id) = aid {
-        report["account_id"] = json!(id);
-        report["prompt"] = json!("hi");
-        if report["ok"] != true {
-            report["status_after"] =
-                one(tx, "SELECT status FROM accounts WHERE id=?", [id])?["status"].clone();
+    let save = |tx: &Connection| {
+        check_query_budget(tx, deadline)?;
+        lock_probe_accounts(tx, r, before)?;
+        check(tx)?;
+        let at = now();
+        if let Some(code) = code {
+            update_failure(tx, r, code as u16)?;
+        } else {
+            let passed = report["ok"] == true;
+            update_result(
+                tx,
+                r,
+                text(&report["error"]),
+                if passed { "active" } else { "" },
+            )?;
         }
-        tx.execute(
-            "INSERT INTO pool_test_results(account_id,created_at,model,result) VALUES(?,?,?,?)",
-            params![id, at, model, report.to_string()],
-        )?;
+        if let Some(id) = aid {
+            report["account_id"] = json!(id);
+            report["prompt"] = json!("hi");
+            if report["ok"] != true {
+                report["status_after"] =
+                    one(tx, "SELECT status FROM accounts WHERE id=?", [id])?["status"].clone();
+            }
+            tx.execute(
+                "INSERT INTO pool_test_results(account_id,created_at,model,result) VALUES(?,?,?,?)",
+                params![id, at, model, report.to_string()],
+            )?;
+        }
+        Ok(report)
+    };
+    let Some(end) = deadline else {
+        return write(c, save);
+    };
+    // Dropping the batch future does not cancel a blocking database job.
+    // Expiry after taking the lock or running the UPDATE must roll it back.
+    let result = c.with_write_lock_timeout(end.saturating_duration_since(Instant::now()), |tx| {
+        let report = save(&tx)?;
+        check_query_budget(&tx, deadline)?;
+        check_deadline(deadline)?;
+        tx.commit()?;
+        Ok(report)
+    });
+    if result.is_err() {
+        check_deadline(deadline)?;
     }
-    Ok(report)
+    result
 }
 
 pub(crate) async fn due(app: &App) -> Result<()> {
@@ -695,7 +1630,7 @@ pub(crate) async fn image(app: &App, id: i64, b: &Value) -> Result<Response> {
         candidate,
         model,
         before,
-    } = select(app, None, Some(id), b, text(&b["model"]).to_owned())
+    } = select(app, None, Some(id), b, text(&b["model"]).to_owned(), None)
         .await?
         .required()?;
     let (route, permit) = candidate.permitted()?;
@@ -705,15 +1640,16 @@ pub(crate) async fn image(app: &App, id: i64, b: &Value) -> Result<Response> {
     let worker = app.clone();
     let online_only = b["online_only"] == true;
     let events = async_stream::stream! {
-        let _permit=permit;
         let start=Instant::now();
         yield Ok::<Event,std::convert::Infallible>(Event::default().event("progress").data(json!({"message":"正在准备生图"}).to_string()));
+        let _permit=permit;
         let result=generate(&worker,&route,&prompt).await;
         let mut info=json!({"ok":result.is_ok(),"kind":"image","account_id":id,"model":model,"prompt":prompt,"elapsed_ms":start.elapsed().as_millis()});
         if let Err(ref e)=result{info["error"]=json!(e.1);}
         let stored=info.to_string();
         if let Err(error) = worker.db.run(move|c|write(c,|tx|{
-            check_probe(tx,&route,&model,online_only,before.as_ref())?;
+            lock_probe_accounts(tx,&route,before.as_ref())?;
+            check_probe(tx,&route,&model,RouteFor::AdminTest(Some(id)),online_only,before.as_ref())?;
             tx.execute("INSERT INTO pool_test_results(account_id,created_at,model,result) VALUES(?,?,?,?)",params![id,now(),model,stored])?;
             Ok(())
         })).await{
@@ -777,8 +1713,9 @@ pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
                         "error":if eligible {"无可测试的对话模型"} else {"渠道已下线或非对话渠道，跳过"},
                         "circuit":circuit});
                 }
-                let report = tokio::time::timeout(Duration::from_secs(15), async {
-                    let choice = match select(&app,Some(name.clone()),None,&json!({"online_only":true}),String::new()).await? {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let report = tokio::time::timeout_at(deadline.into(), async {
+                    let choice = match select(&app,Some(name.clone()),None,&json!({"online_only":true}),String::new(),Some(deadline)).await? {
                         ProbePlan::Ready(choice) => *choice,
                         ProbePlan::Skip(reason) => {
                             model.clear();
@@ -786,7 +1723,8 @@ pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
                         }
                     };
                     model.clone_from(&choice.model);
-                    run_probe(&app,choice,None,true,DEFAULT_PROMPT,"auto",false).await
+                    let target = ProbeTarget { aid: None, online_only: true, deadline: Some(deadline) };
+                    run_probe(&app,choice,target,DEFAULT_PROMPT,"auto",false).await
                 }).await;
                 let mut out = match report {
                     Ok(Ok(mut v)) => {
@@ -820,6 +1758,181 @@ pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn ranked_injected_probe_skips_quota_for_missing_credentials() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::gateway::tests::gateway_test_app(&dir.path().join("probe.db"));
+        // The selection connection has no usage table. Neither a missing
+        // credential nor an unverified model should require a quota query.
+        let c = Connection::open_in_memory()?;
+        let ch = json!({"name":"east","type":"openai","models":["alpha","beta"]});
+        let models = ["alpha", "beta"];
+        let accounts = [
+            json!({"id":1,"quota_limit":1}),
+            json!({"id":2,"api_key":"mock","quota_limit":1,
+                "routing_meta":{"shared_by":7,"probe_model":"beta"}}),
+            json!({"id":3,"api_key":"unlimited"}),
+        ];
+        let credentials = ChannelCredentials::new(&ch, "chat");
+        let mut probe = KeyProbe::new(&app, &c, credentials, &models, None, now());
+        probe.try_injected(&ModelOrder::new(&ch, &models), &accounts)?;
+        let (rank, candidate) = probe.choice.unwrap();
+        assert_eq!((rank, candidate.route.aid), (0, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_first_key_does_not_evaluate_later_quota() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("../schema.sql"))?;
+        // Use an integer sum that overflows only if SQLite visits Key 2.
+        c.execute_batch(
+            "INSERT INTO accounts(channel,identity,status,quota_limit)
+                VALUES('west','a','active',0),('west','b','active',1);
+            CREATE TEMP TABLE usage_logs(id INTEGER PRIMARY KEY,upstream_account_id INTEGER,
+                created_at INTEGER,account_cost INTEGER);
+            INSERT INTO usage_logs VALUES(1,2,10,9223372036854775807),(2,2,10,1);",
+        )?;
+        let mut args = vec![json!([1, 2]), json!(false)];
+        let limits = pool::quota_conditions_at(&mut args, 10);
+        let mut stmt = c.prepare_cached(&probe_credentials_sql(false, &limits))?;
+        let mut rows = stmt.query(crate::storage::params_from_iter(args.iter().map(bind)))?;
+        assert_eq!(rows.next_row()?.unwrap().get::<i64>(0)?, 1);
+        assert!(rows.next_row().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_probes_batch_across_models_and_stop_after_the_first_permit() -> Result<()> {
+        let mut ranks = (0..1000).map(|n| vec![n + 1]).collect::<Vec<_>>();
+        let mut batches = 0;
+        let mut seen = Vec::new();
+        assert!(probe_batches(&mut ranks, &mut 32, false, |batch| {
+            batches += 1;
+            seen.extend_from_slice(batch);
+            Ok(true)
+        })?);
+        assert_eq!(batches, 32);
+        assert_eq!(
+            seen,
+            (0..1000).map(|n| (n, n as i64 + 1)).collect::<Vec<_>>()
+        );
+
+        let mut ranks = vec![vec![9, 8], (0..100).collect()];
+        assert!(!probe_batches(&mut ranks, &mut 32, false, |batch| {
+            assert_eq!(batch.len(), 32);
+            assert_eq!(batch[..3], [(0, 9), (0, 8), (1, 0)]);
+            Ok(false)
+        })?);
+        let mut pg = vec![(0..100_000).collect()];
+        let mut sizes = Vec::new();
+        assert!(probe_batches(&mut pg, &mut 32, true, |batch| {
+            sizes.push(batch.len());
+            Ok(true)
+        })?);
+        assert_eq!(sizes.iter().sum::<usize>(), 100_000);
+        assert_eq!(&sizes[..5], &[32, 128, 512, 2048, 4096]);
+        assert_eq!(sizes.len(), 28);
+        assert!(check_deadline(Some(Instant::now())).is_err());
+        Ok(())
+    }
+
+    fn channel_fixture(c: &Connection) -> Result<Route> {
+        c.execute_batch(include_str!("../schema.sql"))?;
+        c.execute_batch(
+            r#"
+            INSERT INTO channels(name,base_url,models)
+            VALUES('west','https://fixture.invalid/v1','["alpha"]');
+            INSERT INTO accounts(channel,identity,secret,status,account_type)
+            VALUES('west','fixture','{"api_key":"mock"}','active','apikey');
+        "#,
+        )?;
+        Ok(routes(
+            c,
+            RouteFor::AdminTest(None),
+            "alpha",
+            "chat",
+            channels::load(c)?,
+        )?
+        .pop()
+        .unwrap())
+    }
+
+    #[test]
+    fn batch_failure_stops_waiting_at_deadline_and_preserves_account() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.db");
+        let c = Connection::open(&path)?;
+        c.busy_timeout(Duration::from_millis(4321))?;
+        let r = channel_fixture(&c)?;
+        let before = probe_snapshot(&c, &r, "alpha", None)?;
+        let record = |end| {
+            let target = ProbeTarget {
+                aid: None,
+                online_only: true,
+                deadline: Some(end),
+            };
+            record_probe(
+                &c,
+                &r,
+                "alpha",
+                target,
+                Some(&before),
+                json!({"ok":false,"error_code":403}),
+            )
+        };
+        let state = || {
+            one(
+                &c,
+                "SELECT status,last_check,last_error FROM accounts WHERE id=?",
+                [r.aid],
+            )
+        };
+        let original = state()?;
+        let writer = Connection::open(&path)?;
+        let tx = writer.write_transaction()?;
+        let start = Instant::now();
+        assert!(record(start + Duration::from_millis(40)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        tx.commit()?;
+        assert_eq!(scalar(&c, "PRAGMA busy_timeout", [])?, 4321);
+        // A blocking job still queued when the timer fired cannot write either.
+        assert_eq!(record(start).unwrap_err().1, "测活超时（15 秒）");
+        assert_eq!(state()?, original);
+        record(Instant::now() + Duration::from_secs(5))?;
+        assert_eq!(state()?["status"], "cooldown");
+        assert_eq!(scalar(&c, "PRAGMA busy_timeout", [])?, 4321);
+        Ok(())
+    }
+
+    #[test]
+    fn channel_probe_rechecks_without_waiting_for_a_writer() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.db");
+        let c = Connection::open(&path)?;
+        c.busy_timeout(Duration::ZERO)?;
+        let r = channel_fixture(&c)?;
+        let before = probe_snapshot(&c, &r, "alpha", None)?;
+        let record = |report| {
+            let target = ProbeTarget {
+                aid: None,
+                online_only: true,
+                deadline: None,
+            };
+            record_probe(&c, &r, "alpha", target, Some(&before), report)
+        };
+        let changes = c.total_changes();
+        let writer = Connection::open(&path)?;
+        let tx = writer.write_transaction()?;
+        tx.execute("UPDATE accounts SET status='cooldown' WHERE id=?", [r.aid])?;
+        let success = json!({"ok":true,"reply":"hi"});
+        assert_eq!(record(success.clone())?, success);
+        assert_eq!(c.total_changes(), changes);
+        tx.commit()?;
+        assert_eq!(record(success).unwrap_err().0, StatusCode::CONFLICT);
+        Ok(())
+    }
+
     #[test]
     fn dedicated_shared_probe_rechecks_channel_and_model_before_writing() -> Result<()> {
         let c = Connection::open_in_memory()?;
@@ -831,15 +1944,16 @@ mod tests {
             VALUES('donated','fixture','{"api_key":"mock"}',
               '{"shared_by":1,"shared_key":1,"shared_models":["alpha"],"model_routes":{"alpha":"alpha"}}','active','apikey');
         "#)?;
-        let r = routes(
-            &c,
-            RouteFor::AdminTest(Some(1)),
-            "alpha",
-            "chat",
-            channels::load(&c)?,
-        )?
-        .pop()
-        .unwrap();
+        let candidates = || {
+            routes(
+                &c,
+                RouteFor::AdminTest(Some(1)),
+                "alpha",
+                "chat",
+                channels::load(&c)?,
+            )
+        };
+        let r = candidates()?.pop().unwrap();
         assert!(r.shared);
         let state = || {
             one(
@@ -849,19 +1963,38 @@ mod tests {
             )
         };
         let original = state()?;
+        let before = probe_snapshot(&c, &r, "alpha", None)?;
         let record = |online, aid| {
-            write(&c, |tx| {
-                record_probe(
-                    tx,
-                    &r,
-                    "alpha",
+            record_probe(
+                &c,
+                &r,
+                "alpha",
+                ProbeTarget {
                     aid,
-                    online,
-                    None,
-                    json!({"ok":false,"error_code":403}),
-                )
-            })
+                    online_only: online,
+                    deadline: None,
+                },
+                Some(&before),
+                json!({"ok":false,"error_code":403}),
+            )
         };
+        // The same bytes as a JSON string are no longer a list of verified
+        // aliases. A late 403 must not cool down the account or add history.
+        c.execute(
+            "UPDATE accounts SET meta=json_set(meta,'$.shared_models',?) WHERE id=1",
+            [r#"["alpha"]"#],
+        )?;
+        assert!(matches!(candidates(), Err(e) if e.0 == StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(record(false, Some(1)).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(state()?, original);
+        assert_eq!(scalar(&c, "SELECT count(*) FROM pool_test_results", [])?, 0);
+        c.execute(
+            "UPDATE accounts SET meta=json_set(meta,'$.shared_models',json('[]')) WHERE id=1",
+            [],
+        )?;
+        assert_eq!(record(true, Some(1)).unwrap_err().0, StatusCode::CONFLICT);
+        c.execute(r#"UPDATE accounts SET meta=json_set(meta,'$.shared_models',json('["alpha"]')) WHERE id=1"#, [])?;
+        assert_eq!(probe_snapshot(&c, &r, "alpha", None)?, before);
         channels::set_disabled(&c, "donated", true)?;
         assert_eq!(record(true, None).unwrap_err().0, StatusCode::CONFLICT);
         channels::set_disabled(&c, "donated", false)?;

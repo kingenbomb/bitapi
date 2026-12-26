@@ -46,6 +46,13 @@ pub fn public(c: &Connection) -> Result<Value> {
     }
     Ok(json!(list))
 }
+
+fn version(item: &Value) -> i64 {
+    int(&item["updated_at"])
+        .max(int(&item["created_at"]))
+        .max(1)
+}
+
 pub fn members(c: &Connection, u: &Value, mark: Option<&Value>) -> Result<Value> {
     let uid = int(&u["id"]);
     if portal::site(c)?["features"]["announcements"] != true {
@@ -58,12 +65,30 @@ pub fn members(c: &Connection, u: &Value, mark: Option<&Value>) -> Result<Value>
     let mut list = visible(c, Some(int(&group(c, u)?["id"])))?;
     if let Some(body) = mark {
         let ids = keys::list_values(&body["ids"])?;
+        // Versioned reads refer to exactly one displayed notice. Legacy ids
+        // and the explicit read-all action still target the current list.
+        let expected = match body.get("version") {
+            None => None,
+            Some(v) if ids.len() == 1 && body["ids"].as_array().is_some_and(|a| a.len() == 1) => {
+                Some(
+                    text(v)
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .ok_or_else(|| Error::bad("公告版本无效"))?,
+                )
+            }
+            Some(_) => return Err(Error::bad("请指定该版本对应的单条公告")),
+        };
         let mut n = 0;
         for row in list {
             let id = required(&row, "id")?;
-            if ids.is_empty() || ids.iter().any(|k| k == id) {
+            let current = version(&row);
+            if (ids.is_empty() || ids.iter().any(|k| k == id))
+                && expected.is_none_or(|v| v == current)
+            {
                 c.execute("INSERT INTO announcement_reads(announcement_id,user_id,read_at) VALUES(?,?,?)
-                    ON CONFLICT(announcement_id,user_id) DO UPDATE SET read_at=max(read_at,excluded.read_at)",params![id,uid,now().max(int(&row["updated_at"]))])?;
+                    ON CONFLICT(announcement_id,user_id) DO UPDATE SET read_at=max(read_at,excluded.read_at)",params![id,uid,now().max(current)])?;
                 n += 1;
             }
         }
@@ -83,7 +108,10 @@ pub fn members(c: &Connection, u: &Value, mark: Option<&Value>) -> Result<Value>
         r.as_object_mut().unwrap().remove("group_id");
         let read = times.get(text(&r["id"])).copied().unwrap_or(0);
         r["read_at"] = json!(read);
-        let new = read < int(&r["updated_at"]).max(int(&r["created_at"])).max(1);
+        let current = version(r);
+        // Keep adjacent i64 versions distinct in JavaScript.
+        r["version"] = json!(current.to_string());
+        let new = read < current;
         if new {
             unread += 1;
         }
@@ -161,6 +189,22 @@ fn validate(c: &Connection, row: &Value) -> Result<()> {
     }
     Ok(())
 }
+// A read can be later than publication and in the same second as an
+// edit. Keep the read history and advance only this notice's version.
+fn edit_version(c: &Connection, item: &Value, at: i64) -> Result<i64> {
+    let latest_read = scalar(
+        c,
+        "SELECT coalesce(max(read_at),0) FROM announcement_reads WHERE announcement_id=?",
+        [text(&item["id"])],
+    )?;
+    let previous = version(item).max(latest_read);
+    Ok(at.max(
+        previous
+            .checked_add(1)
+            .ok_or_else(|| Error::conflict("公告版本超出范围"))?,
+    ))
+}
+
 pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<Value> {
     if path.is_empty() && cx.method == "GET" {
         let mut items = all(c)?;
@@ -168,7 +212,7 @@ pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<
             let count=one(c,"SELECT count(*) user_count,count(x.user_id) read_count FROM users u LEFT JOIN announcement_reads x
                 ON x.user_id=u.id AND x.announcement_id=? AND x.read_at>=? WHERE u.status='active' AND (? OR
                 CASE WHEN u.plan_group_id IS NOT NULL AND (coalesce(u.plan_expires_at,0)=0 OR u.plan_expires_at>?) THEN u.plan_group_id ELSE u.group_id END=?)",
-                params![text(&r["id"]),int(&r["updated_at"]),r["audience"]!="group",now(),int(&r["group_id"])])?;
+                params![text(&r["id"]),version(r),r["audience"]!="group",now(),int(&r["group_id"])])?;
             r["user_count"] = count["user_count"].clone();
             r["read_count"] = count["read_count"].clone();
         }
@@ -239,7 +283,13 @@ pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<
             if item["audience"] != "group" {
                 item["group_id"] = Value::Null;
             }
-            item["updated_at"] = json!(at.max(int(&item["updated_at"]) + 1));
+            // updated_at can advance past wall time to supersede prior reads.
+            item["edited_at"] = json!(at);
+            item["updated_at"] = json!(if action == "update" {
+                edit_version(tx, &item, at)?
+            } else {
+                at
+            });
             validate(tx, &item)?;
             items.push(item.clone());
         }

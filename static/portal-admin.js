@@ -3406,7 +3406,7 @@
           r.user_count > 0 ? h("progress", { value: r.read_count || 0, max: r.user_count, "aria-label": "已读人数" }) : null,
         ]) },
         { title: "发布信息", key: "created_at", width: "17%", render: r => pair(
-          absTime(r.created_at), (r.by || "—") + (r.updated_at && r.updated_at !== r.created_at ? " · 改于 " + relTime(r.updated_at) : "")) },
+          absTime(r.created_at), (r.by || "—") + (r.updated_at && r.updated_at !== r.created_at ? " · 改于 " + relTime(r.edited_at ?? r.updated_at) : "")) },
         actionCol(r => rowActions(r.title, () => openEdit(r), [
           { label: r.pinned ? "取消置顶" : "置顶", icon: r.pinned ? "arrowDown" : "arrowUp",
             run: () => patch(r, { pinned: !r.pinned }, r.pinned ? "已取消置顶" : "已置顶") },
@@ -4521,10 +4521,14 @@
     const rows = [];
     for (const channel of channels) {
       const {name, models, paused_models, test_models} = channel;
-      const available = channel.available_models && new Set(channel.available_models);
+      // An extension can replace inventory, including with an empty list.
+      const planned = channel.probe_models;
+      const eligible = planned ?? channel.available_models;
+      const available = eligible && new Set(eligible);
+      const empty = planned ? !planned.length : channel.pool && !availableCount(channel) && !channel.proxy;
       const supported = new Set(test_models || models), paused = new Set(paused_models);
       const blocked = channel.plugin_blocked ? "插件未启用" :
-        bulk && channel.disabled ? "已下线" : channel.pool && !availableCount(channel) && !channel.proxy ? "无可用账号" : "";
+        bulk && channel.disabled ? "已下线" : empty ? "无可用账号" : "";
       const items = [];
       for (const model of new Set(models)) {
         const skip = blocked || (!supported.has(model) ? "非对话模型" : paused.has(model) ? "已暂停" :
@@ -5433,19 +5437,31 @@
 
   /* ---------------- tab 日志:全站用量明细 ---------------- */
 
+  const hasInjectedId = id => typeof id === "string" && /[^\s\u0085]/u.test(id);
+  function usageAccount(row) {
+    if (row.upstream_account_id != null) return "库存 #" + row.upstream_account_id;
+    const id = row.injected_account_id;
+    if (hasInjectedId(id)) return "注入 #" + (/[\s\u0085"\\]/u.test(id) ? JSON.stringify(id) : id);
+    return "未记录";
+  }
+
   const UpstreamCache = {
     props: ["filters"], emits: ["close","inspect"], components: { Load },
     setup(props, { emit }) {
       const result = ref(null), channel = ref(props.filters.channel || null);
       const { signal, currentSession } = P.usePageSession(() => { result.value = null; });
       const state = useFetch(() => api("GET","/admin/usage/cache/upstreams"+qs(props.filters,{keepAll:true}),
-        undefined,{signal, timeout:20000}), data => { if (currentSession()) result.value = data; });
+        undefined,{signal, timeout:20000}), data => {
+          if (!currentSession()) return;
+          for (const row of data.items) P.restoreRecordIds(row, ["upstream_account_id"]);
+          result.value = data;
+        });
       const rows = computed(() => {
         const items = result.value?.items || [];
         if (channel.value) return items.filter(r => r.channel === channel.value);
         const channels = new Map();
         for (const item of items) {
-          const row = channels.get(item.channel) || {channel:item.channel, requests:0, reported:0,
+          const row = channels.get(item.channel) || {channel:item.channel, allAccounts:true, requests:0, reported:0,
             cache_read_tokens:0, total_input_tokens:0};
           for (const k of ["requests","reported","cache_read_tokens","total_input_tokens"]) row[k] += Number(item[k] || 0);
           channels.set(row.channel,row);
@@ -5456,12 +5472,12 @@
       watch(channel, () => { page.value = 1; });
       const rate = r => r.total_input_tokens ? 100*r.cache_read_tokens/r.total_input_tokens : null;
       const percent = r => rate(r)==null ? "—" : fmt(rate(r),2)+"%";
-      const account = r => r.upstream_account_id ? "#"+r.upstream_account_id : "未记录";
+      const rowKey = r => channel.value ? usageAccount(r) : r.channel;
       const count = key => r => r.reported ? nf(r[key]) : "—";
       const link = (text, click) => h(naive.NButton,{text:true,type:"primary",onClick:click},()=>text);
       const columns = computed(() => [
         {title:channel.value?"上游账号":"渠道", key:"source", minWidth:144, fixed:"left",
-          render:r=>channel.value ? account(r) :
+          render:r=>channel.value ? usageAccount(r) :
             link(r.channel,()=>{channel.value=r.channel;})},
         {title:"读取命中率",key:"rate",width:126,align:"right",sorter:(a,b)=>(rate(a)??-1)-(rate(b)??-1),
           render:r=>rate(r)==null ? muted("—") : h("strong",MONO_ATTR,percent(r))},
@@ -5470,7 +5486,7 @@
         {title:"计入输入 Token",key:"total_input_tokens",width:148,align:"right",render:count("total_input_tokens")},
         {title:"操作",key:"action",width:102,align:"right",render:r=>link("查看记录",()=>emit("inspect",r,result.value))},
       ]);
-      return {...state, result, channel, columns, rows, absTime, compact:useCompactList(), page, nf, percent, account};
+      return {...state, result, channel, columns, rows, absTime, compact:useCompactList(), page, nf, percent, account:usageAccount, rowKey};
     },
     template: `
 <n-modal :show="true" preset="card" title="上游缓存命中率" style="width:min(900px,96vw)" @update:show="v=>{if(!v)$emit('close')}">
@@ -5484,9 +5500,9 @@
         <n-text depth="3">{{filters.since?'':'近 24 小时 · '}}{{absTime(result.since)}} 至 {{absTime(result.until)}}</n-text>
       </div>
       <div v-if="compact && rows.length" class="admin-mobile-list">
-        <article v-for="r in rows.slice((page-1)*6,page*6)" :key="r.upstream_account_id ?? r.channel">
+        <article v-for="r in rows.slice((page-1)*6,page*6)" :key="rowKey(r)">
           <div class="admin-split">
-            <strong v-if="channel">{{account(r)}}</strong>
+            <strong v-if="channel" style="overflow-wrap:anywhere">{{account(r)}}</strong>
             <n-button v-else text type="primary" @click="channel=r.channel">{{r.channel}}</n-button>
             <strong>命中率 {{percent(r)}}</strong>
           </div>
@@ -5499,7 +5515,7 @@
         <n-pagination v-if="rows.length>6" v-model:page="page" :page-size="6" :item-count="rows.length" simple/>
       </div>
       <n-data-table v-else-if="rows.length" :key="channel" :columns="columns" :data="rows" size="small" :bordered="false"
-        :scroll-x="802" :max-height="380" :pagination="rows.length>10?{pageSize:10}:false" />
+        :row-key="rowKey" :scroll-x="802" :max-height="380" :pagination="rows.length>10?{pageSize:10}:false" />
       <n-empty v-else description="当前筛选范围内没有成功的上游请求"/>
       <n-text depth="3">命中率 = 缓存读取 Token ÷ 同批请求的总输入 Token。仅统计成功且上报有效读取量的请求，包含明确上报的 0。缺少数据时显示 —。{{channel?'':'点击渠道名查看各账号。'}}</n-text>
     </n-space>
@@ -5523,7 +5539,8 @@
       Vue.onMounted(()=>refreshMetrics());
       const tick=setInterval(()=>{if(auto.value&&!document.hidden)refreshMetrics(true);},15000);
       Vue.onUnmounted(()=>clearInterval(tick));
-      const searchFields={mode:"计费方式",policy:"结算方式",group_id:"分组 ID",account_id:"上游账号 ID",stream:"请求类型",
+      const searchFields={mode:"计费方式",policy:"结算方式",group_id:"分组 ID",account_id:"上游账号 ID",
+        injected_account_id:"注入账号 ID",account_source:"上游账号未记录",stream:"请求类型",
         effort:"思考等级",resolution:"图片分辨率",min_cost:"最低费用 ($)",max_cost:"最高费用 ($)",min_tokens:"最少 Token",
         max_tokens:"最多 Token",min_ms:"总耗时大于 (ms)",max_ms:"总耗时上限 (ms)",min_first_ms:"首字大于 (ms)",max_first_ms:"首字上限 (ms)"};
       const withCodes = list => list.map(({ label, value }) => ({ label: label + "(" + value + ")", value }));
@@ -5539,13 +5556,24 @@
       ];
       const duration = ms => ms == null ? "—" : ms<1000 ? Math.round(ms)+" ms" : (ms/1000).toFixed(2)+" s";
       const threshold = ref(latency.find(t=>t.value===route.get("latency"))?.value || "all");
-      const empty = () => ({ ...Object.fromEntries(Object.keys(searchFields).map(k=>[k,null])),keyword:"",client_ip:"",reason:null,email:"",model:"",channel:null,span:null,failed:false,uid:"",rid:"",keyId:"" });
+      const empty = () => ({ ...Object.fromEntries(Object.keys(searchFields).map(k=>[k,null])),selectedInjection:null,
+        keyword:"",client_ip:"",reason:null,email:"",model:"",channel:null,span:null,failed:false,uid:"",rid:"",keyId:"" });
+      const accountFields = ["account_id","injected_account_id","account_source"];
+      const linkedAccount = Object.fromEntries(accountFields.map(k=>[k,route.get(k)]));
       const f = reactive({...empty(),model:route.get("model") || "",channel:route.get("channel") || null,
-        failed:route.get("end_reason") === "failed", uid:route.get("user_id") || "", account_id:route.get("account_id") || null,
+        failed:route.get("end_reason") === "failed", uid:route.get("user_id") || "",
+        ...linkedAccount, selectedInjection:linkedAccount.injected_account_id,
         rid:route.get("request_id") || "",keyId:route.get("api_key_id") || ""});
+      const setAccount = (field, value, fromCache = false) => {
+        f.selectedInjection = fromCache ? value : null;
+        for (const k of accountFields) f[k] = k === field ? value : null;
+      };
+      const accountFilter = computed(() => accountFields.some(k=>f[k]) ?
+        usageAccount({upstream_account_id:f.account_id || null, injected_account_id:f.injected_account_id || null}) : "");
+      // 链接和缓存行可指向历史原文。手输按原值校验，裁剪空格可能命中另一个账号。
       const params = () => ({
         ...Object.fromEntries(Object.keys(searchFields).filter(k=>!["min_ms","min_first_ms"].includes(k))
-          .map(k=>[k,typeof f[k] === "string" ? f[k].trim() : f[k]])),
+          .map(k=>[k,k !== "injected_account_id" && typeof f[k] === "string" ? f[k].trim() : f[k]])),
         keyword:f.keyword?.trim(),client_ip:f.client_ip?.trim(),
         email:f.email.trim(),user_id:f.uid.trim(),request_id:f.rid.trim(),api_key_id:f.keyId.trim(),
         model:f.model.trim(),channel:f.channel,
@@ -5561,9 +5589,16 @@
         validate: values => {
           if (values.user_id && !P.isRecordId(values.user_id)) return "请输入有效的用户 ID";
           if (values.api_key_id && !P.isRecordId(values.api_key_id)) return "请输入有效的密钥 ID";
-          for (const field of ["group_id","account_id"]) {
+          if (accountFields.filter(k=>values[k]).length > 1 || (values.account_source && values.account_source !== "unknown")) {
+            return "上游账号筛选条件无效或冲突";
+          }
+          for (const field of ["group_id","account_id","injected_account_id"]) {
             const value = values[field];
-            if (value && (!P.isRecordId(value) || value === "0" || value.startsWith("-"))) {
+            if (field === "injected_account_id" && value === f.selectedInjection) {
+              if (value != null && !hasInjectedId(value)) return "请输入有效的" + searchFields[field];
+              continue;
+            }
+            if (value && (!P.isRecordId(value) || (field === "group_id" && (value === "0" || value.startsWith("-"))))) {
               return "请输入有效的" + searchFields[field];
             }
           }
@@ -5575,7 +5610,8 @@
         apply: result => {
           rows.value = result.logs.map(x => ({
             ...normUsage(x,x.key_name ? {[x.api_key_id]:x.key_name} : null),email:x.user_id<0 ? "历史主体 #"+String(x.user_id).slice(1) : x.email || ("#" + x.user_id), userId:x.user_id,ledgerId:x.ledger_id,
-            snapshot:x.pricing_snapshot||{},accountId:x.upstream_account_id,display:x.display_name,accountCost:x.account_cost,
+            snapshot:x.pricing_snapshot||{},accountId:x.upstream_account_id,accountName:usageAccount(x),
+            display:x.display_name,accountCost:x.account_cost,
           }));
           totals.value = result.totals || {};
         },
@@ -5600,19 +5636,23 @@
       const inspectCache = (row, range) => {
         cacheFilters.value = null;
         f.channel = row.channel;
-        if (row.upstream_account_id) f.account_id = String(row.upstream_account_id);
+        if (!row.allAccounts) {
+          if (row.upstream_account_id != null) setAccount("account_id", String(row.upstream_account_id));
+          else if (hasInjectedId(row.injected_account_id)) setAccount("injected_account_id", row.injected_account_id, true);
+          else setAccount("account_source", "unknown");
+        }
         f.span = [range.since*1000, range.until*1000];
         preset.value = null;
         f.reason = "done";
         f.failed = false;
-        query();
+        return query();
       };
       const cols = usageColumns(s.openDetail, focusUser, s.ready, s.copyId);
       const rowClass = r => !r.ok ? "row-err" : "";
       const moreCount = computed(() => ["uid","email","keyId","client_ip","reason",...Object.keys(searchFields)]
         .filter(key => f[key] != null && f[key] !== "").length);
       return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,
-        ...P.UI.usageLayout(cols,true), cacheFilters, params, inspectCache,
+        ...P.UI.usageLayout(cols,true), cacheFilters, params, inspectCache, setAccount, accountFilter,
         ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
         reset, nf, fmt, usd: P.usageAmount, MONO,
         absTime, END_TEXT, tpsOf,
@@ -5668,6 +5708,9 @@
         <n-select clearable v-model:value="f.reason" :disabled="f.failed" :options="Object.entries(END_TEXT).map(([value,label])=>({value,label}))" placeholder="结束原因"/>
         <template v-for="(label,k) in searchFields" :key="k">
           <n-select v-if="choices[k]" clearable v-model:value="f[k]" :placeholder="label" :options="choices[k]"/>
+          <n-checkbox v-else-if="k==='account_source'" :checked="f[k]==='unknown'" @update:checked="v=>setAccount(k,v?'unknown':null)">{{label}}</n-checkbox>
+          <n-input v-else-if="k==='account_id' || k==='injected_account_id'" clearable :placeholder="label" :value="f[k]"
+            @update:value="v=>setAccount(k,v)"><template v-if="k==='account_id'" #prefix>库存</template></n-input>
           <n-input v-else-if="k.endsWith('_id')" clearable :placeholder="label" v-model:value="f[k]"/>
           <n-input-number v-else :min="0" :precision="k.endsWith('_cost')?undefined:0" :show-button="false" clearable :placeholder="label" v-model:value="f[k]"/>
         </template>
@@ -5678,6 +5721,8 @@
         <span v-if="!error">共 <b>{{nf(total)}}</b> 次调用</span>
         <n-tag v-if="!advanced && (f.uid || f.email || f.keyId)" size="small" closable
           @close="f.uid=f.email=f.keyId='';query()">{{[f.uid?'用户 #'+f.uid:f.email,f.keyId?'密钥 #'+f.keyId:''].filter(Boolean).join(' · ')}}</n-tag>
+        <n-tag v-if="!advanced && accountFilter" size="small" closable
+          @close="setAccount();query()">上游账号 · {{accountFilter}}</n-tag>
         <span v-if="!error" :class="{'admin-error':totals.failed}">异常 {{nf(totals.failed)}} 次</span>
         <span v-if="!error" :title="'有效样本 '+nf(totals.frt_samples)+' 条'">平均首字 {{duration(totals.frt_ms)}}</span>
         <span v-if="pending" class="admin-warning" role="status">条件已修改，待查询</span>
@@ -5717,7 +5762,7 @@
         <n-descriptions-item label="上游端点">{{detail.upstreamEndpoint||'—'}}</n-descriptions-item>
         <n-descriptions-item label="上游 ID"><button v-if="detail.upstreamRid" class="log-id" type="button" @click="copyUpstream" title="复制上游 ID">{{detail.upstreamRid}}<Ic name="copy" :size="14"/></button><span v-else>—</span></n-descriptions-item>
         <n-descriptions-item label="User-Agent"><span class="log-agent-full">{{detail.agent||'—'}}</span></n-descriptions-item>
-        <n-descriptions-item label="上游账号">{{detail.accountId?'#'+detail.accountId:'—'}} {{detail.accountCost!=null?' · '+usd(detail.accountCost):''}}</n-descriptions-item>
+        <n-descriptions-item label="上游账号">{{detail.accountName}} {{detail.accountCost!=null?' · '+usd(detail.accountCost):''}}</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.resolution" label="分辨率">{{detail.snapshot.resolution}} · {{detail.units}} 张</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.context_min!=null" label="上下文">{{detail.snapshot.context_min}} – {{detail.snapshot.context_max??'不限'}} Token</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.reasoning_effort" label="思考等级">{{detail.snapshot.reasoning_effort}} × {{detail.snapshot.effort_multiplier??1}}</n-descriptions-item>
@@ -7331,7 +7376,12 @@
         historyError.value = "";
         try {
           const result = await api("GET","/admin/share/contributions");
-          if (id===seq) contributions.value=result.contributions;
+          if (id!==seq) return;
+          for (const row of result.contributions) {
+            if (row.shared_by_str !== undefined) P.restoreRecordIds(row, ["shared_by"]);
+            row.userLink = adminLink("users", {user_id:row.shared_by});
+          }
+          contributions.value=result.contributions;
         } catch(e) { if(id===seq) historyError.value=e.message; }
         finally { if(id===seq) reading.value=false; }
       };
@@ -7683,7 +7733,8 @@
         <p v-else-if="!contributions.length">暂时没有用户提交 Key。</p>
         <div v-for="r in contributions" :key="r.channel+'-'+r.identity" class="plugin-record">
           <a class="console-text-link" :href="adminLink('pool',{channel:r.channel})">{{r.channel}} ↗</a>
-          <a class="console-text-link" :href="adminLink('users',{user_id:r.shared_by})">用户 #{{r.shared_by}} ↗</a>
+          <a v-if="r.userLink" class="console-text-link" :href="r.userLink">用户 #{{r.shared_by}} ↗</a>
+          <span v-else>贡献者 {{r.shared_by}}</span>
           <p>{{r.shared_models?.join("、") || r.probe_model || "—"}} · {{absTime(r.shared_at)}}</p>
         </div>
         <div v-if="current.installed && !dirty" class="plugin-remove">

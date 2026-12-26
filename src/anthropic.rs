@@ -309,18 +309,17 @@ pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<
 }
 pub async fn send(
     client: reqwest::Client,
-    url: &str,
-    key: &str,
-    timeout: u64,
+    route: &gateway::Route,
     b: &Value,
 ) -> Result<reqwest::Response> {
-    let res = client
-        .post(url)
-        .header("x-api-key", key)
+    let request = client
+        .post(&route.url)
+        .header("x-api-key", route.secret.as_str())
         .header("anthropic-version", "2023-06-01")
-        .timeout(Duration::from_secs(timeout))
-        .json(&payload(b)?)
-        .send()
+        .timeout(Duration::from_secs(route.timeout))
+        .json(&payload(b)?);
+    let res = route
+        .send_request(request)
         .await
         .map_err(|_| Error::upstream("Messages 上游不可用"))?;
     if !res.status().is_success() {

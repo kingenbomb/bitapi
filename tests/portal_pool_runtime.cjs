@@ -171,7 +171,7 @@ const target = node("root");
 const textOf = n => n.text + n.children.map(textOf).join(" ");
 (async () => {
   const shared = fs.readFileSync(path.join(repo, "static/portal-shared.js"), "utf8");
-  const apiSource = shared.slice(shared.indexOf("  function api("), shared.indexOf("  /* 查询串"));
+  const apiSource = shared.slice(shared.indexOf("  const transportErrors ="), shared.indexOf("  /* 查询串"));
   for (const phase of ["headers", "body"]) {
     const timed = { BASE: "", Blob, AbortController, setTimeout, clearTimeout, token: () => "cookie", authHeaders: () => ({}), clearToken() {}, location: {} };
     timed.fetch = (_, options) => phase === "headers"

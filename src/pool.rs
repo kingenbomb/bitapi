@@ -46,12 +46,23 @@ fn model_version(ch: &Value) -> String {
     hex::encode(hash.finalize())
 }
 
-// Reuse channel rules and target indexes only within one transaction, e.g.
-// a file transfer or a batch of account updates with per-row savepoints.
+// Only these two projections of the preceding chunk can cross a commit.
+// Target indexes, group permissions and mounts stay in the transaction.
+#[derive(Default)]
+struct BatchChannels {
+    inputs: HashMap<String, Value>,
+    resolved: HashMap<String, Option<Value>>,
+    #[cfg(test)]
+    builds: usize,
+}
+
 #[derive(Default)]
 struct KeyCatalog {
     channels: HashMap<String, Option<Value>>,
+    #[cfg(test)]
+    builds: usize,
     targets: HashMap<String, HashSet<String>>,
+    inheritable: HashMap<String, bool>,
     channel_names: Option<HashSet<String>>,
     private_keys: Option<HashMap<String, Value>>,
     groups: Option<Value>,
@@ -77,22 +88,14 @@ impl KeyCatalog {
         });
         let models = items
             .iter()
-            .flat_map(|(_, ch)| {
-                ch["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .chain(
-                        ch["model_map"]
-                            .as_object()
-                            .into_iter()
-                            .flat_map(|m| m.keys().map(String::as_str)),
-                    )
-            })
+            .flat_map(|(_, ch)| channels::policy_model_ids(ch))
             .collect::<HashSet<_>>();
         let rules = channels::policies_for(c, &models.into_iter().collect::<Vec<_>>())?;
         for (name, mut ch) in items {
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
             channels::filter_deleted(&mut ch, &rules);
             ch["model_version"] = json!(model_version(&ch));
             let paused = channels::paused_models(&ch, &rules, &name);
@@ -109,23 +112,56 @@ impl KeyCatalog {
         c: &Connection,
         accounts: impl IntoIterator<Item = &'a Value>,
     ) -> Result<()> {
+        self.load_channels(c, accounts, None).map(|_| ())
+    }
+
+    fn load_channels<'a>(
+        &mut self,
+        c: &Connection,
+        accounts: impl IntoIterator<Item = &'a Value>,
+        mut previous: Option<BatchChannels>,
+    ) -> Result<HashMap<String, Value>> {
+        let mut inputs = HashMap::new();
         let names: HashSet<_> = accounts.into_iter().map(|r| text(&r["channel"])).collect();
         if names.is_empty() {
-            return Ok(());
+            return Ok(inputs);
         }
-        let items = rows(
+        // catalog_changes is append-only. Its primary-key high water mark
+        // catches policy edits (including tombstones) without probing every
+        // model again. Compare the channel text itself, even for same-second edits.
+        let revision = if previous.is_some() {
+            ", (SELECT max(id) FROM catalog_changes) AS catalog_revision"
+        } else {
+            ""
+        };
+        let mut items = Vec::new();
+        for ch in rows(
             c,
-            "SELECT name,type,shared_key,models,model_map FROM channels WHERE name IN (SELECT value FROM json_each(?))",
+            &format!(
+                "SELECT name,type,shared_key,models,model_map{revision} FROM channels WHERE name IN (SELECT value FROM json_each(?))"
+            ),
             [json!(names).to_string()],
-        )?
-        .into_iter()
-        .map(|ch| (text(&ch["name"]).to_owned(), ch))
-        .collect();
-        self.remember(c, items)?;
+        )? {
+            let name = text(&ch["name"]).to_owned();
+            if let Some(last) = &mut previous {
+                if last.inputs.get(&name) == Some(&ch)
+                    && let Some(channel) = last.resolved.remove(&name)
+                {
+                    self.channels.insert(name.clone(), channel);
+                    inputs.insert(name, ch);
+                    continue;
+                }
+                inputs.insert(name.clone(), ch.clone());
+            }
+            items.push((name, ch));
+        }
+        if !items.is_empty() {
+            self.remember(c, items)?;
+        }
         for name in names {
             self.channels.entry(name.to_owned()).or_default();
         }
-        Ok(())
+        Ok(inputs)
     }
 
     fn channel(&mut self, c: &Connection, name: &str) -> Result<Option<&Value>> {
@@ -209,13 +245,21 @@ impl KeyCatalog {
             return Ok(true);
         }
         let routes = channels::key_routes(selection);
-        if routes.is_null() {
+        if routes.is_null() && !ch["default_models"].is_array() {
             return Ok(ch["models"].as_array().is_some_and(|ids| !ids.is_empty()));
         }
         let ids = self
             .targets
             .entry(name.to_owned())
             .or_insert_with(|| model_ids(ch));
+        if routes.is_null() {
+            // Batch activation validates configured bindings, including
+            // temporarily paused ones. A stale default is not a binding.
+            return Ok(*self
+                .inheritable
+                .entry(name.to_owned())
+                .or_insert_with(|| inherited_models(ch, ids).next().is_some()));
+        }
         Ok(matching_models(ch, &routes, ids).next().is_some())
     }
 
@@ -381,20 +425,16 @@ fn check_key_snapshot(row: &Value, meta: &Value, body: &Value) -> Result<()> {
     Ok(())
 }
 
-fn account_models(ch: &Value, meta: &Value) -> Value {
-    if meta["model_routes"].is_null() {
-        ch.get("default_models").unwrap_or(&ch["models"]).clone()
-    } else {
-        Value::Array(
-            ch["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|m| channels::key_target(ch, &meta["model_routes"], text(m)).is_some())
-                .cloned()
-                .collect(),
-        )
+// Legacy catalogs may repeat a model. Account pages and probes both follow
+// the first occurrence, including when only a sparse subset is selected.
+pub(crate) fn model_positions<'a>(
+    models: impl ExactSizeIterator<Item = &'a str>,
+) -> HashMap<&'a str, usize> {
+    let mut positions = HashMap::with_capacity(models.len());
+    for (rank, model) in models.enumerate() {
+        positions.entry(model).or_insert(rank);
     }
+    positions
 }
 
 // A page can contain hundreds of Keys with only one selected model in a
@@ -402,10 +442,35 @@ fn account_models(ch: &Value, meta: &Value) -> Value {
 #[derive(Default)]
 struct PageModels<'a> {
     positions: HashMap<&'a str, HashMap<&'a str, usize>>,
+    catalogs: HashMap<(&'a str, bool), Vec<&'a Value>>,
     native_ids: OnceCell<HashSet<String>>,
 }
 
 impl<'a> PageModels<'a> {
+    // Defaults restrict the original catalog. They cannot add a name or
+    // change its rank. Removing each name on its first hit also deduplicates
+    // both lists without rechecking the defaults for every account.
+    fn catalog(&mut self, ch: &'a Value, inherited: bool) -> &[&'a Value] {
+        let defaults = ch["default_models"].as_array().filter(|_| inherited);
+        self.catalogs
+            .entry((text(&ch["name"]), defaults.is_some()))
+            .or_insert_with(|| {
+                let Some(models) = ch["models"].as_array() else {
+                    return Vec::new();
+                };
+                if let Some(defaults) = defaults {
+                    let mut allowed: HashSet<_> =
+                        defaults.iter().filter_map(Value::as_str).collect();
+                    return models
+                        .iter()
+                        .filter(|m| m.as_str().is_some_and(|id| allowed.remove(id)))
+                        .collect();
+                }
+                let mut seen = HashSet::with_capacity(models.len());
+                models.iter().filter(|&m| seen.insert(text(m))).collect()
+            })
+    }
+
     fn for_account(&mut self, ch: &'a Value, meta: &Value) -> Value {
         let routes = &meta["model_routes"];
         if ch["type"] == "gpt" {
@@ -419,22 +484,29 @@ impl<'a> PageModels<'a> {
                     .collect::<Vec<_>>()
             );
         }
-        let (Some(map), Some(models)) = (routes.as_object(), ch["models"].as_array()) else {
-            return account_models(ch, meta);
+        let Some(models) = ch["models"].as_array() else {
+            return json!([]);
         };
-        if map.len() >= models.len() {
-            return account_models(ch, meta);
-        }
+        let Some(map) = routes.as_object().filter(|map| map.len() < models.len()) else {
+            let catalog = self.catalog(ch, routes.is_null());
+            return Value::Array(
+                catalog
+                    .iter()
+                    .copied()
+                    .filter(|m| {
+                        routes.is_null() || channels::key_target(ch, routes, text(m)).is_some()
+                    })
+                    .cloned()
+                    .collect(),
+            );
+        };
         if map.is_empty() {
             return json!([]);
         }
-        let index = self.positions.entry(text(&ch["name"])).or_insert_with(|| {
-            models
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (text(m), i))
-                .collect()
-        });
+        let index = self
+            .positions
+            .entry(text(&ch["name"]))
+            .or_insert_with(|| model_positions(models.iter().map(text)));
         let mut selected: Vec<_> = map
             .keys()
             .filter(|id| channels::key_target(ch, routes, id).is_some())
@@ -451,44 +523,141 @@ impl<'a> PageModels<'a> {
 pub(crate) struct ModelAccess {
     scopes: BTreeMap<String, Vec<(Value, std::collections::BTreeSet<String>)>>,
     excluded: BTreeMap<String, Value>,
+    injected: HashSet<String>,
 }
 
 impl ModelAccess {
     pub(crate) fn snapshot(c: &Connection) -> Result<(Vec<Value>, Self)> {
         read_snapshot(c, |tx| {
-            let channels = channels::load(tx)?;
-            let access = Self::load(tx, &channels)?;
+            let mut channels = channels::load(tx)?;
+            let access = Self::load(tx, &mut channels)?;
             Ok((channels, access))
         })
     }
 
-    fn load(c: &Connection, channels: &[Value]) -> Result<Self> {
+    fn injected_scopes(&mut self, ch: &Value, accounts: Vec<Value>) {
+        let name = text(&ch["name"]);
+        self.injected.insert(name.to_owned());
+        if accounts.is_empty() {
+            return;
+        }
+        let eligible = gateway::injected_credential_filter(ch);
+        let available = model_ids(ch);
+        let mut selections = channels::selections::SelectionCache::default();
+        let mut groups = HashMap::<Value, (std::collections::BTreeSet<String>, bool)>::new();
+        for account in accounts {
+            let ids = decode(&account["group_ids"], Value::Null);
+            if !ids.is_array() || !eligible(&account) {
+                continue;
+            }
+            let (names, inherited) = groups.entry(ids).or_default();
+            let routes = selections.routes(&account["model_routes"]);
+            if let Some(meta) = sharing::probe_meta(ch, &account) {
+                let verified = sharing::verified_routes(ch, routes, &meta);
+                names.extend(matching_models(ch, &verified, &available).cloned());
+            } else if ch["type"] == "gpt" {
+                if name != "gpt" || !account["routing_meta"].is_string() {
+                    continue;
+                }
+                let meta = decode(&account["routing_meta"], Value::Null);
+                names.extend(native::visible(&meta).into_iter().filter(|model| {
+                    available.contains(model) && channels::key_target(ch, routes, model).is_some()
+                }));
+            } else if !routes.is_null() {
+                names.extend(matching_models(ch, routes, &available).cloned());
+            } else if !*inherited {
+                // Merge an inherited catalog only once per group scope.
+                *inherited = true;
+                names.extend(inherited_models(ch, &available).cloned());
+            }
+        }
+        self.scopes.insert(
+            name.to_owned(),
+            groups
+                .into_iter()
+                .map(|(ids, (names, _))| (ids, names))
+                .collect(),
+        );
+    }
+
+    fn load(c: &Connection, channels: &mut [Value]) -> Result<Self> {
         let mut access = Self::default();
-        let by_name: HashMap<_, _> = channels.iter().map(|ch| (text(&ch["name"]), ch)).collect();
+        let mut by_name = HashMap::<&str, &Value>::new();
         let mut indexes = HashMap::new();
         for ch in channels {
             if let Some(map) = ch["model_exclusions"].as_object() {
                 access.excluded.extend(map.clone());
             }
+            if let Some(ext) = edition::current()
+                .channels
+                .filter(|_| ch["private"] == true)
+            {
+                // Group membership survives taking a channel offline. Resolve
+                // the same account source as an online request, then restore
+                // availability for callers that also filter on channel state.
+                let offline = ch["disabled"] == true;
+                if offline {
+                    ch["disabled"] = json!(false);
+                }
+                let accounts = ext.accounts(ch);
+                let injected = accounts.is_some();
+                if let Some(accounts) = accounts {
+                    access.injected_scopes(ch, accounts);
+                }
+                if offline {
+                    ch["disabled"] = json!(true);
+                }
+                if injected {
+                    continue;
+                }
+            }
+            by_name.insert(text(&ch["name"]), ch);
+        }
+        if by_name.is_empty() {
+            return Ok(access);
         }
         // Visibility depends on the shadow flag and the delegated names, not
         // the account IDs. Group identical scopes before decoding manifests.
         let delegated = native::delegation_sql("?1=1");
         let mut models = PageModels::default();
+        let verification = sharing::inventory_meta_sql(c.is_postgres());
+        let (source, routes) = if c.is_postgres() {
+            // Parse wide selections once and run the flag conversions against
+            // a small document. Only native manifests need the full metadata.
+            (
+                "(SELECT id,channel,group_ids,status,proxy_id,doc,
+                    CASE WHEN ?1=1 AND channel='gpt' THEN meta ELSE
+                        jsonb_build_object('admin_paused',doc->'admin_paused',
+                            'shared_by',doc->'shared_by','shared_key',doc->'shared_key')::text END meta
+                  FROM (SELECT id,channel,group_ids,status,proxy_id,meta,
+                        CASE WHEN json_valid(meta) THEN meta::jsonb END doc FROM accounts
+                        WHERE channel IN (SELECT value FROM json_each(?2)) OFFSET 0) parsed
+                  OFFSET 0) accounts",
+                "doc->>'model_routes'",
+            )
+        } else {
+            (
+                "(SELECT * FROM accounts WHERE channel IN (SELECT value FROM json_each(?2))) accounts",
+                "json_extract(meta,'$.model_routes')",
+            )
+        };
         let mut stmt = c.prepare_cached(&format!(
-            "SELECT DISTINCT channel,group_ids,json_extract(meta,'$.model_routes') routes,
+            "SELECT DISTINCT channel,group_ids,{routes} routes,
             CASE WHEN ?1=1 AND channel='gpt' AND json_type(meta,'$.parent_account_id')='integer'
                 THEN 1 END native_shadow,
             CASE WHEN ?1=1 AND channel='gpt' AND json_type(meta,'$.gpt_settings')='object'
                 THEN json_extract(meta,'$.gpt_settings') END native_settings,
             CASE WHEN ?1=1 AND channel='gpt' AND json_type(meta,'$.pool_gpt_manifest.models')='array'
                 THEN json_extract(meta,'$.pool_gpt_manifest.models') END native_models,
-            model_lists,
-            CASE WHEN coalesce(json_extract(meta,'$.shared_by'),0)<>0 THEN 1 END donated,
+            model_lists,CASE WHEN coalesce(proxy_id,0)<>0 THEN 1 END proxied,
+            coalesce(json_extract(meta,'$.shared_key'),0) account_shared,{verification} verification,
             CASE WHEN status='unchecked' OR coalesce(json_extract(meta,'$.admin_paused'),0)<>0 THEN 1 ELSE 0 END pending
-            FROM accounts LEFT JOIN ({delegated}) d ON channel='gpt' AND d.parent_id=CAST(id AS TEXT)"
+            FROM {source} LEFT JOIN ({delegated}) d ON channel='gpt' AND d.parent_id=CAST(id AS TEXT)"
         ))?;
-        let mut accounts = stmt.query([i64::from(has_native_gpt(channels))])?;
+        let mut accounts = stmt.query(params![
+            i64::from(by_name.get("gpt").is_some_and(|ch| ch["type"] == "gpt")),
+            json!(by_name.keys().collect::<Vec<_>>()).to_string(),
+        ])?;
         while let Some(record) = accounts.next_row()? {
             let row = crate::db::row(&record)?;
             let name = text(&row["channel"]);
@@ -499,7 +668,10 @@ impl ModelAccess {
             if row["pending"] == 1 {
                 continue;
             }
-            let names = if row["donated"] == 1 && !sharing::supports_protocol(ch) {
+            let names = if int(&row["account_shared"]) != int(&ch["shared_key"])
+                || (int(&ch["shared_key"]) != 0 && row["proxied"] == 1)
+                || (!row["verification"].is_null() && !sharing::supports_protocol(ch))
+            {
                 // Keep the account's group scope, but no eligible models.
                 Vec::new()
             } else if ch["type"] == "gpt" {
@@ -517,10 +689,22 @@ impl ModelAccess {
                     names.retain(|model| !assigned.contains(model));
                 }
                 names
-            } else if row["routes"].is_null() {
-                keys::list_values(ch.get("default_models").unwrap_or(&ch["models"]))?
+            } else if row["routes"].is_null() && row["verification"].is_null() {
+                if ch["default_models"].is_array() {
+                    models
+                        .catalog(ch, true)
+                        .iter()
+                        .map(|model| text(model).to_owned())
+                        .collect()
+                } else {
+                    keys::list_values(&ch["models"])?
+                }
             } else {
-                let routes = channels::key_routes(&row["routes"]);
+                let mut routes = channels::key_routes(&row["routes"]);
+                if !row["verification"].is_null() {
+                    let meta = decode(&row["verification"], Value::Null);
+                    routes = sharing::verified_routes(ch, &routes, &meta);
+                }
                 let available = indexes.entry(name).or_insert_with(|| model_ids(ch));
                 matching_models(ch, &routes, available).cloned().collect()
             };
@@ -535,7 +719,7 @@ impl ModelAccess {
     }
 
     pub(crate) fn all_pending(&self, channel: &str) -> bool {
-        self.scopes.get(channel).is_some_and(Vec::is_empty)
+        !self.injected.contains(channel) && self.scopes.get(channel).is_some_and(Vec::is_empty)
     }
 
     pub(crate) fn allows(&self, group: &Value, channel: &str, model: &str) -> bool {
@@ -547,7 +731,7 @@ impl ModelAccess {
             return false;
         }
         match self.scopes.get(channel) {
-            None => group["id"] == 0,
+            None => group["id"] == 0 && !self.injected.contains(channel),
             Some(entries) => entries
                 .iter()
                 .any(|(ids, models)| permits(group, ids) && models.contains(model)),
@@ -588,12 +772,12 @@ const FIELDS: [&str; 17] = [
     "status",
     "account_type",
 ];
-type QuotaWindow = (&'static str, fn() -> i64);
+type QuotaWindow = (&'static str, fn(i64) -> i64);
 const QUOTA_WINDOWS: [QuotaWindow; 4] = [
-    ("quota_limit", || 0),
-    ("quota_daily_limit", reports::today),
-    ("quota_weekly_limit", || now() - 7 * 86400),
-    ("window_cost_limit", || now() - 18000),
+    ("quota_limit", |_| 0),
+    ("quota_daily_limit", reports::day_start),
+    ("quota_weekly_limit", |at| at - 7 * 86400),
+    ("window_cost_limit", |at| at - 18000),
 ];
 pub(crate) static QUOTA_COLUMNS: LazyLock<String> =
     LazyLock::new(|| QUOTA_WINDOWS.map(|(field, _)| field).join(","));
@@ -609,7 +793,13 @@ pub(crate) fn has_limits(account: &Value) -> bool {
         .any(|&(field, _)| num(&account[field]) > 0.)
 }
 
+#[cfg(test)]
 pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
+    over_limit_at(c, v, now())
+}
+// Reference calculation for the batched queries.
+#[cfg(test)]
+fn over_limit_at(c: &Connection, v: &Value, at: i64) -> Result<bool> {
     for (field, since) in QUOTA_WINDOWS {
         let limit = num(&v[field]);
         if limit <= 0. {
@@ -618,7 +808,7 @@ pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
         let spent = one(
             c,
             "SELECT sum(account_cost) cost FROM usage_logs WHERE upstream_account_id=? AND id>? AND created_at>=? AND account_cost IS NOT NULL",
-            params![int(&v["id"]), int(&v["quota_reset_log_id"]), since()],
+            params![int(&v["id"]), int(&v["quota_reset_log_id"]), since(at)],
         )?;
         if num(&spent["cost"]) >= limit {
             return Ok(true);
@@ -626,6 +816,234 @@ pub fn over_limit(c: &Connection, v: &Value) -> Result<bool> {
     }
     Ok(false)
 }
+
+pub(crate) fn has_injected_id(id: &str) -> bool {
+    id.chars().any(|c| !c.is_whitespace() && c != '\u{feff}')
+}
+
+// Test for Unicode whitespace (including a BOM) without trimming a meaningful
+// historical ID. SQLite and PostgreSQL both accept an explicit ltrim character set.
+pub(crate) const INJECTED_ID: &str = concat!(
+    "CASE WHEN json_valid(pricing_snapshot) THEN
+     CASE WHEN json_type(pricing_snapshot,'$.injected_account_id')='text'
+          AND ltrim(json_extract(pricing_snapshot,'$.injected_account_id'),'",
+    " \t\n\r\u{b}\u{c}\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}",
+    "\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}",
+    "')<>''
+          THEN json_extract(pricing_snapshot,'$.injected_account_id') END END"
+);
+
+pub(crate) static UNASSIGNED: LazyLock<String> =
+    LazyLock::new(|| format!("upstream_account_id IS NULL AND ({INJECTED_ID}) IS NULL"));
+
+// An arbitrary historical ID may exceed PostgreSQL's B-tree entry limit.
+// The prefix covers every signed i64 used by admission. Reports also check
+// the original marker when the requested value can reach the prefix length.
+pub(crate) const INJECTED_PREFIX: usize = 64;
+pub(crate) fn injected_index_key(c: &Connection) -> &'static str {
+    static PG_KEY: LazyLock<String> =
+        LazyLock::new(|| format!("left(({INJECTED_ID}),{INJECTED_PREFIX})"));
+    if c.is_postgres() {
+        &PG_KEY
+    } else {
+        INJECTED_ID
+    }
+}
+
+pub(crate) fn install_origin_indexes(c: &Connection) -> Result<()> {
+    let key = injected_index_key(c);
+    // Give SQLite both equality terms before the time range. Otherwise it
+    // prefers idx_usage_account_time and visits every injected request.
+    // SQLite already carries the row ID, PostgreSQL needs it for log pages.
+    let unassigned = if c.is_postgres() {
+        "created_at,billing_mode,id".to_owned()
+    } else {
+        format!("upstream_account_id,({INJECTED_ID}),created_at,billing_mode")
+    };
+    c.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS ix_usage_injected_spend ON usage_logs(
+            ({key}),channel,created_at,id,account_cost)
+         WHERE upstream_account_id IS NULL AND ({INJECTED_ID}) IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS ix_usage_unassigned_time ON usage_logs({unassigned}) WHERE {}",
+        *UNASSIGNED
+    ))?;
+    Ok(())
+}
+
+// The channel and the explicit snapshot marker identify a mounted credential.
+// Repeated IDs can have different limits and resets, so retain input positions.
+pub(crate) fn injected_over_limits<'a>(
+    c: &Connection,
+    channel: &str,
+    accounts: impl Iterator<Item = &'a Value>,
+    at: i64,
+) -> Result<HashSet<usize>> {
+    let starts = QUOTA_WINDOWS.map(|(_, since)| since(at));
+
+    let mut input = Vec::new();
+    for (pos, account) in accounts.enumerate() {
+        let Some(aid) = account["id"].as_i64() else {
+            continue;
+        };
+        let caps = QUOTA_WINDOWS.map(|(field, _)| num(&account[field]));
+        let Some(earliest) = starts
+            .into_iter()
+            .zip(caps)
+            .filter_map(|(start, cap)| (cap > 0.).then_some(start))
+            .min()
+        else {
+            continue;
+        };
+        let mut item = json!({"pos":pos,"aid":aid.to_string(),
+            "reset_id":int(&account["quota_reset_log_id"]),"since_time":earliest});
+        for ((field, _), cap) in QUOTA_WINDOWS.into_iter().zip(caps) {
+            if cap > 0. {
+                item[field] = json!(cap);
+            }
+        }
+        input.push(item);
+    }
+    if input.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut args = vec![Value::Array(input), json!(channel)];
+    let mut caps = Vec::new();
+    let mut blocked = Vec::new();
+    for ((field, _), start) in QUOTA_WINDOWS.into_iter().zip(starts) {
+        args.push(json!(start));
+        caps.push(if c.is_postgres() {
+            format!("{field} double precision")
+        } else {
+            format!("CAST(json_extract(value,'$.{field}') AS REAL) {field}")
+        });
+        blocked.push(format!(
+            "sum(account_cost) FILTER (WHERE created_at>=?{})>=requested.{field}",
+            args.len()
+        ));
+    }
+    let caps = caps.join(",");
+    let requested = if c.is_postgres() {
+        format!(
+            "SELECT * FROM jsonb_to_recordset(?1::text::jsonb)
+                 AS r(pos bigint,aid text,reset_id bigint,since_time bigint,{caps})"
+        )
+    } else {
+        format!("SELECT json_extract(value,'$.pos') pos,json_extract(value,'$.aid') aid,
+                 json_extract(value,'$.reset_id') reset_id,json_extract(value,'$.since_time') since_time,
+                 {caps} FROM json_each(?1)")
+    };
+    // Aggregate once per input position. Grouping the joined history by
+    // position would sort all matching usage in the SQLite wallet transaction.
+    // Absent caps and empty windows yield NULL and cannot block an account.
+    let key = injected_index_key(c);
+    let sql = format!(
+        "WITH requested AS MATERIALIZED ({requested})
+         SELECT pos FROM requested WHERE (
+           SELECT {} FROM usage_logs
+           WHERE upstream_account_id IS NULL AND account_cost IS NOT NULL AND ({INJECTED_ID}) IS NOT NULL
+             AND channel=?2 AND ({key})=requested.aid
+             AND id>requested.reset_id AND created_at>=requested.since_time
+         )",
+        blocked.join(" OR ")
+    );
+    let mut stmt = c.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(args.iter().map(bind)))?;
+    let mut result = HashSet::new();
+    while let Some(row) = rows.next_row()? {
+        result.insert(row.get::<i64>(0)? as usize);
+    }
+    Ok(result)
+}
+
+#[test]
+fn injected_quota_windows_follow_the_same_clock_and_input_positions() -> Result<()> {
+    let c = match std::env::var("BITAPI_PG_TEST_URL") {
+        Ok(url) => Connection::postgres(&url)?,
+        Err(_) => Connection::open_in_memory()?,
+    };
+    // A bare disposable PostgreSQL database needs the dialect's JSON helpers.
+    // Roll back the schema and fixture together, even on assertion failure.
+    let _fixture = c.unchecked_transaction()?;
+    if c.is_postgres() && !crate::storage::schema::exists(&c)? {
+        crate::storage::schema::create(&c)?;
+    }
+    let midnight = 10 * 86400 - 28800;
+    c.execute_batch(
+        "CREATE TEMP TABLE usage_logs(id bigint,upstream_account_id bigint,channel text,
+            created_at bigint,account_cost double precision,pricing_snapshot text,billing_mode text)",
+    )?;
+    install_origin_indexes(&c)?;
+    let seven = r#"{"injected_account_id":"7"}"#;
+    for (id, stored, channel, cost, snapshot) in [
+        (1, Some(7), "east", 9, "{}"),
+        (2, Some(7), "east", 9, seven),
+        (3, None, "east", 9, r#"{"injected_account_id":"8"}"#),
+        (4, None, "east", 1, seven),
+        (5, None, "east", 1, seven),
+        (6, None, "east", 9, "{}"),
+        (7, None, "east", 9, "{"),
+        (8, None, "east", 9, r#"{"injected_account_id":7}"#),
+        (9, None, "west", 9, seven),
+        (10, Some(0), "east", 9, "{}"),
+    ] {
+        c.execute(
+            "INSERT INTO usage_logs VALUES (?,?,?,?,?,?,NULL)",
+            params![id, stored, channel, midnight - 1, cost, snapshot],
+        )?;
+    }
+    // Usage history includes unmetered calls. Only the pool counter omits them.
+    c.execute(
+        "INSERT INTO usage_logs VALUES (11,NULL,'east',?,NULL,'{}','unmetered')",
+        [midnight - 1],
+    )?;
+    let unknown = format!("SELECT count(*) FROM usage_logs WHERE {}", *UNASSIGNED);
+    assert_eq!(scalar(&c, &unknown, [])?, 4);
+    assert_eq!(unassigned_today(&c, midnight - 1)?, 3);
+    assert_eq!(unassigned_today(&c, midnight)?, 0);
+    let daily = json!({"id":7,"quota_daily_limit":1});
+    let reset = json!({"id":7,"quota_limit":1,"quota_reset_log_id":5});
+    let total = json!({"id":7,"quota_limit":1});
+    let higher = [7, 0].map(|id| json!({"id":id,"quota_limit":3}));
+    let batch = [&daily, &reset, &total];
+    for (at, expected) in [(midnight - 1, vec![0, 2]), (midnight, vec![2])] {
+        for (i, account) in batch.iter().enumerate() {
+            assert_eq!(over_limit_at(&c, account, at)?, expected.contains(&i));
+        }
+        assert_eq!(
+            injected_over_limits(&c, "east", batch.into_iter(), at)?,
+            expected.into_iter().collect()
+        );
+    }
+    for account in &higher {
+        assert!(over_limit(&c, account)?);
+    }
+    assert!(injected_over_limits(&c, "east", higher.iter(), midnight)?.is_empty());
+    assert_eq!(
+        injected_over_limits(&c, "west", higher.iter(), midnight)?,
+        HashSet::from([0])
+    );
+    let rolling = [
+        json!({"id":7}),
+        json!({"id":7,"window_cost_limit":2}),
+        json!({"id":7,"quota_weekly_limit":2}),
+        json!({"id":7,"quota_limit":1,"quota_reset_log_id":4}),
+        json!({"id":8,"quota_limit":9}),
+    ];
+    for (elapsed, expected) in [
+        (18000, vec![1, 2, 3, 4]),
+        (18001, vec![2, 3, 4]),
+        (7 * 86400, vec![2, 3, 4]),
+        (7 * 86400 + 1, vec![3, 4]),
+    ] {
+        let at = midnight - 1 + elapsed;
+        assert_eq!(
+            injected_over_limits(&c, "east", rolling.iter(), at)?,
+            expected.into_iter().collect()
+        );
+    }
+    Ok(())
+}
+
 fn windows(c: &Connection, ids: &[i64], start: i64) -> Result<HashMap<i64, Value>> {
     let source = reports::daily::window(None, start, None);
     let data = rows(
@@ -640,6 +1058,45 @@ fn windows(c: &Connection, ids: &[i64], start: i64) -> Result<HashMap<i64, Value
         .map(|r| (int(&r["upstream_account_id"]), r))
         .collect())
 }
+
+fn unassigned_today(c: &Connection, at: i64) -> Result<i64> {
+    scalar(
+        c,
+        &format!(
+            "SELECT count(*) FROM usage_logs WHERE {} AND created_at>=?
+             AND coalesce(billing_mode,'')<>'unmetered'",
+            *UNASSIGNED
+        ),
+        [reports::day_start(at)],
+    )
+}
+
+#[test]
+fn injected_usage_is_neither_inventory_nor_unassigned() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    reports::daily::install(&c)?;
+    c.execute_batch(
+        r#"INSERT INTO usage_logs(user_id,channel,created_at,upstream_account_id,account_cost,pricing_snapshot)
+           VALUES (1,'east',57601,0,1,'{}'),
+                  (1,'east',57601,7,2,'{}'),
+                  (1,'east',57601,NULL,5,'{"injected_account_id":"0"}'),
+                  (1,'east',57601,NULL,5,'{"injected_account_id":"7"}'),
+                  (1,'east',57601,NULL,5,'{}'),
+                  (1,'east',57601,NULL,5,'legacy')"#,
+    )?;
+    assert_eq!(unassigned_today(&c, 57601)?, 2);
+    // Check both the daily rollup and a partial-day query over raw samples.
+    for start in [57600, 57601] {
+        let usage = windows(&c, &[0, 7], start)?;
+        for (id, cost) in [(0, 1.), (7, 2.)] {
+            assert_eq!(usage[&id]["requests"], 1);
+            assert_eq!(num(&usage[&id]["cost"]), cost);
+        }
+    }
+    Ok(())
+}
+
 fn options(c: &Connection) -> Result<Value> {
     let limits = channels::key_groups(c)?;
     let mut channels = BTreeMap::new();
@@ -652,10 +1109,13 @@ fn options(c: &Connection) -> Result<Value> {
             channels.insert(name.to_owned(), option);
             continue;
         }
+        let defaults = ch["default_models"]
+            .as_array()
+            .map(|_| json!(PageModels::default().catalog(&ch, true)));
         channels.insert(
             name.to_owned(),
             json!({"name":name,"channel_type":ch["type"],"loaded":ch["disabled"]==false,"models":ch["models"],"group_ids":limits[name],
-            "default_models":ch.get("default_models").unwrap_or(&ch["models"]),"model_map":ch["model_map"],"model_version":model_version(&ch),
+            "default_models":defaults.as_ref().unwrap_or(&ch["models"]),"model_map":ch["model_map"],"model_version":model_version(&ch),
             "discoverable":channels::ordinary_channel(&ch) && matches!(text(&ch["type"]),"openai"|"image"|"video"|"speech"),
             "capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"can_proxy":int(&ch["shared_key"])==0 && !channels::magpie_channel(&ch),"pool_kinds":[if ch["stateless_keys"]==false{"account"}else{"key"}]}),
         );
@@ -752,10 +1212,44 @@ struct ModelMatch {
     pending: Option<Value>,
 }
 
+// A mount can expose models outside the catalog inherited by a static Key.
+// Explicit selections still use the full unpaused set.
+fn inherited_models<'a>(
+    ch: &'a Value,
+    ids: &'a HashSet<String>,
+) -> impl Iterator<Item = &'a String> {
+    let defaults = ch["default_models"].as_array();
+    defaults
+        .into_iter()
+        .flatten()
+        .filter_map(move |model| ids.get(model.as_str()?))
+        .chain(defaults.is_none().then_some(ids).into_iter().flatten())
+}
+
 impl ModelMatch {
+    fn resolve<'a>(
+        cache: &'a mut Matches,
+        ch: &Value,
+        raw: rusqlite::types::ValueRef<'_>,
+        verification: Option<&str>,
+        ids: &HashSet<String>,
+    ) -> &'a mut Self {
+        let name = text(&ch["name"]);
+        // The same model_routes value may have different verification scopes.
+        // Ordinary Keys still use their original channel bucket.
+        let scope = verification.map(|meta| format!("{name}\0{meta}"));
+        cache.resolve(scope.as_deref().unwrap_or(name), raw, |mut routes| {
+            if let Some(raw) = verification {
+                let meta = serde_json::from_str(raw).unwrap_or(Value::Null);
+                routes = sharing::verified_routes(ch, &routes, &meta);
+            }
+            Self::new(ch, routes, ids)
+        })
+    }
+
     fn new(ch: &Value, routes: Value, ids: &HashSet<String>) -> Self {
         let matched = if routes.is_null() {
-            !ids.is_empty()
+            inherited_models(ch, ids).next().is_some()
         } else {
             matching_models(ch, &routes, ids).next().is_some()
         };
@@ -770,7 +1264,7 @@ impl ModelMatch {
             && stock.models.len() < ids.len()
         {
             if routes.is_null() {
-                stock.models.extend(ids.iter().cloned());
+                stock.models.extend(inherited_models(ch, ids).cloned());
             } else {
                 stock
                     .models
@@ -804,46 +1298,95 @@ fn unmatched_in_scope(
     );
     let mut args = vec![json!(at), json!(key_channels.keys().collect::<Vec<_>>())];
     args.extend_from_slice(filters);
-    channels::selections::visit_explicit(c, &source, &args, |channel, raw, members| {
-        let (&name, ch) = key_channels
-            .get_key_value(channel)
-            .ok_or_else(Error::internal)?;
-        let result = matches.resolve(name, raw, |routes| {
+    channels::selections::visit_selections(
+        c,
+        &source,
+        &args,
+        true,
+        |channel, raw, members, verification| {
+            let (&name, ch) = key_channels
+                .get_key_value(channel)
+                .ok_or_else(Error::internal)?;
             let ids = indexes.entry(name).or_insert_with(|| schedulable_ids(ch));
-            ModelMatch::new(ch, routes, ids)
-        });
-        if !result.matched {
-            channels::selections::visit_ids(members, |id| unmatched.push(id))?;
-        }
-        Ok(())
-    })?;
+            let result = ModelMatch::resolve(matches, ch, raw, verification, ids);
+            if !result.matched {
+                channels::selections::visit_ids(members, |id| unmatched.push(id))?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(unmatched)
 }
 
-// Both account inventory and routing use the same "base" account alias.
-// Bind window boundaries with the other query parameters in their SQL order.
-pub(crate) fn quota_conditions(p: &mut Vec<Value>) -> String {
+// Inventory and routing use the same "base" alias. All batches in a
+// response must bind the same daily and rolling windows.
+pub(crate) fn quota_conditions_at(p: &mut Vec<Value>, at: i64) -> String {
     let mut limits = String::new();
     for (field, since) in QUOTA_WINDOWS {
-        p.push(json!(since()));
+        p.push(json!(since(at)));
         limits.push_str(&format!(" AND CASE WHEN base.{field}>0 THEN coalesce((SELECT sum(account_cost) FROM usage_logs
             WHERE upstream_account_id=base.id AND id>coalesce(base.quota_reset_log_id,0) AND created_at>=?{} AND account_cost IS NOT NULL),0)<base.{field} ELSE TRUE END",p.len()));
     }
     limits
 }
 
-// PostgreSQL cannot query usage while streaming the account cursor. Restrict
-// the aggregate input to eligible accounts even if the planner prefers a scan.
-pub(crate) fn over_limit_ids(c: &Connection, ids: &[i64]) -> Result<HashSet<i64>> {
-    let mut args = vec![json!(ids)];
-    let limits = quota_conditions(&mut args);
-    let sql = format!(
+#[test]
+fn quota_windows_at_local_midnight() {
+    let midnight = 10 * 86400 - 8 * 3600;
+    for (at, day) in [(midnight - 1, midnight - 86400), (midnight, midnight)] {
+        let mut args = Vec::new();
+        quota_conditions_at(&mut args, at);
+        assert_eq!(json!(args), json!([0, day, at - 7 * 86400, at - 5 * 3600]));
+    }
+}
+
+// Both callers bind the ordered candidate IDs as ?1. Materialize only the
+// quota fields, so a sequential plan cannot evaluate sums outside the batch.
+pub(crate) static QUOTA_CANDIDATES: LazyLock<String> = LazyLock::new(|| {
+    format!(
         "WITH eligible AS MATERIALIZED (
         SELECT id,quota_reset_log_id,{} FROM accounts
-        WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?1)))
-        SELECT id FROM eligible base WHERE NOT (TRUE {limits})",
+        WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?1)))",
         *QUOTA_COLUMNS
-    );
+    )
+});
+
+// SQLite live routing runs inside the wallet write transaction. Seek the
+// covering index once per eligible account from its earliest active window.
+// Group directly in primary key order to avoid sorting the matching history.
+fn sqlite_blocked_accounts(args: &mut Vec<Value>, at: i64) -> String {
+    let mut starts = Vec::new();
+    let mut blocked = Vec::new();
+    for (field, since) in QUOTA_WINDOWS {
+        args.push(json!(since(at)));
+        let n = args.len();
+        starts.push(format!(
+            "CASE WHEN base.{field}>0 THEN ?{n} ELSE 9223372036854775807 END"
+        ));
+        blocked.push(format!("(base.{field}>0 AND sum(u.account_cost) FILTER (WHERE u.created_at>=?{n})>=base.{field})"));
+    }
+    format!(
+        "SELECT base.id FROM accounts base CROSS JOIN usage_logs u
+         WHERE base.id IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))
+            AND u.upstream_account_id=base.id AND u.account_cost IS NOT NULL
+            AND u.id>coalesce(base.quota_reset_log_id,0) AND u.created_at>=min({})
+         GROUP BY base.id HAVING {}",
+        starts.join(","),
+        blocked.join(" OR ")
+    )
+}
+
+pub(crate) fn over_limit_ids(c: &Connection, ids: &[i64], at: i64) -> Result<HashSet<i64>> {
+    let mut args = vec![json!(ids)];
+    let sql = if c.is_postgres() {
+        let limits = quota_conditions_at(&mut args, at);
+        format!(
+            "{} SELECT id FROM eligible base WHERE NOT (TRUE {limits})",
+            *QUOTA_CANDIDATES
+        )
+    } else {
+        sqlite_blocked_accounts(&mut args, at)
+    };
     Ok(rows(c, &sql, params_from_iter(args.iter().map(bind)))?
         .into_iter()
         .map(|row| int(&row["id"]))
@@ -857,15 +1400,47 @@ pub(crate) struct Readiness {
     at: i64,
     blocked: Option<Vec<i64>>,
     encoded: OnceCell<String>,
+    explicit_only: OnceCell<Vec<Value>>,
 }
 
 impl Readiness {
     pub(crate) fn new() -> Self {
+        Self::at(now())
+    }
+
+    fn at(at: i64) -> Self {
         Self {
-            at: now(),
+            at,
             blocked: None,
             encoded: OnceCell::new(),
+            explicit_only: OnceCell::new(),
         }
+    }
+
+    // Exclude empty inheritance by channel. Selection scans can keep omitting
+    // unverified, unmapped rows without building a block list of every Key.
+    fn inheritance_filter(
+        &self,
+        channels: &[Value],
+        args: &mut Vec<Value>,
+        explicit: &str,
+    ) -> String {
+        let names = self.explicit_only.get_or_init(|| {
+            channels
+                .iter()
+                .filter(|ch| ch["default_models"].is_array() && channels::key_inventory_channel(ch))
+                .filter(|ch| inherited_models(ch, &schedulable_ids(ch)).next().is_none())
+                .map(|ch| ch["name"].clone())
+                .collect()
+        });
+        if names.is_empty() {
+            return String::new();
+        }
+        args.push(Value::Array(names.clone()));
+        format!(
+            " AND CASE WHEN channel IN (SELECT value FROM json_each(?{})) THEN {explicit} ELSE TRUE END",
+            args.len()
+        )
     }
 
     fn for_page(
@@ -937,8 +1512,14 @@ impl Readiness {
 // every scalar as text. Check the JSON type before selecting a static Key.
 pub(crate) const STATIC_KEY_SQL: &str = "CASE WHEN json_type(secret,'$.api_key')='text' THEN nullif(json_extract(secret,'$.api_key'),'') END";
 
-const SHARING_READY: &str = "(coalesce(json_extract(meta,'$.shared_by'),0)=0 OR channel IN (SELECT name FROM channels WHERE type='openai')) AND
-    coalesce(json_extract(meta,'$.shared_key'),0)=coalesce((SELECT shared_key FROM channels WHERE name=base.channel),0)";
+// Both stock projections bind the normalized channel snapshot. Private
+// mounts need not have a row in the channels table.
+const SHARING_READY: &str = concat!(
+    "(NOT (",
+    sharing::donated_sql!("meta"),
+    ") OR channel IN (SELECT value FROM json_each(?8))) AND
+    coalesce(json_extract(meta,'$.shared_key'),0)=CASE WHEN channel IN (SELECT value FROM json_each(?9)) THEN 1 ELSE 0 END"
+);
 
 enum InventorySource<'a> {
     Accounts(&'a str),
@@ -979,13 +1560,34 @@ fn inventory(
         json!(
             channels
                 .iter()
-                .filter(|ch| channels::ordinary_channel(ch))
+                .filter(|ch| ch["private"] != true && channels::key_inventory_channel(ch))
+                .map(|ch| &ch["name"])
+                .collect::<Vec<_>>()
+        ),
+        json!(
+            channels
+                .iter()
+                .filter(|ch| sharing::supports_protocol(ch))
+                .map(|ch| &ch["name"])
+                .collect::<Vec<_>>()
+        ),
+        json!(
+            channels
+                .iter()
+                .filter(|ch| int(&ch["shared_key"]) != 0)
                 .map(|ch| &ch["name"])
                 .collect::<Vec<_>>()
         ),
     ];
     // Apply the same limits before filtering and pagination as in the per-account view.
-    let mut limits = String::new();
+    let mut limits = match source {
+        InventorySource::Accounts(_) => view.inheritance_filter(
+            channels,
+            &mut p,
+            "coalesce(json_type(meta,'$.model_routes'),'null')<>'null'",
+        ),
+        InventorySource::StockByMetadata => String::new(),
+    };
     let ids = view.blocked.as_deref().unwrap_or(unmatched);
     if !ids.is_empty() {
         let encode = || serde_json::to_string(ids).expect("serializing account IDs");
@@ -1003,7 +1605,7 @@ fn inventory(
         ));
     }
     if view.blocked.is_none() {
-        limits.push_str(&quota_conditions(&mut p));
+        limits.push_str(&quota_conditions_at(&mut p, view.at));
     }
     let (source_filter, metadata) = match source {
         InventorySource::Accounts(filter) => (filter, format!("AND paused=0 AND {SHARING_READY}")),
@@ -1030,6 +1632,7 @@ fn inventory(
         ELSE (kind='apikey' OR channel IN (SELECT value FROM json_each(?7)))
              AND {STATIC_KEY_SQL} IS NOT NULL END AND
         (coalesce(proxy_id,0)=0 OR (channel NOT IN (SELECT value FROM json_each(?5))
+            AND channel NOT IN (SELECT value FROM json_each(?9))
             AND proxy_id IN (SELECT id FROM pool_proxies WHERE enabled=1 AND url!=''))) AND
         channel IN (SELECT value FROM json_each(?2)) {metadata} {limits} ready FROM base {source_filter})
         SELECT * FROM list");
@@ -1047,11 +1650,12 @@ pub(crate) fn key_stock(
     c: &Connection,
     channels: &[Value],
     include_models: bool,
+    at: i64,
 ) -> Result<KeyInventory> {
     collect_key_stock(
         c,
         channels,
-        &mut Readiness::new(),
+        &mut Readiness::at(at),
         include_models,
         &mut Matches::default(),
     )
@@ -1106,28 +1710,36 @@ fn collect_key_stock(
         ""
     };
     let collect_ids = view.blocked.is_some();
+    let verification = sharing::inventory_meta_sql(by_document);
     let query = if by_document {
+        // Filter the grouped projection rather than decoding each account's
+        // potentially wide mapping again in the eligibility pass.
+        let inherited = view.inheritance_filter(channels, &mut args, "routes IS NOT NULL");
         let ids = if collect_ids {
             ",group_concat(CAST(id AS TEXT),',') ids"
         } else {
             ""
         };
         let members = if collect_ids {
-            ",group_concat(ids,',') FILTER (WHERE routes IS NOT NULL) ids"
+            "group_concat(ids,',') FILTER (WHERE routes IS NOT NULL OR verification IS NOT NULL)"
         } else {
-            ""
+            "NULL"
         };
         let documents = channels::pg_key_documents(
             &format!("channel,count(*) n{ids}"),
             &format!("({sql}) WHERE ready{scope}"),
             "channel",
         );
-        format!("SELECT channel,routes,CAST(sum(n) AS BIGINT) n{members}
-            FROM ({documents}) base WHERE coalesce(json_extract(meta,'$.admin_paused'),0)=0 AND {SHARING_READY}
-            GROUP BY 1,2")
+        format!(
+            "SELECT channel,routes,CAST(sum(n) AS BIGINT) n,{members},verification
+            FROM (SELECT *,{verification} verification FROM ({documents}) base
+                 WHERE coalesce(json_extract(meta,'$.admin_paused'),0)=0 AND {SHARING_READY}{inherited}) scoped
+            GROUP BY channel,routes,verification"
+        )
     } else {
         format!(
-            "SELECT channel,json_extract(meta,'$.model_routes'),1,id FROM ({sql}) WHERE ready{scope}"
+            "SELECT channel,json_extract(meta,'$.model_routes'),1,id,{verification}
+             FROM ({sql}) WHERE ready{scope}"
         )
     };
     let mut stmt = c.prepare_cached(&query)?;
@@ -1138,9 +1750,11 @@ fn collect_key_stock(
             .get(name.as_str())
             .ok_or_else(Error::internal)?;
         let current = stock.get_mut(name.as_str()).ok_or_else(Error::internal)?;
-        let result = matches.resolve(&name, r.get_ref(1)?, |routes| {
-            ModelMatch::new(ch, routes, ids)
-        });
+        let verification = r
+            .get_ref(4)?
+            .as_str_or_null()
+            .map_err(|_| Error::internal())?;
+        let result = ModelMatch::resolve(matches, ch, r.get_ref(1)?, verification, ids);
         if result.matched {
             current.count += r.get::<i64>(2)?;
             if include_models {
@@ -1302,7 +1916,7 @@ fn summary(c: &Connection, cx: &Call, channels: &[Value], view: &Readiness) -> R
     )?;
     Ok(
         json!({"totals":total,"channels":grouped.into_values().collect::<Vec<_>>(),"categories":cats,"generated_at":view.at,
-        "unassigned_today":scalar(c,"SELECT count(*) FROM usage_logs WHERE upstream_account_id IS NULL AND created_at>=? AND coalesce(billing_mode,'')<>'unmetered'",[reports::today()])?,
+        "unassigned_today":unassigned_today(c, view.at)?,
         "tracking_since":setting(c,"pool_usage_tracking_since",Value::Null)?}),
     )
 }
@@ -1360,7 +1974,7 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
     let ids = rows.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
     let at = view.at;
     let mut costs = [
-        ("today", windows(c, &ids, reports::today())?),
+        ("today", windows(c, &ids, reports::day_start(at))?),
         ("week", windows(c, &ids, at - 604800)?),
         ("total_usage", windows(c, &ids, 0)?),
     ];
@@ -1515,31 +2129,41 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
                 item[k] = meta[format!("pool_{k}")].clone();
             }
         }
-        item["shared_key"] =
-            json!(int(&meta["shared_by"]) > 0 || ch.is_some_and(|v| int(&v["shared_key"]) != 0));
+        item["shared_key"] = json!(
+            sharing::contributed(&meta["shared_by"])
+                || ch.is_some_and(|v| int(&v["shared_key"]) != 0)
+        );
         if let Some(ch) = ch {
             let available = indexes
                 .entry(text(&ch["name"]))
                 .or_insert_with(|| schedulable_ids(ch));
+            let models = test_models(ch, &item["models"], &meta, available, delegated.get(&aid));
+            // A contribution is eligible only for its verified chat models.
+            // Ordinary Keys may also serve non-chat requests.
+            let eligible = if sharing::requires_verification(ch, &meta) {
+                &models
+            } else {
+                &item["models"]
+            };
             if channels::key_inventory_channel(ch)
-                && !item["models"]
+                && !eligible
                     .as_array()
                     .is_some_and(|models| models.iter().any(|id| available.contains(text(id))))
             {
                 item["schedulable"] = json!(false);
             }
-            let models = test_models(ch, &item["models"], &meta, available, delegated.get(&aid));
             // Keep the configured catalog intact. Only send an override if the
             // probe picker needs a subset of that catalog.
             if models != item["models"] {
                 item["test_models"] = models;
             }
         }
+        let bucket = crate::gateway::AccountBucket::Inventory(aid);
         item["inflight"] = json!(
             app.active
                 .lock()
                 .unwrap()
-                .get(&format!("account:{aid}"))
+                .get(&bucket.active_key())
                 .copied()
                 .unwrap_or(0)
         );
@@ -1547,7 +2171,7 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
             app.throttle
                 .lock()
                 .unwrap()
-                .get(&format!("pool:{aid}"))
+                .get(&bucket.rpm_key())
                 .map_or(0, |v| v.iter().filter(|e| **e > at - 60).count())
         );
         for (key, map) in &mut costs {
@@ -1567,7 +2191,7 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
         result["summary"] = summary(c, &filters, &channels, &view)?;
     }
     if let Some(stock) = stock {
-        result["channel_report"] = channels::list_in(c, channels, stock)?;
+        result["channel_report"] = channels::list_in(c, channels, stock, at)?;
     }
     Ok(result)
 }
@@ -1897,6 +2521,7 @@ fn save_account(
     Ok(aid)
 }
 fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
+    let at = now();
     let periods = |start| {
         let source = reports::daily::window(None, start, None);
         one(
@@ -1905,7 +2530,7 @@ fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
             [id],
         )
     };
-    let since = now() - days * 86400;
+    let since = at - days * 86400;
     let source = reports::daily::window(None, since, None);
     let series = rows(
         c,
@@ -1928,7 +2553,7 @@ fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
     )?;
     Ok(
         json!({"summary":periods(since)?,"days":days,"series":series,"models":models,"recent":recent,
-        "tracking_since":setting(c,"pool_usage_tracking_since",Value::Null)?,"windows":{"5h":periods(now()-18000)?,"7d":periods(now()-604800)?}}),
+        "tracking_since":setting(c,"pool_usage_tracking_since",Value::Null)?,"windows":{"5h":periods(at-18000)?,"7d":periods(at-604800)?}}),
     )
 }
 
@@ -1936,17 +2561,38 @@ fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
 // can change updated_at and a same-second pause can leave it unchanged.
 // Only for the local decision to write results. Never return this row.
 pub(crate) fn key_probe_snapshot(c: &Connection, id: i64, detecting: bool) -> Result<Value> {
+    key_probe_state(c, id, detecting, None)
+}
+
+pub(crate) fn key_probe_state(
+    c: &Connection,
+    id: i64,
+    detecting: bool,
+    providers: Option<&Value>,
+) -> Result<Value> {
+    // json_extract can return the same text for an array and its serialized
+    // string. Only the array is a verification list, and only a string can
+    // be a probe alias. Keep those types in the write-back comparison.
     let mut snapshot = one(c, "SELECT a.channel,a.identity,a.status,a.group_ids,a.secret,a.proxy_id,
         CASE WHEN ch.name IS NULL THEN a.token END mounted_token,
         CASE WHEN ch.name IS NULL THEN a.token_exp END mounted_expiry,
         a.temp_until,a.upstream_until,a.account_expires_at,a.auto_pause_on_expired,
         CASE WHEN ? THEN json_extract(a.meta,'$.detected_models.revision') END detection_revision,
         json_extract(a.meta,'$.model_routes') routes,coalesce(json_extract(a.meta,'$.admin_paused'),0) paused,
-        coalesce(json_extract(a.meta,'$.shared_by'),0) donor,ch.shared_key,ch.type,ch.base_url,ch.chat_path,
+        json_extract(a.meta,'$.shared_key') account_shared,
+        json_extract(a.meta,'$.shared_models') shared_models,json_type(a.meta,'$.shared_models') shared_models_type,
+        json_extract(a.meta,'$.verified_models') verified_models,json_type(a.meta,'$.verified_models') verified_models_type,
+        json_extract(a.meta,'$.probe_model') probe_model,json_type(a.meta,'$.probe_model') probe_model_type,
+        json_extract(a.meta,'$.shared_by') donor,ch.shared_key,ch.type,ch.base_url,ch.chat_path,
         ch.headers,ch.models,ch.model_map,ch.param_override,ch.timeout,p.url AS proxy
         FROM accounts a LEFT JOIN channels ch ON ch.name=a.channel
         LEFT JOIN pool_proxies p ON p.id=a.proxy_id AND p.enabled=1 WHERE a.id=?", params![detecting,id])?;
     if snapshot.is_object() {
+        // Detection expects numeric zero for a non-donor. Keep the actual
+        // owner for snapshot comparisons, even for historical string IDs.
+        if !sharing::contributed(&snapshot["donor"]) {
+            snapshot["donor"] = json!(0);
+        }
         snapshot["secret"] = decode(&snapshot["secret"], Value::Null);
         snapshot["routes"] = channels::key_routes(&snapshot["routes"]);
         // Disabling or upgrading a provider changes its settings independently
@@ -1954,10 +2600,53 @@ pub(crate) fn key_probe_snapshot(c: &Connection, id: i64, detecting: bool) -> Re
         if snapshot["type"].is_null() {
             snapshot["mount"] = channels::mounted_definition(c, text(&snapshot["channel"]))?;
         } else if channels::requires_provider(&snapshot) {
-            snapshot["provider_state"] = market::provider_state(c, text(&snapshot["type"]))?;
+            snapshot["provider_state"] =
+                market::selected_provider_state(c, text(&snapshot["type"]), providers)?;
         }
     }
     Ok(snapshot)
+}
+
+#[test]
+fn key_probe_snapshot_distinguishes_json_types() -> Result<()> {
+    let c = match std::env::var("BITAPI_PG_TEST_URL") {
+        Ok(url) => Connection::postgres(&url)?,
+        Err(_) => Connection::open_in_memory()?,
+    };
+    let _fixture = c.unchecked_transaction()?;
+    if c.is_postgres() {
+        if !crate::storage::schema::exists(&c)? {
+            crate::storage::schema::create(&c)?;
+        }
+        c.execute_batch(
+            "CREATE TEMP TABLE accounts (LIKE bitapi.accounts INCLUDING ALL);
+             CREATE TEMP TABLE channels (LIKE bitapi.channels INCLUDING ALL);
+             CREATE TEMP TABLE pool_proxies (LIKE bitapi.pool_proxies INCLUDING ALL)",
+        )?;
+    } else {
+        c.execute_batch(include_str!("schema.sql"))?;
+    }
+    c.execute_batch(
+        "INSERT INTO channels(name,type,base_url,shared_key)
+            VALUES('donated','openai','https://fixture.invalid/v1',1);
+         INSERT INTO accounts(id,channel,identity) VALUES(1,'donated','fixture')",
+    )?;
+    let capture = |field: &str, value: Value| {
+        let mut meta = json!({"shared_key":1,"shared_by":1});
+        meta[field] = value;
+        c.execute("UPDATE accounts SET meta=? WHERE id=1", [meta.to_string()])?;
+        key_probe_snapshot(&c, 1, false)
+    };
+    for field in ["shared_models", "verified_models", "probe_model"] {
+        let array = json!(["alpha"]);
+        let literal = capture(field, json!(array.to_string()))?;
+        assert_ne!(literal, capture(field, array)?, "{field}");
+    }
+    assert_ne!(
+        capture("probe_model", json!("1"))?,
+        capture("probe_model", json!(1))?
+    );
+    Ok(())
 }
 
 fn test_models(
@@ -1967,11 +2656,13 @@ fn test_models(
     available: &HashSet<String>,
     delegated: Option<&HashSet<String>>,
 ) -> Value {
-    if ch["plugin_blocked"] == true
-        || (int(&meta["shared_by"]) != 0 && !sharing::supports_protocol(ch))
-    {
+    let shared = sharing::requires_verification(ch, meta);
+    if ch["plugin_blocked"] == true || (shared && !sharing::supports_protocol(ch)) {
         return json!([]);
     }
+    // PageModels already selected inherited names from the account's catalog.
+    let verified =
+        shared.then(|| sharing::verification(meta).selected_target(ch, &meta["model_routes"]));
     Value::Array(
         models
             .as_array()
@@ -1981,8 +2672,9 @@ fn test_models(
                 channels::chat_model(ch, text(m))
                     && available.contains(text(m))
                     && !delegated.is_some_and(|ids| ids.contains(text(m)))
-                    && (int(&ch["shared_key"]) == 0
-                        || sharing::verified_for_test(ch, meta, text(m)))
+                    && verified
+                        .as_ref()
+                        .is_none_or(|target| target(text(m)).is_some())
             })
             .cloned()
             .collect(),
@@ -1990,29 +2682,29 @@ fn test_models(
 }
 
 pub(crate) fn test_channel(c: &Connection, aid: i64, selection: &Value) -> Result<Value> {
+    Ok(test_probe_channel(c, aid, selection)?.channel)
+}
+
+pub(crate) fn test_probe_channel(
+    c: &Connection,
+    aid: i64,
+    selection: &Value,
+) -> Result<channels::ProbeChannel> {
     let acct = batch::checked(c, aid, selection, &mut KeyCatalog::default())?;
-    let mut ch = channels::load(c)?
-        .into_iter()
-        .find(|v| v["name"] == acct["channel"])
-        .ok_or_else(Error::missing)?;
+    let mut target = channels::load_for_probe(c, text(&acct["channel"]))?;
+    let ch = &mut target.channel;
     if ch["plugin_blocked"] == true {
         return Err(Error::bad("渠道插件未启用"));
     }
     let meta = account_meta(&acct["meta"]);
-    ch["models"] = PageModels::default().for_account(&ch, &meta);
+    let models = PageModels::default().for_account(ch, &meta);
     let delegated = if ch["type"] == "gpt" {
         native::delegated_models(c, &[aid])?.remove(&aid)
     } else {
         None
     };
-    ch["models"] = test_models(
-        &ch,
-        &ch["models"],
-        &meta,
-        &schedulable_ids(&ch),
-        delegated.as_ref(),
-    );
-    Ok(ch)
+    ch["models"] = test_models(ch, &models, &meta, &schedulable_ids(ch), delegated.as_ref());
+    Ok(target)
 }
 
 pub(crate) fn handle(
@@ -2200,8 +2892,8 @@ fn delegated_catalog_groups_lists_per_parent_without_merging_access() -> Result<
     let page = native::delegated_models(&c, &[second])?;
     assert_eq!(page.len(), 1);
     assert_eq!(page[&second], HashSet::from(["gamma".to_owned()]));
-    let channels = [json!({"name":"gpt","type":"gpt","models":["alpha","beta","gamma"]})];
-    let access = ModelAccess::load(&c, &channels)?;
+    let mut channels = [json!({"name":"gpt","type":"gpt","models":["alpha","beta","gamma"]})];
+    let access = ModelAccess::load(&c, &mut channels)?;
     for (group, expected) in [(1, vec![]), (2, vec!["gamma"]), (3, vec!["alpha", "beta"])] {
         let visible = ["alpha", "beta", "gamma"]
             .into_iter()

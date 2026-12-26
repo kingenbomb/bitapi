@@ -174,6 +174,111 @@ test('upstream cache affinity, read accounting and measured coverage survive fai
   assert.deepEqual((await api(endpoint+'?model=other',null,token)).items,[]);
 });
 
+test('admin upstream cache, usage and CSV distinguish inventory, injected and unknown accounts', async t => {
+  const {start,dir}=fixture(t);
+  const login={email:'reports@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const email='reader@example.org', high='9007199254740993';
+  const groups=[[0,null],[7,null],[high,null],[null,'0'],[null,'7'],[null,'8'],[null,high],
+    [null,'-7'],[null,'-9223372036854775808'],[null,null]];
+  const blank=['','  ','\t\r\n','\u3000\u00a0\ufeff\u0085'];
+  const guarded=['-07','-9223372036854775809','-7+1','=1+2',' -07 '];
+  const historical=[...guarded,'7',' 7 ','9'.repeat(80),'all','7+8&='];
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try {
+    const uid=db.prepare(`INSERT INTO users(email,password_hash,group_id,aff_code,created_at)
+      SELECT ?,password_hash,group_id,'reader',unixepoch() FROM users WHERE email=?`).run(email,login.email).lastInsertRowid;
+    const add=db.prepare(`INSERT INTO usage_logs(user_id,channel,model,created_at,upstream_account_id,token_source,pricing_snapshot)
+      VALUES(?,'shared','local',unixepoch(),?,'upstream',?)`);
+    for (const [stock,injected] of groups) {
+      const snap={total_ctx:100,cache_read_tokens:20};
+      if (injected!==null) snap.injected_account_id=injected;
+      add.run(uid,stock===high?BigInt(high):stock,JSON.stringify(snap));
+    }
+    add.run(uid,null,'{');
+    add.run(uid,null,'{"injected_account_id":7}');
+    for (const injected_account_id of blank) add.run(uid,null,JSON.stringify({injected_account_id}));
+    const legacy=db.prepare(`INSERT INTO usage_logs(user_id,channel,created_at,pricing_snapshot)
+      SELECT id,'legacy-csv',unixepoch(),? FROM users WHERE email=?`);
+    for (const injected_account_id of historical) legacy.run(JSON.stringify({injected_account_id}),login.email);
+  } finally { db.close(); }
+
+  const usage='/api/admin/usage', cache=usage+'/cache/upstreams', scope='?channel=shared&end_reason=done';
+  const get=path=>api(path,null,token);
+  const {items}=await get(cache+scope);
+  assert.equal(items.length,groups.length);
+  const identity=row=>[row.upstream_account_id_str??row.upstream_account_id,row.injected_account_id];
+  for (const [stock,injected] of groups) {
+    const unknown=stock===null && injected===null;
+    const filter=stock!==null?'account_id='+stock:unknown?'account_source=unknown':'injected_account_id='+injected;
+    const query=scope+'&'+filter;
+    const {items:filtered}=await get(cache+query);
+    assert.equal(filtered.length,1,filter);
+    const [row]=filtered;
+    assert.deepEqual(items.filter(item=>identity(item)[0]===stock && item.injected_account_id===injected),filtered,filter);
+    assert.deepEqual(identity(row),[stock,injected],filter);
+    const count=unknown?3+blank.length:1;
+    assert.deepEqual([row.requests,row.reported,row.cache_read_tokens,row.total_input_tokens],[count,1,20,100]);
+    const {logs,total,totals}=await get(usage+query);
+    assert.deepEqual([logs.length,total,totals.requests],[count,count,count],filter);
+    for (const log of logs) {
+      assert.deepEqual(identity(log),[stock,injected],filter);
+      if (injected!==null) assert.equal(log.pricing_snapshot.injected_account_id,injected);
+    }
+    const [header,...rows]=(await get(usage+'/export.csv'+query)).trimEnd().split('\r\n');
+    const fields=header.split(',');
+    assert.equal(fields.at(-1),'injected_account_id');
+    assert.ok(fields.includes('upstream_account_id'));
+    assert.equal(rows.length,count,filter);
+    for (const line of rows) {
+      const cells=line.split(',').map(cell=>cell.replace(/^"|"$/g,''));
+      assert.equal(cells[fields.indexOf('upstream_account_id')],String(stock??''));
+      assert.equal(cells.at(-1),injected??'');
+      if (injected!==null) assert.ok(line.endsWith(','+injected));
+    }
+  }
+  const legacyCsv=await get(usage+'/export.csv?channel=legacy-csv');
+  for (const raw of guarded) assert.ok(legacyCsv.includes(`,"'${raw}"\r\n`),raw);
+  const legacyGroups=(await get(cache+'?channel=legacy-csv')).items;
+  assert.deepEqual(legacyGroups.map(r=>r.injected_account_id).sort(),[...historical].sort());
+  for (const raw of historical) {
+    const query='?channel=legacy-csv&injected_account_id='+encodeURIComponent(raw);
+    const {total,logs}=await get(usage+query);
+    assert.equal(total,1,raw);
+    assert.equal(logs[0].injected_account_id,raw);
+    assert.equal((await get(usage+'/export.csv'+query)).split('\r\n')[1],legacyCsv.split('\r\n').find(line=>line.startsWith(logs[0].id+',')));
+  }
+  for (const raw of blank) await api(usage+'?injected_account_id='+encodeURIComponent(raw),null,token,400);
+  await api(usage+'?account_id=0&injected_account_id=0',null,token,400);
+  await api(cache+'?account_source=unknown&injected_account_id=7',null,token,400);
+  const {token:reader}=await api('/api/login',{...login,email});
+  await api(cache,null,reader,403);
+  const own=await api('/api/usage?range=all',null,reader);
+  assert.equal(own.recent.length,groups.length+2+blank.length);
+  const privateData=/injected_account_id|upstream_account_id|9007199254740993/;
+  assert.doesNotMatch(JSON.stringify(own),privateData);
+  assert.doesNotMatch(await api('/api/usage/export.csv?range=all',null,reader),privateData);
+
+  const traces='/api/ops/traces?channel=shared';
+  await api(traces,null,reader,403);
+  const expected=(await get(usage+'?channel=shared')).logs.map(identity);
+  for (const [revision,profile,denied,canSee] of [
+    [0,'support',[],false],[1,'engineer',[],true],[2,'operations',['services'],false],[3,'finance',[],false],
+  ]) {
+    await api('/api/ops/staff/'+own.recent[0].user_id,{profiles:[profile],denied,revision,reason:'trace fixture'},token,200,'PUT');
+    const {items}=await api(traces,null,reader);
+    assert.equal(items.length,expected.length);
+    if (canSee) {
+      assert.deepEqual(items.map(r=>[r.account_id_str??r.account_id,r.injected_account_id]),expected);
+    } else {
+      for (const row of items) for (const field of ['account_id','account_id_str','injected_account_id','attempts']) {
+        assert.equal(Object.hasOwn(row,field),false,profile+' '+field);
+      }
+    }
+  }
+});
+
 test('channel groups apply to new keys, bound individual edits and replace overrides on save', async t => {
   const {start,listen}=fixture(t), calls=[];
   const port=await listen(http.createServer(async(req,res)=>{
@@ -833,7 +938,7 @@ test('plugin probes discard success and failures after provider disable', async 
     return {status:data.status,last_check:data.last_check,history:(await api(account+'/tests',null,auth)).history.length};
   };
   const before=await read();
-  for(const [path,code] of [[account+'/test',200],[ch+'/health-check-all',403],[account+'/test',403]]){
+  for(const [path,code] of [[account+'/test',200],[ch+'/health-check-all',200],[ch+'/health-check-all',403],[account+'/test',403]]){
     gate={code,started:Promise.withResolvers(),done:Promise.withResolvers()};
     const bulk=path.endsWith('/health-check-all');
     const reply=api(path,{},auth,bulk?200:409);

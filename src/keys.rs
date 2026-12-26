@@ -157,7 +157,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
            FROM team_members m JOIN teams t ON t.id=m.team_id JOIN users u ON u.id=CASE WHEN EXISTS(
            SELECT 1 FROM team_seats x JOIN customer_subscriptions s ON x.subscription_id=s.id JOIN subscription_periods p ON p.id=s.current_period
            WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1) THEN m.user_id ELSE t.owner_id END
-           WHERE m.user_id=?2 AND m.ended IS NULL AND t.dissolved IS NULL AND u.status='active' AND (?3=0 OR t.id=?3)",params![now(),uid,team])?{
+           WHERE m.user_id=?2 AND m.ended IS NULL AND t.dissolved IS NULL AND u.status='active' AND (CAST(?3 AS BIGINT)=0 OR t.id=?3)",params![now(),uid,team])?{
             let grp=group(c,&payer)?;
             scopes[payer["team_id"].to_string()]=json!({"name":grp["name"],"models":models(&grp)?});
             if team==int(&payer["team_id"]){g=grp;}
@@ -183,7 +183,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     let keys=rows(c,"SELECT k.*,t.name team,CASE WHEN m.ended IS NULL THEN t.id END team_id,b.subscription_id
        FROM api_keys k LEFT JOIN subscription_keys b ON b.key_id=k.id AND b.user_id=k.user_id
        LEFT JOIN team_keys x ON x.key_id=k.id LEFT JOIN team_members m ON m.id=x.member_id AND m.user_id=k.user_id
-       LEFT JOIN teams t ON t.id=m.team_id WHERE k.user_id=? AND (?=0 OR (t.id=? AND m.ended IS NULL)) ORDER BY k.id DESC",params![uid,team,team])?;
+       LEFT JOIN teams t ON t.id=m.team_id WHERE k.user_id=?1 AND (CAST(?2 AS BIGINT)=0 OR (t.id=?2 AND m.ended IS NULL)) ORDER BY k.id DESC",params![uid,team])?;
     let mut usage = json!({});
     let mut today = json!({});
     let mut active = 0;

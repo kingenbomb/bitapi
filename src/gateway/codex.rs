@@ -412,10 +412,10 @@ pub(super) async fn start(
         session.create(app, r, payload, session_id).await?
     } else {
         let req = pool::native::request(app, r.aid, reqwest::Method::POST, path).await?;
-        pool::native::session_headers(req, &r.policy["header_overrides"], session_id)?
+        let req = pool::native::session_headers(req, &r.policy["header_overrides"], session_id)?
             .timeout(Duration::from_secs(r.timeout))
-            .json(&payload)
-            .send()
+            .json(&payload);
+        r.send_request(req)
             .await
             .map_err(|_| Error::upstream("原生渠道请求失败"))?
     };

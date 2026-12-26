@@ -1,5 +1,6 @@
 use super::*;
 use runtime::Worker;
+use std::time::Instant;
 pub(super) struct Login {
     pub(super) provider: Value,
     pub(super) expires: i64,
@@ -297,9 +298,112 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
         .run(move |c| write(c, |tx| save(&a, tx, s, models)))
         .await
 }
-// A diagnostic may persist a result only for the credential it actually
-// used. Report this request's committed refreshes, including worker frames.
-pub(crate) type Renewal = tokio::sync::watch::Sender<Option<String>>;
+// Each request may commit a refresh both before dispatch and while handling
+// the response. A rejection belongs to the credential sent to the provider.
+#[derive(Default)]
+struct Receipt {
+    committed: Option<String>,
+    dispatched: Option<String>,
+    rejection_matches: Option<bool>,
+}
+#[derive(Clone)]
+pub(crate) struct Renewal {
+    deadline: Option<Instant>,
+    receipt: tokio::sync::watch::Sender<Receipt>,
+}
+impl Renewal {
+    pub(crate) fn new(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            receipt: tokio::sync::watch::Sender::new(Receipt::default()),
+        }
+    }
+
+    pub(crate) fn for_result(&self, success: bool) -> Option<String> {
+        let receipt = self.receipt.borrow();
+        if !success && let Some(sent) = &receipt.dispatched {
+            return match receipt.rejection_matches {
+                // No HTTP rejection (for example an empty 200 response).
+                // Accept our own preflight refresh, but no later rotation.
+                None => Some(sent.clone()),
+                // Custom fetch may have rotated and sent the new credential.
+                Some(true) => receipt.committed.clone(),
+                // Preserve the original snapshot for unverified rejections.
+                Some(false) => None,
+            };
+        }
+        receipt.committed.clone()
+    }
+}
+
+fn preflight_deadline(timeout: u64, renewal: Option<&Renewal>) -> tokio::time::Instant {
+    let end = tokio::time::Instant::now() + Duration::from_secs(timeout);
+    renewal
+        .and_then(|v| v.deadline)
+        .map_or(end, |limit| end.min(limit.into()))
+}
+
+// A queued database job outlives timeout_at. Only loader frames are
+// provisional. Explicit refresh and post-dispatch rotations must survive.
+fn save_credential(
+    c: &Connection,
+    aid: i64,
+    name: &str,
+    old: &str,
+    next: &str,
+    renewal: Option<&Renewal>,
+    preflight: Option<Instant>,
+) -> Result<()> {
+    let replace = |c: &Connection| {
+        if c.execute(
+            "UPDATE accounts SET secret=json_set(secret,'$.magpie',?),updated_at=? WHERE id=? AND channel=? AND json_extract(secret,'$.magpie')=?",
+            params![next, now(), aid, name, old],
+        )? != 1 {
+            return Err(Error::conflict("账号已更新，请重试"));
+        }
+        Ok(())
+    };
+    if let Some(end) = preflight {
+        let remaining = || {
+            end.checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| Error::upstream("插件超时"))
+        };
+        let result = c.with_account_update_timeout(remaining()?, |tx| {
+            let check_budget = || -> Result<()> {
+                let left = remaining()?;
+                if tx.is_postgres() {
+                    let ms = left.as_millis().max(1);
+                    tx.execute_batch(&format!("SET LOCAL statement_timeout={ms}"))?;
+                }
+                Ok(())
+            };
+            check_budget()?;
+            replace(&tx)?;
+            check_budget()?;
+            remaining()?;
+            tx.commit()
+        });
+        if result.is_err() {
+            remaining()?;
+        }
+        result?;
+    } else {
+        replace(c)?;
+    }
+    // Publish in the blocking job, before cancellation can drop the waiter.
+    if let Some(renewal) = renewal {
+        renewal
+            .receipt
+            .send_modify(|v| v.committed = Some(next.to_owned()));
+    }
+    Ok(())
+}
+
+enum Phase {
+    Preflight(tokio::time::Instant),
+    Response(tokio::time::Instant),
+}
 struct Credential {
     app: App,
     id: String,
@@ -309,28 +413,49 @@ struct Credential {
     renewal: Option<Renewal>,
 }
 impl Credential {
-    async fn update(&mut self, v: &Value) -> Result<()> {
+    async fn update(&mut self, v: &Value, preflight: Option<Instant>) -> Result<()> {
         let next = seal(&self.app, &self.id, &self.name, v)?;
-        let (old, n, aid, name) = (
-            self.token.clone(),
-            next.clone(),
-            self.aid,
-            self.name.clone(),
-        );
-        self.app.db.run(move |c| {
-            if c.execute(
-                "UPDATE accounts SET secret=json_set(secret,'$.magpie',?),updated_at=? WHERE id=? AND channel=? AND json_extract(secret,'$.magpie')=?",
-                params![n,now(),aid,name,old],
-            )? != 1 {
-                return Err(Error::conflict("账号已更新，请重试"));
-            }
-            Ok(())
-        }).await?;
-        if let Some(renewal) = &self.renewal {
-            renewal.send_replace(Some(next.clone()));
-        }
-        self.token = next;
+        let (old, aid, name) = (self.token.clone(), self.aid, self.name.clone());
+        let renewal = self.renewal.clone();
+        self.token = self
+            .app
+            .db
+            .run(move |c| {
+                save_credential(c, aid, &name, &old, &next, renewal.as_ref(), preflight)?;
+                Ok(next)
+            })
+            .await?;
         Ok(())
+    }
+
+    // A loader can rotate credentials before dispatch, and a custom fetch
+    // can rotate them again while processing a response.
+    async fn model_frame(
+        &mut self,
+        worker: &mut Worker,
+        managed: bool,
+        phase: Phase,
+    ) -> Result<Value> {
+        let (deadline, preflight) = match phase {
+            Phase::Preflight(end) => (end, Some(end.into_std())),
+            Phase::Response(end) => (end, None),
+        };
+        loop {
+            let response = worker.frame(|matched| {
+                if let Some(renewal) = &self.renewal {
+                    renewal
+                        .receipt
+                        .send_modify(|v| v.rejection_matches = Some(matched));
+                }
+            });
+            let frame = tokio::time::timeout_at(deadline, response)
+                .await
+                .map_err(|_| Error::upstream("插件超时"))??;
+            if !managed || !frame["auth"].is_object() {
+                return Ok(frame);
+            }
+            self.update(&frame["auth"], preflight).await?;
+        }
     }
 }
 pub(crate) struct Request<'a> {
@@ -344,7 +469,11 @@ pub(crate) struct Request<'a> {
     pub body: &'a Value,
     pub timeout: u64,
 }
-pub(crate) async fn send(app: &App, r: Request<'_>) -> Result<reqwest::Response> {
+pub(crate) async fn send(
+    app: &App,
+    r: Request<'_>,
+    dispatched: impl FnOnce(),
+) -> Result<reqwest::Response> {
     let id = r.id.to_string();
     let p = app.db.run(move |c| provider(c, &id)).await?;
     accepts(&p, r.base)?;
@@ -376,7 +505,7 @@ pub(crate) async fn send(app: &App, r: Request<'_>) -> Result<reqwest::Response>
                 .invoke(json!({"operation":"refresh","auth":a}), 15)
                 .await?;
             if next.is_object() {
-                cred.update(&next).await?;
+                cred.update(&next, None).await?;
                 a = next
             }
         }
@@ -389,13 +518,36 @@ pub(crate) async fn send(app: &App, r: Request<'_>) -> Result<reqwest::Response>
         req["key"] = json!(r.secret)
     }
     let managed = r.sealed;
-    let timeout = Duration::from_secs(r.timeout + 2);
-    let deadline = tokio::time::Instant::now() + timeout;
-    w.write(req, r.timeout).await?;
+    let ready_by = preflight_deadline(r.timeout, cred.renewal.as_ref());
+    // Keep the response grace period out of admission. A blocked credential
+    // write can outlive the worker's timer even if ready is already buffered.
+    tokio::time::timeout_at(ready_by, async {
+        w.write(req, r.timeout).await?;
+        let frame = cred
+            .model_frame(&mut w, managed, Phase::Preflight(ready_by))
+            .await?;
+        if frame["ready"] != true {
+            return Err(Error::upstream("插件未确认请求就绪"));
+        }
+        if tokio::time::Instant::now() >= ready_by {
+            return Err(Error::upstream("插件超时"));
+        }
+        w.grant_dispatch(|| {
+            dispatched();
+            if let Some(renewal) = &cred.renewal {
+                renewal
+                    .receipt
+                    .send_modify(|v| v.dispatched = Some(cred.token.clone()));
+            }
+        })
+        .await
+    })
+    .await
+    .map_err(|_| Error::upstream("插件超时"))??;
+    let deadline = ready_by + Duration::from_secs(2);
     let mut frames = Box::pin(async_stream::try_stream! {
       loop{
-        let mut v=tokio::time::timeout_at(deadline,w.frame()).await.map_err(|_|Error::upstream("插件超时"))??;
-        if managed&&v["auth"].is_object(){cred.update(&v["auth"]).await?;continue}
+        let mut v=cred.model_frame(&mut w,managed,Phase::Response(deadline)).await?;
         if stream&&v["chunk"].is_object(){yield bytes::Bytes::from(format!("data: {}\n\n",v["chunk"]));continue}
         if v.get("result").is_none(){Err(Error::upstream("插件未返回结果"))?}
         if stream{yield bytes::Bytes::from_static(b"data: [DONE]\n\n")}else{yield bytes::Bytes::from(v["result"].take().to_string())}
@@ -423,5 +575,88 @@ pub(crate) async fn send(app: &App, r: Request<'_>) -> Result<reqwest::Response>
         anthropic::convert(result, text(&r.body["model"]), stream).await
     } else {
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires BITAPI_PG_TEST_URL on a disposable PostgreSQL 16+ server"]
+    async fn postgres_preflight_rotation_shares_wallet_lock_but_obeys_row_deadline() -> Result<()> {
+        let url = std::env::var("BITAPI_PG_TEST_URL").unwrap();
+        let target = crate::test_postgres::test_database(&url).await;
+        let c = Connection::postgres(target.as_str())?;
+        crate::storage::schema::create(&c)?;
+        crate::monitor::install_inventory(&c)?;
+        c.execute_batch(r#"INSERT INTO users(email,password_hash,aff_code)
+            VALUES('fixture@example.org','mock','fixture');
+            INSERT INTO accounts(channel,identity,secret) VALUES('fixture','fixture','{"magpie":"old"}')"#)?;
+        let other = Connection::postgres(target.as_str())?;
+        let wallet = other.wallet_transaction(1)?;
+        let receipt = Renewal::new(None);
+        let save = |old, next, ms| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            save_credential(&c, 1, "fixture", old, next, Some(&receipt), Some(end))
+        };
+        // An unrelated open wallet transaction must not block this update.
+        save("old", "new", 2000)?;
+        assert_eq!(receipt.for_result(true).as_deref(), Some("new"));
+        // A real conflict still has to wait on the account row, respect the
+        // deadline and leave both the receipt and the connection reusable.
+        wallet.execute_batch("SELECT id FROM accounts WHERE id=1 FOR UPDATE")?;
+        assert!(save("new", "late", 100).is_err());
+        assert!(c.is_autocommit());
+        assert_eq!(receipt.for_result(true).as_deref(), Some("new"));
+        wallet.commit()?;
+        assert_eq!(
+            save("old", "stale", 2000).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        save("new", "final", 2000)?;
+        assert_eq!(receipt.for_result(true).as_deref(), Some("final"));
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_rotation_cannot_outlive_probe_deadline() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preflight.db");
+        let c = Connection::open(&path)?;
+        c.busy_timeout(Duration::from_millis(4321))?;
+        c.execute_batch(
+            r#"CREATE TABLE accounts(id INTEGER,channel TEXT,secret TEXT,updated_at INTEGER);
+               INSERT INTO accounts VALUES(1,'fixture','{"magpie":"old"}',0);"#,
+        )?;
+        let state = || one(&c, "SELECT secret,updated_at FROM accounts WHERE id=1", []);
+        let before = state()?;
+        let writer = Connection::open(&path)?;
+        let tx = writer.write_transaction()?;
+        let start = Instant::now();
+        let end = start + Duration::from_millis(40);
+        let receipt = Renewal::new(Some(end));
+        let ready_by = preflight_deadline(30, Some(&receipt)).into_std();
+        assert_eq!(ready_by, end);
+        let save = |next: &str, deadline| {
+            save_credential(&c, 1, "fixture", "old", next, Some(&receipt), deadline)
+        };
+        assert!(save("late", Some(ready_by)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // SQLite rounds its busy timeout down to whole milliseconds.
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        tx.commit()?;
+        assert_eq!(scalar(&c, "PRAGMA busy_timeout", [])?, 4321);
+        // A job still waiting for a database slot when time ran out also fails.
+        assert_eq!(save("queued", Some(ready_by)).unwrap_err().1, "插件超时");
+        assert_eq!(state()?, before);
+        assert_eq!(receipt.for_result(true), None);
+
+        // A completed OAuth or post-dispatch rotation is authoritative even
+        // after the original probe stops waiting for its response.
+        save("rotated", None)?;
+        assert_eq!(receipt.for_result(true).as_deref(), Some("rotated"));
+        assert_eq!(state()?["secret"], r#"{"magpie":"rotated"}"#);
+        Ok(())
     }
 }
