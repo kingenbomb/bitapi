@@ -337,9 +337,13 @@ pub fn market(app: &App, c: &Connection, cfg: &Value) -> Result<Arc<Value>> {
 }
 pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
     let cfg = config(c)?;
-    let labels = targets(c)?;
-    let g = group(c, u)?;
-    let access = pool::ModelAccess::load(c, &channels::load(c)?)?;
+    let (labels, g, access) = read_snapshot(c, |tx| {
+        Ok((
+            targets(tx)?,
+            group(tx, u)?,
+            pool::ModelAccess::snapshot(tx)?.1,
+        ))
+    })?;
     let data = market(app, c, &cfg)?;
     let mut summary = json!({"ok":0,"slow":0,"fail":0,"pending":0});
     let mut items = vec![];

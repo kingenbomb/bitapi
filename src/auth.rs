@@ -658,6 +658,13 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         _ => Err(Error::missing()),
     }
 }
+pub(crate) fn no_store(body: impl IntoResponse) -> Response {
+    let mut r = body.into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
 pub fn response(app: &App, cx: &Call, mut out: Value) -> Result<Response> {
     let cookie = cx.header("x-bitapi-session") == "cookie"
         && (matches!(
@@ -674,9 +681,7 @@ pub fn response(app: &App, cx: &Call, mut out: Value) -> Result<Response> {
     if token.is_some() {
         out["authenticated"] = json!(true);
     }
-    let mut r = Json(out).into_response();
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let mut r = no_store(Json(out));
     if token.is_some() || cx.path == "/api/logout" {
         let value = token.as_ref().and_then(Value::as_str).unwrap_or("");
         let csrf = if value.is_empty() {

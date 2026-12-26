@@ -78,6 +78,7 @@ pub fn throttle(app: &App, key: String, limit: i64) -> Result<()> {
 pub struct Route {
     provider: String,
     policy: Value,
+    mounted_renewal: Option<Arc<std::sync::OnceLock<diagnostics::MountedRenewal>>>,
     pub base: String,
     sealed: bool,
     shared: bool,
@@ -109,6 +110,7 @@ fn route_rank(priority: i64, weight: i64, draw: f64) -> (Reverse<i64>, bool, u64
 enum RouteFor<'a> {
     User(&'a Value),
     AdminTest(Option<i64>),
+    AdminFallback(&'a diagnostics::ProbeOrder<'a>),
     Monitor,
 }
 
@@ -139,13 +141,117 @@ fn routes(
     kind: &str,
     candidates: impl IntoIterator<Item = Value>,
 ) -> Result<Vec<Route>> {
+    let user = matches!(audience, RouteFor::User(_));
+    let mut out = vec![];
+    visit_routes(c, audience, model, kind, candidates, |route| {
+        out.push(route);
+        true
+    })?;
+    if user && channels::circuit_enabled(c)? {
+        let at = now();
+        let states = channels::circuits(c)?;
+        out.retain(|r| {
+            channels::circuit_gate(&states[&r.name], at) != channels::CircuitGate::Block
+        });
+    }
+    if out.is_empty() {
+        return Err(no_route());
+    }
+    Ok(out)
+}
+
+fn no_route() -> Error {
+    Error::new(StatusCode::SERVICE_UNAVAILABLE, "暂无可用上游账号".into())
+}
+
+// A PostgreSQL cursor cannot run nested queries on its own connection.
+// For ordinary and shared Keys, guard usage sums with cheap membership tests.
+// Rust still checks the full route, including verified donations.
+fn postgres_route_limits(
+    args: &mut Vec<Value>,
+    ch: &Value,
+    group: Option<&Value>,
+    model: &str,
+) -> String {
+    let mut param = |value| {
+        args.push(value);
+        format!("?{}", args.len())
+    };
+    let groups = if let Some(group) = group {
+        let id = param(group["id"].clone());
+        format!(
+            "CASE WHEN json_valid(group_ids) THEN
+            (group_ids::jsonb @> jsonb_build_array({id}::bigint)
+              OR ({id}::bigint=0 AND group_ids::jsonb='[]'::jsonb)) ELSE FALSE END"
+        )
+    } else {
+        "TRUE".into()
+    };
+    let inherited = param(json!(
+        channels::key_target(ch, &Value::Null, model).is_some()
+    ));
+    let key = param(json!(model));
+    let route = format!("(json_extract(meta,'$.model_routes')::jsonb ->> {key}::text)");
+    let selected = if int(&ch["shared_key"]) != 0 {
+        format!("{route} IS NOT NULL")
+    } else {
+        let target = param(json!(ch["model_map"][model].as_str().unwrap_or(model)));
+        format!("{route}={target}")
+    };
+    let limits = pool::quota_conditions(args);
+    format!(
+        " AND CASE WHEN {}
+        THEN CASE WHEN {groups} AND CASE
+            WHEN json_extract(meta,'$.model_routes') IS NULL THEN {inherited}
+            WHEN json_valid(json_extract(meta,'$.model_routes')) THEN {selected}
+            ELSE FALSE END THEN TRUE {limits} ELSE FALSE END
+        ELSE TRUE END",
+        *pool::HAS_LIMITS
+    )
+}
+
+// Native eligibility depends on the account manifest, aliases and delegation.
+// Once the first limited route is reached, keep its successors in order until
+// the cursor closes. A probe can stop after the small prefix as before.
+fn visit_deferred_native(
+    c: &Connection,
+    pending: &mut Vec<(Route, bool)>,
+    visit: &mut impl FnMut(Route) -> bool,
+) -> Result<bool> {
+    if pending.is_empty() {
+        return Ok(true);
+    }
+    let ids = pending
+        .iter()
+        .filter_map(|(route, limited)| limited.then_some(route.aid))
+        .collect::<Vec<_>>();
+    let blocked = pool::over_limit_ids(c, &ids)?;
+    Ok(pending
+        .drain(..)
+        .all(|(route, _)| blocked.contains(&route.aid) || visit(route)))
+}
+
+// Live requests keep the whole failover order. A diagnostic probe needs only
+// one permit and can stop before loading any more account credentials.
+fn visit_routes(
+    c: &Connection,
+    audience: RouteFor<'_>,
+    model: &str,
+    kind: &str,
+    candidates: impl IntoIterator<Item = Value>,
+    mut visit: impl FnMut(Route) -> bool,
+) -> Result<()> {
     // Explicit admin tests may spend a contributed key's upstream quota.
     // Automatic model monitoring must never use these keys.
-    let testing = matches!(audience, RouteFor::AdminTest(_));
-    let (group, test_account, allow_shared) = match audience {
-        RouteFor::User(id) => (Some(id), None, kind == "chat"),
-        RouteFor::AdminTest(id) => (None, id, kind == "chat"),
-        RouteFor::Monitor => (None, None, false),
+    let testing = matches!(
+        audience,
+        RouteFor::AdminTest(_) | RouteFor::AdminFallback(_)
+    );
+    let (group, test_account, allow_shared, fallback) = match audience {
+        RouteFor::User(id) => (Some(id), None, kind == "chat", None),
+        RouteFor::AdminTest(id) => (None, id, kind == "chat", None),
+        RouteFor::AdminFallback(order) => (None, None, kind == "chat", Some(order)),
+        RouteFor::Monitor => (None, None, false, None),
     };
     let mut chs = candidates
         .into_iter()
@@ -162,7 +268,7 @@ fn routes(
                 && r["disabled"] == false
                 && (kind != "compact" || matches!(text(&r["type"]), "openai" | "gpt"))
                 && (r["type"] != "gpt" || matches!(kind, "chat" | "compact"))
-                && (int(&r["shared_key"]) == 0 || (allow_shared && r["type"] == "openai"))
+                && (int(&r["shared_key"]) == 0 || (allow_shared && sharing::supports_protocol(r)))
                 && channels::has(&r["models"], model)
                 && !channels::has(&r["paused_models"], model)
         })
@@ -171,7 +277,6 @@ fn routes(
     // account-less half-open channel can never consume a probe lease.
     // Exponential races give a weighted permutation within a priority tier.
     chs.sort_by_cached_key(|r| route_rank(int(&r["priority"]), int(&r["weight"]), rand::random()));
-    let mut out = vec![];
     for ch in chs {
         let private = ch["private"] == true;
         let ext = edition::current().channels.filter(|_| private);
@@ -179,24 +284,117 @@ fn routes(
         let injected = ext
             .filter(|_| test_account.is_none())
             .and_then(|e| e.accounts(&ch));
-        let accounts = if let Some(list) = injected {
-            list
-        } else {
-            rows(c,"SELECT id,identity,priority,group_ids,json_extract(meta,'$.model_routes') model_routes,concurrency,rate_multiplier,base_rpm,quota_limit,quota_daily_limit,quota_weekly_limit,window_cost_limit,quota_reset_log_id,
-            coalesce(nullif(json_extract(secret,'$.api_key'),''),case when ?6 then token end) api_key,json_extract(secret,'$.magpie') magpie,CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta WHEN ?8 AND ?5=1 THEN meta END routing_meta,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1) proxy FROM accounts WHERE channel=?1
-            AND ((?3 IS NULL AND status='active') OR id=?3)
-            AND (coalesce(proxy_id,0)=0 OR EXISTS(SELECT 1 FROM pool_proxies p WHERE p.id=accounts.proxy_id AND p.enabled=1 AND p.url!='')) AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
-            AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR ?4)
-            AND coalesce(json_extract(meta,'$.shared_key'),0)=?5 AND (?5=0 OR coalesce(proxy_id,0)=0)
-            AND temp_until<=?2 AND upstream_until<=?2 AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?2)
-            ORDER BY priority,last_used_at,last_check,id",params![text(&ch["name"]),now(),test_account,allow_shared,int(&ch["shared_key"]),private,edition::current().legacy_accounts,testing])?
-        };
         let assigned = if ch["type"] == "gpt" {
-            rows(c,"SELECT json_extract(meta,'$.parent_account_id') parent FROM accounts WHERE channel='gpt' AND json_extract(meta,'$.parent_account_id') IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(accounts.meta,'$.gpt_settings.model_whitelist') WHERE value=?)",[model])?.into_iter().map(|r|int(&r["parent"])).collect::<std::collections::HashSet<_>>()
+            pool::native::assigned_parents(c, model)?
         } else {
             Default::default()
         };
-        for account in accounts {
+        let postgres = injected.is_none() && c.is_postgres();
+        let batch_native = postgres && ch["type"] == "gpt";
+        let mut deferred = Vec::new();
+        let mut stmt;
+        let mut pending = None;
+        let mut cursor = None;
+        let mut buffered = if let Some(list) = injected {
+            list.into_iter()
+        } else {
+            let include_unassigned = group.is_none_or(|g| g["id"] == 0);
+            let mut args = vec![
+                ch["name"].clone(),
+                json!(now()),
+                json!(test_account),
+                json!(allow_shared && sharing::supports_protocol(&ch)),
+                json!(int(&ch["shared_key"])),
+                json!(private),
+                json!(edition::current().legacy_accounts),
+                json!(testing),
+                json!(include_unassigned),
+            ];
+            let (accounts, order) = if let Some(plan) = fallback {
+                args.push(Value::String(
+                    serde_json::to_string(&plan.ranks).map_err(|_| Error::internal())?,
+                ));
+                (
+                    "accounts base JOIN (SELECT CAST(key AS BIGINT) picked_id, CAST(value AS INTEGER) model_rank FROM json_each(?10)) picked ON base.id=picked.picked_id",
+                    "model_rank,priority,last_used_at,last_check,id",
+                )
+            } else {
+                ("accounts base", "priority,last_used_at,last_check,id")
+            };
+            let limits = if !postgres || batch_native {
+                String::new()
+            } else if fallback.is_some() {
+                // Membership was resolved on this snapshot before ranking.
+                pool::quota_conditions(&mut args)
+            } else {
+                postgres_route_limits(&mut args, &ch, group, model)
+            };
+            let api_key = pool::STATIC_KEY_SQL;
+            let columns = format!("SELECT id,identity,priority,group_ids,json_extract(meta,'$.model_routes') model_routes,concurrency,rate_multiplier,base_rpm,{},quota_reset_log_id,
+            coalesce({api_key},case when ?6 then token end) api_key,
+            CASE WHEN json_type(secret,'$.magpie')='text' THEN json_extract(secret,'$.magpie') END magpie,
+            CASE WHEN channel='gpt' AND ((?7 AND (token IS NOT NULL OR json_type(secret,'$.access_token')='text' OR json_type(secret,'$.refresh_token')='text')) OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer') THEN meta WHEN ?8 AND ?5=1 THEN meta END routing_meta,proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1) proxy", *pool::QUOTA_COLUMNS);
+            let source = format!("{accounts} WHERE channel=?1
+            AND ((?3 IS NULL AND status='active') OR id=?3)
+            AND (?9 OR group_ids<>'[]')
+            AND (coalesce(proxy_id,0)=0 OR EXISTS(SELECT 1 FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1 AND p.url!='')) AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
+            AND (coalesce(json_extract(meta,'$.shared_by'),0)=0 OR ?4)
+            AND coalesce(json_extract(meta,'$.shared_key'),0)=?5 AND (?5=0 OR coalesce(proxy_id,0)=0)
+            AND temp_until<=?2 AND upstream_until<=?2 AND (auto_pause_on_expired=0 OR account_expires_at=0 OR account_expires_at>?2)");
+            let mut prefix = Vec::new();
+            let sql = if postgres && group.is_none() && test_account.is_none() {
+                // PostgreSQL can evaluate quota sums before sorting the full pool.
+                // Try the first candidates in order, then stream the remainder
+                // on the same snapshot only if no permit has been obtained.
+                const FIRST: usize = 16;
+                let page = |window: &str| {
+                    format!(
+                        "{columns} FROM (SELECT * FROM {source} ORDER BY {order} {window}) base
+                     WHERE TRUE {limits} ORDER BY {order}"
+                    )
+                };
+                prefix = rows(
+                    c,
+                    &page(&format!("LIMIT {FIRST}")),
+                    crate::storage::params_from_iter(args.iter().map(bind)),
+                )?;
+                page(&format!("OFFSET {FIRST}"))
+            } else {
+                format!("{columns} FROM {source} {limits} ORDER BY {order}")
+            };
+            stmt = c.prepare_cached(&sql)?;
+            pending = Some((&mut stmt, args));
+            prefix.into_iter()
+        };
+        let mut attempted = None;
+        let mut selections = channels::selections::SelectionCache::default();
+        loop {
+            let account = if let Some(account) = buffered.next() {
+                account
+            } else {
+                if let Some((stmt, args)) = pending.take() {
+                    if !visit_deferred_native(c, &mut deferred, &mut visit)? {
+                        return Ok(());
+                    }
+                    cursor =
+                        Some(stmt.query(crate::storage::params_from_iter(args.iter().map(bind)))?);
+                }
+                let Some(data) = &mut cursor else { break };
+                let Some(record) = data.next_row()? else {
+                    break;
+                };
+                row(&record)?
+            };
+            let model = if let Some(plan) = fallback {
+                let id = plan.model(int(&account["id"]))?;
+                // Busy Keys on the earliest eligible model must still yield 429.
+                if attempted.is_some_and(|prior| prior != id) {
+                    return Ok(());
+                }
+                id
+            } else {
+                model
+            };
             if testing
                 && int(&ch["shared_key"]) != 0
                 && !sharing::verified_for_test(
@@ -212,11 +410,11 @@ fn routes(
                 continue;
             }
             let sealed = account["magpie"].is_string();
-            let plugin = text(&ch["type"]).starts_with("mp-");
+            let plugin = channels::magpie_channel(&ch);
             let native = ch["type"] == "gpt";
             let mut policy = Value::Null;
-            let routes = channels::key_routes(&account["model_routes"]);
-            let Some(target) = channels::key_target(&ch, &routes, model) else {
+            let routes = selections.routes(&account["model_routes"]);
+            let Some(target) = channels::key_target(&ch, routes, model) else {
                 continue;
             };
             let mut mapped = target.to_owned();
@@ -249,7 +447,7 @@ fn routes(
                     .to_owned();
             }
             if (plugin && (kind != "chat" || int(&account["proxy_id"]) != 0))
-                || (sealed && !plugin)
+                || (sealed && (!plugin || text(&account["magpie"]).is_empty()))
                 || (!native
                     && !sealed
                     && ext.is_none_or(|e| e.needs_key(&ch))
@@ -257,7 +455,7 @@ fn routes(
             {
                 continue;
             }
-            if pool::over_limit(c, &account)? {
+            if !postgres && pool::over_limit(c, &account)? {
                 continue;
             }
             let timeout = match int(&ch["timeout"]) {
@@ -265,8 +463,9 @@ fn routes(
                 t => t.clamp(1, 3600) as u64,
             };
             let limit = int(&account["concurrency"]);
-            out.push(Route {
+            let route = Route {
                 provider: transport.unwrap_or_else(|| text(&ch["type"])).into(),
+                mounted_renewal: None,
                 base: text(&ch["base_url"]).into(),
                 sealed,
                 identity: text(&account["identity"]).into(),
@@ -311,23 +510,21 @@ fn routes(
                 },
                 rpm: int(&account["base_rpm"]),
                 multiplier: account["rate_multiplier"].as_f64().unwrap_or(1.),
-            });
+            };
+            attempted = Some(model);
+            let limited = batch_native && pool::has_limits(&account);
+            if limited || !deferred.is_empty() {
+                deferred.push((route, limited));
+            } else if !visit(route) {
+                return Ok(());
+            }
+        }
+        drop(cursor);
+        if !visit_deferred_native(c, &mut deferred, &mut visit)? {
+            return Ok(());
         }
     }
-    if matches!(audience, RouteFor::User(_)) && channels::circuit_enabled(c)? {
-        let at = now();
-        let states = channels::circuits(c)?;
-        out.retain(|r| {
-            channels::circuit_gate(&states[&r.name], at) != channels::CircuitGate::Block
-        });
-    }
-    if out.is_empty() {
-        return Err(Error::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "暂无可用上游账号".into(),
-        ));
-    }
-    Ok(out)
+    Ok(())
 }
 async fn route_client(app: &App, route: &Route) -> Result<reqwest::Client> {
     if route.shared {
@@ -633,16 +830,16 @@ impl Events {
         Ok(event)
     }
 }
+fn reserve_account(app: &App, route: &Route) -> Result<Permit> {
+    let slot = Permit::acquire(app, format!("account:{}", route.aid), route.concurrency)?;
+    throttle(app, format!("pool:{}", route.aid), route.rpm)?;
+    Ok(slot)
+}
 fn choose(app: &App, routes: impl Iterator<Item = Route>) -> Result<(Route, Permit)> {
     for route in routes {
-        let Ok(slot) = Permit::acquire(app, format!("account:{}", route.aid), route.concurrency)
-        else {
-            continue;
-        };
-        if throttle(app, format!("pool:{}", route.aid), route.rpm).is_err() {
-            continue;
+        if let Ok(slot) = reserve_account(app, &route) {
+            return Ok((route, slot));
         }
-        return Ok((route, slot));
     }
     Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
 }
@@ -727,7 +924,12 @@ pub(crate) async fn http_failure(res: reqwest::Response, error: Error) -> Error 
     }
     error
 }
-async fn plugin(app: &App, r: &Route, body: &Value) -> Result<reqwest::Response> {
+async fn plugin(
+    app: &App,
+    r: &Route,
+    body: &Value,
+    renewal: Option<market::Renewal>,
+) -> Result<reqwest::Response> {
     if r.provider == "anthropic-messages" {
         return anthropic::send(
             proxies::client(app, &r.proxy)?,
@@ -747,6 +949,7 @@ async fn plugin(app: &App, r: &Route, body: &Value) -> Result<reqwest::Response>
             aid: r.aid,
             secret: &r.secret,
             sealed: r.sealed,
+            renewal,
             body,
             timeout: r.timeout,
         },
@@ -986,7 +1189,7 @@ async fn send_attempt(
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
         }
-        return plugin(app, route, &attempt).await;
+        return plugin(app, route, &attempt, None).await;
     }
     if route.responses_upstream {
         attempt = if wire == Wire::Responses {
@@ -1775,6 +1978,49 @@ pub(crate) async fn playground(app: &App, mut cx: Call, user: Value) -> Result<R
     )
 }
 
+// Keep the attempted account on a busy result so a batch probe reports
+// the model it reached, even when it could not make an upstream call.
+struct ProbeCandidate {
+    route: Route,
+    permit: Result<Permit>,
+}
+impl ProbeCandidate {
+    fn permitted(self) -> Result<(Route, Permit)> {
+        Ok((self.route, self.permit?))
+    }
+}
+fn probe_candidate(
+    app: &App,
+    c: &Connection,
+    audience: RouteFor<'_>,
+    model: &str,
+    candidates: impl IntoIterator<Item = Value>,
+) -> Result<Option<ProbeCandidate>> {
+    let mut choice = None;
+    visit_routes(c, audience, model, "chat", candidates, |route| {
+        let permit = reserve_account(app, &route);
+        let busy = matches!(&permit, Err(e) if e.0 == StatusCode::TOO_MANY_REQUESTS);
+        choice = Some(ProbeCandidate { route, permit });
+        busy
+    })?;
+    Ok(choice)
+}
+
+fn monitor_choice(
+    app: &App,
+    c: &Connection,
+    model: &str,
+    candidates: impl IntoIterator<Item = Value>,
+) -> Result<std::result::Result<(Route, Permit), &'static str>> {
+    let selected = probe_candidate(app, c, RouteFor::Monitor, model, candidates)?;
+    match selected.map(ProbeCandidate::permitted).transpose() {
+        Ok(Some(choice)) => Ok(Ok(choice)),
+        Ok(None) => Ok(Err("暂无可用账号")),
+        Err(e) if e.0 == StatusCode::TOO_MANY_REQUESTS => Ok(Err("账号繁忙")),
+        Err(e) => Err(e),
+    }
+}
+
 /// Health checks share route eligibility, account permits and network settings
 /// with live traffic, but are never booked to a customer wallet.
 pub(crate) async fn probe(
@@ -1789,25 +2035,20 @@ pub(crate) async fn probe(
     let route = app
         .db
         .run(move |c| {
-            if portal::site(c)?["features"]["probes"] != true {
-                return Ok(None);
-            }
-            let mut choices = match routes(
-                c,
-                RouteFor::Monitor,
-                &target,
-                "chat",
-                channels::load(c)?
-                    .into_iter()
-                    .filter(|ch| ch["name"] == tag),
-            ) {
-                Ok(list) => list.into_iter(),
-                Err(e) if e.0 == StatusCode::SERVICE_UNAVAILABLE => {
-                    return Ok(Some(Err("暂无可用账号")));
+            read_snapshot(c, |c| {
+                if portal::site(c)?["features"]["probes"] != true {
+                    return Ok(None);
                 }
-                Err(e) => return Err(e),
-            };
-            Ok(Some(choose(&worker, &mut choices).map_err(|_| "账号繁忙")))
+                let choice = monitor_choice(
+                    &worker,
+                    c,
+                    &target,
+                    channels::load(c)?
+                        .into_iter()
+                        .filter(|ch| ch["name"] == tag),
+                )?;
+                Ok(Some(choice))
+            })
         })
         .await?;
     let Some(route) = route else { return Ok(()) };
@@ -1844,6 +2085,137 @@ pub(crate) async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn monitor_and_model_list_read_one_inventory_during_channel_reset() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitor.db");
+        let app = App::open(Config {
+            bind: "127.0.0.1:0".into(),
+            path: path.clone(),
+            assets: env!("CARGO_MANIFEST_DIR").into(),
+            auto_setup: false,
+            email: String::new(),
+            password: String::new(),
+            group: "free".into(),
+            jwt: String::new(),
+            admin_key: String::new(),
+            api_key: String::new(),
+            secure: false,
+            ttl: 3600,
+        })
+        .unwrap();
+        let reader = Connection::open(&path)?;
+        let writer = Connection::open(&path)?;
+        let mut config =
+            json!({"name":"west","base_url":"http://127.0.0.1:1/v1","models":["alpha","beta"]});
+        write(&writer, |tx| {
+            channels::save(tx, &config, None)?;
+            for i in 1..=75 {
+                tx.execute(
+                    "INSERT INTO accounts(channel,identity,secret,status,meta,group_ids)
+                    VALUES('west', ?, ?, 'active', ?, '[1]')",
+                    params![
+                        format!("fixture-{i}"),
+                        json!({"api_key":"mock-key"}).to_string(),
+                        json!({"model_routes":{"alpha":"alpha"}}).to_string()
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
+        let group = json!({"id":1,"status":"active"});
+        read_snapshot(&reader, |tx| {
+            let inventory = channels::load(tx)?;
+            config["models"] = json!(["alpha", "gamma"]);
+            write(&writer, |other| {
+                channels::save(other, &config, Some("west"))
+            })?;
+            // The old inventory includes beta but the old account selections
+            // exclude it. Combining those models with the new rows is invalid.
+            let mut seen = 0;
+            visit_routes(tx, RouteFor::Monitor, "beta", "chat", inventory, |_| {
+                seen += 1;
+                true
+            })?;
+            assert_eq!(seen, 0);
+            assert!(!keys::available(tx, &group)?.contains("beta"));
+            assert_eq!(
+                pool::test_channel(tx, 1, &Value::Null)?["models"],
+                json!(["alpha"])
+            );
+            assert!(!tx.is_autocommit());
+            Ok(())
+        })?;
+        assert!(reader.is_autocommit());
+        assert!(!keys::available(&reader, &group)?.contains("beta"));
+        assert_eq!(
+            read_snapshot(&reader, |tx| pool::test_channel(tx, 1, &Value::Null))?["models"],
+            json!(["alpha", "gamma"])
+        );
+        assert_eq!(
+            scalar(
+                &reader,
+                "SELECT count(*) FROM accounts WHERE json_extract(meta,'$.model_routes') IS NOT NULL",
+                []
+            )?,
+            0
+        );
+        // Quota checks must not interrupt the ordered scan. Stop immediately
+        // when the caller can reserve a slot after 34 busy accounts.
+        writer.execute("UPDATE accounts SET concurrency=1", [])?;
+        writer.execute("UPDATE accounts SET quota_limit=1 WHERE id=35", [])?;
+        let reserve = |id| Permit::acquire(&app, format!("account:{id}"), 1);
+        let mut held = (1..=34).map(reserve).collect::<Result<Vec<_>>>()?;
+        let pick = || {
+            read_snapshot(&reader, |tx| {
+                monitor_choice(&app, tx, "alpha", channels::load(tx)?)
+            })
+        };
+        assert_eq!(pick()?.unwrap().0.aid, 35);
+        read_snapshot(&reader, |tx| {
+            let mut seen = vec![];
+            visit_routes(
+                tx,
+                RouteFor::Monitor,
+                "alpha",
+                "chat",
+                channels::load(tx)?,
+                |route| {
+                    seen.push(route.aid);
+                    seen.len() < 35
+                },
+            )?;
+            assert_eq!(seen, (1..=35).collect::<Vec<_>>());
+            Ok(())
+        })?;
+        writer.execute("INSERT INTO usage_logs(user_id,model,upstream_account_id,account_cost,created_at) VALUES(1,'alpha',35,1,?)", [now()])?;
+        assert_eq!(pick()?.unwrap().0.aid, 36);
+        for audience in [RouteFor::Monitor, RouteFor::User(&group)] {
+            let candidates = routes(&reader, audience, "alpha", "chat", channels::load(&reader)?)?;
+            assert_eq!(candidates.len(), 74);
+            assert_eq!(candidates[34].aid, 36);
+        }
+        writer.execute(
+            "UPDATE accounts SET quota_reset_log_id=(SELECT max(id) FROM usage_logs) WHERE id=35",
+            [],
+        )?;
+        let restored = routes(
+            &reader,
+            RouteFor::Monitor,
+            "alpha",
+            "chat",
+            channels::load(&reader)?,
+        )?;
+        assert_eq!(restored.len(), 75);
+        assert_eq!(restored[34].aid, 35);
+        assert_eq!(pick()?.unwrap().0.aid, 35);
+        held.extend((35..=75).map(reserve).collect::<Result<Vec<_>>>()?);
+        assert!(matches!(pick()?, Err("账号繁忙")));
+        drop(held.swap_remove(0));
+        assert_eq!(pick()?.unwrap().0.aid, 1);
+        Ok(())
+    }
 
     #[test]
     fn rpm_cleanup_preserves_longer_auth_and_redemption_limits() {

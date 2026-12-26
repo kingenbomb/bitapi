@@ -6,17 +6,19 @@ fn ids(raw: &Value, max: usize) -> Result<Vec<i64>> {
         .as_array()
         .filter(|ids| ids.len() <= max)
         .ok_or_else(|| Error::bad("账号数量超出范围"))?;
-    if entries.iter().any(|v| int(v) < 1) {
-        return Err(Error::bad("账号 ID 无效"));
-    }
     let mut seen = HashSet::new();
-    Ok(entries
-        .iter()
-        .map(int)
-        .filter(|id| seen.insert(*id))
-        .collect())
+    let mut selected = Vec::with_capacity(entries.len());
+    for value in entries {
+        let id = portal::record_id(value)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Error::bad("账号 ID 无效"))?;
+        if seen.insert(id) {
+            selected.push(id);
+        }
+    }
+    Ok(selected)
 }
-fn version(row: &Value) -> String {
+fn version(row: &Value, channel: Option<&Value>) -> String {
     let mut obj = row.clone();
     for k in [
         "last_used_at",
@@ -27,6 +29,7 @@ fn version(row: &Value) -> String {
         "token_exp",
         "last_error",
         "kind",
+        "native_delete",
         "pool_kind",
         "paused",
         "expired",
@@ -53,6 +56,11 @@ fn version(row: &Value) -> String {
         }
     }
     obj["meta"] = meta;
+    // A channel edit can change the inherited set without touching this row.
+    if let Some(ch) = channel {
+        obj["model_version"] = ch["model_version"].clone();
+        obj["paused_version"] = ch["paused_version"].clone();
+    }
     privacy::digest(&obj.to_string())
 }
 fn kind(row: &Value) -> &'static str {
@@ -68,23 +76,94 @@ fn check_kind(row: &Value, expected: &str) -> Result<()> {
     }
     Ok(())
 }
+const MAX_SELECTION: usize = 100_000;
+
+fn filtered_query(tx: &Connection, cx: &Call, channels: &[Value]) -> Result<(String, Vec<Value>)> {
+    let mut request = cx.clone();
+    request.q.clear();
+    if let Some(value) = cx.body.get("filters") {
+        let filters = value
+            .as_object()
+            .ok_or_else(|| Error::bad("筛选条件应为对象"))?;
+        for (k, v) in filters {
+            if v.is_null() {
+                continue;
+            }
+            if !matches!(
+                k.as_str(),
+                "channel"
+                    | "pool_kind"
+                    | "account_type"
+                    | "status"
+                    | "group_id"
+                    | "schedulable"
+                    | "privacy_mode"
+                    | "proxy_id"
+                    | "q"
+            ) {
+                return Err(Error::bad("筛选项无效，请刷新"));
+            }
+            let value = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(_) | Value::Bool(_) => v.to_string(),
+                _ => return Err(Error::bad("筛选值格式无效")),
+            };
+            if k == "schedulable"
+                && !matches!(value.as_str(), "" | "all" | "true" | "1" | "false" | "0")
+            {
+                return Err(Error::bad("调度状态筛选无效"));
+            }
+            request.q.insert(k.clone(), value);
+        }
+    }
+    query(tx, &request, channels, None, false, &Readiness::new())
+}
+
+// Selecting a filter scope needs only the ordered IDs. Resolve it once in
+// one snapshot. The later confirmation still previews every target version.
+fn filtered_ids(tx: &Connection, cx: &Call) -> Result<Value> {
+    if !cx.body["ids"].is_null() || !cx.body["offset"].is_null() {
+        return Err(Error::bad("全选筛选结果时不可指定账号或分页"));
+    }
+    let (sql, args) = filtered_query(tx, cx, &channels::load(tx)?)?;
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT id FROM ({sql}) ORDER BY id DESC LIMIT {}",
+        MAX_SELECTION + 1
+    ))?;
+    let mut selected = stmt.query(params_from_iter(args.iter().map(bind)))?;
+    let mut ids = Vec::new();
+    while let Some(r) = selected.next_row()? {
+        if ids.len() == MAX_SELECTION {
+            return Err(Error::bad("筛选结果超过 100000 个账号，请缩小范围"));
+        }
+        ids.push(r.get::<i64>(0)?);
+    }
+    let mut result = json!({"ids":ids,"count":ids.len()});
+    portal::preserve_large_ids(&mut result, &["ids"]);
+    Ok(result)
+}
+
+pub(super) enum Selection<'a> {
+    Preview,
+    Export(&'a [Value]),
+}
+
 pub(super) fn targets(
     tx: &Connection,
     cx: &Call,
-    paginated: bool,
+    selection: Selection<'_>,
 ) -> Result<(i64, i64, Vec<Value>)> {
     let input = &cx.body;
     let offset = input["offset"].as_i64().unwrap_or(0);
     if !(0..=i32::MAX as i64).contains(&offset) {
         return Err(Error::bad("分页参数无效"));
     }
-    let (offset, limit) = if paginated {
-        (offset, 500)
-    } else {
-        (0, i64::MAX)
+    let (offset, limit) = match selection {
+        Selection::Preview => (offset, 500),
+        Selection::Export(_) => (0, i64::MAX),
     };
     let (total, extent, items) = if !input["ids"].is_null() {
-        let selected = ids(&input["ids"], 100000)?;
+        let selected = ids(&input["ids"], MAX_SELECTION)?;
         let list = json!(selected).to_string();
         let kind = text(&input["filters"]["pool_kind"]);
         let stmt = "FROM json_each(?1) j JOIN accounts a ON a.id=j.value";
@@ -107,34 +186,15 @@ pub(super) fn targets(
         )?;
         (total, selected.len() as i64, rows)
     } else {
-        let mut request = cx.clone();
-        request.q.clear();
-        if let Some(filters) = input["filters"].as_object() {
-            for (k, v) in filters {
-                if v.is_null() {
-                    continue;
-                }
-                if !matches!(
-                    k.as_str(),
-                    "channel"
-                        | "pool_kind"
-                        | "account_type"
-                        | "status"
-                        | "group_id"
-                        | "schedulable"
-                        | "privacy_mode"
-                        | "proxy_id"
-                        | "q"
-                ) {
-                    return Err(Error::bad("筛选项无效，请刷新"));
-                }
-                request.q.insert(
-                    k.clone(),
-                    v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-                );
+        let loaded;
+        let channels = match selection {
+            Selection::Preview => {
+                loaded = channels::load(tx)?;
+                &loaded[..]
             }
-        }
-        let (sql, mut args) = query(tx, &request, None)?;
+            Selection::Export(channels) => channels,
+        };
+        let (sql, mut args) = filtered_query(tx, cx, channels)?;
         let total = scalar(
             tx,
             &format!("SELECT count(*) FROM ({sql})"),
@@ -152,14 +212,32 @@ pub(super) fn targets(
     Ok((total, extent, items))
 }
 pub(super) fn preview(c: &Connection, cx: &Call) -> Result<Value> {
+    if cx.body["ids_only"] == true {
+        return read_snapshot(c, |tx| filtered_ids(tx, cx));
+    }
     let offset = cx.body["offset"].as_i64().unwrap_or(0);
     let tx = c.unchecked_transaction()?;
-    let (total, extent, items) = targets(&tx, cx, true)?;
+    let (total, extent, items) = targets(&tx, cx, Selection::Preview)?;
+    let mut catalog = KeyCatalog::default();
+    catalog.preload(&tx, &items)?;
+    // Version the captured rows and channels after releasing the read snapshot.
     tx.commit()?;
-    let targets=items.iter().map(|r|{
-        let name=if text(&r["name"]).is_empty(){&r["identity"]}else{&r["name"]};
-        json!({"id":r["id"],"name":name,"channel":r["channel"],"pool_kind":kind(r),"version":version(r)})
-    }).collect::<Vec<_>>();
+    let mut targets = Vec::with_capacity(items.len());
+    for r in &items {
+        let name = if text(&r["name"]).is_empty() {
+            &r["identity"]
+        } else {
+            &r["name"]
+        };
+        let channel = catalog
+            .channels
+            .get(text(&r["channel"]))
+            .ok_or_else(Error::internal)?
+            .as_ref();
+        let mut target = json!({"id":r["id"],"name":name,"channel":r["channel"],"pool_kind":kind(r),"version":version(r,channel)});
+        portal::preserve_large_ids(&mut target, &["id"]);
+        targets.push(target);
+    }
     let next = (offset + 500 < extent).then_some(offset + 500);
     Ok(json!({"targets":targets,"count":total,"truncated":next.is_some(),"next_offset":next}))
 }
@@ -177,17 +255,34 @@ fn account(c: &Connection, aid: i64) -> Result<Value> {
 pub(super) fn duplicate(app: &App, c: &Connection, cx: &Call, aid: i64) -> Result<Value> {
     let row = account(c, aid)?;
     check_kind(&row, text(&cx.body["pool_kind"]))?;
-    let meta = decode(&row["meta"], json!({}));
-    if kind(&row) != "key" || !meta["shared_by"].is_null() {
+    let meta = account_meta(&row["meta"]);
+    let secret = decode(&row["secret"], json!({}));
+    if !static_key(&row, &meta, &secret) {
         return Err(Error::conflict("只复制站点管理的静态 API Key"));
     }
-    let mut payload = json!({"credentials":decode(&row["secret"],json!({})),"note":text(&meta["note"]),"paused":meta["admin_paused"]==true});
+    check_key_snapshot(&row, &meta, &cx.body)?;
+    let mut catalog = KeyCatalog::default();
+    let name = text(&row["channel"]);
+    let ch = match catalog.channel(c, name)? {
+        Some(ch) => ch,
+        None => catalog.mounted_key(c, name)?.ok_or_else(Error::missing)?,
+    };
+    if !copyable_selection(ch, &meta) {
+        return Err(Error::conflict("挂载渠道不支持复制独立模型映射"));
+    }
+    let mut payload = json!({"credentials":{"api_key":secret["api_key"]},"note":text(&meta["note"]),"paused":admin_paused(&meta)});
     for k in FIELDS {
         payload[k] = row[k].clone()
     }
     payload["group_ids"] = decode(&row["group_ids"], json!([]));
-    if meta["model_routes"].is_object() {
-        payload["model_routes"] = meta["model_routes"].clone();
+    // A legacy proxy belongs to the source. A direct-only copy starts
+    // unbound. Explicit overrides below still pass through save_account.
+    if !payload["proxy_id"].is_null() && channels::magpie_channel(ch) {
+        payload["proxy_id"] = Value::Null;
+    }
+    let copy_selection = meta["model_routes"].is_object() && cx.body.get("model_routes").is_none();
+    if copy_selection {
+        payload["model_routes"] = channels::selected_routes(ch, &meta["model_routes"]);
     }
     payload["account_type"] = json!("apikey");
     let source = if text(&row["name"]).is_empty() {
@@ -206,82 +301,136 @@ pub(super) fn duplicate(app: &App, c: &Connection, cx: &Call, aid: i64) -> Resul
             .clone(),
     );
     payload["channel"] = row["channel"].clone();
-    let new_id = save(c, &payload, None)?;
+    // The row expectations apply to the source. The channel version
+    // still applies when validating the new account in this transaction.
+    for field in [
+        "expected_group_ids",
+        "expected_model_routes",
+        "expected_status",
+        "expected_paused",
+    ] {
+        payload.as_object_mut().unwrap().remove(field);
+    }
+    let new_id = save_account(c, &payload, None, copy_selection, &mut catalog)?;
     let mut data = list(app, c, cx, Some(new_id))?;
     data["ok"] = json!(true);
     Ok(data)
 }
-pub(super) fn change(c: &Connection, aid: i64, action: &str, b: &Value) -> Result<()> {
-    let row = checked(c, aid, b)?;
-    match action {
-        "pause" | "resume" => {
-            save(c, &json!({"paused":action=="pause"}), Some(aid))?;
-        }
-        "edit" => {
-            let changes = &b["changes"];
-            if changes.as_object().is_none_or(|m| {
-                m.is_empty()
-                    || m.keys().any(|k| {
-                        !FIELDS.contains(&k.as_str()) && !matches!(k.as_str(), "paused" | "note")
-                    })
-            }) {
-                return Err(Error::bad("请选择可批量修改的字段"));
-            }
-            save(c, changes, Some(aid))?;
-        }
-        "reset" | "recover" => {
-            if row["channel"] == "gpt" {
-                c.execute("UPDATE accounts SET meta=json_set(coalesce(meta,'{}'),'$.gpt_rate_limits',json('{}')) WHERE id=?",[aid])?;
-            }
-            c.execute("UPDATE accounts SET status='unchecked',temp_until=0,temp_reason='',last_error='',upstream_until=0,upstream_reason='',updated_at=? WHERE id=?",params![now(),aid])?;
-        }
-        "reset_quota" => {
-            c.execute("UPDATE accounts SET quota_reset_at=?1,quota_reset_log_id=coalesce((SELECT max(id) FROM usage_logs WHERE upstream_account_id=?2),0),updated_at=?1 WHERE id=?2",params![now(),aid])?;
-        }
-        "delete" => {
-            if row["channel"] == "gpt"
-                && scalar(
-                    c,
-                    "SELECT count(*) FROM gpt_actions WHERE account_id=? AND state IN ('unknown','running')",
-                    [aid],
-                )? > 0
-            {
-                return Err(Error::conflict("此账号仍有待核对的上游操作"));
-            }
-            let native = row["channel"] == "gpt"
-                && (decode(&row["secret"], json!({}))["native"].is_string()
-                    || decode(&row["meta"], json!({}))["parent_account_id"].is_i64());
-            if native
-                && scalar(
-                    c,
-                    "SELECT count(*) FROM accounts WHERE channel='gpt' AND json_extract(meta,'$.parent_account_id')=?",
-                    [aid],
-                )? > 0
-            {
-                return Err(Error::conflict("请先删除关联的 Spark 影子账号"));
-            }
-            if !decode(&row["meta"], json!({}))["shared_by"].is_null() {
-                return Err(Error::bad("不能从号池删除用户贡献的共享账号"));
-            }
-            // A legacy purge has no per-account preview. Only the reviewed
-            // admin batch can retire a managed login without a static Key.
-            if !native && kind(&row) != "key" {
-                if row["channel"] == "gpt" {
-                    return Err(Error::bad("请通过 GPT 授权入口管理此账号"));
-                }
-                if !b["versions"][aid.to_string()].is_string() {
-                    return Err(Error::conflict("删除登录账号前请先预览"));
-                }
-            }
-            c.execute("DELETE FROM pool_test_plans WHERE account_id=?", [aid])?;
-            c.execute("DELETE FROM accounts WHERE id=?", [aid])?;
-            if native {
-                native::rebuild(c)?;
-            }
-        }
-        _ => return Err(Error::bad("该渠道不支持此项上游操作")),
+// A custom OpenAI channel can also be named gpt. Project just this flag for
+// legacy purges so they never have to retain every account's credentials.
+pub(super) const NATIVE_DELETE: &str = "CASE WHEN channel='gpt' AND
+    (json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer')
+    THEN 1 ELSE 0 END AS native_delete";
+
+#[derive(Default)]
+pub(super) struct Deletions {
+    pending: HashSet<i64>,
+    shadows: HashMap<i64, i64>,
+    rebuild_native: bool,
+}
+
+fn check_delete_owner(meta: &Value) -> Result<()> {
+    if !meta["shared_by"].is_null() {
+        return Err(Error::bad("不能从号池删除用户贡献的共享账号"));
     }
     Ok(())
+}
+
+// The caller owns the transaction or savepoint containing both deletes.
+fn delete_accounts(c: &Connection, ids: &[i64]) -> Result<()> {
+    let marks = vec!["?"; ids.len()].join(",");
+    c.execute(
+        &format!("DELETE FROM pool_test_plans WHERE account_id IN ({marks})"),
+        params_from_iter(ids.iter()),
+    )?;
+    let count = c.execute(
+        &format!("DELETE FROM accounts WHERE id IN ({marks})"),
+        params_from_iter(ids.iter()),
+    )?;
+    if count != ids.len() {
+        return Err(Error::conflict("账号已变化，请重新预览"));
+    }
+    Ok(())
+}
+
+impl Deletions {
+    // Resolve both constraints once per write transaction, including shadows
+    // outside the selection. Apply the deletes in the caller's original order.
+    pub(super) fn prepare<'a>(
+        c: &Connection,
+        targets: impl Iterator<Item = &'a Value>,
+    ) -> Result<Self> {
+        let mut state = Self::default();
+        // Legacy logins can also own Spark shadows and pending operations.
+        // Keep their existing deletion policy after checking the dependencies.
+        let managed: Vec<_> = targets
+            .filter(|r| r["channel"] == "gpt" && (kind(r) != "key" || r["native_delete"] == 1))
+            .map(|r| int(&r["id"]))
+            .collect();
+        if managed.is_empty() {
+            return Ok(state);
+        }
+        let ids = json!(managed).to_string();
+        for row in rows(
+            c,
+            "SELECT DISTINCT account_id FROM gpt_actions WHERE state IN ('unknown','running')
+             AND account_id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
+            [&ids],
+        )? {
+            state.pending.insert(int(&row["account_id"]));
+        }
+        use native::{SHADOW_PARENT, SHADOW_SCOPE};
+        for row in rows(
+            c,
+            &format!(
+                "SELECT CAST({SHADOW_PARENT} AS BIGINT) parent_id,count(*) n FROM accounts
+             WHERE {SHADOW_SCOPE} AND {SHADOW_PARENT} IN
+             (SELECT CAST(value AS TEXT) FROM json_each(?)) GROUP BY 1"
+            ),
+            [&ids],
+        )? {
+            state.shadows.insert(int(&row["parent_id"]), int(&row["n"]));
+        }
+        Ok(state)
+    }
+
+    pub(super) fn remove(&mut self, c: &Connection, row: &Value, b: &Value) -> Result<()> {
+        let aid = int(&row["id"]);
+        if self.pending.contains(&aid) {
+            return Err(Error::conflict("此账号仍有待核对的上游操作"));
+        }
+        let meta = decode(&row["meta"], json!({}));
+        let parent = meta["parent_account_id"].as_i64();
+        let native = row["native_delete"] == 1;
+        if self.shadows.get(&aid).is_some_and(|n| *n > 0) {
+            return Err(Error::conflict("请先删除关联的 Spark 影子账号"));
+        }
+        check_delete_owner(&meta)?;
+        // A legacy purge has no per-account preview. Only the reviewed
+        // admin batch can retire a managed login without a static Key.
+        if !native && kind(row) != "key" {
+            if row["channel"] == "gpt" {
+                return Err(Error::bad("请通过 GPT 授权入口管理此账号"));
+            }
+            if !b["versions"][aid.to_string()].is_string() {
+                return Err(Error::conflict("删除登录账号前请先预览"));
+            }
+        }
+        delete_accounts(c, &[aid])?;
+        if native && let Some(n) = parent.and_then(|id| self.shadows.get_mut(&id)) {
+            *n -= 1;
+        }
+        self.rebuild_native |= native;
+        Ok(())
+    }
+    // Rebuild from all surviving parents and shadows in this write transaction.
+    // On failure the caller rolls back the entire chunk including its deletions.
+    pub(super) fn finish(self, c: &Connection) -> Result<()> {
+        if self.rebuild_native {
+            native::rebuild(c)?;
+        }
+        Ok(())
+    }
 }
 pub(super) fn single(
     app: &App,
@@ -294,23 +443,200 @@ pub(super) fn single(
         return Err(Error::bad("该渠道不支持此项上游操作"));
     }
     write(c, |tx| {
-        change(tx, aid, action, &cx.body)?;
+        checked(tx, aid, &cx.body, &mut KeyCatalog::default())?;
+        write_selection(tx, &[aid], action, None)?;
         let mut data = list(app, tx, cx, Some(aid))?;
         data["ok"] = json!(true);
         Ok(data)
     })
 }
+fn outcome(id: i64, result: Result<()>) -> Value {
+    match result {
+        Ok(()) => json!({"id":id,"ok":true,"message":"完成"}),
+        Err(e) => json!({"id":id,"ok":false,"message":e.1}),
+    }
+}
+
+// Only these columns and the two validated metadata fields can be changed by
+// one common edit. No credentials, model mappings or unrelated state are rewritten.
+fn write_selection(
+    c: &Connection,
+    ids: &[i64],
+    action: &str,
+    edit: Option<&AccountFields>,
+) -> Result<()> {
+    let mut set = vec!["updated_at=?".to_owned()];
+    let mut args = vec![bind(&json!(now()))];
+    match action {
+        "reset" | "recover" => {
+            set.push(format!("status='unchecked',temp_until=0,temp_reason='',last_error='',upstream_until=0,upstream_reason='',
+                meta=CASE WHEN channel='gpt' AND {TYPE}<>'apikey' THEN json_set(coalesce(meta,'{{}}'),'$.gpt_rate_limits',json('{{}}')) ELSE meta END"));
+        }
+        "reset_quota" => {
+            set.push("quota_reset_at=?1,quota_reset_log_id=coalesce((SELECT max(id) FROM usage_logs WHERE upstream_account_id=accounts.id),0)".into());
+        }
+        _ => {
+            let edit = edit.ok_or_else(Error::internal)?;
+            for (key, value) in &edit.columns {
+                set.push(format!("{key}=?"));
+                args.push(bind(value));
+            }
+            if edit.metadata.as_object().is_some_and(|m| !m.is_empty()) {
+                set.push("meta=json_patch(coalesce(meta,'{}'),?)".into());
+                args.push(bind(&edit.metadata));
+            }
+        }
+    }
+    args.push(bind(&json!(ids)));
+    let count = c.execute(
+        &format!(
+            "UPDATE accounts SET {} WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
+            set.join(",")
+        ),
+        params_from_iter(args),
+    )?;
+    if count != ids.len() {
+        return Err(Error::conflict("账号已变化，请重新预览"));
+    }
+    Ok(())
+}
+
+// A statement error must not invalidate unrelated rows in the same chunk.
+// Only retry rows separately if the validated set could not be written together.
+fn isolated(c: &Connection, apply: impl FnOnce() -> Result<()>) -> Result<Result<()>> {
+    c.execute_batch("SAVEPOINT batch_item")?;
+    let result = apply();
+    if result.is_err() {
+        c.execute_batch("ROLLBACK TO batch_item")?;
+    }
+    c.execute_batch("RELEASE batch_item")?;
+    Ok(result)
+}
+
+pub(super) fn accounts_by_id(
+    c: &Connection,
+    ids: &[i64],
+    deleting: bool,
+) -> Result<HashMap<i64, Value>> {
+    let flags = if deleting {
+        format!(",{NATIVE_DELETE}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT accounts.*,{TYPE} kind{flags} FROM accounts WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))"
+    );
+    Ok(rows(c, &sql, [json!(ids).to_string()])?
+        .into_iter()
+        .map(|row| (int(&row["id"]), row))
+        .collect())
+}
+
+fn apply_chunk(tx: &Connection, ids: &[i64], body: &Value) -> Result<Vec<Value>> {
+    let action = text(&body["action"]);
+    let pause = json!({"paused":action=="pause"});
+    let patch = match action {
+        "pause" | "resume" => Some(&pause),
+        "edit" => {
+            let fields = &body["changes"];
+            if fields.as_object().is_none_or(|m| {
+                m.is_empty()
+                    || m.keys().any(|k| {
+                        !FIELDS.contains(&k.as_str()) && !matches!(k.as_str(), "paused" | "note")
+                    })
+            }) {
+                return Err(Error::bad("请选择可批量修改的字段"));
+            }
+            Some(fields)
+        }
+        "reset" | "recover" | "reset_quota" | "delete" => None,
+        _ => return Err(Error::bad("该渠道不支持此项上游操作")),
+    };
+    let edit = patch.map(|b| AccountFields::parse(tx, b)).transpose()?;
+    let mut accounts = accounts_by_id(tx, ids, action == "delete")?;
+    let mut catalog = KeyCatalog::default();
+    if body["versions"].is_object()
+        || body["changes"].get("proxy_id").is_some()
+        || body["changes"]["status"] == "active"
+    {
+        catalog.preload(tx, accounts.values())?;
+    }
+    // Only independent static Keys can share a delete. Preserve caller order
+    // for mixed chunks and for login accounts with pending or parent checks.
+    let delete_keys = action == "delete"
+        && accounts
+            .values()
+            .all(|r| kind(r) == "key" && r["native_delete"] != 1);
+    let mut deletions = if action == "delete" {
+        Deletions::prepare(tx, accounts.values())?
+    } else {
+        Deletions::default()
+    };
+    let mut results = Vec::with_capacity(ids.len());
+    let mut accepted = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let Some(row) = accounts.remove(&id) else {
+            results.push(outcome(id, Err(Error::missing())));
+            continue;
+        };
+        let validation = verify(tx, &row, body, &mut catalog).and_then(|_| {
+            if delete_keys {
+                check_delete_owner(&decode(&row["meta"], Value::Null))?;
+            }
+            if let (Some(fields), Some(b)) = (&edit, patch) {
+                let (sec, meta, native) = editable_account(tx, &row, b, &mut catalog)?;
+                fields.check(tx, &row, &sec, native, &mut catalog)?;
+                if !native {
+                    catalog.check_activation(tx, &row, &sec, &meta, b)?;
+                }
+            }
+            Ok(())
+        });
+        let result = match validation {
+            Err(e) => Err(e),
+            Ok(()) if action == "delete" && !delete_keys => {
+                isolated(tx, || deletions.remove(tx, &row, body))?
+            }
+            Ok(()) => {
+                accepted.push(id);
+                Ok(())
+            }
+        };
+        results.push(outcome(id, result));
+    }
+    if !accepted.is_empty() {
+        let apply = |ids: &[i64]| {
+            if delete_keys {
+                delete_accounts(tx, ids)
+            } else {
+                write_selection(tx, ids, action, edit.as_ref())
+            }
+        };
+        if let Err(error) = isolated(tx, || apply(&accepted))? {
+            for result in results.iter_mut().filter(|r| r["ok"] == true) {
+                let id = int(&result["id"]);
+                if accepted.len() == 1 {
+                    *result = outcome(id, Err(error));
+                    break;
+                }
+                *result = outcome(id, isolated(tx, || apply(&[id]))?);
+            }
+        }
+    }
+    deletions.finish(tx)?;
+    Ok(results)
+}
+
 pub(crate) async fn bulk(app: &App, call: Arc<Call>) -> Result<Value> {
     let selected = ids(&call.body["ids"], 500)?;
     if selected.is_empty() {
         return Err(Error::bad("没有选中账号"));
     }
     let action = required(&call.body, "action")?;
-    let mut results = vec![];
-    let mut ok = 0;
-    for aid in selected {
-        let result = if action == "test" {
-            gateway::diagnostics::manual(app, None, Some(aid), &call.body)
+    let mut results = Vec::with_capacity(selected.len());
+    if action == "test" {
+        for aid in selected {
+            let result = gateway::diagnostics::manual(app, None, Some(aid), &call.body)
                 .await
                 .and_then(|v| {
                     if v["ok"] == true {
@@ -318,27 +644,52 @@ pub(crate) async fn bulk(app: &App, call: Arc<Call>) -> Result<Value> {
                     } else {
                         Err(Error::bad(v["error"].as_str().unwrap_or("测试未通过")))
                     }
-                })
-        } else {
+                });
+            results.push(outcome(aid, result));
+        }
+    } else {
+        // Bound the duration of the write lock. Every chunk verifies its
+        // own versions and publishes results only after the commit succeeds.
+        for chunk in selected.chunks(32) {
             let cx = call.clone();
-            app.db
-                .run(move |c| write(c, |tx| change(tx, aid, text(&cx.body["action"]), &cx.body)))
-                .await
-        };
-        let passed = result.is_ok();
-        ok += usize::from(passed);
-        let msg = result.err().map_or_else(|| "完成".to_owned(), |e| e.1);
-        results.push(json!({"id":aid,"ok":passed,"message":msg}));
+            let ids = chunk.to_vec();
+            let changed = app
+                .db
+                .run(move |c| write(c, |tx| apply_chunk(tx, &ids, &cx.body)))
+                .await;
+            match changed {
+                Ok(items) => results.extend(items),
+                Err(e) => results.extend(
+                    chunk
+                        .iter()
+                        .map(|id| json!({"id":id,"ok":false,"message":e.1})),
+                ),
+            }
+        }
     }
+    for result in &mut results {
+        portal::preserve_large_ids(result, &["id"]);
+    }
+    let ok = results.iter().filter(|r| r["ok"] == true).count();
     Ok(json!({"ok":true,"action":action,"success":ok,"failed":results.len()-ok,"results":results}))
 }
-pub(crate) fn checked(c: &Connection, aid: i64, b: &Value) -> Result<Value> {
+pub(super) fn checked(
+    c: &Connection,
+    aid: i64,
+    b: &Value,
+    catalog: &mut KeyCatalog,
+) -> Result<Value> {
     let row = account(c, aid)?;
-    check_kind(&row, text(&b["pool_kind"]))?;
+    verify(c, &row, b, catalog)?;
+    Ok(row)
+}
+fn verify(c: &Connection, row: &Value, b: &Value, catalog: &mut KeyCatalog) -> Result<()> {
+    check_kind(row, text(&b["pool_kind"]))?;
+    let aid = int(&row["id"]);
     if let Some(hash) = b["versions"].get(aid.to_string())
-        && hash != &version(&row)
+        && hash != &version(row, catalog.channel(c, text(&row["channel"]))?)
     {
         return Err(Error::conflict("账号在预览后发生变化，请重新预览"));
     }
-    Ok(row)
+    Ok(())
 }

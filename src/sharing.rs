@@ -25,8 +25,13 @@ pub fn policy(c: &Connection) -> Result<Value> {
 pub fn enabled(c: &Connection) -> Result<bool> {
     Ok(policy(c)?["policy"]["enabled"] == true)
 }
+// A channel may switch protocols after a Key was contributed. Only the
+// original OpenAI chat protocol was verified for a donation.
+pub(crate) fn supports_protocol(ch: &Value) -> bool {
+    ch["type"] == "openai"
+}
 fn supported(ch: &Value) -> bool {
-    ch["type"] == "openai" && ch["disabled"] == false && ch["models"][0].is_string()
+    supports_protocol(ch) && ch["disabled"] == false && ch["models"][0].is_string()
 }
 // A donation may use a site's public chat aliases, never another account's
 // private mapping. The client does not receive the site's upstream names.

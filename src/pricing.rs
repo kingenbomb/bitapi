@@ -157,8 +157,7 @@ pub(crate) fn apply_links(c: &Connection, b: &Value, models: &Value, uid: i64) -
         let name = required(edit, "model")?;
         let source = book.links.get(name).map(String::as_str);
         if source.is_some() {
-            let gid = edit["group_id"]
-                .as_i64()
+            let gid = crate::portal::record_id(&edit["group_id"])
                 .filter(|id| groups.iter().any(|g| g["id"] == *id))
                 .ok_or_else(|| Error::bad("请选择有效分组"))?;
             if rate(c, &book, name, gid)?.is_null() {
@@ -192,9 +191,14 @@ pub(crate) fn rename_links(c: &Connection, uid: i64, from: &str, to: &str) -> Re
 
 pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
     let groups = crate::catalog::groups(c)?;
+    let selected = b
+        .get("group_id")
+        .filter(|id| !id.is_null())
+        .map(|id| crate::portal::record_id(id).ok_or_else(|| Error::bad("请选择有效分组")))
+        .transpose()?;
     let group = groups
         .iter()
-        .find(|g| match b["group_id"].as_i64() {
+        .find(|g| match selected {
             Some(id) => g["id"] == id,
             None => g["is_default"] == 1,
         })
@@ -273,9 +277,9 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
         .filter(|(_, p)| p["deleted"] == true)
         .map(|(id, p)| (id, &p["revision"]))
         .collect();
-    Ok(
-        json!({"options":options,"deleted":deleted,"group":crate::catalog::info(group),"version":rules.version()}),
-    )
+    let mut info = crate::catalog::info(group);
+    crate::portal::preserve_large_ids(&mut info, &["id"]);
+    Ok(json!({"options":options,"deleted":deleted,"group":info,"version":rules.version()}))
 }
 fn best<'a>(
     rows: &'a [Value],
@@ -1061,8 +1065,7 @@ fn price_impacts(
     scope: Option<i64>,
 ) -> Result<Vec<Value>> {
     let mut names = BTreeSet::new();
-    let channels = crate::channels::load(c)?;
-    let access = crate::pool::ModelAccess::load(c, &channels)?;
+    let (channels, access) = crate::pool::ModelAccess::snapshot(c)?;
     for ch in &channels {
         names.extend(crate::keys::list_values(&ch["models"])?);
     }

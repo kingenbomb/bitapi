@@ -95,7 +95,7 @@ sudo journalctl -u bit-api.service -n 50
 
 [官方定价同步](pricing.md#官方定价)使用现有 `settings` 保存周期和最近结果。单实例启动后每分钟检查是否到期，重启沿用上次时间。默认读取 `raw.githubusercontent.com` 的 LiteLLM 厂商直供价，`xingdu.site/api/v1/model-plaza` 仅作型号核对。可用 `BITAPI_OFFICIAL_LITELLM_URL` 和 `BITAPI_OFFICIAL_XINGDU_URL` 分别指定相同格式的 HTTPS 源，关闭厂商源会停止同步，关闭星渡只停止覆盖对照。图片 Token 规则随服务、价目表与门户脚本一起发布，旧服务不能按图文拆分计费。若 `BITAPI_PRICING_URL` 显式为空，两者默认也关闭。离线使用内置报价和已保存的变更。在临时库运行 `node --test --test-name-pattern="official pricing" tests/server_e2e.cjs`，使用回环模拟源检查并发、异常响应、保留手动编辑、更新绑定及重启。
 
-启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。渠道分组保存在现有 `settings` 表，无需迁移，升级时不改写已有账号。首次保存旧渠道前请核对所选分组。保存将覆盖该渠道普通 Key 的分组和模型选择，分组留空会撤销这些 Key 的分组绑定。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。
+启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。渠道分组保存在现有 `settings` 表，无需迁移，升级时不改写已有账号。首次保存旧渠道前请核对所选分组。保存将覆盖该渠道普通 Key 的分组和模型选择，分组留空会撤销这些 Key 的分组绑定。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。控制台按 `channel_type` 区分普通渠道和原生 GPT，编辑账号和渠道时依赖服务端的 `model_version` 和 `key_version`，模型资料与改名使用 `details_version` 和 `rename_locked`。渠道可用数及号池全选分别依赖 `pool.available` 和 `ids_only`。管理仪表盘通过 `view=stock` 读取渠道库存，手填模型重试依赖错误码 `provider_models_invalid`。导入 Key 时管理页通过 `expected_import_version` 核对渠道配置。同步更新私有程序与静态资源，在测试实例中确认旧窗口追加 Key 返回 409，新窗口可以正常导入。定时测试的并发保存校验依赖服务端识别 `expected_plan`，升级后用两个窗口确认旧表单保存返回 409。号池整页和分页请求分别使用 `view=dashboard` 和 `view=page`，升级后检查翻页时列表与汇总一致。同步更新 `portal.html`、`static/portal-shared.js`、`static/portal-admin.js` 和 `static/portal-pool.js`，渠道、模型绑定和删除确认采用新的版本摘要，包含跟随渠道的 Key。升级前打开的表单保存或确认时可能返回 409。更新后刷新控制台并重新打开旧编辑窗口。
 
 ## 喜鹊插件运行环境
 
@@ -119,7 +119,7 @@ sudo journalctl -u bit-api.service -n 50
 
 ## 升级与恢复
 
-- 含报表优化的版本会在首次启动监听前创建[查询索引](../src/report_indexes.sql)，并从历史调用记录生成 `usage_daily` 和 `usage_totals`。索引和汇总的创建在一个事务内完成，保留原始日志、订单、余额和已结算金额。旧库较大时需预留索引、汇总表和 WAL 的空间，并按隔离演练测得的启动耗时安排维护窗口。
+- 含报表优化的版本会在首次启动监听前创建[查询索引](../src/report_indexes.sql)和 GPT 主账号到影子账号的部分索引 `ix_gpt_parent`，并从历史调用记录生成 `usage_daily` 和 `usage_totals`。索引和汇总的创建在一个事务内完成，保留原始日志、订单、余额和已结算金额。旧库较大时需预留索引、汇总表和 WAL 的空间，并按隔离演练测得的启动耗时安排维护窗口。
 
 - 新库由 [schema.sql](../src/schema.sql) 创建。已有库通过必要的表和列检查后，若缺少 `channels.param_override`，首次启动自动增加此可空文本列。原有渠道默认无参数覆盖。其它不兼容的旧表结构仍需单独迁移。启动后会处理在途预占、到期、续订、查单和监测任务。不要把未验证的实例直接指向业务库。
 - 使用 SQLite 时，升级前通过一致性备份保存主库。另行保存密钥文件、环境配置、同级 `.privacy.sqlite3`、`.magpie/` 和外部媒体数据。自动备份只覆盖主库。WAL 模式下只复制运行中的主文件可能丢失提交。

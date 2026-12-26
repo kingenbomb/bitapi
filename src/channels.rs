@@ -11,6 +11,9 @@ use std::{
 };
 use url::Url;
 
+pub(crate) mod selections;
+pub(crate) mod versions;
+
 pub fn valid_model(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 256
@@ -18,7 +21,38 @@ pub fn valid_model(s: &str) -> bool {
             .chars()
             .any(|x| x.is_whitespace() || x.is_control() || matches!(x, '*' | ','))
 }
-fn mapping(v: &Value) -> Result<Value> {
+// A channel can become the starting selection for an individual Key. Apply
+// the same public ID constraints when changing either side of the mapping.
+pub(crate) fn check_public_models<'a>(
+    models: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<()> {
+    if models.len() > 1000 {
+        return Err(Error::bad("每次最多选择 1000 个模型"));
+    }
+    let mut seen = HashSet::with_capacity(models.len());
+    for model in models {
+        if !valid_model(model) || !seen.insert(model.to_lowercase()) {
+            return Err(Error::bad("请检查模型名称，对外模型不能重复"));
+        }
+    }
+    Ok(())
+}
+// Text lists historically allow empty separators. In an array every element
+// is a submitted model, so never save a partial list and reset Key choices.
+pub(crate) fn submitted_models(value: &Value) -> Result<Vec<String>> {
+    let len = value.as_array().map(Vec::len);
+    if len.is_some_and(|n| n > 1000) {
+        return Err(Error::bad("每次最多选择 1000 个模型"));
+    }
+    let entries = crate::keys::list_entries(value)?;
+    if entries.is_empty() || len.is_some_and(|n| n != entries.len()) {
+        return Err(Error::bad("模型名称不能为空"));
+    }
+    check_public_models(entries.iter().copied())?;
+    Ok(entries.into_iter().map(str::to_owned).collect())
+}
+
+fn mapping(v: &Value, model_ids: bool) -> Result<Value> {
     if v.is_null() {
         return Ok(json!({}));
     }
@@ -29,6 +63,7 @@ fn mapping(v: &Value) -> Result<Value> {
         return Err(Error::bad("映射值必须为字符串"));
     }
     let mut map = json!({});
+    let mut seen = HashSet::new();
     for line in v
         .as_str()
         .ok_or_else(|| Error::bad("无效的映射"))?
@@ -40,12 +75,20 @@ fn mapping(v: &Value) -> Result<Value> {
             .split_once('=')
             .or_else(|| line.split_once(':'))
             .ok_or_else(|| Error::bad("每行应为 名称=值"))?;
-        map[k.trim()] = json!(v.trim());
+        let (key, value) = (k.trim(), v.trim());
+        // A later line must not hide a bad or repeated mapping. Header
+        // overrides keep their existing last-value semantics.
+        if model_ids
+            && (!valid_model(key) || !valid_model(value) || !seen.insert(key.to_lowercase()))
+        {
+            return Err(Error::bad("请检查模型映射，名称不可重复且上游 ID 必须有效"));
+        }
+        map[key] = json!(value);
     }
     Ok(map)
 }
 pub(crate) fn headers(v: &Value) -> Result<Value> {
-    let out = mapping(v)?;
+    let out = mapping(v, false)?;
     for (k, v) in out.as_object().unwrap() {
         if matches!(
             k.to_lowercase().as_str(),
@@ -422,11 +465,13 @@ pub(crate) async fn discover(app: &App, cx: &Call) -> Result<Value> {
             )
         } else {
             app.db.run(move|c|{
-            let v=one(c,"SELECT ch.base_url,ch.headers,json_extract(a.secret,'$.api_key') AS api_key FROM channels ch JOIN accounts a ON a.channel=ch.name
+            let api_key = crate::pool::STATIC_KEY_SQL;
+            let v=one(c,&format!("SELECT ch.base_url,ch.headers,{api_key} AS api_key FROM channels ch JOIN accounts a ON a.channel=ch.name
                 WHERE ch.name=? AND ch.type IN ('openai','image','video','speech') AND ch.shared_key=0 AND a.status='active'
                 AND coalesce(a.proxy_id,0)=0 AND coalesce(json_extract(a.meta,'$.shared_by'),0)=0 AND coalesce(json_extract(a.meta,'$.admin_paused'),0)=0
                 AND a.temp_until<=? AND a.upstream_until<=? AND (a.auto_pause_on_expired=0 OR a.account_expires_at=0 OR a.account_expires_at>?)
-                ORDER BY a.priority,a.last_check,a.id LIMIT 1",params![name,now(),now(),now()])?;
+                AND {api_key} IS NOT NULL
+                ORDER BY a.priority,a.last_check,a.id LIMIT 1"),params![name,now(),now(),now()])?;
             Ok((required(&v,"base_url")?.to_owned(),required(&v,"api_key")?.to_owned(),decode(&v["headers"],json!({}))))
         }).await?
         }
@@ -514,12 +559,38 @@ pub(crate) async fn models(
 }
 
 pub fn policies(c: &Connection) -> Result<Value> {
-    let mut out = json!({});
-    for r in rows(
+    decode_policies(rows(
         c,
         "SELECT id,target,after_json FROM catalog_changes WHERE id IN (SELECT max(id) FROM catalog_changes WHERE kind='model' GROUP BY target)",
         [],
-    )? {
+    )?)
+}
+
+// Probe completion and account edits run in a write transaction. Seek the
+// newest change per requested ID via idx_catalog_target, including tombstones.
+pub(crate) fn policies_for(c: &Connection, models: &[&str]) -> Result<Value> {
+    let rows = match models {
+        [] => return Ok(json!({})),
+        [model] => rows(
+            c,
+            "SELECT id,target,after_json FROM catalog_changes
+            WHERE kind='model' AND target=? ORDER BY id DESC LIMIT 1",
+            [*model],
+        )?,
+        _ => rows(
+            c,
+            "SELECT id,target,after_json FROM catalog_changes WHERE id IN (
+            SELECT (SELECT id FROM catalog_changes WHERE kind='model' AND target=m.value
+                    ORDER BY id DESC LIMIT 1) FROM json_each(?) m)",
+            [json!(models).to_string()],
+        )?,
+    };
+    decode_policies(rows)
+}
+
+fn decode_policies(changes: Vec<Value>) -> Result<Value> {
+    let mut out = json!({});
+    for r in changes {
         // Keep the revision of a deletion. A stale editor or a refreshed
         // provider manifest must not silently recreate the public model.
         let mut data = if r["after_json"].is_null() {
@@ -547,7 +618,14 @@ pub(crate) fn ensure_models(
     c: &Connection,
     names: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<()> {
-    let rules = policies(c)?;
+    let names = names.into_iter().collect::<Vec<_>>();
+    let ids = names.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    ensure_not_deleted(&policies_for(c, &ids)?, ids)
+}
+pub(crate) fn ensure_not_deleted(
+    rules: &Value,
+    names: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<()> {
     if let Some(name) = names
         .into_iter()
         .find(|name| rules[name.as_ref()]["deleted"] == true)
@@ -588,6 +666,21 @@ pub fn chat_model(ch: &Value, model: &str) -> bool {
             .channels
             .is_none_or(|e| e.supports(ch, "chat", model))
 }
+// PostgreSQL stores account metadata as text. Group identical documents
+// before decoding, then project the large selection separately. The small
+// text object keeps the existing numeric/boolean flag conversion in
+// json_extract without reparsing model_routes for every flag.
+pub(crate) fn pg_key_documents(columns: &str, source: &str, groups: &str) -> String {
+    // Keep projection above grouping without spooling every decoded document.
+    format!(
+        "SELECT *,doc->>'model_routes' routes,
+            jsonb_build_object('admin_paused',doc->'admin_paused','shared_by',doc->'shared_by',
+                               'shared_key',doc->'shared_key')::text AS meta
+         FROM (SELECT {columns},CASE WHEN json_valid(meta) THEN meta::jsonb END doc
+               FROM {source} GROUP BY {groups},meta OFFSET 0) documents"
+    )
+}
+
 // Only the absence of a selection means inheritance. A non-null legacy
 // value that cannot be decoded must not grant the entire channel.
 pub(crate) fn key_routes(raw: &Value) -> Value {
@@ -598,6 +691,29 @@ pub(crate) fn key_routes(raw: &Value) -> Value {
         selection
     }
 }
+pub(crate) fn ordinary_channel(ch: &Value) -> bool {
+    !ch.is_null() && ch["type"] != "gpt" && int(&ch["shared_key"]) == 0 && ch["private"] != true
+}
+// Static mounts share the gateway's model checks, but only an ordinary
+// channel lets the operator edit a Key's model selection. Some mounts also
+// accept a Key at sign-in and then route with a renewable session instead.
+pub(crate) fn key_inventory_channel(ch: &Value) -> bool {
+    ordinary_channel(ch)
+        || (ch["private"] == true
+            && ch["stateless_keys"] == true
+            && crate::edition::current()
+                .channels
+                .is_some_and(|ext| ext.needs_key(ch)))
+}
+pub(crate) fn magpie_channel(ch: &Value) -> bool {
+    text(&ch["type"]).starts_with("mp-")
+}
+pub(crate) fn requires_provider(ch: &Value) -> bool {
+    !matches!(
+        text(&ch["type"]),
+        "openai" | "image" | "speech" | "video" | "gpt"
+    )
+}
 // Callers check membership in the channel first. Ordinary keys can only
 // select its mappings. A shared endpoint has per-donor verified targets.
 pub(crate) fn key_target<'a>(ch: &'a Value, routes: &'a Value, model: &'a str) -> Option<&'a str> {
@@ -607,10 +723,133 @@ pub(crate) fn key_target<'a>(ch: &'a Value, routes: &'a Value, model: &'a str) -
             .then_some(target);
     }
     let selected = routes[model].as_str()?;
+    // A native account may retain a legacy membership list. Its current
+    // GPT policy, not the former target, decides the actual upstream ID.
+    if ch["type"] == "gpt" {
+        return Some(model);
+    }
     (int(&ch["shared_key"]) != 0 || selected == target).then_some(selected)
 }
+// Materialize only the mappings currently usable by this account. In
+// particular, an explicit selection with no remaining matches stays empty.
+pub(crate) fn selected_routes(ch: &Value, routes: &Value) -> Value {
+    Value::Object(
+        ch["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|id| {
+                key_target(ch, routes, id).map(|target| (id.to_owned(), json!(target)))
+            })
+            .collect(),
+    )
+}
+pub(crate) fn filter_deleted(item: &mut Value, rules: &Value) {
+    for key in ["models", "default_models"] {
+        if let Some(list) = item.get_mut(key).and_then(Value::as_array_mut) {
+            list.retain(|v| rules[text(v)]["deleted"] != true);
+        }
+    }
+    if let Some(map) = item["model_map"].as_object_mut() {
+        map.retain(|id, _| rules[id]["deleted"] != true);
+    }
+}
+pub(crate) fn model_paused(rule: &Value, name: &str) -> bool {
+    rule["published"] == false || has(&rule["disabled_channels"], name)
+}
+
+pub(crate) fn paused_models(item: &Value, rules: &Value, name: &str) -> Value {
+    Value::Array(
+        item["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| model_paused(&rules[text(m)], name))
+            .cloned()
+            .collect(),
+    )
+}
+
+fn mount_channels(c: &Connection, list: &mut Vec<Value>) -> Result<()> {
+    if let Some(ext) = crate::edition::current().channels {
+        ext.mount(c, list)?;
+        let states = market::lifecycle::states(c)?;
+        list.retain(|ch| {
+            (ch["private"] != true && ch["type"] != "gpt")
+                || states[format!("channel.{}", text(&ch["name"]))] != "deleted"
+        });
+    }
+    Ok(())
+}
+
+// Called only after the account lookup found no stored channel. Reapply the
+// same lifecycle rules at selection and commit, including a removed mount.
+pub(crate) fn mounted_definition(c: &Connection, name: &str) -> Result<Value> {
+    let mut list = Vec::new();
+    mount_channels(c, &mut list)?;
+    list.into_iter()
+        .find(|ch| ch["name"] == name && ch["private"] == true)
+        .ok_or_else(|| Error::conflict("挂载渠道已变化，请重新读取"))
+}
+
+// The private edition can mount GPT without inserting a channels row.
+// Resolve the same source as load(), without scanning unrelated catalog history.
+pub(crate) fn gpt_definition(c: &Connection) -> Result<Value> {
+    let mut list = rows(
+        c,
+        "SELECT name,type,base_url,timeout,models,param_override,headers FROM channels WHERE name='gpt'",
+        [],
+    )?;
+    mount_channels(c, &mut list)?;
+    list.into_iter()
+        .find(|ch| {
+            ch["name"] == "gpt"
+                && ch["type"] == "gpt"
+                && (ch["private"] != true || crate::edition::current().legacy_accounts)
+        })
+        .ok_or_else(|| Error::conflict("GPT 渠道已变化，请重新读取"))
+}
+
+// The usage filters and routing editor need the same channel membership
+// and routing defaults as the full list, without inspecting account stock.
+fn configured(c: &Connection, routing_only: bool) -> Result<Vec<Value>> {
+    let mut list = rows(
+        c,
+        if routing_only {
+            "SELECT name,type FROM channels ORDER BY name"
+        } else {
+            "SELECT * FROM channels ORDER BY name"
+        },
+        [],
+    )?;
+    mount_channels(c, &mut list)?;
+    let routing = setting(c, "channel_routing", json!({}))?;
+    for item in &mut list {
+        let route = &routing[text(&item["name"])];
+        let priority = int(&route["priority"]);
+        let weight = route["weight"].as_i64().unwrap_or(1);
+        if routing_only {
+            *item = json!({"name":item["name"],"priority":priority,"weight":weight});
+        } else {
+            item["priority"] = json!(priority);
+            item["weight"] = json!(weight);
+        }
+    }
+    Ok(list)
+}
+
+fn decode_config(item: &mut Value) {
+    for key in ["models", "video_specs"] {
+        item[key] = decode(&item[key], json!([]));
+    }
+    for key in ["model_map", "headers", "param_override"] {
+        item[key] = decode(&item[key], json!({}));
+    }
+}
+
 pub fn load(c: &Connection) -> Result<Vec<Value>> {
-    let mut list = rows(c, "SELECT * FROM channels ORDER BY name", [])?;
+    let mut list = configured(c, false)?;
     // Only dedicated shared endpoints build their inventory from donations.
     let mut extra = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
     for row in rows(
@@ -627,27 +866,12 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
                 .extend(routes.keys().cloned());
         }
     }
-    if let Some(ext) = crate::edition::current().channels {
-        ext.mount(c, &mut list)?;
-        let states = market::lifecycle::states(c)?;
-        list.retain(|ch| {
-            (ch["private"] != true && ch["type"] != "gpt")
-                || states[format!("channel.{}", text(&ch["name"]))] != "deleted"
-        });
-    }
     let disabled = setting(c, "disabled_channels", json!([]))?;
-    let routing = setting(c, "channel_routing", json!({}))?;
     let rules = policies(c)?;
     let plugins = market::providers(c)?;
     for item in &mut list {
         let name = text(&item["name"]).to_string();
-        let route = &routing[&name];
-        for key in ["models", "video_specs"] {
-            item[key] = decode(&item[key], json!([]));
-        }
-        for key in ["model_map", "headers", "param_override"] {
-            item[key] = decode(&item[key], json!({}));
-        }
+        decode_config(item);
         if let Some(mut aliases) = extra.remove(&name) {
             item["default_models"] = item["models"].clone();
             let models = item["models"].as_array_mut().ok_or_else(Error::internal)?;
@@ -656,14 +880,7 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
             }
             models.extend(aliases.into_iter().map(Value::String));
         }
-        for key in ["models", "default_models"] {
-            if let Some(list) = item.get_mut(key).and_then(Value::as_array_mut) {
-                list.retain(|v| rules[text(v)]["deleted"] != true);
-            }
-        }
-        if let Some(map) = item["model_map"].as_object_mut() {
-            map.retain(|id, _| rules[id]["deleted"] != true);
-        }
+        filter_deleted(item, &rules);
         let mut exceptions = json!({});
         for model in item["models"].as_array().into_iter().flatten().map(text) {
             if let Some(ids) = rules[model]["excluded_groups"]
@@ -674,13 +891,8 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
             }
         }
         item["model_exclusions"] = exceptions;
-        item["priority"] = json!(int(&route["priority"]));
-        item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
         let plugin = plugins.iter().find(|p| p["id"] == item["type"]);
-        let blocked = !matches!(
-            text(&item["type"]),
-            "openai" | "image" | "speech" | "video" | "gpt"
-        ) && plugin.is_none_or(|p| p["enabled"] != true);
+        let blocked = requires_provider(item) && plugin.is_none_or(|p| p["enabled"] != true);
         item["plugin_blocked"] = json!(blocked);
         item["disabled"] = json!(has(&disabled, &name) || blocked);
         item["kind"] = if matches!(text(&item["type"]), "openai" | "gpt") || plugin.is_some() {
@@ -702,17 +914,7 @@ pub fn load(c: &Connection) -> Result<Vec<Value>> {
                 item["capabilities"] = json!(kinds);
             }
         }
-        let paused: Vec<_> = item["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                let rule = &rules[text(m)];
-                rule["published"] == false || has(&rule["disabled_channels"], &name)
-            })
-            .cloned()
-            .collect();
-        item["paused_models"] = json!(paused);
+        item["paused_models"] = paused_models(item, &rules, &name);
     }
     Ok(list)
 }
@@ -724,19 +926,39 @@ pub(crate) fn key_groups(c: &Connection) -> Result<Value> {
     setting(c, KEY_GROUPS, json!({}))
 }
 
-pub(crate) fn check_groups(c: &Connection, ids: &Value) -> Result<()> {
+// The portal sends large group IDs as exact decimal strings. Compare and
+// persist integer arrays, preserving both their order and the legacy null.
+pub(crate) fn group_ids(ids: &Value) -> Result<Value> {
+    if ids.is_null() {
+        return Ok(Value::Null);
+    }
     let values = ids.as_array().ok_or_else(|| Error::bad("分组格式无效"))?;
-    if values.len() > 200
-        || values.iter().any(|id| !id.is_i64())
-        || scalar(
-            c,
-            "SELECT count(*) FROM groups WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
-            [ids.to_string()],
-        )? != values.len() as i64
+    let ids = values
+        .iter()
+        .map(|v| {
+            crate::portal::record_id(v)
+                .map(Value::from)
+                .ok_or_else(|| Error::bad("分组编号无效"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Value::Array(ids))
+}
+
+pub(crate) fn checked_groups(c: &Connection, input: &Value) -> Result<Value> {
+    let values = input.as_array().ok_or_else(|| Error::bad("分组格式无效"))?;
+    if values.len() > 200 {
+        return Err(Error::bad("用户分组超过 200 个"));
+    }
+    let ids = group_ids(input)?;
+    if scalar(
+        c,
+        "SELECT count(*) FROM groups WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
+        [ids.to_string()],
+    )? != values.len() as i64
     {
         return Err(Error::bad("用户分组不存在、重复或超过 200 个"));
     }
-    Ok(())
+    Ok(ids)
 }
 
 pub(crate) fn check_key_groups(allowed: &Value, ids: &[Value]) -> Result<()> {
@@ -748,13 +970,108 @@ pub(crate) fn check_key_groups(allowed: &Value, ids: &[Value]) -> Result<()> {
     Ok(())
 }
 
-pub fn list(c: &Connection) -> Result<Value> {
-    let mut channels = load(c)?;
-    let limits = key_groups(c)?;
-    for ch in &mut channels {
-        ch["group_ids"] = limits[text(&ch["name"])].clone();
+// Only the destination and inherited settings affect a new Key. Another
+// administrator can add an account without invalidating a pending import.
+pub(crate) fn import_version(ch: &Value, groups: &Value) -> String {
+    let config = [
+        "id",
+        "name",
+        "type",
+        "private",
+        "base_url",
+        "chat_path",
+        "headers",
+        "param_override",
+        "models",
+        "model_map",
+        "video_specs",
+        "timeout",
+        "key_concurrency",
+        "shared_key",
+        "stateless_keys",
+    ]
+    .map(|k| &ch[k]);
+    let mut hash = sha2::Sha256::new();
+    serde_json::to_writer(&mut hash, &(config, groups)).expect("serializing channel settings");
+    hex::encode(hash.finalize())
+}
+
+// Channel edits replace the form's full configuration and reset ordinary key
+// overrides. Inheriting keys (or an empty channel) have no selection to hash,
+// so include the source configuration as well. Ignore runtime counters.
+fn key_versions(
+    c: &Connection,
+    names: &[&str],
+    limits: &Value,
+) -> Result<BTreeMap<String, String>> {
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    let circuit_states = circuits(c)?;
+    let mut versions = BTreeMap::<String, sha2::Sha256>::new();
+    let (scope, selected) = match names {
+        [name] => ("=?1", (*name).to_owned()),
+        _ => (
+            " IN (SELECT value FROM json_each(?1))",
+            json!(names).to_string(),
+        ),
+    };
+    let configs = rows(
+        c,
+        &format!(
+            "SELECT id,name,type,base_url,chat_path,models,model_map,headers,param_override,
+        timeout,key_concurrency,notes,video_specs FROM channels WHERE name{scope}"
+        ),
+        [&selected],
+    )?;
+    for config in configs {
+        let name = text(&config["name"]);
+        let hash = versions.entry(name.to_owned()).or_default();
+        serde_json::to_writer(hash, &(&config, &limits[name])).map_err(|_| Error::internal())?;
+    }
+    let mut members = BTreeMap::<String, versions::Members>::new();
+    versions::visit(c, versions::Scope::ChannelEdit(names), |keys, selection| {
+        members
+            .entry(keys.channel.clone())
+            .or_default()
+            .add(keys, selection.version())
+    })?;
+    for (name, keys) in members {
+        keys.write(versions.entry(name).or_default());
+    }
+    Ok(versions
+        .into_iter()
+        .map(|(name, hash)| (name, hex::encode(hash.finalize())))
+        .collect())
+}
+
+pub fn list(c: &Connection) -> Result<Value> {
+    list_view(c, false)
+}
+
+fn list_view(c: &Connection, stock_only: bool) -> Result<Value> {
+    read_snapshot(c, |tx| {
+        let channels = load(tx)?;
+        let stock = crate::pool::key_stock(tx, &channels, !stock_only)?;
+        if !stock_only {
+            return list_in(tx, channels, stock);
+        }
+        // The overview shows counts. Avoid scanning every Key again for
+        // editor versions or returning complete configuration and model IDs.
+        let pools = pool_counts(tx, &stock)?;
+        let overview = channels
+            .iter()
+            .map(|ch| {
+                let name = text(&ch["name"]);
+                json!({"name":name,"disabled":ch["disabled"],
+                "model_count":ch["models"].as_array().map_or(0,Vec::len),
+                "pool":pools.get(name).cloned().unwrap_or_else(|| json!({"total":0}))})
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"channels":overview}))
+    })
+}
+
+fn pool_counts(c: &Connection, stock: &crate::pool::KeyInventory) -> Result<Value> {
     let mut pools = json!({});
     for row in rows(
         c,
@@ -765,6 +1082,34 @@ pub fn list(c: &Connection) -> Result<Value> {
         p["total"] = json!(int(&p["total"]) + int(&row["n"]));
         p[text(&row["status"])] = row["n"].clone();
     }
+    for (name, keys) in stock {
+        let p = &mut pools[name];
+        if p.is_null() {
+            *p = json!({"total":0});
+        }
+        p["available"] = json!(keys.count);
+    }
+    Ok(pools)
+}
+
+pub(crate) fn list_in(
+    c: &Connection,
+    mut channels: Vec<Value>,
+    stock: crate::pool::KeyInventory,
+) -> Result<Value> {
+    let limits = key_groups(c)?;
+    let editable = channels
+        .iter()
+        .filter(|ch| ordinary_channel(ch))
+        .map(|ch| text(&ch["name"]))
+        .collect::<Vec<_>>();
+    let versions = key_versions(c, &editable, &limits)?;
+    for ch in &mut channels {
+        ch["group_ids"] = limits[text(&ch["name"])].clone();
+        crate::portal::preserve_large_ids(ch, &["group_ids"]);
+    }
+    let circuit_states = circuits(c)?;
+    let pools = pool_counts(c, &stock)?;
     let mut counts = BTreeMap::new();
     for ch in &channels {
         for m in ch["models"].as_array().into_iter().flatten() {
@@ -789,10 +1134,24 @@ pub fn list(c: &Connection) -> Result<Value> {
             })
             .collect();
         let test_models: Vec<_> = models.iter().filter(|m| chat_model(ch, text(m))).collect();
-        let pool = pools.get(name).cloned().unwrap_or(json!({"total":0}));
-        out.push(json!({"name":name,"type":ch["type"],"group_ids":ch["group_ids"],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
+        let pool = pools
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| json!({"total":0}));
+        let available = stock.get(name).map(|keys| {
+            models
+                .iter()
+                .filter(|m| keys.models.contains(text(m)))
+                .collect::<Vec<_>>()
+        });
+        let mut item = json!({"name":name,"type":ch["type"],"group_ids":ch["group_ids"],"models":models,"test_models":test_models,"plugin_blocked":ch["plugin_blocked"],"kind":ch["kind"],"config":ch,"priority":ch["priority"],"weight":ch["weight"],
+            "available_models":available,
+            "key_version":versions.get(name).map_or("empty", String::as_str),
+            "import_version":import_version(ch,&limits[name]),
             "shared_models":shared,"last_route":last,"paused_models":ch["paused_models"],"shared_key":int(&ch["shared_key"])!=0,
-            "circuit":circuit_view(&circuit_states[name],now()),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]}));
+            "circuit":circuit_view(&circuit_states[name],now()),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]});
+        crate::portal::preserve_large_ids(&mut item, &["group_ids"]);
+        out.push(item);
     }
     let mut providers = market::providers(c)?;
     for p in &mut providers {
@@ -805,7 +1164,7 @@ fn import(c: &Connection, name: &str, key: &str, groups: &str) -> Result<Option<
         return Err(Error::bad("请填写单个有效的上游 API Key"));
     }
     let id = import_identity(c, name, key, false)?;
-    let count = c.execute("INSERT INTO accounts(channel,identity,secret,status,meta,group_ids,created_at,updated_at) VALUES(?,?,?,'active','{}',?,?,?) ON CONFLICT(channel,identity) DO NOTHING",
+    let count = c.execute("INSERT INTO accounts(channel,identity,secret,account_type,status,meta,group_ids,created_at,updated_at) VALUES(?,?,?,'apikey','active','{}',?,?,?) ON CONFLICT(channel,identity) DO NOTHING",
         params![name,id,json!({"api_key":key}).to_string(),groups,now(),now()])?;
     Ok((count != 0).then(|| c.last_insert_rowid()))
 }
@@ -816,7 +1175,10 @@ fn first_account(
     groups: &Value,
     settings: &Value,
 ) -> Result<()> {
-    if groups.is_array() && settings.get("group_ids").is_some_and(|ids| ids != groups) {
+    if groups.is_array()
+        && let Some(ids) = settings.get("group_ids")
+        && group_ids(ids)? != *groups
+    {
         return Err(Error::bad("首把 Key 自动继承渠道分组，请在导入后单独修改"));
     }
     let aid = import(c, name, key, &group_defaults(groups))?
@@ -953,19 +1315,19 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         }
     };
     let path = format!("/{}", path.trim_start_matches('/'));
-    let models = crate::keys::list_values(&b["models"])?;
-    if models.is_empty() || models.iter().any(|s| !valid_model(s) || *s == name) {
+    let models = submitted_models(&b["models"])?;
+    if models.contains(&name) {
         return Err(Error::bad("请检查模型名称"));
     }
     ensure_models(c, &models)?;
-    let mapping = mapping(&b["model_map"])?;
-    if mapping
-        .as_object()
-        .unwrap()
-        .keys()
-        .any(|k| !models.contains(k))
-    {
+    let mapping = mapping(&b["model_map"], true)?;
+    let pairs = mapping.as_object().ok_or_else(Error::internal)?;
+    let ids: HashSet<_> = models.iter().collect();
+    if pairs.keys().any(|k| !ids.contains(k)) {
         return Err(Error::bad("映射名称不在模型清单"));
+    }
+    if pairs.values().any(|v| !valid_model(text(v))) {
+        return Err(Error::bad("请检查映射的上游模型 ID"));
     }
     let extra = headers(&b["headers"])?;
     let over = match b.get("param_override") {
@@ -993,14 +1355,24 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         }
     }
     let mut limits = key_groups(c)?;
+    if editing.is_some()
+        && let Some(expected) = b.get("expected_key_version")
+        && expected
+            != key_versions(c, &[&name], &limits)?
+                .get(&name)
+                .map_or("empty", String::as_str)
+    {
+        return Err(Error::conflict(
+            "渠道配置、Key 或独立设置已变化，请重新读取后再保存",
+        ));
+    }
     if let Some(expected) = b.get("expected_group_ids")
-        && expected != &limits[&name]
+        && group_ids(expected)? != limits[&name]
     {
         return Err(Error::conflict("渠道分组已变化，请重新打开渠道"));
     }
     if let Some(ids) = b.get("group_ids") {
-        check_groups(c, ids)?;
-        limits[&name] = ids.clone();
+        limits[&name] = checked_groups(c, ids)?;
         put_setting(c, KEY_GROUPS, &limits)?;
     }
     let specs = b.get("video_specs").cloned().unwrap_or(json!([]));
@@ -1028,6 +1400,8 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         .find(|v| v["name"] == name)
         .ok_or_else(Error::missing)?;
     row["group_ids"] = limits[&name].clone();
+    row["import_version"] = json!(import_version(&row, &limits[&name]));
+    crate::portal::preserve_large_ids(&mut row, &["group_ids"]);
     Ok(json!({"ok":true,"name":name,"channel":row}))
 }
 pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<String>> {
@@ -1051,6 +1425,12 @@ pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<
 pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Result<Value> {
     let b = &cx.body;
     if path.is_empty() && cx.method == "GET" {
+        if cx.query("view") == "routing" {
+            return read_snapshot(c, |tx| Ok(json!({"channels": configured(tx,true)?})));
+        }
+        if cx.query("view") == "stock" {
+            return list_view(c, true);
+        }
         return list(c);
     }
     // Global circuit-breaker switch: PATCH /api/admin/channels/circuit
@@ -1064,7 +1444,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
         });
     }
     write(c, |tx| {
-        let mut virtual_channel = false;
+        let mut virtual_channel = None;
         if let Some(name) = path.first()
             && scalar(tx, "SELECT count(*) FROM channels WHERE name=?", [*name])? != 1
         {
@@ -1072,7 +1452,6 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 .into_iter()
                 .find(|v| v["name"] == *name && v["private"] == true)
                 .ok_or_else(Error::missing)?;
-            virtual_channel = true;
             if !matches!(
                 path,
                 [_, "switch"] | [_, "routing"] | [_, "circuit", "reset"]
@@ -1080,6 +1459,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
             {
                 return Err(Error::bad("内置渠道请通过插件或号池管理"));
             }
+            virtual_channel = Some(plugin);
         }
         if path.first() == Some(&"gpt")
             && matches!(path, [_] | [_, "keys"])
@@ -1113,11 +1493,6 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 Ok(json!({"ok":true,"accounts_deleted":n}))
             }
             ("POST", [name, "keys"]) => {
-                if !virtual_channel
-                    && scalar(tx, "SELECT shared_key FROM channels WHERE name=?", [*name])? != 0
-                {
-                    return Err(Error::bad("共享渠道请从共享 Key 页面提交"));
-                }
                 if b.as_object().is_some_and(|fields| {
                     fields.keys().any(|k| !matches!(k.as_str(), "key" | "keys"))
                 }) {
@@ -1127,7 +1502,38 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 if keys.is_empty() {
                     return Err(Error::bad("请填写 API Key"));
                 }
-                let groups = group_defaults(&key_groups(tx)?[*name]);
+                let limits = key_groups(tx)?;
+                let expected = cx.query("expected_import_version");
+                let channel = if let Some(mounted) = virtual_channel {
+                    mounted
+                } else {
+                    let mut config = one(tx, "SELECT * FROM channels WHERE name=?", [*name])?;
+                    if int(&config["shared_key"]) != 0 {
+                        return Err(Error::bad("共享渠道请从共享 Key 页面提交"));
+                    }
+                    if !expected.is_empty() {
+                        decode_config(&mut config);
+                        let ids = config["models"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(text)
+                            .chain(
+                                config["model_map"]
+                                    .as_object()
+                                    .into_iter()
+                                    .flat_map(|map| map.keys().map(String::as_str)),
+                            )
+                            .collect::<Vec<_>>();
+                        let rules = policies_for(tx, &ids)?;
+                        filter_deleted(&mut config, &rules);
+                    }
+                    config
+                };
+                if !expected.is_empty() && expected != import_version(&channel, &limits[*name]) {
+                    return Err(Error::conflict("渠道配置已变化，请刷新后重新确认导入"));
+                }
+                let groups = group_defaults(&limits[*name]);
                 let mut ids = Vec::new();
                 for k in &keys {
                     if let Some(id) = import(tx, name, k, &groups)? {
@@ -1140,9 +1546,9 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                     "SELECT COUNT(*) total,SUM(status='active') active FROM accounts WHERE channel=?",
                     [*name],
                 )?;
-                Ok(
-                    json!({"ok":true,"channel":name,"imported":n,"account_ids":ids,"skipped":keys.len()-n,"total":keys.len(),"pool":pool}),
-                )
+                let mut result = json!({"ok":true,"channel":name,"imported":n,"account_ids":ids,"skipped":keys.len()-n,"total":keys.len(),"pool":pool});
+                crate::portal::preserve_large_ids(&mut result, &["account_ids"]);
+                Ok(result)
             }
             ("POST", [name, "circuit", "reset"]) => {
                 reset_circuit(tx, name)?;

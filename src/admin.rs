@@ -183,6 +183,7 @@ pub(crate) fn groups(
                 FROM accounts GROUP BY channel ORDER BY channel", [])?;
             for row in &mut options {
                 row["group_ids"] = limits[text(&row["channel"])].clone();
+                portal::preserve_large_ids(row, &["group_ids"]);
             }
             return Ok(json!({"channels":options}));
         }

@@ -70,6 +70,7 @@ fn import_one(
     input: &Value,
     mut v: Value,
     proxies: &BTreeMap<String, Value>,
+    catalog: &mut KeyCatalog,
 ) -> Result<(&'static str, Option<i64>)> {
     if v.is_string() {
         v = json!({"api_key":v})
@@ -129,6 +130,11 @@ fn import_one(
     v["channel"] = json!(ch);
     v["identity"] = json!(identity);
     v["credentials"] = json!({"api_key":key});
+    // Older exports of channel-imported keys carried the empty storage
+    // default instead of the API-key type inferred by the account list.
+    if v["account_type"] == "" {
+        v["account_type"] = json!("apikey");
+    }
     if v["note"].is_null() {
         v["note"] = v["notes"].clone();
     }
@@ -143,7 +149,7 @@ fn import_one(
     if id.is_none() && input["setup_models"] == true {
         v["status"] = json!("unchecked");
     }
-    let aid = save(c, &v, id)?;
+    let aid = save_account(c, &v, id, true, catalog)?;
     Ok((if id.is_some() { "updated" } else { "imported" }, Some(aid)))
 }
 pub(super) fn import(c: &Connection, input: &Value, preview: bool) -> Result<Value> {
@@ -182,9 +188,10 @@ pub(super) fn import(c: &Connection, input: &Value, preview: bool) -> Result<Val
     let mut items = Vec::with_capacity(entries.len());
     let mut account_ids = Vec::new();
     let tx = c.write_transaction()?;
+    let mut catalog = KeyCatalog::default();
     for (i, item) in entries.into_iter().enumerate() {
         tx.execute_batch("SAVEPOINT transfer_item")?;
-        let (action, aid, message) = match import_one(&tx, input, item, &proxies) {
+        let (action, aid, message) = match import_one(&tx, input, item, &proxies, &mut catalog) {
             Ok((k, id)) => (k, id, String::new()),
             Err(e) if e.0.is_client_error() => {
                 tx.execute_batch("ROLLBACK TO transfer_item")?;
@@ -204,6 +211,7 @@ pub(super) fn import(c: &Connection, input: &Value, preview: bool) -> Result<Val
     } else {
         tx.commit()?;
         result["account_ids"] = json!(account_ids);
+        portal::preserve_large_ids(&mut result, &["account_ids"]);
     }
     result["items"] = json!(items);
     Ok(result)
@@ -217,32 +225,73 @@ fn unescape(s: &str) -> String {
     .1
     .into_owned()
 }
+// An explicit selection already identifies the channel names. Ordinary
+// keys only need their mappings. Mounted and shared channels still require
+// the full resolver, which also distinguishes a mount from a missing row.
+fn selected_channels(c: &Connection, members: &[Value]) -> Result<Vec<Value>> {
+    let mut catalog = KeyCatalog::default();
+    catalog.preload(c, members)?;
+    if catalog.channels.values().any(Option::is_none) {
+        return channels::load(c);
+    }
+    Ok(catalog.channels.into_values().flatten().collect())
+}
+
 pub(super) fn export(c: &Connection, cx: &Call) -> Result<Value> {
     let tx = c.unchecked_transaction()?;
-    let (_, _, members) = batch::targets(&tx, cx, false)?;
+    let explicit = !cx.body["ids"].is_null();
+    let mut channels = if explicit {
+        Vec::new()
+    } else {
+        channels::load(&tx)?
+    };
+    let (_, _, members) = batch::targets(&tx, cx, batch::Selection::Export(&channels))?;
+    if explicit {
+        channels = selected_channels(&tx, &members)?;
+    }
+    let by_name: BTreeMap<_, _> = channels.iter().map(|ch| (text(&ch["name"]), ch)).collect();
+    let mut models = HashMap::new();
     let mut accounts = Vec::with_capacity(members.len());
     let mut proxies = BTreeMap::new();
     for member in members {
-        let meta = decode(&member["meta"], json!({}));
+        let meta = account_meta(&member["meta"]);
         let sec = decode(&member["secret"], json!({}));
-        if !sec["api_key"].is_string()
-            || !meta["shared_by"].is_null()
-            || !sec["magpie"].is_null()
-            || member["kind"] != "apikey"
-        {
+        if !static_key(&member, &meta, &sec) {
             return Err(Error::conflict("请仅选择普通 API Key 账号导出"));
         }
-        let mut entry = json!({"identity":member["identity"],"channel":member["channel"],"platform":member["channel"],"type":"apikey","credentials":{"api_key":sec["api_key"]},"notes":meta["note"].as_str().unwrap_or(""),"paused":meta["admin_paused"]==true});
+        let mut entry = json!({"identity":member["identity"],"channel":member["channel"],"platform":member["channel"],"type":"apikey","credentials":{"api_key":sec["api_key"]},"notes":meta["note"].as_str().unwrap_or(""),"paused":admin_paused(&meta)});
         for k in FIELDS {
-            if k != "proxy_id" && !member[k].is_null() {
+            if k == "account_type" {
+                entry[k] = member["kind"].clone();
+            } else if k != "proxy_id" && !member[k].is_null() {
                 entry[k] = member[k].clone()
             }
         }
         entry["group_ids"] = decode(&member["group_ids"], json!([]));
-        if meta["model_routes"].is_object() {
-            entry["model_routes"] = meta["model_routes"].clone();
+        portal::preserve_large_ids(&mut entry, &["group_ids"]);
+        let channel = by_name.get_key_value(text(&member["channel"]));
+        if let Some(selection) = meta["model_routes"].as_object() {
+            // Historical accounts can outlive their channel. No explicit
+            // target can be verified then, and an empty selection stays empty.
+            entry["model_routes"] = if let Some((&name, ch)) = channel {
+                let ids = models.entry(name).or_insert_with(|| model_ids(ch));
+                Value::Object(
+                    matching_models(ch, &meta["model_routes"], ids)
+                        .map(|id| (id.clone(), selection[id].clone()))
+                        .collect(),
+                )
+            } else {
+                json!({})
+            };
+        } else if channel.is_none_or(|(_, ch)| channels::ordinary_channel(ch)) {
+            // Re-importing over an existing subset must restore inheritance.
+            entry["model_routes"] = Value::Null;
         }
-        if let Some(pid) = member["proxy_id"].as_i64() {
+        // Match direct duplication. An obsolete proxy on a direct-only
+        // provider cannot be attached to a new account during re-import.
+        if let Some(pid) = member["proxy_id"].as_i64()
+            && !channel.is_some_and(|(_, ch)| channels::magpie_channel(ch))
+        {
             let key = format!("pool:{pid}");
             entry["proxy_key"] = json!(key);
             if let std::collections::btree_map::Entry::Vacant(e) = proxies.entry(pid) {

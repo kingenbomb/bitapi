@@ -48,6 +48,7 @@ fn import(c: &Connection, b: &Value) -> Result<Value> {
         return Err(Error::bad("请提供 API Key"));
     }
     let mut n = 0;
+    let mut catalog = KeyCatalog::default();
     for key in &keys {
         let id = channels::import_identity(c, name, key, false)?;
         if scalar(
@@ -56,36 +57,79 @@ fn import(c: &Connection, b: &Value) -> Result<Value> {
             params![name, id],
         )? == 0
         {
-            save(
+            save_account(
                 c,
                 &json!({"identity":id,"channel":name,"credentials":{"api_key":key},"status":"active"}),
                 None,
+                false,
+                &mut catalog,
             )?;
             n += 1;
         }
     }
     Ok(json!({"ok":true,"channel":name,"total":keys.len(),"imported":n,"skipped":keys.len()-n}))
 }
+// Legacy scripts send JSON Merge Patch, unlike the full replacement in the
+// pool editor. Resolve the flat model -> upstream map before validating it.
+fn report_routes(current: &Value, patch: &Value) -> Result<Value> {
+    if let Some(entries) = patch.as_object() {
+        let mut routes = current.as_object().cloned().unwrap_or_default();
+        for (model, target) in entries {
+            if target.is_null() {
+                routes.remove(model);
+            } else {
+                routes.insert(model.clone(), target.clone());
+            }
+        }
+        return Ok(Value::Object(routes));
+    }
+    // A serialized object replaces the previous value. Only a JSON null
+    // clears the whole selection and resumes channel inheritance.
+    let routes = decode(patch, Value::Null);
+    if patch.is_null() || routes.is_object() {
+        Ok(routes)
+    } else {
+        Err(Error::bad("请检查模型映射"))
+    }
+}
+
 fn report(c: &Connection, b: &Value) -> Result<Value> {
     let name = required(b, "channel")?;
     channel(c, name)?;
     let id = required(b, "identity")?;
     let old = one(
         c,
-        "SELECT id,meta FROM accounts WHERE channel=? AND identity=?",
+        "SELECT id,meta,status FROM accounts WHERE channel=? AND identity=?",
         params![name, id],
     )?;
     let secret = b["secret"]
         .get("api_key")
         .or_else(|| b.get("token"))
         .ok_or_else(|| Error::bad("缺少 API Key"))?;
-    let aid = save(
-        c,
-        &json!({"identity":id,"channel":name,"credentials":{"api_key":secret},"status":"active"}),
-        old["id"].as_i64(),
-    )?;
+    let mut account =
+        json!({"identity":id,"channel":name,"credentials":{"api_key":secret},"status":"active"});
+    let meta = account_meta(&old["meta"]);
+    let can_update_meta = meta["usage"].is_null();
+    let mut catalog = KeyCatalog::default();
+    if let Some(patch) = b["meta"].get("model_routes") {
+        // An existing usage record protects the entire metadata snapshot.
+        // Still reject invalid input before accepting a credential change.
+        if can_update_meta {
+            account["model_routes"] = report_routes(&meta["model_routes"], patch)?;
+        } else {
+            let routes = report_routes(&Value::Null, patch)?;
+            catalog.check_selection(c, name, &json!({"model_routes":routes}), true)?;
+        }
+    }
+    // Reporting credentials is allowed even if the current selection no
+    // longer matches. An explicit activation in the pool still rejects it.
+    let selected = account.get("model_routes").unwrap_or(&meta["model_routes"]);
+    if old["status"] == "unchecked" && !catalog.can_activate(c, name, selected)? {
+        account["status"] = json!("unchecked");
+    }
+    let aid = save_account(c, &account, old["id"].as_i64(), true, &mut catalog)?;
     if let Some(m) = b["meta"].as_object()
-        && decode(&old["meta"], json!({}))["usage"].is_null()
+        && can_update_meta
     {
         let mut safe = m.clone();
         for k in [
@@ -116,28 +160,46 @@ fn remove(c: &Connection, cx: &Call) -> Result<Value> {
     if single && identity.is_empty() {
         return Err(Error::bad("请选择一个账号"));
     }
-    let ids = rows(
+    let targets = rows(
         c,
-        "SELECT id FROM accounts WHERE (?1='' OR channel=?1) AND (NOT ?2 OR identity=?3)
-        AND (NOT ?4 OR status='dead' OR (?1!='' AND status='exhausted'))",
+        &format!(
+            "SELECT id,channel,{TYPE} kind,{} FROM accounts
+            WHERE (?1='' OR channel=?1) AND (NOT ?2 OR identity=?3)
+            AND (NOT ?4 OR status='dead' OR (?1!='' AND status='exhausted'))",
+            batch::NATIVE_DELETE
+        ),
         params![name, single, identity, purge],
     )?;
-    for row in &ids {
-        batch::change(c, int(&row["id"]), "delete", &Value::Null)?;
+    let mut deletions = batch::Deletions::prepare(c, targets.iter())?;
+    for chunk in targets.chunks(32) {
+        let ids = chunk.iter().map(|r| int(&r["id"])).collect::<Vec<_>>();
+        let accounts = batch::accounts_by_id(c, &ids, true)?;
+        for id in ids {
+            let account = accounts.get(&id).ok_or_else(Error::missing)?;
+            deletions.remove(c, account, &Value::Null)?;
+        }
     }
+    deletions.finish(c)?;
     Ok(
-        json!({"ok":true,"channel":if name.is_empty(){"all"}else{name},"identity":identity,"deleted":ids.len()}),
+        json!({"ok":true,"channel":if name.is_empty(){"all"}else{name},"identity":identity,"deleted":targets.len()}),
     )
 }
 pub(crate) fn handle(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     match (cx.method.as_str(), cx.path.as_str()) {
         ("GET", "/admin/stats") => stats(app, c),
-        ("GET", "/admin/accounts") => {
+        ("GET", "/admin/accounts") => read_snapshot(c, |c| {
             let mut data = list(app, c, cx, None)?;
             data["count"] = json!(data["accounts"].as_array().map_or(0, Vec::len));
             let mut filter = cx.clone();
             filter.q.remove("status");
-            let (sql, args) = query(c, &filter, None)?;
+            let (sql, args) = query(
+                c,
+                &filter,
+                &channels::load(c)?,
+                None,
+                false,
+                &Readiness::new(),
+            )?;
             data["by_status"] = json!({});
             for v in rows(
                 c,
@@ -147,7 +209,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
                 data["by_status"][text(&v["status"])] = v["n"].clone();
             }
             Ok(data)
-        }
+        }),
         ("POST", "/admin/accounts") => write(c, |tx| report(tx, &cx.body)),
         ("POST", "/admin/import-keys") => write(c, |tx| import(tx, &cx.body)),
         ("POST", "/admin/purge" | "/admin/channel/delete" | "/admin/account/delete") => {
@@ -162,16 +224,22 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     }
 }
 async fn detect(app: &App, id: i64, preview: bool) -> Result<Value> {
-    let row=app.db.run(move|c|{
-       let row=one(c,"SELECT a.channel,a.identity,a.secret,a.updated_at,json_extract(a.meta,'$.model_routes') routes,ch.base_url,ch.headers,ch.models,ch.model_map,
-       p.url AS proxy,a.proxy_id FROM accounts a JOIN channels ch ON a.channel=ch.name LEFT JOIN pool_proxies p ON p.id=a.proxy_id AND p.enabled=1
-       WHERE a.id=? AND ch.type IN ('openai','image','speech','video') AND ch.shared_key=0
-       AND coalesce(json_extract(a.meta,'$.shared_by'),0)=0 AND (? OR coalesce(json_extract(a.meta,'$.admin_paused'),0)=0)",params![id,preview])?;
-       if row.is_null()||int(&row["proxy_id"])>0&&row["proxy"].is_null(){return Err(Error::conflict("账号或代理暂不可用"))}
-       Ok(row)
-    }).await?;
-    let secret = decode(&row["secret"], json!({}));
-    let key = required(&secret, "api_key")?;
+    let row = app
+        .db
+        .run(move |c| {
+            let row = key_probe_snapshot(c, id, !preview)?;
+            if !matches!(text(&row["type"]), "openai" | "image" | "speech" | "video")
+                || row["shared_key"] != 0
+                || row["donor"] != 0
+                || !preview && row["paused"] != 0
+                || int(&row["proxy_id"]) > 0 && row["proxy"].is_null()
+            {
+                return Err(Error::conflict("账号或代理暂不可用"));
+            }
+            Ok(row)
+        })
+        .await?;
+    let key = required(&row["secret"], "api_key")?;
     let client = proxies::client(app, text(&row["proxy"]))?;
     let result = channels::models(
         client,
@@ -184,33 +252,55 @@ async fn detect(app: &App, id: i64, preview: bool) -> Result<Value> {
     if preview {
         return Ok(json!({"upstream_models":result["models"],"source":"upstream"}));
     }
-    let ch = json!({"models":decode(&row["models"], json!([])),
-        "model_map":decode(&row["model_map"], json!({}))});
-    let configured = account_models(
-        &ch,
-        &json!({"model_routes":channels::key_routes(&row["routes"])}),
-    );
-    let available = configured
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| {
-            channels::has(
-                &result["models"],
-                ch["model_map"][text(m)].as_str().unwrap_or(text(m)),
-            )
+    app.db
+        .run(move |c| {
+            // Do catalog matching and serialization off the async executor
+            // and before acquiring the write transaction.
+            let found: HashSet<_> = result["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut ch = json!({});
+            ch["model_map"] = decode(&row["model_map"], json!({}));
+            let available: Vec<_> = decode(&row["models"], json!([]))
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|m| channels::key_target(&ch, &row["routes"], m)
+                    .is_some_and(|target| found.contains(target)))
+                .map(|m| json!({"id":m,"name":m,"description":"","origin":"upstream"}))
+                .collect();
+            let empty = available.is_empty();
+            // The revision distinguishes overlapping detections, including
+            // identical lists in the same second. Manual chat probes ignore it.
+            let mut value = json!({"allow_custom":false,"source":"upstream",
+                                  "checked_at":now(),"revision":auth::random_hex::<16>()});
+            value["models"] = Value::Array(available);
+            let stored = value.to_string();
+            value.as_object_mut().unwrap().remove("revision");
+            write(c, |tx| {
+                if row != key_probe_snapshot(tx, id, true)? {
+                    return Err(Error::conflict("检测期间账号或渠道已变化"));
+                }
+                if row["status"] == "unchecked" && empty {
+                    return Err(Error::bad("检测结果与所选模型不匹配，账号仍待检"));
+                }
+                let written = tx.execute(
+                    "UPDATE accounts SET last_check=?,last_error='',status=CASE WHEN status='unchecked' THEN 'active' ELSE status END,
+                    meta=json_set(CASE WHEN json_type(meta,'$')='object' THEN meta ELSE '{}' END,'$.detected_models',json(?))
+                    WHERE id=? AND coalesce(json_type(meta,'$'),'null') IN ('object','null')",
+                    params![now(), stored, id],
+                )?;
+                if written != 1 {
+                    return Err(Error::conflict("账号元数据格式异常，检测结果未保存"));
+                }
+                Ok(value)
+            })
         })
-        .map(|m| json!({"id":m,"name":m,"description":"","origin":"upstream"}))
-        .collect::<Vec<_>>();
-    let value =
-        json!({"models":available,"allow_custom":false,"source":"upstream","checked_at":now()});
-    app.db.run(move|c|{
-       if c.execute("UPDATE accounts SET last_check=?,last_error='',status=CASE WHEN status='unchecked' THEN 'active' ELSE status END,
-       meta=json_set(meta,'$.detected_models',json(?)) WHERE id=? AND secret=? AND updated_at=? AND channel=?
-       AND EXISTS(SELECT 1 FROM channels WHERE name=accounts.channel AND base_url=? AND models=? AND model_map IS ?)",
-       params![now(),value.to_string(),id,text(&row["secret"]),int(&row["updated_at"]),text(&row["channel"]),text(&row["base_url"]),text(&row["models"]),row["model_map"].as_str()])?!=1{return Err(Error::conflict("检测期间账号或渠道已变化"))}
-       Ok(value)
-    }).await
+        .await
 }
 pub(crate) async fn probe(app: &App, id: i64, action: &str, cx: &Call) -> Result<Value> {
     if matches!(action,"sync"|"models/detect"|"action/refresh"|"action/usage"|"action/privacy") && app.db.run(move|c| scalar(c,"SELECT count(*) FROM accounts WHERE id=? AND channel='gpt' AND (json_extract(secret,'$.native') IS NOT NULL OR json_extract(meta,'$.parent_account_id') IS NOT NULL)",[id])).await?>0{

@@ -110,6 +110,7 @@ pub fn opt(name: &str, default: &str) -> String {
 #[derive(Debug, Clone, Default)]
 struct ErrorInfo {
     details: Option<Value>,
+    code: Option<&'static str>,
     request_id: Option<String>,
     log_reason: Option<String>,
 }
@@ -131,6 +132,10 @@ impl Error {
                 ..Default::default()
             })),
         )
+    }
+    fn with_code(mut self, code: &'static str) -> Self {
+        self.2.get_or_insert_with(Default::default).code = Some(code);
+        self
     }
     fn with_request_id(mut self, id: String) -> Self {
         self.2.get_or_insert_with(Default::default).request_id = Some(id);
@@ -206,7 +211,11 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let info = self.2.map(|v| *v).unwrap_or_default();
         let detail = info.details.unwrap_or(Value::String(self.1));
-        let mut response = (self.0, Json(json!({"detail":detail}))).into_response();
+        let mut body = json!({"detail":detail});
+        if let Some(code) = info.code {
+            body["code"] = json!(code);
+        }
+        let mut response = (self.0, Json(body)).into_response();
         if let Some(id) = info.request_id.and_then(|s| s.parse().ok()) {
             response.headers_mut().insert("x-request-id", id);
         }
@@ -932,12 +941,27 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             let (call, app2, u) = (cx.clone(), app.clone(), user.clone());
             let handle = move |c: &crate::storage::Connection| portal::handle(&app2, c, &call, &u);
             match (cx.method.as_str(), cx.path.as_str()) {
+                ("POST", "/api/admin/pool/preview") if cx.body["ids_only"] == true => {
+                    // Each body has its own filters. Keep the full selection and
+                    // its JSON encoding on a bounded report worker, without sharing.
+                    let report = app
+                        .db
+                        .report(move |c| handle(c).map(|ids| auth::no_store(Json(ids))))
+                        .await;
+                    return finish_admin_call(&app, &cx, audit_id, start, report).await;
+                }
+                ("GET", "/api/admin/channels") if cx.query("view") == "routing" => {
+                    app.db.run(handle).await
+                }
                 (
                     "GET",
                     "/api/overview"
                     | "/api/usage"
                     | "/api/admin/usage"
                     | "/api/admin/stats"
+                    | "/api/admin/channels"
+                    | "/api/admin/pool"
+                    | "/api/admin/pool/summary"
                     | "/api/admin/usage/metrics"
                     | "/api/usage/cache"
                     | "/api/usage/cache/trend"
@@ -950,7 +974,11 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                     let mut query = cx.q.iter().collect::<Vec<_>>();
                     query.sort_unstable();
                     let key = json!([user["id"], cx.path, query, cx.models]).to_string();
-                    app.db.shared_report(key, handle).await
+                    let report = app.db.shared_report(key, handle).await?;
+                    return Ok(auth::no_store((
+                        [(header::CONTENT_TYPE, "application/json")],
+                        report,
+                    )));
                 }
                 (
                     "GET",
@@ -973,6 +1001,17 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             }
         }
     };
+    let out = finish_admin_call(&app, &cx, audit_id, start, result).await?;
+    auth::response(&app, &cx, out)
+}
+
+async fn finish_admin_call<T>(
+    app: &App,
+    cx: &Call,
+    audit_id: Option<i64>,
+    start: std::time::Instant,
+    result: Result<T>,
+) -> Result<T> {
     if let Some(id) = audit_id {
         let status = result
             .as_ref()
@@ -988,7 +1027,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             eprintln!("Cannot finalize audit {id}: {e}");
         }
     }
-    auth::response(&app, &cx, result?)
+    result
 }
 
 #[cfg(test)]

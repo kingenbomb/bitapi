@@ -1140,6 +1140,22 @@ async fn translations_keep_tools_cache_counters_and_stream_terminators() {
 #[tokio::test]
 async fn pool_quota_applies_to_detail_filter_and_summary() {
     let s = TestSite::new().await;
+    let account = "admin/pool/accounts/1";
+    let edit = |body: Value| {
+        s.client
+            .patch(format!("{}/api/{account}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+    };
+    // Exercise both membership guards before the window sums, including
+    // the PostgreSQL cursor path and a mapped target in a non-default group.
+    value(
+        edit(json!({"quota_limit":10,"model_routes":{"local":"upstream"}}))
+            .await
+            .unwrap(),
+    )
+    .await;
     value(
         s.call("pool-quota", "hello", false, 50)
             .send()
@@ -1147,17 +1163,14 @@ async fn pool_quota_applies_to_detail_filter_and_summary() {
             .unwrap(),
     )
     .await;
-    let account = "admin/pool/accounts/1";
-    value(
-        s.client
-            .patch(format!("{}/api/{account}", s.root))
-            .bearer_auth(&s.admin)
-            .json(&json!({"quota_limit":0.001}))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    value(edit(json!({"quota_limit":0.001})).await.unwrap()).await;
+    let blocked = s
+        .call("pool-exhausted", "new prompt", false, 50)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
     assert_eq!(s.get(account).await["account"]["schedulable"], false);
     assert_eq!(s.get("admin/pool?schedulable=true").await["total"], 0);
     assert_eq!(s.get("admin/pool?schedulable=false").await["total"], 1);
@@ -1165,6 +1178,121 @@ async fn pool_quota_applies_to_detail_filter_and_summary() {
         s.get("admin/pool/summary").await["totals"]["schedulable"],
         0
     );
+    let blocked = s.get("admin/pool?view=dashboard&schedulable=false").await;
+    assert_eq!(blocked["total"], 1);
+    assert_eq!(blocked["accounts"][0]["schedulable"], false);
+    assert_eq!(blocked["summary"]["totals"]["schedulable"], 0);
+    assert_eq!(blocked["channel_report"], s.get("admin/channels").await);
+    assert_eq!(blocked["summary"]["generated_at"], blocked["generated_at"]);
+    let page = s.get("admin/pool?view=page&schedulable=false").await;
+    assert_eq!(page["accounts"], blocked["accounts"]);
+    assert_eq!(page["summary"]["totals"], blocked["summary"]["totals"]);
+    assert_eq!(page["summary"]["generated_at"], page["generated_at"]);
+    assert!(page.get("channel_report").is_none());
+    value(
+        edit(json!({"quota_limit":10,"model_routes":null}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(
+        s.call("pool-inherited", "another prompt", false, 50)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    let filtered = s
+        .get("admin/pool?view=dashboard&channel=demo&status=dead&schedulable=true")
+        .await;
+    assert_eq!(filtered["total"], 0);
+    assert_eq!(filtered["summary"]["totals"]["schedulable"], 1);
+    assert_eq!(filtered["channel_report"], s.get("admin/channels").await);
+    let page = s
+        .get("admin/pool?view=page&channel=demo&status=dead&schedulable=true")
+        .await;
+    assert_eq!(page["total"], 0);
+    assert_eq!(page["summary"]["totals"], filtered["summary"]["totals"]);
+    let legacy = s.get("admin/pool").await;
+    assert!(legacy.get("summary").is_none() && legacy.get("channel_report").is_none());
+}
+
+#[tokio::test]
+async fn pool_stock_and_versions_group_identical_routes_without_losing_member_state() {
+    let s = TestSite::new().await;
+    s.post(
+        "admin/channels",
+        json!({"name":"many","models":["m","z"],"base_url":"http://127.0.0.1:1/v1"}),
+    )
+    .await;
+    let keys: Vec<_> = (0..8).map(|n| format!("member-test-{n}")).collect();
+    let ids = s
+        .post("admin/channels/many/keys", json!({"keys":keys}))
+        .await;
+    let ids: Vec<i64> = serde_json::from_value(ids["account_ids"].clone()).unwrap();
+    let first = ids[0];
+    let last = ids[7];
+    s.app
+        .db
+        .run(move |c| {
+            for (&id, meta) in ids.iter().zip([
+                json!({"model_routes":{"m":"m"}}),
+                json!({"model_routes":{"m":"m"}}),
+                json!({"model_routes":{"m":"m"},"note":"other"}),
+                json!({"model_routes":{"m":"m"},"admin_paused":true}),
+                json!({"model_routes":{"m":"m"},"admin_paused":1}),
+                json!({"model_routes":{"m":"m"},"shared_key":1}),
+                json!({"model_routes":{}}),
+                json!({"model_routes":null}),
+            ]) {
+                c.execute(
+                    "UPDATE accounts SET status='active',meta=? WHERE id=?",
+                    rusqlite::params![meta.to_string(), id],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let channel = |report: &Value| {
+        report["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ch| ch["name"] == "many")
+            .unwrap()
+            .clone()
+    };
+    let bindings = "admin/models/bindings?model=m";
+    let before = channel(&s.get("admin/channels").await);
+    let full = s.get(bindings).await;
+    assert_eq!(before["pool"]["available"], 4);
+    let page = s
+        .get("admin/pool?view=dashboard&channel=many&schedulable=true")
+        .await;
+    assert_eq!(page["total"], 4);
+    assert_eq!(channel(&page["channel_report"]), before);
+    assert_eq!(
+        channel(&s.get("admin/channels?view=stock").await)["pool"]["available"],
+        4
+    );
+    s.app
+        .db
+        .run(move |c| {
+            c.execute("UPDATE accounts SET meta='{}' WHERE id=?", [first])?;
+            c.execute(
+                "UPDATE accounts SET meta='{\"model_routes\":{\"m\":\"m\"}}' WHERE id=?",
+                [last],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let after = channel(&s.get("admin/channels").await);
+    assert_eq!(after["pool"]["available"], 4);
+    assert_ne!(before["key_version"], after["key_version"]);
+    assert_ne!(full["version"], s.get(bindings).await["version"]);
 }
 
 #[tokio::test]
@@ -3556,6 +3684,27 @@ async fn installed_chat_provider_pool_probes_use_its_protocol_and_enabled_state(
     assert_eq!(select("other").send().await.unwrap().status(), 400);
     let saved = value(select("upstream").send().await.unwrap()).await;
     assert_eq!(saved["account"]["models"], json!(["local"]));
+    let copy = s
+        .post(
+            "admin/pool/accounts/1/duplicate",
+            json!({"identity":"copy-provider","pool_kind":"key"}),
+        )
+        .await;
+    assert_eq!(copy["account"]["model_routes"], json!({"local":"upstream"}));
+    let mut file = s.post("admin/pool/export", json!({"ids":[1]})).await;
+    file["accounts"][0]["identity"] = json!("import-provider");
+    let request = json!({"content":file.to_string(),"pool_kind":"key"});
+    let preview = s.post("admin/pool/import/preview", request.clone()).await;
+    assert_eq!(preview["imported"], 1, "{preview}");
+    let result = s.post("admin/pool/import", request).await;
+    assert_eq!(result["imported"], 1, "{result}");
+    let imported = s
+        .get(&format!("admin/pool/accounts/{}", result["account_ids"][0]))
+        .await;
+    assert_eq!(
+        imported["account"]["model_routes"],
+        json!({"local":"upstream"})
+    );
     assert_eq!(
         s.get("admin/pool/accounts/1/models").await["models"][0]["id"],
         "local"
@@ -4001,6 +4150,32 @@ async fn native_authorization_single_use_and_streaming() {
     assert_eq!(shadow["account"]["models"], json!(["local-spark"]));
     let spark = format!("admin/pool/accounts/{}", shadow["account"]["id"]);
     assert_eq!(s.get(&spark).await["account"]["schedulable"], true);
+    // A parent without a whitelist can serve local. Its shadow can only
+    // serve local-spark and uses the local transport of this fixture.
+    for (path, settings) in [
+        (&target, json!({"quota_limit":10})),
+        (
+            &spark,
+            json!({"quota_limit":10,"gpt_settings":{"model_whitelist":["local-spark"],
+            "model_mapping":{"local-spark":"local"}}}),
+        ),
+    ] {
+        value(
+            s.client
+                .patch(format!("{}/api/{path}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&settings)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    let spark_result = s
+        .post(&format!("{spark}/test"), json!({"model":"local-spark"}))
+        .await;
+    assert_eq!(spark_result["ok"], true, "{spark_result}");
+    assert_eq!(spark_result["account_id"], shadow["account"]["id"]);
     assert_eq!(
         s.post(&format!("{target}/action/recover"), json!({})).await["account"]["status"],
         "unchecked"
@@ -4989,7 +5164,18 @@ async fn marketplace_provider_connect() {
     let s = TestSite::new().await;
     let src = r#"export default async ()=>({
  config(cfg){cfg.provider.example={name:"Fixture",api:"https://example.org/v1",npm:"@ai-sdk/openai-compatible",models:{fixture:{}}}},
- auth:{provider:"example",methods:[{type:"api",label:"Test"},{type:"oauth",label:"code",async authorize(){return {method:"code",url:"https://example.org/login",callback:async code=>code==="ok"?{type:"success",access:"only-sample",refresh:"only-refresh",expires:Date.now()+600000}:{type:"failed"}}}}]}
+ provider:{models(spec,{auth}){
+    if(auth.key==="mock-manual" || auth.key?.length>65536)return {};
+    return auth.key==="mock-case-conflict"?{fixture:{},Fixture:{}}:spec.models
+ }},
+ auth:{provider:"example",refreshLead:60000,
+   async refresh(){return {access:"local-renewed",expires:Date.now()+30000}},
+   async loader(getAuth){
+     const a=await getAuth();
+     const content=a.type==="api"||a.access==="local-renewed"?"pong":"not-renewed";
+     return {fetch:async()=>Response.json({choices:[{message:{role:"assistant",content},finish_reason:"stop"}]})}
+   },
+   methods:[{type:"api",label:"Test"},{type:"oauth",label:"code",async authorize(){return {method:"code",url:"https://example.org/login",callback:async code=>code==="ok"?{type:"success",access:"only-sample",refresh:"only-refresh",expires:Date.now()+30000}:{type:"failed"}}}}]}
  });"#;
     let installed = s.install_local("provider", "1.0.0", src, true).await;
     let p = &installed["providers"][0];
@@ -5015,6 +5201,515 @@ async fn marketplace_provider_connect() {
         assert_eq!(v["mode"], "connected", "{v}");
         assert_eq!(v["models"], json!(["fixture"]));
         assert!(!v.to_string().contains("only-"));
+        let name = v["channel"].as_str().unwrap();
+        let channel = format!("admin/channels/{name}");
+        let find = |items: &Value, key: &str| {
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item[key] == name)
+                .unwrap()
+                .clone()
+        };
+        let stock = find(&s.get("admin/channels").await["channels"], "name");
+        assert_eq!(stock["disabled"], true);
+        assert_eq!(stock["pool"]["available"], 1, "{stock}");
+        assert_eq!(stock["available_models"], json!(["fixture"]));
+        let pool = format!("admin/pool?channel={name}");
+        let entry = &s.get(&pool).await["accounts"][0];
+        let account = format!("admin/pool/accounts/{}", entry["id"]);
+        assert_eq!(entry["can_proxy"], false);
+        assert_eq!(entry["can_duplicate"], false);
+        if method == 0 {
+            for body in [
+                json!({"identity":"copy"}),
+                json!({"identity":"copy","credentials":{"api_key":"replacement-fixture"}}),
+            ] {
+                let reply = s
+                    .client
+                    .post(format!("{}/api/{account}/duplicate", s.root))
+                    .bearer_auth(&s.admin)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status(), 409);
+            }
+            assert_eq!(s.get(&pool).await["total"], 1);
+            let reconnect = value(
+                s.magpie(
+                    "connect",
+                    json!({
+                        "provider":id,"integrity":p["integrity"],"method":0,
+                        "channel":name,"key":"mock-reconnect","inputs":{}
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(reconnect["channel"], name);
+            assert_eq!(
+                find(&reconnect["provider"]["channels"], "name")["connection"],
+                true
+            );
+            // Use the same provider discovery result for fresh and existing connections.
+            let account_id = entry["id"].as_i64().unwrap();
+            let stored = || {
+                s.app.db.run(move |c| {
+                db::one(c,"SELECT a.secret,ch.models FROM accounts a JOIN channels ch ON ch.name=a.channel WHERE a.id=?", [account_id])
+            })
+            };
+            let initial = stored().await.unwrap();
+            for target in ["", name] {
+                let rejected = s
+                    .magpie(
+                        "connect",
+                        json!({
+                            "provider":id,"integrity":p["integrity"],"method":0,
+                            "channel":target,"key":"mock-case-conflict","inputs":{}
+                        }),
+                    )
+                    .await;
+                assert_eq!(rejected.status(), 400);
+                assert!(stored().await.unwrap() == initial);
+            }
+        }
+        let result = s.post(&format!("{account}/test"), json!({})).await;
+        assert_eq!(result["reply"], "pong", "{result}");
+        let tests = s.get(&format!("{account}/tests")).await;
+        assert_eq!(tests["history"].as_array().unwrap().len(), 1);
+        assert_eq!(tests["history"][0]["ok"], true);
+        assert!(
+            s.get(&account).await["account"]["last_check"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            s.post(&format!("{channel}/test"), json!({})).await["reply"],
+            "pong"
+        );
+        value(
+            s.client
+                .patch(format!("{}/api/{channel}/switch", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({"disabled":false}))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s.get(&format!("{pool}&schedulable=true")).await["total"], 1);
+        let health = s.post("admin/channels/health-check-all", json!({})).await;
+        let probe = find(&health["results"], "channel");
+        assert_eq!(probe["ok"], true, "{probe}");
+        assert_eq!(probe["model"], "fixture");
+        // Legacy connections could have a proxy before this provider became
+        // direct-only. Even a disabled proxy must be removable.
+        let aid = entry["id"].as_i64().unwrap();
+        let edit = |body: Value| {
+            s.client
+                .patch(format!("{}/api/{account}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&body)
+                .send()
+        };
+        for enabled in [1, 0] {
+            let proxy_id = s
+                .app
+                .db
+                .run(move |c| {
+                    db::write(c, |tx| {
+                        tx.execute(
+                            "INSERT INTO pool_proxies(name,url,enabled) VALUES('fixture',?,?)",
+                            rusqlite::params![
+                                format!("http://127.0.0.1:{}", 10000 + aid * 2 + enabled),
+                                enabled
+                            ],
+                        )?;
+                        let id = tx.last_insert_rowid();
+                        tx.execute(
+                            "UPDATE accounts SET proxy_id=? WHERE id=?",
+                            rusqlite::params![id, aid],
+                        )?;
+                        Ok(id)
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(s.get(&format!("{pool}&schedulable=true")).await["total"], 0);
+            value(
+                edit(json!({"proxy_id":proxy_id,"note":"legacy"}))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            value(edit(json!({"proxy_id":null})).await.unwrap()).await;
+            assert_eq!(s.get(&format!("{pool}&schedulable=true")).await["total"], 1);
+            assert_eq!(
+                edit(json!({"proxy_id":proxy_id})).await.unwrap().status(),
+                400
+            );
+            assert!(s.get(&account).await["account"]["proxy_id"].is_null());
+        }
+        if method == 1 {
+            let put = |path: &str, body: Value| {
+                s.client
+                    .put(format!("{}/api/{path}", s.root))
+                    .bearer_auth(&s.admin)
+                    .json(&body)
+                    .send()
+            };
+            value(
+                put(
+                    &format!("{account}/plan"),
+                    json!({"model":"fixture","enabled":true,"interval_seconds":3600}),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            let original = s.get(&format!("{account}/tests")).await;
+            let preview = s
+                .post(
+                    "admin/pool/preview",
+                    json!({"ids":[aid],"filters":{"pool_kind":"account"}}),
+                )
+                .await;
+            let versions = json!({(aid.to_string()):preview["targets"][0]["version"]});
+            let binding = s.get("admin/models/bindings?model=fixture").await;
+            value(put("admin/models",json!({"model":"fixture","original_model":"fixture",
+                "revision":binding["revision"],"version":binding["version"],"published":true,
+                "display_order":0,"disabled_channels":[],"route_changes":[{"channel":name,"upstream":"fixture-v2"}]})).await.unwrap()).await;
+            for action in ["test", "delete"] {
+                let stale = s
+                    .post(
+                        "admin/pool/bulk",
+                        json!({"action":action,"pool_kind":"account",
+                    "ids":[aid],"versions":versions}),
+                    )
+                    .await;
+                assert_eq!(stale["results"][0]["ok"], false, "{stale}");
+                assert!(
+                    stale["results"][0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("重新预览"),
+                    "{stale}"
+                );
+                let current = s.get(&format!("{account}/tests")).await;
+                assert_eq!(current["plan"], original["plan"]);
+                assert_eq!(current["history"], original["history"]);
+            }
+        }
+        value(
+            s.client
+                .patch(format!("{}/api/{account}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({"paused":true}))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let paused = find(&s.get("admin/channels").await["channels"], "name");
+        assert_eq!(paused["pool"]["available"], 0);
+        assert_eq!(paused["available_models"], json!([]));
+        let health = s.post("admin/channels/health-check-all", json!({})).await;
+        assert_eq!(find(&health["results"], "channel")["skipped"], true);
+    }
+    let catalog = s
+        .post(
+            &format!("admin/plugins/providers/{id}/models"),
+            json!({
+                "base_url":p["base_url"],"api_key":"mock-case-conflict"
+            }),
+        )
+        .await;
+    assert_eq!(catalog["models"], json!(["fixture", "Fixture"]));
+    let mapped = s
+        .post(
+            "admin/channels",
+            json!({
+                "type":id, "name":"case-map","base_url":p["base_url"],
+                "models":["first-alias","second-alias"],
+                "model_map":{"first-alias":"fixture","second-alias":"Fixture"}
+            }),
+        )
+        .await;
+    assert_eq!(
+        mapped["channel"]["model_map"],
+        json!({"first-alias":"fixture","second-alias":"Fixture"})
+    );
+    // A historical direct Key may also carry an OAuth label and refresh token.
+    let legacy = s
+        .post("admin/channels/case-map/keys", json!({"key":"mock-direct"}))
+        .await;
+    let aid = legacy["account_ids"][0].as_i64().unwrap();
+    let filters = json!({"channel":"case-map","pool_kind":"account","schedulable":true});
+    for (kind, case) in [
+        ("", "direct"),
+        ("oauth", "direct"),
+        ("oauth", "no-key"),
+        ("oauth", "mismatch"),
+        ("oauth", "proxy"),
+    ] {
+        s.app
+            .db
+            .run(move |c| {
+                let mut secret = json!({"refresh_token":"old-fixture"});
+                if case != "no-key" {
+                    secret["api_key"] = json!("mock-direct");
+                }
+                let meta = if case == "mismatch" {
+                    json!({"model_routes":{"first-alias":"gone"}})
+                } else {
+                    json!({})
+                };
+                c.execute(
+                    "UPDATE accounts SET account_type=?,secret=?,meta=?,proxy_id=CASE WHEN ?=1 THEN
+                    (SELECT min(id) FROM pool_proxies WHERE enabled=1) ELSE NULL END WHERE id=?",
+                    rusqlite::params![
+                        kind,
+                        secret.to_string(),
+                        meta.to_string(),
+                        i64::from(case == "proxy"),
+                        aid
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let ready = case == "direct";
+        let result = s.get("admin/channels").await;
+        let stock = result["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "case-map")
+            .unwrap();
+        assert_eq!(stock["pool"]["available"], i64::from(ready), "{stock}");
+        assert_eq!(
+            stock["available_models"],
+            if ready {
+                json!(["first-alias", "second-alias"])
+            } else {
+                json!([])
+            }
+        );
+        let entry = &s.get(&format!("admin/pool/accounts/{aid}")).await["account"];
+        assert_eq!(entry["account_type"], "oauth");
+        assert_eq!(entry["can_duplicate"], false);
+        assert_eq!(entry["can_proxy"], false);
+        assert_eq!(entry["schedulable"], ready);
+        assert_eq!(
+            s.get("admin/pool?channel=case-map&pool_kind=account&schedulable=true")
+                .await["total"],
+            i64::from(ready)
+        );
+        let selection = s
+            .post(
+                "admin/pool/preview",
+                json!({"ids_only":true,"filters":filters}),
+            )
+            .await;
+        assert_eq!(
+            selection["ids"],
+            if ready { json!([aid]) } else { json!([]) }
+        );
+        if ready {
+            assert_eq!(
+                s.post("admin/channels/case-map/test", json!({})).await["reply"],
+                "pong"
+            );
+        }
+        if case == "proxy" {
+            let edit = |body: Value| {
+                s.client
+                    .patch(format!("{}/api/admin/pool/accounts/{aid}", s.root))
+                    .bearer_auth(&s.admin)
+                    .json(&body)
+                    .send()
+            };
+            let restore = json!({
+                "proxy_id":null, "expected_group_ids":entry["group_ids"],
+                "expected_paused":entry["paused"], "expected_model_routes":entry["model_routes"],
+                "expected_model_version":entry["model_version"]
+            });
+            for (field, change) in [
+                ("credentials", json!({"api_key":"other"})),
+                ("note", json!("other")),
+                ("group_ids", json!([])),
+                ("expected_model_version", json!("stale")),
+            ] {
+                let mut invalid = restore.clone();
+                invalid[field] = change;
+                assert_eq!(edit(invalid).await.unwrap().status(), 409);
+            }
+            let detail = format!("admin/pool/accounts/{aid}");
+            assert_eq!(
+                s.get(&detail).await["account"]["proxy_id"],
+                entry["proxy_id"]
+            );
+            let updated = value(edit(restore).await.unwrap()).await;
+            assert!(updated["account"]["proxy_id"].is_null());
+            assert_eq!(updated["account"]["total_usage"], entry["total_usage"]);
+            assert_eq!(updated["account"]["schedulable"], true);
+            assert_eq!(
+                edit(json!({"proxy_id":entry["proxy_id"]}))
+                    .await
+                    .unwrap()
+                    .status(),
+                409
+            );
+            let stored = s
+                .app
+                .db
+                .run(move |c| db::one(c, "SELECT secret,proxy_id FROM accounts WHERE id=?", [aid]))
+                .await
+                .unwrap();
+            assert!(stored["proxy_id"].is_null());
+            assert_eq!(
+                serde_json::from_str::<Value>(stored["secret"].as_str().unwrap()).unwrap(),
+                json!({"api_key":"mock-direct","refresh_token":"old-fixture"})
+            );
+            let channels = s.get("admin/channels").await;
+            let restored = channels["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ch| ch["name"] == "case-map")
+                .unwrap();
+            assert_eq!(restored["pool"]["available"], 1);
+            assert_eq!(
+                s.post("admin/channels/case-map/test", json!({})).await["reply"],
+                "pong"
+            );
+        }
+    }
+    let excessive = s
+        .magpie(
+            "connect",
+            json!({"provider":id,"integrity":p["integrity"],
+        "method":0,"key":"a".repeat(65537),"inputs":{}}),
+        )
+        .await;
+    assert_eq!(excessive.status(), 400);
+    let rejected: Value = excessive.json().await.unwrap();
+    assert_eq!(rejected["detail"], "授权数据过大");
+    assert!(rejected["code"].is_null());
+    assert!(rejected["session"].is_null());
+    let pending = value(
+        s.magpie(
+            "connect",
+            json!({"provider":id,"integrity":p["integrity"],
+        "method":0,"key":"mock-manual","inputs":{}}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(pending["mode"], "models");
+    let submit = |models: Value| {
+        s.magpie(
+            "connect/finish",
+            json!({"session":pending["session"],"models":models}),
+        )
+    };
+    for models in [
+        json!(["alpha", "Alpha"]),
+        json!(["alpha", "bad*"]),
+        json!(["bad*"]),
+        json!(["alpha", " "]),
+        json!([]),
+    ] {
+        let response = submit(models).await;
+        assert_eq!(response.status(), 400);
+        let invalid: Value = response.json().await.unwrap();
+        assert_eq!(invalid["code"], "provider_models_invalid");
+        assert!(invalid["detail"].is_string());
+    }
+    let connected = value(submit(json!(["alpha"])).await).await;
+    assert_eq!(connected["mode"], "connected");
+    assert_eq!(connected["models"], json!(["alpha"]));
+    assert_eq!(submit(json!(["alpha"])).await.status(), 409);
+
+    // Correcting a manual entry may outlive a concurrent channel or account edit.
+    let name = connected["channel"].as_str().unwrap();
+    let mut config = json!({"type":id,"base_url":p["base_url"],"models":["alpha"]});
+    let stored = || {
+        let name = name.to_owned();
+        s.app.db.run(move |c| db::one(c,
+            "SELECT a.id,a.secret,a.group_ids,a.name,ch.models,ch.timeout,ch.headers,ch.param_override,ch.key_concurrency FROM accounts a JOIN channels ch ON ch.name=a.channel WHERE ch.name=?",
+            [name]))
+    };
+    for (field, next) in [
+        ("models", json!(["newer"])),
+        ("timeout", json!(31)),
+        ("headers", json!({"X-Fixture":"one"})),
+        ("param_override", json!({"temperature":0.25})),
+        ("key_concurrency", json!(2)),
+        ("group_ids", json!([1])),
+        ("account_groups", json!([1])),
+        ("name", json!("new note")),
+    ] {
+        let pending = value(
+            s.magpie(
+                "connect",
+                json!({
+                    "provider":id,"integrity":p["integrity"],"method":0,
+                    "channel":name,"key":"mock-manual","inputs":{}
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(pending["mode"], "models");
+        let retry = |models: Value| {
+            s.magpie(
+                "connect/finish",
+                json!({"session":pending["session"],"models":models}),
+            )
+        };
+        assert_eq!(retry(json!(["bad*"])).await.status(), 400);
+        let (path, patch) = if matches!(field, "account_groups" | "name") {
+            let id = stored().await.unwrap()["id"].as_i64().unwrap();
+            let column = if field == "account_groups" {
+                "group_ids"
+            } else {
+                field
+            };
+            (format!("pool/accounts/{id}"), json!({(column):next}))
+        } else {
+            config[field] = next;
+            (format!("channels/{name}"), config.clone())
+        };
+        value(
+            s.client
+                .patch(format!("{}/api/admin/{path}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&patch)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let before = stored().await.unwrap();
+        assert_eq!(before["models"], json!(["newer"]).to_string());
+        if field == "name" {
+            assert_eq!(retry(json!(["corrected"])).await.status(), 200);
+            let after = stored().await.unwrap();
+            assert_eq!(after["name"], "new note");
+            assert_eq!(after["group_ids"], "[1]");
+            assert_eq!(after["models"], json!(["corrected"]).to_string());
+            continue;
+        }
+        if field == "account_groups" {
+            assert_eq!(before["group_ids"], "[1]");
+        }
+        assert_eq!(retry(json!(["corrected"])).await.status(), 409, "{field}");
+        assert!(stored().await.unwrap() == before);
     }
 }
 
@@ -5253,6 +5948,121 @@ async fn pool_preview_matches_filters_and_rejects_stale_changes() {
     assert_eq!(r["success"], 1);
     assert_eq!(s.get("admin/pool").await["total"], 1);
     close(&s.get("me").await["balance"], 0.70);
+}
+
+#[tokio::test]
+async fn pool_batch_changes_keep_order_and_skip_stale_or_donated_keys() {
+    let s = TestSite::new().await;
+    s.post(
+        "admin/channels",
+        json!({"name":"batch","models":["sample"],"base_url":"http://127.0.0.1:1/v1"}),
+    )
+    .await;
+    let keys: Vec<_> = (0..32).map(|n| format!("batch-fixture-{n}")).collect();
+    let imported = s
+        .post("admin/channels/batch/keys", json!({"keys":keys}))
+        .await;
+    let mut ids = imported["account_ids"].as_array().unwrap().clone();
+    assert_eq!(ids.len(), 32);
+    ids.reverse();
+    let shared = ids[9].as_i64().unwrap();
+    let stale = ids[15].as_i64().unwrap();
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE accounts SET meta='{\"shared_by\":1}' WHERE id=?",
+                [shared],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for action in ["pause", "resume", "edit"] {
+        let selection = s.post("admin/pool/preview", json!({"ids":ids})).await;
+        let mut versions = json!({});
+        for target in selection["targets"].as_array().unwrap() {
+            versions[target["id"].to_string()] = target["version"].clone();
+        }
+        s.app
+            .db
+            .run(move |c| {
+                c.execute(
+                    "UPDATE accounts SET priority=priority+1 WHERE id=?",
+                    [stale],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let body = json!({"action":action,"pool_kind":"key","ids":ids,"versions":versions,
+                          "changes":{"priority":13,"note":"bulk fixture","group_ids":[1]}});
+        let (result, _) = tokio::join!(s.post("admin/pool/bulk", body), async {
+            value(s.call(action, "hello", false, 2).send().await.unwrap()).await
+        });
+        assert_eq!(result["success"], 30, "{result}");
+        assert_eq!(result["failed"], 2);
+        let page = s.get("admin/pool?channel=batch&limit=50").await;
+        let accounts = page["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), ids.len());
+        if action == "pause" {
+            let filtered = "admin/pool?channel=batch&pool_kind=key&status=paused&limit=50";
+            let plain = s.get(filtered).await;
+            let board = s.get(&format!("{filtered}&view=dashboard")).await;
+            let page = s.get(&format!("{filtered}&view=page")).await;
+            assert_eq!(page["summary"]["totals"], board["summary"]["totals"]);
+            let selection = s.post("admin/pool/preview",
+                json!({"filters":{"channel":"batch","pool_kind":"key","status":"paused"},"ids_only":true})).await;
+            let expected: Vec<_> = ids
+                .iter()
+                .filter(|id| **id != shared && **id != stale)
+                .collect();
+            assert_eq!(board["summary"]["totals"]["total"], 32);
+            assert_eq!(board["summary"]["totals"]["paused"], 30);
+            for list in [&plain, &board, &page] {
+                assert_eq!(list["total"], 30);
+                assert_eq!(
+                    list["accounts"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|r| &r["id"])
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            assert_eq!(selection["ids"], json!(expected));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            let changed = *id != shared && *id != stale;
+            assert_eq!(&result["results"][i]["id"], id);
+            assert_eq!(result["results"][i]["ok"], changed);
+            let row = accounts.iter().find(|a| &a["id"] == id).unwrap();
+            assert_eq!(row["paused"], changed && action == "pause");
+            assert_eq!(row["note"] == "bulk fixture", changed && action == "edit");
+            if action == "edit" && changed {
+                assert_eq!(row["priority"], 13);
+                assert_eq!(row["group_ids"], json!([1]));
+            }
+        }
+    }
+    let selection = s.post("admin/pool/preview", json!({"ids":ids})).await;
+    let mut versions = json!({});
+    for target in selection["targets"].as_array().unwrap() {
+        versions[target["id"].to_string()] = target["version"].clone();
+    }
+    let result = s
+        .post(
+            "admin/pool/bulk",
+            json!({"ids":ids,"pool_kind":"key","action":"delete","versions":versions}),
+        )
+        .await;
+    assert_eq!(result["success"], 31);
+    assert_eq!(result["results"][9]["id"], shared);
+    assert_eq!(result["results"][9]["ok"], false);
+    let remaining = s.get("admin/pool?channel=batch").await;
+    assert_eq!(remaining["total"], 1);
+    assert_eq!(remaining["accounts"][0]["id"], shared);
 }
 
 #[tokio::test]
@@ -5881,4 +6691,69 @@ async fn dispute_and_mock_return_check_receipts_and_independent_approval() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn mixed_login_model_changes_follow_the_same_edition_rule_in_both_editors() {
+    let s = TestSite::new().await;
+    s.post(
+        "admin/channels",
+        json!({"name":"mixed","models":["alpha","beta"],"base_url":"http://127.0.0.1:1/v1"}),
+    )
+    .await;
+    let keys = s
+        .post("admin/channels/mixed/keys", json!({"key":"mock-static"}))
+        .await;
+    let id = keys["account_ids"][0].as_i64().unwrap();
+    let alpha = json!({"alpha":"alpha"});
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE accounts SET account_type='oauth',secret=?,meta=? WHERE id=?",
+                rusqlite::params![
+                    json!({"api_key":"mock-static","refresh_token":"mock-old"}).to_string(),
+                    json!({"model_routes":{"alpha":"alpha"}}).to_string(),
+                    id
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let path = format!("admin/pool/accounts/{id}");
+    let account = &s.get(&path).await["account"];
+    assert_eq!(account["can_map_models"], false);
+    assert_eq!(account["managed"], true);
+    assert!(account["model_version"].is_string());
+    assert_eq!(account["models"], json!(["alpha"]));
+    let patch = |url: &str, body: Value| {
+        s.client
+            .patch(format!("{}/api/{url}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+    };
+    for (model, allowed, routes) in [
+        ("beta", true, json!({"alpha":"alpha","beta":"beta"})),
+        ("alpha", false, json!({})),
+    ] {
+        let bindings = format!("admin/models/bindings?model={model}");
+        let before = s.get(&bindings).await;
+        let edit = json!({"expected_model_routes":alpha, "expected_model_version":account["model_version"],
+            "model_routes":routes});
+        assert_eq!(patch(&path, edit).await.unwrap().status(), 409);
+        let single = json!({"model":model,"account_id":id,"channel":"mixed","allowed":allowed,
+            "version":before["version"],"expected_model_routes":alpha});
+        assert_eq!(
+            patch("admin/models/key", single).await.unwrap().status(),
+            409
+        );
+        let after = s.get(&bindings).await;
+        assert_eq!(after["version"], before["version"]);
+        assert_eq!(after["revision"], before["revision"]);
+        let current = &s.get(&path).await["account"];
+        assert_eq!(current["model_routes"], alpha);
+        assert_eq!(current["models"], json!(["alpha"]));
+    }
 }

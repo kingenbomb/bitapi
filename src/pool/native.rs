@@ -54,7 +54,7 @@ fn endpoint(s: &str) -> Result<Url> {
     Ok(u)
 }
 pub(super) fn option() -> Value {
-    json!({"name":"gpt","models":models(),"loaded":true,"capabilities":["chat"],"can_proxy":true,"pool_kinds":["account"]})
+    json!({"name":"gpt","channel_type":"gpt","models":models(),"loaded":true,"capabilities":["chat"],"can_proxy":true,"pool_kinds":["account"]})
 }
 fn proxy(c: &Connection, id: Option<i64>) -> Result<String> {
     let Some(id) = id else {
@@ -193,10 +193,18 @@ fn normalized(data: &Value, prev: &Value) -> Result<Value> {
     }
     Ok(v)
 }
-fn store(app: &App, c: &Connection, identity: &str, id: i64, v: &Value) -> Result<()> {
+fn store(
+    app: &App,
+    c: &Connection,
+    identity: &str,
+    id: i64,
+    v: &Value,
+    authorization_revision: Option<&str>,
+) -> Result<()> {
     let encrypted =
         verification::cipher(app, &format!("gpt:{identity}")).encrypt(v.to_string().as_bytes());
-    let secret = json!({"native":encrypted,"refreshable":!text(&v["refresh_token"]).is_empty(),"auth_mode":v["auth_mode"]});
+    let secret = json!({"native":encrypted,"refreshable":!text(&v["refresh_token"]).is_empty(),
+        "auth_mode":v["auth_mode"],"authorization_revision":authorization_revision});
     c.execute("UPDATE accounts SET secret=?,token=NULL,token_exp=?,updated_at=? WHERE id=? AND channel='gpt'",params![secret.to_string(),int(&v["expires_at"]),now(),id])?;
     Ok(())
 }
@@ -259,7 +267,9 @@ fn save(
     let actual: String = c.query_row("SELECT identity FROM accounts WHERE id=?", [aid], |r| {
         r.get(0)
     })?;
-    store(app, c, &actual, aid, &v)?;
+    // A new import or manual authorization invalidates in-flight diagnostics.
+    // Keep this revision on automatic refresh, including absent legacy values.
+    store(app, c, &actual, aid, &v, Some(&auth::random_hex::<16>()))?;
     if let Some(f) = flow {
         proxy(c, f.proxy)?;
         c.execute(
@@ -329,7 +339,9 @@ pub(crate) fn import(app: &App, c: &Connection, b: &Value, preview: bool) -> Res
             tx.execute("UPDATE accounts SET status='unchecked' WHERE id=?", [id])?;
         }
         result[action] = json!(int(&result[action]) + 1);
-        items.push(json!({"index":i+1,"account_id":id,"action":action,"message":msg}));
+        let mut item = json!({"index":i+1,"account_id":id,"action":action,"message":msg});
+        portal::preserve_large_ids(&mut item, &["account_id"]);
+        items.push(item);
     }
     result["items"] = json!(items);
     if preview {
@@ -344,7 +356,14 @@ pub(crate) fn import(app: &App, c: &Connection, b: &Value, preview: bool) -> Res
 }
 
 pub(crate) fn start(app: &App, c: &Connection, b: &Value, actor: i64) -> Result<Value> {
-    let id = b["account_id"].as_i64();
+    let id = match &b["account_id"] {
+        Value::Null => None,
+        value => Some(
+            portal::record_id(value)
+                .filter(|id| *id > 0)
+                .ok_or_else(|| Error::bad("账号 ID 无效"))?,
+        ),
+    };
     let previous = if let Some(aid) = id {
         account(c, aid)?
     } else {
@@ -531,7 +550,20 @@ async fn authorize(app: &App, id: i64, force: bool) -> Result<(Value, String)> {
                 if current["secret"] != row["secret"] || current["proxy_id"] != row["proxy_id"] {
                     return Err(Error::conflict("刷新期间账号已修改"));
                 }
-                store(&worker, tx, text(&row["identity"]), id, &updated)
+                // Explicit refresh supersedes probes that used the old credential.
+                // A request's own automatic renewal belongs to its original revision.
+                let explicit = force.then(auth::random_hex::<16>);
+                let secret = decode(&row["secret"], Value::Null);
+                store(
+                    &worker,
+                    tx,
+                    text(&row["identity"]),
+                    id,
+                    &updated,
+                    explicit
+                        .as_deref()
+                        .or_else(|| secret["authorization_revision"].as_str()),
+                )
             })
         })
         .await?;
@@ -623,6 +655,15 @@ pub(super) async fn sync(app: &App, id: i64, action: &str, cx: &Call) -> Result<
     } else if action == "sync" {
         return actions::sync_account(app, id, cx).await;
     } else {
+        let before = if cx.body["preview"] == true {
+            None
+        } else {
+            Some(
+                app.db
+                    .run(move |c| read_snapshot(c, |tx| probe_snapshot(tx, id, None)))
+                    .await?,
+            )
+        };
         let res = request(app, id, reqwest::Method::GET, "models")
             .await?
             .query(&[("client_version", opt("GPT_CLIENT_VERSION", "0.166.0"))])
@@ -652,14 +693,18 @@ pub(super) async fn sync(app: &App, id: i64, action: &str, cx: &Call) -> Result<
         if ids.is_empty() {
             return Err(Error::upstream("未获取到可用模型"));
         }
-        if cx.body["preview"] == true {
+        let Some(before) = before else {
             return Ok(json!({"upstream_models":ids,"source":"upstream"}));
-        }
-        let keep = json!({"models":ids,"checked_at":now()});
+        };
+        // Two detections can finish in the same second, with identical lists.
+        let keep = json!({"models":ids,"checked_at":now(),"revision":auth::random_hex::<16>()});
         let result = app
             .db
             .run(move |c| {
                 write(c, |tx| {
+                    if probe_snapshot(tx, id, None)? != before {
+                        return Err(Error::conflict("检测期间账号、渠道或模型已变化"));
+                    }
                     let r = account(tx, id)?;
                     let mut meta = decode(&r["meta"], json!({}));
                     meta["pool_gpt_manifest"] = keep;
@@ -780,10 +825,56 @@ pub(crate) fn visible(meta: &Value) -> Vec<String> {
         .as_array()
         .filter(|a| !a.is_empty())
     {
-        set.retain(|v| allowed.iter().any(|e| e == v));
+        let allowed: HashSet<_> = allowed.iter().filter_map(Value::as_str).collect();
+        set.retain(|v| allowed.contains(v.as_str()));
     }
     set.into_iter().collect()
 }
+// Credentials and updated_at change on a normal token refresh. The authorization
+// revision, owner, transport, policy and requested model remain stable.
+pub(crate) fn probe_snapshot(c: &Connection, id: i64, model: Option<&str>) -> Result<Value> {
+    let mut state = one(
+        c,
+        "SELECT a.identity,a.status,a.group_ids,a.meta,
+        a.temp_until,a.upstream_until,a.account_expires_at,a.auto_pause_on_expired,
+        owner.id owner_id,owner.identity owner_identity,owner.status owner_status,
+        owner.temp_until owner_temp_until,owner.account_expires_at owner_expires,
+        owner.auto_pause_on_expired owner_auto_pause,
+        json_extract(owner.secret,'$.authorization_revision') authorization_revision,
+        owner.proxy_id,p.url proxy,json_extract(owner.meta,'$.admin_paused') owner_paused
+        FROM accounts a
+        JOIN accounts owner ON owner.id=coalesce(json_extract(a.meta,'$.parent_account_id'),a.id)
+            AND owner.channel=a.channel
+        LEFT JOIN pool_proxies p ON p.id=owner.proxy_id AND p.enabled=1
+        WHERE a.id=? AND a.channel='gpt'",
+        [id],
+    )?;
+    if state.is_null() {
+        return Err(Error::conflict("GPT 账号已变化，请重新读取"));
+    }
+    let mut channel = channels::gpt_definition(c)?;
+    let models = channel["models"].take();
+    state["channel"] = channel;
+    let meta = decode(&state["meta"].take(), json!({}));
+    if let Some(model) = model {
+        state["visible"] = json!(
+            channels::has(&decode(&models, json!([])), model)
+                && visible(&meta).iter().any(|id| id == model)
+        );
+    } else {
+        state["manifest"] = meta["pool_gpt_manifest"].clone();
+    }
+    for key in [
+        "gpt_settings",
+        "quota_dimension",
+        "model_routes",
+        "admin_paused",
+    ] {
+        state[key] = meta[key].clone();
+    }
+    Ok(state)
+}
+
 pub(super) fn rebuild(c: &Connection) -> Result<()> {
     let mut all = std::collections::BTreeSet::new();
     for row in rows(
@@ -813,6 +904,82 @@ pub(super) fn catalog(c: &Connection, id: i64) -> Result<Value> {
     )
 }
 
+// Index only numeric parent links. Guard the legacy JSON before accessing
+// it and compare decimal text on both backends, including IDs above 2^53.
+pub(super) const SHADOW_PARENT: &str =
+    "CAST(json_extract(CASE WHEN json_valid(meta) THEN meta END,'$.parent_account_id') AS TEXT)";
+pub(super) const SHADOW_SCOPE: &str = "channel='gpt' AND json_type(CASE WHEN json_valid(meta) THEN meta END,'$.parent_account_id')='integer'";
+const SHADOW_MODEL: &str =
+    "EXISTS(SELECT 1 FROM json_each(accounts.meta,'$.gpt_settings.model_whitelist') WHERE value=?)";
+
+pub(crate) fn install_shadow_index(c: &Connection) -> Result<()> {
+    c.execute_batch(&format!("CREATE INDEX IF NOT EXISTS ix_gpt_parent ON accounts(({SHADOW_PARENT})) WHERE {SHADOW_SCOPE};"))?;
+    Ok(())
+}
+
+// Use one row per parent. Paused shadows still reserve their models, just
+// as they do for live requests. Keep separate arrays for legacy parents
+// with more than one shadow, so the delimiter cannot split a model name.
+pub(super) fn delegation_sql(scope: &str) -> String {
+    format!(
+        "SELECT {SHADOW_PARENT} AS parent_id,
+            '[' || group_concat(json_extract(meta,'$.gpt_settings.model_whitelist'),',') || ']' AS model_lists
+         FROM accounts WHERE {SHADOW_SCOPE} AND {scope}
+           AND json_type(meta,'$.gpt_settings.model_whitelist')='array'
+         GROUP BY 1"
+    )
+}
+
+pub(super) fn delegated_names(lists: &Value) -> HashSet<String> {
+    decode(lists, Value::Null)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn delegated_models(
+    c: &Connection,
+    parents: &[i64],
+) -> Result<HashMap<i64, HashSet<String>>> {
+    let mut models = HashMap::new();
+    if parents.is_empty() {
+        return Ok(models);
+    }
+    let sql = delegation_sql(&format!(
+        "{SHADOW_PARENT} IN (SELECT CAST(value AS TEXT) FROM json_each(?))"
+    ));
+    let mut stmt = c.prepare_cached(&sql)?;
+    let mut rows = stmt.query([json!(parents).to_string()])?;
+    while let Some(row) = rows.next_row()? {
+        if let Ok(id) = row.get::<String>(0)?.parse() {
+            models.insert(id, delegated_names(&Value::String(row.get(1)?)));
+        }
+    }
+    Ok(models)
+}
+
+pub(crate) fn assigned_parents(c: &Connection, model: &str) -> Result<HashSet<i64>> {
+    let sql = format!(
+        "SELECT {SHADOW_PARENT} parent FROM accounts WHERE {SHADOW_SCOPE} AND {SHADOW_MODEL}"
+    );
+    Ok(rows(c, &sql, [model])?
+        .into_iter()
+        .filter_map(|row| text(&row["parent"]).parse().ok())
+        .collect())
+}
+
+pub(crate) fn delegated(c: &Connection, id: i64, model: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE {SHADOW_SCOPE} AND {SHADOW_PARENT}=CAST(? AS TEXT) AND {SHADOW_MODEL})"
+    );
+    Ok(scalar(c, &sql, params![id, model])? != 0)
+}
+
 pub(super) fn shadow(app: &App, c: &Connection, id: i64, cx: &Call) -> Result<Value> {
     let parent = account(c, id)?;
     if unpack(app, &parent).is_err() {
@@ -820,7 +987,9 @@ pub(super) fn shadow(app: &App, c: &Connection, id: i64, cx: &Call) -> Result<Va
     }
     if scalar(
         c,
-        "SELECT count(*) FROM accounts WHERE channel='gpt' AND json_extract(meta,'$.parent_account_id')=?",
+        &format!(
+            "SELECT count(*) FROM accounts WHERE {SHADOW_SCOPE} AND {SHADOW_PARENT}=CAST(? AS TEXT)"
+        ),
         [id],
     )? > 0
     {
@@ -904,6 +1073,8 @@ pub(crate) async fn pat(app: &App, b: &Value) -> Result<Value> {
             tx.execute("UPDATE accounts SET proxy_id=?,status=? WHERE id=?",params![pid,if setup {"unchecked"} else {"active"},id])?;
             rebuild(tx)?;
         }
-        Ok(json!({"items":[{"account_id":id,"index":1,"action":action}],"total":1,"imported":i64::from(action=="imported"),"skipped":i64::from(action=="skipped"),"failed":0,"updated":0}))
+        let mut item=json!({"account_id":id,"index":1,"action":action});
+        portal::preserve_large_ids(&mut item,&["account_id"]);
+        Ok(json!({"items":[item],"total":1,"imported":i64::from(action=="imported"),"skipped":i64::from(action=="skipped"),"failed":0,"updated":0}))
     })).await
 }

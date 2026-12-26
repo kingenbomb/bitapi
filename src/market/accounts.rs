@@ -11,7 +11,7 @@ pub(super) struct Login {
     auth: Value,
     prior: Value,
 }
-fn seal(app: &App, id: &str, name: &str, auth: &Value) -> Result<String> {
+fn encoded_auth(auth: &Value) -> Result<String> {
     match text(&auth["type"]) {
         "api" => {
             required(auth, "key")?;
@@ -26,6 +26,10 @@ fn seal(app: &App, id: &str, name: &str, auth: &Value) -> Result<String> {
     if raw.len() > 65536 {
         return Err(Error::bad("授权数据过大"));
     }
+    Ok(raw)
+}
+fn seal(app: &App, id: &str, name: &str, auth: &Value) -> Result<String> {
+    let raw = encoded_auth(auth)?;
     Ok(verification::cipher(app, &format!("plugin:{id}:{name}")).encrypt(raw.as_bytes()))
 }
 fn unseal(app: &App, id: &str, name: &str, token: &str) -> Result<Value> {
@@ -37,7 +41,10 @@ fn unseal(app: &App, id: &str, name: &str, token: &str) -> Result<Value> {
 fn bound(c: &Connection, id: &str, name: &str, base: &str) -> Result<Value> {
     let a = rows(
         c,
-        "SELECT a.id,json_extract(a.secret,'$.magpie') token FROM accounts a JOIN channels ch ON ch.name=a.channel WHERE ch.type=? AND ch.name=? AND ch.base_url=? AND ch.model_map='{}' LIMIT 2",
+        "SELECT ch.*,a.id AS account_id,a.account_type,a.secret AS account_secret,a.group_ids AS account_groups,
+                CASE WHEN json_type(a.secret,'$.magpie')='text' THEN json_extract(a.secret,'$.magpie') END token
+         FROM accounts a JOIN channels ch ON ch.name=a.channel
+         WHERE ch.type=? AND ch.name=? AND ch.base_url=? AND ch.model_map='{}' LIMIT 2",
         params![id, name, base],
     )?;
     if a.len() != 1
@@ -46,7 +53,13 @@ fn bound(c: &Connection, id: &str, name: &str, base: &str) -> Result<Value> {
     {
         return Err(Error::conflict("只能重新连接当前插件的单账号下线渠道"));
     }
-    Ok(a[0].clone())
+    // Match the destination used by Key imports as well as the credential
+    // that would be replaced. Runtime counters and notes do not retarget it.
+    let row = &a[0];
+    let version = channels::import_version(row, &channels::key_groups(c)?[name]);
+    Ok(json!({"id":row["account_id"],"type":row["account_type"],
+              "secret":row["account_secret"],"groups":decode(&row["account_groups"],Value::Null),
+              "version":version}))
 }
 fn save(app: &App, c: &Connection, s: Login, models: Vec<String>) -> Result<Value> {
     let id = required(&s.provider, "id")?;
@@ -67,7 +80,7 @@ fn save(app: &App, c: &Connection, s: Login, models: Vec<String>) -> Result<Valu
     let secret = json!({"magpie":seal(app,id,&channel,&s.auth)?}).to_string();
     if !s.channel.is_empty() {
         if bound(c, id, &channel, &s.base)? != s.prior {
-            return Err(Error::conflict("连接期间账号已变更"));
+            return Err(Error::conflict("连接期间渠道配置或账号已变更，请重新连接"));
         }
         c.execute(
             "UPDATE accounts SET account_type=?,secret=?,updated_at=? WHERE id=?",
@@ -90,14 +103,26 @@ fn save(app: &App, c: &Connection, s: Login, models: Vec<String>) -> Result<Valu
     }
     Ok(json!({"mode":"connected","channel":channel,"models":models,"provider":describe(c,p)?}))
 }
-fn clean(list: &Value) -> Result<Vec<String>> {
+fn model_entries(list: &Value) -> Result<Vec<&str>> {
     if list.as_array().is_none_or(|a| a.len() > 1000) {
         return Err(Error::bad("请填写有效的模型列表"));
     }
-    Ok(keys::list_values(list)?
+    Ok(keys::list_entries(list)?
         .into_iter()
         .filter(|s| channels::valid_model(s))
         .collect())
+}
+fn connection_models(models: Vec<&str>) -> Result<Vec<String>> {
+    channels::check_public_models(models.iter().copied())?;
+    Ok(models.into_iter().map(str::to_owned).collect())
+}
+fn submitted_models(list: &Value) -> Result<Vec<String>> {
+    // Upstream discovery can discard unsupported IDs. A manual submission
+    // must be accepted as a whole or left available for correction.
+    if !list.is_array() {
+        return Err(Error::bad("请填写有效的模型列表"));
+    }
+    channels::submitted_models(list)
 }
 pub(super) async fn models(app: &App, id: &str, b: &Value) -> Result<Value> {
     let p = id.to_owned();
@@ -115,7 +140,14 @@ pub(super) async fn models(app: &App, id: &str, b: &Value) -> Result<Value> {
         15,
     )
     .await?;
-    Ok(json!({"models":clean(&items)?}))
+    // Discovery returns upstream IDs. Only a connection using them as
+    // public names must enforce case-insensitive uniqueness.
+    let mut seen = std::collections::HashSet::new();
+    let models = model_entries(&items)?
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .collect::<Vec<_>>();
+    Ok(json!({"models":models}))
 }
 pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
     let b = &cx.body;
@@ -133,6 +165,7 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
     } else {
         required(b, "session")?.to_owned()
     };
+    let mut submitted = None;
     let mut s = if first {
         let id = required(b, "provider")?.to_owned();
         let info = b.clone();
@@ -180,12 +213,20 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
             prior,
         }
     } else {
+        // Parse the user-supplied list outside the shared session lock.
+        // Only the matching step may consume the result or report its error.
+        let models = (!poll && b["cancel"] != true).then(|| submitted_models(&b["models"]));
         let mut sessions = app.market.sessions.lock().await;
-        if sessions
+        let session = sessions
             .get(&token)
-            .is_none_or(|s| s.owner != owner || s.expires <= now())
+            .filter(|s| s.owner == owner && s.expires > now())
+            .ok_or_else(|| Error::conflict("授权已结束"))?;
+        if let Some(models) = models
+            && session.mode == "models"
         {
-            return Err(Error::conflict("授权已结束"));
+            // Leave the pending step and its original expiration intact on
+            // a correctable validation error.
+            submitted = Some(models.map_err(|e| e.with_code("provider_models_invalid"))?);
         }
         sessions.remove(&token).unwrap()
     };
@@ -203,8 +244,8 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
         app.market.sessions.lock().await.insert(token, s);
         return Ok(json!({"ready":ready}));
     }
-    let models = if s.mode == "models" {
-        clean(&b["models"])?
+    let models = if let Some(models) = submitted {
+        models
     } else {
         if s.auth.is_null() {
             if s.mode == "auto" {
@@ -241,9 +282,11 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
             )
             .await?;
         s.auth = result["auth"].clone();
-        clean(&result["models"])?
+        connection_models(model_entries(&result["models"])?)?
     };
     if models.is_empty() {
+        // Only offer the manual step for an authorization we can store.
+        encoded_auth(&s.auth)?;
         s.mode = "models".into();
         let remaining = s.expires - now();
         app.market.sessions.lock().await.insert(token.clone(), s);
@@ -254,12 +297,16 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
         .run(move |c| write(c, |tx| save(&a, tx, s, models)))
         .await
 }
+// A diagnostic may persist a result only for the credential it actually
+// used. Report this request's committed refreshes, including worker frames.
+pub(crate) type Renewal = tokio::sync::watch::Sender<Option<String>>;
 struct Credential {
     app: App,
     id: String,
     name: String,
     aid: i64,
     token: String,
+    renewal: Option<Renewal>,
 }
 impl Credential {
     async fn update(&mut self, v: &Value) -> Result<()> {
@@ -270,10 +317,18 @@ impl Credential {
             self.aid,
             self.name.clone(),
         );
-        self.app.db.run(move|c|{
-      if c.execute("UPDATE accounts SET secret=json_set(secret,'$.magpie',?),updated_at=? WHERE id=? AND channel=? AND json_extract(secret,'$.magpie')=?",params![n,now(),aid,name,old])?!=1{return Err(Error::conflict("账号已更新，请重试"))}
-      Ok(())
-    }).await?;
+        self.app.db.run(move |c| {
+            if c.execute(
+                "UPDATE accounts SET secret=json_set(secret,'$.magpie',?),updated_at=? WHERE id=? AND channel=? AND json_extract(secret,'$.magpie')=?",
+                params![n,now(),aid,name,old],
+            )? != 1 {
+                return Err(Error::conflict("账号已更新，请重试"));
+            }
+            Ok(())
+        }).await?;
+        if let Some(renewal) = &self.renewal {
+            renewal.send_replace(Some(next.clone()));
+        }
         self.token = next;
         Ok(())
     }
@@ -285,6 +340,7 @@ pub(crate) struct Request<'a> {
     pub aid: i64,
     pub secret: &'a str,
     pub sealed: bool,
+    pub renewal: Option<Renewal>,
     pub body: &'a Value,
     pub timeout: u64,
 }
@@ -299,6 +355,7 @@ pub(crate) async fn send(app: &App, r: Request<'_>) -> Result<reqwest::Response>
         name: r.channel.into(),
         aid: r.aid,
         token: r.secret.into(),
+        renewal: r.renewal,
     };
     let stream = r.body["stream"] == true;
     let messages = p["messages"] == true;

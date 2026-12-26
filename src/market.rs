@@ -14,7 +14,7 @@ pub(crate) mod pages;
 mod runtime;
 mod updates;
 pub(crate) mod upload;
-pub(crate) use accounts::{Request, send};
+pub(crate) use accounts::{Renewal, Request, send};
 pub(crate) mod hooks;
 
 const FINGERPRINT: &str = "magpie-fingerprint-lab";
@@ -106,6 +106,9 @@ fn prior(c: &Connection, pkg: &str) -> Result<Value> {
 fn state_key(id: &str) -> String {
     format!("provider_plugin.{id}")
 }
+pub(crate) fn provider_state(c: &Connection, id: &str) -> Result<Value> {
+    setting(c, &state_key(id), json!({}))
+}
 fn native() -> Value {
     json!({"id":NATIVE,"name":"Anthropic Messages 反代","version":"1.0.0","base_url":"https://api.anthropic.com/v1","path":"/messages","summary":"接入 Messages 上游，支持流式响应、工具调用与缓存用量。"})
 }
@@ -139,7 +142,7 @@ pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
         }
     }
     for v in &mut items {
-        let state = setting(c, &state_key(text(&v["id"])), json!({}))?;
+        let state = provider_state(c, text(&v["id"]))?;
         v["installed"] = json!(state["version"].is_string());
         v["installed_version"] = state["version"].clone();
         v["enabled"] = json!(state["version"] == v["version"] && state["enabled"] == true);

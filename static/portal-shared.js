@@ -159,9 +159,12 @@
             clearToken();
             location.hash = "#/login";
           }
-          throw Object.assign(new Error(msg), { status:r.status });
+          throw Object.assign(new Error(msg), { status:r.status, code:j?.code });
         }
         if (j?.authenticated) setToken();
+        if (path.startsWith("/admin/pool") || path.startsWith("/admin/channels") || path.startsWith("/admin/gpt/import") ||
+            path.startsWith("/admin/groups/accounts"))
+          restorePoolIds(path.split("?")[0], j);
         return j;
       })).catch((error) => { if (expired) throw timeoutError(); throw error; })
       .finally(() => {
@@ -1356,13 +1359,45 @@
       if (exact !== undefined) delete row[field + "_str"];
     }
   }
-  function restoreMemberIds(group) {
-    const { key_user_ids: ids, key_user_ids_str: exact } = group;
+  function restoreIdList(row, field, message = "记录编号不完整，请刷新后重试") {
+    const ids = row[field], exact = row[field + "_str"];
     if (!Array.isArray(ids) || (exact !== undefined && (!Array.isArray(exact) || exact.length !== ids.length))) {
-      throw new Error("成员编号不完整，请刷新后重试");
+      throw new Error(message);
     }
     for (let i = 0; i < ids.length; i++) ids[i] = restoredId(ids[i], exact?.[i]);
-    delete group.key_user_ids_str;
+    delete row[field + "_str"];
+  }
+  function restoreMemberIds(group) {
+    restoreIdList(group, "key_user_ids", "成员编号不完整，请刷新后重试");
+  }
+  const poolStateLabel = row => row.channel_loaded === false ? "渠道未加载" :
+    row.schedulable === false && row.status_label === "可用" ? "不可调度" : row.status_label;
+
+  // The list, selection, confirmation and retry paths all use account IDs as
+  // keys. Restore them before a page can put a rounded value into a Set.
+  function restorePoolIds(path, data) {
+    const groups = row => {
+      if (row?.group_ids != null || row?.group_ids_str != null) restoreIdList(row, "group_ids");
+    };
+    if (path === "/admin/pool") restoreRowIds(data.accounts, ["id", "parent_account_id"]);
+    if (data.account?.id != null) restoreRecordIds(data.account, ["id", "parent_account_id"]);
+    if (path === "/admin/pool/options" && data.groups) restoreRowIds(data.groups, ["id"]);
+    for (const row of data.accounts || []) groups(row);
+    groups(data.account);
+    groups(data.channel);
+    for (const ch of data.channel_report?.channels || data.channels || []) {
+      groups(ch);
+      groups(ch.config);
+    }
+    if (path === "/admin/pool/preview") {
+      if (data.ids) restoreIdList(data, "ids");
+      else restoreRowIds(data.targets, ["id"]);
+    }
+    if (path === "/admin/pool/bulk") restoreRowIds(data.results, ["id"]);
+    if (data.account_ids) restoreIdList(data, "account_ids");
+    if (["/admin/gpt/import", "/admin/pool/pat/gpt", "/admin/pool/import", "/admin/pool/import/preview"].includes(path)) {
+      for (const item of data.items || []) restoreRecordIds(item, ["account_id"]);
+    }
   }
   // 先恢复精确编号，再检查同一批中是否出现重复行。
   function restoreRowIds(rows, fields) {
@@ -1454,15 +1489,15 @@
   };
 
   // 筛选、分页和重试共用同一套生命周期。可重叠的查询在 apply 中写入结果。
-  function useFetch(loader, apply) {
+  function useFetch(loader, apply, immediate = true) {
     const loading = ref(true), error = ref("");
     let version = 0;
-    async function reload() {
+    async function reloadWith(load) {
       const seq = ++version;
       loading.value = true;
       error.value = "";
       try {
-        const result = await loader();
+        const result = await load();
         if (seq === version && apply) apply(result);
       } catch (e) {
         if (seq === version) error.value = e.message || String(e);
@@ -1470,9 +1505,10 @@
         if (seq === version) loading.value = false;
       }
     }
-    onMounted(reload);
+    const reload = () => reloadWith(loader);
+    if (immediate) onMounted(reload);
     onUnmounted(() => { version++; });
-    return { loading, error, reload };
+    return { loading, error, reload, reloadWith };
   }
 
   const when = t => t ? absTime(t) : "—";
@@ -1975,7 +2011,7 @@
     Load, useFetch, when, options, rangeOptions, since, listStart,
     LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
     selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, useAdminDraftGuard, userLookup, adminPath,
-    isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreMemberIds, keyRecords, loadKeys,
+    isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreMemberIds, keyRecords, loadKeys, poolStateLabel,
     BASE: BASE, api: api, qs: qs, download: download,
     token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders, captureSession,
     usePageSession, sessionSignal, resetSessionUI,

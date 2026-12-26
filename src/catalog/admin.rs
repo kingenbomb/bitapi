@@ -1,4 +1,5 @@
 use super::*;
+use crate::channels::versions;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -34,21 +35,11 @@ pub(crate) fn history(c: &Connection, cx: &Call) -> Result<Value> {
 }
 
 fn editable(ch: &Value) -> bool {
-    ch["private"] != true && ch["type"] != "gpt" && int(&ch["shared_key"]) == 0
+    channels::ordinary_channel(ch)
 }
 
 fn upstream<'a>(ch: &'a Value, model: &'a str) -> &'a str {
     ch["model_map"][model].as_str().unwrap_or(model)
-}
-
-fn key_routes(c: &Connection) -> Result<Vec<Value>> {
-    rows(
-        c,
-        "SELECT id,channel,group_ids,json_extract(meta,'$.model_routes') routes,
-        CASE WHEN status='unchecked' OR coalesce(json_extract(meta,'$.admin_paused'),0)<>0 THEN 1 ELSE 0 END pending,
-        json_extract(meta,'$.shared_by') shared_by FROM accounts ORDER BY id",
-        [],
-    )
 }
 
 // The list and the DELETE transaction use the same snapshot. Usage counters,
@@ -90,15 +81,20 @@ pub(crate) fn delete_version(
             .to_string(),
         );
     }
-    for key in key_routes(c)? {
-        hash.update(key.to_string());
-    }
+    let mut members = versions::Members::default();
+    versions::visit(c, versions::Scope::Catalog, |keys, selection| {
+        members.add(keys, (selection.version(), keys.pending, &keys.shared_by))
+    })?;
+    members.write(&mut hash);
     Ok(hex::encode(hash.finalize()))
 }
 
 // Only publish summaries. The version also covers account membership and
 // overrides so an old confirmation can't detach a Key added in another tab.
 pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
+    read_snapshot(c, |tx| bindings_in(tx, model, false))
+}
+fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value> {
     let channels = channels::load(c)?;
     let groups = groups(c)?
         .into_iter()
@@ -110,37 +106,82 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let mut hash = Sha256::new();
-    hash.update(json!([model, groups, channels::key_groups(c)?]).to_string());
+    if !details_only {
+        hash.update(json!([model, groups, channels::key_groups(c)?]).to_string());
+    }
+    let mut details = Sha256::new();
+    details.update(json!([model, groups]).to_string());
     let bound_channels: BTreeMap<_, _> = channels
         .iter()
         .filter(|ch| channels::has(&ch["models"], model))
         .map(|ch| (text(&ch["name"]), ch))
         .collect();
+    let editable_channels: BTreeSet<_> = channels
+        .iter()
+        .filter(|ch| editable(ch))
+        .map(|ch| text(&ch["name"]))
+        .collect();
+    let mut rename_locked = bound_channels.values().any(|ch| !editable(ch));
     let mut counts = BTreeMap::<String, (usize, usize, usize, usize)>::new();
-    for key in key_routes(c)? {
-        let channel = text(&key["channel"]);
-        let count = counts.entry(channel.to_string()).or_default();
-        count.0 += 1;
-        let routes = channels::key_routes(&key["routes"]);
+    let bound = bound_channels.keys().copied().collect::<Vec<_>>();
+    let scope = if details_only {
+        versions::Scope::Details(&bound)
+    } else {
+        versions::Scope::Catalog
+    };
+    let mut full_members = versions::Members::default();
+    let mut detail_members = versions::Members::default();
+    versions::visit(c, scope, |keys, selection| {
+        let channel = keys.channel.as_str();
+        let count = counts.entry(keys.channel.clone()).or_default();
+        let n = keys.ids.len();
+        count.0 += n;
+        let routes = &selection.routes;
+        // Changing a target can make a donation inactive without releasing
+        // the fixed public ID recorded when the contribution was verified.
+        if !rename_locked
+            && keys.shared_by.is_some()
+            && routes.get(model).is_some()
+            && editable_channels.contains(channel)
+        {
+            rename_locked = true;
+        }
         if !routes.is_object() {
-            count.1 += 1;
+            count.1 += n;
         } else if bound_channels
             .get(channel)
-            .is_some_and(|ch| channels::key_target(ch, &routes, model).is_some())
+            .is_some_and(|ch| channels::key_target(ch, routes, model).is_some())
         {
-            count.2 += 1;
-            if !key["shared_by"].is_null() {
-                count.3 += 1;
+            count.2 += n;
+            if keys.shared_by.is_some() {
+                count.3 += n;
             }
         }
         // Changing a channel binding resets all its key selections.
-        hash.update(json!([key["id"], channel, routes, key["group_ids"]]).to_string());
-    }
+        if !details_only {
+            full_members.add(keys, selection.version())?;
+        }
+        if bound_channels.contains_key(channel) {
+            detail_members.add(keys, (routes.is_object(), &routes[model]))?;
+        }
+        Ok(())
+    })?;
+    full_members.write(&mut hash);
+    detail_members.write(&mut details);
     let mut options = vec![];
     for ch in &channels {
         let name = text(&ch["name"]);
         let (keys, inheriting, overrides, shared) = counts.get(name).copied().unwrap_or_default();
         let bound = bound_channels.contains_key(name);
+        if details_only && !bound {
+            continue;
+        }
+        // Adding a binding resets existing Keys even on a previously unbound
+        // channel. Bound definitions are already included via details below.
+        if !bound && editable_channels.contains(name) {
+            serde_json::to_writer(&mut hash, &(name, &ch["models"], &ch["model_map"]))
+                .map_err(|_| Error::internal())?;
+        }
         let default = channels::has(ch.get("default_models").unwrap_or(&ch["models"]), model);
         options.push(
             json!({"name":name,"type":ch["type"],"editable":editable(ch),"bound":bound,
@@ -152,7 +193,9 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
     let links = pricing::list(c)?.links;
     for (target, source) in links {
         if target == model || source == model {
-            hash.update(json!([target, source]).to_string());
+            let link = json!([target, source]).to_string();
+            hash.update(&link);
+            details.update(&link);
         }
     }
     let policies = channels::policies(c)?;
@@ -163,11 +206,48 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
         .filter(|(_, p)| p["replacement"] == model)
         .map(|(id, _)| id)
         .collect::<Vec<_>>();
+    // Non-destructive edits do not depend on other channels' Key settings.
+    // Keep the full version for operations that can reset or move selections.
+    for option in options.iter().filter(|o| o["bound"] == true) {
+        let ch = bound_channels[text(&option["name"])];
+        serde_json::to_writer(&mut details, &(option, &ch["models"], &ch["model_map"]))
+            .map_err(|_| Error::internal())?;
+    }
+    details.update(json!([prices, references, policies[model]["revision"]]).to_string());
+    // A full confirmation must also expire when a bound channel changes the
+    // set from which a previously inheriting Key would form its selection.
+    let details = details.finalize();
+    let details_version = format!("details-{}", hex::encode(details));
+    if details_only {
+        return Ok(json!({"details_version":details_version}));
+    }
     hash.update(json!([options, prices, references, policies[model]["revision"]]).to_string());
+    hash.update(details);
     Ok(
-        json!({"channels":options,"groups":groups,"prices":prices.len(),"references":references,
+        json!({"channels":options,"groups":groups,"prices":prices.len(),"references":references,"rename_locked":rename_locked,
+        "details_version":details_version,
         "version":hex::encode(hash.finalize()),"revision":int(&policies[model]["revision"])}),
     )
+}
+
+fn matches_binding_version(
+    c: &Connection,
+    model: &str,
+    expected: &Value,
+    details_only: bool,
+) -> Result<bool> {
+    let Some(expected) = expected.as_str() else {
+        return Ok(false);
+    };
+    if expected.starts_with("details-") {
+        return Ok(details_only && expected == bindings_in(c, model, true)?["details_version"]);
+    }
+    // An unprefixed value can be a full confirmation or a legacy details
+    // digest. Both are computed by a single pass through the bound keys.
+    let both = bindings_in(c, model, false)?;
+    Ok(both["version"] == expected
+        || (details_only
+            && text(&both["details_version"]).strip_prefix("details-") == Some(expected)))
 }
 
 fn record(
@@ -229,6 +309,8 @@ enum Mapping<'a> {
 // deletions must preserve unrelated restrictions, including empty selections.
 fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Value]) -> Result<()> {
     let mut updates = BTreeMap::new();
+    let mut renamed = BTreeSet::new();
+    let mut reset = BTreeSet::new();
     let limits = channels::key_groups(c)?;
     for edit in edits {
         let name = required(edit, "channel")?;
@@ -291,11 +373,15 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
                 let dest = edit.unwrap_or_else(|| Some(upstream(ch, old)));
                 map.remove(old);
                 if let Some(id) = dest {
+                    if old != name {
+                        renamed.insert(channel);
+                    }
                     if let Some(at) = models.iter().position(|s| s == old) {
                         models[at] = name.to_owned();
                     } else {
                         models.push(name.to_owned());
                     }
+                    channels::check_public_models(models.iter().map(String::as_str))?;
                     if name != id {
                         map.insert(name.to_owned(), json!(id));
                     }
@@ -314,57 +400,109 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
             ],
         )?;
         if edit.is_some() {
-            channels::reset_key_overrides(c, channel, &limits[channel])?;
+            reset.insert(channel);
         }
     }
-    if matches!(action,Mapping::Save(old,new) if new==old) {
-        return Ok(());
+    // A rename and an upstream edit can arrive together. Check the original
+    // selections for aliases and donated references before any channel reset.
+    if !matches!(action,Mapping::Save(old,new) if new==old) {
+        update_key_routes(c, channels, action, &renamed, &reset)?;
     }
-    for row in rows(
+    for channel in reset {
+        channels::reset_key_overrides(c, channel, &limits[channel])?;
+    }
+    Ok(())
+}
+
+fn update_key_routes(
+    c: &Connection,
+    channels: &[Value],
+    action: Mapping<'_>,
+    renamed: &BTreeSet<&str>,
+    reset: &BTreeSet<&str>,
+) -> Result<()> {
+    let editable_channels = channels
+        .iter()
+        .filter(|ch| editable(ch))
+        .map(|ch| text(&ch["name"]))
+        .collect::<BTreeSet<_>>();
+    let target = match action {
+        Mapping::Save(_, name) => name.to_lowercase(),
+        Mapping::Remove(_) => String::new(),
+    };
+    // Check collisions before any reset, even on Keys that never selected
+    // the old ID. Group identical selections and fetch full metadata only
+    // for the accounts whose selection actually needs a rewrite.
+    let mut edits = Vec::new();
+    let mut cache = channels::selections::SelectionCache::default();
+    channels::selections::visit_explicit(
         c,
-        "SELECT id,channel,meta FROM accounts WHERE json_extract(meta,'$.model_routes') IS NOT NULL",
-        [],
-    )? {
-        if !channels
-            .iter()
-            .any(|ch| ch["name"] == row["channel"] && editable(ch))
-        {
-            continue;
-        }
-        let mut meta = decode(&row["meta"], Value::Null);
-        if !meta["shared_by"].is_null() {
-            if let Mapping::Save(old, _) = action
-                && meta["model_routes"].get(old).is_some()
-            {
-                return Err(Error::conflict("共享 Key 只可使用已验证的原型号，不能改名"));
-            }
-            continue;
-        }
-        let Some(map) = meta["model_routes"].as_object_mut() else {
-            continue;
-        };
-        match action {
-            Mapping::Remove(names) => {
-                let len = map.len();
-                map.retain(|name, _| !names.contains(name.as_str()));
-                if len == map.len() {
-                    continue;
-                }
-            }
-            Mapping::Save(old, name) => {
-                let Some(dest) = map.remove(old) else {
-                    continue;
+        "SELECT id,channel,meta FROM accounts WHERE channel IN (SELECT value FROM json_each(?))",
+        &[Value::String(json!(editable_channels).to_string())],
+        |channel, raw, ids| {
+            let (affected, conflict) = *cache.resolve(channel, raw, |routes| {
+                let Some(map) = routes.as_object() else {
+                    return (false, false);
                 };
-                if map.keys().any(|m| m.eq_ignore_ascii_case(name)) {
-                    return Err(Error::conflict("Key 已存在同名映射"));
+                match action {
+                    Mapping::Save(old, _) => {
+                        let selected = map.contains_key(old);
+                        let collision = (selected || renamed.contains(channel))
+                            && map
+                                .keys()
+                                .any(|id| id != old && id.to_lowercase() == target);
+                        (selected, collision)
+                    }
+                    Mapping::Remove(names) => {
+                        (map.keys().any(|id| names.contains(id.as_str())), false)
+                    }
                 }
-                map.insert(name.to_owned(), dest);
+            });
+            if conflict {
+                return Err(Error::conflict("Key 已存在同名映射"));
             }
+            if affected {
+                channels::selections::visit_ids(ids, |id| edits.push(id))?;
+            }
+            Ok(())
+        },
+    )?;
+    for ids in edits.chunks(128) {
+        for row in rows(
+            c,
+            "SELECT id,channel,meta FROM accounts WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
+            [json!(ids).to_string()],
+        )? {
+            let channel = text(&row["channel"]);
+            let mut meta = pool::account_meta(&row["meta"]);
+            if !meta["shared_by"].is_null() {
+                if matches!(action, Mapping::Save(..)) {
+                    return Err(Error::conflict("共享 Key 只可使用已验证的原型号，不能改名"));
+                }
+                continue;
+            }
+            if reset.contains(channel) {
+                continue;
+            }
+            let Some(map) = meta["model_routes"].as_object_mut() else {
+                continue;
+            };
+            match action {
+                Mapping::Remove(names) => {
+                    map.retain(|name, _| !names.contains(name.as_str()));
+                }
+                Mapping::Save(old, name) => {
+                    let Some(dest) = map.remove(old) else {
+                        continue;
+                    };
+                    map.insert(name.to_owned(), dest);
+                }
+            }
+            c.execute(
+                "UPDATE accounts SET meta=?,updated_at=? WHERE id=?",
+                params![meta.to_string(), now(), int(&row["id"])],
+            )?;
         }
-        c.execute(
-            "UPDATE accounts SET meta=?,updated_at=? WHERE id=?",
-            params![meta.to_string(), now(), int(&row["id"])],
-        )?;
     }
     Ok(())
 }
@@ -511,14 +649,14 @@ fn move_prices(c: &Connection, from: &str, to: &str, uid: i64) -> Result<()> {
 
 pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
     let name = required(b, "model")?;
-    let aid = int(&b["account_id"]);
+    let aid = portal::record_id(&b["account_id"]).unwrap_or(0);
     let add = b["allowed"]
         .as_bool()
         .ok_or_else(|| Error::bad("请选择是否映射此模型"))?;
     write(c, |tx| {
         let row = one(
             tx,
-            "SELECT channel,meta FROM accounts WHERE id=? AND json_type(secret,'$.api_key')='text'",
+            "SELECT channel,meta,secret FROM accounts WHERE id=? AND json_type(secret,'$.api_key')='text'",
             [aid],
         )?;
         let channels = channels::load(tx)?;
@@ -532,10 +670,11 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
             .iter()
             .find(|ch| ch["name"] == row["channel"] && editable(ch))
             .ok_or_else(|| Error::conflict("此 Key 未绑定对应渠道"))?;
-        let mut meta = decode(&row["meta"], Value::Null);
-        if !meta["shared_by"].is_null()
+        let mut meta = pool::account_meta(&row["meta"]);
+        if !pool::supports_account_edits(&decode(&row["secret"], Value::Null))
+            || !meta["shared_by"].is_null()
             || (b.get("channel").is_some() && b["channel"] != row["channel"])
-            || b["version"] != bindings(tx, name)?["version"]
+            || !matches_binding_version(tx, name, &b["version"], true)?
             || b["expected_model_routes"] != meta["model_routes"]
         {
             return Err(Error::conflict("Key 或模型已变化，请重新读取"));
@@ -543,37 +682,36 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         if !channels::has(&ch["models"], name) {
             return Err(Error::bad("请先在渠道中绑定该模型"));
         }
-        let mut routes = meta["model_routes"].clone();
-        if routes.is_null() {
-            routes = json!({});
-            for id in keys::list_values(&ch["models"])? {
-                routes[&id] = json!(upstream(ch, &id));
-            }
+        let dest = upstream(ch, name);
+        if b.get("upstream").is_some_and(|v| v != dest) {
+            return Err(Error::bad("上游 ID 须与渠道映射一致"));
         }
-        let map = routes.as_object_mut().ok_or_else(Error::internal)?;
-        map.retain(|id, target| channels::has(&ch["models"], id) && target == upstream(ch, id));
-        if map.contains_key(name) == add {
+        if channels::key_target(ch, &meta["model_routes"], name).is_some() == add {
             return Err(Error::conflict("Key 映射已变化，请刷新"));
         }
+        // Freeze inherited defaults once, but leave unrelated historical
+        // selections intact when editing just one model on an explicit Key.
+        if meta["model_routes"].is_null() {
+            let routes = channels::selected_routes(ch, &Value::Null);
+            meta.as_object_mut()
+                .ok_or_else(Error::internal)?
+                .insert("model_routes".into(), routes);
+        }
+        let map = meta["model_routes"]
+            .as_object_mut()
+            .ok_or_else(Error::internal)?;
         if add {
-            let dest = upstream(ch, name);
-            if b.get("upstream").is_some_and(|v| v != dest) {
-                return Err(Error::bad("上游 ID 须与渠道映射一致"));
-            }
+            pool::check_key_target(tx, text(&row["channel"]), name, dest)?;
             map.insert(name.to_owned(), json!(dest));
+            channels::check_public_models(map.keys().map(String::as_str))?;
         } else {
+            // An explicit opt-out of the last mapping must never enable inherited defaults.
             map.remove(name);
         }
-        if map.is_empty() {
-            // An explicit opt-out of the last mapping must never enable inherited defaults.
-            meta["model_routes"] = routes;
-            tx.execute(
-                "UPDATE accounts SET meta=?,updated_at=? WHERE id=?",
-                params![meta.to_string(), now(), aid],
-            )?;
-        } else {
-            pool::save(tx, &json!({"model_routes":routes}), Some(aid))?;
-        }
+        tx.execute(
+            "UPDATE accounts SET meta=?,updated_at=? WHERE id=?",
+            params![meta.to_string(), now(), aid],
+        )?;
         let mut next = if old.is_null() {
             policy(&json!({"model":name,"revision":0,"published":true}))?
         } else {
@@ -728,7 +866,12 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
             || !route_edits.is_empty()
             || !group_edits.is_empty()
             || b.get("version").is_some())
-            && b["version"] != bindings(tx, if creating { "" } else { from })?["version"]
+            && !matches_binding_version(
+                tx,
+                if creating { "" } else { from },
+                &b["version"],
+                !creating && !rename && route_edits.is_empty() && group_edits.is_empty(),
+            )?
         {
             return Err(Error::conflict(
                 "渠道、Key、授权或定价已变化，请重新打开模型",

@@ -27,6 +27,21 @@ test("health checks target one eligible model per channel or all distinct channe
   assert.deepEqual(ready(probePlan([channels[1]],"channel")), ["offline/first"]);
 });
 
+test("channel checks skip models without a matching key and preserve active status counts", ()=>{
+  const {probePlan, availableCount} = probes();
+  const west = { name:"west", models:["alpha","beta"], available_models:["beta"], pool:{active:2,available:1} };
+  const east = { name:"east", models:["beta"], available_models:[], pool:{active:1,available:0} };
+  assert.equal(availableCount(west), 1);
+  assert.equal(availableCount(east), 0);
+  assert.equal(availableCount({pool:{active:3}}), 3);
+  for (const scope of ["first","all","channel"]) {
+    const plan = probePlan([west,east], scope);
+    assert.deepEqual(ready(plan), ["west/beta"]);
+    assert.equal(plan.rows.find(r=>r.channel==="east").skip, "无可用账号");
+  }
+  assert.equal(west.pool.active, 2);
+});
+
 test("channel checks respect the concurrency cap, retain failures and stop dispatching queued probes",async ()=>{
   const active = new Set(), calls = [];
   let peak = 0;

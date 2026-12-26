@@ -1021,7 +1021,7 @@
       const users=lookup("key_user_ids","/admin/users","users",u=>u.email+" #"+u.id);
       const channel=ref(null), selecting=ref(false);
       const allowsGroup=c=>!c?.group_ids || c.group_ids.includes(editing.value?.id);
-      const canBindAccount=row=>!(row.managed || row.can_map_models && row.channel!=="gpt") ||
+      const canBindAccount=row=>!(row.managed || row.can_map_models && row.channel_type!=="gpt") ||
         allowsGroup(chans.value.find(c=>c.channel===row.channel));
       const channelOptions=computed(()=>chans.value.map(c=>{
         const total=allowsGroup(c)?c.total:c.total-c.managed;
@@ -1512,7 +1512,7 @@
       };
       const original = computed(() => draft.value?.original || "");
       const renamed = computed(() => !!original.value && id.value !== original.value);
-      const locked = computed(() => bindings.value?.channels.some(a => a.bound && (!a.editable || a.shared)));
+      const locked = computed(() => !!bindings.value?.rename_locked);
       const keyEdit=ref(null);
       const allowed = g => !!id.value && (g.allow ?? !draft.value.excluded_groups.includes(g.id));
       const shownGroups = computed(() => (bindings.value?.groups || []).filter(g=>g.name.toLowerCase().includes((groupFilter.value||"").toLowerCase())));
@@ -1534,8 +1534,11 @@
       };
       const add = name => attach(bindings.value.channels.find(a=>a.name===name));
       const remaining = computed(() => routes.value.filter(a=>attached(a) && !a.disabled && !draft.value.disabled_channels.includes(a.name)));
-      const routeChanges = computed(() => routes.value.filter(a=>a.editable && (a.default !== a.mapped || (a.mapped && a.default && a.dest.trim()!==a.upstream)))
-        .map(a=>({channel:a.name,upstream:a.mapped ? (a.dest.trim() || original.value || id.value) : null})));
+      const routeChanges = computed(() => routes.value.flatMap(a=>{
+        if (!a.editable) return [];
+        const upstream = a.mapped ? (a.dest.trim() || original.value || id.value) : null;
+        return upstream === (a.default ? a.upstream : null) ? [] : [{channel:a.name,upstream}];
+      }));
       const groupChanges = computed(() => (bindings.value?.groups || []).filter(g=>g.allow!=null).map(g=>({id:g.id,allowed:g.allow})));
       const fields = () => {
         const { title, provider, description, featured, published, disabled_channels, revision, display_order, replacement } = draft.value;
@@ -1576,7 +1579,9 @@
         try {
           const body=fields();
           if (!r.fresh) body.original_model=original.value;
-          await api(r.fresh?"POST":"PUT","/admin/models",{...body,version:bindings.value.version});
+          const detailsOnly = !r.fresh && !renamed.value && !body.route_changes.length && !body.group_changes.length;
+          const version = (detailsOnly && bindings.value.details_version) || bindings.value.version;
+          await api(r.fresh?"POST":"PUT","/admin/models",{...body,version});
           if (r.fresh||renamed.value){q.value=model;state.value=null;}
           saving.value=false; close();
           await s.reload();
@@ -1585,6 +1590,11 @@
         finally { saving.value=false; }
       };
       const price = (r,gid) => {target.value={model:r.model,group_id:gid};};
+      const accountTarget = (account, model, fallback) => {
+        const gpt = account.channel_type === "gpt";
+        const mapping = gpt ? account.gpt_settings?.model_mapping : account.model_routes;
+        return typeof mapping?.[model] === "string" ? mapping[model] : gpt ? model : fallback;
+      };
       const readKeys=async (page=1) => {
         const token=++readSeq;
         Object.assign(keys,{loading:true,page,rows:[],error:""});
@@ -1616,7 +1626,7 @@
         saving.value=true;
         try{
           await api("PATCH","/admin/models/key",{account_id:k.id,channel:keys.channel,expected_model_routes:k.model_routes,
-            model:original.value,allowed:!remove,version:bindings.value.version});
+            model:original.value,allowed:!remove,version:bindings.value.details_version || bindings.value.version});
           keyEdit.value=null;
           msg.success("已更新 Key 映射");
           await refresh();
@@ -1630,7 +1640,7 @@
       return { data, group, q, gid, rulesOpen, closeRules, state, page, states, colors, counts, stateOpts, filtered, rows,
         draft,saving,edit,save,toggle,remaining,adminLink,rateText,source,select,POLICY,officialBinding,applyOfficial,
         id,original,tab,bindings,locked,renamed,shownGroups,groupFilter,countGroups,allowed,routes,choices,attach,attached,add,selected,
-        close,renaming,price,target,refresh,keys,readKeys,expand,setupIds,dirty,changeKey,saveKey,keyEdit,pending,
+        close,renaming,price,target,refresh,keys,readKeys,accountTarget,expand,setupIds,dirty,changeKey,saveKey,keyEdit,pending,poolStateLabel:P.poolStateLabel,
         chosen,choose,clear,pageCount,remove,busy,deleting,...s };
     },
     template: `
@@ -1765,8 +1775,8 @@
           <div v-else-if="keys.error" class="catalog-danger">{{keys.error}} <button class="channel-action" @click="readKeys()">重试</button></div>
           <n-empty v-else-if="!keys.rows.length" description="没有匹配的账号"/>
           <div class="catalog-route" v-for="k in keys.rows" :key="k.id">
-            <div><strong>{{k.name||k.identity}}</strong> · {{k.status_label}}
-              <div class="catalog-meta">{{ k.model_routes?'独立映射':a.editable?'跟随渠道':'固定来源' }} · {{k.models.includes(original)?'已映射 → '+(k.model_routes?.[original]||a.upstream):'未映射此型号'}}</div>
+            <div><strong>{{k.name||k.identity}}</strong> · {{poolStateLabel(k)}}
+              <div class="catalog-meta">{{ k.channel_type==='gpt'?'GPT 策略':k.model_routes?'独立映射':a.editable?'跟随渠道':'固定来源' }} · {{k.models.includes(original)?'已映射 → '+accountTarget(k,original,a.upstream):'未映射此型号'}}</div>
             </div>
             <n-space v-if="k.can_map_models">
               <n-button v-if="a.editable && a.mapped" size="small" :disabled="dirty||draft.fresh" :type="k.models.includes(original)?'error':'primary'" text @click="changeKey(a,k)">{{k.models.includes(original)?'解除映射':'添加映射'}}</n-button>
@@ -3798,24 +3808,30 @@
       const poolChannels = ref([]);
       const poolError = ref("");
       const updatedAt = ref(null);
-      const s = useFetch(() => Promise.all([
-        api("GET","/admin/stats?days="+days.value),
-        api("GET","/admin/channels").catch(e=>({error:e.message})),
-        api("GET","/ops/desk/sources").catch(e=>({error:e.message})),
-      ]),([stats,channels,work])=>{
+      // Changing the trend period also works while the initial inventory is
+      // in flight. Only explicit dashboard refreshes request it again.
+      let resources;
+      const trend=()=>Promise.all([api("GET","/admin/stats?days="+days.value), resources]);
+      const s = useFetch(() => {
+        resources = Promise.all([
+          api("GET","/admin/channels?view=stock").catch(e=>({error:e.message})),
+          api("GET","/ops/desk/sources").catch(e=>({error:e.message})),
+        ]);
+        return trend();
+      },([stats,[channels,work]])=>{
         pending.value=work;
         d.value=stats;
         updatedAt.value=Date.now()/1000;
         poolChannels.value=channels.channels || [];
         poolError.value=channels.error || "";
       });
-      watch(days, () => s.reload());
+      watch(days, () => s.reloadWith(trend));
       const w = (k) => (d.value.windows || {})[k] || {};
       const u = (k) => w(k).usage || {};
       const users = computed(() => d.value.users || {});
       const bal = computed(() => d.value.balances || {});
       const pool = computed(() => poolChannels.value.reduce((out, channel) => {
-        out.active += Number((channel.pool || {}).active || 0);
+        out.active += availableCount(channel);
         out.total += Number((channel.pool || {}).total || 0);
         out.online += channel.disabled ? 0 : 1;
         return out;
@@ -3881,7 +3897,7 @@
               (r.status && r.status !== "active" ? " · 已禁用" : "")) },
       ].concat(aggCols("").slice(1));
 
-      return Object.assign({ d, days, cards, pending, cachePanel, refreshDashboard:()=>{s.reload();cachePanel.value?.load();}, poolChannels, poolError, pool, updatedAt,
+      return Object.assign({ d, days, cards, pending, cachePanel, refreshDashboard:()=>{s.reload();cachePanel.value?.load();}, poolChannels, poolError, pool, updatedAt, availableCount,
         month:computed(()=>w("month")),aggCols,userCols,nf,adminLink,MONO,absTime,usageAmount:P.usageAmount,last,lastLink },s);
     },
     template: `
@@ -3955,8 +3971,8 @@
         ]"/>
         <div class="admin-pool-list">
           <a v-for="channel in poolChannels.slice(0, 6)" :key="channel.name" class="admin-pool-row" :href="adminLink('pool',{section:'channels',channel:channel.name})">
-            <div><strong>{{ channel.name }}</strong><small>{{ channel.disabled ? '已下线' : '已上线' }} · {{ (channel.models || []).length }} 个模型</small></div>
-            <span :style="MONO">{{ nf((channel.pool || {}).active || 0) }} / {{ nf((channel.pool || {}).total || 0) }}</span>
+            <div><strong>{{ channel.name }}</strong><small>{{ channel.disabled ? '已下线' : '已上线' }} · {{ channel.model_count ?? channel.models?.length ?? 0 }} 个模型</small></div>
+            <span :style="MONO">{{ nf(availableCount(channel)) }} / {{ nf((channel.pool || {}).total || 0) }}</span>
           </a>
         </div>
         <n-empty v-if="!poolChannels.length" description="尚未配置渠道" size="small"/>
@@ -3998,10 +4014,11 @@
   const blankChannel = () => ({ type: "openai", video_specs:"", name: "", base_url: "", chat_path: "/chat/completions",
     models: "", model_map: "", headers: "", param_override: "", timeout: 0, key_concurrency: 0, notes: "", group_ids: [] });
 
-  const channelBase = (value) => {
-    let base = value.trim().replace(/\/+$/, "");
-    if (/^[\w.-]+\.[\w-]+(?::\d+)?(?:\/|$)/.test(base)) base = "https://" + base;
-    return base.replace(/\/(?:models|responses|chat\/completions|images\/generations|videos\/generations|audio\/speech)$/, "");
+  const channelAddress = (value) => {
+    let url = value.trim().replace(/\/+$/, "");
+    if (/^[\w.-]+\.[\w-]+(?::\d+)?(?:\/|$)/.test(url)) url = "https://" + url;
+    const path = url.match(/\/(?:models|responses|chat\/completions|images\/generations|videos\/generations|audio\/speech)$/)?.[0] || "";
+    return { url, base: url.slice(0, url.length - path.length), path };
   };
   const channelUrl = value => {
     try { return new URL(value); } catch { return null; }
@@ -4086,6 +4103,7 @@
         try {
           const result=await api("POST","/admin/models/options",{group_id:preview.value,models:props.value.map(p=>p.model).filter(Boolean).slice(0,1000)});
           if (token!==seq) return;
+          if(result.group)P.restoreRecordIds(result.group,["id"]);
           options.value=result.options; group.value=result.group; version.value=result.version; priceError.value="";
           // Pin deletion revisions at editor open. A later price refresh cannot
           // authorize a model deletion that occurred while the form was open.
@@ -4260,8 +4278,27 @@
     Vue.onUnmounted(clear);
     return {available,base,loading,error,fetchModels,clear};
   }
-  const importedIds = result => [...new Set(result.account_ids || (result.items||[])
+  const importedIds = result => result.preview ? [] : [...new Set(result.account_ids || (result.items||[])
     .filter(i=>["imported","updated"].includes(i.action)).map(i=>i.account_id).filter(Boolean))];
+  // A historical selection can hide part of the GPT policy from the
+  // callable catalog. Edit the policy without widening that selection.
+  const gptPolicyModels = account => {
+    const settings=account.gpt_settings;
+    if(settings?.model_whitelist?.length)return [...new Set(settings.model_whitelist)];
+    return [...new Set([...account.models,...Object.keys(settings?.model_mapping||{})])];
+  };
+  const editedGptPolicy = (account, pairs) => {
+    const before=new Set(gptPolicyModels(account)), policy=account.gpt_settings||{};
+    const kept=Object.entries(policy.model_mapping||{}).filter(([name])=>!before.has(name));
+    // Keep implicit names implicit. Adding an identity mapping for a dormant
+    // whitelist entry would make it visible without an upstream manifest.
+    const edits=pairs.filter(({model,upstream})=>model!==upstream || !before.has(model) ||
+      Object.hasOwn(policy.model_mapping||{},model));
+    const next={...policy,model_mapping:{...Object.fromEntries(kept),...toRoutes(edits)}};
+    if(account.status==="unchecked" || before.size!==pairs.length || pairs.some(p=>!before.has(p.model)))
+      next.model_whitelist=pairs.map(p=>p.model);
+    return next;
+  };
   const AccountSetup = {
     props:["ids"],emits:["close","saved"],components:{ModelBindings,AdminEditor},
     setup(props,{emit}) {
@@ -4293,14 +4330,21 @@
         try {
           const [r,o]=await Promise.all([api("GET",path()),api("GET","/admin/pool/options")]);
           if(token!==seq)return;
-          row.value=r.account;opts.value=o;
-          const a=row.value;
+          const a=r.account;
+          if(a.channel_type!=="gpt" && a.can_map_models){
+            const selected=o.channels.find(c=>c.name===a.channel);
+            if(!selected || !a.model_version || selected.model_version!==a.model_version){
+              error.value="渠道或模型已变化，请重新读取";
+              return;
+            }
+          }
+          row.value=a;opts.value=o;
           groupIds.value=[...(a.group_ids||[])];
           activate.value=a.status==="unchecked" && !a.paused;
-          const gpt=a.channel==="gpt";
+          const gpt=a.channel_type==="gpt";
           inherit.value=!gpt && !a.model_routes;
           changed.value=false;
-          pairs.value=gpt?modelPairs(a.models,a.gpt_settings?.model_mapping):inherit.value?defaults.value:modelPairs(a.models,a.model_routes);
+          pairs.value=gpt?modelPairs(gptPolicyModels(a),a.gpt_settings?.model_mapping):inherit.value?defaults.value:modelPairs(a.models,a.model_routes);
           if(gpt && a.status==="unchecked" && !a.gpt_settings?.model_whitelist?.length){
             pairs.value=[];inherit.value=false;changed.value=true;
           }
@@ -4325,34 +4369,49 @@
           groupIds.value=[...keep,...current.filter(id=>!a.group_ids.includes(id) && !keep.includes(id))];
           a.group_ids=current;
           a.paused=r.account.paused;
-          opts.value=o;error.value="";
+          if(a.paused)activate.value=false;
+          // Refresh group membership without silently accepting a newer model list.
+          opts.value.groups=o.groups;error.value="";
           msg.success("已刷新分组和账号绑定");
         }catch(e){msg.error(e.message);}
         finally{if(row.value===a)loading.value=false;}
       };
       Vue.onMounted(read);Vue.onUnmounted(()=>{++seq;});
       const next=()=>{if(pos.value+1===props.ids.length)emit("close");else {++pos.value;void read();}};
+      const groupsOnly = computed(()=>row.value?.channel_type!=="gpt" && !changed.value &&
+        !(row.value?.status==="unchecked" && activate.value));
+      const selectionProblem = computed(()=>groupsOnly.value ? "" :
+        pairs.value.length ? routeProblem(pairs.value) : "请选择可用模型");
       const save=async()=>{
         if(saving.value||loading.value||fetcher.loading.value||!row.value?.can_map_models)return;
-        if(!pairs.value.length || routeProblem(pairs.value))return msg.warning(routeProblem(pairs.value)||"请选择可用模型");
+        if(selectionProblem.value)return msg.warning(selectionProblem.value);
         const a=row.value,body={group_ids:groupIds.value,expected_group_ids:a.group_ids};
-        if(a.channel==="gpt")Object.assign(body,mappingChanges(pairs.value));
-        if(a.channel==="gpt" && changed.value){
-          body.gpt_settings={...a.gpt_settings,model_whitelist:pairs.value.map(p=>p.model),model_mapping:toRoutes(pairs.value)};
-        } else if(a.channel!=="gpt" && changed.value){
+        if(a.channel_type==="gpt"){
+          Object.assign(body,mappingChanges(pairs.value));
+          if(changed.value)body.gpt_settings=editedGptPolicy(a,pairs.value);
+        } else {
           body.expected_model_routes=a.model_routes;
-          body.model_routes=inherit.value?null:toRoutes(pairs.value);
+          body.expected_model_version=a.model_version;
+          if(changed.value)body.model_routes=inherit.value?null:toRoutes(pairs.value);
         }
-        if(a.status==="unchecked" && activate.value)body.status="active";
+        if(a.status==="unchecked" && activate.value) {
+          body.status="active";
+          body.expected_status=a.status;
+          body.expected_paused=false;
+        }
         saving.value=true; error.value="";
         try {
-          await api("PATCH",path(),body);previous.value=pairs.value.map(({model,upstream})=>({model,upstream}));emit("saved",a.id);msg.success("已保存 "+pairs.value.length+" 项模型映射与分组");next();
+          await api("PATCH",path(),body);
+          previous.value=pairs.value.map(({model,upstream})=>({model,upstream}));
+          emit("saved",a.id);
+          msg.success(groupsOnly.value?"已保存分组，模型选择保持不变":"已保存 "+pairs.value.length+" 项模型映射与分组");
+          next();
         } catch(e){error.value=e.message;}
         finally{saving.value=false;}
       };
       return {row,pos,pairs,error,groupIds,groups,channelGroups,followsGroups,saving,loading,inherit,activate,defaults,choices,pickModels,
         ...{available:fetcher.available,detecting:fetcher.loading,detectError:fetcher.error,fetchModels:fetcher.fetchModels},
-        opts,next,read,refreshGroups,save,adminLink,routeProblem,previous,reusable,changed,update:v=>{
+        opts,next,read,refreshGroups,save,adminLink,routeProblem,selectionProblem,previous,reusable,changed,update:v=>{
           if(v.length!==pairs.value.length || v.some((r,i)=>r.model!==pairs.value[i].model || r.upstream!==pairs.value[i].upstream)){
             inherit.value=false;
             changed.value=true;
@@ -4360,8 +4419,8 @@
           pairs.value=v;
         }};
     },
-    template:`<AdminEditor :show="true" :wide="row?.channel==='gpt'" :title="'模型与分组'+(ids.length>1?' · '+(pos+1)+' / '+ids.length:'')" :busy="saving"
-      :action="ids.length>pos+1?'保存并继续':'保存设置'" :disabled="loading||detecting||!row?.can_map_models||!pairs.length||!!routeProblem(pairs)" @submit="save" @update:show="$emit('close')">
+    template:`<AdminEditor :show="true" :wide="row?.channel_type==='gpt'" :title="'模型与分组'+(ids.length>1?' · '+(pos+1)+' / '+ids.length:'')" :busy="saving"
+      :action="ids.length>pos+1?'保存并继续':'保存设置'" :disabled="loading||detecting||!row?.can_map_models||!!selectionProblem" @submit="save" @update:show="$emit('close')">
       <n-spin v-if="loading" size="small"/>
       <p class="channel-model-error" role="alert" v-if="error">{{error}} <button class="channel-action" @click="read">重新读取</button></p>
       <div v-if="row" class="channel-editor connect-form">
@@ -4376,9 +4435,9 @@
           <n-checkbox v-if="row.status==='unchecked' && !row.paused" v-model:checked="activate">保存后启用调度，未保存时保持待检</n-checkbox>
           <small v-if="row.paused">账号已暂停，保存设置会保留暂停状态。</small>
         </div></section>
-        <section v-if="row.can_map_models && row.channel!=='gpt'" class="connect-part"><h3>可用模型</h3><div>
+        <section v-if="row.can_map_models && row.channel_type!=='gpt'" class="connect-part"><h3>可用模型</h3><div>
           <label>从渠道中选择（可多选）
-            <n-select multiple clearable filterable :value="pairs.map(p=>p.model)" :options="choices" :disabled="saving || !choices.length"
+            <n-select multiple clearable filterable :max-tag-count="3" :value="pairs.map(p=>p.model)" :options="choices" :disabled="saving || !choices.length"
               :placeholder="choices.length?'选择此 Key 可以调用的模型':'请先编辑渠道，添加模型'" @update:value="pickModels"/>
           </label>
           <div class="channel-row">
@@ -4387,6 +4446,7 @@
           </div>
         </div></section>
         <section v-else-if="row.can_map_models" class="connect-part"><h3>模型映射</h3><div>
+          <small v-if="row.model_routes!=null">这里显示 GPT 策略。历史模型选择仍限制实际可用的型号。</small>
           <button v-if="reusable" class="channel-action" type="button" @click="update(previous)">沿用上一个账号的 {{previous.length}} 项映射</button>
           <ModelBindings :key="row.id" :value="pairs" @update:value="update" :available="available" :can-fetch="true" :loading="detecting"
             :groups="opts.groups" :group-ids="groupIds" :disabled="saving" :error="detectError" @fetch="fetchModels"/>
@@ -4404,38 +4464,43 @@
     const reserved=computed(()=>new Set(rows.value.flatMap(r=>[r.name,...r.models])));
     const suggested=computed(()=>isNew.value ? suggestChannelName(form.base_url,reserved.value,selected.value):"");
     watch(suggested,(value,old)=>{ if(isNew.value && (!form.name||form.name===old))form.name=value; });
+    const input=computed(()=>channelAddress(form.base_url));
     const normalizeBase=()=>{
       if(!isNew.value || provider.value)return;
-      const addr=form.base_url.trim().replace(/\/+$/,"");
-      if(form.type==="openai" && /\/(responses|chat\/completions)$/.test(addr))
-        form.chat_path=addr.endsWith("/responses")?"/responses":"/chat/completions";
-      form.base_url=channelBase(addr);
+      // Keep the endpoint visible. Blur and save can both run normalization.
+      form.base_url=input.value.url;
     };
     const fromPool=computed(()=>!isNew.value && !provider.value && !editing.value?.shared_key &&
       !!editing.value?.pool?.active && form.base_url.trim()===editing.value.config?.base_url &&
       form.headers===kvText(editing.value.config?.headers) && !discoveryKey.value.trim());
     watch(()=>form.base_url,(to,from)=>{
-      const origin=channelUrl(channelBase(from))?.origin;
-      if(origin && origin!==channelUrl(channelBase(to))?.origin)discoveryKey.value="";
+      const origin=channelUrl(channelAddress(from).base)?.origin;
+      const {base,path}=channelAddress(to);
+      if(origin && origin!==channelUrl(base)?.origin)discoveryKey.value="";
+      if(isNew.value && form.type==="openai" && ["/responses","/chat/completions"].includes(path))
+        form.chat_path=path;
     },{flush:"sync"});
     watch(()=>form.type,()=>{discoveryKey.value="";},{flush:"sync"});
-    const address=computed(()=>isNew.value&&!provider.value?channelBase(form.base_url):form.base_url.trim());
-    const canFetch=computed(()=>!!address.value && (!provider.value||!!discoveryKey.value.trim()));
+    const address=computed(()=>isNew.value&&!provider.value?input.value.base:form.base_url.trim());
+    const tryV1=computed(()=>isNew.value && !provider.value && !input.value.path && channelUrl(address.value)?.pathname==="/");
     const duplicate=computed(()=>isNew.value && rows.value.find(r=>r.name===(form.name.trim()||suggested.value).toLowerCase()));
-    const canAppendTo=base=>{
-      const r=duplicate.value;
+    const canFetch=computed(()=>!duplicate.value && !!address.value && (!provider.value||!!discoveryKey.value.trim()));
+    const canAppend=computed(()=>{
+      const r=duplicate.value,base=address.value,path=input.value.path;
       return r?.source==="data" && !r.shared_key && ["openai","image","speech","video"].includes(r.type)
-        && r.type===form.type && !!discoveryKey.value.trim() && r.config.base_url===base
+        && r.type===form.type && !!discoveryKey.value.trim()
+        && (r.config.base_url===base || (tryV1.value && r.config.base_url===base+"/v1"))
+        && (!path || path==="/models" || path===r.config.chat_path)
         && kvText(r.config.headers)===form.headers && (r.type!=="openai" || r.config.chat_path===form.chat_path.trim());
-    };
+    });
     const picker=discovery(async()=>{
       const plugin=provider.value;
       const path=plugin?"/admin/plugins/providers/"+encodeURIComponent(plugin.id)+"/models":"/admin/channels/discover";
       const body=fromPool.value?{channel:editing.value.name}:{base_url:address.value,api_key:discoveryKey.value.trim()};
-      if(!plugin && !fromPool.value)Object.assign(body,{headers:form.headers,try_v1:isNew.value});
+      if(!plugin && !fromPool.value)Object.assign(body,{headers:form.headers,try_v1:tryV1.value});
       return api("POST",path,body,{timeout:30000});
-    },()=>editing.value && canFetch.value && !canAppendTo(address.value) && (fromPool.value || discoveryKey.value.trim()) &&
-      [address.value,form.type,form.headers,discoveryKey.value,fromPool.value],()=>{
+    },()=>editing.value && canFetch.value && (fromPool.value || discoveryKey.value.trim()) &&
+      [address.value,tryV1.value,form.type,form.headers,discoveryKey.value,fromPool.value],()=>{
         if(editing.value)pairs.value=pairs.value.filter(p=>!p.fetched);
       });
     watch(editing,()=>{discoveryKey.value="";},{flush:"sync"});
@@ -4444,9 +4509,9 @@
     };
     const available=computed(()=>picker.available.value.length?picker.available.value:provider.value?.models||[]);
     const finalBase=()=>isNew.value && !provider.value && picker.base.value || address.value;
-    const canAppend=computed(()=>canAppendTo(finalBase()));
+    const discover=()=>{ if(canFetch.value)return picker.fetchModels(); };
     return {pairs,selected,suggested,discoveryKey,normalizeBase,fromPool,canFetch,available,updatePairs,
-      duplicate,canAppend,finalBase,discover:picker.fetchModels,discovering:picker.loading,discoveryError:picker.error};
+      duplicate,canAppend,finalBase,discover,discovering:picker.loading,discoveryError:picker.error};
   }
 
   // A plan is a snapshot of the visible channels. Only explicit channel tests
@@ -4456,12 +4521,14 @@
     const rows = [];
     for (const channel of channels) {
       const {name, models, paused_models, test_models} = channel;
+      const available = channel.available_models && new Set(channel.available_models);
       const supported = new Set(test_models || models), paused = new Set(paused_models);
       const blocked = channel.plugin_blocked ? "插件未启用" :
-        bulk && channel.disabled ? "已下线" : channel.pool && !channel.pool.active && !channel.proxy ? "无可用账号" : "";
+        bulk && channel.disabled ? "已下线" : channel.pool && !availableCount(channel) && !channel.proxy ? "无可用账号" : "";
       const items = [];
       for (const model of new Set(models)) {
-        const skip = blocked || (!supported.has(model) ? "非对话模型" : paused.has(model) ? "已暂停" : "");
+        const skip = blocked || (!supported.has(model) ? "非对话模型" : paused.has(model) ? "已暂停" :
+          available && !available.has(model) ? "无可用账号" : "");
         items.push({ channel:name, model, skip });
         if (firstOnly && !skip) break;
       }
@@ -4475,6 +4542,10 @@
     return {rows, bulk, firstOnly, pricing, count:rows.filter(r=>!r.skip).length,
       name:bulk ? "渠道测活" : "测试渠道 · " + channel.name,
       override:!bulk && !channel.shared_key && channel.type === "openai" && channel.source === "data" };
+  }
+
+  function availableCount(channel) {
+    return Number(channel.pool?.available ?? channel.pool?.active ?? 0);
   }
 
   // Keep probes for a given channel serial so that a single-key channel
@@ -4638,7 +4709,7 @@
 
   const Channels = {
     components: { Load, AdminIntro, ChannelTests, ModelBindings, AccountSetup, Ic:P.Ic },
-    props: { poolKind: String, channel: String, layout: String },
+    props: { poolKind: String, channel: String, layout: String, refreshPool: Function },
     emits: ["close", "changed", "focus-channel"],
     setup(props,{emit}) {
       const rows = ref([]), params = adminParams(), bind = ref(params.get("bind") || "");
@@ -4657,7 +4728,7 @@
         ...providers.value.map(p=>({label:p.name+(p.enabled?"":"（未启用）"),value:p.id,disabled:!p.enabled})),
       ]);
       const kinds = computed(() => [...new Set(upstreams.value.map(r => r.type))].map(value => ({value,label:typeLabels[value] || value})));
-      const noStock = r => !r.proxy && !r.pool.active;
+      const noStock = r => !r.proxy && !availableCount(r);
       const scopes = [
         {label:"全部",value:null,match:() => true},
         {label:"已上线",value:"online",match:r => !r.disabled},
@@ -4681,11 +4752,19 @@
       const provider = computed(()=>providerFor(form.type));
       const picker = useChannelModels(form, editing, isNew, provider, rows);
       const {discoveryKey, discovering, selected, pairs, duplicate, canAppend} = picker;
+      // A background reload must not silently confirm a new destination.
+      let appendVersion;
+      watch([editing,()=>duplicate.value?.name],()=>{appendVersion=duplicate.value?.import_version;},{flush:"sync"});
       const groups=ref([]), setupIds=ref([]);
       const account=reactive({}), freshAccount=()=>({name:"",concurrency:0,base_rpm:0,priority:50,paused:false});
       const groupOpts=computed(()=>groupOptions(groups.value));
+      const loadGroups=async()=>{
+        const {groups}=await api("GET","/admin/groups");
+        P.restoreRowIds(groups,["id"]);
+        return groups;
+      };
       const refreshGroups=async()=>{
-        try{groups.value=(await api("GET","/admin/groups")).groups;msg.success("已刷新分组");}
+        try{groups.value=await loadGroups();msg.success("已刷新分组");}
         catch(e){msg.error(e.message);}
       };
       let connect=params.get("connect")==="1" && !requestedProvider;
@@ -4755,8 +4834,9 @@
         if (plan.batch) changed();
       }
 
-      const s = useFetch(() => Promise.all([api("GET","/admin/channels"),api("GET","/admin/groups")]),([r,g]) => {
-        groups.value=g.groups;
+      const loadChannels = (report, groupList) => Promise.all([report ?? api("GET","/admin/channels"),groupList ?? loadGroups()]);
+      const {reloadWith, ...s} = useFetch(loadChannels,([r,g]) => {
+        groups.value=g;
         if(connect){connect=false;openNew();}
         rows.value = r.channels || [];
         circuitEnabled.value = r.circuit_enabled !== false;
@@ -4768,6 +4848,21 @@
           if (p?.enabled) { openNew(); selectType(p.id); }
           else { msg.warning("请先在插件商城启用反代插件"); emit("close",false); }
         }
+      }, !props.refreshPool);
+      // Register the request before it settles so an older snapshot cannot
+      // overwrite a newer channel edit, retry or circuit reset.
+      let dashboardGroups;
+      const loadDashboard = (pending, revision) => reloadWith(() => {
+        // Filters can replace the report after groups already arrived.
+        // Share one successful group read for this refresh, retry failures.
+        if (!dashboardGroups || dashboardGroups.revision !== revision) {
+          const promise = loadGroups().catch(error => {
+            if (dashboardGroups?.promise === promise) dashboardGroups = null;
+            throw error;
+          });
+          dashboardGroups = { revision, promise };
+        }
+        return loadChannels(pending.then(data => data.channel_report ?? api("GET","/admin/channels")), dashboardGroups.promise);
       });
 
       const routing = ref(null), savingRoute = ref(false);
@@ -4775,6 +4870,7 @@
       if (connect || requestedProvider) watch(busy,active=>{ if (!active) emit("close",created); });
       const changed = name => {
         if (name) { reset(); folded.value=false; }
+        if (props.refreshPool) return props.refreshPool(name);
         emit("changed", name);
         return s.reload();
       };
@@ -4806,7 +4902,8 @@
         return [added.length ? "新增 " + added.join("、") : "",
           removed.length ? "移除 " + removed.join("、") + "。" + channelImpact(editing.value, removed) : ""].filter(Boolean).join("。");
       });
-      const postKeys = (name,key) => api("POST","/admin/channels/"+name+"/keys",{key});
+      const postKeys = (name,key,version) => api("POST","/admin/channels/"+name+"/keys"+
+        qs({expected_import_version:version}),{key});
       const saveChannel = (pendingKey,pluginCreate) => {
         const body = { type: form.type, base_url: picker.finalBase(), chat_path: form.chat_path.trim(), group_ids:form.group_ids,
           models: [...selected.value], model_map: toRoutes(pairs.value.filter(p=>p.model!==p.upstream)), headers: form.headers,
@@ -4816,7 +4913,10 @@
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
         if (form.type === "video") body.video_specs = form.video_specs.split(/[，,\s]+/).filter(Boolean);
         if (isNew.value) body.name = form.name.trim() || picker.suggested.value;
-        else body.expected_group_ids = editing.value.config.group_ids ?? null;
+        else {
+          body.expected_group_ids = editing.value.config.group_ids ?? null;
+          body.expected_key_version = editing.value.key_version;
+        }
         if (pendingKey && !pluginCreate) {
           body.api_key=pendingKey;
           body.account={...account,name:account.name.trim(),concurrency:account.concurrency??0,base_rpm:account.base_rpm??0,priority:account.priority??50};
@@ -4833,7 +4933,7 @@
         const pendingKey = isNew.value ? discoveryKey.value.trim() : "";
         saving.value = true;
         try {
-          const result = await (append ? postKeys(append.name,pendingKey) : saveChannel(pendingKey,pluginCreate));
+          const result = await (append ? postKeys(append.name,pendingKey,appendVersion) : saveChannel(pendingKey,pluginCreate));
           if (append && !result.imported) return msg.warning("该 Key 已存在，原配置保持不变");
           msg.success(append ? "已向 "+append.name+" 导入 "+result.imported+" 把 Key" : pluginCreate ? "渠道已下线保存，请确认导入 Key" : !isNew.value ? "渠道已更新" :
             pendingKey ? "渠道已创建，已导入 1 把 Key" : "渠道已创建，可继续导入 Key");
@@ -4843,7 +4943,7 @@
           bind.value = "";
           created=result.name || append?.name || form.name;
           editing.value = null;
-          if (pluginCreate) openKeys({name:result.name},pendingKey);
+          if (pluginCreate) openKeys(result.channel,pendingKey);
           await changed(focus ? created : undefined);
         } catch(e) { msg.error(e.message); }
         finally { saving.value = false; }
@@ -4857,19 +4957,23 @@
           .catch((e) => msg.error(e.message)),
       });
       const setOn = (r, on) => switchChannel(r, on, busyCh, changed);
-      const openKeys = (r,key="") => { keyDlg.value = r.name; keyText.value=key; singleKey.value=!!key; };
-      const closeKeys = () => { keyDlg.value=null; keyText.value=""; singleKey.value=false; };
+      let importVersion;
+      const openKeys = (r,key="") => {
+        keyDlg.value = r.name; importVersion=r.import_version;
+        keyText.value=key; singleKey.value=!!key;
+      };
+      const closeKeys = () => { keyDlg.value=null; importVersion=undefined; keyText.value=""; singleKey.value=false; };
       const doImport = async () => {
         const name=keyDlg.value, key=keyText.value.trim();
         if (importing.value || !key) return;
         importing.value = true;
         try {
-          const x=await postKeys(name,key);
+          const x=await postKeys(name,key,importVersion);
           msg.success("已导入 "+x.imported+" 把 Key，跳过重复 "+x.skipped+" 把");
           closeKeys();
-          await changed(name);
+          if (await changed(name) === false || s.loading.value || s.error.value) return;
           const row=rows.value.find(r=>r.name===name);
-          if (row && providerFor(row.type) && !row.plugin_blocked && x.pool.active) openTest(row);
+          if (row && providerFor(row.type) && !row.plugin_blocked && availableCount(row)) openTest(row);
         } catch(e) { msg.error(e.message); }
         finally { importing.value = false; }
       };
@@ -4944,7 +5048,7 @@
         const {row,priority,weight} = routing.value;
         savingRoute.value = true;
         try {
-          const current = (await api("GET","/admin/channels")).channels.find(x=>x.name === row.name);
+          const current = (await api("GET","/admin/channels?view=routing")).channels.find(x=>x.name === row.name);
           if (!current || current.priority !== row.priority || current.weight !== row.weight) {
             msg.warning("渠道路由已变更，请取消并刷新列表后再调整");
             return;
@@ -4983,9 +5087,9 @@
         location.hash = adminLink(k,{channel:r.name});
       };
       const RowActions = ({row:r}) => h(naive.NSpace,{align:"center",size:12,wrap:false},()=>[
-        !r.shared_key && !r.plugin_blocked && (r.stateless_keys || r.name==="gpt") ?
-          h(naive.NButton,{size:"small",type:"primary",secondary:true,onClick:()=>r.name==="gpt"?openGPT():openKeys(r)},
-            ()=>r.name==="gpt"?"导入账号":"导入 Key") : null,
+        !r.shared_key && !r.plugin_blocked && (r.stateless_keys || r.type==="gpt") ?
+          h(naive.NButton,{size:"small",type:"primary",secondary:true,onClick:()=>r.type==="gpt"?openGPT():openKeys(r)},
+            ()=>r.type==="gpt"?"导入账号":"导入 Key") : null,
         r.source==="data" && !r.plugin_blocked ? h(naive.NButton,{text:true,type:"primary",onClick:()=>openEdit(r)},
           ()=>bind.value && !r.models.includes(bind.value) ? "绑定型号" : "编辑渠道") : null,
         canTest(r) ? h(naive.NButton,{text:true,onClick:()=>openTest(r)},()=>"测试") : null,
@@ -5026,7 +5130,7 @@
         { title:"号池",key:"pool",minWidth:130, render:r => !r.pool.total ?
           muted(r.proxy ? "转发渠道" : r.stateless_keys ? "未导入 Key" : "未导入账号") :
           stack(h("button",{class:"console-text-link",onClick:()=>emit("focus-channel",r.name)},
-            nf(r.pool.active || 0) + " / " + nf(r.pool.total) + " 可用"),poolText(r.pool)) },
+            nf(availableCount(r)) + " / " + nf(r.pool.total) + " 可用"),poolText(r.pool)) },
         { title:"状态",key:"disabled",width:88, render:r =>
           stack(h(naive.NSwitch,{size:"small",value:!r.disabled,"aria-label":"切换渠道 "+r.name,
             loading:busyCh.value === r.name,disabled:!!busyCh.value||r.plugin_blocked,onUpdateValue:v=>setOn(r,v)}),
@@ -5035,9 +5139,9 @@
       ];
       return Object.assign({ rows, editing, isNew, form, saving, save, openNew, filter, view, bind, scope, counts, delta,
         ...tableView("channels",cols,["name","act","disabled"]),source,kind,sources,kinds,typeLabels,reset,adminLink,
-        RowActions,upstreams,tools,folded,busy,changed,openEdit,openKeys,
+        RowActions,upstreams,tools,folded,busy,changed,loadDashboard,openEdit,openKeys,
         setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,
-        keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, startHealth, lastHealth, closeTest,
+        keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, availableCount, startHealth, lastHealth, closeTest,
         provider,providerFor,typeOptions,selectType,...picker,
         singleKey,closeKeys,nf, MONO,groups,groupOpts,refreshGroups,account,setupIds,routeProblem,
         circuitEnabled, circuitBusy, toggleCircuit, circuitText,
@@ -5105,7 +5209,7 @@
       <p v-if="circuitText(r)"><n-tag size="small" :type="r.circuit.state==='open'?'error':'warning'">{{circuitText(r)}}</n-tag></p>
       <div class="admin-split"><span>模型</span><a :href="adminLink('models',{channel:r.name})">{{r.models.length}} 个 · {{r.last_route.length}} 个唯一</a></div>
       <div class="admin-split"><span>{{r.stateless_keys?'可用 Key':'可用账号'}}</span>
-        <n-button v-if="r.pool.total" text type="primary" @click="$emit('focus-channel',r.name)">{{r.pool.active||0}} / {{r.pool.total}}</n-button>
+        <n-button v-if="r.pool.total" text type="primary" @click="$emit('focus-channel',r.name)">{{availableCount(r)}} / {{r.pool.total}}</n-button>
         <span v-else>{{r.proxy?'转发渠道':r.stateless_keys?'未导入 Key':'未导入账号'}}</span></div>
       <div class="admin-split"><span>优先级 / 权重</span><button class="admin-identity" @click="openRoute(r)">{{r.priority}} / {{r.weight}} · 调整</button></div>
       <div><component :is="RowActions" :row="r"/></div>
@@ -5182,11 +5286,11 @@
         </label>
         <label :class="{'ae-full':form.type!=='openai'}">上游 API Key
           <n-input type="password" v-model:value="discoveryKey" :disabled="saving" show-password-on="click"
-            :placeholder="canAppend ? '只导入 Key，沿用渠道分组和模型' : fromPool ? '使用号池已有 Key' : isNew ? '填入后自动拉取模型' : '输入临时 Key'"
+            :placeholder="duplicate ? '仅匹配已有渠道时可导入 Key' : fromPool ? '使用号池已有 Key' : isNew ? '填入后自动拉取模型' : '输入临时 Key'"
             :input-props="{id:'channel-api-key','aria-label':'上游 API Key',autocomplete:'new-password',autocapitalize:'off',spellcheck:false}"
             @keydown.enter.prevent="discover"/>
         </label>
-        <small v-if="!canAppend" class="ae-full">{{isNew?(provider?'创建后需确认导入 Key':'填写 Key 后会自动拉取模型，保存时一并导入号池。也可手动设置模型，稍后导入 Key。'):
+        <small v-if="!duplicate" class="ae-full">{{isNew?(provider?'创建后需确认导入 Key':'填写 Key 后会自动拉取模型，保存时一并导入号池。也可手动设置模型，稍后导入 Key。'):
           '临时 Key 仅用于拉取模型。'}}</small>
       </div>
     </section>
@@ -5479,7 +5583,7 @@
       const { query } = s;
       const channelError = ref(false);
       Vue.onMounted(async () => {
-        try { chans.value = (await api("GET","/admin/channels")).channels; }
+        try { chans.value = (await api("GET","/admin/channels?view=routing")).channels; }
         catch (_) { channelError.value = true; }
       });
       const selectRange = hours => {
@@ -6842,7 +6946,7 @@
       const editing=ref(!available.value.length);
       const status=ref(0);
       const dest="/admin/plugins/magpie/connect";
-      let pollTimer, clock, generation=0;
+      let pollTimer, clock, deadline, generation=0;
       Vue.onMounted(async()=>{
         if(!props.quick)return;
         emit("started");
@@ -6882,6 +6986,14 @@
       }
       Vue.onBeforeUnmount(reset);
       watch(()=>item.value.enabled,enabled=>{if(!enabled)cancel();});
+      function resumeClock(){
+        const tick=()=>{
+          status.value=Math.max(0,Math.ceil((deadline-Date.now())/1000));
+          if(!status.value){reset();error.value="登录已过期，请重新连接";}
+        };
+        tick();
+        if(status.value)clock=setInterval(tick,1000);
+      }
       async function poll(g,session){
         if(g!==generation || busy.value) return;
         try {
@@ -6897,7 +7009,10 @@
       async function submit(){
         if(busy.value)return;
         const g=++generation;
-        busy.value=true; error.value=""; clearTimeout(pollTimer);clearInterval(clock);
+        const enteringModels=waiting.value?.mode==="models";
+        busy.value=true; error.value=""; clearTimeout(pollTimer);
+        // Once submitted, the server decides whether the session was in time.
+        clearInterval(clock);
         try{
           let p=item.value;
           if(!p.enabled){
@@ -6921,15 +7036,15 @@
             return;
           }
           waiting.value={...data,host:data.url?new URL(data.url).host:""};
-          const deadline=Date.now()+1000*data.remaining;
-          status.value=data.remaining;
-          clock=setInterval(()=>{
-            status.value=Math.max(0,Math.ceil((deadline-Date.now())/1000));
-            if(!status.value){reset();error.value="登录已过期，请重新连接";}
-          },1000);
-          if(data.mode==="auto")pollTimer=setTimeout(()=>poll(g,data.session),1200);
+          deadline=Date.now()+1000*data.remaining;
+          resumeClock();
+          if(g===generation && data.mode==="auto")pollTimer=setTimeout(()=>poll(g,data.session),1200);
         }catch(e){
-          if(g===generation) {reset();error.value=e.message;}
+          if(g===generation) {
+            error.value=e.message;
+            if(enteringModels && e.status===400 && e.code==="provider_models_invalid")resumeClock();
+            else reset();
+          }
         }finally{if(g===generation)busy.value=false;}
       }
       const testPlan = ref(null);
@@ -7765,7 +7880,7 @@
   window.BitPortalAdmin = { recordDate, payAmount, Trade, Admin: Admin, Settings: Settings, Groups: Groups,
     Pricing: Pricing, Users: Users, Invites: Invites, Codes: Codes,
     Announcements: Announcements, Stats: Stats, Logs: Logs, Channels: Channels,
-    AdminIntro, ModelBindings, AccountSetup, importedIds, toRoutes, mappingChanges, routeProblem };
+    AdminIntro, ModelBindings, AccountSetup, importedIds };
 })();
 
 

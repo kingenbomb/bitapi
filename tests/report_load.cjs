@@ -72,7 +72,7 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
   const group = await post('admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,supported_models:['*'],concurrency_limit:0});
   await post('admin/users/1',{group_id:group.id},'PATCH');
   await post('admin/users/1/balance',{amount:500,notes:'fixture'});
-  await post('admin/channels',{name:'demo',type:'openai',base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-key',models:['local']});
+  await post('admin/channels',{name:'demo',type:'openai',base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-key',models:['local'],account:{group_ids:[group.id]}});
   await post('admin/pricing',{model_pattern:'local',billing_mode:'per_request',per_request_price:1});
   const {key} = await post('keys',{name:'metered',quota:500,allowed_models:['local']});
   const send = (id,status=200) => api('/v1/chat/completions',

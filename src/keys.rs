@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
 
-pub fn list_values(v: &Value) -> Result<Vec<String>> {
+// Keep duplicates until the caller has decided whether to reject or merge them.
+pub(crate) fn list_entries(v: &Value) -> Result<Vec<&str>> {
     let items = match v {
         Value::Array(a) => a
             .iter()
@@ -16,11 +17,17 @@ pub fn list_values(v: &Value) -> Result<Vec<String>> {
         Value::Null => vec![],
         _ => return Err(Error::bad("需要列表")),
     };
-    let mut seen = HashSet::new();
     Ok(items
         .into_iter()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+pub fn list_values(v: &Value) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    Ok(list_entries(v)?
+        .into_iter()
+        .filter(|s| seen.insert(*s))
         .map(str::to_owned)
         .collect())
 }
@@ -35,8 +42,7 @@ pub fn matches_name(list: &Value, model: &str) -> bool {
     })
 }
 pub fn available(c: &Connection, g: &Value) -> Result<BTreeSet<String>> {
-    let channels = channels::load(c)?;
-    let access = crate::pool::ModelAccess::load(c, &channels)?;
+    let (channels, access) = crate::pool::ModelAccess::snapshot(c)?;
     available_in(&channels, &access, g)
 }
 fn available_in(
@@ -128,8 +134,7 @@ fn fields(b: &Value, rec: &Value) -> Result<Value> {
     )
 }
 pub(crate) fn priced_models(c: &Connection) -> Result<impl Fn(&Value) -> Result<Vec<String>> + '_> {
-    let channels = channels::load(c)?;
-    let access = crate::pool::ModelAccess::load(c, &channels)?;
+    let (channels, access) = crate::pool::ModelAccess::snapshot(c)?;
     let prices = crate::pricing::list(c)?;
     Ok(move |group: &Value| {
         let mut names = Vec::new();

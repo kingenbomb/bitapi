@@ -15,6 +15,9 @@ pub fn info(g: &Value) -> Value {
     json!({"id":g["id"],"name":g["name"],"policy":g["billing_policy"],"rate_multiplier":g["rate_multiplier"]})
 }
 pub fn inventory(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
+    read_snapshot(c, |tx| inventory_in(tx, gid, admin))
+}
+fn inventory_in(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
     let groups = groups(c)?;
     let g = groups
         .iter()
@@ -34,7 +37,7 @@ pub fn inventory(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
             routes.entry(name.clone()).or_default();
         }
     }
-    let channels = channels::load(c)?;
+    let (channels, scoped) = pool::ModelAccess::snapshot(c)?;
     let delete_version = if admin {
         Some(admin::delete_version(
             c, &groups, &policies, &prices, &channels,
@@ -42,7 +45,6 @@ pub fn inventory(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
     } else {
         None
     };
-    let scoped = pool::ModelAccess::load(c, &channels)?;
     for ch in channels {
         for name in keys::list_values(&ch["models"])? {
             let online = ch["disabled"] == false;

@@ -359,10 +359,1790 @@ test('channel models bound every key and editing the channel resets only its own
   await chat('beta');
   assert.deepEqual(calls.at(-1),['Bearer demo-first','new-b']);
   await patch(pool+next,{expected_model_routes:subset,model_routes:subset},409);
+  await patch(pool+next,{expected_model_routes:subset,group_ids:[1],expected_group_ids:[]},409);
+  assert.deepEqual((await account(next)).group_ids,[]);
   await patch(pool+first,{model_routes:{beta:'new-b'}});
   assert.deepEqual(await list(),['beta']);
+  await patch(pool+last,{model_routes:{beta:'new-b'},status:'unchecked'});
   await patch(channels+'/west',{...edit,notes:'save again'});
   assert.deepEqual(await list(),edit.models);
+  await patch(pool+last,{expected_model_routes:{beta:'new-b'},status:'active',group_ids:[1]},409);
+  assert.equal((await account(last)).status,'unchecked');
+  assert.deepEqual((await account(last)).group_ids,[]);
+  const version=async()=>(await api('/api/admin/pool/options',null,token)).channels.find(ch=>ch.name==='west').model_version;
+  const previous=await version();
+  assert.ok(previous);
+  await patch(channels+'/west',{...edit,models:[...edit.models,'another']});
+  const bind={expected_model_routes:null,expected_group_ids:[],group_ids:[1],status:'active'};
+  await patch(pool+last,{...bind,expected_model_version:previous},409);
+  assert.equal((await account(last)).status,'unchecked');
+  assert.deepEqual((await account(last)).group_ids,[]);
+  await patch(pool+last,{...bind,expected_model_version:await version()});
+  assert.equal((await account(last)).status,'active');
+  assert.deepEqual((await account(last)).group_ids,[1]);
+});
+
+test('channel models and account editors reject stale resets, copies and batch assignments', async t => {
+  const {start}=fixture(t);
+  const login={email:'model-snapshots@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels', pool='/api/admin/pool', west=channels+'/west';
+  const patch=(path,body,code=200)=>api(path,body,token,code,'PATCH');
+  const current=async()=>(await api(channels,null,token)).channels.find(c=>c.name==='west');
+  const config={base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']};
+  await api(channels,{...config,name:'west'},token);
+  await api(channels,{...config,name:'east'},token);
+  const empty=await current();
+  assert.ok(empty.key_version);
+  await patch(west,{...config,notes:'empty channel',expected_key_version:empty.key_version});
+  await patch(west,{...config,expected_key_version:empty.key_version},409);
+  const emptyKeys=await current();
+  const [id]=(await api(west+'/keys',{key:'demo-west'},token)).account_ids;
+  const [other]=(await api(channels+'/east/keys',{key:'demo-east'},token)).account_ids;
+  const path=pool+'/accounts/'+id;
+  const account=async()=>(await api(path,null,token)).account;
+  const loaded=await current();
+  await patch(path,{model_routes:{alpha:'alpha'}});
+  const selected=await account();
+  assert.ok(selected.model_version);
+  const edited={...config,notes:'edited'};
+  const previous=await current();
+  for (const model_map of ['alpha=\nalpha=remote','alpha=bad id\nalpha=remote',
+    'alpha=old\nalpha=remote','alpha:one\n ALPHA :two']) {
+    await patch(west,{...edited,model_map,expected_key_version:previous.key_version},400);
+    const after=await current();
+    assert.equal(after.key_version,previous.key_version);
+    assert.deepEqual(after.config.model_map,previous.config.model_map);
+    assert.deepEqual((await account()).model_routes,selected.model_routes);
+    assert.deepEqual((await account()).group_ids,selected.group_ids);
+  }
+  for (const invalid of ['', 'invalid model', 'upstream*', 'a,b']) {
+    await patch(west,{...edited,model_map:{alpha:invalid}},400);
+    assert.deepEqual((await current()).config.model_map,{});
+    assert.deepEqual((await account()).model_routes,{alpha:'alpha'});
+  }
+  for(const version of [empty.key_version,emptyKeys.key_version,loaded.key_version]) {
+    await patch(west,{...edited,expected_key_version:version},409);
+    assert.notEqual((await current()).config.notes,'edited');
+    assert.deepEqual((await account()).model_routes,{alpha:'alpha'});
+  }
+  const fresh=await current();
+  await patch(pool+'/accounts/'+other,{model_routes:{beta:'beta'}});
+  await patch(west,{...edited,expected_key_version:fresh.key_version});
+  assert.equal((await account()).model_routes,null);
+  const stale={expected_model_routes:selected.model_routes,expected_model_version:selected.model_version,
+    expected_group_ids:[],group_ids:[1]};
+  await patch(path,stale,409);
+  await api(path+'/duplicate',{...stale,identity:'stale-copy'},token,409);
+  const ids=[id,other];
+  const {targets}=await api(pool+'/preview',{ids,filters:{pool_kind:'key'}},token);
+  const versions=Object.fromEntries(targets.map(t=>[t.id,t.version]));
+  const alpha=()=>api('/api/admin/models/bindings?model=alpha',null,token);
+  const original=await alpha();
+  await patch(west,{...config,models:['alpha','beta','gamma']});
+  const detach=version=>({account_id:id,model:'alpha',allowed:false,expected_model_routes:null,version});
+  for (const version of [original.version,original.details_version]) {
+    await patch('/api/admin/models/key',detach(version),409);
+    assert.equal((await account()).model_routes,null);
+  }
+  const batch=await api(pool+'/bulk',{action:'edit',ids,pool_kind:'key',versions,changes:{group_ids:[1]}},token);
+  assert.deepEqual(batch.results.map(r=>r.ok),[false,true]);
+  assert.deepEqual((await account()).group_ids,[]);
+  await patch('/api/admin/models/key',detach((await alpha()).version));
+  assert.deepEqual((await account()).model_routes,{beta:'beta',gamma:'gamma'});
+  await patch(path,{model_routes:null,paused:true});
+  await patch(path,{paused:false,expected_model_routes:null,expected_model_version:selected.model_version,expected_group_ids:[]},409);
+  assert.equal((await account()).paused,true);
+  const updated=await account();
+  await patch(path,{...stale,expected_model_routes:null,expected_model_version:updated.model_version});
+  assert.deepEqual((await account()).group_ids,[1]);
+  const models='/api/admin/models';
+  const gamma=()=>api(models+'/bindings?model=gamma',null,token);
+  const before=await gamma();
+  assert.ok(before.details_version);
+  assert.match(before.details_version,/^details-[a-f0-9]{64}$/);
+  await patch(pool+'/accounts/'+other,{model_routes:{alpha:'alpha'}});
+  const title={model:'gamma',original_model:'gamma',published:true,title:'Gamma',display_order:0,disabled_channels:[],
+    revision:before.revision,version:before.details_version};
+  await api(models,title,token,200,'PUT');
+  const editing=await gamma();
+  await patch(path,{model_routes:{alpha:'alpha'}});
+  const rebind={...title,revision:editing.revision,route_changes:[{channel:'west',upstream:'other-gamma'}]};
+  const currentDetails=(await gamma()).details_version;
+  for(const version of [editing.version,editing.details_version,currentDetails,currentDetails.slice('details-'.length)])
+    await api(models,{...rebind,version},token,409,'PUT');
+  assert.deepEqual((await account()).model_routes,{alpha:'alpha'});
+  await api(models,{...rebind,version:(await gamma()).version},token,200,'PUT');
+  assert.equal((await account()).model_routes,null);
+  const compatibility=await gamma();
+  await api(models,{...title,title:'Legacy details',revision:compatibility.revision,
+    version:compatibility.details_version.slice('details-'.length)},token,200,'PUT');
+  const file=await api(pool+'/export',{ids:[id]},token);
+  assert.equal(file.accounts[0].model_routes,null);
+  await patch(path,{model_routes:{alpha:'alpha'}});
+  const content=JSON.stringify(file);
+  const preview=await api(pool+'/import/preview',{content,update_existing:true},token);
+  assert.equal(preview.updated,1);
+  assert.deepEqual((await account()).model_routes,{alpha:'alpha'});
+  const imported=await api(pool+'/import',{content,update_existing:true},token);
+  assert.equal(imported.updated,1);
+  assert.equal((await account()).model_routes,null);
+  // Inheriting accounts do not change when the channel's mappings change.
+  const inherited=await current();
+  const smaller={...config,models:['beta']};
+  await patch(west,{...smaller,expected_key_version:inherited.key_version});
+  await patch(west,{...config,notes:'stale',expected_key_version:inherited.key_version},409);
+  const onlyBeta=await current();
+  assert.deepEqual(onlyBeta.models,['beta']);
+  const mapped={...smaller,model_map:{beta:'beta-v2'}};
+  await patch(west,{...mapped,expected_key_version:onlyBeta.key_version});
+  await patch(west,{...smaller,notes:'stale',expected_key_version:onlyBeta.key_version},409);
+  const latest=await current();
+  assert.deepEqual(latest.config.model_map,mapped.model_map);
+  await patch(path,{temp_until:Math.floor(Date.now()/1000)+300});
+  await patch(west,{...mapped,notes:'current',expected_key_version:latest.key_version});
+  assert.equal((await current()).config.notes,'current');
+});
+
+test('empty channel group changes invalidate only its own editor version', async t => {
+  const {start}=fixture(t);
+  const login={email:'channel-empty@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels';
+  const config={base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']};
+  for(const name of ['west','east']) await api(channels,{...config,name},token);
+  const read=async()=>Object.fromEntries((await api(channels,null,token)).channels.map(c=>[c.name,c]));
+  const edit=(group_ids,expected_key_version,status=200)=>
+    api(channels+'/west',{...config,group_ids,expected_key_version},token,status,'PATCH');
+  await api(channels+'/east/routing',{priority:7,weight:2},token,200,'PATCH');
+  let before=await read();
+  const routing=await api(channels+'?view=routing',null,token);
+  assert.deepEqual(routing.channels,Object.values(before).map(({name,priority,weight})=>({name,priority,weight})));
+  assert.equal(before.west.group_ids,null);
+  for(const groups of [[],[1]]) {
+    await edit(groups,before.west.key_version);
+    const after=await read();
+    assert.notEqual(after.west.key_version,before.west.key_version);
+    assert.equal(after.east.key_version,before.east.key_version);
+    await edit([],before.west.key_version,409);
+    assert.deepEqual((await read()).west.group_ids,groups);
+    before=after;
+  }
+  const [id]=(await api(channels+'/west/keys',{key:'mock-key-west'},token)).account_ids;
+  const account='/api/admin/pool/accounts/'+id;
+  assert.deepEqual((await api(account,null,token)).account.group_ids,[1]);
+  await api(account,{group_ids:[]},token,200,'PATCH');
+  const keyVersion=(await read()).west.key_version;
+  await edit([],keyVersion);
+  await edit([1],keyVersion,409);
+  assert.deepEqual((await api(account,null,token)).account.group_ids,[]);
+  assert.deepEqual((await read()).west.group_ids,[]);
+});
+
+test('ordinary channel inventory uses the working API key despite legacy refresh metadata',async t=>{
+  const {start,listen,dir}=fixture(t);
+  const calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let input='';
+    for await (const chunk of req) input+=chunk;
+    calls.push(JSON.parse(input).model);
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content:'ok'},finish_reason:'stop'}]}));
+  }));
+  const login={email:'legacy-key@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const token=(await api('/api/login',login)).token, channels='/api/admin/channels', pool='/api/admin/pool';
+  await api(channels,{name:'west',type:'openai',base_url:'http://127.0.0.1:'+port+'/v1',models:['classic']},token);
+  const [id]=(await api(channels+'/west/keys',{key:'fixture-active'},token)).account_ids;
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  const check=async n=>{
+    const report=await api(channels,null,token);
+    const west=report.channels.find(c=>c.name==='west');
+    const filters={channel:'west',pool_kind:'account',schedulable:true};
+    assert.equal(west.pool.available,n);
+    assert.deepEqual(west.available_models,n?['classic']:[]);
+    const row=(await api(pool+'/accounts/'+id,null,token)).account;
+    assert.equal(row.schedulable,!!n);
+    assert.equal(row.can_duplicate,false);
+    for(const view of ['page','dashboard']){
+      const list=await api(pool+'?'+new URLSearchParams({...filters,view}),null,token);
+      assert.equal(list.total,n);
+      assert.equal(list.summary.totals.schedulable,n);
+    }
+    const selected=await api(pool+'/preview',{ids_only:true,filters},token);
+    assert.deepEqual(selected.ids,n?[id]:[]);
+  };
+  try{
+    for(const type of ['','oauth']){
+      const update=(credentials,routes)=>db.prepare("UPDATE accounts SET account_type=?,secret=?,meta=? WHERE id=?")
+        .run(type,JSON.stringify({refresh_token:'fixture-old',...credentials}),JSON.stringify({model_routes:routes}),id);
+      update({api_key:'fixture-active'},{classic:'classic'});
+      await check(1);
+      const probe=await api(channels+'/west/test',{},token);
+      assert.equal(probe.model,'classic');
+      update({api_key:'fixture-active'},{classic:'retired'});
+      await check(0);
+      update({},null);
+      await check(0);
+      for(const api_key of [false,0,42,[],{},null,'']){
+        update({api_key},null);
+        await check(0);
+        await api(channels+'/west/test',{model:'classic'},token,503);
+      }
+    }
+    assert.deepEqual(calls,['classic','classic']);
+  }finally{db.close();}
+});
+
+test('an OpenAI channel named gpt retains ordinary Key inventory and default probes', async t => {
+  const {start,listen,dir}=fixture(t);
+  const calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let input='';
+    for await (const part of req) input+=part;
+    calls.push(JSON.parse(input).model);
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content:'OK'},finish_reason:'stop'}]}));
+  }));
+  const login={email:'named-channel@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const root='/api/admin/channels', channel=root+'/gpt', pool='/api/admin/pool';
+  await api(root,{name:'gpt',type:'openai',base_url:'http://127.0.0.1:'+port+'/v1',models:['classic'],api_key:'fixture-first'},token);
+  const [id]=(await api(channel+'/keys',{key:'fixture-next'},token)).account_ids;
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    assert.equal(db.prepare("SELECT count(*) n FROM accounts WHERE account_type='apikey'").get().n,2);
+    db.prepare("UPDATE accounts SET account_type='' WHERE id=?").run(id);
+  } finally {db.close();}
+  const entry=(await api(root,null,token)).channels.find(c=>c.name==='gpt');
+  assert.equal(entry.type,'openai');
+  assert.equal(entry.pool.available,2);
+  assert.deepEqual(entry.available_models,['classic']);
+  const option=(await api(pool+'/options',null,token)).channels.find(c=>c.name==='gpt');
+  assert.equal(option.discoverable,true);
+  assert.equal(option.channel_type,'openai');
+  assert.deepEqual(option.pool_kinds,['key']);
+  const filters={channel:'gpt',pool_kind:'key',schedulable:true};
+  const query='?'+new URLSearchParams(filters);
+  const list=await api(pool+query,null,token);
+  assert.equal(list.total,2);
+  for(const row of list.accounts) {
+    assert.equal(row.channel_type,'openai');
+    assert.equal(row.account_type,'apikey');
+    assert.equal(row.can_map_models,true);
+    assert.ok(row.model_version);
+  }
+  assert.equal((await api(pool+'/summary'+query,null,token)).totals.schedulable,2);
+  assert.deepEqual((await api(pool+'/preview',{filters,ids_only:true},token)).ids,list.accounts.map(row=>row.id));
+  assert.equal((await api(channel+'/test',{},token)).ok,true);
+  assert.equal((await api(channel+'/test',{model:'classic'},token)).ok,true);
+  const all=await api(root+'/health-check-all',{},token);
+  assert.equal(all.results.find(r=>r.channel==='gpt').ok,true);
+  assert.deepEqual(calls,['classic','classic','classic']);
+  const file={channel:'gpt',content:'fixture-imported',setup_models:true};
+  assert.equal((await api(pool+'/import/preview',file,token)).imported,1);
+  const imported=await api(pool+'/import',file,token);
+  assert.equal(imported.imported,1);
+  const target=pool+'/accounts/'+imported.account_ids[0];
+  const pending=(await api(target,null,token)).account;
+  assert.equal(pending.status,'unchecked');
+  assert.equal(pending.account_type,'apikey');
+  assert.equal((await api(pool+query,null,token)).total,2);
+  await api(target,{status:'active',expected_model_routes:null,expected_model_version:pending.model_version},token,200,'PATCH');
+  assert.equal((await api(pool+query,null,token)).total,3);
+  const record=pool+'/accounts/'+id;
+  const detail=async()=>(await api(record,null,token)).account;
+  const legacy=new DatabaseSync(path.join(dir,'fixture.db'));
+  try{
+    // A residual OAuth field does not change the configured channel protocol.
+    for(const [oldToken,extra] of [['fixture-legacy',{}],['',{access_token:'fixture-legacy'}]]){
+      legacy.prepare("UPDATE accounts SET account_type='',secret=?,token=?,status='active',meta='{}' WHERE id=?")
+        .run(JSON.stringify({api_key:'fixture-next',...extra}),oldToken,id);
+      const current=await detail();
+      const guard={expected_model_routes:null,expected_model_version:current.model_version};
+      assert.equal(current.channel_type,'openai');
+      assert.equal(current.can_map_models,true);
+      await api(record,{...guard,paused:true},token,200,'PATCH');
+      await api(record,{...guard,note:'kept'},token,200,'PATCH');
+      await api(record,{...guard,note:'lost',expected_model_version:'stale'},token,409,'PATCH');
+      assert.equal((await detail()).note,'kept');
+      assert.equal((await detail()).paused,true);
+      legacy.prepare("UPDATE accounts SET status='unchecked',meta=? WHERE id=?").run('{"model_routes":{}}',id);
+      await api(record,{status:'active'},token,400,'PATCH');
+      const {targets}=await api(pool+'/preview',{ids:[id]},token);
+      const result=await api(pool+'/bulk',{action:'edit',changes:{status:'active'},ids:[id],pool_kind:'key',
+        versions:{[id]:targets[0].version}},token);
+      assert.equal(result.results[0].ok,false);
+      assert.equal((await detail()).status,'unchecked');
+    }
+    legacy.prepare("UPDATE accounts SET status='active',secret=?,token=NULL WHERE id=?").run('{"api_key":"fixture-next"}',id);
+    // Empty historical account_type and the legacy integer switch must
+    // survive both API copies and file updates on a channel named gpt.
+    for(const value of [1,true,0,false]){
+      const paused=!!value;
+      legacy.prepare("UPDATE accounts SET account_type='',meta=? WHERE id=?").run(JSON.stringify({admin_paused:value}),id);
+      const original=await detail();
+      assert.equal(original.paused,paused);
+      const exported=await api(pool+'/export',{ids:[id]},token);
+      const filtered=await api(pool+'/export',{filters:{channel:'gpt',q:original.identity}},token);
+      assert.equal(exported.accounts[0].paused,paused);
+      assert.equal(filtered.accounts.find(a=>a.identity===original.identity).paused,paused);
+      const copy=(await api(record+'/duplicate',{identity:'copy-'+value},token)).account;
+      const update={content:JSON.stringify(exported),update_existing:true};
+      assert.equal((await api(pool+'/import/preview',update,token)).updated,1);
+      assert.equal((await detail()).paused,paused);
+      assert.equal((await api(pool+'/import',update,token)).updated,1);
+      for(const item of [copy,await detail()]){
+        assert.equal(item.paused,paused);
+        assert.equal(item.schedulable,!paused);
+      }
+    }
+  }finally{legacy.close()}
+});
+
+test('stale pending activation cannot overwrite a probe failure or a concurrent pause',async t=>{
+  const {start,listen}=fixture(t);
+  const login={email:'pending-snapshot@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const ch='/api/admin/channels',pool='/api/admin/pool';
+  let status = 200;
+  const port=await listen(http.createServer((req,res)=>{
+    req.resume();
+    res.writeHead(status,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({error:{message:'mock'}}));
+  }));
+  await api(ch,{name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['alpha','beta']},token);
+  for(const [failure,state] of [[403,'cooldown'],[402,'exhausted'],['pause','unchecked'],[null,'active']]){
+    const {account_ids:[id]}=await api(pool+'/import',{channel:'west',content:'fixture-activate-'+failure,setup_models:true},token);
+    const path=pool+'/accounts/'+id;
+    const row=async()=>(await api(path,null,token)).account;
+    const initial=await row();
+    assert.equal(initial.status,'unchecked');
+    assert.equal(initial.paused,false);
+    const patch={status:'active',group_ids:[1],model_routes:{alpha:'alpha'},
+      expected_group_ids:initial.group_ids,expected_model_version:initial.model_version,
+      expected_model_routes:initial.model_routes,expected_status:initial.status,expected_paused:initial.paused};
+    if(failure==='pause')await api(path,{paused:true},token,200,'PATCH');
+    else if(failure){
+      status=failure;
+      await api(path+'/test',{model:'alpha'},token);
+    }
+    const current=await row();
+    assert.equal(current.status,failure?state:'unchecked');
+    await api(path,patch,token,failure?409:200,'PATCH');
+    const saved=await row();
+    assert.equal(saved.status,state);
+    assert.equal(saved.paused,failure==='pause');
+    if(failure==='pause') {
+      await api(path,{paused:false,expected_paused:false,note:'old window'},token,409,'PATCH');
+      assert.equal((await row()).paused,true);
+    }
+    assert.deepEqual(saved.group_ids,failure?initial.group_ids:patch.group_ids);
+    assert.deepEqual(saved.model_routes,failure?initial.model_routes:patch.model_routes);
+  }
+});
+
+test('unchecked Keys require a matching model to activate through edits, detection or scan',async t=>{
+  const {start,listen,dir}=fixture(t);
+  const port=await listen(http.createServer((req,res)=>{
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({data:[{id:'remote'}]}));
+  }));
+  const credentials={email:'pending@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:credentials.email,ADMIN_PASSWORD:credentials.password});
+  const {token}=await api('/api/login',credentials);
+  const ch='/api/admin/channels',pool='/api/admin/pool';
+  const config={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['alpha','beta'],model_map:{alpha:'remote'}};
+  await api(ch,config,token);
+  const file={channel:'west',pool_kind:'key',setup_models:true,
+    content:JSON.stringify({accounts:[{},{},{alpha:'remote'},null,{beta:'beta'}].map((model_routes,i)=>
+      ({identity:'pending-'+i,api_key:'fixture-'+i,model_routes}))})};
+  const {account_ids:ids}=await api(pool+'/import',file,token);
+  assert.equal(ids.length,5);
+  const [empty,stale,mapped,inherit,missing]=ids;
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try{
+    db.prepare('UPDATE accounts SET meta=? WHERE id=?').run(JSON.stringify({model_routes:{alpha:'old'}}),stale);
+  }finally{db.close()}
+  const accountPath=id=>pool+'/accounts/'+id;
+  const row=async id=>(await api(accountPath(id),null,token)).account;
+  const patch=(id,body,code=200)=>api(accountPath(id),body,token,code,'PATCH');
+  for(const id of [empty,stale]){
+    const before=await row(id);
+    const expected={expected_model_version:before.model_version,expected_group_ids:before.group_ids,
+      expected_model_routes:before.model_routes,group_ids:[1]};
+    await patch(id,{...expected,status:'active'},400);
+    assert.deepEqual((await row(id)).group_ids,before.group_ids);
+    await patch(id,expected);
+    assert.deepEqual((await row(id)).model_routes,before.model_routes);
+    assert.equal((await row(id)).status,'unchecked');
+    const preview=await api(accountPath(id)+'/models/detect',{preview:true},token);
+    assert.deepEqual(preview.upstream_models,['remote']);
+    await api(accountPath(id)+'/sync',{},token,400);
+    await api(accountPath(id)+'/models/detect',{},token,400);
+  }
+  const batch=[empty,stale,mapped];
+  const {targets}=await api(pool+'/preview',{ids:batch},token);
+  const op=await api(pool+'/bulk',{action:'edit',ids:batch,changes:{status:'active'},pool_kind:'key',
+    versions:Object.fromEntries(targets.map(t=>[t.id,t.version]))},token);
+  assert.deepEqual(op.results.map(v=>v.ok),[false,false,true]);
+  const scan=await api('/admin/scan?channel=west',{},token);
+  assert.deepEqual(scan.result,{total:5,ok:2,failed:3});
+  for(const id of [empty,stale,missing])assert.equal((await row(id)).status,'unchecked');
+  for(const id of [mapped,inherit])assert.equal((await row(id)).status,'active');
+  await patch(empty,{model_routes:{alpha:'remote'},status:'active'});
+  await patch(stale,{model_routes:null,status:'active'});
+  assert.equal((await row(empty)).status,'active');
+  assert.equal((await row(stale)).status,'active');
+});
+
+test('plugin probes discard success and failures after provider disable', async t => {
+  const {start,listen,dir}=fixture(t);
+  const login={email:'provider-check@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const auth=(await api('/api/login',login)).token;
+  const ch='/api/admin/channels',pool='/api/admin/pool';
+  const {DatabaseSync}=require('node:sqlite');
+  let gate;
+  const port=await listen(http.createServer(async(req,res)=>{
+     req.resume();
+     const held=gate;
+     held.started.resolve();
+     await held.done.promise;
+     res.setHeader('Content-Type','application/json');
+     if(held.code===403){
+       res.writeHead(403);res.end('{"error":{"message":"mock-denial"}}');
+     }else res.end(JSON.stringify({type:'message',role:'assistant',content:[{type:'text',text:'fixture reply'}],stop_reason:'end_turn',usage:{input_tokens:1,output_tokens:1}}));
+  }));
+  const plugin='/api/admin/plugins/providers/anthropic-messages';
+  const switchPlugin=action=>api(plugin,{action},auth);
+  await switchPlugin('install');await switchPlugin('enable');
+  await api(ch,{name:'west',base_url:'http://127.0.0.1:'+port,models:['alpha'],api_key:'fixture-west'},auth);
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try{db.exec("UPDATE channels SET type='anthropic-messages',chat_path='/messages' WHERE name='west'")}finally{db.close()}
+  const [row]=(await api(pool+'?channel=west',null,auth)).accounts;
+  const account=pool+'/accounts/'+row.id;
+  const read=async()=>{
+    const data=(await api(account,null,auth)).account;
+    return {status:data.status,last_check:data.last_check,history:(await api(account+'/tests',null,auth)).history.length};
+  };
+  const before=await read();
+  for(const [path,code] of [[account+'/test',200],[ch+'/health-check-all',403],[account+'/test',403]]){
+    gate={code,started:Promise.withResolvers(),done:Promise.withResolvers()};
+    const bulk=path.endsWith('/health-check-all');
+    const reply=api(path,{},auth,bulk?200:409);
+    try {
+      await Promise.race([gate.started.promise,reply.then(()=>assert.fail('probe skipped the mock'))]);
+      await switchPlugin('disable');
+    } finally {gate.done.resolve();}
+    const result=await reply;
+    if(bulk){
+      const report=result.results.find(c=>c.channel==='west');
+      assert.equal(report.ok,false);
+      assert.match(report.error,/变化/);
+    }
+    assert.deepEqual(await read(),before);
+    await switchPlugin('enable');
+  }
+});
+
+test('channel probes stop at the first free Key and dashboard shares limits with offline stock', async t => {
+  const {start,listen,dir}=fixture(t);
+  const calls=[];
+  const port=await listen(http.createServer(async (req,res)=>{
+    let body='';
+    for await(const chunk of req)body+=chunk;
+    const {model}=JSON.parse(body);
+    calls.push([req.headers.authorization,model]);
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content:'OK'},finish_reason:'stop'}]}));
+  }));
+  const credentials={email:'probe-choice@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:credentials.email,ADMIN_PASSWORD:credentials.password});
+  const {token}=await api('/api/login',credentials);
+  const root='/api/admin/channels',west=root+'/west',pool='/api/admin/pool';
+  const config={base_url:'http://127.0.0.1:'+port+'/v1',models:['alpha','beta','gamma','delta','epsilon']};
+  await api(root,{...config,name:'west'},token);
+  const [first,next,last,other]=(await api(west+'/keys',{key:'fixture-first,fixture-next,fixture-last,fixture-other'},token)).account_ids;
+  const edit=(id,body)=>api(pool+'/accounts/'+id,body,token,200,'PATCH');
+  await edit(first,{priority:1,quota_limit:1});
+  await edit(next,{priority:2,model_routes:{alpha:'alpha'},base_rpm:1});
+  await edit(last,{priority:3,model_routes:{alpha:'alpha'},base_rpm:1});
+  await edit(other,{priority:4,model_routes:{delta:'delta',beta:'beta'}});
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try {
+    db.prepare("INSERT INTO usage_logs(user_id,upstream_account_id,account_cost,created_at,model) VALUES(1,?,1,unixepoch(),'alpha')").run(first);
+  }finally{db.close()}
+  const dashboard=async(schedulable,count,stock)=>{
+    const path=pool+'?view=dashboard&channel=west&schedulable='+schedulable;
+    const data=await api(path,null,token);
+    assert.equal(data.total,count);
+    assert.equal(data.summary.totals.total,count);
+    assert.equal(data.summary.totals.schedulable,schedulable?count:0);
+    const full=data.channel_report.channels.find(ch=>ch.name==='west');
+    assert.equal(full.pool.available,stock);
+    const summary=(await api(root+'?view=stock',null,token)).channels.find(ch=>ch.name==='west');
+    assert.deepEqual(summary,{name:full.name,model_count:full.models.length,disabled:full.disabled,pool:full.pool});
+    if(data.accounts.some(a=>a.id===other))assert.deepEqual(data.accounts.find(a=>a.id===other).models,['beta','delta']);
+  };
+  await dashboard(true,3,3);
+  await dashboard(false,1,3);
+  const probe=(status=200)=>api(west+'/test',{},token,status);
+  assert.equal((await probe()).model,'alpha');
+  assert.equal((await probe()).model,'alpha');
+  await probe(429);
+  assert.deepEqual(calls,[['Bearer fixture-next','alpha'],['Bearer fixture-last','alpha']]);
+  await edit(next,{paused:true});
+  await edit(last,{paused:true});
+  assert.equal((await probe()).model,'beta');
+  await api(west+'/switch',{disabled:true},token,200,'PATCH');
+  await dashboard(false,4,1);
+  assert.equal((await probe()).model,'beta');
+  assert.equal((await api(root+'/health-check-all',{},token)).results.find(ch=>ch.channel==='west').skipped,true);
+  assert.equal(calls.length,4);
+  await api(west+'/switch',{disabled:false},token,200,'PATCH');
+  const ids=[first];
+  const {targets}=await api(pool+'/preview',{ids},token);
+  const versions={ [first]:targets[0].version };
+  assert.equal((await api(pool+'/bulk',{action:'reset_quota',pool_kind:'key',ids,versions},token)).success,1);
+  await dashboard(true,2,2);
+  assert.equal((await probe()).model,'alpha');
+  assert.deepEqual(calls.at(-1),['Bearer fixture-first','alpha']);
+  // Channel order wins over Key priority. A busy beta must not probe gamma.
+  await edit(first,{model_routes:{gamma:'gamma'}});
+  await edit(other,{base_rpm:1});
+  assert.equal((await probe()).model,'beta');
+  await probe(429);
+  assert.equal(calls.length,6);
+  assert.deepEqual(calls.at(-1),['Bearer fixture-other','beta']);
+  const busyHealth=(await api(root+'/health-check-all',{},token)).results.find(ch=>ch.channel==='west');
+  assert.equal(busyHealth.ok,false);
+  assert.equal(busyHealth.model,'beta');
+  assert.equal(calls.length,6);
+
+  await edit(other,{paused:true});
+  assert.equal((await probe()).model,'gamma');
+});
+
+test('GPT reauthorization updates only the selected large account ID', async t => {
+  const {start,listen,dir}=fixture(t);
+  let email, revision=0;
+  const port=await listen(http.createServer((req,res)=>{
+    req.resume();
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({access_token:'fixture-'+(++revision),email,account_id:email,expires_in:3600}));
+  }));
+  const mock='http://127.0.0.1:'+port;
+  const login={email:'account-ids@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password,
+    BITAPI_GPT_BASE_URL:mock,BITAPI_GPT_BACKEND_URL:mock,BITAPI_GPT_AUTHORIZE_URL:mock+'/auth',
+    BITAPI_GPT_TOKEN_URL:mock+'/token',BITAPI_GPT_MODELS:'mock-model'});
+  const {token}=await api('/api/login',login);
+  const pool='/api/admin/pool', root=pool+'/oauth/gpt/';
+  const authorize=async (who,id,status=200)=>{
+    email=who+'@example.org';
+    const {session_id,auth_url}=await api(root+'start',{account_id:id},token);
+    const params=new URL(auth_url).searchParams;
+    const callback=new URL(params.get('redirect_uri'));
+    callback.searchParams.set('state',params.get('state'));
+    callback.searchParams.set('code',params.get('code_challenge'));
+    return api(root+'finish',{session_id,callback_url:callback.href},token,status);
+  };
+  const low='9007199254740992', high='9007199254740993';
+  const first=await authorize('first',null);
+  assert.equal(first.action,'imported');
+  assert.equal(first.account.channel_type,'gpt');
+  const ordinaryId=await authorize('first',first.account.id);
+  assert.equal(ordinaryId.action,'updated');
+  assert.equal(ordinaryId.account.id,first.account.id);
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {db.prepare("UPDATE accounts SET id=? WHERE id=?").run(BigInt(low),first.account.id);}
+  finally {db.close();}
+  const second=await authorize('second');
+  assert.equal(second.account.id_str,high);
+  for (const [who,id] of [['second',high],['first',low]]) {
+    const updated=await authorize(who,id);
+    assert.equal(updated.action,'updated');
+    assert.equal(updated.account.id_str,id);
+  }
+  await authorize('other',high,409);
+  assert.equal((await api(pool+'?channel=gpt',null,token)).total,2);
+  for(const id of [0,-1,1.5,'1','0'+high,'9223372036854775808']) {
+    await api(root+'start',{account_id:id},token,400);
+  }
+});
+
+test('pool selections keep adjacent large IDs through preview, retry and execution', async t => {
+  const {start,dir}=fixture(t);
+  const login={email:'precise-account@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels', pool='/api/admin/pool', preview=pool+'/preview';
+  await api(channels,{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  const low='9007199254740992', high='9007199254740993';
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    db.prepare("INSERT INTO accounts(id,channel,identity,status,secret) VALUES(?,'west','other','active',?)")
+      .run(BigInt(low),JSON.stringify({api_key:'fixture-left'}));
+    db.prepare('INSERT INTO groups(id,name) VALUES(?,?),(?,?)').run(BigInt(low),'lower',BigInt(high),'higher');
+  } finally {db.close();}
+  const added=await api(channels+'/west/keys',{key:'fixture-right'},token);
+  assert.deepEqual(added.account_ids_str,[high]);
+  const account=id=>pool+'/accounts/'+id;
+  const patch=(body)=>api(account(high),body,token,200,'PATCH');
+  await patch({name:'target-only'});
+  const list=await api(pool+'?channel=west',null,token);
+  assert.deepEqual(list.accounts.map(a=>a.id_str),[high,low]);
+  const filters={pool_kind:'key',channel:'west',q:'target-only'};
+  const scope=await api(preview,{ids_only:true,filters},token);
+  assert.deepEqual(scope.ids_str,[high]);
+  assert.equal(scope.count,1);
+  const ids=scope.ids_str;
+  const batch=async()=>{
+    const page=await api(preview,{ids,filters},token);
+    assert.deepEqual(page.targets.map(row=>row.id_str),[high]);
+    return {action:'pause',ids,pool_kind:'key',versions:{[high]:page.targets[0].version}};
+  };
+  const before=await batch();
+  await patch({note:'newer'});
+  const stale=await api(pool+'/bulk',before,token);
+  assert.equal(stale.results[0].ok,false);
+  assert.equal(stale.results[0].id_str,high);
+  const fresh=await api(pool+'/bulk',await batch(),token);
+  assert.equal(fresh.results[0].ok,true);
+  assert.equal(fresh.results[0].id_str,high);
+  for (const id of [low,high]) {
+    const result=(await api(account(id),null,token)).account;
+    assert.equal(result.id_str,id);
+    assert.equal(result.paused,id===high);
+  }
+  const {details_version}=await api('/api/admin/models/bindings?model=alpha',null,token);
+  await api('/api/admin/models/key',{account_id:high,model:'alpha',allowed:false,
+    expected_model_routes:null,version:details_version},token,200,'PATCH');
+  assert.deepEqual((await api(account(high),null,token)).account.models,['beta']);
+  assert.deepEqual((await api(account(low),null,token)).account.models,['alpha','beta']);
+  const channelBody={base_url:'http://127.0.0.1:1/v1',models:['alpha','beta'],group_ids:[low,high]};
+  const edit=body=>api(channels+'/west',body,token,200,'PATCH');
+  const saved=await edit({...channelBody,expected_group_ids:null});
+  assert.deepEqual(saved.channel.group_ids_str,[low,high]);
+  const board=await api(pool+'?view=dashboard&channel=west',null,token);
+  const west=board.channel_report.channels.find(c=>c.name==='west');
+  for(const row of [west,west.config,...board.accounts]) assert.deepEqual(row.group_ids_str,[low,high]);
+  const options=await api(pool+'/options',null,token);
+  assert.deepEqual(options.groups.filter(g=>g.id_str).map(g=>g.id_str),[low,high]);
+  assert.deepEqual(options.channels.find(c=>c.name==='west').group_ids_str,[low,high]);
+  await edit({...channelBody,expected_group_ids:west.config.group_ids_str});
+  await api(channels+'/west',{...channelBody,expected_group_ids:[high]},token,409,'PATCH');
+  const restricted=await patch({group_ids:[high],expected_group_ids:[low,high]});
+  assert.deepEqual(restricted.account.group_ids_str,[high]);
+  await patch({paused:false,expected_group_ids:restricted.account.group_ids_str});
+  await api(account(high),{paused:true,expected_group_ids:[low]},token,409,'PATCH');
+  const copied=await api(account(high)+'/duplicate',{identity:'copy',expected_group_ids:[high],group_ids:[low]},token);
+  assert.deepEqual(copied.account.group_ids_str,[low]);
+  const bulk=await api(pool+'/bulk',{...await batch(),action:'edit',changes:{group_ids:[low]}},token);
+  assert.equal(bulk.results[0].ok,true);
+  assert.deepEqual((await api(account(high),null,token)).account.group_ids_str,[low]);
+  const matches=await api(preview,{ids_only:true,filters:{channel:'west',group_id:high}},token);
+  assert.deepEqual(matches.ids_str,[low]);
+  const file=await api(pool+'/export',{ids:[high]},token);
+  assert.deepEqual(file.accounts[0].group_ids_str,[low]);
+  const target=await api('/api/admin/models/options',{group_id:high,models:['alpha']},token);
+  assert.equal(target.group.name,'higher');
+  assert.equal(target.group.id_str,high);
+  for(const bad of [['1'],[high,high],['0'+high],['9223372036854775808']]) {
+    await api(account(high),{group_ids:bad},token,400,'PATCH');
+  }
+  for(const bad of ['1','0'+high,'9223372036854775808']) await api(preview,{ids:[bad]},token,400);
+});
+
+test('copies of historical static provider keys use a direct connection and preserve the source', async t => {
+  const {start,dir}=fixture(t);
+  const login={email:'static-copy@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const root='/api/admin/channels', accounts='/api/admin/pool/accounts/';
+  await api(root,{name:'legacy',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  const ids=(await api(root+'/legacy/keys',{keys:['fixture-first','fixture-second']},token)).account_ids;
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  const routes={alpha:'alpha'};
+  try {
+    db.exec("UPDATE channels SET type='mp-fixture' WHERE name='legacy'");
+    for(const [i,id] of ids.entries()) {
+      db.prepare("INSERT INTO pool_proxies(name,url,enabled) VALUES('fixture',?,?)").run('http://127.0.0.1:'+(i+1),i);
+      db.prepare("UPDATE accounts SET proxy_id=?,meta=? WHERE id=?").run(i+1,JSON.stringify({model_routes:routes}),id);
+    }
+  } finally {db.close();}
+  for (const [i,id] of ids.entries()) {
+    const duplicate=accounts+id+'/duplicate';
+    const body={identity:'copy-'+id,pool_kind:'key'};
+    await api(duplicate,{...body,proxy_id:i+1},token,400);
+    const copy=(await api(duplicate,body,token)).account;
+    assert.equal(copy.proxy_id,null);
+    assert.deepEqual(copy.model_routes,routes);
+    const original=(await api(accounts+id,null,token)).account;
+    assert.equal(original.can_duplicate,true);
+    assert.equal(original.proxy_id,i+1);
+    assert.deepEqual(original.model_routes,routes);
+    const pool='/api/admin/pool';
+    const file=await api(pool+'/export',{ids:[id]},token);
+    assert.deepEqual(file.proxies,[]);
+    const [entry]=file.accounts;
+    assert.equal(entry.proxy_key,undefined);
+    entry.identity='file-'+id;
+    const bodyForFile=()=>({pool_kind:'key',content:JSON.stringify(file)});
+    assert.equal((await api(pool+'/import/preview',bodyForFile(),token)).imported,1);
+    const imported=await api(pool+'/import',bodyForFile(),token);
+    assert.equal(imported.imported,1);
+    const restored=(await api(accounts+imported.account_ids[0],null,token)).account;
+    assert.equal(restored.proxy_id,null);
+    assert.deepEqual(restored.model_routes,routes);
+    entry.identity='rejected-'+id;
+    entry.proxy_key='old';
+    file.proxies.push({proxy_key:'old',name:'unused',host:'127.0.0.1',port:9000+i,protocol:'http'});
+    const rejected=await api(pool+'/import',bodyForFile(),token);
+    assert.equal(rejected.failed,1);
+    assert.match(rejected.items[0].message,/直连/);
+    assert.equal((await api(pool+'/options',null,token)).proxies.length,2);
+    assert.equal((await api(accounts+id,null,token)).account.proxy_id,i+1);
+  }
+});
+
+test('batch updates isolate one failed statement without changing other accounts or their history', async t=>{
+  const {start,dir}=fixture(t);
+  const login={email:'bulk-write@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels', pool='/api/admin/pool';
+  await api(channels,{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  const {account_ids:ids}=await api(channels+'/west/keys',{keys:['mock-first','mock-second','mock-third']},token);
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  const list=()=>api(pool+'?channel=west',null,token);
+  const apply=async (action,changes={})=>{
+    const p=await api(pool+'/preview',{ids},token);
+    const versions=Object.fromEntries(p.targets.map(t=>[t.id,t.version]));
+    return api(pool+'/bulk',{action,changes,pool_kind:'key',ids,versions},token);
+  };
+  try {
+    db.exec(`UPDATE accounts SET meta='{"note":"unchanged","model_routes":{"alpha":"alpha"},"external":{"history":[1,2]}}';
+    CREATE TRIGGER fail_one_update BEFORE UPDATE OF meta ON accounts
+      WHEN OLD.id=${ids[1]} BEGIN SELECT RAISE(ABORT,'fixture'); END;`);
+    const result=await apply('pause');
+    assert.deepEqual(result.results.map(r=>[r.id,r.ok]),[[ids[0],true],[ids[1],false],[ids[2],true]]);
+    const rows=(await list()).accounts;
+    assert.equal(rows.length,3);
+    for(const row of rows){
+      assert.equal(row.paused,row.id!==ids[1]);
+      assert.deepEqual(row.model_routes,{alpha:'alpha'});
+      assert.equal(row.note,'unchanged');
+    }
+    db.exec('DROP TRIGGER fail_one_update');
+    assert.equal((await apply('resume')).success,3);
+    assert.equal((await apply('edit',{priority:13,group_ids:[1],note:'updated'})).success,3);
+    const add=db.prepare("INSERT INTO usage_logs(user_id,upstream_account_id,account_cost,created_at) VALUES(1,?,0.1,unixepoch())");
+    const resetIds=ids.map(id=>add.run(id).lastInsertRowid);
+    assert.equal((await apply('reset_quota')).success,3);
+    assert.equal((await apply('recover')).success,3);
+    const after=db.prepare("SELECT id,meta,priority,status,quota_reset_log_id FROM accounts ORDER BY id").all();
+    assert.deepEqual(after.map(a=>a.quota_reset_log_id),resetIds);
+    for(const row of after){
+      const meta=JSON.parse(row.meta);
+      assert.equal(meta.admin_paused,false);
+      assert.equal(meta.note,'updated');
+      assert.deepEqual(meta.external.history,[1,2]);
+      assert.equal(row.priority,13);
+      assert.equal(row.status,'unchecked');
+    }
+    db.exec(`INSERT INTO pool_test_plans(account_id,model,interval_seconds,enabled,next_run)
+        SELECT id,'alpha',300,0,0 FROM accounts;
+      CREATE TRIGGER fail_one_delete BEFORE DELETE ON accounts
+        WHEN OLD.id=${ids[1]} BEGIN SELECT RAISE(ABORT,'fixture'); END;`);
+    const deleted=await apply('delete');
+    assert.deepEqual(deleted.results.map(r=>[r.id,r.ok]),[[ids[0],true],[ids[1],false],[ids[2],true]]);
+    assert.deepEqual(db.prepare("SELECT id FROM accounts").all().map(r=>r.id),[ids[1]]);
+    assert.deepEqual(db.prepare("SELECT account_id FROM pool_test_plans").all().map(r=>r.account_id),[ids[1]]);
+    assert.deepEqual(db.prepare("SELECT id FROM usage_logs ORDER BY id").all().map(r=>r.id),resetIds);
+  } finally {db.close();}
+});
+
+test('native batch deletes respect child order, failed deletions and pending actions', async t => {
+  const {start,dir}=fixture(t);
+  const {DatabaseSync}=require('node:sqlite');
+  const login={email:'batch-order@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    db.exec("INSERT INTO channels(name,type,base_url,models) VALUES('gpt','gpt','http://127.0.0.1:1/v1','[]') ON CONFLICT(name) DO NOTHING");
+    const add=db.prepare("INSERT INTO accounts(id,identity,channel,status,secret,meta) VALUES(?,?,'gpt','unchecked',?,?)");
+    for(let i=1;i<=4;i++) {
+      add.run(i,'parent-'+i,'{"native":"fixture"}','{}');
+      add.run(i+10,'shadow-'+i,'{}',JSON.stringify({parent_account_id:i}));
+    }
+    db.exec(`CREATE TRIGGER keep_child BEFORE DELETE ON accounts WHEN OLD.id=13
+      BEGIN SELECT RAISE(ABORT,'keep this shadow'); END;
+      INSERT INTO gpt_actions(request_id,account_id,admin_id,action,state,created_at,intent)
+        VALUES('fixture-action',14,1,'reset','unknown',unixepoch(),'{}');`);
+    const remove=async ids=>{
+      const root='/api/admin/pool';
+      const {targets}=await api(root+'/preview',{ids,filters:{pool_kind:'account'}},token);
+      const versions=Object.fromEntries(targets.map(t=>[t.id,t.version]));
+      const r=await api(root+'/bulk',{action:'delete',ids,pool_kind:'account',versions},token);
+      assert.deepEqual(r.results.map(t=>t.id),ids);
+      return r.results.map(t=>t.ok);
+    };
+    const remaining=()=>db.prepare("SELECT id FROM accounts WHERE channel='gpt' ORDER BY id").all().map(r=>r.id);
+    assert.deepEqual(await remove([11,1,2,12,13,3,14,4]),[true,true,false,true,false,false,false,false]);
+    assert.deepEqual(remaining(),[2,3,4,13,14]);
+    db.exec("DROP TRIGGER keep_child; UPDATE gpt_actions SET state='acknowledged' WHERE request_id='fixture-action'");
+    assert.deepEqual(await remove([2,13,3,14,4]),[true,true,true,true,true]);
+    assert.deepEqual(remaining(),[]);
+  } finally {db.close();}
+});
+
+test('native batch deletes rebuild once per committed chunk and roll back failed rebuilds', async t => {
+  const {start,dir}=fixture(t);
+  const {DatabaseSync}=require('node:sqlite');
+  const login={email:'batch-native@example.org',password:'local-fixture-test'};
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password};
+  const initial=await start(env);
+  await initial.stop();
+  const database=()=>new DatabaseSync(path.join(dir,'fixture.db'));
+  const db=database();
+  try {
+    db.exec("BEGIN; INSERT INTO channels(name,type,base_url,models) VALUES('gpt','gpt','http://127.0.0.1:1/v1','[]') ON CONFLICT(name) DO NOTHING;");
+    const add=db.prepare("INSERT INTO accounts(identity,channel,status,secret,meta) VALUES(?,'gpt','unchecked',?,?)");
+    for(let i=1;i<=36;i++) add.run('fixture-'+i,JSON.stringify({native:'mock-'+i}),JSON.stringify({pool_gpt_manifest:{models:['m'+i]}}));
+    add.run('fixture-shadow','{}',JSON.stringify({parent_account_id:2,gpt_settings:{model_whitelist:['special']}}));
+    db.exec(`CREATE TABLE fixture_rebuilds(n INTEGER NOT NULL);
+      CREATE TRIGGER count_refresh AFTER UPDATE OF models ON channels WHEN new.name='gpt'
+      BEGIN INSERT INTO fixture_rebuilds(n) VALUES(1); END;
+      CREATE TRIGGER fail_refresh BEFORE UPDATE OF models ON channels
+      WHEN new.name='gpt' AND (SELECT count(*) FROM fixture_rebuilds)>=2
+      BEGIN SELECT RAISE(ABORT,'fixture rebuild failed'); END;
+      COMMIT;`);
+  } finally { db.close(); }
+  const {api,stop}=await start(env);
+  const {token}=await api('/api/login',login);
+  const remove=async ids=>{
+    const {targets}=await api('/api/admin/pool/preview',{ids,filters:{pool_kind:'account'}},token);
+    const versions=Object.fromEntries(targets.map(t=>[t.id,t.version]));
+    if(ids.includes(7)) versions[7]='stale';
+    return api('/api/admin/pool/bulk',{action:'delete',ids,pool_kind:'account',versions},token);
+  };
+  const first=await remove(Array.from({length:34},(_,i)=>i+1));
+  assert.equal(first.success,32);
+  assert.deepEqual(first.results.filter(t=>!t.ok).map(t=>t.id),[2,7]);
+  const last=await remove([35,36]);
+  assert.equal(last.success,0);
+  assert.deepEqual(last.results.filter(t=>!t.ok).map(t=>t.id),[35,36]);
+  await stop();
+  const result=database();
+  try {
+    assert.equal(result.prepare("SELECT count(*) n FROM fixture_rebuilds").get().n,2);
+    assert.deepEqual(result.prepare("SELECT id FROM accounts WHERE channel='gpt' ORDER BY id").all().map(r=>r.id),[2,7,35,36,37]);
+    const models=JSON.parse(result.prepare("SELECT models FROM channels WHERE name='gpt'").get().models);
+    assert.deepEqual(models.sort(),['m2','m35','m36','m7','special']);
+  } finally { result.close(); }
+});
+
+async function setModelAvailability(api, token, model, {published=true,disabled_channels=[]}={}) {
+  const root='/api/admin/models';
+  const {revision,details_version}=await api(root+'/bindings?model='+encodeURIComponent(model),null,token);
+  await api(root,{model,original_model:model,revision,version:details_version,
+    published,disabled_channels,display_order:0},token,200,'PUT');
+}
+
+test('Key imports reject a changed destination and allow concurrent additions', async t=>{
+  const {start}=fixture(t);
+  const login={email:'import-version@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const auth=(await api('/api/login',login)).token;
+  const ch='/api/admin/channels',pool='/api/admin/pool';
+  const config={name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']};
+  const first=await api(ch,config,auth);
+  const current=async()=>(await api(ch,null,auth)).channels.find(c=>c.name==='west');
+  assert.ok(first.channel.import_version);
+  assert.equal((await current()).import_version,first.channel.import_version);
+  const send=(version,key,status=200)=>api(ch+'/west/keys?expected_import_version='+version,{key},auth,status);
+  for(const patch of [
+    {base_url:'http://127.0.0.1:1/v2'}, {chat_path:'/responses'}, {headers:{'X-Example':'new'}},
+    {model_map:{alpha:'vendor-a'}}, {group_ids:[1]},
+  ]){
+    const version=(await current()).import_version;
+    Object.assign(config,patch);
+    await api(ch+'/west',config,auth,200,'PATCH');
+    const next=await current();
+    assert.notEqual(next.import_version,version);
+    await send(version,'fixture-stale',409);
+    assert.equal((await api(pool+'?channel=west',null,auth)).total,0);
+  }
+  const version=(await current()).import_version;
+  assert.equal((await send(version,'fixture-first')).imported,1);
+  assert.equal((await send(version,'fixture-second')).imported,1);
+  assert.equal((await send(version,'fixture-first')).skipped,1);
+  assert.equal((await api(pool+'?channel=west',null,auth)).total,2);
+});
+
+test('historical Key metadata accepts null on catalog, account, batch and report writes', async t=>{
+  const {start,dir}=fixture(t);
+  const login={email:'history-null@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const pool='/api/admin/pool',root='/api/admin/models';
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:1/v1',
+    models:['alpha'],api_key:'fixture-key'},token);
+  const {id,identity}=(await api(pool+'?channel=west',null,token)).accounts[0];
+  const pathForAccount=pool+'/accounts/'+id;
+  const read=async()=>(await api(pathForAccount,null,token)).account;
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try{
+    const set=db.prepare('UPDATE accounts SET meta=? WHERE id=?');
+    for(const raw of [null,'{}','null']){
+      set.run(raw,id);
+      const {version}=await api(root+'/bindings?model=alpha',null,token);
+      await api(root+'/key',{account_id:id,model:'alpha',allowed:false,expected_model_routes:null,version},token,200,'PATCH');
+      const row=await read();
+      assert.deepEqual(row.model_routes,{});
+      assert.deepEqual(row.models,[]);
+      assert.deepEqual(row.test_models??row.models,[]);
+      assert.equal(row.schedulable,false);
+      set.run(raw,id);
+      await api(pathForAccount,{note:'edit',model_routes:{alpha:'alpha'},expected_model_routes:null},token,200,'PATCH');
+      assert.deepEqual((await read()).model_routes,{alpha:'alpha'});
+      set.run(raw,id);
+      const {targets}=await api(pool+'/preview',{ids:[id]},token);
+      const result=await api(pool+'/bulk',{ids:[id],versions:{[id]:targets[0].version},action:'pause'},token);
+      assert.equal(result.success,1);
+      assert.equal((await read()).paused,true);
+      set.run(raw,id);
+      await api('/admin/accounts',{channel:'west',identity,secret:{api_key:'fixture-rotated'},meta:{model_routes:{alpha:'alpha'}}},token);
+      assert.deepEqual((await read()).model_routes,{alpha:'alpha'});
+    }
+  }finally{db.close();}
+});
+
+test('test plan saves reject stale changes and preserve the replacement schedule', async t=>{
+  const {start}=fixture(t);
+  const login={email:'schedule@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:1/v1',
+    models:['alpha','beta'],api_key:'fixture-schedule'},token);
+  const id=(await api('/api/admin/pool?channel=west',null,token)).accounts[0].id;
+  const root='/api/admin/pool/accounts/'+id;
+  const read=()=>api(root+'/tests',null,token);
+  const save=(body,code=200)=>api(root+'/plan',body,token,code,'PUT');
+  const original={enabled:true,model:'alpha',interval_seconds:1800};
+  const next={enabled:true,model:'beta',interval_seconds:3600};
+  await save({...original,expected_plan:null});
+  const first=await read();
+  await save({...next,expected_plan:null},409);
+  await save({...next,expected_plan:first.plan});
+  const current=await read();
+  await save({...original,enabled:false,expected_plan:first.plan},409);
+  await save({...next,interval_seconds:300,expected_plan:first.plan},409);
+  assert.deepEqual(await read(),current);
+  await save({enabled:false,expected_plan:current.plan});
+  const stopped=await read();
+  assert.equal(stopped.plan.enabled,0);
+  assert.deepEqual(stopped,{...current,plan:{...current.plan,enabled:0}});
+  await save({...next,expected_plan:current.plan},409);
+  assert.deepEqual(await read(),stopped);
+});
+
+test('channel resets discard in-flight key checks even when timestamps have not changed', async t => {
+  const {start,listen,dir}=fixture(t);
+  let gate;
+  const port=await listen(http.createServer(async (req,res)=>{
+    for await (const _ of req) { /* drain request */ }
+    const current=gate;
+    current.started.resolve();
+    await current.finish.promise;
+    res.statusCode=current.code??200;
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify(req.method==='GET' ? {data:(current.models??['alpha','beta']).map(id=>({id}))}
+      : {choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}]}));
+  }));
+  const login={email:'checks@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const root='/api/admin/channels', west=root+'/west';
+  const config={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['alpha','beta']};
+  await api(root,config,token);
+  const [id]=(await api(west+'/keys',{key:'demo-detect'},token)).account_ids;
+  const account='/api/admin/pool/accounts/'+id;
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    const state=()=>db.prepare("SELECT status,updated_at,json_extract(meta,'$.detected_models') detected FROM accounts WHERE id=?").get(id);
+    for(const action of ['models/detect','sync','scan','test']) {
+      await api(account,{status:'unchecked',model_routes:{alpha:'alpha'}},token,200,'PATCH');
+      const before=state();
+      gate={started:Promise.withResolvers(),finish:Promise.withResolvers()};
+      const pending=action==='scan' ? api('/admin/scan?channel=west',{},token)
+        : api(account+'/'+action,{},token,409);
+      try {
+        await Promise.race([gate.started.promise,pending.then(()=>assert.fail('probe did not reach mock upstream'))]);
+        await api(west,{...config,notes:action},token,200,'PATCH');
+        // Deterministically reproduce two writes in a single clock tick.
+        db.prepare('UPDATE accounts SET updated_at=? WHERE id=?').run(before.updated_at,id);
+      } finally { gate.finish.resolve(); }
+      const response=await pending;
+      if(action==='scan') assert.deepEqual(response.result,{total:1,ok:0,failed:1});
+      assert.deepEqual(state(),before);
+      assert.equal((await api(account,null,token)).account.model_routes,null);
+    }
+    const synced=await api(account+'/sync',{},token);
+    assert.equal(synced.account.status,'active');
+    assert.deepEqual(synced.account.models,config.models);
+    // A note edit can re-encode a legacy json_patch object in sorted order.
+    db.prepare("UPDATE accounts SET meta=? WHERE id=?").run(JSON.stringify({model_routes:{beta:'beta',alpha:'alpha'}}),id);
+    const version=async()=>(await api(root,null,token)).channels.find(c=>c.name==='west').key_version;
+    const history=async()=>(await api(account+'/tests',null,token)).history;
+    for(const edit of [{note:'review'},{model_routes:{alpha:'alpha'}}]){
+      const changed=!!edit.model_routes;
+      const before=await version(),count=(await history()).length;
+      gate={started:Promise.withResolvers(),finish:Promise.withResolvers()};
+      const pending=api(account+'/test',{model:'alpha'},token,changed?409:200);
+      try{
+        await Promise.race([gate.started.promise,pending.then(()=>assert.fail('no in-flight test'))]);
+        await api(account,edit,token,200,'PATCH');
+      }finally{gate.finish.resolve()}
+      const result=await pending;
+      if(!changed)assert.equal(result.ok,true);
+      assert.equal((await version())!==before,changed);
+      assert.equal((await history()).length,count+Number(!changed));
+      assert.equal((await api(account,null,token)).account.note,'review');
+    }
+    // Overlapping detections on an already-active Key do not change status.
+    // Even identical responses must not let a later writer replace the winner.
+    for(const meta of ['{}',null,'null'])for(const action of ['models/detect','sync','scan']) {
+      db.prepare("UPDATE accounts SET meta=? WHERE id=?").run(meta,id);
+      const late=gate={started:Promise.withResolvers(),finish:Promise.withResolvers(),models:action==='sync'?['beta']:['alpha']};
+      const pending=action==='scan'?api('/admin/scan?channel=west',{},token):api(account+'/'+action,{},token,409);
+      let saved;
+      try {
+        await Promise.race([late.started.promise,pending.then(()=>assert.fail('no overlapping request'))]);
+        gate={started:Promise.withResolvers(),finish:Promise.withResolvers(),models:['beta']};
+        gate.finish.resolve();
+        const previous=state();
+        await api(account+'/models/detect',{preview:true},token);
+        assert.deepEqual(state(),previous);
+        await api(account+'/models/detect',{},token);
+        saved=state();
+        assert.deepEqual(JSON.parse(saved.detected).models.map(m=>m.id),['beta']);
+        assert.ok(JSON.parse(saved.detected).revision);
+      } finally { late.finish.resolve(); }
+      const response=await pending;
+      if(action==='scan') assert.deepEqual(response.result,{total:1,ok:0,failed:1});
+      assert.deepEqual(state(),saved);
+    }
+    for(const bulk of [false,true]) {
+      await api(account,{status:'active',model_routes:{beta:'beta'}},token,200,'PATCH');
+      const before=(await api(account,null,token)).account;
+      gate={started:Promise.withResolvers(),finish:Promise.withResolvers(),code:bulk?402:403};
+      const pending=bulk?api(root+'/health-check-all',{},token):api(west+'/test',{},token,409);
+      try {
+        await Promise.race([gate.started.promise,pending.then(()=>assert.fail('channel did not reach mock upstream'))]);
+        await api(west,{...config,models:['alpha']},token,200,'PATCH');
+      } finally { gate.finish.resolve(); }
+      const result=await pending;
+      if(bulk) {
+        const westResult=result.results.find(c=>c.channel==='west');
+        assert.equal(westResult.model,'beta');
+        assert.match(westResult.error,/已变化/);
+      }
+      const after=(await api(account,null,token)).account;
+      for(const field of ['status','last_check','last_error']) assert.equal(after[field],before[field]);
+      assert.deepEqual(after.models,['alpha']);
+      await api(west,config,token,200,'PATCH');
+    }
+    // A cosmetic edit may cross the timestamp boundary. Conversely a pause
+    // or expiry can take effect without changing that timestamp at all.
+    for (const change of ['note','temp_until','account_expires_at','auto_pause_on_expired']) {
+      const before=await history(), original=state(), note=change==='note';
+      const row=(await api(account,null,token)).account;
+      gate={started:Promise.withResolvers(),finish:Promise.withResolvers(),code:note?200:403};
+      const pending=api(account+'/test',{model:'alpha'},token,note?200:409);
+      const at=Math.floor(Date.now()/1000);
+      const values={note:'note during probe',temp_until:at+600,account_expires_at:at-60,auto_pause_on_expired:!row.auto_pause_on_expired};
+      try {
+        await Promise.race([gate.started.promise,pending.then(()=>assert.fail('expected pending account test'))]);
+        await api(account,{[change]:values[change]},token,200,'PATCH');
+        db.prepare('UPDATE accounts SET updated_at=? WHERE id=?').run(original.updated_at+(note?5:0),id);
+      } finally { gate.finish.resolve(); }
+      await pending;
+      if(note)assert.equal((await history()).length,before.length+1);
+      else {
+        assert.deepEqual(await history(),before);
+        assert.equal(state().status,original.status);
+        await api(account,{[change]:change==='auto_pause_on_expired'?!values[change]:0},token,200,'PATCH');
+      }
+    }
+
+    const publish=options=>setModelAvailability(api,token,'alpha',options);
+    for(const [mode,change] of [
+      ['channel',{param_override:{temperature:0.2}}],
+      ['bulk',{timeout:12}],
+      ['account',{disabled_channels:['west']}],
+      ['bulk',{published:false}],
+    ]) {
+      const before=(await api(account,null,token)).account, original=await history();
+      assert.equal(before.status,'active');
+      assert.equal(before.model_routes,null);
+      gate={started:Promise.withResolvers(),finish:Promise.withResolvers(),code:mode==='bulk'?402:403};
+      const pending=mode==='bulk'?api(root+'/health-check-all',{},token)
+        :api((mode==='account'?account:west)+'/test',{model:'alpha'},token,409);
+      const policy='published' in change || 'disabled_channels' in change;
+      try {
+        await Promise.race([gate.started.promise,pending.then(()=>assert.fail('expected pending probe'))]);
+        if(policy) await publish(change);
+        else await api(west,{...config,...change},token,200,'PATCH');
+      } finally { gate.finish.resolve(); }
+      const result=await pending;
+      if(mode==='bulk') assert.match(result.results.find(c=>c.channel==='west').error,/已变化/);
+      const after=(await api(account,null,token)).account;
+      for(const field of ['status','last_check','last_error']) assert.equal(after[field],before[field]);
+      assert.deepEqual(await history(),original);
+      gate.code=200;
+      assert.equal((await api(west+'/test',{model:'beta'},token)).ok,true);
+      if(policy) await publish();
+      else await api(west,config,token,200,'PATCH');
+    }
+  } finally { db.close(); }
+});
+
+test('GPT probes discard stale results after reauthorization or policy changes', async t => {
+  const {start,listen}=fixture(t);
+  let gate, delayedList, times=0;
+  const port=await listen(http.createServer(async(req,res)=>{
+    req.resume();
+    if(req.url==='/token'){
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({access_token:'fixture-local-'+(++times),refresh_token:'fixture-refresh',email:'mock@example.org',account_id:'mock-account',expires_in:times===1?30:3600}));
+      return;
+    }
+    if(req.url.startsWith('/models')){
+      const pending=delayedList;
+      if(pending){pending.started.resolve();await pending.finish.promise}
+      res.setHeader('Content-Type','application/json');
+      return res.end(JSON.stringify({models:[{id:pending?'retired-model':'new-model'}]}));
+    }
+    if(!gate){
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({output:[{type:'image_generation_call',result:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lmNEAAAAASUVORK5CYII='}]}));
+      return;
+    }
+    gate.started.resolve();
+    await gate.finish.promise;
+    res.writeHead(403,{'Content-Type':'application/json'});
+    res.end('{"error":{"message":"fixture"}}');
+  }));
+  const login={email:'probe-scope@example.org',password:'local-fixture-test'};
+  const mock='http://127.0.0.1:'+port;
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password,
+    BITAPI_GPT_BASE_URL:mock,BITAPI_GPT_BACKEND_URL:mock,BITAPI_GPT_AUTHORIZE_URL:mock+'/auth',
+    BITAPI_GPT_TOKEN_URL:mock+'/token',BITAPI_GPT_MODELS:'fixture-gpt,fixture-other'});
+  const {token}=await api('/api/login',login);
+  const oauth='/api/admin/pool/oauth/gpt/';
+  const authorize=async body=>{
+    const {session_id,auth_url}=await api(oauth+'start',body,token);
+    const params=new URL(auth_url).searchParams;
+    const callback=new URL(params.get('redirect_uri'));
+    callback.searchParams.set('state',params.get('state'));
+    callback.searchParams.set('code',params.get('code_challenge'));
+    return api(oauth+'finish',{session_id,callback_url:callback.href},token);
+  };
+  const native=await authorize({});
+  const gpt='/api/admin/pool/accounts/'+native.account.id;
+  const img=await api(gpt+'/test-image',{model:'fixture-gpt',prompt:'local'},token);
+  assert.equal(times,2);
+  assert.equal(JSON.parse(img.trim().split('data: ').at(-1)).ok,true);
+  assert.equal((await api(gpt+'/tests',null,token)).history.length,1);
+  const beforeGpt=(await api(gpt,null,token)).account;
+  const historyGpt=(await api(gpt+'/tests',null,token)).history;
+  const change=async gpt_settings=>api(gpt,{gpt_settings},token,200,'PATCH');
+  const unchanged=async()=>{
+    const after=(await api(gpt,null,token)).account;
+    for(const k of ['status','last_check','last_error'])assert.equal(after[k],beforeGpt[k]);
+    assert.deepEqual((await api(gpt+'/tests',null,token)).history,historyGpt);
+  };
+  const hold=async (image,edit)=>{
+    gate={started:Promise.withResolvers(),finish:Promise.withResolvers()};
+    const request=api(gpt+(image?'/test-image':'/test'),{model:'fixture-gpt',prompt:'fixture'},token,image?200:409);
+    try {
+      await Promise.race([gate.started.promise,request.then(()=>assert.fail('expected pending GPT probe'))]);
+      await edit();
+    }finally{gate.finish.resolve()}
+    const result=await request;
+    if(image){
+      assert.match(result,/event: result/);
+      const data=JSON.parse(result.trim().split('data: ').at(-1));
+      assert.equal(data.ok,false);
+      assert.equal(data.error_code,409);
+      assert.match(data.error,/已变化/);
+    }
+    await unchanged();
+  };
+  const refresh=()=>api(gpt+'/action/refresh',{},token);
+  await hold(false,refresh);
+  await hold(true,refresh);
+  assert.equal(times,4);
+  await hold(false,async()=>{
+    const done=await authorize({account_id:native.account.id});
+    assert.equal(done.action,'updated');
+  });
+  await hold(false,()=>change({model_whitelist:['fixture-other']}));
+  await change({});
+  await hold(false,()=>change({model_mapping:{'fixture-gpt':'fixture-other'}}));
+  await change({});
+  await hold(true,()=>change({image_tool:'disabled'}));
+  await change({});
+  await hold(true,()=>setModelAvailability(api,token,'fixture-gpt',{published:false}));
+  await setModelAvailability(api,token,'fixture-gpt',{published:true});
+  await hold(false,()=>setModelAvailability(api,token,'fixture-gpt',{published:false}));
+  await setModelAvailability(api,token,'fixture-gpt',{published:true});
+  const plan={model:'fixture-gpt',interval_seconds:1800,enabled:true};
+  await api(gpt+'/plan',plan,token,200,'PUT');
+  let shadow;
+  await hold(false,async()=>{
+    const {account}=await api(gpt+'/spark',{models:['fixture-gpt']},token);
+    shadow='/api/admin/pool/accounts/'+account.id;
+  });
+  const checkChoices=async (path,expected)=>{
+    const row=(await api(path,null,token)).account;
+    assert.deepEqual(row.test_models??row.models,expected);
+    assert.deepEqual((await api(path+'/models',null,token)).models.map(m=>m.id),expected);
+  };
+  await checkChoices(gpt,['fixture-other']);
+  await checkChoices(shadow,['fixture-gpt']);
+  await api(gpt+'/plan',plan,token,400,'PUT');
+  await api(shadow+'/plan',plan,token,200,'PUT');
+  await api(gpt+'/plan',{enabled:false},token,200,'PUT');
+  const stopped=await api(gpt+'/tests',null,token);
+  assert.equal(stopped.plan.model,'fixture-gpt');
+  assert.equal(Number(stopped.plan.enabled),0);
+  assert.deepEqual(stopped.history,historyGpt);
+
+  // A newer list or a new authorization must survive a late response.
+  const detect=(code=200)=>api(gpt+'/models/detect',{},token,code);
+  for(const change of ['refresh','reauthorize','detect']){
+    const previous=(await api(gpt,null,token)).account.models;
+    const pending=delayedList={started:Promise.withResolvers(),finish:Promise.withResolvers()};
+    const earlier=detect(409);
+    try{
+      await Promise.race([pending.started.promise,earlier.then(()=>assert.fail('expected pending model detection'))]);
+      delayedList=null;
+      if(change==='reauthorize')assert.equal((await authorize({account_id:native.account.id})).action,'updated');
+      else if(change==='refresh')await refresh();
+      else assert.deepEqual((await detect()).models.map(m=>m.id),['new-model']);
+    }finally{pending.finish.resolve()}
+    await earlier;
+    const account=(await api(gpt,null,token)).account;
+    assert.deepEqual(account.models,change==='detect'?['new-model']:previous);
+    const channel=(await api('/api/admin/channels',null,token)).channels.find(c=>c.type==='gpt');
+    assert.ok(!channel.models.includes('retired-model'));
+    if(change==='detect')assert.ok(channel.models.includes('new-model'));
+  }
+});
+
+test('paused models narrow scheduling without rewriting inherited or explicit selections', async t => {
+  const {start}=fixture(t);
+  const login={email:'model-pause@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels', pool='/api/admin/pool';
+  await api(channels,{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  const [id]=(await api(channels+'/west/keys',{key:'demo-availability'},token)).account_ids;
+  const account=pool+'/accounts/'+id;
+  const select=model_routes=>api(account,{model_routes,group_ids:[1]},token,200,'PATCH');
+  const policy=(model,paused)=>setModelAvailability(api,token,model,{disabled_channels:paused?['west']:[]});
+  const {key}=await api('/api/keys',{name:'visible'},token);
+  for(const model_pattern of ['alpha','beta'])
+    await api('/api/admin/pricing',{model_pattern,billing_mode:'token',input_price:1,output_price:2},token);
+  const check=async(routes,expected)=>{
+    const ch=(await api(channels,null,token)).channels.find(c=>c.name==='west');
+    const n=Number(expected.length>0), ids=n?[id]:[];
+    assert.equal(ch.pool.active,1);
+    assert.equal(ch.pool.available,n);
+    assert.deepEqual(ch.available_models,expected);
+    const row=(await api(account,null,token)).account;
+    assert.equal(row.schedulable,!!n);
+    assert.deepEqual(row.model_routes,routes);
+    assert.deepEqual(row.test_models??row.models,expected);
+    assert.deepEqual((await api(pool+'/export',{ids:[id]},token)).accounts[0].model_routes,routes);
+    assert.equal((await api(pool+'?channel=west&schedulable=true',null,token)).total,n);
+    assert.equal((await api(pool+'/summary?channel=west',null,token)).totals.schedulable,n);
+    const filters={channel:'west',schedulable:true};
+    assert.deepEqual((await api(pool+'/preview',{filters},token)).targets.map(r=>r.id),ids);
+    assert.deepEqual(await api(pool+'/preview',{filters,ids_only:true},token),{ids,count:n});
+    assert.deepEqual((await api('/v1/models',null,key)).data.map(m=>m.id).sort(),expected);
+  };
+  const explicit={alpha:'alpha'};
+  await select(explicit);
+  await check(explicit,['alpha']);
+  const {targets}=await api(pool+'/preview',{ids:[id],filters:{pool_kind:'key'}},token);
+  await policy('alpha',true);
+  await check(explicit,[]);
+  const stale=await api(pool+'/bulk',{ids:[id],pool_kind:'key',action:'delete',
+    versions:{[id]:targets[0].version}},token);
+  assert.equal(stale.results[0].ok,false);
+  assert.match(stale.results[0].message,/重新预览/);
+  await policy('alpha',false);
+  await check(explicit,['alpha']);
+  await select(null);
+  await policy('alpha',true);
+  await policy('beta',true);
+  await check(null,[]);
+  await policy('beta',false);
+  await check(null,['beta']);
+});
+
+test('legacy key selections survive reads, copies and catalog-only changes without expanding', async t => {
+  const {start,listen,dir}=fixture(t), calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const {model}=JSON.parse(raw);
+    calls.push([req.headers.authorization,model]);
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({model,choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+      usage:{prompt_tokens:1,completion_tokens:1}}));
+  }));
+  const login={email:'legacy-models@example.org',password:'local-fixture-test'};
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password};
+  const site=await start(env);
+  const admin=(await site.api('/api/login',login)).token;
+  const channel='/api/admin/channels', pool='/api/admin/pool/accounts/', catalog='/api/admin/models';
+  const config={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['alpha','beta'],model_map:{beta:'remote'}};
+  await site.api(channel,config,admin);
+  const {account_ids}=await site.api(channel+'/west/keys',{keys:['demo-text','demo-old','demo-none','demo-report']},admin);
+  const [serialized,legacy,empty,report]=account_ids;
+  const old={alpha:'alpha',legacy:'remote'};
+  await site.stop();
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    const set=db.prepare('UPDATE accounts SET meta=?,group_ids=? WHERE id=?');
+    set.run(JSON.stringify({model_routes:JSON.stringify({alpha:'alpha'})}),'[1]',serialized);
+    set.run(JSON.stringify({model_routes:old}),'[]',legacy);
+    set.run(JSON.stringify({model_routes:{beta:'mismatch',extra:'unlisted'}}),'[]',empty);
+    db.prepare("INSERT INTO pool_test_plans(account_id,model,enabled,interval_seconds,next_run) VALUES(?,?,1,3600,?)")
+      .run(empty,'extra',Math.floor(Date.now()/1000)+3600);
+  } finally {db.close();}
+  let {api,stop}=await start(env);
+  let {token}=await api('/api/login',login);
+  const account=async id=>(await api(pool+id,null,token)).account;
+  const copy=async id=>(await api(pool+id+'/duplicate',{identity:'copy-'+id,pool_kind:'key'},token)).account;
+  const bind=(id,group_ids)=>api(pool+id,{group_ids},token,200,'PATCH');
+  const {key}=await api('/api/keys',{name:'fixture'},token);
+  for(const model_pattern of config.models)
+    await api('/api/admin/pricing',{model_pattern,billing_mode:'token',input_price:1,output_price:2},token);
+  const chat=(model,code=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:'call '+calls.length}]},key,code);
+  const models=async()=>(await api('/v1/models',null,key)).data.map(r=>r.id);
+  assert.deepEqual((await account(serialized)).models,['alpha']);
+  assert.equal((await account(serialized)).schedulable,true);
+  assert.equal((await account(empty)).schedulable,false);
+  await api(pool+empty+'/plan',{enabled:false},token,200,'PUT');
+  const disabledPlan=(await api(pool+empty+'/tests',null,token)).plan;
+  assert.equal(disabledPlan.enabled,0);
+  assert.equal(disabledPlan.model,'extra');
+  assert.equal(disabledPlan.interval_seconds,3600);
+  const ready='/api/admin/pool?channel=west&schedulable=true';
+  assert.equal((await api(ready+'&limit=1',null,token)).total,3);
+  const summary=await api('/api/admin/pool/summary?channel=west',null,token);
+  assert.equal(summary.totals.schedulable,3);
+  const selected=await api('/api/admin/pool/preview',{filters:{channel:'west',schedulable:true}},token);
+  assert.deepEqual(selected.targets.map(r=>r.id),[report,legacy,serialized]);
+  const selectAll=body=>api('/api/admin/pool/preview',{ids_only:true,filters:{channel:'west',...body}},token);
+  assert.deepEqual(await selectAll({schedulable:true}),{ids:[report,legacy,serialized],count:3});
+  assert.deepEqual(await selectAll({schedulable:false}),{ids:[empty],count:1});
+  const onlyEmpty={pool_kind:'key',account_type:'apikey',status:'active',group_id:'ungrouped',q:String(empty),schedulable:false};
+  assert.deepEqual(await selectAll(onlyEmpty),{ids:[empty],count:1});
+  const query=new URLSearchParams({...onlyEmpty,channel:'west'});
+  assert.deepEqual((await api('/api/admin/pool?'+query,null,token)).accounts.map(a=>a.id),[empty]);
+  assert.equal((await api('/api/admin/pool/summary?'+query,null,token)).totals.total,1);
+  assert.deepEqual(await selectAll({...onlyEmpty,status:'dead'}),{ids:[],count:0});
+  await api('/api/admin/pool/preview',{ids_only:true,ids:[report]},token,400);
+  for (const filters of [null, false, 42, ['west'], '{"channel":"west"}', {channel:{}}, {schedulable:[]}, {schedulable:'maybe'}]) {
+    for (const ids_only of [false,true]) await api('/api/admin/pool/preview',{ids_only,filters},token,400);
+    await api('/api/admin/pool/export',{filters},token,400);
+  }
+  assert.deepEqual(await selectAll({schedulable:'0',group_id:null}),{ids:[empty],count:1});
+  assert.deepEqual((await api(pool+serialized+'/models',null,token)).models.map(r=>r.id),['alpha']);
+  assert.deepEqual(await models(),['alpha']);
+  await chat('alpha');
+  await chat('beta',503);
+  assert.deepEqual(calls,[['Bearer demo-text','alpha']]);
+  const stock=async()=>(await api(channel,null,token)).channels.find(c=>c.name==='west');
+  const change=(id,body)=>api(pool+id,body,token,200,'PATCH');
+  for (const id of [serialized,legacy,report]) await change(id,{paused:true});
+  const unavailable=await stock();
+  assert.equal(unavailable.pool.active,4);
+  assert.equal(unavailable.pool.available,0);
+  assert.deepEqual(unavailable.available_models,[]);
+  const health=async()=>(await api(channel+'/health-check-all',{},token)).results.find(c=>c.channel==='west');
+  for(const body of [{},{model:'alpha'}]) {
+    const result=await api(channel+'/west/test',body,token,503);
+    assert.equal(result.detail,'暂无可用上游账号');
+  }
+  assert.equal((await health()).skipped,true);
+  assert.equal(calls.length,1);
+  await change(report,{paused:false,model_routes:{beta:'remote'}});
+  const partial=await stock();
+  assert.deepEqual(partial.available_models,['beta']);
+  assert.equal(partial.pool.available,1);
+  assert.equal((await health()).model,'beta');
+  assert.equal((await api(channel+'/west/test',{},token)).model,'beta');
+  assert.deepEqual(calls.slice(1),[['Bearer demo-report','remote'],['Bearer demo-report','remote']]);
+  const plan={enabled:true,model:'beta',interval_seconds:1800};
+  const savePlan=(body,code=200)=>api(pool+report+'/plan',body,token,code,'PUT');
+  const history=()=>api(pool+report+'/tests',null,token);
+  await savePlan(plan);
+  await api(pool+report+'/test',{model:'beta'},token);
+  const original=await history();
+  assert.equal(original.history.length,1);
+  await change(report,{model_routes:{alpha:'alpha'}});
+  await savePlan({...plan,enabled:false,interval_seconds:600},400);
+  await savePlan({...plan,enabled:false});
+  await savePlan({enabled:false});
+  await savePlan(plan,400);
+  await api(pool+empty+'/plan',{...plan,enabled:false},token,400,'PUT');
+  assert.deepEqual(await history(),{...original,plan:{...original.plan,enabled:0}});
+  await change(report,{model_routes:null});
+  assert.deepEqual(await history(),{...original,plan:{...original.plan,enabled:0}});
+  for (const id of [serialized,legacy]) await change(id,{paused:false});
+  assert.equal((await stock()).pool.available,3);
+  await bind(serialized,[]);
+  assert.deepEqual((await copy(legacy)).model_routes,{alpha:'alpha'});
+  const noModels=await copy(empty);
+  assert.deepEqual(noModels.model_routes,{});
+  assert.equal(noModels.schedulable,false);
+  await api(pool+noModels.id,{model_routes:null},token,200,'PATCH');
+  assert.equal((await account(noModels.id)).schedulable,true);
+  assert.deepEqual((await account(legacy)).model_routes,old);
+  const exported=await api('/api/admin/pool/export',{ids:[serialized,legacy,empty],filters:{pool_kind:'key'}},token);
+  assert.equal(exported.accounts.length,3);
+  assert(exported.accounts.every(a=>a.account_type==='apikey'));
+  const copies=exported.accounts.map((a,i)=>({...a,identity:'round-trip-'+i}));
+  copies[0].account_type=''; // Legacy channel export, before the derived type was serialized.
+  const file={content:JSON.stringify({...exported,accounts:copies}),pool_kind:'key'};
+  const preview=await api('/api/admin/pool/import/preview',file,token);
+  assert.equal(preview.imported,3,JSON.stringify(preview.items));
+  const imported=await api('/api/admin/pool/import',file,token);
+  assert.equal(imported.imported,3);
+  assert.equal(imported.account_ids.length,3);
+  for(const id of imported.account_ids) {
+    const row=await account(id);
+    const index=copies.findIndex(a=>a.identity===row.identity);
+    assert.notEqual(index,-1);
+    assert.deepEqual(row.model_routes,copies[index].credentials.api_key==='demo-none'?{}:{alpha:'alpha'});
+  }
+  const updateIds=[...imported.account_ids,noModels.id];
+  const subset={alpha:'alpha'};
+  for(const id of updateIds) await change(id,{model_routes:subset});
+  const mixed=await api('/api/admin/pool/export',{ids:updateIds},token);
+  mixed.accounts[0].model_routes=null;
+  mixed.accounts[1].model_routes={};
+  delete mixed.accounts[2].model_routes;
+  mixed.accounts[3].model_routes={beta:'old'};
+  mixed.accounts[3].note='invalid-update';
+  mixed.accounts[3].proxy_key='only-on-failure';
+  mixed.proxies=[{proxy_key:'only-on-failure',name:'unused',protocol:'http',host:'127.0.0.1',port:3141}];
+  const proxies=async()=>(await api('/api/admin/pool/options',null,token)).proxies;
+  const initialProxies=await proxies();
+  const updateFile={content:JSON.stringify(mixed),pool_kind:'key',update_existing:true};
+  const readSelections=async()=>Promise.all(updateIds.map(async id=>(await account(id)).model_routes));
+  const dry=await api('/api/admin/pool/import/preview',updateFile,token);
+  assert.deepEqual([dry.updated,dry.failed],[3,1]);
+  assert.deepEqual(await proxies(),initialProxies);
+  assert.deepEqual(await readSelections(),[subset,subset,subset,subset]);
+  const done=await api('/api/admin/pool/import',updateFile,token);
+  assert.deepEqual(done.items,dry.items);
+  assert.deepEqual(await readSelections(),[null,{},subset,subset]);
+  assert.notEqual((await account(updateIds[3])).note,'invalid-update');
+  assert.deepEqual(await proxies(),initialProxies);
+  assert.equal((await account(updateIds[3])).proxy_id,null);
+  await stop();
+  ({api,stop}=await start(env));
+  ({token}=await api('/api/login',login));
+  assert.deepEqual(await readSelections(),[null,{},subset,subset]);
+  assert.deepEqual((await api(pool+empty+'/tests',null,token)).plan,disabledPlan);
+  assert.deepEqual(await proxies(),initialProxies);
+  const bindings=id=>api(catalog+'/bindings?model='+id,null,token);
+  const edit=async (original_model,changes,code=200)=>{
+    const {version,revision}=await bindings(original_model);
+    await api(catalog,{model:original_model,original_model,version,revision,published:true,display_order:0,
+      disabled_channels:[],...changes},token,code,'PUT');
+  };
+  await edit('alpha',{route_changes:[{channel:'west',upstream:'alpha'}]});
+  assert.deepEqual((await account(legacy)).model_routes,old);
+  await api(catalog,{model:'unbound',revision:0,published:false,display_order:0,disabled_channels:[]},token);
+  await edit('unbound',{published:false,route_changes:[{channel:'west',upstream:null}]});
+  assert.deepEqual((await account(legacy)).model_routes,old);
+  const toggle=async allowed=>{
+    const {version}=await bindings('beta');
+    const expected_model_routes=(await account(legacy)).model_routes;
+    await api(catalog+'/key',{model:'beta',account_id:legacy,allowed,version,
+      channel:'west',expected_model_routes},token,200,'PATCH');
+  };
+  await toggle(true);
+  assert.deepEqual((await account(legacy)).model_routes,{...old,beta:'remote'});
+  assert.deepEqual((await account(legacy)).models,['alpha','beta']);
+  await toggle(false);
+  assert.deepEqual((await account(legacy)).model_routes,old);
+  assert.deepEqual((await account(legacy)).models,['alpha']);
+
+  await edit('beta',{model:'legacy'},409);
+  const originalWest=(await api(channel,null,token)).channels.find(c=>c.name==='west');
+  await edit('beta',{model:'legacy',route_changes:[{channel:'west',upstream:'changed'}]},409);
+  const currentWest=(await api(channel,null,token)).channels.find(c=>c.name==='west');
+  assert.equal(currentWest.key_version,originalWest.key_version);
+  assert.deepEqual(currentWest.config.model_map,originalWest.config.model_map);
+  assert.deepEqual((await account(legacy)).models,['alpha']);
+  assert.deepEqual((await account(legacy)).model_routes,old);
+  const unchanged=await bindings('beta');
+  assert.equal(unchanged.channels.find(c=>c.name==='west').bound,true);
+  assert.equal(unchanged.prices,1);
+  assert.equal((await bindings('legacy')).prices,0);
+  assert.deepEqual((await account(legacy)).group_ids,[]);
+  await edit('beta',{model:'renamed'});
+  assert.deepEqual((await account(legacy)).models,['alpha']);
+  await bind(report,[1]);
+  const identity=(await account(report)).identity;
+  const send=(secret,model_routes,code=200)=>api('/admin/accounts',
+    {channel:'west',identity,secret:{api_key:secret},meta:{model_routes}},token,code);
+  await send('demo-updated',{alpha:'alpha'});
+  await send('demo-rejected',{alpha:'wrong'},400);
+  assert.deepEqual((await account(report)).model_routes,{alpha:'alpha'});
+  assert.deepEqual(await models(),['alpha']);
+  await chat('alpha');
+  assert.deepEqual(calls.at(-1),['Bearer demo-updated','alpha']);
+  await edit('alpha',{route_changes:[{channel:'west',upstream:'new-alpha'}]});
+  assert.equal((await account(report)).model_routes,null);
+});
+
+test('pool export keeps historical keys from missing channels without widening model selection', async t => {
+  const {start,dir}=fixture(t);
+  const {DatabaseSync}=require('node:sqlite');
+  const login={email:'missing-channel@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:1/v1',models:['a','b']},token);
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    const add=db.prepare("INSERT INTO accounts(identity,channel,status,secret,meta) VALUES(?,?,'active',?,?)");
+    const cases=[['inherited','west',null],['explicit','west',{a:'a'}],['empty','missing',{}],['old','missing',{retired:'upstream'}],['default','missing',null]];
+    const ids=cases.map(([id,ch,model_routes])=>add.run(id,ch,JSON.stringify({api_key:'mock-'+id}),JSON.stringify({model_routes})).lastInsertRowid);
+    for(const scope of [{ids},{filters:{pool_kind:'key'}}]){
+      const {accounts}=await api('/api/admin/pool/export',scope,token);
+      assert.equal(accounts.length,5);
+      const byName=Object.fromEntries(accounts.map(a=>[a.identity,a]));
+      assert.equal(byName.inherited.model_routes,null);
+      assert.deepEqual(byName.explicit.model_routes,{a:'a'});
+      assert.deepEqual(byName.empty.model_routes,{});
+      assert.deepEqual(byName.old.model_routes,{});
+      assert.equal(byName.default.model_routes,null);
+    }
+    assert.deepEqual(JSON.parse(db.prepare("SELECT meta FROM accounts WHERE identity='old'").get().meta).model_routes,{retired:'upstream'});
+  } finally {db.close();}
+});
+
+test('incremental legacy reports merge valid mappings and roll back invalid changes', async t => {
+  const {start,dir}=fixture(t);
+  const login={email:'report-mapping@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  const send=(api_key,model_routes,code=200)=>api('/admin/accounts',
+    {channel:'west',identity:'script',secret:{api_key},meta:{model_routes}},token,code);
+  const {id}=await send('fixture-first',{alpha:'alpha'});
+  const detail=async()=>(await api('/api/admin/pool/accounts/'+id,null,token)).account;
+  await send('fixture-second',{beta:'beta'});
+  assert.deepEqual((await detail()).models,['alpha','beta']);
+  await send('fixture-rejected',{alpha:null,beta:'wrong'},400);
+  await send('fixture-rejected','{invalid',400);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try {
+    assert.equal(JSON.parse(db.prepare('SELECT secret FROM accounts WHERE id=?').get(id).secret).api_key,'fixture-second');
+  } finally {db.close();}
+  assert.deepEqual((await detail()).model_routes,{alpha:'alpha',beta:'beta'});
+  await send('fixture-third',{beta:null});
+  await send('fixture-fourth');
+  assert.deepEqual((await detail()).model_routes,{alpha:'alpha'});
+  await send('fixture-fifth',{alpha:null});
+  assert.deepEqual((await detail()).model_routes,{});
+  assert.deepEqual((await detail()).models,[]);
+  await send('fixture-last',null);
+  assert.equal((await detail()).model_routes,null);
+  assert.deepEqual((await detail()).models,['alpha','beta']);
+});
+
+test('pending legacy reports rotate credentials without activating unmatched protected selections', async t => {
+  const {start,dir}=fixture(t);
+  const login={email:'pending-usage@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  const usage={requests:23};
+  const send=(key,meta,code=200)=>api('/admin/accounts',
+    {channel:'west',identity:'history',secret:{api_key:key},meta},token,code);
+  const {id}=await send('fixture-old',{usage,model_routes:{}});
+  const accountPath='/api/admin/pool/accounts/'+id;
+  await api(accountPath,{status:'unchecked',paused:true},token,200,'PATCH');
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try{
+    const state=()=>db.prepare("SELECT status,secret,meta FROM accounts WHERE id=?").get(id);
+    for(const routes of [{},{alpha:'retired'}]) {
+      db.prepare('UPDATE accounts SET meta=? WHERE id=?').run(JSON.stringify({usage,admin_paused:true,model_routes:routes}),id);
+      for(const [key,meta] of [['fixture-first',undefined],['fixture-second',{model_routes:{beta:'beta'}}]]) {
+        await send(key,meta);
+        const saved=state();
+        assert.equal(saved.status,'unchecked');
+        assert.equal(JSON.parse(saved.secret).api_key,key);
+        assert.deepEqual(JSON.parse(saved.meta),{usage,admin_paused:true,model_routes:routes});
+        await send('fixture-invalid',{model_routes:{beta:'wrong'}},400);
+        await api(accountPath,{status:'active'},token,400,'PATCH');
+        assert.deepEqual(state(),saved);
+      }
+    }
+    await api(accountPath,{paused:false,model_routes:null},token,200,'PATCH');
+    await send('fixture-matched');
+    assert.equal(state().status,'active');
+  }finally{db.close();}
+});
+
+test('legacy key reports validate routes but preserve existing usage and its model scope', async t => {
+  const {start,dir}=fixture(t);
+  const {DatabaseSync}=require('node:sqlite');
+  const login={email:'legacy-usage@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  const send=(key,meta,code=200)=>api('/admin/accounts',
+    {channel:'west',identity:'history',secret:{api_key:key},meta},token,code);
+  const usage={requests:12}, model_routes={alpha:'alpha'};
+  const {id}=await send('fixture-a',{usage,model_routes});
+  const detail=async()=>(await api('/api/admin/pool/accounts/'+id,null,token)).account;
+  assert.deepEqual((await detail()).model_routes,model_routes);
+  await send('fixture-b',{usage:{requests:0},model_routes:null});
+  assert.deepEqual((await detail()).model_routes,model_routes);
+  await send('fixture-c',{model_routes:{beta:'beta'}});
+  await send('fixture-invalid',{model_routes:{beta:'wrong'}},400);
+  assert.deepEqual((await detail()).models,['alpha']);
+  const db=new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    const stored=db.prepare("SELECT secret,meta FROM accounts WHERE id=?").get(id);
+    assert.equal(JSON.parse(stored.secret).api_key,'fixture-c');
+    assert.deepEqual(JSON.parse(stored.meta).usage,usage);
+  } finally {db.close();}
+});
+
+test('catalog renames reject Unicode collisions on object and serialized Key selections', async t=>{
+  const {start,dir}=fixture(t);
+  const login={email:'rename@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const catalog='/api/admin/models',channel='/api/admin/channels';
+  const bindings=name=>api(catalog+'/bindings?model='+encodeURIComponent(name),null,token);
+  await api(channel,{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta']},token);
+  await api('/api/admin/pricing',{model_pattern:'alpha',billing_mode:'token',input_price:1,output_price:2},token);
+  const [id]=(await api(channel+'/west/keys',{key:'fixture-unicode'},token)).account_ids;
+  const row=async()=>(await api('/api/admin/pool/accounts/'+id,null,token)).account;
+  const rename=async(model,code)=>{
+    const {revision,version}=await bindings('alpha');
+    return api(catalog,{original_model:'alpha',model,revision,version,published:true,display_order:0,
+      disabled_channels:[]},token,code,'PUT');
+  };
+  const current={alpha:'alpha','Ä':'obsolete'};
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try{
+    const raw=()=>db.prepare('SELECT id,meta,group_ids,updated_at FROM accounts WHERE id=?').get(id);
+    for(const model_routes of [JSON.stringify(current),current]){
+      db.prepare('UPDATE accounts SET meta=?,group_ids=? WHERE id=?').run(JSON.stringify({model_routes}),'[1]',id);
+      const before=await bindings('alpha'),stored=raw();
+      await rename('ä',409);
+      assert.deepEqual(raw(),stored);
+      const after=await bindings('alpha');
+      assert.equal(after.version,before.version);
+      assert.equal(after.prices,1);
+      assert.equal((await bindings('ä')).prices,0);
+      assert.deepEqual((await row()).model_routes,current);
+    }
+    await rename('Alpha',200);
+    const {version}=await bindings('beta');
+    await api(catalog+'/key',{model:'beta',channel:'west',account_id:id,allowed:true,
+      expected_model_routes:(await row()).model_routes,version},token,200,'PATCH');
+    assert.deepEqual((await row()).model_routes,{Alpha:'alpha','Ä':'obsolete',beta:'beta'});
+    assert.equal((await bindings('Alpha')).prices,1);
+  }finally{db.close()}
+});
+
+test('catalog mapping changes validate the resulting channel before clearing Key selections', async t => {
+  const {start}=fixture(t);
+  const login={email:'route-scope@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels', root='/api/admin/models', pool='/api/admin/pool';
+  const config={name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha','beta','gamma']};
+  await api(channels,config,token);
+  const {account_ids:[id]}=await api(channels+'/west/keys',{keys:['mock-scope']},token);
+  const account=async()=>(await api(pool+'/accounts/'+id,null,token)).account;
+  const pick={alpha:'alpha',beta:'beta'};
+  await api(pool+'/accounts/'+id,{model_routes:pick},token,200,'PATCH');
+  const add=async(model,code)=>{
+    const {version}=await api(root+'/bindings',null,token);
+    return api(root,{model,revision:0,published:true,display_order:0,disabled_channels:[],version,
+      route_changes:[{channel:'west',upstream:'remote'}]},token,code);
+  };
+  await add('Alpha',400);
+  assert.deepEqual((await account()).model_routes,pick);
+  const snapshot=async()=>(await api(channels,null,token)).channels.find(c=>c.name==='west');
+  const before=await snapshot(),original=await account();
+  for(const duplicate of [
+    [...config.models,''],[' ','alpha','beta'],['alpha',null,'beta'],['alpha',1,'beta'],
+    Array.from({length:1001},(_,i)=>'oversize-'+i),
+    [...config.models,'alpha'],[...config.models,' alpha '],[...config.models,'Alpha'],
+    'alpha,beta,gamma,alpha','alpha\nbeta\ngamma\n ALPHA ',
+  ]){
+    await api(channels+'/west',{...config,models:duplicate,expected_key_version:before.key_version},token,400,'PATCH');
+    const after=await snapshot();
+    assert.equal(after.key_version,before.key_version);
+    assert.deepEqual(after.models,before.models);
+    const row=await account();
+    assert.deepEqual(row.model_routes,pick);
+    assert.deepEqual(row.group_ids,original.group_ids);
+  }
+  await api(channels+'/west',{...config,models:[...config.models,'Alpha']},token,400,'PATCH');
+  assert.deepEqual((await account()).model_routes,pick);
+  await add('delta',200);
+  assert.equal((await account()).model_routes,null);
+  const {version}=await api(root+'/bindings?model=beta',null,token);
+  await api(root+'/key',{account_id:id,model:'beta',allowed:false,expected_model_routes:null,version},token,200,'PATCH');
+  assert.deepEqual((await account()).model_routes,{alpha:'alpha',gamma:'gamma',delta:'remote'});
+  const models=Array.from({length:1000},(_,i)=>'m'+i);
+  await api(channels+'/west',{...config,models},token,200,'PATCH');
+  await api(pool+'/accounts/'+id,{model_routes:{m0:'m0'}},token,200,'PATCH');
+  const full=await snapshot(),limited=await account();
+  await add('overflow',400);
+  await api(channels+'/west',{...config,models:[...models,'m999']},token,400,'PATCH');
+  await api(channels+'/west',{...config,models:[...models,'overflow']},token,400,'PATCH');
+  const unchanged=await snapshot();
+  assert.equal(unchanged.key_version,full.key_version);
+  assert.deepEqual(unchanged.models,models);
+  assert.deepEqual((await account()).group_ids,limited.group_ids);
+  assert.deepEqual((await account()).model_routes,{m0:'m0'});
 });
 
 test('model CRUD keeps explicit Key routes, grants, prices and past usage consistent', async t => {
@@ -426,6 +2206,9 @@ test('model CRUD keeps explicit Key routes, grants, prices and past usage consis
   const acct=async()=> (await api('/api/admin/pool?channel=west',null,token)).accounts[0];
   const account_id=(await acct()).id;
   const detach={account_id,allowed:false,expected_model_routes:null,...await version(source)};
+  await patch(source,{...detach,upstream:'wrong'},400);
+  assert.deepEqual(await version(source),{version:detach.version,revision:detach.revision});
+  assert.equal((await acct()).model_routes,null);
   await patch(source,detach);
   await patch(source,detach,409);
   assert.deepEqual((await acct()).model_routes,{other:'vendor/original'});
@@ -1345,11 +3128,31 @@ test('shared keys discover aliases, probe one model without rewards and only rou
   assert.equal(calls.length,before);
   await chat("second",200);
   assert.deepEqual(calls.at(-1),["Bearer fixture-share","beta"]);
+  const preview=await api('/api/admin/pool/preview',{ids:[shared.id],filters:{pool_kind:'key'}},token);
+  const countBeforeChange=calls.length;
   await api('/api/admin/channels/fixture',{base_url:'http://127.0.0.1:'+port+'/v1',models:['first','second'],
     model_map:{first:'alpha',second:'beta'}},token,200,'PATCH');
+  const stale=await api('/api/admin/pool/bulk',{action:'test',ids:[shared.id],pool_kind:'key',
+    versions:{[shared.id]:preview.targets[0].version}},token);
+  assert.equal(stale.results[0].ok,false);
+  assert.match(stale.results[0].message,/重新预览/);
+  assert.equal(calls.length,countBeforeChange);
   assert.deepEqual((await api('/api/admin/pool/accounts/'+shared.id,null,token)).account.models,['second']);
   await chat("first",503);
   await chat("third",503);
+  const bindings=async id=>api('/api/admin/models/bindings?model='+id,null,token);
+  const changeTarget=target=>api('/api/admin/channels/fixture',{base_url:'http://127.0.0.1:'+port+'/v1',
+    models:['first','second'],model_map:{first:'alpha',second:target}},token,200,'PATCH');
+  await changeTarget('new-beta');
+  await chat('second',503);
+  const snapshot=await bindings('second');
+  assert.equal(snapshot.channels.find(c=>c.name==='fixture').overrides,0);
+  assert.equal(snapshot.rename_locked,true);
+  const saved={original_model:'second',version:snapshot.version,revision:snapshot.revision,
+    published:true,display_order:0,disabled_channels:[],title:'Shared model'};
+  await api('/api/admin/models',{...saved,model:'renamed'},token,409,'PUT');
+  await api('/api/admin/models',{...saved,model:'second'},token,200,'PUT');
+  await changeTarget('beta');
   await api(plugin,{action:"delete",confirm:"other"},token,400);
   assert.equal((await read()).rewarded_count,1);
   await api(plugin,{action:"delete",confirm:"shared-key"},token);
@@ -1529,4 +3332,180 @@ test('image edits preserve files, charge once and never fall back to generation 
     assert.equal(usage.total,1);
     assert.equal(usage.recent[0].actual_cost,1);
   }
+});
+
+test('adding a missing Key checks the groups retained on a historical account', async t=>{
+  const {start,dir}=fixture(t);
+  const login={email:'retained@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const auth=(await api('/api/login',login)).token;
+  const ch='/api/admin/channels',pool='/api/admin/pool';
+  const config={type:'openai',base_url:'http://127.0.0.1:1/v1',models:['alpha']};
+  await api(ch,{...config,name:'west'},auth);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try {
+    db.prepare("INSERT INTO groups(id,name) VALUES(?,?)").run(50000,'secondary');
+    db.prepare("INSERT INTO accounts(id,channel,identity,status,account_type,secret,group_ids) VALUES(1,'west','unassigned','active','apikey','{}','[1]')").run();
+    await api(ch+'/west',{...config,group_ids:[50000]},auth,200,'PATCH');
+    const row=()=>db.prepare("SELECT secret,group_ids FROM accounts WHERE id=1").get();
+    const update={credentials:{api_key:'fixture-new'},expected_group_ids:[1]};
+    for(const secret of ['{}','{"api_key":false}']){
+      db.prepare("UPDATE accounts SET secret=? WHERE id=1").run(secret);
+      await api(pool+'/accounts/1',update,auth,400,'PATCH');
+      assert.deepEqual({...row()},{secret,group_ids:'[1]'});
+    }
+    await api(pool+'/accounts/1',{...update,group_ids:[50000]},auth,200,'PATCH');
+    assert.equal(row().group_ids,'[50000]');
+    await api('/api/admin/pricing',{model_pattern:'alpha',billing_mode:'token',input_price:1,output_price:2},auth);
+    const {key}=await api('/api/keys',{name:'original group'},auth);
+    assert.deepEqual((await api('/v1/models',null,key)).data,[]);
+  } finally {db.close();}
+});
+
+test('first binding confirmation includes unbound channel models before resetting existing choices',async t=>{
+  const {start}=fixture(t);
+  const login={email:'first-binding@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels', cat='/api/admin/models';
+  const bindings=model=>api(cat+'/bindings?model='+model,null,token);
+  const basic={revision:0,published:true,display_order:0,disabled_channels:[]};
+  await api(channels,{name:'west',base_url:'http://127.0.0.1:1/v1',models:['a','b']},token);
+  const {account_ids:[id]}=await api(channels+'/west/keys',{key:'fixture-first-binding'},token);
+  const path='/api/admin/pool/accounts/'+id;
+  const row=async()=>(await api(path,null,token)).account;
+  await api(path,{model_routes:{a:'a'}},token,200,'PATCH');
+  await api(cat,{...basic,model:'x'},token);
+  const initial=await bindings('x'),empty=await bindings(''),other=await bindings('b');
+  await api(cat,{...basic,model:'c',original_model:'b',revision:other.revision,version:other.version},token,200,'PUT');
+  const current=await bindings('x');
+  assert.equal(current.details_version,initial.details_version);
+  const bind=(version,code)=>api(cat,{...basic,model:'x',original_model:'x',revision:initial.revision,version,
+    route_changes:[{channel:'west',upstream:'remote-x'}]},token,code,'PUT');
+  await bind(initial.version,409);
+  await api(cat,{...basic,model:'new-model',version:empty.version,route_changes:[{channel:'west',upstream:'new'}]},token,409);
+  assert.notEqual(current.version,initial.version);
+  assert.deepEqual((await row()).model_routes,{a:'a'});
+  const west=async()=>(await api(channels,null,token)).channels.find(c=>c.name==='west');
+  assert.deepEqual((await west()).models,['a','c']);
+  await bind(current.version,200);
+  assert.equal((await row()).model_routes,null);
+  assert.deepEqual((await west()).models,['a','c','x']);
+});
+
+test('unchecked historical ordinary Keys need credentials and a model for individual and bulk activation',async t=>{
+  const {start,dir}=fixture(t);
+  const login={email:'pending-legacy@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const pool='/api/admin/pool', accountPath=id=>pool+'/accounts/'+id;
+  await api('/api/admin/channels',{name:'west',base_url:'http://127.0.0.1:1/v1',models:['alpha']},token);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try{
+    const seed=db.prepare("INSERT INTO accounts(id,channel,identity,status,account_type,secret,meta) VALUES(?,'west',?,'unchecked','apikey',?,?)");
+    const bad=[{}, {api_key:false}, {api_key:''}, {api_key:5}, {api_key:[]}];
+    const ids=bad.map((secret,i)=>{
+      seed.run(i+1,'missing-'+i,JSON.stringify(secret),i%2?'{}':'{"model_routes":{}}');
+      return i+1;
+    });
+    const changes={status:'active',group_ids:[1]};
+    const patch=(id,body,status)=>api(accountPath(id),body,token,status,'PATCH');
+    const before=()=>db.prepare('SELECT status,group_ids,meta,secret FROM accounts ORDER BY id').all();
+    const initial=before();
+    for(const id of ids)await patch(id,changes,400);
+    const {targets}=await api(pool+'/preview',{ids},token);
+    const bulk=await api(pool+'/bulk',{action:'edit',pool_kind:'key',ids,changes,
+      versions:Object.fromEntries(targets.map(t=>[t.id,t.version]))},token);
+    assert.deepEqual(bulk.results.map(r=>r.ok),ids.map(()=>false));
+    assert.deepEqual(before(),initial);
+    const credentials={api_key:'fixture-filled'};
+    await patch(1,{credentials,status:'active'},400);
+    await patch(1,{credentials},200);
+    await patch(1,{status:'active'},400);
+    await patch(1,{model_routes:null,status:'active'},200);
+    await patch(2,{credentials:{api_key:'fixture-new'},status:'active'},200);
+    assert.deepEqual(before().map(r=>r.status),['active','active','unchecked','unchecked','unchecked']);
+  }finally{db.close();}
+});
+
+test('manual probes distinguish a missing Key from an unavailable model',async t=>{
+  const {start}=fixture(t);
+  const login={email:'missing-key@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const root='/api/admin/channels';
+  await api(root,{name:'empty',base_url:'http://127.0.0.1:1/v1',models:['alpha']},token);
+  const probe=(body,code)=>api(root+'/empty/test',body,token,code);
+  const sweep=async()=>(await api(root+'/health-check-all',{},token)).results.find(r=>r.channel==='empty');
+  for(const body of [{},{model:'alpha'}])assert.equal((await probe(body,503)).detail,'暂无可用上游账号');
+  const empty=await sweep();
+  assert.equal(empty.skipped,true);
+  assert.equal(empty.error,'暂无可用上游账号');
+  await setModelAvailability(api,token,'alpha',{published:false});
+  await probe({},400);
+  await probe({model:'alpha'},400);
+  assert.equal((await sweep()).skipped,true);
+});
+
+test('donated Keys stop serving after an ordinary channel changes protocol',async t=>{
+  const {start,listen,dir}=fixture(t);
+  const login={email:'switch-provider@example.org',password:'local-fixture-test'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const ch='/api/admin/channels',pool='/api/admin/pool';
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try{
+    const calls=[];
+    const port=await listen(http.createServer(async(req,res)=>{
+       let payload='';for await(const chunk of req)payload+=chunk;
+       const {model}=JSON.parse(payload);
+       calls.push([req.url,model,req.headers['x-api-key']==='mock-direct'||req.headers.authorization==='Bearer mock-direct'?'direct':'other']);
+       res.setHeader('content-type','application/json');
+       res.end(JSON.stringify(req.url.endsWith('/messages')
+         ? {type:'message',role:'assistant',model,content:[{type:'text',text:'mock response'}],stop_reason:'end_turn',usage:{input_tokens:1,output_tokens:1}}
+         : {model,choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage:{prompt_tokens:1,completion_tokens:1}}));
+    }));
+    const base_url='http://127.0.0.1:'+port+'/v1';
+    const models=['alpha','beta'];
+    await api(ch,{name:'west',base_url,type:'openai',models},token);
+    await api('/api/admin/pricing',{model_pattern:'beta',billing_mode:'token',input_price:1,output_price:2},token);
+    const share='/api/admin/plugins/shared-key', provider='/api/admin/plugins/providers/anthropic-messages';
+    const installed=await api(share,{action:'install'},token);
+    await api(share,{action:'enable',policy:installed.policy},token);
+    for(const action of ['install','enable'])await api(provider,{action},token);
+    await api('/api/share/keys',{channel:'west',key:'mock-share',models:['beta'],model:'beta'},token);
+    const shared=(await api(pool+'?channel=west',null,token)).accounts.find(a=>a.shared_key);
+    await api('/api/admin/groups/1',{account_ids:[shared.id],expected_account_ids:[]},token,200,'PATCH');
+    const {key}=await api('/api/keys',{name:'consumer'},token);
+    const chat=code=>api('/v1/chat/completions',{model:'beta',messages:[{role:'user',content:'mock'}]},key,code);
+    const stock=async()=>(await api(ch,null,token)).channels.find(c=>c.name==='west');
+    const listed=async()=>(await api('/v1/models',null,key)).data.some(m=>m.id==='beta');
+    await chat(200);
+    assert.equal(await listed(),true);
+    assert.equal((await stock()).pool.available,1);
+    await api(ch+'/west',{base_url:base_url.replace('http:','https:'),models,type:'anthropic-messages'},token,200,'PATCH');
+    // The provider requires HTTPS in its configuration. Only the local fixture uses HTTP.
+    db.prepare("UPDATE channels SET base_url=? WHERE name='west'").run(base_url);
+    calls.length=0;
+    const current=await stock();
+    assert.equal(current.pool.available,0);assert.deepEqual(current.available_models,[]);
+    const channelTest=ch+'/west/test';
+    const accountTest=pool+'/accounts/'+shared.id+'/test';
+    assert.equal(await listed(),false);
+    assert.deepEqual((await api(pool+'/accounts/'+shared.id,null,token)).account.test_models,[]);
+    await chat(503);
+    await api(channelTest,{},token,503);
+    await api(channelTest,{model:'beta'},token,503);
+    await api(accountTest,{model:'beta'},token,400);
+    const sweep=(await api(ch+'/health-check-all',{},token)).results.find(c=>c.channel==='west');
+    assert.equal(sweep.skipped,true);
+    assert.deepEqual(calls,[]);
+    const [direct]=(await api(ch+'/west/keys',{key:'mock-direct'},token)).account_ids;
+    await api(pool+'/accounts/'+direct,{group_ids:[1],model_routes:{beta:'beta'}},token,200,'PATCH');
+    assert.equal((await stock()).pool.available,1);
+    assert.equal(await listed(),true);
+    await chat(200);
+    assert.equal((await api(channelTest,{},token)).model,'beta');
+    assert.deepEqual(calls,[['/v1/messages','beta','direct'],['/v1/messages','beta','direct']]);
+  }finally{db.close()}
 });

@@ -99,7 +99,7 @@
       const hasFilters = computed(()=>Object.keys(filters).some(k=>k!=="pool_kind" && !!filters[k]));
       const expanded = ref(!!(filters.privacy_mode || filters.group_id || filters.account_type || filters.schedulable));
       const saved = readPreference("filters-v2",null);
-      let preferInventory = !saved || (saved.channel === "gpt" && !saved.q && !saved.status);
+      let preferInventory = !saved || (saved.pool_kind === "account" && saved.channel === "gpt" && !saved.q && !saved.status);
       const hidden = ref(readPreference("hidden-v2-" + filters.pool_kind, defaultHidden(filters.pool_kind)));
       const syncing = reactive({}), syncErrors = reactive({}), now = ref(Math.floor(Date.now() / 1000));
       const syncQueue = [], syncPending = new Map();
@@ -110,62 +110,268 @@
       const syncMappings=async id=>{
         delete modelCatalog[id];
         await Promise.all([reload(),loadOptions()]);
-        if(detail.show && detail.row)detail.row=(await api("GET",root+"/accounts/"+detail.row.id)).account;
+        if (showingAccount(id)) await readDetailAccount(id);
       };
       const patShow = ref(false), editKey = ref(0), resetRow = ref(null);
       const detail = reactive({ show: false, row: null, tab: "info", loading: false, error: "", stats: null, history: [], plan: null });
-      const test = reactive({ show: false, row: null, model: null, kind: "chat", prompt: "画一只坐在窗边的橘猫，柔和自然光，简洁插画风格，不要文字。", result: null, running: false, elapsed: 0, progress: "", error: "" });
+      const test = reactive({ show: false, checking: false, row: null, model: null, kind: "chat", prompt: "画一只坐在窗边的橘猫，柔和自然光，简洁插画风格，不要文字。", result: null, running: false, elapsed: 0, progress: "", error: "" });
       let testTimer, testAbort;
       const planForm = reactive({ model: "", interval_seconds: 3600, enabled: false });
       const modelCatalog = reactive({}), modelLoading = reactive({}), modelPending = new Map(), modelTimers = new Map();
+      // The GET catalog already reflects channel pauses and account policy.
+      // A detection POST returns the raw manifest. When a newer account read
+      // follows either request it decides which options are still eligible.
+      const configuredChoices = (row, models = []) => {
+        const labels = new Map(models.map(model => [model.id, model]));
+        return (row.test_models ?? row.models).map(id => labels.get(id) || { id, name: id });
+      };
+      const chatChoices = row => row.channel_type === "gpt" ? modelCatalog[row.id]?.models || [] : configuredChoices(row);
       const modelsFor = (row, kind = "chat") => row ? [
         ...(kind === "image" ? ((modelCatalog[row.id] || {}).image_models || []) : []),
-        ...((modelCatalog[row.id] || {}).models || (row.channel === "gpt" ? [] : (row.test_models ?? row.models).map((id) => ({ id, name: id }))))]
+        ...chatChoices(row)]
         .map((model) => ({ label: (model.backend === "web" ? model.name : model.id + (kind === "image" ? " · Codex 生图工具" : "")) + (model.hidden ? " · 隐藏" : "") +
           (model.test_status ? " · " + ({ verified: "已验证", busy: "上次繁忙", failed: "上次失败", untested: "未测试" }[model.test_status] || "未测试") : ""), value: model.id })) : [];
+      // An open plan retains its own account snapshot and unsaved choices.
+      const planOptions = computed(() => {
+        const row = detail.row;
+        if (!row) return [];
+        const labels = new Map(modelsFor(row).map(option => [option.value, option]));
+        return (row.test_models ?? row.models).map(id => labels.get(id) || { label: id, value: id });
+      });
       const modelScan = (row) => (row && modelCatalog[row.id] || {}).scan || {};
-      const loadTestModels = (row, detect = false, refresh = false) => {
-        if (!row || row.channel !== "gpt") return Promise.resolve();
-        if (modelPending.has(row.id)) return modelPending.get(row.id);
-        if (!detect && !refresh && modelCatalog[row.id] && !modelScan(row).running) return Promise.resolve();
+      // A detection can complete after closing either dialog. Refresh the
+      // visible list row independently of the lifetime of the detail drawer.
+      const accountReads = new Map();
+      let pendingPage;
+      const showingAccount = id => !destroyed && detail.show && detail.row?.id === id;
+      // Detail reads and completed syncs share one slot per account. Either
+      // can finish last while an older page request is still outstanding.
+      const rememberAccount = (id, account, synced) => pendingPage?.updates.set(id, { account, synced });
+      const sameIds = (a, b) => a === b || (Array.isArray(a) && a.length === b?.length && a.every((id, i) => id === b[i]));
+      const editKeys = Object.keys(blankForm()).filter(k => !["credentials", "channel", "identity"].includes(k));
+      const savedKeys = [...editKeys, "identity", "model_routes", "gpt_settings", "privacy_mode", "temp_reason"];
+      const sameField = (a, b, key) => a[key] === b[key] ||
+        (key === "group_ids" && sameIds(a[key], b[key])) ||
+        ((key === "gpt_settings" || key === "model_routes") && JSON.stringify(a[key]) === JSON.stringify(b[key]));
+      // Edits, syncs, probes and settlements advance independently. A full explicit subset
+      // and inheritance can have identical models and channel versions.
+      const accountOrder = (listed, received) => {
+        const edit = (listed.updated_at || 0) - (received.updated_at || 0);
+        const sync = (listed.gpt_sync?.attempted_at || 0) - (received.gpt_sync?.attempted_at || 0);
+        const check = (listed.last_check || 0) - (received.last_check || 0);
+        const used = (listed.last_used_at || 0) - (received.last_used_at || 0);
+        const pageNewer = Math.max(edit, sync, check, used) > 0;
+        const detailNewer = Math.min(edit, sync, check, used) < 0;
+        if (pageNewer || detailNewer) {
+          // Conflicting clocks or independent same-second updates cannot
+          // be ordered by a larger counter or by the response arrival time.
+          if ((pageNewer && detailNewer) || (!check && listed.last_error !== received.last_error) ||
+              (!edit && savedKeys.some(k => !sameField(listed, received, k))) ||
+              (!used && ["today", "week", "total_usage"].some(
+                k => JSON.stringify(listed[k]) !== JSON.stringify(received[k])))) return "retry";
+          return pageNewer ? "page" : "account";
+        }
+        // Manual upstream actions and same-second writes can change any
+        // persisted field without advancing a clock. Compare only colliding
+        // snapshots, ignoring live counters and the token countdown.
+        const keys = new Set([...Object.keys(listed), ...Object.keys(received)]);
+        for (const k of keys) {
+          if (k === "inflight" || k === "current_rpm" || k === "expires_in" || listed[k] === received[k]) continue;
+          if (JSON.stringify(listed[k]) !== JSON.stringify(received[k])) return "retry";
+        }
+        return "same";
+      };
+      // A detail may cross a change made in another window after the page
+      // settled. Re-evaluate membership, totals and stock only when affected.
+      const differentModels = (old, next) => !sameIds(old.models, next.models) || !sameIds(old.test_models, next.test_models);
+      // A page-only response can already show a new GPT catalog while the
+      // embedded probe plan still belongs to the previous report.
+      const refreshReport = (batch) => {
+        if (pendingPage?.full) pendingPage.stale = true;
+        else if (batch) batch.refresh = true;
+        else {
+          channelRevision++;
+          queueReload();
+        }
+      };
+      const refreshChangedCatalog = (before, after, revision, batch) => {
+        if (!before || !channelPanel.value?.loadDashboard || revision !== channelRevision ||
+            (after && !differentModels(before, after))) return;
+        refreshReport(batch);
+      };
+      const affectsPage = (old, next, overlapping = false) => {
+        const order = sort.key === "token_exp" ? "expires_at" : sort.key;
+        // The server already accounts for upstream limits in schedulable
+        // and status_label. Clearing a past timestamp changes neither.
+        if ([order, "channel", "account_type", "status", "paused", "expired", "expiry_warning",
+              "schedulable", "temp_until", "status_label"].some(k => old[k] !== next[k])) return true;
+        if (filters.q && (old.name !== next.name || old.note !== next.note || old.identity !== next.identity)) return true;
+        if (filters.privacy_mode && old.privacy_mode !== next.privacy_mode) return true;
+        if (filters.group_id && !sameIds(old.group_ids, next.group_ids)) return true;
+        // The channel editor versions the raw selection, including a switch
+        // from an explicit full list to inheritance with identical models.
+        if (channelPanel.value && next.channel_type !== "gpt" &&
+            (!sameField(old, next, "model_routes") || !sameIds(old.group_ids, next.group_ids))) return true;
+        // Offline channels still offer manual probes. Their online scheduling
+        // flag stays false even when an account starts contributing to stock.
+        const modelsChanged = differentModels(old, next);
+        if (next.channel_type === "gpt" && !overlapping) return !!channelPanel.value?.loadDashboard && modelsChanged;
+        return ["model_version", "auto_pause_on_expired", "proxy_id", "has_api_key", "quota_limit",
+          "quota_daily_limit", "quota_weekly_limit", "window_cost_limit"].some(k => old[k] !== next[k]) ||
+          modelsChanged;
+      };
+      const readDetailAccount = (id, updateList = false, batch) => {
+        const drawer = showingAccount(id) ? detailRequestSeq : null;
+        const listSeq = requestSeq, listAtStart = rows.value;
+        // Keep the winner until all overlapping reads for this account settle.
+        // A superseded caller (including a model detection) needs that result too.
+        const reads = accountReads.get(id) || { pending: 0, updateList: false };
+        accountReads.set(id, reads);
+        reads.pending++;
+        reads.updateList ||= updateList;
+        const request = api("GET", root + "/accounts/" + id).then(({ account }) => {
+          if (destroyed) return;
+          if (reads.latest !== request) return reads.latest;
+          const currentDrawer = drawer === detailRequestSeq && showingAccount(id);
+          if (!currentDrawer && !reads.updateList) return;
+          const index = rows.value.findIndex(r => r.id === id);
+          const visible = rows.value[index];
+          if (visible && listAtStart !== rows.value) {
+            const order = accountOrder(visible, account);
+            if (order === "retry" || (order === "same" && affectsPage(visible, account, true))) {
+              return readDetailAccount(id, reads.updateList, batch);
+            }
+            if (order === "page") account = visible;
+          }
+          if (currentDrawer) detail.row = account;
+          if (listSeq === requestSeq || currentDrawer) {
+            rememberAccount(id, account, false);
+            if (visible) {
+              if (!pendingPage?.full && affectsPage(visible, account)) refreshReport(batch);
+              rows.value[index] = account;
+            }
+          }
+          return account;
+        }, error => {
+          if (reads.latest !== request) return reads.latest;
+          throw error;
+        }).finally(() => {
+          if (--reads.pending === 0) accountReads.delete(id);
+        });
+        reads.latest = request;
+        return request;
+      };
+      let testOpenSeq = 0;
+      const loadTestModels = (row, detect = false, mode = "cached") => {
+        if (!row || row.channel_type !== "gpt") return Promise.resolve();
+        const seq = testOpenSeq;
+        const sameTest = () => !destroyed && seq === testOpenSeq && test.show && test.row?.id === row.id;
+        const prior = modelPending.get(row.id);
+        if (prior && mode !== "open") return prior.promise;
+        // Each opening needs a new filtered catalog. Let a detection finish
+        // writing the manifest first, but never reuse an earlier GET.
+        if (prior?.detect) return prior.promise.then(() => {
+          if (sameTest()) return loadTestModels(row, false, "open");
+        });
+        if (!sameTest() && !detect && mode === "cached" && modelCatalog[row.id] && !modelScan(row).running) return Promise.resolve();
+        if (sameTest() && detect) test.checking = true;
         clearTimeout(modelTimers.get(row.id));
         modelLoading[row.id] = true;
-        const pending = api(detect ? "POST" : "GET", root + "/accounts/" + row.id + "/models" + (detect ? "/detect" : ""))
-          .then((data) => {
-            if (destroyed) return;
+        const task = { detect };
+        const current = () => !destroyed && modelPending.get(row.id) === task;
+        task.promise = api(detect ? "POST" : "GET", root + "/accounts/" + row.id + "/models" + (detect ? "/detect" : ""))
+          .then(async (data) => {
+            if (!current()) return;
+            if (data.scan?.running) modelTimers.set(row.id, setTimeout(() => loadTestModels(row, false, "refresh"), 1500));
+            else if ((detect || mode === "refresh" || data.allow_custom === false) &&
+                !data.error && !data.scan?.error &&
+                (showingAccount(row.id) || (detect && data.allow_custom === false))) {
+              let account;
+              // Opening a plan starts its account and catalog reads together.
+              // Reuse the account if the selections agree, otherwise reconcile
+              // them after both responses instead of trusting arrival order.
+              if (!detect && mode === "plan") {
+                await accountReads.get(row.id)?.latest;
+                if (!current() || !showingAccount(row.id)) return;
+                const visible = detail.row;
+                const ids = visible.test_models ?? visible.models;
+                if (ids && ids.length === data.models?.length && ids.every((id, i) => id === data.models[i].id))
+                  account = visible;
+              }
+              // The detection committed before this detail read. A sort can
+              // already show the new row without refreshing the channel plan.
+              const revision = channelRevision;
+              try {
+                account ??= await readDetailAccount(row.id, true);
+              } finally {
+                if (detect && current()) refreshChangedCatalog(row, account, revision);
+              }
+              if (!current() || !account) return;
+              if (data.allow_custom === false) data = { ...data, models: configuredChoices(account, data.models) };
+              if (sameTest()) test.row = account;
+              if (showingAccount(row.id) && !detail.plan && !planOptions.value.some(o => o.value === planForm.model))
+                planForm.model = planOptions.value[0]?.value || "";
+            }
             modelCatalog[row.id] = data;
-            const first = (data.models || [])[0];
-            if (test.row && test.row.id === row.id && !test.model) test.model = (modelsFor(row, test.kind)[0] || {}).value || null;
-            if (first && detail.row && detail.row.id === row.id && !planForm.model) planForm.model = first.id;
-            if ((data.scan || {}).running) modelTimers.set(row.id, setTimeout(() => loadTestModels(row, false, true), 1500));
+            if (sameTest() && !test.running) {
+              const choices = modelsFor(test.row, test.kind);
+              if (!test.model || (data.allow_custom === false && !choices.some(o => o.value === test.model)))
+                test.model = choices[0]?.value || null;
+            }
           })
-          .catch((e) => { if (!destroyed) modelCatalog[row.id] = { ...modelCatalog[row.id], error: e.message }; })
-          .finally(() => { modelLoading[row.id] = false; modelPending.delete(row.id); });
-        modelPending.set(row.id, pending); return pending;
+          .catch((e) => {
+            if (!current()) return;
+            if (sameTest() && test.checking) test.model = null;
+            const previous = mode === "refresh" && sameTest() ? modelCatalog[row.id] : null;
+            modelCatalog[row.id] = { ...previous, error: e.message };
+          })
+          .finally(() => {
+            if (!current()) return;
+            if (sameTest()) test.checking = false;
+            modelLoading[row.id] = false;
+            modelPending.delete(row.id);
+          });
+        modelPending.set(row.id, task); return task.promise;
       };
       const modelHint = (row) => {
         if (row?.shared_key) return "共享 Key · 仅测试所选账号，会使用贡献者的上游额度";
-        if (!row || row.channel !== "gpt") return "使用此渠道配置的对话模型";
+        if (!row || row.channel_type !== "gpt") return "使用此渠道配置的对话模型";
         const catalog = modelCatalog[row.id] || {};
         const scan = catalog.scan || {};
         if (scan.running) return "检测 " + scan.done + " / " + scan.total + (scan.current ? " · " + scan.current : " · 正在同步候选型号");
         if (catalog.error || scan.error) return catalog.error || scan.error;
-        const count = (catalog.models || []).length, verified = catalog.verified_count ?? (catalog.models || []).filter((model) => model.test_status === "verified").length;
-        return count ? "可选 " + count + " 个型号 · " + verified + " 个已验证。可选择或输入模型 ID 测试。" : "暂无模型目录，点击“检测可用模型”同步上游。";
+        const choices = chatChoices(row), count = choices.length;
+        const verified = choices.filter(model => model.test_status === "verified").length;
+        if (!count && catalog.allow_custom === false) return "此账号当前没有可测试的对话模型。";
+        return count ? "可选 " + count + " 个型号 · " + verified + " 个已验证。" + (catalog.allow_custom ? "可选择或输入模型 ID 测试。" : "") : "暂无模型目录，点击“检测可用模型”同步上游。";
       };
       const batch = reactive({ show: false, action: "", pool_kind: null, targets: [], running: false, error: "", results: [], done: 0, changes: {}, edit: false });
       const batchFields = reactive({ priority: false, concurrency: false, rate_multiplier: false, group_ids: false,
         proxy_id: false, account_expires_at: false, auto_pause_on_expired: false, quota_daily_limit: false, note: false });
       const batchForm = reactive(blankForm());
-      const pausing = reactive({ show: false, row: null, minutes: 60, reason: "" });
+      const pausing = reactive({ show: false, row: null, minutes: 60, reason: "", saving: false });
       const proxy = reactive({ show: false, name: "", url: "", running: false, error: "" });
       const proxyTests = reactive({});
       const oauth = reactive({ show: false, row: null, proxy_id: null, session_id: "", auth_url: "", callback_url: "", running: false, error: "" });
       let requestSeq = 0, batchRequestSeq = 0, detailRequestSeq = 0, reloadTimer, autoTimer, destroyed = false;
       const params = () => Object.assign({}, filters, { sort: sort.key, order: sort.order,
         limit: pageSize.value, offset: (page.value - 1) * pageSize.value });
-      const loadOptions = async () => { options.value = await api("GET", root + "/options"); };
-      let initialized = false;
+      let optionsRead;
+      const loadOptions = () => {
+        // A channel edit or import may supersede a manual refresh. Its options
+        // must also be the ones used by callers waiting to focus a channel.
+        const request = api("GET", root + "/options").then(data => {
+          if (optionsRead !== request) return optionsRead;
+          if (!destroyed) options.value = data;
+        }, error => {
+          if (optionsRead !== request) return optionsRead;
+          throw error;
+        });
+        optionsRead = request;
+        return request;
+      };
+      let initialized = false, channelRefresh;
+      let channelRevision = 1, receivedRevision = 0, forcePending = false;
       const initPool = async () => {
         await loadOptions();
         const requested = query.get("channel");
@@ -190,18 +396,63 @@
         clearTimeout(reloadTimer);
         initialized = true;
       };
+      const reconcileDetails = (accounts, { updates }) => {
+        if (!updates.size) return false;
+        for (const [i, row] of accounts.entries()) {
+          const update = updates.get(row.id);
+          if (!update) continue;
+          updates.delete(row.id);
+          const { account, synced } = update;
+          const order = accountOrder(row, account);
+          if (order === "page") continue;
+          if (order === "retry" || affectsPage(row, account, true)) return true;
+          if (synced && order === "same") continue;
+          // A live RPM counter or token countdown need not restart a report.
+          accounts[i] = account;
+        }
+        // Off-page background syncs do not affect the current selection.
+        return Array.from(updates.values()).some(update => !update.synced);
+      };
       const reload = async (forceSync = false, refreshChannels = true) => {
         const seq = ++requestSeq;
+        // The winning page inherits outstanding refreshes, even if a new
+        // filter takes over while options or channel groups are loading.
+        if (refreshChannels) channelRevision++;
+        if (forceSync === true) forcePending = true;
         loading.value = true; error.value = "";
         try {
           if (!initialized) await initPool();
-          else if (refreshChannels) {
-            channelPanel.value?.reload();
-            if (forceSync === true) await loadOptions();
-          }
+          else if (refreshChannels && forceSync === true) await loadOptions();
           if (seq !== requestSeq || destroyed) return;
-          const [list, counts] = await Promise.all([api("GET", root + qs(params())), api("GET", root + "/summary" + qs({...filters,status:null}))]);
-          if (seq !== requestSeq || destroyed) return;
+          const panel = channelPanel.value;
+          const revision = channelRevision;
+          const full = panel?.loadDashboard && (revision !== receivedRevision || panel.error);
+          const query = params(), summaryPath = root + "/summary" + qs({...filters,status:null});
+          query.view = full ? "dashboard" : "page";
+          const path = root + qs(query);
+          // A newer account read can affect membership, totals and the channel
+          // report. Only repeat an overlapping read, using the same filters.
+          const readPage = async () => {
+            const read = { full: !!full, channel: query.channel, stale: false, updates: new Map() };
+            pendingPage = read;
+            let list;
+            do {
+              read.stale = false;
+              read.updates.clear();
+              list = await api("GET", path);
+              list.summary ??= await api("GET", summaryPath);
+            } while (seq === requestSeq && !destroyed && revision === channelRevision &&
+                (read.stale || reconcileDetails(list.accounts, read)));
+            return list;
+          };
+          const pending = readPage();
+          if (full) channelRefresh = panel.loadDashboard(pending, revision);
+          const list = await pending;
+          if (seq !== requestSeq || destroyed || revision !== channelRevision) return;
+          // The report covers every page. The panel can finish loading its
+          // groups independently while later pages reuse this report.
+          if (full) receivedRevision = revision;
+          const counts = list.summary;
           if (preferInventory && !hasFilters.value && !list.total && filters.pool_kind==="account" &&
               (counts.categories?.key || options.value.channels.some(c=>c.pool_kinds?.includes("key")))) {
             preferInventory=false;
@@ -212,10 +463,21 @@
           const maxPage = Math.max(1, Math.ceil(list.total / pageSize.value));
           if (page.value > maxPage) { page.value = maxPage; return; }
           rows.value = list.accounts; total.value = list.total; summary.value = counts;
+          if (detail.show) {
+            const refreshed = rows.value.find(row => row.id === detail.row?.id);
+            if (refreshed) detail.row = refreshed;
+          }
           updatedAt.value = list.generated_at;
-          queueVisibleSync(list.accounts, forceSync === true);
+          queueVisibleSync(list.accounts, forcePending);
+          forcePending = false;
         } catch (e) { if (seq === requestSeq) error.value = e.message; }
-        finally { if (seq === requestSeq) loading.value = false; }
+        finally {
+          if (seq === requestSeq) {
+            pendingPage = null;
+            loading.value = false;
+            drainSync();
+          }
+        }
       };
       const queueReload = (delay = 0) => { clearTimeout(reloadTimer); reloadTimer = setTimeout(()=>reload(false,false), delay); };
       const clearSelection = () => { selected.value = []; allResults.value = false; };
@@ -241,8 +503,16 @@
           else if (!channelOptions.value.some(o=>o.value===filters.channel)) filters.channel=null;
           await Vue.nextTick();
           clearTimeout(reloadTimer);
-          await reload(false,false);
-        } catch(e) { error.value=e.message; }
+          await reload();
+          // The panel applies its inventory only after groups arrive. If
+          // another refresh took over, use that row for the post-import test.
+          let pending;
+          do {
+            pending = channelRefresh;
+            await pending;
+          } while (pending !== channelRefresh);
+          return !destroyed && !error.value;
+        } catch(e) { error.value=e.message; return false; }
       };
       const closeConnect = name => {
         if (connect) location.replace("#/"+P.adminPath("pool",name ? {channel:name} : {}));
@@ -250,7 +520,7 @@
       const channelsOnly = computed(()=>!loading.value && !error.value && !total.value && channelPanel.value?.view?.length &&
         !filters.status && !filters.account_type && !filters.group_id && !filters.schedulable && !filters.privacy_mode && !filters.q);
       const modalOpen = computed(() => channelPanel.value?.busy || editor.show || detail.show || test.show || batch.show || proxy.show || pausing.show || oauth.show);
-      watch(() => detail.tab, (tab) => { if (tab === "tests" && detail.show) loadTestModels(detail.row); });
+      watch(() => detail.tab, (tab) => { if (tab === "tests" && detail.show) loadTestModels(detail.row, false, "refresh"); });
       onMounted(async () => {
         await reload();
         if (destroyed) return;
@@ -268,7 +538,7 @@
       const typeOptions = computed(() => Object.keys(TYPE).filter((key) => filters.pool_kind === "key" ? key === "apikey" : key !== "apikey")
         .map((key) => ({ label: TYPE[key], value: key })));
       const groupOptions = computed(() => options.value.groups.map(g=>({label:g.name+(g.key_access==="exclusive"?" · 专属":""),value:g.id})));
-      const proxyOptions = computed(() => options.value.proxies.map((p) => ({ label: p.name + " · " + p.address, value: p.id, disabled: !p.enabled })));
+      const proxyOptions = computed(() => options.value.proxies.map((p) => ({ label: p.address ? p.name + " · " + p.address : p.name, value: p.id, disabled: !p.enabled })));
       const groupNames = (ids) => ids.length ? ids.map((id) => (options.value.groups.find((g) => g.id === id) || {}).name || "#" + id).join("、") : "未绑定分组";
       const selectedChannel = computed(() => options.value.channels.find((c) => c.name === editor.form.channel));
       const editorGroups=computed(()=>{
@@ -280,9 +550,10 @@
         const limits=options.value.channels.filter(c=>names.has(c.name) && c.group_ids).map(c=>new Set(c.group_ids));
         return groupOptions.value.filter(o=>limits.every(ids=>ids.has(o.value)));
       });
-      watch(() => editor.form.channel, (channel) => {
+      const editingGpt = computed(() => (editor.id || editor.sourceId ? editor.form : selectedChannel.value)?.channel_type === "gpt");
+      watch(() => editor.form.channel, () => {
         if (!editor.id && !editor.sourceId) {
-          editor.form.account_type = filters.pool_kind === "key" ? "apikey" : channel === "gpt" ? "oauth" : "token";
+          editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editingGpt.value ? "oauth" : "token";
           editor.form.group_ids=[...(selectedChannel.value?.group_ids||[])];
         }
       });
@@ -301,31 +572,70 @@
       const drainSync = () => {
         while (!destroyed && syncActive < 2 && syncQueue.length) {
           const job = syncQueue.shift(); syncActive++; syncing[job.id] = true;
-          api("POST", root + "/accounts/" + job.id + "/sync", { force: job.force }).then((data) => {
+          const original = rows.value.find(r => r.id === job.id);
+          const originalDetail = showingAccount(job.id) ? detail.row : null;
+          api("POST", root + "/accounts/" + job.id + "/sync", { force: job.force }).then(async (data) => {
             if (destroyed || !data.account) return data;
-            const index = rows.value.findIndex((r) => r.id === job.id);
-            if (index >= 0) rows.value[index] = data.account;
-            if (detail.show && detail.row && detail.row.id === job.id) detail.row = data.account;
             syncErrors[job.id] = Object.values(data.errors || {}).join("；");
+            // A drawer read or model change can overlap the sync commit.
+            // Reconcile both views from the server only on that collision.
+            const index = rows.value.findIndex(r => r.id === job.id);
+            const inDrawer = showingAccount(job.id);
+            const revision = channelRevision, before = original || originalDetail || job.catalog;
+            if ((index >= 0 && rows.value[index] !== original) || (inDrawer && detail.row !== originalDetail) ||
+                accountReads.has(job.id)) {
+              let current;
+              try {
+                current = await readDetailAccount(job.id, true, job.batch);
+              } finally {
+                if (!destroyed) refreshChangedCatalog(before, current || data.account, revision, job.batch);
+              }
+            } else {
+              if (index >= 0) {
+                const old = rows.value[index];
+                const unrelated = pendingPage && !pendingPage.full && pendingPage.channel &&
+                  pendingPage.channel !== old.channel && pendingPage.channel !== data.account.channel;
+                if (pendingPage && !unrelated) {
+                  if (affectsPage(old, data.account, true)) pendingPage.stale = true;
+                  else rememberAccount(job.id, data.account, true);
+                } else if (!pendingPage && affectsPage(old, data.account)) {
+                  refreshReport(job.batch);
+                }
+                rows.value[index] = data.account;
+              }
+              if (inDrawer) detail.row = data.account;
+              refreshChangedCatalog(before, data.account, revision, job.batch);
+            }
             return data;
           }).catch((e) => { if (!destroyed) syncErrors[job.id] = e.message; }).then((data) => {
-            syncActive--; syncing[job.id] = false; syncPending.delete(job.id); job.resolve(data); drainSync();
+            syncActive--; syncing[job.id] = false; syncPending.delete(job.id); job.resolve(data);
+            // Let active syncs finish. Resume queued jobs after publishing the page,
+            // so the old page cannot invalidate every successive list request.
+            if (!pendingPage || destroyed) drainSync();
           });
         }
         if (destroyed) while (syncQueue.length) { const job = syncQueue.shift(); syncPending.delete(job.id); job.resolve(); }
       };
-      const syncAccount = (row, force = false) => {
-        if (row.channel !== "gpt") return Promise.resolve();
+      const syncAccount = (row, force = false, batch) => {
+        if (row.channel_type !== "gpt") return Promise.resolve();
         if (syncPending.has(row.id)) return syncPending.get(row.id);
-        const promise = new Promise((resolve) => { syncQueue.push({ id: row.id, force, resolve }); });
+        const catalog = { models: row.models, test_models: row.test_models };
+        const promise = new Promise((resolve) => { syncQueue.push({ id: row.id, catalog, force, batch, resolve }); });
         syncPending.set(row.id, promise); drainSync(); return promise;
       };
-      const queueVisibleSync = (list, force = false) => {
-        list.filter((r) => r.channel === "gpt").forEach((row) => {
+      const queueVisibleSync = async (list, force = false) => {
+        // Update each row as soon as it completes. Recompute shared totals
+        // and the channel report once for this page of syncs.
+        const batch = { refresh: false }, jobs = [];
+        for (const row of list) {
+          if (row.channel_type !== "gpt") continue;
           const snapshot = row.gpt_sync || {};
           const delay = Object.keys(snapshot.errors || {}).length ? 60 : 300;
-          if (force || !snapshot.attempted_at || Date.now() / 1000 - snapshot.attempted_at >= delay) syncAccount(row, force);
-        });
+          if (force || !snapshot.attempted_at || Date.now() / 1000 - snapshot.attempted_at >= delay)
+            jobs.push(syncAccount(row, force, batch));
+        }
+        await Promise.all(jobs);
+        if (!destroyed && batch.refresh) refreshReport();
       };
       const syncMessage = (row) => syncErrors[row.id] || Object.values((row.gpt_sync || {}).errors || {}).join("；");
       const resetText = (value) => {
@@ -418,48 +728,66 @@
       };
       const changeColumn = (key, checked) => { hidden.value = checked ? hidden.value.filter((k) => k !== key) : hidden.value.concat(key); };
       const updateSort = (s) => { sort.key = s && s.order ? s.columnKey : "id"; sort.order = s && s.order === "ascend" ? "asc" : "desc"; };
-      const previewTargets = async (body) => {
+      const previewTargets = async (ids, pool_kind) => {
         const targets = [];
-        let offset = 0;
-        do {
-          const page = await api("POST", root + "/preview", { ...body, offset });
+        for (let start = 0; start < ids.length; start += 500) {
+          const page = await api("POST", root + "/preview", { ids: ids.slice(start, start + 500), filters: {pool_kind} });
           targets.push(...page.targets);
-          offset = page.next_offset == null ? null : page.next_offset;
-        } while (offset !== null);
-        return { targets };
-      };
-      const selectAllResults = async () => {
-        busy.value = "select";
-        const snapshot = JSON.stringify(filters);
-        try {
-          const r = await previewTargets({ filters: { ...filters } });
-          if (snapshot !== JSON.stringify(filters) || destroyed) return;
-          selected.value = r.targets.map((x) => x.id); allResults.value = true;
         }
-        catch (e) { msg.error(e.message); } finally { busy.value = ""; }
+        return targets;
+      };
+      const selectingAll = ref(false);
+      let selectionSeq = 0;
+      // Clear, manual checks and failed-only retries all replace the selection.
+      // Invalidate synchronously, even if a preview has already resolved.
+      watch(selected, () => { selectionSeq++; selectingAll.value = false; }, { flush: "sync" });
+      const selectAllResults = async () => {
+        const seq = ++selectionSeq, snapshot = JSON.stringify(filters);
+        const current = () => !destroyed && seq === selectionSeq && snapshot === JSON.stringify(filters);
+        selectingAll.value = true;
+        try {
+          const r = await api("POST", root + "/preview", { filters: { ...filters }, ids_only: true });
+          if (!current()) return;
+          selected.value = r.ids; allResults.value = true;
+        } catch (e) {
+          if (current()) msg.error(e.message);
+        } finally {
+          if (seq === selectionSeq) selectingAll.value = false;
+        }
       };
       const openEditor = (row) => {
         editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
-        editor.beforeGroups = [...(row?.group_ids || [])];
-        editor.form = Object.assign(blankForm(), row || {}, { credentials: "", group_ids:[...editor.beforeGroups] });
-        editor.form.gpt_settings = JSON.parse(JSON.stringify(row?.gpt_settings || {})); editKey.value++;
+        const initial = Object.assign(blankForm(), row, { credentials: "", group_ids: [...(row?.group_ids || [])], gpt_settings: row?.gpt_settings || {} });
+        editor.before = initial;
+        editor.form = { ...initial, group_ids: [...initial.group_ids], gpt_settings: JSON.parse(JSON.stringify(initial.gpt_settings)) };
+        editKey.value++;
         if (!row) {
           editor.form.channel = filters.channel || channelOptions.value[0]?.value || "";
           editor.form.group_ids=[...(selectedChannel.value?.group_ids||[])];
-          editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editor.form.channel === "gpt" ? "oauth" : "token";
+          editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editingGpt.value ? "oauth" : "token";
         }
         editor.show = true;
       };
+      const keyExpectations = (row) => (row.managed || row.can_map_models) && row.channel_type !== "gpt"
+        ? { expected_model_routes: row.model_routes ?? null, expected_model_version: row.model_version }
+        : {};
       const saveEditor = async () => {
         editor.saving = true; editor.error = "";
         try {
           const body = {};
-          if (editor.id) body.expected_group_ids=editor.beforeGroups;
-          if (editor.form.channel === "gpt" && editor.id) body.gpt_settings = editor.form.gpt_settings;
-          Object.keys(blankForm()).forEach((k) => { if (!["credentials", "channel", "identity"].includes(k)) body[k] = editor.form[k]; });
+          if (editor.id || editor.sourceId) {
+            body.expected_group_ids = editor.before.group_ids;
+            body.expected_paused = editor.before.paused;
+            Object.assign(body, keyExpectations(editor.form));
+          }
+          if (editingGpt.value && editor.id && !sameField(editor.form, editor.before, "gpt_settings"))
+            body.gpt_settings = editor.form.gpt_settings;
+          for (const k of editKeys) {
+            if (!editor.id || !sameField(editor.form, editor.before, k)) body[k] = editor.form[k];
+          }
           if (editor.form.credentials.trim()) {
             const text = editor.form.credentials.trim();
-            body.credentials = text.startsWith("{") ? JSON.parse(text) : { [editor.form.channel === "gpt" ? "access_token" : "api_key"]: text };
+            body.credentials = text.startsWith("{") ? JSON.parse(text) : { [editingGpt.value ? "access_token" : "api_key"]: text };
           }
           if (!editor.id) {
             if (!editor.sourceId) body.channel = editor.form.channel;
@@ -470,15 +798,16 @@
           const path = editor.sourceId ? "/accounts/" + editor.sourceId + "/duplicate" : "/accounts" + (editor.id ? "/" + editor.id : "");
           await api(editor.id ? "PATCH" : "POST",root+path,body);
           editor.show = false; msg.success("账号已保存"); await reload();
-          if (detail.show && detail.row?.id === editor.id) detail.row = (await api("GET", root + "/accounts/" + editor.id)).account;
+          if (detail.show && detail.row?.id === editor.id) await readDetailAccount(editor.id);
         } catch (e) { editor.error = e.message; } finally { editor.saving = false; }
       };
       const setPaused = async (row, paused) => {
         busy.value = "row" + row.id;
-        try { await api("PATCH", root + "/accounts/" + row.id, { paused }); await reload(); }
-        catch (e) { msg.error(e.message); } finally { busy.value = ""; }
+        const body = { paused, expected_paused: row.paused, expected_group_ids: row.group_ids, ...keyExpectations(row) };
+        try { await api("PATCH", root + "/accounts/" + row.id, body); }
+        catch (e) { msg.error(e.message); } finally { busy.value = ""; await reload(); }
       };
-      const openBatch = async (action, ids = null, filtered = false) => {
+      const openBatch = async (action, ids = null) => {
         const seq = ++batchRequestSeq;
         batch.action = action; batch.targets = []; batch.results = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
         batch.pool_kind = filters.pool_kind;
@@ -486,9 +815,8 @@
         batchForm.group_ids=[];
         batch.show = true; busy.value = "preview";
         try {
-          const body = filtered ? { filters: { ...filters } } : { ids: ids || selected.value.slice(), filters: { pool_kind: batch.pool_kind } };
-          const result = await previewTargets(body);
-          if (seq === batchRequestSeq && batch.show) batch.targets = result.targets;
+          const targets = await previewTargets(ids || selected.value.slice(), batch.pool_kind);
+          if (seq === batchRequestSeq && batch.show) batch.targets = targets;
         } catch (e) { if (seq === batchRequestSeq) batch.error = e.message; }
         finally { if (seq === batchRequestSeq) busy.value = ""; }
       };
@@ -518,24 +846,28 @@
       };
       const openDetails = async (row, tab = "info") => {
         const seq = ++detailRequestSeq;
-        detail.row = row; detail.tab = tab; detail.show = true; detail.stats = null; detail.history = []; detail.error = ""; detail.loading = true;
-        if (tab === "tests") loadTestModels(row);
+        detail.row = row; detail.tab = tab; detail.show = true; detail.stats = null; detail.history = []; detail.plan = null; detail.error = ""; detail.loading = true;
+        Object.assign(planForm, { model: "", interval_seconds: 3600, enabled: false });
         const aid = row.id;
+        const catalog = tab === "tests" && !modelPending.has(aid) ? loadTestModels(row, false, "plan") : null;
         try {
-          const [a, s, t] = await Promise.all([api("GET", root + "/accounts/" + aid), api("GET", root + "/accounts/" + aid + "/stats"), api("GET", root + "/accounts/" + aid + "/tests")]);
+          const [, s, t] = await Promise.all([readDetailAccount(aid), api("GET", root + "/accounts/" + aid + "/stats"), api("GET", root + "/accounts/" + aid + "/tests"), catalog]);
           if (!detail.show || detail.row.id !== aid || seq !== detailRequestSeq) return;
-          detail.row = a.account; detail.stats = s; detail.history = t.history; detail.plan = t.plan;
-          Object.assign(planForm, { model: t.plan ? t.plan.model : ((modelsFor(a.account)[0] || {}).value || ""), interval_seconds: t.plan ? t.plan.interval_seconds : 3600, enabled: !!(t.plan && t.plan.enabled) });
+          detail.stats = s; detail.history = t.history; detail.plan = t.plan;
+          Object.assign(planForm, { model: t.plan ? t.plan.model : (planOptions.value[0]?.value || ""), interval_seconds: t.plan ? t.plan.interval_seconds : 3600, enabled: !!(t.plan && t.plan.enabled) });
         } catch (e) { if (seq === detailRequestSeq) detail.error = e.message; }
         finally { if (seq === detailRequestSeq) detail.loading = false; }
       };
       const openTest = (row, model = null) => {
         if (test.running || !canTest(row)) return;
-        Object.assign(test, { show: true, row, kind: "chat", model: model || (modelsFor(row)[0] || {}).value || null, result: null, error: "" });
-        loadTestModels(row);
+        testOpenSeq++;
+        const checking = row.channel_type === "gpt";
+        Object.assign(test, { show: true, checking, row, kind: "chat",
+          model: model || (!checking && modelsFor(row)[0]?.value) || null, result: null, error: "" });
+        return loadTestModels(row, false, "open");
       };
       const setTestKind = (kind) => {
-        if (test.running) return;
+        if (test.running || test.checking) return;
         test.kind = kind; test.result = null; test.error = "";
         test.model = (modelsFor(test.row, kind)[0] || {}).value || null;
       };
@@ -544,14 +876,14 @@
         if (!test.running && !document.querySelector(".n-image-preview-container")) test.show = false;
       };
       const runTest = async () => {
-        if (test.running) return;
+        if (test.running || test.checking || !test.model) return;
         if (test.kind === "image" && !test.prompt.trim()) { test.error = "请输入生图描述"; return; }
         test.running = true; test.result = null; test.error = ""; test.elapsed = 0;
         const started = Date.now(), row = test.row, aid = row.id;
         test.progress = "正在准备生图";
         testTimer = setInterval(() => { test.elapsed = Math.floor((Date.now() - started) / 1000); }, 1000);
         try {
-          if (test.kind === "image" && row.channel === "gpt") {
+          if (test.kind === "image" && row.channel_type === "gpt") {
             testAbort = new AbortController();
             test.result = await imageTest(root + "/accounts/" + aid + "/test-image", { model: test.model, prompt: test.prompt.trim() },
               message => { test.progress = message; }, testAbort);
@@ -564,7 +896,7 @@
         finally { test.running = false; clearInterval(testTimer); testAbort = null; }
         if (destroyed) return;
         // Refreshes must not hold the test button or hide a completed answer.
-        loadTestModels(row, false, true);
+        loadTestModels(row, false, "refresh");
         reload();
         try {
           if (detail.show && detail.row.id === aid) {
@@ -574,10 +906,25 @@
         }
         catch (e) { if (detail.show && detail.row.id === aid) detail.error = e.message; }
       };
+      const savingPlan = ref(false);
+      const planBusy = computed(() => detail.loading || !!modelLoading[detail.row?.id] || !!modelScan(detail.row).running);
+      const planError = computed(() => modelCatalog[detail.row?.id]?.error || modelScan(detail.row).error);
+      const planTestable = computed(() => !!planForm.model && !!canTest(detail.row) &&
+        planOptions.value.some(option => option.value === planForm.model));
+      const stopOnly = computed(() => !planTestable.value && !!detail.plan?.enabled && !planForm.enabled);
       const savePlan = async () => {
-        busy.value = "plan";
-        try { await api("PUT", root + "/accounts/" + detail.row.id + "/plan", { ...planForm }); msg.success("测试计划已保存"); await openDetails(detail.row, "tests"); }
-        catch (e) { detail.error = e.message; } finally { busy.value = ""; }
+        if (savingPlan.value || planBusy.value || (!planTestable.value && !stopOnly.value)) return;
+        const row = detail.row, seq = detailRequestSeq;
+        const previous = detail.plan;
+        const expected_plan = previous ? { model: previous.model, interval_seconds: previous.interval_seconds, enabled: previous.enabled } : null;
+        const body = stopOnly.value ? { ...expected_plan, enabled: false } : { ...planForm };
+        savingPlan.value = true;
+        try {
+          await api("PUT", root + "/accounts/" + row.id + "/plan", { ...body, expected_plan });
+          msg.success("测试计划已保存");
+          if (detail.show && seq === detailRequestSeq) await openDetails(row, "tests");
+        } catch (e) { if (seq === detailRequestSeq) detail.error = e.message; }
+        finally { savingPlan.value = false; }
       };
       const runAction = async (row, action) => {
         busy.value = "row" + row.id;
@@ -588,6 +935,7 @@
         if (key === "sync") return syncAccount(row, true);
         if (key === "duplicate") {
           openEditor(row); editor.sourceId = row.id; editor.id = null;
+          if (row.can_proxy === false || selectedChannel.value?.can_proxy === false) editor.form.proxy_id = null;
           editor.form.identity = ""; editor.form.name = row.name + "（副本）";
           return;
         }
@@ -597,15 +945,20 @@
         if (key === "test") return openTest(row);
         if (key === "plan") return openDetails(row, "tests");
         if (key === "gpt") return openDetails(row, "gpt");
-        if (key === "pause_temp") { Object.assign(pausing, { show: true, row, minutes: 60, reason: "" }); return; }
+        if (key === "pause_temp") {
+          if (!pausing.saving) Object.assign(pausing, { show: true, row, minutes: 60, reason: "" });
+          return;
+        }
         if (key === "delete") return openBatch("delete", [row.id]);
         runAction(row, key);
       };
       const saveTemporary = async () => {
-        if (!Number.isInteger(pausing.minutes) || pausing.minutes < 1) return msg.error("请输入有效的暂停分钟数");
-        busy.value = "temporary";
+        if (pausing.saving || !pausing.show) return;
+        if (!Number.isInteger(pausing.minutes) || pausing.minutes < 1 || pausing.minutes > 43200)
+          return msg.error("请输入 1 至 43200 之间的整数分钟数");
+        pausing.saving = true;
         try { await api("PATCH", root + "/accounts/" + pausing.row.id, { temp_until: Math.floor(Date.now() / 1000) + pausing.minutes * 60, temp_reason: pausing.reason }); pausing.show = false; await reload(); }
-        catch (e) { msg.error(e.message); } finally { busy.value = ""; }
+        catch (e) { msg.error(e.message); } finally { pausing.saving = false; }
       };
       const exportAccounts = async () => {
         busy.value = "export";
@@ -617,7 +970,7 @@
           setTimeout(() => URL.revokeObjectURL(url), 1000); msg.success("已导出 " + data.accounts.length + " 个账号");
         } catch (e) { msg.error(e.message); } finally { busy.value = ""; }
       };
-      const canTest = (r) => r?.capabilities?.includes("chat") && (r.test_models ? r.test_models.length > 0 : r.channel === "gpt" || r.models.length > 0);
+      const canTest = (r) => r?.capabilities?.includes("chat") && (r.test_models ? r.test_models.length > 0 : r.channel_type === "gpt" || r.models.length > 0);
       const saveProxy = async () => {
         proxy.running = true; proxy.error = "";
         try { await api("POST", root + "/proxies", { name: proxy.name.trim(), url: proxy.url }); proxy.name = ""; proxy.url = ""; await loadOptions(); }
@@ -651,20 +1004,19 @@
       };
       const menuOptions = (r, compact=false) => [
         ...(compact ? [{ key:"edit", label:"编辑" }, { key:"test", label:"测试", disabled:!canTest(r) }] : []),
-        { key: "gpt", label: "重置券 / 邀请 / Spark", disabled: r.channel !== "gpt" },
-        { key: "sync", label: "同步 GPT 账号资料与用量", disabled: r.channel !== "gpt" },
-        { key: "duplicate", label: "复制账号", disabled: r.account_type !== "apikey" },
-        { key: "stats", label: "用量统计" }, { key: "plan", label: "定时测试", disabled: !canTest(r) },
+        { key: "gpt", label: "重置券 / 邀请 / Spark", disabled: r.channel_type !== "gpt" },
+        { key: "sync", label: "同步 GPT 账号资料与用量", disabled: r.channel_type !== "gpt" },
+        { key: "duplicate", label: "复制账号", disabled: !r.can_duplicate },
+        { key: "stats", label: "用量统计" }, { key: "plan", label: "定时测试" },
         { key: "refresh", label: "刷新凭据", disabled: !r.capabilities.includes("refresh_token") },
-        { key: "oauth", label: "重新 OAuth 授权", disabled: r.channel !== "gpt" || !!r.parent_account_id || r.auth_mode==='agentIdentity' },
+        { key: "oauth", label: "重新 OAuth 授权", disabled: r.channel_type !== "gpt" || !!r.parent_account_id || r.auth_mode==='agentIdentity' },
         { key: "recover", label: "恢复状态 / 清除临时暂停" }, { key: "balance", label: "查询余额", disabled: !r.capabilities.includes("balance") },
         { key: "usage", label: "刷新上游用量窗口", disabled: !r.can_usage },
         { key: "privacy", label: "关闭上游模型训练", disabled: !r.can_privacy },
         { key: "pause_temp", label: "临时暂停调度" }, { key: "reset_quota", label: "重置本站额度" },
         { type: "divider", key: "divider" }, { key: "delete", label: "删除账号" },
       ];
-      const stateLabel = r => r.channel_loaded === false ? "渠道未加载" :
-        !r.schedulable && r.status_label === "可用" ? "不可调度" : r.status_label;
+      const stateLabel = P.poolStateLabel;
       const allColumns = computed(() => [
         { type: "selection", key: "select", width: 38, fixed: "left" },
         { title: filters.pool_kind==="key"?"Key 名称":"账号名称", key: "name", width: 220, fixed: P.narrow.value ? undefined : "left", sorter: true, render: (r) =>
@@ -673,17 +1025,17 @@
             h("span", "#" + r.id)]) },
         { title: "ID", key: "id", width: 70, sorter: true },
         { title: "渠道 / 类型", key: "platform", width: 150, render: (r) => h("div", { class: "pool-platform-cell" }, [
-          h("div", { class: "pool-platform-badges" }, [h("strong", r.channel === "gpt" ? "OpenAI" : r.channel),
+          h("div", { class: "pool-platform-badges" }, [h("strong", r.channel_type === "gpt" ? "OpenAI" : r.channel),
             h("span", { class: "pool-auth-badge" }, r.parent_account_id ? "Spark" : r.auth_mode==='personal_access_token'?'PAT':r.auth_mode==='agentIdentity'?'Agent':TYPE[r.account_type] || r.account_type)]),
-          r.channel === "gpt" ? h("span", { class: "pool-plan-badge", title: "订阅到期：" + clock(r.subscription_expires_at) }, planLabel(r.plan_type)) : null,
+          r.channel_type === "gpt" ? h("span", { class: "pool-plan-badge", title: "订阅到期：" + clock(r.subscription_expires_at) }, planLabel(r.plan_type)) : null,
           r.privacy_mode === "training_off" ? h("span", { class: "pool-privacy-badge" }, "Privacy") : null]) },
         { title: "容量", key: "concurrency", width: 115, sorter: true, render: (r) => stack(h("span", { style: MONO }, "并发 " + r.inflight + " / " + (r.concurrency || "∞")), "RPM " + (r.current_rpm || 0) + " / " + (r.base_rpm || "∞")) },
-        { title: "状态", key: "status", width: 114, sorter: true, render: (r) => h("div", { title: r.last_error || r.temp_reason || r.status_label }, [
+        { title: "状态", key: "status", width: 114, sorter: true, render: (r) => h("div", { title: r.last_error || r.temp_reason || stateLabel(r) }, [
           tag(r.channel_loaded === false ? "warning" : r.paused ? "info" : r.expired || r.status === "dead" ? "error" : r.upstream_until > Date.now()/1000 || r.temp_until > Date.now() / 1000 ? "warning" : (POOL_STATUS[r.status] || {}).type || "default", stateLabel(r)),
           r.last_error ? h("div", { class: ["pool-error-snippet", { "is-capacity": r.last_error_kind === "capacity" }] }, r.last_error_kind === "capacity" ? "上游繁忙" : r.last_error) : null]) },
         { title: "调度开关", key: "schedulable", width: 92, render: (r) => h(naive.NSwitch, { size: "small", value: !r.paused,
           loading: busy.value === "row" + r.id, onUpdateValue: (v) => setPaused(r, !v), "aria-label": r.name + "的调度开关" }) },
-        { title: "累计用量", key: "total_usage", width: 190, render: (r) => r.channel === "gpt" ? gptTotal(r) : h("div", { class: "pool-usage-cell" }, [
+        { title: "累计用量", key: "total_usage", width: 190, render: (r) => r.channel_type === "gpt" ? gptTotal(r) : h("div", { class: "pool-usage-cell" }, [
           h("span", [h("small", "请求"), h("b", nf(r.total_usage.requests))]), h("span", [h("small", "Token"), h("b", compact(r.total_usage.tokens))]),
           // 账号计费只在拿得到上游账号归属时才有值,否则后端写 NULL → 这里显示 "—" 而不是 $0.0000,
           // 否则会让人以为"这条路真的零成本",而实际是全站 95% 的请求都没记成本。
@@ -723,7 +1075,7 @@
       const detailSections = (r) => [
         { title: "账号资料", icon: "user", fields: [
           ["账号标识", r.identity, true], ["认证方式", TYPE[r.account_type]],
-          [r.channel === "gpt" ? "工作区" : "上游余额", r.channel === "gpt" ? r.workspace_name || "—" : r.balance == null ? "上游未提供" : String(r.balance)], ["备注", r.note || "未填写", true]] },
+          [r.channel_type === "gpt" ? "工作区" : "上游余额", r.channel_type === "gpt" ? r.workspace_name || "—" : r.balance == null ? "上游未提供" : String(r.balance)], ["备注", r.note || "未填写", true]] },
         { title: "调度设置", icon: "sliders", fields: [
           ["优先级", r.priority + " · 数值越小越优先"], ["当前并发 / 上限", r.inflight + " / " + (r.concurrency || "不限")],
           ["当前 RPM / 上限", (r.current_rpm || 0) + " / " + (r.base_rpm || "不限")], ["计费倍率", r.rate_multiplier + "×"],
@@ -751,14 +1103,14 @@
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
         channelPanel,channelsChanged,closeConnect,focusChannel,channelsOnly,setupIds,syncMappings,setupImported,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
         autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, proxy, pausing,
-        showGpt: computed(() => filters.pool_kind === "account" && (!filters.channel || filters.channel === "gpt") &&
-          channelOptions.value.some(c => c.value === "gpt")),
-        channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, counts, columns, columnOptions, scrollWidth, chartItems,
+        showGpt: computed(() => filters.pool_kind === "account" && options.value.channels.some(c =>
+          c.channel_type === "gpt" && (!filters.channel || filters.channel === c.name))),
+        channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, editingGpt, counts, columns, columnOptions, scrollWidth, chartItems,
         failedResults, expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
-        reload, clearSelection, selectAllResults, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
-        openBatch, runBatch, openDetails, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, saveTemporary, exportAccounts,
+        reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
+        openBatch, runBatch, openDetails, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
         saveProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
     template: `
@@ -807,7 +1159,7 @@
     </div>
 
     <Channels ref="channelPanel" :pool-kind="filters.pool_kind" :channel="filters.channel" :layout="layout"
-      @changed="channelsChanged" @close="closeConnect" @focus-channel="focusChannel"/>
+      :refresh-pool="channelsChanged" @close="closeConnect" @focus-channel="focusChannel"/>
     <template v-if="!channelsOnly">
     <div class="pool-table-toolbar">
       <n-text depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
@@ -822,7 +1174,7 @@
     </div>
     <div v-if="selected.length" class="pool-selection-bar">
       <div><strong>{{ allResults ? '已选择全部筛选结果' : '已选择' }} {{ nf(selected.length) }} 个账号</strong>
-        <n-button v-if="!allResults && total>selected.length" text size="small" :loading="busy==='select'" @click="selectAllResults">选择全部 {{ nf(total) }} 个结果</n-button>
+        <n-button v-if="!allResults && total>selected.length" text size="small" :loading="selectingAll" @click="selectAllResults">选择全部 {{ nf(total) }} 个结果</n-button>
         <n-button text size="small" @click="clearSelection">清空</n-button></div>
       <n-space :size="6"><n-button size="small" @click="openBatch('resume')">启用</n-button><n-button size="small" @click="openBatch('pause')">停用</n-button>
         <n-button size="small" @click="openBatch('refresh')">刷新凭据</n-button><n-button size="small" @click="openBatch('recover')">恢复状态</n-button>
@@ -833,7 +1185,7 @@
     <n-empty v-if="!rows.length && !loading && !error" style="padding:44px 0"
       :description="hasFilters?'没有匹配的记录':filters.pool_kind==='key'?'还没有添加 Key':'还没有添加账号'">
       <template #extra>
-        <n-button v-if="showGpt && (!hasFilters || filters.channel==='gpt' && !channelPanel?.upstreams?.length)" @click="channelPanel.openGPT()">导入 GPT / Codex 账号</n-button>
+        <n-button v-if="showGpt && (!hasFilters || filters.channel && !channelPanel?.upstreams?.length)" @click="channelPanel.openGPT()">导入 GPT / Codex 账号</n-button>
         <n-button v-else-if="hasFilters" @click="resetFilters">清空筛选</n-button>
         <n-button v-else-if="filters.pool_kind==='account' && summary.categories?.key" @click="switchPool('key')">查看 {{summary.categories.key}} 把 Key</n-button>
         <n-button v-else-if="filters.pool_kind==='key' && summary.categories?.account" @click="switchPool('account')">查看 {{summary.categories.account}} 个账号</n-button>
@@ -868,13 +1220,13 @@
     <n-alert v-if="editor.error" type="error" :show-icon="false" style="margin-bottom:16px">{{ editor.error }}</n-alert>
     <n-form label-placement="top" :show-feedback="false" class="pool-form-grid">
       <n-form-item label="渠道"><n-select v-model:value="editor.form.channel" :options="channelOptions" :disabled="!!editor.id || !!editor.sourceId" placeholder="选择已有渠道"/></n-form-item>
-      <n-form-item label="认证类型"><n-select v-model:value="editor.form.account_type" :options="editor.form.channel==='gpt' ? typeOptions.filter(o=>o.value==='oauth') : typeOptions"/></n-form-item>
+      <n-form-item label="认证类型"><n-select v-model:value="editor.form.account_type" :options="editingGpt ? typeOptions.filter(o=>o.value==='oauth') : typeOptions"/></n-form-item>
       <n-form-item label="账号标识"><n-input v-model:value="editor.form.identity" :disabled="!!editor.id" :placeholder="editor.sourceId?'请填写唯一标识':'留空按 Key 自动生成'"/></n-form-item>
       <n-form-item label="显示名称"><n-input v-model:value="editor.form.name" placeholder="便于识别的账号名称" maxlength="100"/></n-form-item>
       <n-form-item label="优先级（越小越优先）"><n-input-number v-model:value="editor.form.priority" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="最大并发（0 为不限）"><n-input-number v-model:value="editor.form.concurrency" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="账号计费倍率"><n-input-number v-model:value="editor.form.rate_multiplier" :min="0" :step="0.1"/></n-form-item>
-      <n-form-item label="允许的用户分组（可多选）"><n-select v-model:value="editor.form.group_ids" multiple clearable filterable :options="editorGroups" :disabled="selectedChannel?.group_ids?.length===0" aria-label="允许的用户分组" :placeholder="selectedChannel?.group_ids?.length===0?'请先在渠道中设置分组':'请选择分组，留空不对用户开放'"/></n-form-item>
+      <n-form-item label="允许的用户分组（可多选）"><n-select v-model:value="editor.form.group_ids" multiple clearable filterable :options="editorGroups" :disabled="selectedChannel?.group_ids?.length===0 && !editor.form.group_ids.length" aria-label="允许的用户分组" :placeholder="selectedChannel?.group_ids?.length===0?'请先在渠道中设置分组':'请选择分组，留空不对用户开放'"/></n-form-item>
       <n-form-item label="账号到期时间"><n-date-picker v-model:value="expiryMillis" type="datetime" clearable/></n-form-item>
       <n-form-item label="到期策略"><n-checkbox v-model:checked="editor.form.auto_pause_on_expired">到期自动暂停调度</n-checkbox></n-form-item>
       <n-form-item label="总成本额度（0 为不限）"><n-input-number v-model:value="editor.form.quota_limit" :min="0"/></n-form-item>
@@ -882,11 +1234,11 @@
       <n-form-item label="近 7 天成本额度"><n-input-number v-model:value="editor.form.quota_weekly_limit" :min="0"/></n-form-item>
       <n-form-item label="近 5 小时成本额度"><n-input-number v-model:value="editor.form.window_cost_limit" :min="0"/></n-form-item>
       <n-form-item label="每分钟请求上限（0 为不限）"><n-input-number v-model:value="editor.form.base_rpm" :min="0" :precision="0"/></n-form-item>
-      <n-form-item label="代理"><n-select v-model:value="editor.form.proxy_id" clearable :disabled="!selectedChannel || !selectedChannel.can_proxy" :options="proxyOptions" placeholder="直连"/><n-button v-if="selectedChannel?.can_proxy" secondary style="margin-left:8px" @click="proxy.show=true">添加或测试</n-button></n-form-item>
+      <n-form-item label="代理"><n-select v-model:value="editor.form.proxy_id" clearable :disabled="!selectedChannel || !selectedChannel.can_proxy" :options="proxyOptions" placeholder="直连"/><n-button v-if="selectedChannel?.can_proxy" secondary style="margin-left:8px" @click="proxy.show=true">添加或测试</n-button><n-button v-else-if="editor.id && selectedChannel && editor.form.proxy_id!=null" secondary style="margin-left:8px" @click="editor.form.proxy_id=null">恢复直连</n-button></n-form-item>
       <n-form-item label="调度开关"><n-checkbox v-model:checked="editor.form.paused">管理员停用调度</n-checkbox></n-form-item>
       <n-form-item label="备注" class="pool-span-2"><n-input v-model:value="editor.form.note" type="textarea" :autosize="{minRows:2,maxRows:4}" maxlength="2000"/></n-form-item>
       <n-form-item v-if="!editor.form.parent_account_id" :label="editor.id ? '更新凭据（留空保留现有凭据）' : editor.sourceId ? '访问凭据（留空复制来源账号的静态凭据）' : '访问凭据'" class="pool-span-2"><n-input v-model:value="editor.form.credentials" type="textarea" :autosize="{minRows:4,maxRows:9}" placeholder='粘贴 API Key、access_token，或完整 JSON 凭据对象；支持 Agent Identity' :input-props="{spellcheck:false,autocomplete:'off'}"/></n-form-item>
-      <GPTSettings v-if="editor.form.channel==='gpt' && editor.id" :key="editKey" v-model:value="editor.form.gpt_settings" :shadow="editor.form.parent_account_id" class="pool-span-2"/>
+      <GPTSettings v-if="editingGpt && editor.id" :key="editKey" v-model:value="editor.form.gpt_settings" :shadow="editor.form.parent_account_id" class="pool-span-2"/>
     </n-form>
     <template #footer><n-space justify="end"><n-button :disabled="editor.saving" @click="editor.show=false">取消</n-button><n-button type="primary" :loading="editor.saving" @click="saveEditor">保存账号</n-button></n-space></template>
   </n-modal>
@@ -910,17 +1262,17 @@
 
   <n-modal v-model:show="test.show" preset="card" title="账号测试" class="pool-editor-modal" :mask-closable="!test.running" :close-on-esc="false" @esc="closeTestOnEsc" :closable="!test.running">
     <div v-if="test.row" class="pool-test-identity"><Ic name="user" :size="18"/><strong>{{ test.row.name }}</strong><span>#{{ test.row.id }}</span></div>
-    <div v-if="test.row && test.row.channel==='gpt'" class="pool-test-modes" role="group" aria-label="测试方式">
-      <button type="button" :aria-pressed="test.kind==='chat'" :disabled="test.running" @click="setTestKind('chat')"><Ic name="response" :size="16"/>对话测试</button>
-      <button type="button" :aria-pressed="test.kind==='image'" :disabled="test.running" @click="setTestKind('image')"><Ic name="image" :size="16"/>生图测试</button>
+    <div v-if="test.row && test.row.channel_type==='gpt'" class="pool-test-modes" role="group" aria-label="测试方式">
+      <button type="button" :aria-pressed="test.kind==='chat'" :disabled="test.running || test.checking" @click="setTestKind('chat')"><Ic name="response" :size="16"/>对话测试</button>
+      <button type="button" :aria-pressed="test.kind==='image'" :disabled="test.running || test.checking" @click="setTestKind('image')"><Ic name="image" :size="16"/>生图测试</button>
     </div>
-    <div class="pool-model-picker"><n-select v-model:value="test.model" filterable :tag="test.row && test.row.channel==='gpt'" :disabled="test.running" :loading="test.row && modelLoading[test.row.id]" :options="modelsFor(test.row,test.kind)" placeholder="选择上游模型"/><n-button v-if="test.kind==='chat' && test.row && test.row.channel==='gpt'" secondary :disabled="test.running || modelScan(test.row).running" :loading="modelScan(test.row).running" @click="loadTestModels(test.row,true)" aria-label="检测可用模型">检测可用模型</n-button></div>
-    <p class="pool-field-hint">{{ test.kind==='image' ? 'Web 生图使用此账号的 ChatGPT 登录凭据；Codex 生图使用所选对话模型的图片工具。' : modelHint(test.row) }}</p>
+    <div class="pool-model-picker"><n-select v-model:value="test.model" filterable :tag="test.row && modelCatalog[test.row.id]?.allow_custom === true" :disabled="test.running || test.checking" :loading="test.row && modelLoading[test.row.id]" :options="test.checking ? [] : modelsFor(test.row,test.kind)" placeholder="选择上游模型"/><n-button v-if="test.kind==='chat' && test.row && test.row.channel_type==='gpt'" secondary :disabled="test.running || test.checking || modelLoading[test.row.id] || modelScan(test.row).running" :loading="modelScan(test.row).running" @click="loadTestModels(test.row,true)" aria-label="检测可用模型">检测可用模型</n-button></div>
+    <p class="pool-field-hint">{{ test.kind==='image' ? 'Web 生图使用此账号的 ChatGPT 登录凭据；Codex 生图使用所选对话模型的图片工具。' : test.checking ? '正在读取可测模型…' : modelHint(test.row) }}</p>
     <n-progress v-if="modelScan(test.row).running" type="line" :percentage="modelScan(test.row).total ? Math.round(100*modelScan(test.row).done/modelScan(test.row).total) : 0" :show-indicator="false" :height="3"/>
-    <div v-if="test.kind==='image'" class="pool-image-prompt"><label for="pool-image-prompt">生图描述</label><n-input id="pool-image-prompt" v-model:value="test.prompt" type="textarea" :disabled="test.running" :autosize="{minRows:2,maxRows:5}" maxlength="2000" placeholder="描述想生成的图片"/></div>
+    <div v-if="test.kind==='image'" class="pool-image-prompt"><label for="pool-image-prompt">生图描述</label><n-input id="pool-image-prompt" v-model:value="test.prompt" type="textarea" :disabled="test.running || test.checking" :autosize="{minRows:2,maxRows:5}" maxlength="2000" placeholder="描述想生成的图片"/></div>
     <div class="pool-test-conversation" aria-live="polite">
       <div v-if="test.kind==='chat'" class="pool-chat-question"><span>发送内容</span><p>hi</p></div>
-      <div v-if="test.running" class="pool-chat-answer" role="status"><span>测试中 · {{ test.elapsed }} 秒</span><p class="pool-waiting">{{ test.kind==='image' ? test.progress+'…' : '正在等待上游回答…' }}</p><small v-if="test.kind==='image'">有生成进度会继续等待；长时间无输出才会超时。</small><small v-else-if="test.row.channel==='gpt'">包含账号排队，最多等待 30 秒；账号正忙会提前提示。</small></div>
+      <div v-if="test.running" class="pool-chat-answer" role="status"><span>测试中 · {{ test.elapsed }} 秒</span><p class="pool-waiting">{{ test.kind==='image' ? test.progress+'…' : '正在等待上游回答…' }}</p><small v-if="test.kind==='image'">有生成进度会继续等待；长时间无输出才会超时。</small><small v-else-if="test.row.channel_type==='gpt'">包含账号排队，最多等待 30 秒；账号正忙会提前提示。</small></div>
       <div v-else-if="test.result && test.result.ok" class="pool-chat-answer"><span>{{ test.result.kind==='image' ? '生成结果' : '模型回答' }} <small>{{ test.result.model }} · {{ (test.result.elapsed_ms/1000).toFixed(2) }} s</small></span>
         <div v-if="test.result.kind==='image'" class="pool-image-preview"><n-image v-for="(image,index) in test.result.images" :key="index" :src="'data:'+image.mime_type+';base64,'+image.b64_json" :alt="'生图测试结果 '+(index+1)" object-fit="contain"/><small>点击图片放大查看</small></div>
         <pre v-else>{{ test.result.reply }}</pre>
@@ -929,7 +1281,7 @@
     <p class="pool-field-hint">{{ test.kind==='image' ? '生成一张测试图片，会使用上游额度；本站不扣用户余额。' : '发送一次 hi，会使用上游额度；回答保存在测试记录中，本站不扣用户余额。' }}</p>
     <n-alert v-if="test.error" type="error" :show-icon="false">{{ test.error }}</n-alert>
     <n-alert v-if="test.result && !test.result.ok" :type="test.result.error_kind==='capacity' ? 'warning' : 'error'" :show-icon="false">{{ test.result.error }}</n-alert>
-    <template #footer><n-button type="primary" :loading="test.running" :disabled="!test.model || (test.kind==='image' && !test.prompt.trim())" @click="runTest">{{ test.kind==='image' ? '生成测试图片' : '发送测试请求' }}</n-button></template>
+    <template #footer><n-button type="primary" :loading="test.running" :disabled="test.checking || !test.model || (test.kind==='image' && !test.prompt.trim())" @click="runTest">{{ test.kind==='image' ? '生成测试图片' : '发送测试请求' }}</n-button></template>
   </n-modal>
 
   <GPTOperations v-if="resetRow" :key="resetRow.id" :row="resetRow" :reset-only="true" @close="resetRow=null" @saved="reload()"/>
@@ -938,14 +1290,14 @@
     <n-alert v-if="detail.error" type="error" :show-icon="false">{{ detail.error }}</n-alert>
     <div v-if="detail.row" class="pool-detail-identity">
       <div class="pool-identity-mark"><Ic name="user" :size="23"/></div>
-      <div class="pool-identity-copy"><h2>{{ detail.row.name }}</h2><div><span>#{{ detail.row.id }}</span><span>{{ detail.row.channel==='gpt' ? 'OpenAI' : detail.row.channel }} · {{ TYPE[detail.row.account_type] }}</span><n-tag size="small" :type="detail.row.schedulable ? 'success' : 'warning'" :bordered="false">{{ stateLabel(detail.row) }}</n-tag></div></div>
+      <div class="pool-identity-copy"><h2>{{ detail.row.name }}</h2><div><span>#{{ detail.row.id }}</span><span>{{ detail.row.channel_type==='gpt' ? 'OpenAI' : detail.row.channel }} · {{ TYPE[detail.row.account_type] }}</span><n-tag size="small" :type="detail.row.schedulable ? 'success' : 'warning'" :bordered="false">{{ stateLabel(detail.row) }}</n-tag></div></div>
       <n-button v-if="detail.row?.can_map_models" secondary type="primary" size="small" @click="setupIds=[detail.row.id]">模型与分组</n-button>
       <n-button secondary size="small" @click="openEditor(detail.row)"><template #icon><Ic name="pencil" :size="14"/></template>编辑</n-button>
     </div>
     <n-spin :show="detail.loading"><n-tabs v-model:value="detail.tab" type="line" animated>
-      <n-tab-pane v-if="detail.row?.channel==='gpt'" name="gpt" tab="上游操作"><GPTOperations v-if="detail.show && detail.tab==='gpt'" :key="detail.row.id" :row="detail.row" @saved="reload();openDetails(detail.row,'gpt')"/></n-tab-pane>
+      <n-tab-pane v-if="detail.row?.channel_type==='gpt'" name="gpt" tab="上游操作"><GPTOperations v-if="detail.show && detail.tab==='gpt'" :key="detail.row.id" :row="detail.row" @saved="reload();openDetails(detail.row,'gpt')"/></n-tab-pane>
       <n-tab-pane name="info" tab="基本信息"><template v-if="detail.row">
-        <section v-if="detail.row.channel==='gpt'" class="pool-upstream-panel" aria-label="GPT 上游资料与额度">
+        <section v-if="detail.row.channel_type==='gpt'" class="pool-upstream-panel" aria-label="GPT 上游资料与额度">
           <div class="pool-section-heading"><h3><Ic name="gauge" :size="17"/>上游套餐与额度</h3><n-button text size="small" :loading="!!syncing[detail.row.id]" @click="syncAccount(detail.row,true)">同步上游</n-button></div>
           <div class="pool-upstream-summary">
             <div class="pool-upstream-plan"><strong>{{ planLabel(detail.row.plan_type) }}</strong><span>{{ detail.row.workspace_name || 'GPT 账号' }}</span><small>订阅至 {{ clock(detail.row.subscription_expires_at) }}</small></div>
@@ -984,12 +1336,14 @@
       <n-tab-pane name="tests" tab="测试与计划"><template v-if="detail.row">
         <section class="pool-plan-panel"><div class="pool-section-heading"><h3><Ic name="clock" :size="17"/>测试计划</h3><span>固定发送 hi，保存原文回答</span></div>
         <n-form label-placement="top" :show-feedback="false" class="pool-plan-form">
-          <n-form-item label="测试模型"><div class="pool-model-picker"><n-select v-model:value="planForm.model" filterable :tag="detail.row.channel==='gpt'" :loading="!!modelLoading[detail.row.id]" :options="modelsFor(detail.row)" placeholder="选择上游模型"/><n-button v-if="detail.row.channel==='gpt'" secondary :disabled="modelScan(detail.row).running" :loading="modelScan(detail.row).running" @click="loadTestModels(detail.row,true)" aria-label="检测可用模型">检测可用模型</n-button></div></n-form-item>
+          <n-form-item label="测试模型"><div class="pool-model-picker"><n-select v-model:value="planForm.model" filterable :loading="!!modelLoading[detail.row.id]" :options="planOptions" placeholder="选择上游模型"/><n-button v-if="detail.row.channel_type==='gpt'" secondary :disabled="planBusy || savingPlan" :loading="!!modelLoading[detail.row.id] || !!modelScan(detail.row).running" @click="loadTestModels(detail.row,true)" aria-label="检测可用模型">检测可用模型</n-button></div></n-form-item>
           <n-form-item label="间隔"><n-select v-model:value="planForm.interval_seconds" :options="[{label:'5 分钟',value:300},{label:'30 分钟',value:1800},{label:'1 小时',value:3600},{label:'6 小时',value:21600},{label:'24 小时',value:86400}]"/></n-form-item>
         </n-form>
-        <p class="pool-field-hint">{{ modelHint(detail.row) }}</p>
+        <n-alert v-if="planError" type="error" :show-icon="false">{{ planError }}</n-alert>
+        <p v-if="detail.plan?.enabled && !planTestable" class="pool-field-hint">当前模型不可测试。可以关闭原计划，或选择可用模型后保存。</p>
+        <p v-else class="pool-field-hint">{{ detail.row.channel_type==='gpt' ? '此账号当前有 ' + planOptions.length + ' 个可用于计划的模型' : modelHint(detail.row) }}</p>
     <n-progress v-if="modelScan(detail.row).running" type="line" :percentage="modelScan(detail.row).total ? Math.round(100*modelScan(detail.row).done/modelScan(detail.row).total) : 0" :show-indicator="false" :height="3"/>
-        <div class="pool-plan-actions"><label><n-switch v-model:value="planForm.enabled" size="small" aria-label="启用定时测试"/><span>定时测试</span></label><n-space><n-button secondary :disabled="!planForm.model || !canTest(detail.row)" @click="openTest(detail.row,planForm.model)">测试一次</n-button><n-button type="primary" :loading="busy==='plan'" :disabled="!planForm.model || !canTest(detail.row)" @click="savePlan">保存计划</n-button></n-space></div>
+        <div class="pool-plan-actions"><label><n-switch v-model:value="planForm.enabled" size="small" aria-label="启用定时测试"/><span>定时测试</span></label><n-space><n-button secondary :disabled="planBusy || !planTestable" @click="openTest(detail.row,planForm.model)">测试一次</n-button><n-button type="primary" :loading="savingPlan" :disabled="planBusy || (!planTestable && !stopOnly)" @click="savePlan">保存计划</n-button></n-space></div>
         <p class="pool-field-hint">{{ detail.plan && detail.plan.enabled ? '下次测试：'+clock(detail.plan.next_run)+' · ' : '' }}测试使用上游额度，本站不扣用户余额。</p></section>
         <section class="pool-detail-section"><div class="pool-section-heading"><h3>最近测试</h3><span>{{ detail.history.length }} 条记录</span></div>
           <div v-if="!detail.history.length" class="pool-history-empty"><Ic name="response" :size="21"/><span>测试后，这里会保留模型的实际回答</span></div>
@@ -1020,6 +1374,19 @@
   </n-modal>
   <AccountSetup v-if="setupIds.length" :ids="setupIds" @close="setupIds=[]" @saved="syncMappings"/>
   <GPTPAT v-model:show="patShow" :proxies="proxyOptions" @saved="r=>{setupImported(r);reload()}"/>
+  <n-modal v-model:show="pausing.show" preset="card" title="临时暂停调度" class="pool-editor-modal"
+    :mask-closable="!pausing.saving" :close-on-esc="!pausing.saving" :closable="!pausing.saving">
+    <n-space vertical :size="16">
+      <strong>{{pausing.row?.name || pausing.row?.identity}} · #{{pausing.row?.id}}</strong>
+      <n-input-number v-model:value="pausing.minutes" :min="1" :max="43200" :disabled="pausing.saving"
+        :input-props="{'aria-label':'暂停分钟数'}"><template #suffix>分钟</template></n-input-number>
+      <n-input v-model:value="pausing.reason" placeholder="暂停原因" maxlength="500" :disabled="pausing.saving"/>
+      <n-space justify="end">
+        <n-button :disabled="pausing.saving" @click="pausing.show=false">取消</n-button>
+        <n-button type="primary" :loading="pausing.saving" @click="saveTemporary">确认暂停</n-button>
+      </n-space>
+    </n-space>
+  </n-modal>
   <n-modal v-model:show="oauth.show" preset="card" :title="oauth.row ? '重新授权 · '+oauth.row.name : '添加 GPT OAuth 账号'" class="pool-editor-modal" :mask-closable="!oauth.running" :close-on-esc="!oauth.running" :closable="!oauth.running">
     <n-space vertical :size="16">
       <n-alert v-if="oauth.error" type="error" :show-icon="false">{{ oauth.error }}</n-alert>

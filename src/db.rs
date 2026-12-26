@@ -1,6 +1,7 @@
 //! Database connections are accessed off the async executor. Only the owner of a write transaction commits.
 use crate::storage::{Connection, Params};
 use crate::{Error, Result, int, now};
+use bytes::Bytes;
 use rusqlite::{params, types::ValueRef};
 use serde_json::{Map, Value, json};
 use std::{
@@ -17,7 +18,7 @@ pub(crate) const INDEXED_USAGE:&str="ALTER TABLE usage_logs ADD COLUMN request_i
                     CREATE INDEX idx_usage_request_user ON usage_logs((coalesce(nullif(request_id,''),CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)), user_id);
                     CREATE UNIQUE INDEX ix_usage_idempotency ON usage_logs(user_id,request_id) WHERE request_id IS NOT NULL;";
 
-type PendingReports = HashMap<String, Weak<OnceCell<Result<Value>>>>;
+type PendingReports = HashMap<String, Weak<OnceCell<Result<Bytes>>>>;
 const DB_SLOTS: usize = 8;
 const REPORT_SLOTS: usize = 3;
 const REPORT_CAPACITY: usize = 128;
@@ -167,6 +168,7 @@ impl Db {
     }
     pub(crate) fn install_reports(c: &Connection) -> Result<()> {
         c.execute_batch(include_str!("report_indexes.sql"))?;
+        crate::pool::native::install_shadow_index(c)?;
         crate::reports::daily::install(c)
     }
     pub(crate) fn startup<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -207,13 +209,13 @@ impl Db {
             .map_err(|_| Error::limited())?;
         self.limited(&self.reports, f).await
     }
-    // Share only concurrent, independently authorized reads. No completed
-    // result is reused, even if a previous reader is still serializing it.
+    // Share only concurrent, independently authorized reads. Encode once
+    // on the database worker, including for a single large report.
     pub(crate) async fn shared_report(
         &self,
         key: String,
         f: impl FnOnce(&Connection) -> Result<Value> + Send + 'static,
-    ) -> Result<Value> {
+    ) -> Result<Bytes> {
         let _seat = self
             .report_queue
             .try_acquire()
@@ -230,11 +232,15 @@ impl Db {
                 cell
             }
         };
-        cell.get_or_init(|| self.limited(&self.reports, f)).await;
-        match Arc::try_unwrap(cell) {
-            Ok(cell) => cell.into_inner().unwrap(),
-            Err(cell) => cell.get().unwrap().clone(),
-        }
+        cell.get_or_init(|| {
+            self.limited(&self.reports, move |c| {
+                serde_json::to_vec(&f(c)?)
+                    .map(Bytes::from)
+                    .map_err(|_| Error::internal())
+            })
+        })
+        .await
+        .clone()
     }
     pub(crate) async fn reserve<T: Send + 'static>(
         &self,
@@ -306,16 +312,27 @@ impl Db {
     }
 }
 pub fn write<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    commit_write(c.write_transaction()?, f)
+    commit_transaction(c.write_transaction()?, f)
+}
+// Channel inventory and account selections change together. A reader inside
+// a write transaction must see the caller's changes and leave it open.
+pub(crate) fn read_snapshot<T>(
+    c: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    if !c.is_autocommit() {
+        return f(c);
+    }
+    commit_transaction(c.unchecked_transaction()?, f)
 }
 pub(crate) fn wallet_write<T>(
     c: &Connection,
     uid: i64,
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
-    commit_write(c.wallet_transaction(uid)?, f)
+    commit_transaction(c.wallet_transaction(uid)?, f)
 }
-fn commit_write<T>(
+fn commit_transaction<T>(
     tx: crate::storage::Transaction<'_>,
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
@@ -483,12 +500,57 @@ mod tests {
         })
         .await?;
         drop((full, admissions, reports));
-        assert_eq!(a.await.unwrap()?, json!(1));
-        assert_eq!(b.await.unwrap()?, json!(1));
+        let first = a.await.unwrap()?;
+        let second = b.await.unwrap()?;
+        assert_eq!(serde_json::from_slice::<Value>(&first).unwrap(), json!(1));
+        assert_eq!(serde_json::from_slice::<Value>(&second).unwrap(), json!(1));
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        let fresh = db.shared_report("same".into(), |_| Ok(json!(2))).await?;
+        assert_eq!(serde_json::from_slice::<Value>(&fresh).unwrap(), json!(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acknowledged_write_detaches_pending_dashboard_reader() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("dashboard.db"), "free")?;
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let reader = db.clone();
+        let pending = tokio::spawn(async move {
+            reader
+                .shared_report("dashboard".into(), move |c| {
+                    let count = scalar(c, "SELECT count(*) FROM wallet_preferences", [])?;
+                    let _ = entered.send(());
+                    wait.recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| Error::internal())?;
+                    Ok(json!(count))
+                })
+                .await
+        });
+        ready.await.unwrap();
+        db.run(|c| {
+            write(c, |tx| {
+                tx.execute("INSERT INTO wallet_preferences VALUES(1,1)", [])?;
+                Ok(())
+            })
+        })
+        .await?;
+        let after = db
+            .shared_report("dashboard".into(), |c| {
+                Ok(json!(scalar(
+                    c,
+                    "SELECT count(*) FROM wallet_preferences",
+                    []
+                )?))
+            })
+            .await?;
+        release.send(()).unwrap();
         assert_eq!(
-            db.shared_report("same".into(), |_| Ok(json!(2))).await?,
-            json!(2)
+            serde_json::from_slice::<Value>(&pending.await.unwrap()?).unwrap(),
+            json!(0)
         );
+        assert_eq!(serde_json::from_slice::<Value>(&after).unwrap(), json!(1));
         Ok(())
     }
 
