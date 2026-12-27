@@ -1,10 +1,17 @@
-//! One budget for uploaded, registry and automatic plugin installations.
+//! One budget for plugin installations, writable profiles and temporary files.
 use super::*;
 use std::{fs, io, time::SystemTime};
+use tokio::time::Instant;
 
 const PREFIX: &str = ".bit-api-install-";
+const RUNTIME: &str = ".bit-api-runtime-";
 const MARKER: &str = ".staging";
 const STALE: Duration = Duration::from_secs(3600);
+const INTERVAL: Duration = Duration::from_secs(2);
+
+pub(super) fn limit() -> u64 {
+    disk::budget("PLUGIN", 2 << 30)
+}
 
 pub(super) fn check(size: u64, room: u64) -> Result<()> {
     if size > room {
@@ -53,15 +60,95 @@ pub(super) fn stage(parent: &Path, limit: u64) -> Result<(tempfile::TempDir, u64
     Ok((create_stage(parent)?, room))
 }
 
-fn create_stage(parent: &Path) -> Result<tempfile::TempDir> {
+fn temporary(parent: &Path, prefix: &str) -> Result<(tempfile::TempDir, fs::File)> {
     let stage = tempfile::Builder::new()
-        .prefix(PREFIX)
+        .prefix(prefix)
         .rand_bytes(16)
         .tempdir_in(parent)
         .map_err(|_| Error::internal())?;
-    fs::File::create_new(stage.path().join(MARKER)).map_err(|_| Error::internal())?;
+    let marker = fs::File::create_new(stage.path().join(MARKER)).map_err(|_| Error::internal())?;
+    Ok((stage, marker))
+}
+
+fn create_stage(parent: &Path) -> Result<tempfile::TempDir> {
+    let (stage, _) = temporary(parent, PREFIX)?;
     fs::create_dir(stage.path().join("bundle")).map_err(|_| Error::internal())?;
     Ok(stage)
+}
+
+// All writable children of an app share a single scan. Read-only workers do
+// not create files and need neither a scan nor a write lease.
+pub(super) struct RuntimeBudget {
+    root: PathBuf,
+    max: u64,
+    sample: AsyncMutex<Option<(Instant, Result<()>)>>,
+}
+
+impl RuntimeBudget {
+    pub(super) fn new(root: PathBuf, max: u64) -> Self {
+        Self {
+            root,
+            max,
+            sample: AsyncMutex::new(None),
+        }
+    }
+
+    pub(super) async fn check(&self) -> Result<Instant> {
+        let mut sample = self.sample.lock().await;
+        if let Some((next, status)) = &*sample
+            && *next > Instant::now()
+        {
+            return status.clone().map(|_| *next);
+        }
+        let root = self.root.clone();
+        let max = self.max;
+        let status = tokio::task::spawn_blocking(move || {
+            if root.is_symlink()
+                || disk::available(&root) == 0
+                || !remaining(&root, max).is_ok_and(|room| room > 0)
+            {
+                return Err(Error::new(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "插件存储空间不足或无法核对用量，可写插件已暂停".into(),
+                )
+                .with_code("storage_capacity"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::internal())?;
+        let next = Instant::now() + INTERVAL;
+        *sample = Some((next, status.clone()));
+        status.map(|_| next)
+    }
+
+    pub(super) async fn scratch(&self) -> Result<Scratch> {
+        self.check().await?;
+        let (dir, marker) = temporary(&self.root, RUNTIME)?;
+        marker.try_lock().map_err(|_| Error::internal())?;
+        let path = dir.path().join("scratch");
+        fs::create_dir(&path).map_err(|_| Error::internal())?;
+        Ok(Scratch {
+            path,
+            _lock: marker,
+            dir,
+        })
+    }
+}
+
+// The worker only has access to scratch/, never to its lease marker.
+pub(super) struct Scratch {
+    pub path: PathBuf,
+    _lock: fs::File,
+    dir: tempfile::TempDir,
+}
+
+impl Scratch {
+    pub(super) fn close(self) {
+        if discard(&self.dir.keep()).is_err() {
+            eprintln!("插件临时目录清理未完成，将在租期结束后重试");
+        }
+    }
 }
 
 pub(super) async fn verify(root: &Path, limit: u64) -> Result<()> {
@@ -77,30 +164,55 @@ pub(super) async fn verify(root: &Path, limit: u64) -> Result<()> {
     .map_err(|_| Error::internal())?
 }
 
-// Only our own interrupted staging areas are disposable. A committed bundle
-// uses a different name and leaves the marker behind in its temporary parent.
+fn marked(path: &Path) -> io::Result<bool> {
+    let owned_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(PREFIX).or_else(|| s.strip_prefix(RUNTIME)))
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|c| c.is_ascii_alphanumeric()));
+    if !owned_name || !fs::symlink_metadata(path)?.is_dir() {
+        return Ok(false);
+    }
+    let marker = fs::symlink_metadata(path.join(MARKER))?;
+    Ok(marker.is_file() && marker.len() == 0)
+}
+
+/// Backup filter for direct children of the plugin store. A matching scratch
+/// directory can disappear between read_dir and either metadata check.
+pub fn is_transient_directory(path: &Path) -> bool {
+    marked(path).unwrap_or_else(|error| {
+        error.kind() == io::ErrorKind::NotFound
+            && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+// Keep the ownership marker until the bulky payload is gone. A failed or
+// interrupted removal can then be retried and stays out of recovery backups.
+fn discard(path: &Path) -> io::Result<()> {
+    for name in ["scratch", "bundle"] {
+        if let Err(error) = fs::remove_dir_all(path.join(name))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    fs::remove_dir_all(path)
+}
+
 fn prune(parent: &Path, at: SystemTime) -> io::Result<()> {
     for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|s| s.strip_prefix(PREFIX)) else {
-            continue;
-        };
-        if id.len() != 16
-            || !id.bytes().all(|c| c.is_ascii_alphanumeric())
-            || !entry.file_type()?.is_dir()
-        {
-            continue;
-        }
-        let path = entry.path();
-        if let Ok(marker) = fs::symlink_metadata(path.join(MARKER))
-            && marker.is_file()
-            && marker.len() == 0
+        let path = entry?.path();
+        if marked(&path).unwrap_or(false)
+            && let Ok(marker) = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path.join(MARKER))
             && at
-                .duration_since(marker.modified()?)
+                .duration_since(marker.metadata()?.modified()?)
                 .is_ok_and(|age| age >= STALE)
+            && marker.try_lock().is_ok()
         {
-            fs::remove_dir_all(path)?;
+            discard(&path)?;
         }
     }
     Ok(())
@@ -117,13 +229,35 @@ pub(super) async fn cleanup(app: &App) {
             Ok(Ok(()))
         )
     {
-        eprintln!("无法清理插件安装暂存目录");
+        eprintln!("无法清理插件暂存目录");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn active_scratch_is_never_pruned_but_an_abandoned_lease_expires() -> Result<()> {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path();
+        let budget = RuntimeBudget::new(root.to_owned(), 128);
+        let scratch = budget.scratch().await?;
+        let dir = scratch.path.parent().unwrap().to_owned();
+        assert!(is_transient_directory(&dir));
+        let at = fs::metadata(dir.join(MARKER)).unwrap().modified().unwrap();
+        prune(root, at + STALE).unwrap();
+        assert!(scratch.path.exists());
+        drop(scratch._lock);
+        assert_eq!(scratch.dir.keep(), dir);
+        prune(root, at).unwrap();
+        assert!(dir.is_dir());
+        prune(root, at + STALE).unwrap();
+        assert!(!dir.exists());
+        assert!(is_transient_directory(&dir));
+        assert!(!is_transient_directory(&root.join("fingerprint-data")));
+        Ok(())
+    }
 
     #[test]
     fn upgrade_counts_old_files_and_only_expired_owned_staging_is_removed() -> Result<()> {
@@ -134,6 +268,7 @@ mod tests {
         fs::write(old.join("profile"), b"keep").unwrap();
         let unmarked = root.join(format!("{PREFIX}abcdefghijklmnop"));
         fs::create_dir(&unmarked).unwrap();
+        assert!(!is_transient_directory(&unmarked));
         fs::write(unmarked.join("manual"), b"x").unwrap();
         assert_eq!(remaining(root, 5)?, 0);
         assert!(stage(root, 5).is_err());

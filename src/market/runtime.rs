@@ -2,7 +2,9 @@ use super::*;
 use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::oneshot,
+    task::JoinHandle,
     time::timeout,
 };
 fn invalid() -> Error {
@@ -52,16 +54,72 @@ pub(super) async fn bun() -> bool {
     .is_ok_and(|r| r.is_ok_and(|v| v.status.success()))
 }
 pub(super) struct Worker {
-    child: Child,
+    child: JoinHandle<Result<()>>,
+    stop: oneshot::Sender<()>,
+    budget: Option<Arc<space::RuntimeBudget>>,
+    writer: ChildStdin,
     reader: BufReader<ChildStdout>,
     seq: u64,
 }
-impl Worker {
-    pub(super) async fn stop(mut self) -> Result<()> {
-        self.child.kill().await.map_err(|_| invalid())
+
+fn writable(p: &mut Command, data: &Path, scratch: &space::Scratch) -> Result<()> {
+    if data.is_symlink() {
+        return Err(invalid());
     }
-    pub(super) fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    std::fs::create_dir_all(data).map_err(|_| invalid())?;
+    p.arg(format!("--allow-fs-read={}", data.display()))
+        .arg(format!("--allow-fs-write={}", data.display()))
+        .arg(format!("--allow-fs-read={}", scratch.path.display()))
+        .arg(format!("--allow-fs-write={}", scratch.path.display()))
+        .env("HOME", data)
+        .env("USERPROFILE", data);
+    for name in ["TMP", "TEMP", "TMPDIR", "XDG_CACHE_HOME"] {
+        p.env(name, &scratch.path);
+    }
+    Ok(())
+}
+
+// A page service can write without receiving an RPC. Supervise until the
+// process exits, even if its caller is idle. Reap before removing scratch.
+async fn supervise(
+    mut child: Child,
+    stop: oneshot::Receiver<()>,
+    budget: Option<Arc<space::RuntimeBudget>>,
+    scratch: Option<space::Scratch>,
+) -> Result<()> {
+    let result = tokio::select! {
+        status = child.wait() => status.map(|_| ()).map_err(|_| invalid()),
+        _ = stop => child.kill().await.map_err(|_| invalid()),
+        _ = async {
+            if let Some(budget) = &budget {
+                while let Ok(next) = budget.check().await {
+                    tokio::time::sleep_until(next).await;
+                }
+            }
+        }, if budget.is_some() => {
+            eprintln!("插件存储空间不足或无法核对用量，已停止可写插件进程");
+            child.kill().await.map_err(|_| invalid())
+        }
+    };
+    if let Some(dir) = scratch {
+        let _ = tokio::task::spawn_blocking(move || dir.close()).await;
+    }
+    result
+}
+
+impl Worker {
+    pub(super) async fn stop(self) -> Result<()> {
+        let _ = self.stop.send(());
+        self.child.await.map_err(|_| invalid())?
+    }
+    pub(super) fn alive(&self) -> bool {
+        !self.child.is_finished()
+    }
+    pub(super) async fn admit(&self) -> Result<()> {
+        if let Some(budget) = &self.budget {
+            budget.check().await?;
+        }
+        Ok(())
     }
     pub(super) async fn start(
         app: &App,
@@ -106,16 +164,18 @@ impl Worker {
         } else {
             root.join(format!("profile-{}", hash(remote)))
         };
-        if profile || page {
-            if data.is_symlink() {
-                return Err(invalid());
-            }
-            std::fs::create_dir_all(&data).map_err(|_| invalid())?;
-            p.arg(format!("--allow-fs-read={}", data.display()))
-                .arg(format!("--allow-fs-write={}", data.display()))
-                .env("HOME", &data)
-                .env("USERPROFILE", &data);
-        }
+        let (budget, scratch) = if profile || page {
+            let parent = store(app)?;
+            let budget = app
+                .market
+                .runtime_budget
+                .get_or_init(|| Arc::new(space::RuntimeBudget::new(parent, space::limit())));
+            let scratch = budget.scratch().await?;
+            writable(&mut p, &data, &scratch)?;
+            (Some(budget.clone()), Some(scratch))
+        } else {
+            (None, None)
+        };
         p.arg(script).arg(root);
         if !page {
             p.arg(if provider { remote } else { kind });
@@ -129,8 +189,14 @@ impl Worker {
             .spawn()
             .map_err(|_| invalid())?;
         let reader = BufReader::new(child.stdout.take().ok_or_else(invalid)?);
+        let writer = child.stdin.take().ok_or_else(invalid)?;
+        let (stop, signal) = oneshot::channel();
+        let child = tokio::spawn(supervise(child, signal, budget.clone(), scratch));
         Ok(Self {
             child,
+            stop,
+            budget,
+            writer,
             reader,
             seq: 0,
         })
@@ -148,6 +214,7 @@ impl Worker {
         serde_json::from_slice(&buf).map_err(|_| invalid())
     }
     pub(super) async fn write(&mut self, mut req: Value, secs: u64) -> Result<()> {
+        self.admit().await?;
         self.seq += 1;
         req["timeout"] = json!(secs);
         self.command(json!({"id":self.seq,"request":req})).await
@@ -163,10 +230,7 @@ impl Worker {
         let mut payload = serde_json::to_vec(&frame).map_err(|_| invalid())?;
         drop(frame);
         payload.push(b'\n');
-        self.child
-            .stdin
-            .as_mut()
-            .ok_or_else(invalid)?
+        self.writer
             .write_all(&payload)
             .await
             .map_err(|_| invalid())?;
@@ -232,10 +296,54 @@ pub(super) async fn invoke(app: &App, p: &Value, request: Value, secs: u64) -> R
         .clone();
     let mut guard = slot.lock().await;
     let mut worker = match guard.take() {
-        Some(w) => w,
-        None => worker(app, p).await?,
+        Some(w) if w.alive() => w,
+        _ => worker(app, p).await?,
     };
     let result = worker.invoke(request, secs).await?;
     *guard = Some(worker);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idle_writer_is_stopped_and_only_its_scratch_is_reclaimed() -> Result<()> {
+        let parent = tempfile::tempdir().unwrap();
+        let profile = parent.path().join("fingerprint-data");
+        let budget = Arc::new(space::RuntimeBudget::new(parent.path().to_owned(), 8));
+        let scratch = budget.scratch().await?;
+        let dir = scratch.path.parent().unwrap().to_owned();
+        let mut p = command("node");
+        p.arg("--permission");
+        writable(&mut p, &profile, &scratch)?;
+        let child = p
+            .arg("-e")
+            .arg(
+                r#"
+            const fs = require("node:fs"), path = require("node:path");
+            fs.writeFileSync(path.join(process.env.HOME, "settings"), "keep");
+            fs.writeFileSync(path.join(process.env.XDG_CACHE_HOME, "cache"), "abc");
+            fs.writeFileSync(path.join(require("node:os").tmpdir(), "tmp"), "x");
+            setInterval(() => {}, 10000);
+        "#,
+            )
+            .spawn()
+            .unwrap();
+        let (_stop, signal) = oneshot::channel();
+        timeout(
+            Duration::from_secs(10),
+            supervise(child, signal, Some(budget.clone()), Some(scratch)),
+        )
+        .await
+        .unwrap()?;
+        assert_eq!(std::fs::read(profile.join("settings")).unwrap(), b"keep");
+        assert!(!dir.exists());
+        assert_eq!(
+            budget.check().await.unwrap_err().0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        Ok(())
+    }
 }

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check bit-api PostgreSQL file log usage for %f
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

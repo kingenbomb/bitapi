@@ -13,6 +13,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod pages;
 mod runtime;
 mod space;
+pub use space::is_transient_directory;
 mod updates;
 pub(crate) mod upload;
 pub(crate) use accounts::{Renewal, Request, send};
@@ -32,6 +33,7 @@ pub struct Market {
     progress: Mutex<Option<(i64, Value)>>,
     staged: Mutex<Vec<upload::Staged>>,
     installing: AsyncMutex<()>,
+    runtime_budget: std::sync::OnceLock<Arc<space::RuntimeBudget>>,
     sessions: AsyncMutex<HashMap<String, accounts::Login>>,
     service: AsyncMutex<Option<pages::Service>>,
     workers: AsyncMutex<HashMap<String, Arc<AsyncMutex<Option<runtime::Worker>>>>>,

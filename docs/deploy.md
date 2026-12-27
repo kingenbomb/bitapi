@@ -10,6 +10,8 @@ Rust 进程通过 Axum 提供控制台、管理后台与 API。主库支持 Post
 
 ## 使用 PostgreSQL
 
+专用集群按[数据库存储配置](../deploy/postgres/README.md)核对检查点、临时文件和可选的文件日志轮转。为网关配置[集群 WAL 保护](operations.md#存储容量与清理)，从管理员「服务器资源」核对有读数。共享集群先确认其他应用的峰值和复制需求。
+
 指定 `BITAPI_DB_DRIVER=postgres` 和 `BITAPI_POSTGRES_URL`。连接配置应由运行环境注入，使用明确的库名和回环 IP 或 Unix 套接字，例如 `host=/run/postgresql dbname=bitapi user=bitapi`。驱动仅直连本机。远程集群需经本机已认证的加密代理。容器内的 `127.0.0.1` 指向容器本身，可挂载 PostgreSQL 套接字。应用账号需有专用库的建 schema 权限。驱动配置冲突或连接失败时启动会终止。
 
 空站点初次启动会创建 `bitapi` 和 `bitapi_privacy` 两个架构。`BITAPI_DB` 继续作为密钥、插件和其他本地文件的路径基准，保留持久化卷。既有站点保留原路径和密钥，设置 `BITAPI_REQUIRE_EXISTING_DB=1`，防止误连空库。未配置 PostgreSQL 时仍沿用 SQLite。
@@ -73,14 +75,17 @@ Windows PowerShell 运行 `.\target\release\bit-api.exe`。手动运行时将变
 
 ## systemd
 
+样板使用 systemd 245 及以上的日志命名空间。先安装专用日志配置，确认主机提供 `systemd-journald@.socket`。升级时已有服务需要在下次获准的重启后切换，更新已在运行的命名空间配置也需要重新加载对应日志进程。旧日志仍由原策略管理。
+
 在目标平台构建发行版，将程序放到 `/opt/bit-api/target/release/bit-api`。服务使用系统用户和组 `bitapi`。准备 `/opt/bit-api/data` 并让该用户可写，应用代码和静态资源只需可读。可选的 `/opt/bit-api/.env` 由 systemd 加载，限制文件权限。样板仅允许写入数据目录和独立临时目录。
 
 ```bash
 sudo install -d -m 0750 -o bitapi -g bitapi /opt/bit-api/data
+sudo install -m 0644 deploy/journald@bit-api.conf /etc/systemd/journald@bit-api.conf
 sudo install -m 0644 deploy/bit-api.service /etc/systemd/system/bit-api.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now bit-api.service
-sudo journalctl -u bit-api.service -n 50
+sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 ```
 
 ## 控制台模块与静态资源
@@ -113,11 +118,26 @@ sudo journalctl -u bit-api.service -n 50
 
 ## 喜鹊插件运行环境
 
+在宿主为 `<BITAPI_DB>.magpie` 配置[插件目录硬配额](../deploy/plugins/README.md)。容器使用宿主绑定目录。应用每两秒核对可写插件的用量，停止超额进程，保留持久资料。安装和运行暂存目录无需恢复。
+
 第三方插件需要 Node.js 24，安装依赖需要 Bun。将 `core/magpie_*.mjs` 放在资源根目录的 `core/` 下，确保服务用户的 `PATH` 包含运行时所在的绝对路径。执行 `node --version`、`bun --version` 检查。基础网关和控制台可以独立运行。
 
 插件数据在 `<数据库文件名>.magpie/`。插件进程与网关共用操作系统用户，可能访问本地文件和网络。仅安装可信来源。具体见[插件说明](plugins.md)。
 
 ## nginx
+
+在支持 systemd 日志命名空间的主机上可单独限制本站反代日志。先启用专属接收套接字，再安装日志片段并检查配置。原有日志采集器需按命名空间读取。未安装片段的主机继续沿用原有 Nginx 日志配置。
+
+```bash
+sudo install -m 0644 deploy/journald@bit-api.conf /etc/systemd/journald@bit-api-proxy.conf
+sudo systemctl add-wants sockets.target systemd-journald@bit-api-proxy.socket
+sudo systemctl start systemd-journald@bit-api-proxy.socket
+sudo test -S /run/systemd/journal.bit-api-proxy/dev-log &&
+  sudo install -D -m 0644 deploy/bit-api-journal.conf /etc/nginx/bit-api.d/bit-api-journal.conf
+sudo nginx -t
+```
+
+在获准的配置切换后发起站点请求，用 `sudo journalctl --namespace=bit-api-proxy -t bitapi_access -t bitapi_error` 检查收集结果。Nginx 主进程及其他站点的日志仍走宿主配置。
 
 [反代样板](../deploy/nginx.conf.example) 放在 `http` 上下文内，替换域名、证书与端口。保留 WebSocket 升级头、长超时和 `proxy_buffering off`。检查 `/pay/notify/` 路径可由支付平台访问。请求体上限默认 12 MiB，音频转录和图片编辑的 multipart 表单默认 26 MiB，可分别配置 `BITAPI_MAX_REQUEST_BYTES` 和 `BITAPI_MAX_AUDIO_BYTES`。反代也需允许对应大小。
 
@@ -127,7 +147,7 @@ sudo journalctl -u bit-api.service -n 50
 
 先核对现有数据库、备份和文件目录用量与[存储预算](operations.md#存储容量与清理)。更新锁定服务、控制台页面和静态资源。SQLite 首次启动补建三个非唯一清理索引，需要预留索引空间，PostgreSQL 沿用在线预建步骤。数据库上限统计业务和隐私数据。若 PostgreSQL 数据卷在网关可见，设置 `BITAPI_POSTGRES_VOLUME` 为该卷上已存在、可读的绝对目录。远程数据库没有对应挂载时留空，须在数据库主机另行监测空间。
 
-Compose 使用 `json-file`，每个容器单档 10 MiB，最多 3 档，新配置随容器重建生效。systemd 模板设置每 30 秒 1,000 条的服务日志限流，实际突发量由 journald 按可用空间调整。日志总容量和轮转仍由宿主 journald、反向代理各自管理。外部插件运行时自主写入需宿主机配额。发布包、开发构建目录和人工归档不由运行中的服务清理。
+Compose 使用 `json-file`，每个容器单档 10 MiB，最多 3 档，新配置随容器重建生效。systemd 模板设置每 30 秒 1,000 条的服务日志限流，实际突发量由 journald 按可用空间调整。网关与可选的反代日志命名空间各自按 256 MiB、保留 1 GiB 空间、单档 16 MiB、最长 14 天轮转，临时日志各限 32 MiB。journald 回收归档，活动文件及轮转间隔可能产生短时超量。发布包、开发构建目录和人工归档不由运行中的服务清理。
 
 会话选号与缓存计费升级需同时发布网关、控制台页面及对应静态资源。无需迁移或重算旧账。在隔离环境构建后运行 `node --test --test-name-pattern="upstream cache affinity" tests/server_e2e.cjs`，用模拟上游核对连续调用、切换账号和计费。上线后可在「调用记录 → 缓存命中率」按发布时间筛选新请求。
 

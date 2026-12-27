@@ -7,6 +7,8 @@ use std::{path::Path, time::Duration};
 
 mod cleanup;
 
+pub use crate::market::is_transient_directory as is_plugin_transient_directory;
+
 const GIB: u64 = 1 << 30;
 
 pub fn budget(area: &str, default_bytes: u64) -> u64 {
@@ -78,12 +80,44 @@ fn sqlite_used(c: &Connection) -> Result<u64> {
     Ok(bytes.max(0) as u64)
 }
 
+// WAL belongs to the whole cluster, including segments retained for recovery.
+// A normal application role may not have permission to list it. Do not try to
+// reclaim files or change the cluster's configuration from a request worker.
+fn postgres_wal(c: &Connection) -> Result<(Option<u64>, u64)> {
+    // PG checks permissions even for a FROM function in a skipped CASE arm.
+    let (can_read, default) = c.query_row(
+        "SELECT pg_catalog.has_function_privilege('pg_catalog.pg_ls_waldir()', 'EXECUTE')::int,
+            pg_catalog.pg_size_bytes(current_setting('max_wal_size')),
+            pg_catalog.pg_size_bytes(current_setting('wal_keep_size'))",
+        [],
+        |r| {
+            let allowed = r.get::<i64>(0)? != 0;
+            let target = r.get::<i64>(1)? as u64;
+            let keep = r.get::<i64>(2)? as u64;
+            let default = (4 * GIB).max(target.saturating_mul(2).saturating_add(keep));
+            Ok((allowed, default))
+        },
+    )?;
+    let used = if can_read {
+        Some(scalar(
+            c,
+            "SELECT coalesce(sum(size),0)::bigint FROM pg_catalog.pg_ls_waldir()",
+            [],
+        )? as u64)
+    } else {
+        None
+    };
+    Ok((used, budget("POSTGRES_WAL", default)))
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Capacity {
     checked_at: i64,
     postgres: bool,
     database_bytes: u64,
     database_max_bytes: u64,
+    wal_bytes: Option<u64>,
+    wal_max_bytes: Option<u64>,
     available_bytes: Option<u64>,
     reserve_bytes: u64,
 }
@@ -119,11 +153,19 @@ impl Capacity {
         } else {
             sqlite_used(c)?.saturating_add(vault.run(sqlite_used)?)
         };
+        let (wal_bytes, wal_max_bytes) = if postgres {
+            let (used, limit) = postgres_wal(c)?;
+            (used, Some(limit))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             checked_at: now(),
             postgres,
             database_bytes,
             database_max_bytes: budget("DB", 64 * GIB),
+            wal_bytes,
+            wal_max_bytes,
             available_bytes,
             reserve_bytes: reserve(),
         })
@@ -131,6 +173,10 @@ impl Capacity {
 
     fn blocked(self) -> bool {
         self.database_bytes >= self.database_max_bytes
+            || self
+                .wal_bytes
+                .zip(self.wal_max_bytes)
+                .is_some_and(|(used, limit)| used >= limit)
             || self
                 .available_bytes
                 .is_some_and(|bytes| bytes <= self.reserve_bytes)
@@ -221,6 +267,8 @@ mod tests {
             postgres: false,
             database_bytes: 9,
             database_max_bytes: 10,
+            wal_bytes: None,
+            wal_max_bytes: None,
             available_bytes: Some(21),
             reserve_bytes: 20,
         };
@@ -231,6 +279,13 @@ mod tests {
         reading.available_bytes = Some(20);
         assert!(reading.blocked());
         reading.available_bytes = Some(25);
+        assert!(!reading.blocked());
+        reading.postgres = true;
+        reading.wal_max_bytes = Some(20);
+        assert!(!reading.blocked());
+        reading.wal_bytes = Some(20);
+        assert!(reading.blocked());
+        reading.wal_bytes = Some(19);
         assert!(!reading.blocked());
     }
 
@@ -251,6 +306,22 @@ mod tests {
             scalar(&c, "PRAGMA freelist_count", [])?,
             (free - 256).max(0)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "disposable PostgreSQL only"]
+    async fn postgres_wal_skips_restricted_roles_and_measures_cluster_files() -> Result<()> {
+        let url = std::env::var("BITAPI_PG_TEST_URL").unwrap();
+        let db = crate::test_postgres::test_database(&url).await;
+        let c = Connection::postgres(db.as_str())?;
+        let (used, limit) = postgres_wal(&c)?;
+        assert!(used.is_some_and(|bytes| bytes > 0));
+        assert!(limit >= 4 * GIB);
+        c.execute_batch("SET ROLE pg_read_all_data")?;
+        assert_eq!(postgres_wal(&c)?, (None, limit));
+        c.execute_batch("RESET ROLE")?;
+        assert!(postgres_wal(&c)?.0.is_some());
         Ok(())
     }
 }

@@ -1,0 +1,11 @@
+[Unit]
+Description=Retain bit-api PostgreSQL file logs for %f
+RequiresMountsFor=%f
+
+[Service]
+Type=oneshot
+User=postgres
+ExecStart=/bin/bash /usr/local/sbin/bit-api-pg-retain-logs %f
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=%f/bit-api-logs

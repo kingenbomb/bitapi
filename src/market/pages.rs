@@ -214,7 +214,9 @@ async fn connect(app: &App) -> Result<(Value, Value)> {
     {
         *guard = Some(start(app, &item).await?)
     }
-    Ok((item, guard.as_ref().unwrap().info.clone()))
+    let service = guard.as_ref().unwrap();
+    service.worker.admit().await?;
+    Ok((item, service.info.clone()))
 }
 pub(super) async fn change(app: &App, b: &Value) -> Result<Value> {
     let mut guard = app.market.service.lock().await;

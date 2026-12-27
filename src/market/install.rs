@@ -309,7 +309,7 @@ pub(super) async fn prepare(app: &App, rel: Release, data: Vec<u8>) -> Result<Va
     app.admit_growth()?;
     app.market.stage("extract", 0, 0);
     let parent = store(app)?;
-    let limit = disk::budget("PLUGIN", 2 << 30);
+    let limit = space::limit();
     let (parent, temp, room, mut meta, info, deps) = tokio::task::spawn_blocking(move || {
         let (temp, room) = space::stage(&parent, limit)?;
         let info = unpack(&temp.path().join("bundle"), &data, &rel, room)?;

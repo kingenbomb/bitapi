@@ -1,5 +1,5 @@
 # nginx 反代样板:TLS 终止 + 转到 127.0.0.1:8080。
-# 几处不是装饰,漏了会出具体的事故:
+# systemd 主机按部署说明安装 bit-api-journal.conf。未安装时沿用 nginx 自身的日志配置。
 #   proxy_buffering off      —— SSE 不缓冲。缓冲了流式就变成「等完再一次吐」,首字延迟 = 总时长
 #   proxy_read_timeout 600   —— 生图能到 300 秒、长思考几分钟;默认 60 秒会掐断正常请求
 #   X-Forwarded-For          —— 限速与密钥 IP 白名单读它。不传的话全站共享 127.0.0.1 一个桶,
@@ -14,12 +14,14 @@ map $http_upgrade $bitapi_connection {
 server {
     listen 80;
     server_name your-domain.com;
+    include /etc/nginx/bit-api.d/*-journal.conf;
     return 301 https://$host$request_uri;
 }
 
 server {
     listen 443 ssl http2;
     server_name your-domain.com;
+    include /etc/nginx/bit-api.d/*-journal.conf;
 
     ssl_certificate     /etc/letsencrypt/live/your-domain.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/your-domain.com/privkey.pem;
