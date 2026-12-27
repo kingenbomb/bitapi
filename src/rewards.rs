@@ -184,10 +184,14 @@ fn records(c: &Connection, cx: &Call) -> Result<Value> {
       crate::storage::params_from_iter(args.iter()))?;
     args.push(cx.n("limit", 100).clamp(1, 500).into());
     args.push(cx.page().1.into());
-    result["codes"]=json!(rows(&tx,&format!("SELECT x.*,l.id ledger_id FROM (SELECT x.*{sql} ORDER BY x.id DESC LIMIT ? OFFSET ?) x
+    let mut codes=rows(&tx,&format!("SELECT x.*,l.id ledger_id FROM (SELECT x.*{sql} ORDER BY x.id DESC LIMIT ? OFFSET ?) x
         LEFT JOIN credit_ledger l ON x.type='balance' AND x.status='used' AND l.user_id=x.used_by AND
         ((NOT x.internal AND l.reason='redeem' AND l.idem_key='redeem:'||x.code) OR (x.out_trade_no IS NOT NULL AND l.reason='recharge' AND l.idem_key='recharge:'||x.out_trade_no))
-        ORDER BY x.id DESC"),crate::storage::params_from_iter(args.iter()))?);
+        ORDER BY x.id DESC"),crate::storage::params_from_iter(args.iter()))?;
+    for code in &mut codes {
+        portal::preserve_large_ids(code, &["id", "ledger_id", "used_by", "order_id"]);
+    }
+    result["codes"] = Value::Array(codes);
     tx.commit()?;
     Ok(result)
 }

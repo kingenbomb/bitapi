@@ -490,24 +490,21 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
 
 pub fn live(c: &Connection, uid: Option<i64>) -> Result<Value> {
     let at = now();
+    let day = day_start(at);
+    let source = daily::window(uid, day, None);
     let (w, mut p) = scope(uid, at - 59);
     p.push(json!(at));
     let mut d = one(
         c,
         &format!(
-            "SELECT count(*) rpm,coalesce(sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)+output_tokens),0) tpm FROM usage_logs l WHERE {w} AND l.created_at<=?"
+            "SELECT count(*) rpm,coalesce(sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)+output_tokens),0) tpm,
+                (SELECT coalesce(sum(actual_cost),0) FROM {source}) today_cost
+             FROM usage_logs l WHERE {w} AND l.created_at<=?"
         ),
         params_from_iter(p.iter().map(bind)),
     )?;
-    let source = daily::window(uid, today(), None);
-    d["today_cost"] = one(
-        c,
-        &format!("SELECT coalesce(sum(actual_cost),0) n FROM {source}"),
-        [],
-    )?["n"]
-        .clone();
     d["as_of"] = json!(at);
-    d["day_start"] = json!(today());
+    d["day_start"] = json!(day);
     d["window_seconds"] = json!(60);
     d["timezone"] = json!("Asia/Shanghai");
     Ok(d)
@@ -664,25 +661,17 @@ pub(crate) fn ranking(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Val
 }
 
 pub(crate) fn metrics(c: &Connection, cx: &Call) -> Result<Value> {
-    let mut pace = one(
-        c,
-        &format!(
-            "SELECT count(*)/5.0 rpm,coalesce(sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)+output_tokens),0)/5.0 tpm FROM usage_logs l WHERE created_at>?1-300 AND created_at<=?1"
-        ),
-        [now()],
-    )?;
-    if cx.query("light") != "true" {
-        let f = one(
-            c,
-            "SELECT * FROM (SELECT coalesce(sum(wallet),0) wallet,coalesce(sum(plans),0) plans
-            FROM usage_daily WHERE day>=?1) CROSS JOIN (SELECT sum(rd) reads,sum(inputs) inputs FROM usage_totals)",
-            [today()],
-        )?;
-        pace.as_object_mut()
-            .unwrap()
-            .extend(f.as_object().unwrap().clone());
+    let at = now();
+    let pace = format!(
+        "SELECT count(*)/5.0 rpm,coalesce(sum(coalesce(json_extract({SNAP},'$.total_ctx'),input_tokens)+output_tokens),0)/5.0 tpm FROM usage_logs l WHERE created_at>?1-300 AND created_at<=?1"
+    );
+    if cx.query("light") == "true" {
+        return one(c, &pace, [at]);
     }
-    Ok(pace)
+    one(c, &format!(
+        "SELECT * FROM ({pace}) p CROSS JOIN (SELECT coalesce(sum(wallet),0) wallet,coalesce(sum(plans),0) plans
+         FROM usage_daily WHERE day>=?2) d CROSS JOIN (SELECT sum(rd) reads,sum(inputs) inputs FROM usage_totals) t"
+    ), params![at, day_start(at)])
 }
 fn cache_summary<'a>(items: impl IntoIterator<Item = &'a Value>) -> Value {
     let mut result = json!({"input_tokens":0,"output_tokens":0,"requests":0,"cache_rows":0,"cache_read_rows":0,"cache_write_rows":0,"actual_cost":0.0,"cost":0.0,
@@ -725,7 +714,7 @@ pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         "all" => 0,
         "week" => at - 7 * DAY,
         "month" => at - 30 * DAY,
-        "day" => (at + 28800) / DAY * DAY - 28800,
+        "day" => day_start(at),
         _ => return Err(Error::bad("时间范围无效")),
     };
     let source = daily::window(uid, since, Some(at));
@@ -738,12 +727,15 @@ pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     if cx.models.len() > 64 || cx.models.iter().any(|s| s.is_empty() || s.len() > 1024) {
         return Err(Error::bad("模型选择超出范围"));
     }
+    let bucket = "coalesce(nullif(l.model,''),'未记录模型')";
     if !model.is_empty() {
-        w.push_str(" AND l.model=?");
+        w.push_str(&format!(" AND {bucket}=?"));
         p.push(json!(model));
     }
     if !cx.models.is_empty() {
-        w.push_str(" AND l.model IN (SELECT value FROM json_each(?))");
+        w.push_str(&format!(
+            " AND {bucket} IN (SELECT value FROM json_each(?))"
+        ));
         p.push(json!(cx.models));
     }
     let day = if trend {
@@ -751,11 +743,11 @@ pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     } else {
         "NULL"
     };
-    let sql=format!("SELECT coalesce(nullif(l.model,''),'未记录模型') model,{day} date,sum(requests) requests,
+    let sql=format!("SELECT {bucket} model,{day} date,sum(requests) requests,
         sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache) cache_tokens,sum(cache_rows) cache_rows,
         sum(rd) cache_read_tokens,sum(rd_rows) cache_read_rows,sum(wr) cache_write_tokens,sum(wr_rows) cache_write_rows,
         sum(actual_cost) actual_cost,sum(cost) cost FROM {source} l WHERE {w}
-        GROUP BY coalesce(nullif(l.model,''),'未记录模型'),date ORDER BY coalesce(sum(cache),0) DESC,requests DESC,model");
+        GROUP BY {bucket},date ORDER BY coalesce(sum(cache),0) DESC,requests DESC,model");
     let items = rows(c, &sql, params_from_iter(p.iter().map(bind)))?;
     let mut response =
         json!({"summary":cache_summary(&items),"range":span,"since":since,"until":at,"as_of":at});
@@ -778,9 +770,13 @@ pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         };
         let mut dates = vec![];
         if let Some(start) = start {
-            let mut t = at;
-            while t >= 0 && date(t) >= start {
-                dates.push(date(t));
+            let mut t = day_start(at);
+            while t >= day_start(0) {
+                let label = date(t);
+                if label < start {
+                    break;
+                }
+                dates.push(label);
                 t -= DAY;
             }
             dates.reverse();
@@ -1013,6 +1009,35 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(times, ["1970-01-01 08:00:00", "", "", ""]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_trend_keeps_unrecorded_models_and_the_first_local_day() -> Result<()> {
+        let c = database()?;
+        c.execute_batch(
+            "INSERT INTO usage_logs(user_id,model,created_at)
+             VALUES(1,NULL,57599),(1,'',57600),(1,'other',57600),(2,NULL,57599);",
+        )?;
+        let mut call = request(
+            "/api/usage/cache/trend",
+            &[
+                ("range", "all"),
+                ("as_of", "57601"),
+                ("model", "未记录模型"),
+            ],
+        );
+        let trend = cache(&c, &call, Some(1))?;
+        assert_eq!(trend["summary"]["requests"], 2);
+        for (i, day) in ["1970-01-01", "1970-01-02"].into_iter().enumerate() {
+            assert_eq!(trend["series"][i]["date"], day);
+            assert_eq!(trend["series"][i]["requests"], 1);
+        }
+        call.q.remove("model");
+        call.models = vec!["未记录模型".into(), "other".into()];
+        let comparison = cache(&c, &call, Some(1))?;
+        assert_eq!(comparison["model_series"][0]["series"], trend["series"]);
+        assert_eq!(comparison["model_series"][1]["summary"]["requests"], 1);
         Ok(())
     }
 

@@ -59,12 +59,18 @@ fn plan(c: &Connection, r: &Value, mut n: Decimal, freeze: bool) -> Result<()> {
     }
     Err(Error::conflict("原单可退余额不足"))
 }
-fn dispute(c: &Connection, a: &Access, r: &Value, b: &Value) -> Result<&'static str> {
+fn dispute(
+    c: &Connection,
+    a: &Access,
+    r: &Value,
+    b: &Value,
+    action: &str,
+    note: &str,
+) -> Result<&'static str> {
     let cid = int(&r["id"]);
     let uid = int(&r["user_id"]);
     let mut n = 0.0;
     let mut ledger = None;
-    let action = text(&b["action"]);
     if action == "correct" {
         let rid = required(r, "request_id")?;
         let evidence = request_evidence(c, uid, rid, true)?;
@@ -99,7 +105,7 @@ fn dispute(c: &Connection, a: &Access, r: &Value, b: &Value) -> Result<&'static 
         c.execute("INSERT INTO usage_adjustments(usage_id,case_id,amount,ledger_id,hold_id) VALUES(?,?,?,?,?)",params![id,cid,n,ledger,int(&evidence["hold_id"])])?;
     }
     c.execute("INSERT INTO service_decisions(case_id,maker,policy,amount,reason,reviewer,decision,reviewed_at,ledger_id)
-        VALUES(?,?,'usage',?,?,?,?,?,?)",params![cid,int(&r["creator"]),n,text(&b["note"]),a.actor,action,now(),ledger])?;
+        VALUES(?,?,'usage',?,?,?,?,?,?)",params![cid,int(&r["creator"]),n,note,a.actor,action,now(),ledger])?;
     Ok(if action == "correct" {
         "corrected"
     } else {
@@ -115,7 +121,7 @@ pub(super) fn decide(c: &Connection, a: &Access, r: &Value, b: &Value) -> Result
     }
     let mut details = json!({});
     let state = if r["kind"] == "dispute" {
-        dispute(c, a, r, b)?
+        dispute(c, a, r, b, action, note)?
     } else {
         let d = one(c, "SELECT * FROM service_decisions WHERE case_id=?", [cid])?;
         match action {

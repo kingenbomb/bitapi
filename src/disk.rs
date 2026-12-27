@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::{path::Path, time::Duration};
 
 mod cleanup;
+pub(crate) use cleanup::expired_status;
 
 pub use crate::market::is_transient_directory as is_plugin_transient_directory;
 

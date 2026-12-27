@@ -164,6 +164,48 @@ test('reopening the same conversation while settlement is loading refreshes its 
   assert.equal(reopened.view.turnBills.value[1].costText,'$0.25');
 });
 
+test('a full browser store cannot evict conversations while renaming or attaching bills',async()=>{
+  const {view:p,context,storage}=await page('Playground');
+  for(const text of ['first','second']){
+    p.clear();
+    p.draft.value=text;
+    await p.send();
+  }
+  p.turns.value[1].rid='fee';
+  const ticket=p.history.save();
+  const before=storage.get(ticket.scope);
+  context.localStorage.setItem=(key,value)=>{
+    if(value.length>before.length)throw new DOMException('full','QuotaExceededError');
+    storage.set(key,value);
+  };
+  const oldest=p.history.sessions[1];
+  p.history.startRename(oldest);
+  p.history.renameDraft='longer than the original name';
+  p.history.commitRename(oldest);
+  assert.equal(storage.get(ticket.scope),before);
+  p.history.attachBill(ticket,'fee',{cost:1});
+  assert.equal(storage.get(ticket.scope),before);
+  assert.equal(p.turns.value[1].bill.cost,1);
+});
+
+test('a failed history read cannot turn a one-session removal into clear-all',async()=>{
+  const {view:p,context,storage}=await page('Playground');
+  for(const text of ['first','second']){
+    p.clear();
+    p.draft.value=text;
+    await p.send();
+  }
+  const {scope,id}=p.history.ticket();
+  const before=storage.get(scope);
+  const read=context.localStorage.getItem;
+  context.localStorage.getItem=k=>{if(k===scope)throw Error('read failed');return read(k);};
+  p.history.removeSession(id);
+  assert.equal(storage.get(scope),before);
+  context.localStorage.getItem=read;
+  p.history.removeSession(id);
+  assert.deepEqual(JSON.parse(storage.get(scope)).map(s=>s.title),['first']);
+});
+
 test('a bill lookup has a deadline and a failed lookup can be retried',async()=>{
   const {view:p,context}=await page('Playground');
   let timeout,fail,calls=0;
@@ -247,6 +289,35 @@ test('a stalled result download unlocks the image editor and allows another refe
   assert.equal(m.images.refs.length,1);
 });
 
+test('reference downloads accept media type parameters and stop at the remaining total limit',async()=>{
+  const {view:m,context,reads}=await page('Media');
+  context.window.fetch=async()=>new Response('demo',{headers:{'content-type':'IMAGE/PNG ; charset=binary'}});
+  const pending=m.images.useAsRef('/media/gen/one');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reads.length,1);
+  reads.shift()();
+  await pending;
+  assert.equal(m.images.refs[0].mime,'image/png');
+  m.images.clear();
+  const MiB=1024*1024;
+  for(const size of [4*MiB,4*MiB-1]){
+    const upload=m.images.onPick({target:{files:[new File([new Uint8Array(size)],'image.png',{type:'image/png'})]}});
+    reads.shift()();
+    await upload;
+  }
+  let cancelled=false,notice='';
+  context.msg.error=context.msg.warning=message=>notice=message;
+  context.window.fetch=async()=>new Response(new ReadableStream({
+    start(controller){controller.enqueue(new Uint8Array(2));controller.enqueue(new Uint8Array(2));controller.close();},
+    cancel(){cancelled=true;},
+  }),{headers:{'content-type':'image/png'}});
+  await m.images.useAsRef('/media/gen/two');
+  assert.equal(cancelled,true);
+  assert.match(notice,/8 MB/);
+  assert.equal(m.images.refs.length,2);
+  assert.equal(reads.length,0);
+});
+
 test('a zero rate remains zero in the playground and its provisional bill',async()=>{
   const {view:p}=await page('Playground',new Map(),[],0);
   assert.equal(p.multiplier.value,0);
@@ -268,6 +339,41 @@ test('a small settled charge remains visible in the turn total, trigger and brea
   assert.equal(bill.costText,'$0.00000015');
   assert.equal(bill.shortCost,bill.costText);
   assert.equal(bill.rows[0].sub,bill.costText);
+});
+
+test('historical context without a frozen total excludes completion tokens',async()=>{
+  const {view:p}=await page('Playground');
+  p.models.value[0].context_length=1000;
+  p.turns.value=[{role:'assistant',model:'fixture',ms:30,
+    bill:{settled:true,mode:'token',i:100,cacheRead:80,cacheWrite:20,o:300}}];
+  const bill=p.turnBills.value[0];
+  assert.equal(bill.ctxTok,200);
+  assert.equal(bill.ctxPct,20);
+  assert.equal(bill.oTok,300);
+});
+
+test('a stream without usage keeps cost unknown until settlement or a measured zero',async()=>{
+  const {view:p}=await page('Playground');
+  p.turns.value=[{role:'assistant',model:'fixture',ms:30,rid:'no-usage'}];
+  for(const usage of [null,{}, {prompt_tokens:0,completion_tokens:0}]){
+    p.turns.value[0].usage=usage;
+    const bill=p.turnBills.value[0];
+    const measured=usage?.prompt_tokens===0;
+    assert.equal(bill.costText,measured?'$0':'—');
+    assert.equal(bill.rows.length,measured?2:0);
+  }
+});
+
+test('late unmetered results dismiss the mobile estimate as well as the inline bill',async()=>{
+  const {view:p,context}=await page('Playground');
+  p.turns.value=[{role:'assistant',model:'fixture',ms:30,rid:'unmetered',usage:{prompt_tokens:20}}];
+  context.row={billing_mode:'unmetered',actual_cost:0};
+  p.openBillSheet(p.turns.value[0]);
+  assert.equal(p.sheetBill.value.badge,'估算');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(p.turnBills.value[0],null);
+  assert.equal(p.billSheetTurn.value,null);
+  assert.equal(p.sheetBill.value,null);
 });
 
 test('streaming estimates keep cache reads, writes and uncached input separate',async()=>{

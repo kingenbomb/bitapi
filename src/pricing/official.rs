@@ -235,7 +235,11 @@ pub(super) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
         if preview {
             let linked = bound
                 .iter()
-                .map(|r| json!({"model":r["model_pattern"],"group_id":r["group_id"]}))
+                .map(|r| {
+                    let mut row = json!({"model":r["model_pattern"],"group_id":r["group_id"]});
+                    crate::portal::preserve_large_ids(&mut row, &["group_id"]);
+                    row
+                })
                 .collect::<Vec<_>>();
             let impacts = price_impacts(tx, b, &old, &book, None)?;
             let image_sample = if let Some(t) = &next

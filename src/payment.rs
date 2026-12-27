@@ -544,7 +544,14 @@ pub fn read(c: &Connection, uid: i64, number: &str) -> Result<Value> {
     order["status"] = status;
     Ok(json!({"order":order}))
 }
-async fn process(app: &App, uid: i64, oid: i64, query: bool) -> Result<Value> {
+enum OrderAction {
+    Create,
+    Resume,
+    Query,
+}
+
+async fn process(app: &App, uid: i64, oid: i64, action: OrderAction) -> Result<Value> {
+    let query = matches!(action, OrderAction::Query);
     let a = app.clone();
     let (item,d,q)=app.db.run(move|c|{
    let item=checkout::details(c,uid,oid)?;
@@ -555,6 +562,9 @@ async fn process(app: &App, uid: i64, oid: i64, query: bool) -> Result<Value> {
         && (!query || !matches!(text(&item["status"]), "expired" | "failed"))
     {
         return Ok(item);
+    }
+    if matches!(action, OrderAction::Resume) && text(&q["pay_url"]).trim().is_empty() {
+        return Err(Error::conflict("订单没有原支付地址，请查单确认付款状态"));
     }
     let n = required(&item, "provider")?.to_owned();
     if !ready(&d, &n)
@@ -610,6 +620,7 @@ async fn process(app: &App, uid: i64, oid: i64, query: bool) -> Result<Value> {
                         [oid],
                     )?["pay_url"]
                         .clone();
+                    item["resumable"] = json!(!text(&link).trim().is_empty());
                 }
                 Ok(item)
             })
@@ -634,7 +645,7 @@ pub async fn order(app: &App, cx: &Call, uid: i64) -> Result<Value> {
                     })
                 })
                 .await?;
-            let item = process(app, uid, id, false).await?;
+            let item = process(app, uid, id, OrderAction::Create).await?;
             let mut payment = json!({"pay_url":item["pay_url"],"qr_code":item["qr_code"],"amount_cny":item["pay_amount_cny"]});
             for p in edition::current().payments {
                 payment[p.response_key()] = item[p.amount_key()].clone();
@@ -648,7 +659,7 @@ pub async fn order(app: &App, cx: &Call, uid: i64) -> Result<Value> {
                 .run(move |c| write(c, |tx| checkout::confirm(tx, uid, &token)))
                 .await?;
             if item["status"] == "pending" {
-                process(app, uid, int(&item["id"]), false).await
+                process(app, uid, int(&item["id"]), OrderAction::Create).await
             } else {
                 Ok(item)
             }
@@ -658,7 +669,11 @@ pub async fn order(app: &App, cx: &Call, uid: i64) -> Result<Value> {
                 app,
                 uid,
                 id.parse().map_err(|_| Error::missing())?,
-                *action == "query",
+                if *action == "query" {
+                    OrderAction::Query
+                } else {
+                    OrderAction::Resume
+                },
             )
             .await
         }
@@ -677,35 +692,98 @@ pub async fn order(app: &App, cx: &Call, uid: i64) -> Result<Value> {
             if o.is_null() {
                 return Err(Error::missing());
             }
-            let item = process(app, int(&o["user_id"]), int(&o["id"]), true).await?;
+            let item = process(app, int(&o["user_id"]), int(&o["id"]), OrderAction::Query).await?;
             Ok(json!({"ok":item["status"]=="completed","order":item}))
         }
         _ => Err(Error::missing()),
     }
 }
+// Inclusive next ID and end of the current pass. Continuous new arrivals must
+// not indefinitely postpone a second attempt for an earlier payment.
+pub(crate) type ReconcileRange = Option<(i64, i64)>;
+
+fn reconciliation_batch(
+    c: &Connection,
+    range: ReconcileRange,
+) -> Result<(Vec<Value>, ReconcileRange)> {
+    let (start, end) = match range {
+        Some(bounds) => bounds,
+        None => (
+            i64::MIN,
+            scalar(c, "SELECT coalesce(max(id),0) FROM orders", [])?,
+        ),
+    };
+    let providers = edition::current()
+        .payments
+        .iter()
+        .map(|p| p.name())
+        .collect::<Vec<_>>();
+    let mut list = rows(
+        c,
+        "SELECT id,user_id,status FROM orders WHERE id BETWEEN ? AND ? AND (
+            status='paid' OR (status='recharging' AND paid_at<unixepoch()-600)
+            OR (status='pending' AND (provider IN ('alipay','wechat','epay')
+                 OR provider IN (SELECT value FROM json_each(?))) AND expires_at>unixepoch()))
+            ORDER BY id LIMIT 101",
+        params![start, end, json!(providers).to_string()],
+    )?;
+    let next = if list.len() > 100 {
+        list.pop().map(|row| (int(&row["id"]), end))
+    } else {
+        None
+    };
+    c.execute("UPDATE orders SET status='expired' WHERE status='pending' AND expires_at>0 AND expires_at<=unixepoch()",[])?;
+    Ok((list, next))
+}
+
 pub async fn reconcile(app: &App) -> Result<()> {
-    let list=app.db.run(|c|{
-  let rows=rows(c,"SELECT id,user_id,status FROM orders WHERE status='paid' OR (status='recharging' AND paid_at<unixepoch()-600) OR (status='pending' AND (provider IN ('alipay','wechat','epay') OR provider IN (SELECT value FROM json_each(?))) AND expires_at>unixepoch()) ORDER BY id LIMIT 100",[json!(edition::current().payments.iter().map(|p|p.name()).collect::<Vec<_>>()).to_string()])?;
-  c.execute("UPDATE orders SET status='expired' WHERE status='pending' AND expires_at>0 AND expires_at<=unixepoch()",[])?;
-  Ok(rows)
- }).await?;
+    let mut cursor = app.order_cursor.lock().await;
+    let range = *cursor;
+    let (list, next) = app.db.run(move |c| reconciliation_batch(c, range)).await?;
     use futures_util::StreamExt;
     futures_util::stream::iter(list)
         .for_each_concurrent(4, |o| async move {
             let id = int(&o["id"]);
             if o["status"] == "pending" {
-                let _ = process(app, int(&o["user_id"]), id, true).await;
+                let _ = process(app, int(&o["user_id"]), id, OrderAction::Query).await;
             } else {
                 let _ = app.db.run(move |c| fulfil(c, id)).await;
             }
         })
         .await;
+    *cursor = next;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconciliation_visits_later_paid_orders_before_retrying_a_stalled_page() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO orders(user_id,out_trade_no,amount,provider,status,expires_at)
+             SELECT 1,'pending-'||i,1,'epay','pending',unixepoch()+3600 FROM n;
+             INSERT INTO orders(user_id,out_trade_no,amount,provider,status) VALUES(1,'last',1,'mock','paid');",
+        )?;
+        let (first, next) = reconciliation_batch(&c, None)?;
+        assert_eq!(first.len(), 100);
+        assert_eq!(next, Some((101, 101)));
+        c.execute("INSERT INTO orders(user_id,out_trade_no,amount,provider,status) VALUES(1,'new',1,'mock','paid')", [])?;
+        let (last, reset) = reconciliation_batch(&c, next)?;
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0]["id"], 101);
+        assert_eq!(reset, None);
+        let (again, next) = reconciliation_batch(&c, reset)?;
+        assert_eq!(again, first);
+        assert_eq!(next, Some((101, 102)));
+        Ok(())
+    }
 
     #[test]
     fn order_poll_and_lists_share_expiry_before_reconciliation() -> Result<()> {
@@ -758,6 +836,27 @@ mod tests {
             scalar(&c, "SELECT count(*) FROM orders WHERE status='pending'", [])?,
             3
         );
+        assert_eq!(checkout::details(&c, 1, 3)?["resumable"], false);
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'test@example.org','mock','billing');
+             INSERT INTO checkout_quotes(token,user_id,kind,terms,created_at,expires_at,order_id,pay_url)
+             SELECT out_trade_no,user_id,'recharge','{}',1,2,id,'https://pay.invalid/mock'
+             FROM orders WHERE user_id=1;",
+        )?;
+        call.path = "/api/wallet".into();
+        call.q.clear();
+        call.q.insert("view".into(), "orders".into());
+        let wallet = statements::read(&c, &call, 1, None)?;
+        assert_eq!(wallet["total"], 3);
+        for item in wallet["items"].as_array().unwrap() {
+            let expected = item["out_trade_no"] == "open";
+            assert_eq!(item["resumable"], expected);
+            assert_eq!(
+                checkout::details(&c, 1, int(&item["id"]))?["resumable"],
+                expected
+            );
+            assert!(item.get("pay_url").is_none());
+        }
         Ok(())
     }
 }

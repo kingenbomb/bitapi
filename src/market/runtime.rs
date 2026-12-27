@@ -62,6 +62,13 @@ pub(super) struct Worker {
     seq: u64,
 }
 
+// A delayed middleware callback may arrive after a package upgrade cleared
+// the map. Reuse the process only for its exact bundle, even for equal versions.
+pub(super) struct CachedWorker {
+    bundle: String,
+    worker: Worker,
+}
+
 fn writable(p: &mut Command, data: &Path, scratch: &space::Scratch) -> Result<()> {
     if data.is_symlink() {
         return Err(invalid());
@@ -286,6 +293,7 @@ pub(super) async fn invoke(app: &App, p: &Value, request: Value, secs: u64) -> R
         .as_str()
         .or_else(|| p["package"].as_str())
         .ok_or_else(invalid)?;
+    let bundle = required(p, "bundle")?;
     let slot = app
         .market
         .workers
@@ -295,12 +303,15 @@ pub(super) async fn invoke(app: &App, p: &Value, request: Value, secs: u64) -> R
         .or_default()
         .clone();
     let mut guard = slot.lock().await;
-    let mut worker = match guard.take() {
-        Some(w) if w.alive() => w,
-        _ => worker(app, p).await?,
+    let mut cached = match guard.take() {
+        Some(w) if w.bundle == bundle && w.worker.alive() => w,
+        _ => CachedWorker {
+            bundle: bundle.to_owned(),
+            worker: worker(app, p).await?,
+        },
     };
-    let result = worker.invoke(request, secs).await?;
-    *guard = Some(worker);
+    let result = cached.worker.invoke(request, secs).await?;
+    *guard = Some(cached);
     Ok(result)
 }
 

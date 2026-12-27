@@ -178,7 +178,9 @@ pub fn bind_key(c: &Connection, uid: i64, kid: i64, b: &Value) -> Result<Value> 
         if scalar(tx, "SELECT count(*) FROM team_keys WHERE key_id=?", [kid])? > 0 {
             return Err(Error::conflict("团队密钥不能另绑个人套餐"));
         }
-        let sid = &b["subscription_id"];
+        let sid = b
+            .get("subscription_id")
+            .ok_or_else(|| Error::bad("请指定订阅，解除绑定需明确传入 null"))?;
         if !sid.is_null() {
             let at = now();
             let sub = current(tx, uid, int(sid), at)?;
@@ -299,6 +301,32 @@ fn renew(c: &Connection, id: i64, at: i64) -> Result<()> {
     )?;
     Ok(())
 }
+// Renewal is a separate authorized purchase. A rejected reservation must not
+// roll back its result, including a failed renewal that disables auto-renew.
+pub(super) fn renew_bound(c: &Connection, uid: i64, kid: i64, plan: &Value, at: i64) -> Result<()> {
+    if int(&plan["ends_at"]) > at {
+        return Ok(());
+    }
+    let id = int(&plan["id"]);
+    write(c, |tx| {
+        // A request can wait for a guard check while the key is rebound or
+        // maintenance renews this period. Recheck the original binding first.
+        let bound = scalar(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM subscription_keys b
+                JOIN api_keys k ON k.id=b.key_id AND k.user_id=b.user_id
+                JOIN customer_subscriptions s ON s.id=b.subscription_id AND s.user_id=b.user_id
+                WHERE b.user_id=? AND b.key_id=? AND b.subscription_id=? AND s.current_period=?
+                AND k.status='active' AND (k.expires_at=0 OR k.expires_at>?))",
+            params![uid, kid, id, int(&plan["current_period"]), at],
+        )?;
+        if bound != 0 {
+            renew(tx, id, at)?;
+        }
+        Ok(())
+    })
+}
+
 pub fn due(c: &Connection) -> Result<()> {
     let at = now();
     for row in rows(
@@ -323,6 +351,7 @@ pub fn plans(c: &Connection, u: &Value) -> Result<Value> {
     for plan in &mut plans {
         apply_user_rate(c, plan, int(&u["id"]))?;
         plan["supported_models"] = json!(models(plan)?);
+        portal::preserve_large_ids(plan, &["id"]);
     }
     v["plans"] = Value::Array(plans);
     v["base_group"] = one(
@@ -342,6 +371,7 @@ pub fn plans(c: &Connection, u: &Value) -> Result<Value> {
         let exp = int(&u["plan_expires_at"]);
         json!({"name":plan["name"],"group_id":plan["group_id"],"expires_at":exp,"active":exp==0||exp>now()})
     };
+    portal::preserve_large_ids(&mut v["current"], &["group_id"]);
     Ok(v)
 }
 pub fn purchase(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
@@ -349,7 +379,7 @@ pub fn purchase(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         if portal::site(tx)?["features"]["purchases"] != true {
             return Err(Error::forbidden("套餐购买已关闭"));
         }
-        let gid = int(&b["group_id"]);
+        let gid = portal::record_id(&b["group_id"]).ok_or_else(Error::missing)?;
         let plan = one(
             tx,
             "SELECT name,price,duration_hours FROM groups WHERE id=? AND listed=1 AND status='active'",
@@ -387,10 +417,12 @@ pub fn purchase(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
                 "SELECT count(*) FROM credit_ledger WHERE user_id=? AND idem_key=?",
                 params![uid, key],
             )? > 0;
-            if paid && same && (current == 0 || current > at) {
-                expiry = current;
+            if paid && (!same || current <= at) {
+                return Err(Error::conflict("原购买已处理，当前套餐已变更，请刷新"));
             }
-            if !paid {
+            if paid {
+                expiry = current;
+            } else {
                 if num(&wallet::funds(tx, uid)?["available"]) + 1e-10 < price {
                     return Err(Error::new(
                         StatusCode::PAYMENT_REQUIRED,
@@ -418,6 +450,137 @@ pub fn purchase(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_cards_keep_adjacent_large_group_ids_distinct() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        c.execute_batch(
+            "INSERT INTO groups(id,name,listed,duration_hours) VALUES
+                (9007199254740992,'first',1,24),(9007199254740993,'second',1,24);
+             INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'demo@example.org','mock','demo');",
+        )?;
+        let choices = plans(&c, &json!({"id":1}))?;
+        assert_eq!(choices["plans"][0]["id_str"], "9007199254740992");
+        assert_eq!(choices["plans"][1]["id_str"], "9007199254740993");
+        let chosen = purchase(&c, 1, &json!({"group_id":choices["plans"][1]["id_str"]}))?;
+        assert_eq!(chosen["plan"], "second");
+        let account = one(&c, "SELECT * FROM users WHERE id=1", [])?;
+        assert_eq!(account["plan_group_id"], 9_007_199_254_740_993_i64);
+        assert_eq!(
+            plans(&c, &account)?["current"]["group_id_str"],
+            "9007199254740993"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bound_renewal_rechecks_authorization_and_records_one_outcome_per_period() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renew.db");
+        let c = Connection::open(&path)?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'demo@example.org','mock','demo');
+             INSERT INTO api_keys(id,user_id,key) VALUES(1,1,'demo');
+             INSERT INTO subscription_keys(key_id,user_id,subscription_id) VALUES(1,1,42);
+             INSERT INTO customer_subscriptions(id,user_id,family,current_period,auto_renew) VALUES(42,1,'text',1,1);
+             INSERT INTO sales_versions(id,kind,code,name,spec,author,created_at)
+             VALUES(7,'product','p','P','{\"price\":1,\"months\":1,\"rates\":{}}',1,1);",
+        )?;
+        let jan = 1_706_702_400;
+        let feb = boundary(jan, 1)?;
+        let mar = boundary(jan, 2)?;
+        c.execute("INSERT INTO subscription_periods(id,subscription_id,version_id,anchor,starts_at,ends_at,origin,business_key,paid,created_at)
+                   VALUES(1,42,7,?1,?1,?2,'gift','sample',0,?1)", params![jan, feb])?;
+        write(&c, |tx| {
+            wallet::credit(tx, 1, 1., "admin", "demo", json!({}))
+        })?;
+        let plan = current(&c, 1, 42, feb)?;
+        renew_bound(&c, 1, 1, &plan, feb - 1)?;
+        c.execute("UPDATE customer_subscriptions SET auto_renew=0", [])?;
+        renew_bound(&c, 1, 1, &plan, feb)?;
+        c.execute("UPDATE customer_subscriptions SET auto_renew=1", [])?;
+        c.execute("UPDATE subscription_keys SET subscription_id=43", [])?;
+        renew_bound(&c, 1, 1, &plan, feb)?;
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM subscription_renewals", [])?,
+            0
+        );
+        c.execute("UPDATE subscription_keys SET subscription_id=42", [])?;
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let conn = Connection::open(&path).unwrap();
+                    ready.wait();
+                    renew_bound(&conn, 1, 1, &plan, feb).unwrap();
+                });
+            }
+        });
+        let renewed = current(&c, 1, 42, feb)?;
+        assert_eq!(renewed["ends_at"], mar);
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM credit_ledger WHERE reason='subscription'",
+                []
+            )?,
+            1
+        );
+        assert_eq!(num(&wallet::funds(&c, 1)?["balance"]), 0.);
+        renew_bound(&c, 1, 1, &plan, mar)?;
+        assert_eq!(current(&c, 1, 42, mar)?["auto_renew"], 1);
+        renew_bound(&c, 1, 1, &renewed, mar)?;
+        assert_eq!(current(&c, 1, 42, mar)?["auto_renew"], 0);
+        assert_eq!(
+            one(
+                &c,
+                "SELECT result FROM subscription_renewals WHERE period_id=?",
+                [int(&renewed["current_period"])]
+            )?["result"],
+            "可用余额不足"
+        );
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM subscription_renewals", [])?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_subscription_selection_does_not_unbind_a_key() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'demo@example.org','mock','demo');
+             INSERT INTO api_keys(id,user_id,key) VALUES(1,1,'demo');
+             INSERT INTO subscription_keys(key_id,user_id,subscription_id) VALUES(1,1,42);",
+        )?;
+        assert_eq!(
+            bind_key(&c, 1, 1, &json!({})).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT subscription_id FROM subscription_keys WHERE key_id=1",
+                []
+            )?,
+            42
+        );
+        assert_eq!(scalar(&c, "SELECT count(*) FROM personal_events", [])?, 0);
+        bind_key(&c, 1, 1, &json!({"subscription_id":null}))?;
+        assert_eq!(scalar(&c, "SELECT count(*) FROM subscription_keys", [])?, 0);
+        Ok(())
+    }
+
     #[test]
     fn month_end_preserves_the_original_anniversary() {
         let jan31 = 1_706_702_400;

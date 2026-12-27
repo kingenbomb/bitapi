@@ -5,10 +5,10 @@
   const MAX_REFS = 4, MAX_BYTES = 5 * 1024 * 1024, MAX_TOTAL = 8 * 1024 * 1024;
   const TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
-  async function fromResult(url, signal) {
+  async function fromResult(url, signal, remaining) {
     const response = await window.fetch(url, { signal, referrerPolicy:"no-referrer", credentials:"same-origin" });
     if (!response.ok || !response.body) throw new Error("无法读取图片，请保存后上传");
-    const type = (response.headers.get("content-type") || "").split(";")[0].toLowerCase();
+    const type = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
     if (!TYPES.has(type)) throw new Error("图片格式不支持");
     const reader = response.body.getReader();
     const chunks = [];
@@ -17,9 +17,9 @@
       const {done, value} = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_BYTES) {
+      if (size > MAX_BYTES || size > remaining) {
         await reader.cancel();
-        throw new Error("单张参考图不能超过 5 MB");
+        throw new Error(size > MAX_BYTES ? "单张参考图不能超过 5 MB" : "参考图合计不能超过 8 MB");
       }
       chunks.push(value);
     }
@@ -28,6 +28,7 @@
 
   UI.useImageReferences = function (kind, busy) {
     const refs = ref([]), loading = ref(false), dragging = ref(false);
+    const remaining = computed(() => MAX_TOTAL - refs.value.reduce((sum, item) => sum + item.size, 0));
     const locked = computed(() => loading.value || busy.value || kind.value !== "image");
     const isEdit = computed(() => kind.value === "image" && refs.value.length > 0);
     let pending = null, id = 0;
@@ -48,9 +49,10 @@
       try {
         let list;
         if (url) {
+          if (!remaining.value) return msg.warning("参考图合计不能超过 8 MB");
           const timer = setTimeout(() => controller.abort(), 20000);
           try {
-            list = [await fromResult(url, controller.signal)];
+            list = [await fromResult(url, controller.signal, remaining.value)];
           } finally {
             clearTimeout(timer);
           }
@@ -62,7 +64,7 @@
           if (refs.value.length >= MAX_REFS) { msg.warning("最多支持 4 张参考图"); break; }
           if (!TYPES.has(file.type.toLowerCase())) { msg.warning("仅支持 PNG、JPEG、WEBP 或 GIF"); continue; }
           if (!file.size || file.size > MAX_BYTES) { msg.warning("请选择不超过 5 MB 的有效图片"); continue; }
-          if (refs.value.reduce((sum, item) => sum + item.size, file.size) > MAX_TOTAL) {
+          if (file.size > remaining.value) {
             msg.warning("参考图合计不能超过 8 MB");
             continue;
           }

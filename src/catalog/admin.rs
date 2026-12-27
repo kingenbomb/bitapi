@@ -9,19 +9,22 @@ pub(crate) fn history(c: &Connection, cx: &Call) -> Result<Value> {
         return Err(Error::bad("未知的记录类型"));
     }
     let target = cx.query("target");
+    let before = cx.query("before").parse::<i64>().ok();
+    let bound = if before.is_some() { "<" } else { "<=" };
     let mut changes = rows(
         c,
-        "SELECT id,target,actor_id,before_json,after_json,created_at
-        FROM catalog_changes WHERE kind=? AND (?='' OR target=?) AND id<? ORDER BY id DESC LIMIT ?",
+        &format!("SELECT id,target,actor_id,before_json,after_json,created_at
+        FROM catalog_changes WHERE kind=? AND (?='' OR target=?) AND id{bound}? ORDER BY id DESC LIMIT ?"),
         params![
             kind,
             target,
             target,
-            cx.n("before", i64::MAX),
+            before.unwrap_or(i64::MAX),
             cx.n("limit", 10).clamp(1, 100)
         ],
     )?;
     for item in &mut changes {
+        portal::preserve_large_ids(item, &["id", "actor_id"]);
         for k in ["before", "after"] {
             let raw = item
                 .as_object_mut()
@@ -29,6 +32,7 @@ pub(crate) fn history(c: &Connection, cx: &Call) -> Result<Value> {
                 .remove(&format!("{k}_json"))
                 .unwrap_or_default();
             item[k] = decode(&raw, Value::Null);
+            portal::preserve_large_ids(&mut item[k], &["group_id", "excluded_groups"]);
         }
     }
     Ok(json!({"changes":changes}))
@@ -96,7 +100,7 @@ pub(crate) fn bindings(c: &Connection, model: &str) -> Result<Value> {
 }
 fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value> {
     let channels = channels::load(c)?;
-    let groups = groups(c)?
+    let mut groups = groups(c)?
         .into_iter()
         .map(|g| {
             json!({
@@ -226,6 +230,9 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
     }
     hash.update(json!([options, prices, references, policies[model]["revision"]]).to_string());
     hash.update(details);
+    for group in &mut groups {
+        portal::preserve_large_ids(group, &["id"]);
+    }
     Ok(
         json!({"channels":options,"groups":groups,"prices":prices.len(),"references":references,"rename_locked":rename_locked,
         "details_version":details_version,
@@ -549,7 +556,7 @@ fn grants(
 ) -> Result<(Vec<i64>, Vec<String>)> {
     let mut updates = BTreeMap::new();
     for edit in edits {
-        let id = int(&edit["id"]);
+        let id = portal::record_id(&edit["id"]).ok_or_else(|| Error::bad("请检查分组授权"))?;
         let allow = edit["allowed"]
             .as_bool()
             .ok_or_else(|| Error::bad("请检查分组授权"))?;

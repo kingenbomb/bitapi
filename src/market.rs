@@ -36,7 +36,7 @@ pub struct Market {
     runtime_budget: std::sync::OnceLock<Arc<space::RuntimeBudget>>,
     sessions: AsyncMutex<HashMap<String, accounts::Login>>,
     service: AsyncMutex<Option<pages::Service>>,
-    workers: AsyncMutex<HashMap<String, Arc<AsyncMutex<Option<runtime::Worker>>>>>,
+    workers: AsyncMutex<HashMap<String, Arc<AsyncMutex<Option<runtime::CachedWorker>>>>>,
 }
 impl Market {
     fn stage(&self, name: &str, bytes: usize, total: u64) {
@@ -173,8 +173,8 @@ fn provider_definitions(c: &Connection, only: Option<&str>) -> Result<Vec<Value>
 fn provider_enabled(v: &Value, state: &Value) -> bool {
     state["version"] == v["version"] && state["enabled"] == true
 }
-pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
-    let mut items = provider_definitions(c, None)?;
+fn provider_items(c: &Connection, only: Option<&str>) -> Result<Vec<Value>> {
+    let mut items = provider_definitions(c, only)?;
     for v in &mut items {
         let state = provider_state(c, text(&v["id"]))?;
         v["installed"] = json!(state["version"].is_string());
@@ -183,6 +183,9 @@ pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
         v["update_available"] = json!(v["installed"] == true && state["version"] != v["version"]);
     }
     Ok(items)
+}
+pub(crate) fn providers(c: &Connection) -> Result<Vec<Value>> {
+    provider_items(c, None)
 }
 // Selection can reuse the exact states read while normalizing its channel.
 // A later transaction must always resolve the current provider revision.
@@ -213,16 +216,19 @@ pub(crate) fn probe_provider_state(c: &Connection, id: &str) -> Result<Value> {
     }))
 }
 fn provider(c: &Connection, id: &str) -> Result<Value> {
-    providers(c)?
+    provider_items(c, Some(id))?
         .into_iter()
-        .find(|v| v["id"] == id)
+        .next()
         .ok_or_else(Error::missing)
 }
 fn describe(c: &Connection, mut v: Value) -> Result<Value> {
     let disabled = setting(c, "disabled_channels", json!([]))?;
     let mut channels = rows(
         c,
-        "SELECT name,models FROM channels WHERE type=? ORDER BY name",
+        "SELECT ch.name,ch.models,
+            (SELECT CASE WHEN count(*)=1 AND coalesce(max(json_extract(meta,'$.magpie')),0)=1
+                THEN 1 ELSE 0 END FROM accounts WHERE channel=ch.name) AS connection
+         FROM channels ch WHERE ch.type=? ORDER BY ch.name",
         [text(&v["id"])],
     )?;
     for ch in &mut channels {
@@ -230,13 +236,7 @@ fn describe(c: &Connection, mut v: Value) -> Result<Value> {
         ch["model_ids"] = decode(&ch["models"], json!([]));
         ch["models"] = json!(ch["model_ids"].as_array().map_or(0, Vec::len));
         ch["offline"] = json!(channels::has(&disabled, &name));
-        ch["connection"] = json!(
-            scalar(
-                c,
-                "SELECT count(*)=1 AND coalesce(max(json_extract(meta,'$.magpie')),0)=1 FROM accounts WHERE channel=?",
-                [&name]
-            )? == 1
-        );
+        ch["connection"] = json!(int(&ch["connection"]) == 1);
     }
     v["channels"] = json!(channels);
     v["runtime"] = json!({"enabled":v["enabled"]});
@@ -446,6 +446,27 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_connection_requires_exactly_one_plugin_account() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(
+            r#"CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE channels(name TEXT PRIMARY KEY,models TEXT,type TEXT);
+            CREATE TABLE accounts(channel TEXT,meta TEXT);
+            INSERT INTO channels VALUES('empty','[]','test'),('multiple','[]','test'),
+                ('normal','[]','test'),('single','["alpha"]','test'),('unrelated','[]','other');
+            INSERT INTO accounts VALUES('multiple','{"magpie":true}'),('multiple','{}'),
+                ('normal','{}'),('single','{"magpie":true}');"#,
+        )?;
+        let info = describe(&c, json!({"id":"test"}))?;
+        let rows = info["channels"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows[..3].iter().all(|r| r["connection"] == false));
+        assert_eq!(rows[3]["connection"], true);
+        assert_eq!(rows[3]["models"], 1);
+        Ok(())
+    }
 
     #[test]
     fn provider_probe_tracks_only_its_release_and_activation() -> Result<()> {

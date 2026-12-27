@@ -25,6 +25,15 @@ pub fn limit() -> usize {
         .unwrap_or(26 * 1024 * 1024)
         .max(1)
 }
+
+pub(super) fn valid_speech(mime: &str, raw: &[u8]) -> bool {
+    let media = mime.split(';').next().unwrap_or_default().trim();
+    !raw.is_empty()
+        && (media == "application/octet-stream"
+            || media
+                .strip_prefix("audio/")
+                .is_some_and(|subtype| !subtype.is_empty()))
+}
 fn invalid() -> Error {
     Error::bad("请使用 multipart/form-data 提交 model 和一个音频文件")
 }
@@ -104,4 +113,19 @@ pub(super) async fn parse(app: &App, call: &mut Call, upload: Request) -> Result
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_requires_a_nonempty_audio_body() {
+        assert!(valid_speech("audio/wav; rate=24000", b"audio"));
+        assert!(valid_speech("application/octet-stream", b"audio"));
+        assert!(!valid_speech("application/octet-stream-json", b"{}"));
+        assert!(!valid_speech("application/json", b"{}"));
+        assert!(!valid_speech("audio/", b"audio"));
+        assert!(!valid_speech("audio/mpeg", b""));
+    }
 }

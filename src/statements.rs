@@ -82,7 +82,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         "grants"=>("g.id,g.amount,g.remaining,g.expires_at,g.model,g.reason,g.ledger_id,coalesce((SELECT sum(spent) FROM wallet_allocations WHERE grant_id=g.id),0) spent","",
             "wallet_grants g WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2)"),
         "orders"=>("o.id,o.out_trade_no,o.provider,o.status,o.amount,o.created_at,o.expires_at,o.paid_at,o.completed_at,o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,
-            q.kind,q.version_id,v.name,json_extract(q.terms,'$.seat_user_id') seat_user_id",",o.payment_trade_no",
+            q.kind,q.version_id,v.name,json_extract(q.terms,'$.seat_user_id') seat_user_id,length(trim(q.pay_url)) resumable",",o.payment_trade_no",
             "orders o LEFT JOIN checkout_quotes q ON q.order_id=o.id LEFT JOIN sales_versions v ON v.id=q.version_id WHERE o.user_id=?1 AND (?2='' OR o.out_trade_no=?2)"),
         "ledger"=>(if staff{"id,created_at,amount,balance_after,reason,meta"}else{"id,created_at,amount,balance_after,reason,meta,idem_key"},"",
             "credit_ledger WHERE user_id=?1 AND ?2 IS NOT NULL"),
@@ -156,7 +156,10 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
                 {
                     r["status"] = json!("expired");
                 }
-                r["resumable"] = json!(false);
+                checkout::mark_resumable(r);
+                if staff {
+                    r["resumable"] = json!(false);
+                }
             }
             "changes" => {
                 if r["action"] == "gift_plan" {
@@ -247,10 +250,18 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     if !matches!(queue, "" | "all" | "pending" | "changes") {
         return Err(Error::bad("无效的队列"));
     }
-    let source="FROM users u WHERE (?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.display_name),lower(?1))>0 OR CAST(u.id AS TEXT)=ltrim(?1,'#'))
-        AND (?2='' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.request_id=?2))
-        AND (?3<>'pending' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.state='pending'))
-        AND (?3<>'changes' OR EXISTS(SELECT 1 FROM wallet_changes x WHERE x.user_id=u.id AND x.state='pending'))";
+    // Opening a pending wallet applies the request ID and state to the same
+    // hold. The general view can also open metered calls predating holds.
+    let legacy = usage_id_sql!(
+        "SELECT user_id FROM usage_logs WHERE coalesce(billing_mode,'')<>'unmetered' AND (",
+        ")=?2"
+    );
+    let source=format!("FROM users u WHERE (?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.display_name),lower(?1))>0 OR CAST(u.id AS TEXT)=ltrim(?1,'#'))
+        AND CASE WHEN ?3='pending' THEN EXISTS(
+            SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.state='pending' AND (?2='' OR h.request_id=?2))
+        ELSE ?2='' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.request_id=?2)
+            OR u.id IN ({legacy}) END
+        AND (?3<>'changes' OR EXISTS(SELECT 1 FROM wallet_changes x WHERE x.user_id=u.id AND x.state='pending'))");
     let sql=format!("SELECT id,substr(email,1,2)||'***'||substr(email,instr(email,'@')) email,status,
         (SELECT count(*) FROM wallet_holds WHERE user_id=u.id AND state='pending') pending,(SELECT count(*) FROM wallet_changes WHERE user_id=u.id AND state='pending') changes
         {source} ORDER BY u.id DESC LIMIT 20 OFFSET ?4");
@@ -418,6 +429,8 @@ pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {
                 "order_id",
                 "rebate_id",
                 "seat_member_id",
+                "code_id",
+                "case_id",
             ],
         );
         r["reference"] = refs;

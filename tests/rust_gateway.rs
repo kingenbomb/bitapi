@@ -2060,6 +2060,80 @@ async fn publish_plan(s: &TestSite) -> i64 {
     product["id"].as_i64().unwrap()
 }
 #[tokio::test]
+async fn bound_subscription_renews_once_on_the_first_call_after_expiry() {
+    let s = TestSite::new().await;
+    let vid = publish_plan(&s).await;
+    let quote = s
+        .post(
+            "checkout/quotes",
+            json!({"kind":"purchase","version_id":vid,"provider":"balance"}),
+        )
+        .await;
+    s.post(
+        &format!(
+            "checkout/quotes/{}/confirm",
+            quote["quote_id"].as_str().unwrap()
+        ),
+        json!({}),
+    )
+    .await;
+    let sub = s.get("subscriptions").await["items"][0].clone();
+    let id = sub["id"].as_i64().unwrap();
+    let period = sub["current_period"].as_i64().unwrap();
+    for (path, body) in [
+        (
+            "keys/1/subscription".to_owned(),
+            json!({"subscription_id":id}),
+        ),
+        (
+            format!("subscriptions/{id}/preferences"),
+            json!({"auto_renew":true,"authorized_price":0.25,"overage":false,"period_id":period}),
+        ),
+    ] {
+        value(
+            s.client
+                .put(format!("{}/api/{path}", s.root))
+                .bearer_auth(&s.admin)
+                .json(&body)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    // Simulate the gap before the next scheduled renewal in the isolated test DB.
+    s.app
+        .db
+        .run(move |c| {
+            let start = bit_api::now() - 32 * 86400;
+            c.execute(
+                "UPDATE subscription_periods SET starts_at=?,anchor=?,ends_at=? WHERE id=?",
+                [start, start, start + 31 * 86400, period],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(s.get("subscriptions").await["items"][0]["state"], "expired");
+    close(&s.get("billing").await["balance"], 0.75);
+    // A 100-token output cap reserves at least 0.20. Two holds cannot fit
+    // the 0.30 window, even if the first mock reply has not settled yet.
+    let (a, b) = tokio::join!(
+        s.call("first", "hi", false, 100).send(),
+        s.call("second", "hi", false, 100).send()
+    );
+    let mut status = [a.unwrap().status(), b.unwrap().status()];
+    status.sort();
+    assert_eq!(status, [StatusCode::OK, StatusCode::PAYMENT_REQUIRED]);
+    close(&s.get("billing").await["balance"], 0.50);
+    let after = s.get("subscriptions").await["items"][0].clone();
+    assert_eq!(after["periods"].as_array().unwrap().len(), 2);
+    assert_eq!(after["records"][0]["source"], "subscription");
+    assert_eq!(after["records"][0]["period_id"], after["current_period"]);
+    assert_ne!(after["current_period"], period);
+}
+
+#[tokio::test]
 async fn subscription_checkout_binding_and_explicit_overage() {
     let s = TestSite::new().await;
     let vid = publish_plan(&s).await;
@@ -6135,6 +6209,38 @@ async fn mcp_external_process_uses_only_test_pool_and_sticky_session() {
     assert_eq!(got.len(), 2);
     assert!(got[0].starts_with("Bearer sk-tinyfish-fake-"));
     assert_eq!(got[0], got[1]);
+    let start = value(
+        client
+            .post(format!("{uri}/scan"))
+            .bearer_auth("local-admin-smoke")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(start["started"], true);
+    // Both mock wallets are unavailable. The scan must still reach 2/2.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let status = value(
+                client
+                    .get(format!("{uri}/status"))
+                    .bearer_auth("local-admin-smoke")
+                    .send()
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            if status["scan"]["running"] == false {
+                assert_eq!(status["scan"]["done"], 2);
+                assert_eq!(status["wallet_known"], 0);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
     child.kill().await.unwrap();
 }
 

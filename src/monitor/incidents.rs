@@ -188,7 +188,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     let clause = match cx.query("view") {
         "" | "active" => "closed_at IS NULL",
         "closed" => "closed_at IS NOT NULL",
-        "all" => "1",
+        "all" => "TRUE",
         _ => return Err(Error::bad("事件状态无效")),
     };
     let (model, channel) = (cx.query("model"), cx.query("channel"));
@@ -206,12 +206,21 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         &format!("SELECT * {sql} ORDER BY last_at DESC,id DESC LIMIT 30 OFFSET ?3"),
         params![model, channel, cx.page().1],
     )?;
+    let ids = items.iter().map(|r| int(&r["id"])).collect::<Vec<_>>();
+    let mut timelines = HashMap::<i64, Vec<Value>>::new();
+    for event in rows(
+        &tx,
+        "SELECT * FROM incident_events WHERE incident_id IN (SELECT value FROM json_each(?))
+         ORDER BY incident_id,id DESC",
+        [json!(ids).to_string()],
+    )? {
+        timelines
+            .entry(int(&event["incident_id"]))
+            .or_default()
+            .push(event);
+    }
     for v in &mut items {
-        v["timeline"] = json!(rows(
-            &tx,
-            "SELECT * FROM incident_events WHERE incident_id=? ORDER BY id DESC",
-            [int(&v["id"])]
-        )?);
+        v["timeline"] = Value::Array(timelines.remove(&int(&v["id"])).unwrap_or_default());
         if channels::has(&p, "publish") {
             v["preview"] = json!(publication(&tx, text(&v["model"]))?)
         }
@@ -302,11 +311,14 @@ fn traces(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
 }
 fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     let cfg = config(c)?;
-    let pairs: BTreeSet<Pair> = selected(c, &cfg)?.into_iter().collect();
+    let at = now();
+    let pairs = selected(c, &cfg)?;
+    let samples = latest_samples(c, &pairs, at)?;
+    let pairs: BTreeSet<Pair> = pairs.into_iter().collect();
     let mut call = cx.clone();
     call.q = HashMap::from([
         ("limit".into(), "1".into()),
-        ("since".into(), (now() - 86400).to_string()),
+        ("since".into(), (at - 86400).to_string()),
     ]);
     let sums = summary(&reports::usage(c, &call, None)?["totals"]);
     // Take one snapshot of both permit namespaces. Injected IDs are local to
@@ -345,22 +357,15 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
             if channels::has(&ch["paused_models"], model) {
                 continue;
             }
-            let monitored = pairs.contains(&(name.to_string(), model.to_string()));
-            let v = if monitored {
-                one(
-                    c,
-                    "SELECT * FROM model_status WHERE model=? AND channel=? ORDER BY checked_at DESC,id DESC LIMIT 1",
-                    params![model, name],
-                )?
-            } else {
-                Value::Null
-            };
+            let pair = (name.to_string(), model.to_string());
+            let monitored = pairs.contains(&pair);
+            let v = samples.get(&pair).unwrap_or(&Value::Null);
             let state = if v["checked_at"].is_i64()
-                && now() - int(&v["checked_at"]) > int(&cfg["interval"]) * 2
+                && at - int(&v["checked_at"]) > int(&cfg["interval"]) * 2
             {
                 "stale"
             } else {
-                signal(&v)
+                signal(v)
             };
             items.push(json!({"channel":name,"model":model,"monitored":monitored,"state":state,"checked_at":v["checked_at"],"latency_ms":v["latency_ms"],"ttft_ms":v["ttft_ms"],"accounts":accounts.len(),"active":active,"inflight":inflight,"limit":int(&ch["key_concurrency"])}))
         }
@@ -382,26 +387,22 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     Ok(out)
 }
 pub(crate) fn public(app: &App, c: &Connection) -> Result<Value> {
+    read_snapshot(c, |tx| public_in(app, tx))
+}
+fn public_in(app: &App, c: &Connection) -> Result<Value> {
     let cfg = config(c)?;
     if cfg["public"] != true || cfg["visible"] != true {
         return Err(Error::forbidden("公开状态已关闭"));
     }
     let data = catalog::public(app, c, &Value::Null, None, "")?;
-    let pairs: BTreeSet<Pair> = selected(c, &cfg)?.into_iter().collect();
+    let as_of = now();
+    let pairs = selected(c, &cfg)?;
     let mut ratings: BTreeMap<String, (i64, BTreeSet<&str>)> = BTreeMap::new();
-    for v in rows(
-        c,
-        "SELECT * FROM model_status WHERE id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY channel,model ORDER BY checked_at DESC,id DESC) AS rn FROM model_status) WHERE rn=1)",
-        [],
-    )? {
-        let model = text(&v["model"]);
-        if !pairs.contains(&(text(&v["channel"]).to_string(), model.to_string())) {
-            continue;
-        }
-        let r = ratings.entry(model.to_owned()).or_default();
+    for ((_, model), v) in latest_samples(c, &pairs, as_of)? {
+        let r = ratings.entry(model).or_default();
         let at = int(&v["checked_at"]);
         r.0 = r.0.max(at);
-        if now() - at <= 2 * int(&cfg["interval"]) {
+        if as_of - at <= 2 * int(&cfg["interval"]) {
             r.1.insert(signal(&v));
         }
     }
@@ -420,7 +421,7 @@ pub(crate) fn public(app: &App, c: &Connection) -> Result<Value> {
         )?;
         items.push(json!({"model":model,"status":kind,"checked_at":(r.0>0).then_some(r.0),"notice":notice["state"],"published_at":notice["at"]}));
     }
-    Ok(json!({"items":items,"as_of":now()}))
+    Ok(json!({"items":items,"as_of":as_of}))
 }
 pub(crate) fn handle(
     app: &App,
@@ -522,4 +523,56 @@ pub(crate) async fn trigger(app: &App, u: &Value, path: &str) -> Result<Value> {
         }
     }
     Ok(json!({"started":true}))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn all_incidents_keep_open_and_closed_timelines_separate() -> Result<()> {
+    let c = match std::env::var("BITAPI_PG_TEST_URL") {
+        Ok(url) => {
+            let target = crate::test_postgres::test_database(&url).await;
+            let c = Connection::postgres(target.as_str())?;
+            crate::storage::schema::create(&c)?;
+            c
+        }
+        Err(_) => {
+            let c = Connection::open_in_memory()?;
+            c.execute_batch(include_str!("../schema.sql"))?;
+            c
+        }
+    };
+    c.execute_batch(
+        "INSERT INTO service_incidents(id,channel,model,state,signal,started_at,last_at,last_probe,occurrences,revision,closed_at)
+         VALUES(1,'east','demo','closed','ok',1,2,1,1,1,2),
+               (2,'east','demo','open','failed',3,3,2,1,1,NULL),
+               (3,'west','demo','open','slow',4,4,3,1,1,NULL);
+         INSERT INTO incident_events(id,incident_id,action,at)
+         VALUES(1,1,'failed',1),(2,1,'ok',2),(3,2,'failed',3),(4,3,'slow',4);",
+    )?;
+    let cx = Call {
+        method: "GET".into(),
+        path: "/api/ops/incidents".into(),
+        q: HashMap::from([
+            ("view".into(), "all".into()),
+            ("channel".into(), "east".into()),
+        ]),
+        headers: Default::default(),
+        ip: [127, 0, 0, 1].into(),
+        body: Value::Null,
+        models: vec![],
+        session_uid: None,
+        audio: None,
+        image_edit: None,
+        upstream_ws: None,
+    };
+    let report = list(&c, &cx, &json!({"role":"admin"}))?;
+    assert_eq!(report["total"], 2);
+    let rows = &report["items"];
+    assert_eq!(rows[0]["id"], 2);
+    assert_eq!(rows[0]["timeline"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["timeline"][0]["id"], 3);
+    assert_eq!(rows[1]["id"], 1);
+    assert_eq!(rows[1]["timeline"][0]["id"], 2);
+    assert_eq!(rows[1]["timeline"][1]["id"], 1);
+    Ok(())
 }

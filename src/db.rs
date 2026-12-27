@@ -299,7 +299,12 @@ impl Db {
         let db = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let conn = db.pool.lock().map_err(|_| Error::internal())?.pop();
+            // A PostgreSQL connection can be closed by its server while idle.
+            // Discard it before handing off the job; never replay a started write.
+            let conn = {
+                let mut pool = db.pool.lock().map_err(|_| Error::internal())?;
+                std::iter::from_fn(|| pool.pop()).find(Connection::is_autocommit)
+            };
             let c = match conn {
                 Some(c) => c,
                 None => connect(&db.target)?,
@@ -351,7 +356,7 @@ fn commit_transaction<T>(
 }
 pub(crate) fn row(r: &crate::storage::Row<'_>) -> Result<Value> {
     let mut out = Map::new();
-    for (i, col) in r.column_names().iter().enumerate() {
+    for (i, col) in r.columns().enumerate() {
         let v = match r.get_ref(i)? {
             ValueRef::Null => Value::Null,
             ValueRef::Integer(v) => json!(v),

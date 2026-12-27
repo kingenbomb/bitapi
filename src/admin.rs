@@ -135,16 +135,20 @@ fn same_members(expected: &Value, stored: &Value) -> bool {
         })
 }
 
-pub(crate) fn groups(
-    c: &Connection,
-    cx: &Call,
-    path: &[&str],
-    default_group: &str,
-    actor: i64,
-) -> Result<Value> {
-    if cx.method == "GET" && path.is_empty() {
+fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
+    if path.is_empty() {
         let mut groups = catalog::groups(c)?;
         let rules = channels::policies(c)?;
+        let mut rates = BTreeMap::new();
+        for setting in rows(
+            c,
+            "SELECT g.id,s.value FROM groups g JOIN settings s ON s.key='group_user_rates:'||g.id",
+            [],
+        )? {
+            let value =
+                serde_json::from_str(text(&setting["value"])).map_err(|_| Error::internal())?;
+            rates.insert(int(&setting["id"]), value);
+        }
         let mut counts = BTreeMap::<i64, BTreeMap<String, i64>>::new();
         for row in rows(
             c,
@@ -156,6 +160,7 @@ pub(crate) fn groups(
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_i64)
+                .collect::<BTreeSet<_>>()
             {
                 *counts
                     .entry(id)
@@ -167,14 +172,14 @@ pub(crate) fn groups(
         for g in &mut groups {
             let gid = int(&g["id"]);
             g["account_channels"] = json!(counts.remove(&gid).unwrap_or_default());
-            g["user_rates"] = user_rates(c, gid)?;
+            g["user_rates"] = rates.remove(&gid).unwrap_or_else(|| json!({}));
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
             portal::preserve_large_ids(g, &["id", "key_user_ids"]);
             g["excluded_models"] = json!(catalog::admin::exceptions(&rules, g));
         }
         return Ok(json!({"groups":groups}));
     }
-    if cx.method == "GET" && path == ["accounts"] {
+    if path == ["accounts"] {
         let channel = cx.query("channel");
         if channel.is_empty() {
             let limits = channels::key_groups(c)?;
@@ -197,9 +202,12 @@ pub(crate) fn groups(
         }
         return Ok(json!({"accounts":accounts}));
     }
-    if let ("GET", [id, "bindings"]) = (cx.method.as_str(), path) {
+    if let [id, "bindings"] = path {
         let gid = id.parse().map_err(|_| Error::missing())?;
         let g = one(c, "SELECT key_user_ids FROM groups WHERE id=?", [gid])?;
+        if g.is_null() {
+            return Err(Error::missing());
+        }
         let rates = user_rates(c, gid)?;
         let rate_ids = rates
             .as_object()
@@ -220,6 +228,19 @@ pub(crate) fn groups(
             portal::preserve_large_ids(account, &["id"]);
         }
         return Ok(json!({"users":users,"accounts":accounts}));
+    }
+    Err(Error::missing())
+}
+
+pub(crate) fn groups(
+    c: &Connection,
+    cx: &Call,
+    path: &[&str],
+    default_group: &str,
+    actor: i64,
+) -> Result<Value> {
+    if cx.method == "GET" {
+        return read_snapshot(c, |tx| group_inventory(tx, cx, path));
     }
     write(c, |tx| {
         let mut g = match (cx.method.as_str(), path) {
@@ -434,7 +455,7 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     }
     for (k, sql) in [
         ("totp", "(coalesce(totp_secret,'')<>'')=?"),
-        ("verified", "(email_verified_at>0)=?"),
+        ("verified", "(coalesce(email_verified_at,0)>0)=?"),
     ] {
         if !cx.query(k).is_empty() {
             filters.push(sql);
@@ -469,10 +490,12 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         _ => (),
     }
     let order = match cx.query("sort") {
-        "oldest" => "id ASC",
-        "spent" => "total_spent DESC,id DESC",
-        "last" => "(SELECT max(created_at) FROM usage_logs WHERE user_id=users.id) DESC,id DESC",
-        "balance" => "balance DESC,id DESC",
+        "oldest" => "created_at ASC NULLS LAST,id ASC",
+        "spent" => "total_spent DESC NULLS LAST,id DESC",
+        "last" => {
+            "(SELECT max(created_at) FROM usage_logs WHERE user_id=users.id) DESC NULLS LAST,id DESC"
+        }
+        "balance" => "balance DESC NULLS LAST,id DESC",
         _ => "id DESC",
     };
     let w = filters.join(" AND ");
@@ -504,7 +527,7 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
          (SELECT last_at FROM usage_totals WHERE user_id=u.id AND reason='done') last_success
          FROM page u LEFT JOIN activity l ON u.id=l.user_id LEFT JOIN signup_limits lim ON u.id=lim.user_id
          LEFT JOIN personal_sessions s ON s.sid=(SELECT sid FROM personal_sessions WHERE user_id=u.id ORDER BY issued_at DESC,rowid DESC LIMIT 1)
-         LEFT JOIN groups g ON g.id=CASE WHEN u.plan_group_id IS NOT NULL AND (u.plan_expires_at=0 OR u.plan_expires_at>?2) THEN u.plan_group_id ELSE u.group_id END"),
+         LEFT JOIN groups g ON g.id=CASE WHEN u.plan_group_id IS NOT NULL AND (coalesce(u.plan_expires_at,0)=0 OR u.plan_expires_at>?2) THEN u.plan_group_id ELSE u.group_id END"),
          params![json!(ids).to_string(),at])?{
             let id=row["id"].to_string();
             row["concurrency"]=json!([int(&row["concurrent"]),int(&row["concurrency_limit"])].into_iter().filter(|n|*n>0).min().unwrap_or(0));
@@ -686,4 +709,80 @@ pub(crate) fn sources(c: &Connection, cx: &Call, user: &Value) -> Result<Value> 
     )?;
     tx.commit()?;
     Ok(json!({"total":total,"items":items,"unavailable":[]}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(path: &str, query: &[(&str, &str)]) -> Call {
+        Call {
+            method: "GET".into(),
+            path: path.into(),
+            q: query.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+            headers: Default::default(),
+            ip: [127, 0, 0, 1].into(),
+            body: Value::Null,
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: None,
+        }
+    }
+
+    #[test]
+    fn directory_pages_follow_registration_time_and_keep_unverified_legacy_users() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        write(&c, reports::daily::install)?;
+        c.execute_batch(
+            "INSERT INTO groups(id,name) VALUES (1,'free'),(2,'plan');
+             INSERT INTO users(id,email,password_hash,aff_code,email_verified_at,group_id,plan_group_id,plan_expires_at,created_at)
+             VALUES (1,'a@example.org','mock','a',0,1,NULL,NULL,200),
+                    (2,'b@example.org','mock','b',NULL,1,2,NULL,100),
+                    (3,'c@example.org','mock','c',50,1,2,0,80),
+                    (4,'d@example.org','mock','d',0,1,2,10,100),
+                    (5,'e@example.org','mock','e',0,1,NULL,0,NULL);",
+        )?;
+        let mut call = get(
+            "/api/admin/users",
+            &[
+                ("verified", "false"),
+                ("sort", "oldest"),
+                ("limit", "2"),
+                ("include_activity", "true"),
+            ],
+        );
+        let first = list_users(&c, &call, 1)?;
+        assert_eq!(first["total"], 4);
+        assert_eq!(first["users"][0]["id"], 2);
+        assert_eq!(first["users"][0]["activity"]["effective_group_id"], 2);
+        assert_eq!(first["users"][1]["id"], 4);
+        assert_eq!(first["users"][1]["activity"]["effective_group_id"], 1);
+        call.q.insert("offset".into(), "2".into());
+        let second = list_users(&c, &call, 1)?;
+        assert_eq!(second["users"][0]["id"], 1);
+        assert_eq!(second["users"][1]["id"], 5);
+        Ok(())
+    }
+
+    #[test]
+    fn group_inventory_counts_each_account_once_and_preserves_rates() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO groups(id,name) VALUES (1,'one'),(2,'two');
+             INSERT INTO accounts(channel,identity,group_ids) VALUES ('demo','m','[1,1,2]');",
+        )?;
+        put_setting(&c, "group_user_rates:2", &json!({"1":0}))?;
+        let call = get("/api/admin/groups", &[]);
+        let list = groups(&c, &call, &[], "one", 1)?;
+        assert_eq!(list["groups"][0]["account_channels"]["demo"], 1);
+        assert_eq!(list["groups"][0]["user_rates"], json!({}));
+        assert_eq!(list["groups"][1]["user_rates"], json!({"1":0}));
+        let missing = groups(&c, &call, &["3", "bindings"], "one", 1).unwrap_err();
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        Ok(())
+    }
 }

@@ -308,13 +308,7 @@ pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
             .await;
         if let Err(e) = worker
             .db
-            .run(|c| {
-                c.execute(
-                    "DELETE FROM model_status WHERE checked_at<?",
-                    [now() - 90 * 86400],
-                )?;
-                Ok(())
-            })
+            .run(|c| crate::disk::expired_status(c, now()))
             .await
         {
             eprintln!("Monitor maintenance failed: {e}");
@@ -322,15 +316,17 @@ pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
     });
     Ok(json!({"ok":true,"started":true}))
 }
+fn latency(v: &Value) -> i64 {
+    v["ttft_ms"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .unwrap_or(int(&v["latency_ms"]))
+}
 fn grade(v: &Value) -> i64 {
     if v["ok"] != 1 {
         return 0;
     }
-    let latency = v["ttft_ms"]
-        .as_i64()
-        .filter(|n| *n > 0)
-        .unwrap_or(int(&v["latency_ms"]));
-    if latency
+    if latency(v)
         > opt("MODEL_STATUS_SLOW_MS", "10000")
             .parse()
             .unwrap_or(10000)
@@ -377,16 +373,35 @@ fn bars(points: &[(i64, i64)], at: i64, hour: bool, best: bool) -> Value {
     }
     Value::Array(out)
 }
-struct Sample {
-    latest: Value,
-    points: Vec<(i64, i64)>,
-}
-fn read(c: &Connection, pair: &Pair, at: i64) -> Result<Sample> {
-    let latest = one(
-        c,
-        "SELECT ok,latency_ms,ttft_ms,checked_at FROM model_status WHERE channel=? AND model=? ORDER BY checked_at DESC,id DESC LIMIT 1",
-        params![pair.0, pair.1],
+// Seek once per selected pair with idx_model_status_key_time. Keep the
+// channel and model in the lookup key, outside the public sample payload.
+fn latest_samples(c: &Connection, pairs: &[Pair], at: i64) -> Result<HashMap<Pair, Value>> {
+    let selection = pairs
+        .iter()
+        .map(|(channel, model)| json!({"channel":channel,"model":model}))
+        .collect::<Vec<_>>();
+    let mut stmt = c.prepare_cached(
+        "SELECT s.channel,s.model,s.checked_at,s.ok,s.ttft_ms,s.latency_ms
+         FROM json_each(?) p JOIN model_status s ON s.id=(
+           SELECT id FROM model_status WHERE channel=json_extract(p.value,'$.channel')
+             AND model=json_extract(p.value,'$.model') AND checked_at<=?
+           ORDER BY checked_at DESC,id DESC LIMIT 1)",
     )?;
+    let mut data = stmt.query(params![Value::Array(selection).to_string(), at])?;
+    let mut samples = HashMap::new();
+    while let Some(r) = data.next_row()? {
+        let pair = (r.get::<String>(0)?, r.get::<String>(1)?);
+        samples.insert(
+            pair,
+            json!({
+                "checked_at":r.get::<i64>(2)?, "ok":r.get::<i64>(3)?,
+                "ttft_ms":r.get::<Option<i64>>(4)?, "latency_ms":r.get::<Option<i64>>(5)?
+            }),
+        );
+    }
+    Ok(samples)
+}
+fn recent_points(c: &Connection, pair: &Pair, at: i64) -> Result<Vec<(i64, i64)>> {
     let mut stmt=c.prepare_cached("SELECT checked_at,ok,ttft_ms,latency_ms FROM model_status WHERE channel=? AND model=? AND checked_at>=? AND checked_at<=?")?;
     let mut data = stmt.query(params![pair.0, pair.1, at - 7 * 86400, at])?;
     let slow = opt("MODEL_STATUS_SLOW_MS", "10000")
@@ -408,7 +423,7 @@ fn read(c: &Connection, pair: &Pair, at: i64) -> Result<Sample> {
         };
         points.push((r.get(0)?, grade));
     }
-    Ok(Sample { latest, points })
+    Ok(points)
 }
 fn latest(mut item: Value, points: &[(i64, i64)], at: i64, best: bool) -> Value {
     if item.is_null() {
@@ -421,9 +436,23 @@ fn latest(mut item: Value, points: &[(i64, i64)], at: i64, best: bool) -> Value 
 }
 
 pub fn market(app: &App, c: &Connection, cfg: &Value) -> Result<Arc<Value>> {
-    let at = now();
-    let days = int(&cfg["days"]).clamp(1, 90);
-    let pairs = selected(c, cfg)?;
+    read_snapshot(c, |tx| {
+        market_samples(
+            &app.monitor,
+            tx,
+            selected(tx, cfg)?,
+            int(&cfg["days"]).clamp(1, 90),
+            now(),
+        )
+    })
+}
+fn market_samples(
+    monitor: &Monitor,
+    c: &Connection,
+    pairs: Vec<Pair>,
+    days: i64,
+    at: i64,
+) -> Result<Arc<Value>> {
     let key = json!([
         at / 60,
         scalar(c, "SELECT coalesce(max(id),0) FROM model_status", [])?,
@@ -431,18 +460,19 @@ pub fn market(app: &App, c: &Connection, cfg: &Value) -> Result<Arc<Value>> {
         pairs
     ])
     .to_string();
-    if let Some((k, val)) = app.monitor.cache.lock().unwrap().as_ref()
+    if let Some((k, val)) = monitor.cache.lock().unwrap().as_ref()
         && *k == key
     {
         return Ok(val.clone());
     }
     let since = ((at + 28800) / 86400 + 1 - days) * 86400 - 28800;
+    let mut current = latest_samples(c, &pairs, at)?;
     let mut out = json!({});
     let mut models = BTreeMap::<String, Vec<Pair>>::new();
     for pair in pairs {
         models.entry(pair.1.clone()).or_default().push(pair);
     }
-    let mut stmt=c.prepare_cached("SELECT checked_at/60,max(CASE WHEN ok!=1 THEN 0 WHEN coalesce(nullif(ttft_ms,0),latency_ms,0)>?1 THEN 1 ELSE 2 END)
+    let mut stmt=c.prepare_cached("SELECT checked_at/60,max(CASE WHEN ok!=1 THEN 0 WHEN (CASE WHEN ttft_ms>0 THEN ttft_ms ELSE coalesce(latency_ms,0) END)>?1 THEN 1 ELSE 2 END)
         FROM model_status WHERE channel=?2 AND model=?3 AND checked_at>=?4 AND checked_at<=?5 GROUP BY checked_at/60")?;
     let slow = opt("MODEL_STATUS_SLOW_MS", "10000")
         .parse::<i64>()
@@ -451,16 +481,22 @@ pub fn market(app: &App, c: &Connection, cfg: &Value) -> Result<Arc<Value>> {
         let mut samples = BTreeMap::<i64, usize>::new();
         let mut points = vec![];
         let mut best = Value::Null;
-        let mut checked = None;
         for pair in members {
-            let sample = read(c, &pair, at)?;
-            points.extend(sample.points);
-            let r = sample.latest;
-            if r.is_null() {
+            let Some(r) = current.remove(&pair) else {
                 continue;
-            }
-            checked = checked.max(r["checked_at"].as_i64());
-            let priority = |x: &Value| (int(&x["ok"]), std::cmp::Reverse(int(&x["latency_ms"])));
+            };
+            points.extend(recent_points(c, &pair, at)?);
+            // Compare channels within the latest observed minute. Keep the
+            // winning sample's time and latency together, as in the daily rollup.
+            let priority = |x: &Value| {
+                let time = int(&x["checked_at"]);
+                (
+                    time / 60,
+                    int(&x["ok"]),
+                    std::cmp::Reverse(latency(x)),
+                    time,
+                )
+            };
             if best.is_null() || priority(&r) > priority(&best) {
                 best = r;
             }
@@ -472,7 +508,6 @@ pub fn market(app: &App, c: &Connection, cfg: &Value) -> Result<Arc<Value>> {
             }
         }
         let mut result = latest(best, &points, at, true);
-        result["checked_at"] = json!(checked);
         result["days"] = json!(days);
         result["through"] = json!(reports::date(at));
         if !samples.is_empty() {
@@ -491,19 +526,21 @@ pub fn market(app: &App, c: &Connection, cfg: &Value) -> Result<Arc<Value>> {
         out[&name] = result;
     }
     let shared = Arc::new(out);
-    *app.monitor.cache.lock().unwrap() = Some((key, shared.clone()));
+    *monitor.cache.lock().unwrap() = Some((key, shared.clone()));
     Ok(shared)
 }
 pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
-    let cfg = config(c)?;
-    let (labels, g, access) = read_snapshot(c, |tx| {
+    let (cfg, labels, g, access, data) = read_snapshot(c, |tx| {
+        let cfg = config(tx)?;
+        let data = market(app, tx, &cfg)?;
         Ok((
+            cfg,
             targets(tx)?,
             group(tx, u)?,
             pool::ModelAccess::snapshot(tx)?.1,
+            data,
         ))
     })?;
-    let data = market(app, c, &cfg)?;
     let mut summary = json!({"ok":0,"slow":0,"fail":0,"pending":0});
     let mut items = vec![];
     for (name, mut channels) in labels {
@@ -535,27 +572,35 @@ pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
     Ok(json!({"interval":cfg["interval"],"rows":items,"summary":summary}))
 }
 pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
-    let cfg = config(c)?;
     let running = app.monitor.state.lock().unwrap().running;
     match (cx.method.as_str(), path) {
-        ("GET", ["settings"]) => {
+        ("GET", ["settings"]) => read_snapshot(c, |c| {
+            let cfg = config(c)?;
             let list = targets(c)?
                 .into_iter()
                 .map(|(name, chs)| json!({"model":name,"channels":chs,"default":true}))
                 .collect::<Vec<_>>();
             Ok(json!({"settings":cfg,"running":running,"targets":list}))
-        }
+        }),
         ("PUT", ["settings"]) => {
             let value = write(c, |tx| save(tx, uid, &cx.body))?;
             app.monitor.state.lock().unwrap().next = 0;
             Ok(value)
         }
-        ("GET", []) => {
+        ("GET", []) => read_snapshot(c, |c| {
+            let cfg = config(c)?;
             let mut items = vec![];
             let at = now();
-            for pair in selected(c, &cfg)? {
-                let s = read(c, &pair, at)?;
-                let mut row = latest(s.latest, &s.points, at, false);
+            let pairs = selected(c, &cfg)?;
+            let mut current = latest_samples(c, &pairs, at)?;
+            for pair in pairs {
+                let sample = current.remove(&pair);
+                let points = if sample.is_some() {
+                    recent_points(c, &pair, at)?
+                } else {
+                    Vec::new()
+                };
+                let mut row = latest(sample.unwrap_or_default(), &points, at, false);
                 row["channel"] = json!(pair.0);
                 row["model"] = json!(pair.1);
                 row["error"] = match row["ok"].as_i64() {
@@ -566,7 +611,7 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
                 items.push(row);
             }
             Ok(json!({"interval":cfg["interval"],"running":running,"rows":items}))
-        }
+        }),
         _ => Err(Error::missing()),
     }
 }
@@ -574,6 +619,34 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_keeps_latest_minute_and_its_best_response_together() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO model_status(channel,model,ok,latency_ms,ttft_ms,checked_at) VALUES
+             ('east','demo',1,10,NULL,864119),
+             ('west','demo',0,20,NULL,864121),
+             ('west','demo',1,50,NULL,864300),
+             ('east','chat',1,18000,500,864122),
+             ('west','chat',1,12000,11500,864123);",
+        )?;
+        let pairs = ["demo", "chat"]
+            .into_iter()
+            .flat_map(|model| ["east", "west"].map(|ch| (ch.to_owned(), model.to_owned())))
+            .collect();
+        let report = market_samples(&Monitor::default(), &c, pairs, 1, 864150)?;
+        assert_eq!(report["demo"]["ok"], 0);
+        assert_eq!(report["demo"]["checked_at"], 864121);
+        assert_eq!(report["demo"]["availability"], 50.0);
+        assert!(report["demo"].get("channel").is_none());
+        assert!(report["demo"].get("model").is_none());
+        assert_eq!(report["chat"]["ttft_ms"], 500);
+        assert_eq!(report["chat"]["latency_ms"], 18000);
+        assert_eq!(report["chat"]["checked_at"], 864122);
+        Ok(())
+    }
 
     #[test]
     fn inventory_replaces_old_account_trigger_once_without_resetting_revisions() -> Result<()> {

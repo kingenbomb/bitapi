@@ -47,15 +47,16 @@ const keyFixture = { ...row(4, 0), channel: "fixture", channel_type: "openai", p
 const allFixtures = [...fixtures, keyFixture];
 const calls = [];
 let nextPreview = null;
-let selectionFixture = null;
+let selectionFixture = null, bulkResponse = null;
 let savedPlan = { model: "removed", interval_seconds: 1800, enabled: 1 };
 let savedGptPlan = { ...savedPlan };
 let planAccount = fixtures[1], nextPlanAccount, nextPlanDetection, failedDetection = false;
 let manualCatalog, nextList;
 let nextPause = null;
+const pendingSchedule = new Map();
 let nextSync = null, nextStats = null, nextHistory = null;
 let actionCompleted = false;
-let nextTest = null, nextCatalog = null, nextProxyTest = null;
+let nextTest = null, nextCatalog = null, nextProxyTest = null, nextProxySave = null;
 let availableModels = [{ id: "fixture-model", test_status: "verified" }, { id: "fixture-new-model", test_status: "busy" },
   ...Array.from({ length: 6 }, (_, index) => ({ id: "fixture-upstream-" + index, test_status: "untested" })),
   { id: "gpt-reserve", hidden: true, test_status: "verified" }, { id: "codex-auto-review", hidden: true, test_status: "untested" }];
@@ -92,12 +93,14 @@ const api = async (method, url, body, options) => {
     return { count: targets.length, targets };
   }
   if (pathname.endsWith("/bulk") && selectionFixture) {
+    if (bulkResponse) return bulkResponse(body.ids);
     return { results: body.ids.map(id=>({id,ok:id!==selectionFixture[500],message:"fixture"})) };
   }
   if (pathname.endsWith("/bulk")) return { results: body.ids.map(id => ({ id, ok: true })), success: body.ids.length, failed: 0 };
   if (method === "PATCH" && body.temp_until && nextPause) {
     const pending = nextPause; nextPause = null; return pending;
   }
+  if (method === "PATCH" && pendingSchedule.has(pathname)) return pendingSchedule.get(pathname).promise;
   if (nextStats && pathname.endsWith("/stats")) { const pending=nextStats; nextStats=null; return pending; }
   if (pathname.endsWith("/stats")) return { summary: usage(892), series: [{ day: "2026-11-02", requests: 892 }], models: [], recent: [], windows: { "5h": usage(1), "7d": usage(2) } };
   if (method === "PUT" && (pathname.endsWith("/4/plan") || pathname.endsWith("/2/plan"))) {
@@ -126,6 +129,7 @@ const api = async (method, url, body, options) => {
   }
   if (pathname.endsWith("/models") && nextCatalog) { const pending = nextCatalog; nextCatalog = null; return pending; }
   if (pathname.endsWith("/models")) return { models: availableModels, source: "upstream", verified_count: 2, allow_custom: true, scan: { running: false }, fetched_at: 1 };
+  if (method === "POST" && pathname.endsWith("/proxies")) return nextProxySave || { ok: true };
   if (/\/proxies\/\d+\/test$/.test(pathname)) {
     if (nextProxyTest) { const pending = nextProxyTest; nextProxyTest = null; return pending; }
     return { ok: true, latency_ms: 123, elapsed_ms: 123, http_status: 401, message: "Connected fixture" };
@@ -225,6 +229,23 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert(initialNodes.some(n => String(n.props["aria-label"]).includes("未返回 5h")));
   assert.equal(calls.filter(call => call.url.endsWith("/sync")).length, 0, "fresh snapshot must not refetch upstream");
   assert.equal(instance.total, 3);
+  const schedule = id => nodesOf(target).find(n => n.props["aria-label"] === "Fixture account " + id + "的调度开关");
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  pendingSchedule.set("/admin/pool/accounts/1", first);
+  pendingSchedule.set("/admin/pool/accounts/2", second);
+  const firstChange = schedule(1).props.onUpdateValue(false);
+  const secondChange = schedule(2).props.onUpdateValue(false);
+  await V.nextTick();
+  assert.equal(schedule(1).props.loading, true);
+  assert.equal(schedule(2).props.loading, true);
+  first.resolve({ ok: true });
+  await firstChange; await V.nextTick();
+  assert.equal(schedule(1).props.loading, false);
+  assert.equal(schedule(2).props.loading, true);
+  second.resolve({ ok: true });
+  await secondChange; await V.nextTick();
+  assert.equal(schedule(2).props.loading, false);
+  pendingSchedule.clear();
   instance.autoSecs = 5;
   const pauses = () => calls.filter(c => c.method === "PATCH" && c.body.temp_until);
   for (const layout of ["list", "cards"]) {
@@ -312,6 +333,19 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.equal(instance.proxyTests[77].running, false);
   assert.equal(instance.proxyTests[77].ok, false);
   assert(textOf(target).includes("fixture connection failure"));
+  const pendingProxy = Promise.withResolvers();
+  nextProxySave = pendingProxy.promise;
+  Object.assign(instance.proxy, { name: "first", url: "http://one.example.test:3128" });
+  const savingProxy = instance.saveProxy();
+  Object.assign(instance.proxy, { name: "second", url: "http://two.example.test:3128" });
+  pendingProxy.resolve({ ok: true });
+  await savingProxy;
+  assert.equal(instance.proxy.name, "second");
+  assert.equal(instance.proxy.url, "http://two.example.test:3128");
+  nextProxySave = null;
+  await instance.saveProxy();
+  assert.equal(instance.proxy.name, "");
+  assert.equal(instance.proxy.url, "");
   instance.proxy.show = false;
   await instance.selectAllResults();
   assert.equal(instance.selected.length, 3);
@@ -336,6 +370,11 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.equal(Object.values(instance.batchFields).some(Boolean), false, "cancelled edits must not follow a new selection");
   assert.equal(instance.batchForm.note, "");
   assert.equal(instance.batchForm.proxy_id, null);
+  const beforeInvalidEdit = calls.length;
+  await instance.runBatch();
+  assert.match(instance.batch.error, /至少一个/);
+  assert.equal(calls.length, beforeInvalidEdit, "invalid local edits should not refresh the pool");
+  assert.equal(instance.selected.length, 0);
   instance.batchFields.concurrency = true;
   instance.batchForm.concurrency = 4;
   await instance.runBatch();
@@ -343,6 +382,14 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.deepEqual(Array.from(secondEdit.ids), [2]);
   assert.deepEqual({ ...secondEdit.changes }, { concurrency: 4 });
   instance.batch.show = false;
+  instance.selected = [1, 2];
+  for (const item of [fixtures[2], fixtures[1]]) {
+    await instance.rowAction("delete", item);
+    await instance.runBatch();
+    assert.deepEqual(Array.from(instance.selected), item.id === 3 ? [1, 2] : [1], "single-row removal preserves other checked rows");
+    instance.batch.show = false;
+  }
+  instance.clearSelection();
   await instance.openDetails(instance.rows[0], "stats"); await V.nextTick();
   assert.equal(instance.detail.stats.summary.requests, 892);
   instance.detail.stats.summary.requests = 0; await V.nextTick();
@@ -1121,6 +1168,17 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   await instance.selectAllResults();
   await instance.openBatch("pause");
   assert.deepEqual(Array.from(instance.batch.targets, t=>t.id),selectionFixture);
+  await V.nextTick();
+  const visibleTargets = () => nodesOf(target).find(n => n.props.class === "pool-target-list");
+  const targetNames = () => nodesOf(visibleTargets()).filter(n => n.type === "strong").map(n => n.text);
+  assert.equal(targetNames().length, 100, "large previews render one page at a time");
+  const turnPreview = p => nodesOf(target).find(n => n.props["aria-label"] === "操作预览分页").props["onUpdate:page"](p);
+  turnPreview(6);
+  await V.nextTick();
+  assert.deepEqual(targetNames(), selectionFixture.slice(500, 600).map(id => "fixture-" + id));
+  turnPreview(11);
+  await V.nextTick();
+  assert.deepEqual(targetNames(), ["fixture-" + selectionFixture.at(-1)]);
   await instance.runBatch();
   const sent = calls.slice(previous);
   assert.deepEqual(sent.filter(c=>c.url.endsWith("/preview")).map(c=>c.body.ids_only?"select":c.body.ids.length),["select",500,500,1]);
@@ -1137,6 +1195,34 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.deepEqual(Array.from(retried.ids),["9007199254740993"]);
   assert.deepEqual(Object.keys(retried.versions),["9007199254740993"]);
   assert.equal(instance.selected.length,0);
+  instance.batch.show = false;
+  selectionFixture = Array.from({length: 201}, (_, i) => 800 + i);
+  let okReads = 0;
+  bulkResponse = ids => ({ results: ids.map(id => ({ id, get ok() { okReads++; return false; }, message: "retry" })) });
+  await instance.selectAllResults();
+  await instance.openBatch("pause");
+  assert.equal(instance.targetPage, 1);
+  await instance.runBatch();
+  await V.nextTick();
+  assert.equal(okReads, 201, "classify each result once, without scanning previous chunks again");
+  assert.deepEqual(Array.from(instance.selected), selectionFixture);
+  assert.equal(instance.visibleFailures.length, 100);
+  nodesOf(target).find(n => n.props["aria-label"] === "失败结果分页").props["onUpdate:page"](3);
+  await V.nextTick();
+  assert.deepEqual(Array.from(instance.visibleFailures, item => item.id), [1000]);
+  instance.batch.show = false;
+  bulkResponse = ids => {
+    if (ids[0] === 900) throw new Error("second batch offline");
+    return { results: ids.map(id => ({ id, ok: id !== 805, message: "retry" })) };
+  };
+  await instance.openBatch("pause");
+  assert.equal(instance.failurePage, 1);
+  await instance.runBatch();
+  assert.equal(instance.batch.error, "second batch offline");
+  assert.equal(instance.batch.done, 100);
+  assert.deepEqual(Array.from(instance.selected), [805, ...selectionFixture.slice(100)]);
+  bulkResponse = null;
+  instance.clearSelection();
   selectionFixture = null;
   instance.batch.show = false;
   instance.filters.status="dead";

@@ -132,11 +132,11 @@ fn build(app: &App, c: &Connection, uid: i64, owner: &str, id: &str) -> Result<(
     let media = app.vault.run(|v| {
         write(v, |tx| {
             if tx.execute(
-                "UPDATE jobs SET state='building' WHERE id=? AND owner=? AND state='queued'",
-                params![id, owner],
+                "UPDATE jobs SET state='building' WHERE id=? AND owner=? AND state='queued' AND expires>?",
+                params![id, owner, now()],
             )? != 1
             {
-                return Err(Error::conflict("资料包已撤销"));
+                return Err(Error::conflict("资料包已撤销或到期"));
             }
             if zero(tx, owner)? {
                 Ok(vec![])
@@ -174,6 +174,22 @@ fn build(app: &App, c: &Connection, uid: i64, owner: &str, id: &str) -> Result<(
         Ok(())
     }))
 }
+fn check_slots(tx: &Connection, owner: &str, at: i64) -> Result<()> {
+    let slots = one(
+        tx,
+        "SELECT count(CASE WHEN state IN ('queued','building') THEN 1 END) pending,
+                count(CASE WHEN state='ready' THEN 1 END) ready
+         FROM jobs WHERE owner=? AND kind='personal' AND expires>?",
+        params![owner, at],
+    )?;
+    if int(&slots["pending"]) > 0 {
+        return Err(Error::conflict("当前已有任务正在生成"));
+    }
+    if int(&slots["ready"]) >= 3 {
+        return Err(Error::conflict("已有三份有效资料包，请先下载或等候到期"));
+    }
+    Ok(())
+}
 pub async fn submit(app: &App, user: &Value, input: &Value) -> Result<Value> {
     app.admit_growth()?;
     let uid = int(&user["id"]);
@@ -188,12 +204,7 @@ pub async fn submit(app: &App, user: &Value, input: &Value) -> Result<Value> {
     app.db.run(move|c|{
         if notify&&!mail::can_notify(c,&u)?{return Err(Error::conflict("请先验证邮箱并确认已配置发信服务"))}
         handle.vault.run(|v|write(v,|tx|{
-            if scalar(tx,"SELECT count(*) FROM jobs WHERE owner=? AND kind='personal' AND state IN ('queued','building')",[&owner])?>0{
-                return Err(Error::conflict("当前已有任务正在生成"))
-            }
-            if scalar(tx,"SELECT count(*) FROM jobs WHERE owner=? AND kind='personal' AND state='ready' AND expires>?",params![owner,now()])?>=3{
-                return Err(Error::conflict("已有三份有效资料包，请先下载或等候到期"))
-            }
+            check_slots(tx,&owner,now())?;
             // Reject a full store before building. The final check uses the
             // encrypted size under the same write lock as the ready transition.
             ensure_capacity(tx,1,disk::budget("EXPORT",1 << 30))?;
@@ -211,7 +222,8 @@ pub async fn submit(app: &App, user: &Value, input: &Value) -> Result<Value> {
             if let Err(err)=build(&worker,c,uid,&owner,&job){
                 let msg=if matches!(err.0,StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE){err.1}else{"生成失败，请核对文件有效期并重试".into()};
                 worker.vault.run(|v|{
-                    v.execute("UPDATE jobs SET state='failed',items=? WHERE id=? AND state IN ('queued','building')",params![json!({"error":msg}).to_string(),job])?;
+                    v.execute("UPDATE jobs SET state=CASE WHEN expires<=? THEN 'expired' ELSE 'failed' END,items=?
+                        WHERE id=? AND state IN ('queued','building')",params![now(),json!({"error":msg}).to_string(),job])?;
                     Ok(())
                 })?;
             }else if notify{
@@ -261,6 +273,24 @@ pub fn download(app: &App, user: &Value, id: &str) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_builds_release_slots_before_maintenance() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(schema::PRIVACY)?;
+        c.execute_batch(
+            "INSERT INTO jobs(id,owner,kind,state,created,expires,items,proof) VALUES
+                ('a','one','personal','building',0,10,'{}',''),
+                ('b','one','personal','queued',0,10,'{}',''),
+                ('c','two','personal','queued',0,11,'{}','')",
+        )?;
+        assert!(check_slots(&c, "one", 9).is_err());
+        check_slots(&c, "one", 10)?;
+        assert!(check_slots(&c, "two", 10).is_err());
+        c.execute("UPDATE jobs SET state='ready', owner='one'", [])?;
+        assert!(check_slots(&c, "one", 9).is_err());
+        check_slots(&c, "one", 10)
+    }
 
     #[test]
     fn export_budget_counts_ciphertext_from_all_owners_but_not_cleanup_tasks() -> Result<()> {

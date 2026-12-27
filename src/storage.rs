@@ -317,10 +317,18 @@ pub enum Row<'a> {
 }
 impl Row<'_> {
     pub fn column_names(&self) -> Vec<&str> {
-        match self {
-            Self::Local(r) => r.as_ref().column_names(),
-            Self::Postgres(r, _) => r.columns().iter().map(|c| c.name()).collect(),
-        }
+        self.columns().collect()
+    }
+    // Borrow names directly on the JSON path instead of allocating a Vec per row.
+    pub(crate) fn columns(&self) -> impl Iterator<Item = &str> {
+        let len = match self {
+            Self::Local(r) => r.as_ref().column_count(),
+            Self::Postgres(r, _) => r.len(),
+        };
+        (0..len).map(move |i| match self {
+            Self::Local(r) => r.as_ref().column_name(i).expect("valid column index"),
+            Self::Postgres(r, _) => r.columns()[i].name(),
+        })
     }
     pub fn get_ref(&self, i: usize) -> Result<ValueRef<'_>> {
         match self {

@@ -191,7 +191,10 @@ async fn dependencies(root: &Path, deps: &Value, room: u64) -> Result<()> {
         let _ = child.kill().await;
         return Err(e);
     }
-    fs::rename(path.join("node_modules"), root.join("node_modules")).map_err(|_| invalid())
+    fs::rename(path.join("node_modules"), root.join("node_modules")).map_err(|_| invalid())?;
+    // Never publish Bun's transient cache as part of the permanent bundle.
+    work.close()
+        .map_err(|_| Error::conflict("依赖暂存清理失败，已停止安装"))
 }
 async fn inspect(app: &App, dir: &Path, meta: &Value) -> Result<Value> {
     let mut worker = runtime::Worker::start(app, dir, text(&meta["kind"]), "", false).await?;
@@ -325,7 +328,7 @@ pub(super) async fn prepare(app: &App, rel: Release, data: Vec<u8>) -> Result<Va
     meta["gateway"] = json!(false);
     meta["example"] = info["magpie"].get("options").cloned().unwrap_or(json!({}));
     if meta["package"] == FINGERPRINT {
-        meta["digest"] = json!(pages::digest(&bundle.join("package"))?);
+        meta["digest"] = json!(pages::digest(&bundle.join("package")).await?);
     } else if meta["kind"] == "page" {
         let file = required(&info["magpie"]["page"], "file")?;
         pages::resource(&bundle.join("package"), file)?;

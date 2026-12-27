@@ -38,12 +38,13 @@
           ? parsed.filter((x) => x && typeof x.id === "string" && Array.isArray(x.turns))
               .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
               .slice(0, MAX_SESSIONS)
-          : [];
+          : null;
       } catch (e) {
-        return [];
+        // A failed read is not an empty history and must not be written back.
+        return null;
       }
     };
-    const writeStoredSessions = (nextList) => {
+    const writeStoredSessions = (nextList, { trimOldest = false } = {}) => {
       const key = storageKey.value;
       if (!key) return false;
       let list = nextList.slice(0, MAX_SESSIONS);
@@ -59,7 +60,7 @@
           return true;
         } catch (e) {
           const isQuota = e && (e.name === "QuotaExceededError" || e.code === 22 || e.code === 1014);
-          if (!isQuota || list.length <= 1) {
+          if (!trimOldest || !isQuota || list.length <= 1) {
             if (!quotaWarned) {
               quotaWarned = true;
               msg.warning("未能保存本机对话，请检查浏览器存储空间");
@@ -102,7 +103,7 @@
       historyOpen.value = false;
     }
     function refresh() {
-      sessions.value = readStoredSessions();
+      sessions.value = readStoredSessions() ?? [];
       if (activeId.value && !sessions.value.some(s => s.id === activeId.value)) {
         reset();
         return false;
@@ -129,6 +130,7 @@
     function save(previous) {
       if ((previous && !current(previous)) || !turns.value.length || !enabled.value || !readPreference()) return null;
       const latest = readStoredSessions();
+      if (!latest) { msg.warning("未能读取本机对话，本轮未保存"); return null; }
       const prior = latest.find(item => item.id === activeId.value);
       if (activeId.value && !prior) { reset(); return null; }
       const now = Date.now();
@@ -139,7 +141,7 @@
         temperature: temperature.value, maxTokens: maxTokens.value,
         updatedAt: now, turns: cloneTurns(turns.value),
       };
-      if (!writeStoredSessions([item, ...latest.filter(s => s.id !== item.id)])) return null;
+      if (!writeStoredSessions([item, ...latest.filter(s => s.id !== item.id)], {trimOldest:true})) return null;
       activeId.value = item.id;
       return ticket();
     }
@@ -152,7 +154,7 @@
       }
       if (!enabled.value || !readPreference()) return;
       const latest = readStoredSessions();
-      const turn = latest.find(item => item.id === t.id)?.turns.find(x => x.rid === rid);
+      const turn = latest?.find(item => item.id === t.id)?.turns.find(x => x.rid === rid);
       if (!turn) return;
       turn.bill = bill;
       writeStoredSessions(latest);
@@ -160,7 +162,7 @@
 
     const selectSession = (item) => {
       if (busy.value || !item) return;
-      item = readStoredSessions().find(s => s.id === item.id);
+      item = readStoredSessions()?.find(s => s.id === item.id);
       if (!item) { refresh(); return; }
       activeId.value = item.id;
       turns.value = cloneTurns(item.turns);
@@ -187,7 +189,7 @@
       const next = renameDraft.value.trim();
       if (next) {
         const latest = readStoredSessions();
-        const target = latest.find((x) => x.id === item.id);
+        const target = latest?.find((x) => x.id === item.id);
         if (target) {
           target.title = next.slice(0, 60);
           target.customTitle = true;
@@ -197,7 +199,10 @@
       cancelRename();
     };
     function removeSession(id) {
-      if (busy.value || !writeStoredSessions(readStoredSessions().filter(x => x.id !== id))) return;
+      if (busy.value) return;
+      const latest = readStoredSessions();
+      if (!latest) return msg.warning("未能读取本机对话，请重试");
+      if (!writeStoredSessions(latest.filter(x => x.id !== id))) return;
       if (activeId.value === id) reset();
       if (renamingId.value === id) cancelRename();
     }

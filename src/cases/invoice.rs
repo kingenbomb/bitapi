@@ -151,6 +151,9 @@ pub(super) fn actions(c: &Connection, a: &Access, r: &Value) -> Result<Vec<&'sta
     })
 }
 pub(super) fn act(c: &Connection, a: &Access, r: &Value, b: &Value) -> Result<Value> {
+    if !b["file"].is_null() {
+        return Err(Error::conflict("票据处理不支持附件"));
+    }
     let id = int(&r["id"]);
     let mut result = id;
     let action = required(b, "action")?;

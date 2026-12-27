@@ -8,7 +8,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub struct Pool {
     loaded: bool,
-    keys: Vec<String>,
+    keys: Arc<Vec<String>>,
     index: usize,
     sessions: HashMap<(i64, String), (String, i64)>,
     last_prune_at: i64,
@@ -64,9 +64,19 @@ impl Pool {
         self.sessions.retain(|_, (k, _)| allowed.contains(k));
         self.cool.retain(|k, _| allowed.contains(k));
         self.wallets.retain(|k, _| allowed.contains(k));
-        self.keys = keys;
+        self.keys = Arc::new(keys);
         self.index = 0;
         self.loaded = true;
+    }
+    // A reload can finish while a request is in flight. The common case
+    // needs only a pointer comparison, even when scanning thousands of keys.
+    fn current(&self, source: &Arc<Vec<String>>, key: &String) -> bool {
+        Arc::ptr_eq(&self.keys, source) || self.keys.contains(key)
+    }
+    fn cool_down(&mut self, source: &Arc<Vec<String>>, key: String, seconds: i64) {
+        if self.current(source, &key) {
+            self.cool.insert(key, now() + seconds);
+        }
     }
     fn next(&mut self, sticky: &(i64, String), tried: &HashSet<String>) -> Result<String> {
         let at = now();
@@ -129,13 +139,23 @@ async fn scan_one(app: &App, key: &str) -> Option<f64> {
     let res = req.send().await.ok()?.error_for_status().ok()?;
     let bytes = gateway::read_response(res).await.ok()?;
     let raw = std::str::from_utf8(&bytes).ok()?;
-    let msg: Value = serde_json::from_str(
+    wallet_reply(raw)
+}
+fn wallet_reply(raw: &str) -> Option<f64> {
+    // An SSE stream can end with a notification or [DONE] after the reply.
+    let parse = |s: &str| {
+        let msg: Value = serde_json::from_str(s).ok()?;
+        (msg.get("id").is_none_or(|id| id == 2)
+            && !msg["result"].is_null()
+            && msg["result"]["isError"] != true)
+            .then_some(msg)
+    };
+    let msg = parse(raw).or_else(|| {
         raw.lines()
             .rev()
-            .find_map(|l| l.strip_prefix("data:"))
-            .unwrap_or(raw),
-    )
-    .ok()?;
+            .filter_map(|line| line.strip_prefix("data:"))
+            .find_map(parse)
+    })?;
     let content: Value =
         serde_json::from_str(msg["result"]["content"][0]["text"].as_str()?).ok()?;
     let v = &content["available_balance"];
@@ -153,16 +173,19 @@ fn scan(app: App) -> Result<Value> {
         pool.total = keys.len();
         let a = app.clone();
         tokio::spawn(async move {
-            futures_util::stream::iter(keys)
+            futures_util::stream::iter(keys.iter())
                 .for_each_concurrent(8, |key| {
                     let app = a.clone();
+                    let source = &keys;
                     async move {
-                        if let Some(value) = scan_one(&app, &key).await
-                            && let Ok(mut p) = app.mcp.lock()
-                            && p.keys.contains(&key)
-                        {
-                            p.wallets.insert(key, (value, now()));
+                        let balance = scan_one(&app, key).await;
+                        if let Ok(mut p) = app.mcp.lock() {
                             p.done += 1;
+                            if let Some(value) = balance
+                                && p.current(source, key)
+                            {
+                                p.wallets.insert(key.clone(), (value, now()));
+                            }
                         }
                     }
                 })
@@ -195,7 +218,10 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
         let keys = tokio::task::spawn_blocking(move || read(&root))
             .await
             .map_err(|_| Error::internal())?;
-        lock()?.replace(keys);
+        let mut pool = lock()?;
+        if !pool.loaded || path == "/mcp/reload" && cx.method == "POST" {
+            pool.replace(keys);
+        }
     }
     if admin {
         let value = match (cx.method.as_str(), path) {
@@ -264,7 +290,10 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
         lock()?.metered += 1
     }
     for _ in 0..4 {
-        let key = lock()?.next(&sticky, &tried)?;
+        let (key, source) = {
+            let mut pool = lock()?;
+            (pool.next(&sticky, &tried)?, pool.keys.clone())
+        };
         tried.insert(key.clone());
         let res = app
             .client
@@ -279,12 +308,12 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
             .send()
             .await;
         let Ok(res) = res else {
-            lock()?.cool.insert(key, now() + 60);
+            lock()?.cool_down(&source, key, 60);
             continue;
         };
         let status = res.status();
         if matches!(status.as_u16(), 401..=403) {
-            lock()?.cool.insert(key, now() + 600);
+            lock()?.cool_down(&source, key, 600);
             continue;
         }
         if cx.method == "DELETE" {
@@ -296,8 +325,9 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty())
+            && let mut pool = lock()?
+            && pool.current(&source, &key)
         {
-            let mut pool = lock()?;
             let at = now();
             let session = (kid, id.to_owned());
             if pool.sessions.len() >= 10_000 && !pool.sessions.contains_key(&session) {
@@ -329,4 +359,37 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
             .into_response());
     }
     Err(Error::upstream("MCP 上游不可用"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallet_event_survives_trailing_notifications_and_done() {
+        let reply = json!({"id":2, "result":{"content":[{"text":r#"{"available_balance":"0"}"#}]}})
+            .to_string();
+        assert_eq!(wallet_reply(&reply), Some(0.));
+        assert_eq!(
+            wallet_reply(&format!(
+                "data: {reply}\r\n\r\ndata: {{\"method\":\"progress\"}}\n\ndata: [DONE]\n"
+            )),
+            Some(0.)
+        );
+        assert_eq!(wallet_reply(&reply.replace("\"id\":2", "\"id\":1")), None);
+    }
+
+    #[test]
+    fn late_failure_does_not_add_removed_channels_to_cooldown() {
+        let mut pool = Pool::default();
+        pool.replace(vec!["removed".into(), "active".into()]);
+        let source = pool.keys.clone();
+        pool.replace(vec!["active".into()]);
+        pool.cool_down(&source, "removed".into(), 60);
+        pool.cool_down(&source, "active".into(), 60);
+        assert_eq!(
+            pool.snapshot(true)["by_status"],
+            json!({"active":0,"cooldown":1})
+        );
+    }
 }

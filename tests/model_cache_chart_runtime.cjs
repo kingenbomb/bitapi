@@ -10,8 +10,9 @@ const context = { console, ref: value => ({ value }), computed: getter => ({ get
   watch() {}, onMounted(fn) { mounted.push(fn); }, onUnmounted() {}, h() {},
   ResizeObserver: class { constructor(callback) { resize = callback; } observe() {} disconnect() {} },
   nf: n => String(n), kf: n => String(n), fmt: (n, digits) => n.toFixed(digits),
-  usd: n => "$" + n.toFixed(4), modelChip() {}, api() { throw Error("Unexpected network call"); } };
+  modelChip() {}, api() { throw Error("Unexpected network call"); } };
 vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf("  const chargeFormat ="), source.indexOf("  function normUsage(")), context);
 vm.runInContext(source.slice(start, end) + "\nthis.panel = ModelCachePanel;", context);
 const view = context.panel.setup({ scope: "site", defaultRange: "week" });
 const day = { date: "2026-11-04", requests: 1, input_tokens: 83280, output_tokens: 2580,
@@ -38,6 +39,7 @@ assert.equal(view.metricText({ ...day, cache_tokens: null }, view.metricDefs[4])
 assert.equal(view.metricText({ ...day, total_input_tokens: 100 }, view.metricDefs[4]), "未提供");
 assert.equal(view.money(null), "未提供");
 assert.equal(view.money(0), "$0.0000");
+assert.equal(view.money(.0000007), "$0.0000007");
 assert.equal(view.layout.value, "tracks");
 const [inputs, outputs, writes, reads, hits] = view.tracks.value;
 assert.equal(inputs.series[0].paths.length, 2);

@@ -200,7 +200,11 @@ pub fn list(c: &Connection, cx: &Call, summary: bool) -> Result<Value> {
             ("auth_type", "auth_type=?"),
             ("email", "instr(lower(actor_email),lower(?))>0"),
             ("event", "instr(lower(event),lower(?))>0"),
-            ("method", "substr(action,1,instr(action,' ')-1)=?"),
+            // Legacy action labels may not include an HTTP method and path.
+            (
+                "method",
+                "CASE WHEN instr(action,' ')>0 THEN substr(action,1,instr(action,' ')-1) END=?",
+            ),
             ("since", "at>=?"),
             ("until", "at<?"),
         ] {

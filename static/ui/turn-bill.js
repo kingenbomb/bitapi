@@ -38,7 +38,7 @@
           <span v-for="seg in bill.segs" :key="seg.key"><i :class="seg.cls"/>{{ seg.label }} {{ kf(seg.tokens) }}</span>
         </div>
       </div>
-      <div class="studio-bill-table-wrap">
+      <div v-if="bill.rows.length" class="studio-bill-table-wrap">
         <table class="studio-bill-table">
           <thead><tr><th>计费项</th><th>单价</th><th>用量</th><th>小计</th></tr></thead>
           <tbody>
@@ -180,6 +180,8 @@
       let px = null, perPrice = null, units = null, listCost = null, actualCost = null;
       let writes = b?.writes;
       let frt = t.frt, ms = t.ms;
+      const hasTokens = b?.settled || [t.usage?.prompt_tokens, t.usage?.input_tokens,
+        t.usage?.completion_tokens, t.usage?.output_tokens].some(n => n != null);
       if (b && b.settled) {
         settled = true;
         mode = b.mode || "per_token";
@@ -191,7 +193,7 @@
         oTok = Number(b.o || 0);
         crTok = Number(b.cacheRead || 0);
         cwTok = Number(b.cacheWrite || 0);
-        ctxTok = b.ctx != null ? Number(b.ctx) : (iTok + crTok + cwTok + oTok);
+        ctxTok = b.ctx != null ? Number(b.ctx) : (iTok + crTok + cwTok);
         px = b.px || null;
         perPrice = b.perPrice;
         units = b.units;
@@ -213,7 +215,7 @@
           units = 1;
           listCost = perPrice;
           actualCost = free ? 0 : perPrice * ratio;
-        } else if (!perReq && m && (m.input_price != null || m.output_price != null)) {
+        } else if (hasTokens && !perReq && m && (m.input_price != null || m.output_price != null)) {
           px = { i: m.input_price, o: m.output_price, cr: m.cache_read_price, cw: m.cache_write_price };
           const baseWrite = px.cw ?? px.i;
           writes = cacheWriteParts({...u, px:{...px, cw30:baseWrite, cw12:baseWrite == null ? null : baseWrite * 2}});
@@ -239,7 +241,7 @@
           tokens: (units || 1) + " 次",
           sub: listCost != null ? fmtBillUsd(listCost) : "—",
         });
-      } else {
+      } else if (hasTokens) {
         if (iTok > 0 || !segs.length) {
           const p = px?.i;
           rows.push({
@@ -294,6 +296,9 @@
         && (t.usage || (t.rid && !t.err) || t.bill)) ? billOf(t) : null
     ));
     const sheetBill = computed(() => billSheetTurn.value ? billOf(billSheetTurn.value) : null);
+    watch(() => billSheetTurn.value?.bill?.mode, mode => {
+      if (mode === "unmetered") billSheetTurn.value = null;
+    });
     watch([() => history.storageKey, () => history.activeId], () => { billSheetTurn.value = null; });
     onUnmounted(() => {
       disposed = true;

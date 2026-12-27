@@ -4,17 +4,20 @@ use crate::{db::*, *};
 use rusqlite::params;
 
 pub(crate) fn terms(c: &Connection, owner: i64) -> Result<Value> {
-    let r=one(c,"SELECT r.id,r.trigger,r.rate,t.spec FROM referral_rules r LEFT JOIN referral_terms t ON t.revision=r.id
+    let r=one(c,"SELECT r.id revision,r.trigger,r.rate,t.spec FROM referral_rules r LEFT JOIN referral_terms t ON t.revision=r.id
         WHERE owner=? ORDER BY id DESC LIMIT 1",[owner])?;
-    if r.is_null() {
-        return Ok(json!({"revision":0}));
+    Ok(decode_terms(&r))
+}
+fn decode_terms(r: &Value) -> Value {
+    if r["revision"].is_null() {
+        return json!({"revision":0});
     }
     let mut v = decode(
         &r["spec"],
         json!({"trigger":r["trigger"],"rate":r["rate"],"legacy":true}),
     );
-    v["revision"] = r["id"].clone();
-    Ok(v)
+    v["revision"] = r["revision"].clone();
+    v
 }
 // The three original switches are read as settings only. No external code is loaded.
 fn configured(name: &str, old: &str) -> bool {
@@ -200,16 +203,19 @@ pub fn invite(c: &Connection, u: &Value) -> Result<Value> {
 }
 pub fn account(c: &Connection, uid: i64) -> Result<Value> {
     let personal = terms(c, uid)?;
-    let tasks = rows(
+    let mut tasks = rows(
         c,
         "SELECT revision,trigger,result,created_at,ledger_id,json_extract(spec,'$.amount') amount FROM referral_tasks WHERE owner=? ORDER BY invitee DESC",
         [uid],
     )?;
-    let rebates = rows(
+    let mut rebates = rows(
         c,
         "SELECT id,revision,round(amount-coalesce((SELECT sum(x.amount) FROM rebate_recoveries x WHERE x.order_id=order_rebates.order_id),0),8) amount,rate,created_at,ledger_id,transferred_at,reversed_at FROM order_rebates WHERE owner=? ORDER BY id DESC",
         [uid],
     )?;
+    for item in tasks.iter_mut().chain(&mut rebates) {
+        portal::preserve_large_ids(item, &["id", "revision", "ledger_id"]);
+    }
     let available = wallet::total(
         rebates
             .iter()
@@ -264,7 +270,7 @@ fn set_consumption(c: &Connection, b: &Value, actor: i64) -> Result<Value> {
         return Err(Error::bad("分成比例须大于 0"));
     }
     let current = consumption(c, &Value::Null)?;
-    if b["revision"] != current["revision"] {
+    if portal::record_id(&b["revision"]) != current["revision"].as_i64() {
         return Err(Error::conflict("消费分成已更新，请刷新"));
     }
     let revision = int(&current["revision"]);
@@ -274,7 +280,10 @@ fn set_consumption(c: &Connection, b: &Value, actor: i64) -> Result<Value> {
     {
         return Ok(current);
     }
-    let v = json!({"enabled":enabled,"percent":percent,"revision":revision+1,"actor":actor,"updated_at":now()});
+    let next = revision
+        .checked_add(1)
+        .ok_or_else(|| Error::conflict("消费分成版本超出范围"))?;
+    let v = json!({"enabled":enabled,"percent":percent,"revision":next,"actor":actor,"updated_at":now()});
     put_setting(c, "referral_consumption", &v)?;
     Ok(v)
 }
@@ -293,7 +302,7 @@ fn save(c: &Connection, actor: i64, owner: i64, b: &Value, legacy: bool) -> Resu
         return Err(Error::missing());
     }
     let old = terms(c, owner)?;
-    if !legacy && b["revision"] != old["revision"] {
+    if !legacy && portal::record_id(&b["revision"]) != old["revision"].as_i64() {
         return Err(Error::conflict("规则已更新，请刷新"));
     }
     let mut spec = json!({});
@@ -413,13 +422,20 @@ fn users(c: &Connection, cx: &Call) -> Result<Value> {
     let mut items = rows(
         c,
         &format!(
-            "SELECT u.id,u.email,u.display_name name,u.aff_code original_code,u.status{filter} ORDER BY u.id DESC LIMIT 20 OFFSET ?4"
+            "SELECT u.id,u.email,u.display_name name,u.aff_code original_code,u.status,
+                r.id revision,r.trigger,r.rate,t.spec{filter} ORDER BY u.id DESC LIMIT 20 OFFSET ?4"
         ),
         params![id, custom, q, cx.page().1],
     )?;
     for u in &mut items {
-        crate::portal::preserve_large_ids(u, &["id"]);
-        u["terms"] = terms(c, int(&u["id"]))?;
+        let mut terms = decode_terms(u);
+        portal::preserve_large_ids(&mut terms, &["revision"]);
+        let row = u.as_object_mut().unwrap();
+        for key in ["revision", "trigger", "rate", "spec"] {
+            row.remove(key);
+        }
+        portal::preserve_large_ids(u, &["id"]);
+        u["terms"] = terms;
     }
     Ok(json!({"items":items,"total":total}))
 }
@@ -465,19 +481,22 @@ fn history(c: &Connection, cx: &Call) -> Result<Value> {
             row["spec"] = decode(&row["spec"], Value::Null);
         }
     }
-    let consumption = consumption(c, &Value::Null)?;
+    let mut consumption = consumption(c, &Value::Null)?;
+    portal::preserve_large_ids(&mut consumption, &["revision", "actor"]);
     let id = owner.unwrap_or(0);
     let personal = terms(c, id)?;
+    let mut global_rule = terms(c, 0)?;
+    portal::preserve_large_ids(&mut global_rule, &["revision"]);
     Ok(
-        json!({"total":total,"items":items,"global_rule":terms(c,0)?,"owner":owner,"rule":rule(c,id,&personal)?,
+        json!({"total":total,"items":items,"global_rule":global_rule,"owner":owner,"rule":rule(c,id,&personal)?,
         "fixed":fixed(c,&personal)?,"defaults":defaults(c)?,"consumption":consumption}),
     )
 }
 pub fn handle(c: &Connection, cx: &Call, actor: i64, tail: &[&str]) -> Result<Value> {
     let b = &cx.body;
     match (cx.method.as_str(), tail) {
-        ("GET", []) => history(c, cx),
-        ("GET", ["users"]) => users(c, cx),
+        ("GET", []) => read_snapshot(c, |tx| history(tx, cx)),
+        ("GET", ["users"]) => read_snapshot(c, |tx| users(tx, cx)),
         ("PUT", ["consumption"]) => write(c, |tx| set_consumption(tx, b, actor)),
         ("PUT", ["users", id]) => write(c, |tx| {
             save(

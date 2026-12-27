@@ -1128,6 +1128,55 @@ test('GPT reauthorization updates only the selected large account ID', async t =
   }
 });
 
+test('pricing preserves adjacent large group IDs across save, preview, merge and model selection', async t => {
+  const { start, dir } = fixture(t);
+  const login = {email:'pricing-group@example.org',password:'pricing-group-local'};
+  const {api} = await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token} = await api('/api/login', login);
+  const low = '9007199254740992', high = '9007199254740993';
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    db.prepare('INSERT INTO groups(id,name) VALUES(?,?),(?,?)').run(BigInt(low),'lower',BigInt(high),'higher');
+  } finally { db.close(); }
+  const price = '/api/admin/pricing', model_pattern = 'precise-demo';
+  const rule = {model_pattern, billing_mode:'token', output_price:7};
+  await api('/api/admin/channels',{name:'local-price',base_url:'http://127.0.0.1:1/v1',models:[model_pattern]},token);
+  for (const [group_id,input_price] of [[null,1],[low,2],[high,3]]) {
+    await api(price, {...rule,group_id,input_price},token);
+  }
+  const {previous} = await api(price+'/preview',{rule:{...rule,group_id:high,input_price:4}},token);
+  assert.equal(previous.group_id_str, high);
+  assert.equal(previous.input_price, 3);
+  const merged = await api(price+'/import',{pricing:[{model_pattern,group_id:high,notes:'only higher'}]},token);
+  assert.equal(merged.imported, 1);
+  for (const [gid,name,amount] of [[low,'lower',2],[high,'higher',3]]) {
+    const {pricing} = await api(price+'?group_id='+gid, null, token);
+    assert.equal(pricing.length,1);
+    assert.equal(pricing[0].group_id_str,gid);
+    assert.equal(pricing[0].input_price,amount);
+    assert.equal(pricing[0].output_price,7);
+    assert.equal(pricing[0].notes==='only higher',gid===high);
+    const {group,models} = await api('/api/admin/models?group_id='+gid,null,token);
+    assert.equal(group.id_str,gid);
+    assert.equal(group.name,name);
+    assert.equal(models.find(r=>r.model===model_pattern).price.group_id_str,gid);
+  }
+  const all = (await api(price,null,token)).pricing;
+  assert.equal(all.find(r=>r.model_pattern===model_pattern && r.group_id==null).input_price,1);
+  const history = '/api/admin/catalog/history?kind=price';
+  const {changes} = await api(history,null,token);
+  assert.equal(changes[0].before.group_id_str,high);
+  assert.equal(changes[0].after.group_id_str,high);
+  const cursor = '9223372036854775807';
+  const archive = new DatabaseSync(path.join(dir,'fixture.db'));
+  try {
+    archive.prepare('UPDATE catalog_changes SET id=? WHERE id=?').run(BigInt(cursor),changes[0].id);
+  } finally { archive.close(); }
+  assert.equal((await api(history+'&limit=1',null,token)).changes[0].id_str,cursor);
+  assert.equal((await api(history+'&before='+cursor,null,token)).changes[0].id,changes[1].id);
+});
+
 test('pool selections keep adjacent large IDs through preview, retry and execution', async t => {
   const {start,dir}=fixture(t);
   const login={email:'precise-account@example.org',password:'local-fixture-test'};

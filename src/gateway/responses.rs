@@ -66,7 +66,13 @@ pub(super) async fn prepare(app: &App, cx: &mut Call) -> Result<History> {
             _ => return Err(Error::bad("input 必须是文本或数组")),
         }
         if h.preferred.is_some() {
-            cx.body["input"] = json!(h.input)
+            // A non-storing continuation needs the merged context only for
+            // this request. Do not retain another full copy during streaming.
+            cx.body["input"] = Value::Array(if h.owner.is_empty() {
+                std::mem::take(&mut h.input)
+            } else {
+                h.input.clone()
+            });
         }
     }
     if !cx.path.ends_with("/compact") {

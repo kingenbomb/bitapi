@@ -1159,16 +1159,11 @@ impl RequestState {
                 ));
             }
             let msg = choice.get("delta").unwrap_or(&choice["message"]);
-            for part in [
-                protocol::reply_text(msg),
-                &msg["reasoning_content"],
-                &msg["reasoning"],
-                &choice["text"],
-            ] {
-                if let Some(s) = part.as_str() {
-                    self.out.output.push_str(s);
-                }
+            for part in protocol::reply_text(msg) {
+                self.out.output.push_str(part);
             }
+            self.out.output.push_str(protocol::reply_reasoning(msg));
+            self.out.output.push_str(text(&choice["text"]));
             for t in msg["tool_calls"].as_array().into_iter().flatten() {
                 self.out.output.push_str(text(&t["function"]["name"]));
                 self.out.output.push_str(text(&t["function"]["arguments"]));
@@ -1603,12 +1598,26 @@ fn stream_required(status: u16, body: &[u8]) -> bool {
     };
     let code = text(&v["error"]["code"]).to_ascii_lowercase();
     let message = text(&v["error"]["message"]).to_ascii_lowercase();
-    code.contains("stream_required")
-        || code.contains("stream required")
-        || message.contains("stream_required")
-        || message.contains("stream is required")
-        || message.contains("stream must be true")
-        || message.contains("streaming is required")
+    // "upstream is required" describes a different problem. A substring
+    // match there would submit the request a second time without cause.
+    let explicit = |s: &str, phrase: &str| {
+        let boundary = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+        s.match_indices(phrase).any(|(i, _)| {
+            s[..i].chars().next_back().is_none_or(boundary)
+                && s[i + phrase.len()..].chars().next().is_none_or(boundary)
+        })
+    };
+    ["stream_required", "stream required"]
+        .iter()
+        .any(|phrase| explicit(&code, phrase))
+        || [
+            "stream_required",
+            "stream is required",
+            "stream must be true",
+            "streaming is required",
+        ]
+        .iter()
+        .any(|phrase| explicit(&message, phrase))
 }
 
 enum Upload<'a> {
@@ -1670,7 +1679,10 @@ async fn compatible_request(
             .into());
     }
     payload["stream"] = json!(true);
-    payload["stream_options"] = json!({"include_usage":true});
+    if !payload["stream_options"].is_object() {
+        payload["stream_options"] = json!({});
+    }
+    payload["stream_options"]["include_usage"] = json!(true);
     let res = route
         .send_request(build(&payload)?)
         .await
@@ -1898,6 +1910,23 @@ struct Invocation {
     reserved: bool,
 }
 
+// Check the translated history as well as the current tool declarations.
+// Responses and Messages can continue a tool turn without declaring it again.
+fn needs_tool_history(body: &Value) -> bool {
+    body["functions"].as_array().is_some_and(|v| !v.is_empty())
+        || body["function_call"].is_object()
+        || body["tool_choice"] == "required"
+        || body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|m| {
+                matches!(text(&m["role"]), "tool" | "function")
+                    || m["function_call"].is_object()
+                    || m["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty())
+            })
+        })
+}
+
 async fn forward(
     app: App,
     request: &mut Invocation,
@@ -1955,6 +1984,9 @@ async fn forward(
     {
         return Err(Error::bad("messages 不能为空"));
     }
+    let needs_tools = cx.body["tools"].as_array().is_some_and(|v| !v.is_empty())
+        || cx.body["tool_choice"].is_object()
+        || kind == "chat" && needs_tool_history(&body);
     let image_edit = cx.image_edit.take();
     let is_image_edit = image_edit.is_some();
     let cx = request.call.clone();
@@ -1973,6 +2005,7 @@ async fn forward(
             let check = guard::prepare(&worker, c, &who, &q, &rid)?;
             let payer = if who.team.is_null() { who.uid } else { 0 };
             let reserve = move |c: &Connection| {
+                who.renew_bound(c)?;
                 let mut empty = false;
                 let result = db::wallet_write(c, payer, |tx| {
                     let who = Identity::load(tx, &q, &worker)?;
@@ -1998,9 +2031,7 @@ async fn forward(
                     let image_tool = q.body["tools"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|t| t["type"] == "image_generation"));
-                    if q.body["tools"].as_array().is_some_and(|v| !v.is_empty())
-                        || q.body["tool_choice"].is_object()
-                    {
+                    if needs_tools {
                         choices.retain(|r| {
                             edition::current()
                                 .channels
@@ -2300,10 +2331,7 @@ async fn forward(
                 return ctx.fail(e).await;
             }
         };
-        if kind == "speech"
-            && (mime.starts_with("audio/") || mime.starts_with("application/octet-stream"))
-            && !raw.is_empty()
-        {
+        if kind == "speech" && audio::valid_speech(&mime, &raw) {
             ctx.finish("done").await?;
             return Ok(([(header::CONTENT_TYPE, mime)], raw).into_response());
         }
@@ -2330,6 +2358,8 @@ async fn forward(
         ctx.record(&mut v)
     };
     if recorded.is_err()
+        // A speech request succeeds only in the binary response path above.
+        || kind == "speech"
         || kind == "predictions" && v["predictions"].is_null() && v["data"].is_null()
         || kind == "transcription" && !v["text"].is_string()
         || kind == "compact" && !v["output"].is_array()
@@ -3716,6 +3746,38 @@ mod tests {
     }
 
     #[test]
+    fn tool_history_requires_capable_routes_without_fresh_tool_declarations() {
+        for (wire, input) in [
+            (
+                Wire::Chat,
+                json!({"messages":[{"role":"assistant","tool_calls":[{"id":"a"}]}]}),
+            ),
+            (
+                Wire::Chat,
+                json!({"messages":[{"role":"function","name":"run","content":"ok"}]}),
+            ),
+            (Wire::Chat, json!({"functions":[{"name":"run"}]})),
+            (
+                Wire::Chat,
+                json!({"messages":[{"role":"assistant","function_call":{"name":"f"}}]}),
+            ),
+            (
+                Wire::Messages,
+                json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}]}),
+            ),
+            (
+                Wire::Responses,
+                json!({"input":[{"type":"function_call","name":"run","call_id":"a","arguments":"{}"}]}),
+            ),
+        ] {
+            assert!(needs_tool_history(&wire.request(&input).unwrap()));
+        }
+        assert!(!needs_tool_history(
+            &json!({"messages":[{"role":"assistant","content":"hi","tool_calls":[]}],"tool_choice":"none"})
+        ));
+    }
+
+    #[test]
     fn stream_required_detection_is_explicit_and_bounded_by_status() {
         assert!(stream_required(
             400,
@@ -3725,6 +3787,18 @@ mod tests {
             422,
             br#"{"error":{"message":"stream is required"}}"#
         ));
+        assert!(stream_required(
+            400,
+            br#"{"error":{"message":"Request rejected: Stream must be true."}}"#
+        ));
+        for message in [
+            "upstream is required",
+            "upstream must be true",
+            "stream_required_fields",
+        ] {
+            let body = json!({"error":{"code":"upstream_required","message":message}});
+            assert!(!stream_required(400, body.to_string().as_bytes()));
+        }
         assert!(!stream_required(
             400,
             br#"{"error":{"message":"invalid model"}}"#

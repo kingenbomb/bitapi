@@ -1543,17 +1543,27 @@
       const activeDate = ref(null), trendRoot = ref(null);
       const chartWidth = ref(960);
       let chartObserver;
-      let sequence = 0, trendSequence = 0;
+      let summaryRequest, trendRequest;
       const label = props.scope === "site" ? "全站" : "个人";
+      const hasSummary = v => Number.isSafeInteger(v?.summary?.requests) && v.summary.requests >= 0;
+      const hasSeries = v => hasSummary(v) && Array.isArray(v.series) &&
+        (!v.summary.requests || v.series.length > 0) && v.series.every(day => typeof day?.date === "string");
       const load = async () => {
-        const current = ++sequence;
+        summaryRequest?.abort();
+        trendRequest?.abort();
+        summaryRequest = new AbortController();
+        const {signal} = summaryRequest;
         loading.value = true; error.value = ""; data.value = null; page.value = 1;
         try {
           const path = props.scope === "site" ? "/admin/usage/cache" : "/usage/cache";
-          const result = await api("GET", path + "?range=" + range.value, undefined, { timeout: 20000 });
-          if (current === sequence) data.value = result;
-        } catch (e) { if (current === sequence) error.value = e.message; }
-        finally { if (current === sequence) loading.value = false; }
+          const result = await api("GET", path + "?range=" + range.value, undefined,
+            { signal, timeout: 20000, timeoutMessage: "缓存统计加载超时，请重试" });
+          if (signal.aborted) return;
+          if (!hasSummary(result) || !Array.isArray(result.models) || !Number.isSafeInteger(result.as_of) ||
+              result.range !== range.value) throw new Error("缓存统计响应不完整，请重试");
+          data.value = result;
+        } catch (e) { if (!signal.aborted) error.value = e.message; }
+        finally { if (!signal.aborted) { summaryRequest = null; loading.value = false; } }
       };
       onMounted(load);
       onMounted(() => {
@@ -1564,7 +1574,7 @@
       });
       watch(range, load);
       watch([data, trendModels], loadTrend);
-      onUnmounted(() => { sequence++; trendSequence++; chartObserver?.disconnect(); });
+      onUnmounted(() => { summaryRequest?.abort(); trendRequest?.abort(); chartObserver?.disconnect(); });
       const models = computed(() => (data.value?.models || []).filter(row =>
         !search.value.trim() || String(row.model || "").toLowerCase().includes(search.value.trim().toLowerCase())));
       watch(search, () => { page.value = 1; });
@@ -1585,19 +1595,26 @@
         class: "model-cache-number", title: "缓存数据覆盖 " + row[coverage] + " / " + row.requests + " 次请求",
       }, count(row[field]) + (row[field] != null && row[coverage] < row.requests ? " *" : ""));
       async function loadTrend() {
-        const current = ++trendSequence;
+        trendRequest?.abort();
         trend.value = null; trendError.value = ""; activeDate.value = null;
         const snapshot = data.value;
         if (!snapshot) { trendLoading.value = false; return; }
+        trendRequest = new AbortController();
+        const {signal} = trendRequest;
         trendLoading.value = true;
         try {
           const base = props.scope === "site" ? "/admin/usage/cache/trend" : "/usage/cache/trend";
           const query = "?range=" + snapshot.range + "&as_of=" + snapshot.as_of +
             trendModels.value.map(model => "&models=" + encodeURIComponent(model)).join("");
-          const result = await api("GET", base + query, undefined, { timeout: 20000 });
-          if (current === trendSequence) trend.value = result;
-        } catch (e) { if (current === trendSequence) trendError.value = e.message; }
-        finally { if (current === trendSequence) trendLoading.value = false; }
+          const result = await api("GET", base + query, undefined,
+            { signal, timeout: 20000, timeoutMessage: "缓存趋势加载超时，请重试" });
+          if (signal.aborted) return;
+          if (!hasSeries(result) || (trendModels.value.length && (!Array.isArray(result.model_series) ||
+              result.model_series.length !== trendModels.value.length || !result.model_series.every(hasSeries))))
+            throw new Error("缓存趋势响应不完整，请重试");
+          trend.value = result;
+        } catch (e) { if (!signal.aborted) trendError.value = e.message; }
+        finally { if (!signal.aborted) { trendRequest = null; trendLoading.value = false; } }
       }
       const trendTime = seconds => new Date(seconds * 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
       const trendOptions = computed(() => {
@@ -1654,7 +1671,7 @@
         const text = metric.percent ? fmt(value, 1) + "%" : full ? nf(value) : kf(value);
         return text + ((metric.coverage && row[metric.coverage] < row.requests || metric.percent && row.cache_rows < row.requests) ? " *" : "");
       };
-      const money = value => value == null ? "未提供" : usd(value);
+      const money = value => value == null ? "未提供" : usageAmount(value);
       const dayTip = row => [row.date, ...chartSeries.value.map(item => {
         const daily = item.byDate.get(row.date);
         return item.label + "：" + (daily?.requests
@@ -1965,6 +1982,7 @@
       const path = props.scope === "site" ? "/admin/usage/live" : "/usage/live";
       const stats = ref(null);
       const failed = ref(false);
+      const {signal, currentSession} = usePageSession();
       let loading = false, timer = null;
       const items = [
         { key: "today_cost", label: "用量", hint: label + "今日用量金额 · 北京时间 00:00 起 · 美元" },
@@ -1972,11 +1990,13 @@
         { key: "tpm", label: "TPM", hint: label + "最近 60 秒已记录 Token 数，含缓存" },
       ];
       const refresh = async () => {
-        if (loading || document.hidden || !token()) return;
+        if (loading || document.hidden || !token() || !currentSession()) return;
         loading = true;
         try {
-          stats.value = await api("GET", path, undefined, { timeout: 10000 });
-          failed.value = false;
+          const result = await api("GET", path, undefined, { signal, timeout: 10000 });
+          if (!currentSession()) return;
+          failed.value = !items.every(item => Number.isFinite(result?.[item.key]));
+          if (!failed.value) stats.value = result;
         } catch (_) { failed.value = true; }
         finally { loading = false; }
       };
@@ -1990,7 +2010,7 @@
         document.removeEventListener("visibilitychange", refresh);
       });
       const value = (item) => !stats.value || failed.value ? "—"
-        : item.key === "today_cost" ? "$" + fmt(stats.value.today_cost, 4) : nf(stats.value[item.key]);
+        : item.key === "today_cost" ? usageAmount(stats.value.today_cost) : nf(stats.value[item.key]);
       const hint = (item) => failed.value ? label + "统计暂不可用，稍后自动刷新"
         : item.hint + " · 每 5 秒刷新";
       return { items, value, hint, label };
@@ -2007,7 +2027,7 @@
     Load, useFetch, when, options, rangeOptions, since, listStart,
     LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
     selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, useAdminDraftGuard, userLookup, adminPath,
-    isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreMemberIds, keyRecords, loadKeys, poolStateLabel,
+    isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreIdList, restoreMemberIds, keyRecords, loadKeys, poolStateLabel,
     BASE: BASE, api: api, qs: qs, download: download, isTransportError: error => transportErrors.has(error),
     token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders, captureSession,
     usePageSession, sessionSignal, resetSessionUI,

@@ -295,6 +295,12 @@ impl Identity {
         let list = &self.key["allowed_models"];
         list.as_array().is_some_and(Vec::is_empty) || keys::matches_name(list, model)
     }
+    pub(crate) fn renew_bound(&self, c: &Connection) -> Result<()> {
+        if self.kid > 0 && self.team.is_null() && self.plan["auto_renew"] == 1 {
+            subscriptions::renew_bound(c, self.uid, self.kid, &self.plan, now())?;
+        }
+        Ok(())
+    }
     fn check_quota(&self, c: &Connection) -> Result<()> {
         let g = &self.group;
         if !self.plan.is_null() || g["billing_policy"] != "quota" {
@@ -1079,11 +1085,21 @@ impl PendingRecovery {
 }
 pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
     let at = now();
-    let expired = rows(
-        c,
-        "SELECT DISTINCT user_id FROM wallet_grants WHERE expires_at<=?1 AND remaining>0 AND (?2 IS NULL OR user_id=?2)",
-        params![at, owner],
-    )?;
+    // A personal statement should seek that owner's grants via ix_grant_user.
+    // Only the maintenance sweep needs to read grants for every account.
+    let expired = if let Some(uid) = owner {
+        rows(
+            c,
+            "SELECT DISTINCT user_id FROM wallet_grants WHERE user_id=? AND expires_at<=? AND remaining>0",
+            params![uid, at],
+        )?
+    } else {
+        rows(
+            c,
+            "SELECT DISTINCT user_id FROM wallet_grants WHERE expires_at<=? AND remaining>0",
+            [at],
+        )?
+    };
     for row in expired {
         let uid = int(&row["user_id"]);
         write(c, |tx| {

@@ -190,7 +190,13 @@ pub fn is_transient_directory(path: &Path) -> bool {
 // interrupted removal can then be retried and stays out of recovery backups.
 fn discard(path: &Path) -> io::Result<()> {
     for name in ["scratch", "bundle"] {
-        if let Err(error) = fs::remove_dir_all(path.join(name))
+        let child = path.join(name);
+        if let Ok(info) = fs::symlink_metadata(&child)
+            && !info.is_dir()
+        {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        if let Err(error) = fs::remove_dir_all(child)
             && error.kind() != io::ErrorKind::NotFound
         {
             return Err(error);
@@ -200,6 +206,7 @@ fn discard(path: &Path) -> io::Result<()> {
 }
 
 fn prune(parent: &Path, at: SystemTime) -> io::Result<()> {
+    let mut result = Ok(());
     for entry in fs::read_dir(parent)? {
         let path = entry?.path();
         if marked(&path).unwrap_or(false)
@@ -212,10 +219,13 @@ fn prune(parent: &Path, at: SystemTime) -> io::Result<()> {
                 .is_ok_and(|age| age >= STALE)
             && marker.try_lock().is_ok()
         {
-            discard(&path)?;
+            // One busy or damaged directory must not block all later leases.
+            if let Err(error) = discard(&path) {
+                result = Err(error);
+            }
         }
     }
-    Ok(())
+    result
 }
 
 pub(super) async fn cleanup(app: &App) {
@@ -257,6 +267,18 @@ mod tests {
         assert!(is_transient_directory(&dir));
         assert!(!is_transient_directory(&root.join("fingerprint-data")));
         Ok(())
+    }
+
+    #[test]
+    fn failed_removal_leaves_its_marker_but_does_not_block_other_leases() {
+        let root = tempfile::tempdir().unwrap();
+        let blocked = create_stage(root.path()).unwrap().keep();
+        fs::write(blocked.join("scratch"), b"busy").unwrap();
+        let other = create_stage(root.path()).unwrap().keep();
+        let at = SystemTime::now() + STALE + Duration::from_secs(10);
+        assert!(prune(root.path(), at).is_err());
+        assert!(marked(&blocked).unwrap());
+        assert!(!other.exists());
     }
 
     #[test]

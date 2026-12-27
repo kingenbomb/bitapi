@@ -63,7 +63,13 @@ fn files(dir: &Path, root: &Path, map: &mut BTreeMap<String, PathBuf>) -> Result
     }
     Ok(())
 }
-pub(super) fn digest(root: &Path) -> Result<String> {
+pub(super) async fn digest(root: &Path) -> Result<String> {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || package_digest(&root))
+        .await
+        .map_err(|_| invalid())?
+}
+fn package_digest(root: &Path) -> Result<String> {
     let mut list = BTreeMap::new();
     files(root, root, &mut list)?;
     for n in [
@@ -167,6 +173,11 @@ pub(super) struct Service {
     info: Value,
     bundle: String,
 }
+impl Service {
+    fn matches(&self, item: &Value) -> bool {
+        self.bundle == item["bundle"] && self.worker.alive()
+    }
+}
 pub(super) fn running(app: &App) -> bool {
     app.market
         .service
@@ -181,7 +192,7 @@ pub(super) async fn resume(app: &App) -> Result<()> {
 }
 async fn start(app: &App, item: &Value) -> Result<Service> {
     let path = root(app, item)?.join("package");
-    if item["integrity"] != catalog::DIGEST || digest(&path)? != item["digest"] {
+    if item["integrity"] != catalog::DIGEST || digest(&path).await? != item["digest"] {
         return Err(invalid());
     }
     let mut worker = runtime::Worker::start(app, &path, "fingerprint", "", false).await?;
@@ -208,10 +219,7 @@ async fn connect(app: &App) -> Result<(Value, Value)> {
     if item["enabled"] != true {
         return Err(Error::conflict("页面插件未启用"));
     }
-    if guard
-        .as_mut()
-        .is_none_or(|s| s.bundle != item["bundle"] || !s.worker.alive())
-    {
+    if !guard.as_ref().is_some_and(|s| s.matches(&item)) {
         *guard = Some(start(app, &item).await?)
     }
     let service = guard.as_ref().unwrap();
@@ -226,11 +234,13 @@ pub(super) async fn change(app: &App, b: &Value) -> Result<Value> {
     }
     let action = required(b, "action")?;
     let original = item.clone();
+    let reuse = action == "enable" && guard.as_ref().is_some_and(|s| s.matches(&item));
     let next = match action {
         "enable" => {
             item["enabled"] = json!(true);
-            if guard.as_mut().is_some_and(|v| v.worker.alive()) {
-                guard.take()
+            if reuse {
+                guard.as_ref().unwrap().worker.admit().await?;
+                None
             } else {
                 Some(start(app, &item).await?)
             }
@@ -263,7 +273,10 @@ pub(super) async fn change(app: &App, b: &Value) -> Result<Value> {
             })
         })
         .await?;
-    *guard = next;
+    // Leave the current service alive if the settings transaction fails.
+    if !reuse {
+        *guard = next;
+    }
     let mut result = extension(app, item);
     if result.is_object() {
         result["running"] = json!(guard.is_some())

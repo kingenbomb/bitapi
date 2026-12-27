@@ -51,6 +51,10 @@ pub(super) fn expired(c: &Connection, at: i64) -> Result<()> {
         )?;
     }
     // Keep the monitoring policy effective after automatic probes are disabled.
+    expired_status(c, at)
+}
+
+pub(crate) fn expired_status(c: &Connection, at: i64) -> Result<()> {
     c.execute(
         "DELETE FROM model_status WHERE id IN
          (SELECT id FROM model_status WHERE checked_at<? ORDER BY checked_at LIMIT 500)",
@@ -139,10 +143,17 @@ mod tests {
         c.execute_batch(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<501)
              INSERT INTO registration_codes(email,code_hash,created_at,expires_at)
-             SELECT 'mail'||i,'mock',1,2 FROM n",
+             SELECT 'mail'||i,'mock',1,2 FROM n;
+             INSERT INTO model_status(channel,model,ok,checked_at)
+             SELECT 'local',email,1,created_at FROM registration_codes;",
         )?;
         for remaining in [1, 0] {
             expired(&c, 1000)?;
+            expired_status(&c, 1000 + 90 * 86400)?;
+            assert_eq!(
+                scalar(&c, "SELECT count(*) FROM model_status", [])?,
+                remaining
+            );
             assert_eq!(
                 scalar(&c, "SELECT count(*) FROM registration_codes", [])?,
                 remaining

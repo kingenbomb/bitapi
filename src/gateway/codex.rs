@@ -16,7 +16,14 @@ fn input(body: &Value) -> Result<Value> {
     {
         let role = required(m, "role")?;
         if role == "tool" {
-            items.push(json!({"type":"function_call_output","call_id":required(m,"tool_call_id")?,"output":m["content"]}));
+            let mut item = json!({"type":"function_call_output","call_id":required(m,"tool_call_id")?,"output":m["content"]});
+            // Both native and compatible Responses use input_text for tool results.
+            for part in item["output"].as_array_mut().into_iter().flatten() {
+                if part["type"] == "text" {
+                    part["type"] = json!("input_text");
+                }
+            }
+            items.push(item);
             continue;
         }
         if matches!(role, "system" | "developer") && m["content"].is_string() {
@@ -185,16 +192,6 @@ pub(super) fn responses_request(body: &Value) -> Result<Value> {
     {
         let cur = payload["max_output_tokens"].as_i64();
         payload["max_output_tokens"] = json!(cur.map_or(cap, |n| n.min(cap)));
-    }
-    // Tool results in chat shape use text parts; Responses wants input_text.
-    for item in payload["input"].as_array_mut().into_iter().flatten() {
-        if item["type"] == "function_call_output" {
-            for part in item["output"].as_array_mut().into_iter().flatten() {
-                if part["type"] == "text" {
-                    part["type"] = json!("input_text");
-                }
-            }
-        }
     }
     if !payload["instructions"].is_string() || payload["instructions"] == "" {
         payload["instructions"] = json!("You are a helpful assistant.");
@@ -573,13 +570,39 @@ fn append(field: &mut Value, part: &Value) -> Result<()> {
     Ok(())
 }
 
+fn append_content(field: &mut Value, part: &Value) -> Result<()> {
+    if !field.is_array() && !part.is_array() {
+        return append(field, part);
+    }
+    if !field.is_array() {
+        let previous = field.take();
+        *field = Value::Array(Vec::new());
+        if !text(&previous).is_empty() {
+            field
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"text","text":previous}));
+        }
+    }
+    let parts = field.as_array_mut().ok_or_else(invalid)?;
+    if let Some(items) = part.as_array() {
+        parts.extend(items.iter().cloned());
+    } else if !part.as_str().ok_or_else(invalid)?.is_empty() {
+        parts.push(json!({"type":"text","text":part}));
+    }
+    Ok(())
+}
+
 impl ChatChoice {
     fn feed(&mut self, choice: &Value) -> Result<()> {
         if !self.finish.is_null() || failed_choice(choice) {
             return Err(invalid());
         }
         let delta = &choice["delta"];
-        for key in ["content", "reasoning_content", "reasoning", "refusal"] {
+        if !delta["content"].is_null() {
+            append_content(&mut self.message["content"], &delta["content"])?;
+        }
+        for key in ["reasoning_content", "reasoning", "refusal"] {
             if !delta[key].is_null() {
                 append(&mut self.message[key], &delta[key])?;
             }
@@ -776,6 +799,33 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
 mod tests {
     use super::*;
 
+    #[test]
+    fn chat_parts_and_reasoning_alias_survive_collection_and_translation() {
+        let mut choice = ChatChoice::default();
+        choice
+            .feed(&json!({"delta":{"content":[{"type":"text","text":"甲"}],
+            "reasoning_content":null,"reasoning":"思考"}}))
+            .unwrap();
+        choice
+            .feed(&json!({"delta":{"content":"乙"},
+            "finish_reason":"stop"}))
+            .unwrap();
+        let chat = json!({"choices":[choice.complete(0).unwrap()]});
+        assert_eq!(chat["choices"][0]["message"]["content"][1]["text"], "乙");
+        for wire in [Wire::Messages, Wire::Responses] {
+            let mut bridge = Bridge::new(wire, &Value::Null, "m");
+            bridge.feed(&chat).unwrap();
+            let (_, reply) = bridge.complete(&Value::Null, 0, 0).unwrap();
+            if wire == Wire::Messages {
+                assert_eq!(reply["content"][0]["thinking"], "思考");
+                assert_eq!(reply["content"][1]["text"], "甲乙");
+            } else {
+                assert_eq!(reply["output"][0]["summary"][0]["text"], "思考");
+                assert_eq!(reply["output"][1]["content"][0]["text"], "甲乙");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn responses_reject_unfinished_results_even_when_output_exists() {
         let json_reply =
@@ -886,6 +936,7 @@ mod tests {
         assert_eq!(items[1]["call_id"], "call_1");
         assert_eq!(items[2]["type"], "function_call_output");
         assert_eq!(items[2]["output"][0]["type"], "input_text");
+        assert_eq!(input(&body).unwrap()["input"][2], items[2]);
     }
 
     #[test]

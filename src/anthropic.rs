@@ -219,9 +219,18 @@ impl Decoder {
         match text(&v["type"]) {
             "ping" => return Ok(None),
             "message_start" => {
-                self.id = required(&v["message"], "id")?.to_owned();
-                self.usage = v["message"]["usage"].clone();
-                self.usage["output_tokens"] = Value::Null;
+                self.id = required(&v["message"], "id")
+                    .map_err(|_| invalid())?
+                    .to_owned();
+                self.usage = match &v["message"]["usage"] {
+                    Value::Null => json!({}),
+                    Value::Object(map) => {
+                        let mut usage = map.clone();
+                        usage.remove("output_tokens");
+                        Value::Object(usage)
+                    }
+                    _ => return Err(invalid()),
+                };
                 d["role"] = json!("assistant")
             }
             _ if self.id.is_empty() => return Err(invalid()),
@@ -247,9 +256,12 @@ impl Decoder {
                     "signature_delta" => return Ok(None),
                     "input_json_delta" => {
                         let (index, initial) = self.tools.get_mut(&idx).ok_or_else(invalid)?;
+                        let fragment = delta["partial_json"].as_str().ok_or_else(invalid)?;
+                        if fragment.is_empty() {
+                            return Ok(None);
+                        }
                         *initial = None;
-                        d["tool_calls"] =
-                            json!([{"index":index,"function":{"arguments":delta["partial_json"]}}])
+                        d["tool_calls"] = json!([{"index":index,"function":{"arguments":fragment}}])
                     }
                     _ => return Err(invalid()),
                 }
@@ -379,6 +391,55 @@ pub async fn models(app: &App, base: &str, key: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_message_usage_is_a_stream_error() {
+        for usage in [json!(1), json!([]), json!("unknown")] {
+            let frame = json!({"type":"message_start","message":{"id":"m","usage":usage}});
+            assert!(Decoder::default().feed(&frame, "test").is_err());
+        }
+        let mut decoder = Decoder::default();
+        decoder
+            .feed(
+                &json!({"type":"message_start","message":{"id":"m"}}),
+                "test",
+            )
+            .unwrap();
+        decoder
+            .feed(
+                &json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"input_tokens":3,"output_tokens":2}}),
+                "test",
+            )
+            .unwrap();
+        let final_frame = decoder
+            .feed(&json!({"type":"message_stop"}), "test")
+            .unwrap()
+            .unwrap();
+        assert!(final_frame.contains("\"total_tokens\":5"));
+    }
+
+    #[test]
+    fn empty_tool_delta_keeps_the_initial_arguments() {
+        let mut decoder = Decoder::default();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"run","input":{"x":1}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}),
+        ] {
+            decoder.feed(&event, "test").unwrap();
+        }
+        let frame = decoder
+            .feed(&json!({"type":"content_block_stop","index":0}), "test")
+            .unwrap()
+            .unwrap();
+        let event: Value =
+            serde_json::from_str(frame.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(
+            event["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"x":1}"#
+        );
+    }
 
     #[test]
     fn messages_cache_write_split_is_included_exactly_once() {

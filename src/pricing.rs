@@ -78,6 +78,9 @@ impl PriceBook {
 }
 
 pub(crate) fn list(c: &Connection) -> Result<PriceBook> {
+    read_snapshot(c, list_in)
+}
+fn list_in(c: &Connection) -> Result<PriceBook> {
     let mut rules = rows(c, "SELECT * FROM model_pricing ORDER BY id", [])?;
     for r in &mut rules {
         r["price_rules"] = decode(&r["price_rules"], json!({}));
@@ -190,12 +193,11 @@ pub(crate) fn rename_links(c: &Connection, uid: i64, from: &str, to: &str) -> Re
 }
 
 pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
+    read_snapshot(c, |tx| targets_in(tx, b))
+}
+fn targets_in(c: &Connection, b: &Value) -> Result<Value> {
     let groups = crate::catalog::groups(c)?;
-    let selected = b
-        .get("group_id")
-        .filter(|id| !id.is_null())
-        .map(|id| crate::portal::record_id(id).ok_or_else(|| Error::bad("请选择有效分组")))
-        .transpose()?;
+    let selected = group_id(b)?;
     let group = groups
         .iter()
         .find(|g| match selected {
@@ -277,8 +279,7 @@ pub(crate) fn targets(c: &Connection, b: &Value) -> Result<Value> {
         .filter(|(_, p)| p["deleted"] == true)
         .map(|(id, p)| (id, &p["revision"]))
         .collect();
-    let mut info = crate::catalog::info(group);
-    crate::portal::preserve_large_ids(&mut info, &["id"]);
+    let info = crate::catalog::admin_info(group);
     Ok(json!({"options":options,"deleted":deleted,"group":info,"version":rules.version()}))
 }
 fn best<'a>(
@@ -335,21 +336,20 @@ fn resolve(rules: &[Value], model: &str, group: i64) -> Value {
     )
 }
 fn resolve_with(rules: &[Value], model: &str, group: i64, case_sensitive: bool) -> Value {
-    for (s, r) in [
-        ("group", best(rules, model, Some(group), case_sensitive)),
-        ("global", best(rules, model, None, case_sensitive)),
-        (
-            "builtin",
-            best(SEED["pricing"].as_array().unwrap(), model, None, true),
-        ),
-    ] {
-        if let Some(rule) = r {
-            let mut out = rule.clone();
-            out["source"] = json!(s);
-            return out;
-        }
-    }
-    feed::lookup(model)
+    // Most published models have an explicit tariff. Do not scan lower-priority
+    // catalogs for every group and model after finding the effective rule.
+    let (source, rule) = if let Some(rule) = best(rules, model, Some(group), case_sensitive) {
+        ("group", rule)
+    } else if let Some(rule) = best(rules, model, None, case_sensitive) {
+        ("global", rule)
+    } else if let Some(rule) = best(SEED["pricing"].as_array().unwrap(), model, None, true) {
+        ("builtin", rule)
+    } else {
+        return feed::lookup(model);
+    };
+    let mut out = rule.clone();
+    out["source"] = json!(source);
+    out
 }
 pub(crate) fn rate(c: &Connection, book: &PriceBook, model: &str, group: i64) -> Result<Value> {
     let source = book.source(model)?;
@@ -774,6 +774,13 @@ fn validate_windows(windows: &Value) -> Result<()> {
     Ok(())
 }
 
+fn group_id(b: &Value) -> Result<Option<i64>> {
+    b.get("group_id")
+        .filter(|id| !id.is_null())
+        .map(|id| crate::portal::record_id(id).ok_or_else(|| Error::bad("请选择有效分组")))
+        .transpose()
+}
+
 fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
     let pattern = required(b, "model_pattern")?;
     if pattern.len() > 256
@@ -783,16 +790,14 @@ fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
     {
         return Err(Error::bad("请检查模型和计费方式"));
     }
-    if !b["group_id"].is_null()
-        && scalar(
-            c,
-            "SELECT COUNT(*) FROM groups WHERE id=?",
-            [b["group_id"].as_i64()],
-        )? == 0
-    {
-        return Err(Error::bad("分组不存在"));
-    }
     let mut r = b.clone();
+    if let Some(id) = group_id(b)? {
+        if scalar(c, "SELECT COUNT(*) FROM groups WHERE id=?", [id])? == 0 {
+            return Err(Error::bad("分组不存在"));
+        }
+        r["group_id"] = json!(id);
+    }
+    r["model_pattern"] = json!(pattern);
     for k in PRICES {
         if r[k].is_null() && !k.starts_with("long_") {
             r[k] = json!(0)
@@ -801,8 +806,8 @@ fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
             return Err(Error::bad("单价必须为非负数"));
         }
     }
-    if int(&r["long_threshold"]) < 0 {
-        return Err(Error::bad("阈值不能为负"));
+    if !r["long_threshold"].is_null() && r["long_threshold"].as_i64().is_none_or(|n| n < 0) {
+        return Err(Error::bad("阈值应为非负整数"));
     }
     if r["price_rules"].is_null() {
         r["price_rules"] = json!({})
@@ -836,11 +841,16 @@ fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
         }
     }
     validate_windows(&rules["windows"])?;
+    if !rules["tiers"].is_null() && !rules["tiers"].is_array() {
+        return Err(Error::bad("上下文区间应为数组"));
+    }
     let mut upper = -1;
     for t in rules["tiers"].as_array().into_iter().flatten() {
-        let min = int(&t["minimum"]);
+        let min = t["minimum"]
+            .as_i64()
+            .ok_or_else(|| Error::bad("上下文区间下限应为整数"))?;
         if min <= upper
-            || t["maximum"].as_i64().is_some_and(|n| n < min)
+            || (!t["maximum"].is_null() && t["maximum"].as_i64().is_none_or(|n| n < min))
             || PRICES[..4]
                 .iter()
                 .any(|k| !t[*k].is_null() && t[*k].as_f64().is_none_or(|n| n < 0.))
@@ -855,12 +865,38 @@ fn save(c: &Connection, b: &Value, uid: i64) -> Result<i64> {
     let r = validate(c, b)?;
     save_rule(c, &r, uid)
 }
-fn save_rule(c: &Connection, r: &Value, uid: i64) -> Result<i64> {
-    let before = one(
+fn existing_rule(c: &Connection, r: &Value) -> Result<Value> {
+    one(
         c,
         "SELECT * FROM model_pricing WHERE group_id IS ? AND model_pattern=?",
-        params![r["group_id"].as_i64(), text(&r["model_pattern"])],
-    )?;
+        params![group_id(r)?, required(r, "model_pattern")?],
+    )
+}
+fn import_rule(c: &Connection, patch: &Value, uid: i64) -> Result<i64> {
+    // Read inside the import transaction so a second line can amend the first.
+    // An absent field retains its value; an explicit null still clears it.
+    let before = existing_rule(c, patch)?;
+    let mut merged = patch.clone();
+    if !before.is_null() {
+        for k in PRICES
+            .into_iter()
+            .chain(["billing_mode", "long_threshold", "notes"])
+        {
+            if patch.get(k).is_none() {
+                merged[k] = before[k].clone();
+            }
+        }
+        if patch.get("price_rules").is_none() {
+            merged["price_rules"] = decode(&before["price_rules"], json!({}));
+        }
+    }
+    let rule = validate(c, &merged)?;
+    store_rule(c, &rule, uid, before)
+}
+fn save_rule(c: &Connection, r: &Value, uid: i64) -> Result<i64> {
+    store_rule(c, r, uid, existing_rule(c, r)?)
+}
+fn store_rule(c: &Connection, r: &Value, uid: i64, before: Value) -> Result<i64> {
     let fields = [
         "model_pattern",
         "group_id",
@@ -951,10 +987,13 @@ fn removal(c: &Connection, book: &PriceBook, b: &Value) -> Result<(BTreeSet<i64>
 pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     let b = &cx.body;
     if let ["official", tail @ ..] = path {
+        if cx.method == "GET" {
+            return read_snapshot(c, |tx| official::handle(tx, cx, uid, tail));
+        }
         return official::handle(c, cx, uid, tail);
     }
     if cx.method == "POST" && path == ["preview"] {
-        return preview(c, b);
+        return read_snapshot(c, |tx| preview(tx, b));
     }
     if cx.method == "GET" && path.is_empty() {
         let rules = list(c)?;
@@ -965,7 +1004,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
             .filter(|x| gid == 0 || int(&x["group_id"]) == gid)
             .cloned()
             .map(|mut row| {
-                crate::portal::preserve_large_ids(&mut row, &["id"]);
+                crate::portal::preserve_large_ids(&mut row, &["id", "group_id"]);
                 row
             })
             .collect::<Vec<_>>();
@@ -986,7 +1025,9 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                     let name = required(b, "model_pattern")?;
                     record_link(tx, uid, name, old.links.get(name).map(String::as_str), None)?;
                 }
-                Ok(json!({"ok":true,"id":id,"version":list(tx)?.version()}))
+                let mut result = json!({"ok":true,"id":id,"version":list(tx)?.version()});
+                crate::portal::preserve_large_ids(&mut result, &["id"]);
+                Ok(result)
             }
             ("DELETE", []) => {
                 let (ids, version) = removal(tx, &old, b)?;
@@ -1014,7 +1055,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                     .iter()
                     .enumerate()
                 {
-                    match save(tx, v, uid) {
+                    match import_rule(tx, v, uid) {
                         Ok(_) => imported += 1,
                         Err(e) if e.0 == axum::http::StatusCode::BAD_REQUEST => {
                             skipped.push(json!({"row":i+1,"error":e.1}))
@@ -1032,13 +1073,13 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
 fn preview_time(b: &Value) -> Result<i64> {
     let zone = offset!(+8);
     let local = OffsetDateTime::now_utc().to_offset(zone);
-    let date = if let Some(day) = b["date"].as_str() {
+    let date = if let Some(day) = b["date"].as_str().filter(|s| !s.is_empty()) {
         Date::parse(day, format_description!("[year]-[month]-[day]"))
             .map_err(|_| Error::bad("日期无效"))?
     } else {
         local.date()
     };
-    let time = if let Some(clock) = b["clock"].as_str() {
+    let time = if let Some(clock) = b["clock"].as_str().filter(|s| !s.is_empty()) {
         let (h, m) = clock
             .split_once(':')
             .ok_or_else(|| Error::bad("时间无效"))?;
@@ -1086,6 +1127,7 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
         rule["group_id"].as_i64()
     };
     let impacts = price_impacts(c, b, &old, &new, scope)?;
+    crate::portal::preserve_large_ids(&mut prev, &["id", "group_id"]);
     Ok(json!({"impacts":impacts,"version":old.version(),"previous":prev}))
 }
 
@@ -1136,7 +1178,7 @@ fn price_impacts(
             let before = rate(c, old, name, gid)?;
             let after = rate(c, new, name, gid)?;
             if before != after {
-                impacts.push(json!({"model":name,"group":crate::catalog::info(&g),"before":quote(before)?,"after":quote(after)?}));
+                impacts.push(json!({"model":name,"group":crate::catalog::admin_info(&g),"before":quote(before)?,"after":quote(after)?}));
             }
         }
     }
@@ -1144,14 +1186,23 @@ fn price_impacts(
 }
 
 pub fn sample(b: &Value) -> Result<Usage> {
+    let count = |key: &str, default: i64| {
+        if b[key].is_null() {
+            Ok(default)
+        } else {
+            b[key]
+                .as_i64()
+                .ok_or_else(|| Error::bad("样例用量应为整数"))
+        }
+    };
     let mut u = Usage {
-        input: b["in_tok"].as_i64().unwrap_or(1000),
-        output: b["out_tok"].as_i64().unwrap_or(500),
-        read: int(&b["cache_read"]),
-        write: int(&b["cache_write"]),
-        image_input: int(&b["image_input"]),
-        image_read: int(&b["image_cache_read"]),
-        units: b["units"].as_i64().unwrap_or(1),
+        input: count("in_tok", 1000)?,
+        output: count("out_tok", 500)?,
+        read: count("cache_read", 0)?,
+        write: count("cache_write", 0)?,
+        image_input: count("image_input", 0)?,
+        image_read: count("image_cache_read", 0)?,
+        units: count("units", 1)?,
         ..Usage::default()
     };
     if [
@@ -1176,6 +1227,72 @@ pub fn sample(b: &Value) -> Result<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn merged_import_keeps_unmentioned_fields_and_honors_explicit_null() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        write(&c, |tx| {
+            let id = save(
+                tx,
+                &json!({"model_pattern":" demo ","billing_mode":"token",
+                "input_price":1,"output_price":3,"long_threshold":10,"long_input_price":5,
+                "price_rules":{"effort":{"high":2}},"notes":"initial"}),
+                1,
+            )?;
+            assert_eq!(
+                import_rule(tx, &json!({"model_pattern":"demo","input_price":0.25}), 1)?,
+                id
+            );
+            assert_eq!(
+                import_rule(
+                    tx,
+                    &json!({"model_pattern":"demo","long_input_price":null}),
+                    1
+                )?,
+                id
+            );
+            Ok(())
+        })?;
+        let book = list(&c)?;
+        assert_eq!(book.rules.len(), 1);
+        let p = &book.rules[0];
+        assert_eq!(p["model_pattern"], "demo");
+        assert_eq!(p["notes"], "initial");
+        assert_eq!(p["long_threshold"], 10);
+        assert!(p["long_input_price"].is_null());
+        let frozen = freeze(p.clone(), &json!({"reasoning_effort":"high"}), 0, "chat");
+        let u = sample(&json!({"in_tok":1_000_000,"out_tok":1_000_000}))?;
+        assert_eq!(cost(&frozen, u, 1.)?.1, 6.5);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_context_bounds_and_sample_counts_never_fall_back_to_a_different_price() -> Result<()>
+    {
+        let c = Connection::open_in_memory()?;
+        let mut price =
+            json!({"model_pattern":"demo","billing_mode":"token","long_threshold":"100"});
+        assert!(validate_fields(&c, &price).is_err());
+        price["long_threshold"] = json!(0);
+        for bad in [
+            json!({}),
+            json!([{}]),
+            json!([{"minimum":0.1}]),
+            json!([{"minimum":0,"maximum":"9"}]),
+        ] {
+            price["price_rules"]["tiers"] = bad;
+            assert!(validate_fields(&c, &price).is_err());
+        }
+        price["price_rules"]["tiers"] =
+            json!([{"minimum":0,"maximum":0},{"minimum":1,"maximum":null}]);
+        assert!(validate_fields(&c, &price).is_ok());
+        assert!(sample(&json!({"cache_read":"30"})).is_err());
+        assert!(sample(&json!({"units":1.5})).is_err());
+        assert_eq!(sample(&json!({"in_tok":0}))?.input, 0);
+        assert!(preview_time(&json!({"clock":"","date":""})).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn cache_hit_aliases_do_not_double_count_or_invent_writes() {
         let mut u =

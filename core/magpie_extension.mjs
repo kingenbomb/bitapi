@@ -74,8 +74,9 @@ async function load() {
 function validate(schema,v) {
   if (!schema) return;
   const type = Array.isArray(v) ? "array" : v===null ? "null" : typeof v;
-  if (schema.type && ![schema.type].flat().includes(type) &&
-      !(schema.type==="integer" && Number.isInteger(v))) throw Error("argument type");
+  const types=Array.isArray(schema.type) ? schema.type : [schema.type];
+  if (schema.type && !types.includes(type) &&
+      !(types.includes("integer") && Number.isInteger(v))) throw Error("argument type");
   if (Array.isArray(schema.enum) && !schema.enum.includes(v)) throw Error("enum");
   if (type==="object") {
     for (const key of schema.required || []) if (!Object.hasOwn(v,key)) throw Error("required");
@@ -86,7 +87,7 @@ function validate(schema,v) {
   }
   if (type==="array" && schema.items) for (const item of v) validate(schema.items,item);
 }
-async function run(req,controller) {
+async function run(req,controller,id) {
   const {api,details,tools} = await (loaded ||= load());
   if (req.operation==="inspect") return details;
   const args=req.input || {}, options=req.options || {};
@@ -109,7 +110,7 @@ async function run(req,controller) {
     else for (const [k,z] of Object.entries(schema))
       if (typeof z?.parseAsync==="function") input[k]=await z.parseAsync(input[k]);
     return await tool.execute(input,{agent:"bit-api",abort:controller.signal,options,directory:dir,
-      worktree:dir,sessionID:"market",messageID:String(req.id),metadata(){}});
+      worktree:dir,sessionID:"market",messageID:String(id),metadata(){}});
   }
   const hook=args.hook || "onRequest";
   if (!details.hooks.includes(hook)) throw Error("unknown hook");
@@ -128,7 +129,7 @@ async function handle({id,request,cancel}) {
   const controller=new AbortController();
   jobs.set(id,controller);
   try {
-    const result=await run(request,controller);
+    const result=await run(request,controller,id);
     const line=JSON.stringify({id,result:result??null});
     if (Buffer.byteLength(line)>2*1024*1024) throw Error("too large");
     write(line+"\n");

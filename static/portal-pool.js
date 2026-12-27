@@ -91,7 +91,7 @@
       const filters = reactive(Object.assign({ q: "", pool_kind: "account", channel: null, account_type: null, status: null, group_id: null, schedulable: null, privacy_mode: null }, readPreference("filters-v2", {})));
       const page = ref(1), pageSize = ref(20), sort = reactive({ key: "id", order: "desc" });
       const selected = ref([]), allResults = ref(false), loading = ref(true), error = ref(""), updatedAt = ref(0);
-      const busy = ref(""), autoSecs = ref(readPreference("auto", 0)), countdown = ref(autoSecs.value);
+      const busy = reactive(new Set()), autoSecs = ref(readPreference("auto", 0)), countdown = ref(autoSecs.value);
       const defaultHidden = kind => ["id","week","groups","proxy","rate","created","note","last_used_at","priority","concurrency",
         ...(kind==="key"?["account_expires_at","usage"]:[])];
       const layout = ref(readPreference("layout",window.innerWidth <= 760 ? "cards" : "list"));
@@ -345,7 +345,11 @@
         if (!count && catalog.allow_custom === false) return "此账号当前没有可测试的对话模型。";
         return count ? "可选 " + count + " 个型号 · " + verified + " 个已验证。" + (catalog.allow_custom ? "可选择或输入模型 ID 测试。" : "") : "暂无模型目录，点击“检测可用模型”同步上游。";
       };
-      const batch = reactive({ show: false, action: "", pool_kind: null, targets: [], running: false, error: "", results: [], done: 0, changes: {}, edit: false });
+      const batch = reactive({ show: false, action: "", pool_kind: null, targets: [], running: false, error: "", done: 0, singleDelete: false, edit: false });
+      const failedResults = ref([]);
+      const batchPageSize = 100, targetPage = ref(1), failurePage = ref(1);
+      const batchPage = (items, page) => items.slice((page - 1) * batchPageSize, page * batchPageSize);
+      const visibleTargets = computed(() => batchPage(batch.targets, targetPage.value));
       const batchFields = reactive({ priority: false, concurrency: false, rate_multiplier: false, group_ids: false,
         proxy_id: false, account_expires_at: false, auto_pause_on_expired: false, quota_daily_limit: false, note: false });
       const batchForm = reactive(blankForm());
@@ -805,21 +809,24 @@
         } catch (e) { editor.error = e.message; } finally { editor.saving = false; }
       };
       const setPaused = async (row, paused) => {
-        busy.value = "row" + row.id;
+        if (busy.has(row.id)) return;
+        busy.add(row.id);
         const body = { paused, expected_paused: row.paused, expected_group_ids: row.group_ids, ...keyExpectations(row) };
         try { await api("PATCH", root + "/accounts/" + row.id, body); }
-        catch (e) { msg.error(e.message); } finally { busy.value = ""; await reload(); }
+        catch (e) { msg.error(e.message); } finally { busy.delete(row.id); await reload(); }
       };
       const openBatch = async (action, ids = null) => {
         const seq = ++batchRequestSeq;
         const current = () => !destroyed && seq === batchRequestSeq && batch.show;
-        batch.action = action; batch.targets = []; batch.results = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
+        batch.action = action; batch.targets = []; failedResults.value = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
         batch.pool_kind = filters.pool_kind;
+        batch.singleDelete = action === "delete" && ids?.length === 1;
+        targetPage.value = failurePage.value = 1;
         if (batch.edit) {
           for (const key of Object.keys(batchFields)) batchFields[key] = false;
           Object.assign(batchForm, blankForm());
         }
-        batch.show = true; busy.value = "preview";
+        batch.show = true; busy.add("preview");
         try {
           const chosen = ids || selected.value.slice(), targets = [];
           for (let start = 0; start < chosen.length; start += 500) {
@@ -831,31 +838,41 @@
           }
           batch.targets = targets;
         } catch (e) { if (current()) batch.error = e.message; }
-        finally { if (seq === batchRequestSeq) busy.value = ""; }
+        finally { if (seq === batchRequestSeq) busy.delete("preview"); }
       };
       const runBatch = async () => {
-        batch.running = true; batch.error = ""; batch.results = []; batch.done = 0;
+        const changes = {};
+        if (batch.edit) {
+          for (const key of Object.keys(batchFields)) if (batchFields[key]) changes[key] = batchForm[key];
+          if (!Object.keys(changes).length) { batch.error = "请选择至少一个要修改的字段"; return; }
+          if (changes.group_ids?.some(id=>!batchGroups.value.some(g=>g.value===id))) {
+            batch.error = "只能选择所有目标渠道都允许的用户分组";
+            return;
+          }
+        }
+        const succeeded = new Set();
+        batch.running = true; batch.error = "";
         try {
-          const changes = {};
-          if (batch.action === "edit") Object.keys(batchFields).filter((k) => batchFields[k]).forEach((k) => { changes[k] = batchForm[k]; });
-          if (batch.action === "edit" && !Object.keys(changes).length) throw new Error("请选择至少一个要修改的字段");
-          if (changes.group_ids?.some(id=>!batchGroups.value.some(g=>g.value===id))) throw new Error("只能选择所有目标渠道都允许的用户分组");
           const chunkSize = ["sync", "usage", "refresh", "test", "privacy", "balance"].includes(batch.action) ? 1 : 100;
           for (let start = 0; start < batch.targets.length; start += chunkSize) {
             const part = batch.targets.slice(start, start + chunkSize), versions = {};
             part.forEach((r) => { versions[r.id] = r.version; });
             const r = await api("POST", root + "/bulk", { action: batch.action, pool_kind: batch.pool_kind, ids: part.map((x) => x.id), versions, changes });
-            batch.results.push(...r.results); batch.done += part.length;
+            for (const row of r.results) {
+              if (row.ok) succeeded.add(row.id);
+              else failedResults.value.push(row);
+            }
+            batch.done += r.results.length;
           }
-          selected.value = batch.results.filter((r) => !r.ok).map((r) => r.id); allResults.value = false;
-          await reload();
         } catch (e) {
           batch.error = e.message;
-          const succeeded = new Set(batch.results.filter((r) => r.ok).map((r) => r.id));
-          selected.value = batch.targets.filter((r) => !succeeded.has(r.id)).map((r) => r.id);
+        } finally {
+          const ids = batch.singleDelete ? selected.value : batch.targets.map(row => row.id);
+          selected.value = ids.filter(id => !succeeded.has(id));
           allResults.value = false;
           await reload();
-        } finally { batch.running = false; }
+          batch.running = false;
+        }
       };
       const openDetails = async (row, tab = "info") => {
         const seq = ++detailRequestSeq, historySeq = ++historyRequestSeq;
@@ -942,9 +959,10 @@
         finally { savingPlan.value = false; }
       };
       const runAction = async (row, action) => {
-        busy.value = "row" + row.id;
+        if (busy.has(row.id)) return;
+        busy.add(row.id);
         try { await api("POST", root + "/accounts/" + row.id + "/action/" + action); msg.success(ACTION[action] + "完成"); await reload(); }
-        catch (e) { msg.error(e.message); } finally { busy.value = ""; }
+        catch (e) { msg.error(e.message); } finally { busy.delete(row.id); }
       };
       const rowAction = (key, row) => {
         if (key === "sync") return syncAccount(row, true);
@@ -976,19 +994,26 @@
         catch (e) { msg.error(e.message); } finally { pausing.saving = false; }
       };
       const exportAccounts = async () => {
-        busy.value = "export";
+        if (busy.has("export")) return;
+        busy.add("export");
         try {
           const body = selected.value.length ? { ids: selected.value.slice(), filters: { pool_kind: filters.pool_kind } } : { filters: { ...filters } };
           const data = await api("POST", root + "/export", body);
           const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
           const a = document.createElement("a"); a.href = url; a.download = "bit-api-accounts.json"; a.click();
           setTimeout(() => URL.revokeObjectURL(url), 1000); msg.success("已导出 " + data.accounts.length + " 个账号");
-        } catch (e) { msg.error(e.message); } finally { busy.value = ""; }
+        } catch (e) { msg.error(e.message); } finally { busy.delete("export"); }
       };
       const canTest = (r) => r?.capabilities?.includes("chat") && (r.test_models ? r.test_models.length > 0 : r.channel_type === "gpt" || r.models.length > 0);
       const saveProxy = async () => {
+        if (proxy.running) return;
+        const { name, url } = proxy;
         proxy.running = true; proxy.error = "";
-        try { await api("POST", root + "/proxies", { name: proxy.name.trim(), url: proxy.url }); proxy.name = ""; proxy.url = ""; await loadOptions(); }
+        try {
+          await api("POST", root + "/proxies", { name: name.trim(), url });
+          if (proxy.name === name && proxy.url === url) { proxy.name = ""; proxy.url = ""; }
+          await loadOptions();
+        }
         catch (e) { proxy.error = e.message; } finally { proxy.running = false; }
       };
       const testProxy = async (id) => {
@@ -1049,7 +1074,7 @@
           tag(r.channel_loaded === false ? "warning" : r.paused ? "info" : r.expired || r.status === "dead" ? "error" : r.upstream_until > Date.now()/1000 || r.temp_until > Date.now() / 1000 ? "warning" : (POOL_STATUS[r.status] || {}).type || "default", stateLabel(r)),
           r.last_error ? h("div", { class: ["pool-error-snippet", { "is-capacity": r.last_error_kind === "capacity" }] }, r.last_error_kind === "capacity" ? "上游繁忙" : r.last_error) : null]) },
         { title: "调度开关", key: "schedulable", width: 92, render: (r) => h(naive.NSwitch, { size: "small", value: !r.paused,
-          loading: busy.value === "row" + r.id, onUpdateValue: (v) => setPaused(r, !v), "aria-label": r.name + "的调度开关" }) },
+          loading: busy.has(r.id), onUpdateValue: (v) => setPaused(r, !v), "aria-label": r.name + "的调度开关" }) },
         { title: "累计用量", key: "total_usage", width: 190, render: (r) => r.channel_type === "gpt" ? gptTotal(r) : h("div", { class: "pool-usage-cell" }, [
           h("span", [h("small", "请求"), h("b", nf(r.total_usage.requests))]), h("span", [h("small", "Token"), h("b", compact(r.total_usage.tokens))]),
           // 账号计费只在拿得到上游账号归属时才有值,否则后端写 NULL → 这里显示 "—" 而不是 $0.0000,
@@ -1079,7 +1104,7 @@
           !P.narrow.value && h(naive.NButton, { size: "tiny", secondary: true, onClick: () => openEditor(r) }, () => "编辑"),
           !P.narrow.value && h(naive.NButton, { size: "tiny", secondary: true, disabled: !canTest(r), onClick: () => openTest(r) }, () => "测试"),
           h(naive.NDropdown, { trigger: "click", options: menuOptions(r,P.narrow.value), onSelect: (key) => rowAction(key, r) }, () =>
-            h(naive.NButton, { size: "tiny", quaternary: true, "aria-label": r.name + "的更多操作" }, () => "•••"))]) },
+            h(naive.NButton, { size: "tiny", quaternary: true, disabled: busy.has(r.id), "aria-label": r.name + "的更多操作" }, () => "•••"))]) },
       ]);
       const columns = computed(() => allColumns.value.filter((c) => c.key === "platform" || !hidden.value.includes(c.key)).map((c) => Object.assign({}, c,
         c.sorter ? { sortOrder: sort.key === c.key ? sort.order === "asc" ? "ascend" : "descend" : false } : {})));
@@ -1112,7 +1137,7 @@
         (usage.additional_limits || []).forEach((limit) => append(limit, limit.name + " · "));
         return items;
       };
-      const failedResults = computed(() => batch.results.filter((r) => !r.ok));
+      const visibleFailures = computed(() => batchPage(failedResults.value, failurePage.value));
       const expiryMillis = computed({ get: () => editor.form.account_expires_at ? editor.form.account_expires_at * 1000 : null,
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
@@ -1121,7 +1146,8 @@
         showGpt: computed(() => filters.pool_kind === "account" && options.value.channels.some(c =>
           c.channel_type === "gpt" && (!filters.channel || filters.channel === c.name))),
         channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, editingGpt, counts, columns, columnOptions, scrollWidth, chartItems,
-        failedResults, expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
+        failedResults, batchPageSize, targetPage, failurePage, visibleTargets, visibleFailures,
+        expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
         reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
@@ -1133,7 +1159,7 @@
   <AdminIntro title="号池管理" :note="filters.pool_kind==='account' ? '管理账号、调度与上游用量。点击名称可查看账号资料。' : '管理 API Key 的库存与调度。点击名称可查看用量和调用详情。'">
     <n-button secondary :loading="loading" @click="reload(true)">刷新</n-button>
     <n-button v-if="showGpt" secondary @click="queueVisibleSync(rows,true)">同步当前页 GPT 账号</n-button>
-    <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :loading="busy==='export'">导出</n-button></template>
+    <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :loading="busy.has('export')">导出</n-button></template>
       导出{{ selected.length ? '选中的 '+selected.length+' 个账号' : '当前筛选的全部账号' }}，文件包含访问凭据，请妥善保管。
     </n-popconfirm>
     <n-button v-if="showGpt" secondary @click="openOAuth()">GPT OAuth 授权</n-button>
@@ -1212,7 +1238,7 @@
         <div class="admin-split">
           <n-checkbox :checked="selected.includes(r.id)" :aria-label="'选择 '+r.name" @update:checked="v=>{selected=v?[...selected,r.id]:selected.filter(id=>id!==r.id);allResults=false}"/>
           <button class="admin-identity" @click="openDetails(r)">{{r.name}}</button>
-          <n-dropdown trigger="click" :options="menuOptions(r)" @select="k=>rowAction(k,r)"><n-button text>更多 ▾</n-button></n-dropdown>
+          <n-dropdown trigger="click" :options="menuOptions(r)" @select="k=>rowAction(k,r)"><n-button text :disabled="busy.has(r.id)">更多 ▾</n-button></n-dropdown>
         </div>
         <p>#{{r.id}} · {{r.channel}} · {{TYPE[r.account_type] || r.account_type}}</p>
         <div class="admin-split"><span>{{stateLabel(r)}}</span><b :class="r.schedulable?'':'admin-warning'">{{r.schedulable?'可调度':'不可调度'}}</b></div>
@@ -1261,18 +1287,20 @@
   <n-modal v-model:show="batch.show" preset="card" :title="ACTION[batch.action]+' · 操作预览'" class="pool-editor-modal" :mask-closable="!batch.running" :close-on-esc="!batch.running" :closable="!batch.running">
     <n-alert :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span><span v-if="batch.action==='test'">逐个测试所选账号，含共享 Key。测试会消耗上游额度。</span></n-alert>
     <n-alert v-if="batch.error" type="error" :show-icon="false" style="margin-top:12px">{{ batch.error }}</n-alert>
-    <div v-if="batch.edit && !batch.results.length" class="pool-batch-fields">
+    <div v-if="batch.edit && !batch.done" class="pool-batch-fields">
       <p>只修改勾选的字段，其他设置保持原值。</p>
       <div v-for="key in ['priority','concurrency','rate_multiplier','quota_daily_limit']" :key="key"><n-checkbox v-model:checked="batchFields[key]">{{ {priority:'优先级',concurrency:'最大并发',rate_multiplier:'账号倍率',quota_daily_limit:'每日成本额度'}[key] }}</n-checkbox><n-input-number v-model:value="batchForm[key]" :disabled="!batchFields[key]" :min="0"/></div>
       <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple filterable clearable :disabled="!batchFields.group_ids" :options="batchGroups" placeholder="仅可选各渠道共有分组，留空清除绑定"/></div>
       <div><n-checkbox v-model:checked="batchFields.proxy_id">代理</n-checkbox><n-select v-model:value="batchForm.proxy_id" clearable :disabled="!batchFields.proxy_id" :options="proxyOptions" placeholder="直连"/></div>
       <div><n-checkbox v-model:checked="batchFields.note">备注</n-checkbox><n-input v-model:value="batchForm.note" :disabled="!batchFields.note"/></div>
     </div>
-    <n-spin :show="busy==='preview'"><div class="pool-target-list"><div v-for="r in batch.targets" :key="r.id"><span>#{{ r.id }}</span><strong>{{ r.name }}</strong><span>{{ r.channel }}</span></div></div></n-spin>
-    <n-progress v-if="batch.running || batch.results.length" type="line" :percentage="batch.targets.length ? Math.round(batch.done/batch.targets.length*100) : 0"/>
-    <p v-if="batch.results.length">已完成 {{ nf(batch.done) }} / {{ nf(batch.targets.length) }} · 成功 {{ nf(batch.results.length-failedResults.length) }} · 失败 {{ nf(failedResults.length) }}</p>
-    <div v-if="failedResults.length" class="pool-operation-results"><div v-for="r in failedResults" :key="r.id">#{{ r.id }} · {{ r.message }}</div></div>
-    <template #footer><n-space justify="end"><n-button :disabled="batch.running" @click="batch.show=false">{{ batch.results.length ? '关闭' : '取消' }}</n-button><n-button v-if="!batch.results.length" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!batch.targets.length || busy==='preview'" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button></n-space></template>
+    <n-spin :show="busy.has('preview')"><div class="pool-target-list"><div v-for="r in visibleTargets" :key="r.id"><span>#{{ r.id }}</span><strong>{{ r.name }}</strong><span>{{ r.channel }}</span></div></div></n-spin>
+    <n-pagination v-if="batch.targets.length>batchPageSize" v-model:page="targetPage" :page-size="batchPageSize" :item-count="batch.targets.length" :page-slot="5" aria-label="操作预览分页"/>
+    <n-progress v-if="batch.running || batch.done" type="line" :percentage="batch.targets.length ? Math.round(batch.done/batch.targets.length*100) : 0"/>
+    <p v-if="batch.done">已完成 {{ nf(batch.done) }} / {{ nf(batch.targets.length) }} · 成功 {{ nf(batch.done-failedResults.length) }} · 失败 {{ nf(failedResults.length) }}</p>
+    <div v-if="failedResults.length" class="pool-operation-results"><div v-for="r in visibleFailures" :key="r.id">#{{ r.id }} · {{ r.message }}</div></div>
+    <n-pagination v-if="failedResults.length>batchPageSize" v-model:page="failurePage" :page-size="batchPageSize" :item-count="failedResults.length" :page-slot="5" aria-label="失败结果分页"/>
+    <template #footer><n-space justify="end"><n-button :disabled="batch.running" @click="batch.show=false">{{ batch.done ? '关闭' : '取消' }}</n-button><n-button v-if="!batch.done" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!batch.targets.length || busy.has('preview')" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button></n-space></template>
   </n-modal>
 
   <n-modal v-model:show="test.show" preset="card" title="账号测试" class="pool-editor-modal" :mask-closable="!test.running" :close-on-esc="false" @esc="closeTestOnEsc" :closable="!test.running">

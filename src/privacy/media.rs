@@ -215,15 +215,39 @@ pub(crate) async fn publish(app: &App, uid: i64, reply: &mut Value, want_base64:
     }
 }
 pub(super) fn sweep(app: &App, c: &Connection) -> Result<()> {
-    sweep_files(c, |name| media_file(app, name))
+    let mut cursor = app
+        .vault
+        .media_cursor
+        .lock()
+        .map_err(|_| Error::internal())?;
+    sweep_files(c, &mut cursor, |name| media_file(app, name))
 }
 
-fn sweep_files(c: &Connection, resolve: impl Fn(&str) -> Result<PathBuf>) -> Result<()> {
-    for row in rows(
-        c,
-        "SELECT name FROM media WHERE expires<=? AND (removed IS NULL OR removed=-1) LIMIT 500",
-        [now()],
-    )? {
+fn sweep_files(
+    c: &Connection,
+    cursor: &mut String,
+    resolve: impl Fn(&str) -> Result<PathBuf>,
+) -> Result<()> {
+    // Rotate past locked files without increasing the per-sweep IO under the vault lock.
+    const BATCH: i64 = 500;
+    let at = now();
+    let page = |after: &str| {
+        rows(
+            c,
+            "SELECT name FROM media WHERE expires<=? AND (removed IS NULL OR removed=-1)
+            AND name>? ORDER BY name LIMIT ?",
+            params![at, after, BATCH],
+        )
+    };
+    let mut due = page(cursor)?;
+    if due.is_empty() && !cursor.is_empty() {
+        due = page("")?;
+    }
+    cursor.clear();
+    if due.len() == BATCH as usize {
+        cursor.push_str(text(&due[BATCH as usize - 1]["name"]));
+    }
+    for row in due {
         let name = text(&row["name"]);
         if let Ok(file) = resolve(name)
             && match std::fs::remove_file(file) {
@@ -240,6 +264,28 @@ fn sweep_files(c: &Connection, resolve: impl Fn(&str) -> Result<PathBuf>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_expirations_do_not_starve_the_next_page() -> Result<()> {
+        let v = Connection::open_in_memory()?;
+        v.execute_batch(schema::PRIVACY)?;
+        v.execute_batch(
+            "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<500)
+             INSERT INTO media(name,owner,expires,size) SELECT 'a'||i,'owner',0,1 FROM t;
+             INSERT INTO media(name,owner,expires,size) VALUES ('z','owner',0,1);",
+        )?;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = String::new();
+        sweep_files(&v, &mut cursor, |_| Err(Error::missing()))?;
+        assert_eq!(scalar(&v, "SELECT count(*) FROM media", [])?, 501);
+        sweep_files(&v, &mut cursor, |name| {
+            assert_eq!(name, "z");
+            Ok(dir.path().join(name))
+        })?;
+        assert_eq!(scalar(&v, "SELECT count(*) FROM media", [])?, 500);
+        assert!(cursor.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn reservations_count_toward_capacity_and_interrupted_writes_expire() -> Result<()> {
@@ -265,14 +311,14 @@ mod tests {
         assert_eq!(room(&v, 1, 12)?, None);
         assert_eq!(room(&v, 1, 13)?, Some(5));
         assert_eq!(media_list(&v, "owner")?.len(), 1);
-        sweep_files(&v, |name| Ok(path(name)))?;
+        sweep_files(&v, &mut String::new(), |name| Ok(path(name)))?;
         assert!(path("partial").is_file());
         drop(v);
 
         let v = Connection::open(&db)?;
         assert_eq!(room(&v, 1, 12)?, None);
         v.execute("UPDATE media SET expires=1 WHERE name='partial'", [])?;
-        sweep_files(&v, |name| Ok(path(name)))?;
+        sweep_files(&v, &mut String::new(), |name| Ok(path(name)))?;
         assert!(!path("partial").exists());
         assert_eq!(room(&v, 4, 12)?, Some(4));
         for name in ["unregistered", "live", "revoked"] {

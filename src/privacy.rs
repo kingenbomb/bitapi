@@ -11,7 +11,11 @@ pub mod package;
 mod quota;
 pub(crate) use quota::{Bucket, store_approval};
 
-pub struct Vault(Mutex<(Connection, quota::Usage)>, Option<String>);
+pub struct Vault {
+    state: Mutex<(Connection, quota::Usage)>,
+    postgres: Option<String>,
+    media_cursor: Mutex<String>,
+}
 impl Vault {
     pub fn open(path: &Path, postgres: Option<&str>, reuse: bool) -> anyhow::Result<Self> {
         let mut name = path.as_os_str().to_os_string();
@@ -44,13 +48,15 @@ impl Vault {
             [],
         )?;
         c.execute(
-            "UPDATE jobs SET state='failed',payload=NULL WHERE kind='personal' AND state IN ('queued','building')",
-            [],
+            "UPDATE jobs SET state=CASE WHEN expires<=? THEN 'expired' ELSE 'failed' END,payload=NULL
+             WHERE kind='personal' AND state IN ('queued','building')",
+            [now()],
         )?;
-        Ok(Self(
-            Mutex::new((c, quota::Usage::default())),
-            postgres.map(str::to_owned),
-        ))
+        Ok(Self {
+            state: Mutex::new((c, quota::Usage::default())),
+            postgres: postgres.map(str::to_owned),
+            media_cursor: Mutex::default(),
+        })
     }
     pub fn run<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.accounted(|c, _| f(c))
@@ -59,9 +65,9 @@ impl Vault {
         &self,
         f: impl FnOnce(&Connection, &mut quota::Usage) -> Result<T>,
     ) -> Result<T> {
-        let mut state = self.0.lock().map_err(|_| Error::internal())?;
+        let mut state = self.state.lock().map_err(|_| Error::internal())?;
         let (c, usage) = &mut *state;
-        if let Some(url) = &self.1
+        if let Some(url) = &self.postgres
             && !c.is_autocommit()
         {
             *c = Connection::postgres_privacy(url)?;
@@ -122,6 +128,7 @@ pub fn zero(c: &Connection, owner: &str) -> Result<bool> {
 }
 fn summary(c: &Connection, user: &Value) -> Result<Value> {
     let owner = identity(user);
+    let at = now();
     let mut items = rows(
         c,
         "SELECT id,kind,state,created,expires,items,size,downloads,proof FROM jobs WHERE owner=? AND kind NOT IN ('audit','purge') ORDER BY created DESC,rowid DESC LIMIT 50",
@@ -134,7 +141,7 @@ fn summary(c: &Connection, user: &Value) -> Result<Value> {
         if row["kind"] == "personal"
             && matches!(text(&row["state"]), "queued" | "building" | "ready")
         {
-            if int(&row["expires"]) <= now() {
+            if int(&row["expires"]) <= at {
                 row["state"] = json!("expired")
             } else if !authorized {
                 row["state"] = json!("revoked")
@@ -145,12 +152,12 @@ fn summary(c: &Connection, user: &Value) -> Result<Value> {
     let media = one(
         c,
         "SELECT count(*) n,coalesce(sum(size),0) size FROM media WHERE owner=? AND removed IS NULL AND expires>?",
-        params![owner, now()],
+        params![owner, at],
     )?;
     let packages = scalar(
         c,
         "SELECT count(*) FROM jobs WHERE owner=? AND kind='personal' AND expires>? AND state IN ('queued','building','ready')",
-        params![owner, now()],
+        params![owner, at],
     )?;
     Ok(
         json!({"zero":zero(c,&owner)?,"jobs":items,"media_count":media["n"],"media_size":media["size"],"packages":packages}),

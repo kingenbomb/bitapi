@@ -17,6 +17,9 @@ fn can_apply(c: &Connection, actor: i64) -> Result<()> {
     staff::require(c, &u, &["finance", "amounts", "funds", "fund_request"])
 }
 pub fn version(c: &Connection, uid: i64, actor: i64) -> Result<String> {
+    Ok(snapshot(c, uid, actor)?.0)
+}
+fn snapshot(c: &Connection, uid: i64, actor: i64) -> Result<(String, Value)> {
     let u = one(
         c,
         "SELECT u.status,u.role,u.balance,a.status actor_status,a.role actor_role,
@@ -65,16 +68,18 @@ pub fn version(c: &Connection, uid: i64, actor: i64) -> Result<String> {
         };
         fields.push(format!("\"{key}\":{value}"));
     }
-    Ok(format!(
+    let digest = format!(
         "{:x}",
         Sha256::digest(format!("[{identity},{rev},{{{}}}]", fields.join(",")))
-    ))
+    );
+    Ok((digest, f))
 }
 fn check(c: &Connection, uid: i64, actor: i64, row: &Value) -> Result<()> {
     if uid == actor {
         return Err(Error::forbidden("不能为自己申请资金变动"));
     }
-    if row["version"] != version(c, uid, actor)? {
+    let (version, f) = snapshot(c, uid, actor)?;
+    if row["version"] != version {
         return Err(Error::conflict("资金或申请人权限已变化，请刷新后重新申请"));
     }
     let amount = row["amount"]
@@ -116,7 +121,6 @@ fn check(c: &Connection, uid: i64, actor: i64, row: &Value) -> Result<()> {
             return Err(Error::conflict("请填写已启用的模型 ID"));
         }
     }
-    let f = wallet::funds(c, uid)?;
     if action == "unfreeze" && amount > num(&f["manual_frozen"]) + 1e-12 {
         return Err(Error::conflict("解冻金额超过已冻结金额"));
     }

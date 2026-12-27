@@ -103,8 +103,8 @@ async fn chat_events(res: reqwest::Response) -> Result<Value> {
                 return Err(invalid());
             }
             let delta = &choice["delta"];
-            content.push_str(text(&delta["content"]));
-            reasoning.push_str(text(&delta["reasoning_content"]));
+            content.extend(protocol::text_parts(&delta["content"]));
+            reasoning.push_str(protocol::reply_reasoning(delta));
             if frame["usage"].is_object() {
                 usage = frame["usage"].take();
             }
@@ -258,7 +258,7 @@ async fn probe(
         text(&msg["content"]).to_string()
     };
     if reply.trim().is_empty() {
-        reply = text(&msg["reasoning_content"]).to_owned();
+        reply = protocol::reply_reasoning(msg).to_owned();
         if reply.trim().is_empty() {
             reply = text(&msg["reasoning"]).to_owned();
         }
@@ -1758,6 +1758,21 @@ pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn streaming_probe_collects_text_parts_and_reasoning_alias() {
+        let frame = json!({"choices":[{"delta":{"content":[{"type":"text","text":"pong"}],
+            "reasoning_content":null,"reasoning":"reason"}}]});
+        let response = axum::http::Response::new(reqwest::Body::from(format!(
+            "data: {frame}\n\ndata: [DONE]\n\n"
+        )));
+        let reply = chat_events(response.into()).await.unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "pong");
+        assert_eq!(
+            reply["choices"][0]["message"]["reasoning_content"],
+            "reason"
+        );
+    }
 
     #[tokio::test]
     async fn ranked_injected_probe_skips_quota_for_missing_credentials() -> Result<()> {

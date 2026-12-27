@@ -222,6 +222,33 @@ async function load() {
   return {providers,reason};
 }
 
+// Match the gateway's event boundaries even when CRLF or UTF-8 spans chunks.
+async function* eventData(body) {
+  let line="", data="", size=0, afterCR=false;
+  for await (const text of body.pipeThrough(new TextDecoderStream("utf-8",{fatal:true}))) {
+    for (const [part] of text.matchAll(/[^\r\n]+|[\r\n]/g)) {
+      const crlf=afterCR && part==="\n";
+      afterCR=part==="\r";
+      if (crlf) continue;
+      if (part!=="\n" && part!=="\r") {
+        size+=Buffer.byteLength(part);
+        if (size>4*1024*1024) throw new Error("invalid frame");
+        line+=part;
+        continue;
+      }
+      if (!line) {
+        if (data.trim()) yield data.trim();
+        data="";
+        size=0;
+      } else if (line.startsWith("data:")) {
+        if (data) data+="\n";
+        data+=line.slice(line[5]===" " ? 6 : 5);
+      }
+      line="";
+    }
+  }
+}
+
 async function call(request, id, signal, provider) {
   const {info,hooks,meta} = provider;
   const spec = asProvider(meta.id, info);
@@ -297,40 +324,31 @@ async function call(request, id, signal, provider) {
     if (!reply?.choices?.[0]?.message || reply.error) throw new Error("invalid response");
     return {...reply, model:request.model};
   }
-  let pending="", tailBytes=0;
+  let tailBytes=0;
   const tail=[];
-  for await (const text of response.body.pipeThrough(new TextDecoderStream())) {
-    pending+=text;
-    const lines=pending.split("\n");
-    pending=lines.pop();
-    if (pending.length > 4*1024*1024) throw new Error("invalid frame");
-    for (const line of lines) {
-      if (!line.startsWith("data:")) continue;
-      const data=line.slice(5).trim();
-      if (!data) continue;
-      if (meta.messages) {
-        const event=JSON.parse(data);
-        if (event.type==="error") throw new Error("invalid response");
-        await send(id,{chunk:event});
-        if (event.type==="message_stop") return null;
-        continue;
-      }
-      if (data==="[DONE]") {
-        if (!tail.length) throw new Error("missing finish");
-        for (const chunk of tail) await send(id,{chunk});
-        return null;
-      }
+  for await (const data of eventData(response.body)) {
+    if (meta.messages) {
       const event=JSON.parse(data);
-      if (event.error || !Array.isArray(event.choices)) throw new Error("invalid response");
-      const chunk={...event, model:request.model};
-      // The gateway considers finish_reason terminal. Release that frame and
-      // its usage trailer only when the upstream has actually sent [DONE].
-      if (tail.length || event.choices.some(c=>c.finish_reason)) {
-        tailBytes+=Buffer.byteLength(data);
-        if (tail.length>=128 || tailBytes>4*1024*1024) throw new Error("invalid trailer");
-        tail.push(chunk);
-      } else await send(id,{chunk});
+      if (event.type==="error") throw new Error("invalid response");
+      await send(id,{chunk:event});
+      if (event.type==="message_stop") return null;
+      continue;
     }
+    if (data==="[DONE]") {
+      if (!tail.length) throw new Error("missing finish");
+      for (const chunk of tail) await send(id,{chunk});
+      return null;
+    }
+    const event=JSON.parse(data);
+    if (event.error || !Array.isArray(event.choices)) throw new Error("invalid response");
+    const chunk={...event, model:request.model};
+    // The gateway considers finish_reason terminal. Release that frame and
+    // its usage trailer only when the upstream has actually sent [DONE].
+    if (tail.length || event.choices.some(c=>c.finish_reason)) {
+      tailBytes+=Buffer.byteLength(data);
+      if (tail.length>=128 || tailBytes>4*1024*1024) throw new Error("invalid trailer");
+      tail.push(chunk);
+    } else await send(id,{chunk});
   }
   throw new Error("incomplete stream");
 }

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
 
+const NAME_LIMIT: usize = 64;
+
 // Keep duplicates until the caller has decided whether to reject or merge them.
 pub(crate) fn list_entries(v: &Value) -> Result<Vec<&str>> {
     let items = match v {
@@ -117,7 +119,7 @@ fn fields(b: &Value, rec: &Value) -> Result<Value> {
     let name = val("name");
     let expires = val("expires_at");
     let quota = val("quota");
-    if text(&name).chars().count() > 64
+    if (name != rec["name"] && text(&name).chars().count() > NAME_LIMIT)
         || num(&quota) < 0.
         || (!quota.is_null() && !quota.is_number())
         || (!expires.is_null() && !expires.is_i64())
@@ -243,19 +245,27 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     )
 }
 pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Result<Value> {
-    let count = b["count"].as_i64().unwrap_or(1);
+    let count = if b["count"].is_null() {
+        1
+    } else {
+        int(&b["count"])
+    };
     let v = fields(b, &Value::Null)?;
     let group = binding(c, uid, &b["route_group_id"], member.is_some())?;
     let expires = int(&v["expires_at"]);
-    if !(1..=50).contains(&count) || expires != 0 && expires < now() {
+    if !(1..=50).contains(&count) || expires != 0 && expires <= now() {
         return Err(Error::bad("数量或有效期不正确"));
     }
     let mut items = vec![];
     for i in 0..count {
-        let mut name = text(&v["name"]).trim().to_owned();
-        if i > 0 && !name.is_empty() {
-            name.push_str(&format!("-{}", auth::random_hex::<3>()))
-        }
+        let base = text(&v["name"]).trim();
+        let name = if i > 0 && !base.is_empty() {
+            let suffix = format!("-{}", auth::random_hex::<3>());
+            let prefix: String = base.chars().take(NAME_LIMIT - suffix.len()).collect();
+            prefix + &suffix
+        } else {
+            base.to_owned()
+        };
         let prefix = if member.is_some() { "sk-team-" } else { "sk-" };
         let key = format!("{prefix}{}", auth::random_hex::<32>());
         c.execute("INSERT INTO api_keys(user_id,key,name,quota,expires_at,allowed_models,allowed_ips,created_at,route_group_id) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -280,7 +290,7 @@ pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Resul
 pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Value> {
     let uid = int(&u["id"]);
     if path.is_empty() && cx.method == "GET" {
-        return list(c, cx, u);
+        return read_snapshot(c, |tx| list(tx, cx, u));
     }
     write(c, |tx| {
         if path.is_empty() && cx.method == "POST" {
@@ -351,4 +361,23 @@ pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Res
         }
         Ok(json!({"ok":true}))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn batch_names_remain_editable_and_invalid_batches_create_nothing() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute("INSERT INTO users(email,password_hash,aff_code) VALUES('keys@example.org','fixture','test')", [])?;
+    for invalid in [json!({"count":1.5}), json!({"expires_at":now()})] {
+        assert!(create(&c, &invalid, 1, None).is_err());
+    }
+    let base = "密".repeat(NAME_LIMIT);
+    let batch = create(&c, &json!({"count":2,"name":base}), 1, None)?;
+    assert_eq!(batch["keys"][0]["name"], base);
+    let next = &batch["keys"][1]["name"];
+    assert_eq!(text(next).chars().count(), NAME_LIMIT);
+    assert!(fields(&json!({"name":next}), &Value::Null).is_ok());
+    assert_eq!(scalar(&c, "SELECT count(*) FROM api_keys", [])?, 2);
+    Ok(())
 }

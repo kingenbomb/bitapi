@@ -127,9 +127,13 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["ops", p @ ("services" | "incidents" | "traces"), tail @ ..]) => {
             monitor::incidents::handle(app, c, cx, u, p, tail)
         }
-        ("GET", ["admin", "site"]) => Ok(
-            json!({"current":settings::current(c)?,"groups":rows(c,"SELECT id,name FROM groups ORDER BY id",[])?}),
-        ),
+        ("GET", ["admin", "site"]) => {
+            let mut groups = rows(c, "SELECT id,name FROM groups ORDER BY id", [])?;
+            for group in &mut groups {
+                preserve_large_ids(group, &["id"]);
+            }
+            Ok(json!({"current":settings::current(c)?,"groups":groups}))
+        }
         ("PUT", ["admin", "site"]) => write(c, |tx| settings::publish(tx, &cx.body, uid)),
         (_, ["admin", "settings", tail @ ..]) => settings::handle(app, c, cx, uid, tail),
         (_, ["admin", "codes", tail @ ..]) => rewards::codes(c, cx, tail),
@@ -146,9 +150,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("GET", ["admin", "share", "contributions"]) => {
             sharing::contributions(c, cx.n("limit", 200))
         }
-        ("GET", ["share", "keys"]) => sharing::summary(c, uid),
-        ("GET", ["invite"]) => referrals::invite(c, u),
-        ("GET", ["referrals"]) => referrals::account(c, uid),
+        ("GET", ["share", "keys"]) => read_snapshot(c, |tx| sharing::summary(tx, uid)),
+        ("GET", ["invite"]) => read_snapshot(c, |tx| referrals::invite(tx, u)),
+        ("GET", ["referrals"]) => read_snapshot(c, |tx| referrals::account(tx, uid)),
         ("POST", ["referrals", id, "transfer"]) => {
             referrals::transfer(c, uid, id.parse().map_err(|_| Error::missing())?)
         }
@@ -170,7 +174,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("POST", ["ops", "funds", "retry", id]) if u["role"] == "admin" => {
             wallet::retry(c, id.parse().map_err(|_| Error::missing())?, uid)
         }
-        ("GET", ["announcements"]) => notices::members(c, u, None),
+        ("GET", ["announcements"]) => read_snapshot(c, |tx| notices::members(tx, u, None)),
         ("POST", ["announcements", "read"]) => {
             write(c, |tx| notices::members(tx, u, Some(&cx.body)))
         }

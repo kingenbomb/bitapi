@@ -167,7 +167,11 @@ mod tests {
     fn fixture() -> Result<Vault> {
         let c = Connection::open_in_memory()?;
         c.execute_batch(schema::PRIVACY)?;
-        Ok(Vault(Mutex::new((c, Usage::default())), None))
+        Ok(Vault {
+            state: Mutex::new((c, Usage::default())),
+            postgres: None,
+            media_cursor: Mutex::default(),
+        })
     }
 
     #[test]

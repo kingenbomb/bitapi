@@ -5,6 +5,7 @@
   const { h, ref, reactive, computed, watch } = Vue;
   const P = window.BitPortal;
   const Ext = window.BitPortalExtension || {};
+  const inviteEnabled = Ext.inviteEnabled || (() => true);
   const { api, qs, msg, dlg, copy, nf, kf, usd, fmt, MONO, absTime,
     relTime, st, POLICY, MODE, tag, money, reasonOf, modelChip, StatCard, Pills,
     C, CT, stack, box, ic, tipRow, wrapTip,
@@ -387,7 +388,8 @@
           "下次成功备份后仅保留最近 "+system.backup_keep+" 份，超出的旧备份将被清理。" : "保留所有备份，请留意磁盘容量。");
         if (a === "mail" && !mail.mail_enabled) return "暂停发送邮件。邮件注册、绑定邮箱、密码找回和邮件通知将不可用。";
         if (a === "registration") return form.registration_closed?"停止新用户注册，已有账号仍可登录。":
-          (form.require_invite?"新用户须使用一次性邀请码。":"开放邮箱注册。")+(form.email_domains.length?"仅允许所列邮箱域名。":"允许所有邮箱域名。");
+          (!inviteEnabled(cfg.value)?"邮箱注册已停用。":form.require_invite?"新用户须使用一次性邀请码。":"开放邮箱注册。")+
+          (form.email_domains.length?"仅允许所列邮箱域名。":"允许所有邮箱域名。");
         if (a === "defaults") return "仅影响新注册账号，保留老用户的分组、余额和限额。";
         if (a === "rewards") return !checkinForm.enabled?"关闭签到入口和领取接口，已发放的奖励不变。":"保存后按新区间发放签到奖励，已入账金额保持不变。";
         if (a === "payment") return (pay.payment_enabled&&pay.payment_providers.length ? "新订单使用当前配置，已提交的订单保留原报价。" :
@@ -490,7 +492,7 @@
             "控制台、钱包与交易、官网与模型"],
           verification: [!c.sms_providers ? "等待服务更新" : scenes.filter(([k])=>c[k]).length+" / 4 个场景", "Cloudflare Turnstile · 验证码规则"],
           sms: [!c.sms_providers ? "等待服务更新" : c.sms_enabled ? "注册时验证" : "未开启", c.sms_providers?.[c.sms_provider] || "设置短信服务商"],
-          registration: [c.registration_closed?"已关闭":c.require_invite?"需邀请码":"开放注册","邮箱验证与登录安全"],
+          registration: [c.registration_closed?"已关闭":!inviteEnabled(c)?"邮箱注册已停用":c.require_invite?"需邀请码":"开放注册","邮箱验证与登录安全"],
           defaults:[c.default_group||"未指定","注册赠额 $"+(c.signup_bonus||0),false,"groups"],
           rewards: [c.site?.features.checkin===false ? "签到已关闭" : "$" + c.checkin_min + " – $" + c.checkin_max, "每日签到奖励区间"],
           payment: [!c.payment_enabled?"已关闭":missing ? "配置不完整" : providers.join("、") || "未开启", missing ? "检查回调地址与商户凭据" :
@@ -512,7 +514,7 @@
       return { section, area, sections, matches, selectFirst, search, cfg, form, pay, checkinForm, gopts, popts, cat,
         features, featureGroups, flags, scenes, codeRules, verify, sms, system, periodText,
         providerOptions, templateSms, hasSmsKey, hasCfKey, testDraft, testing,
-        paymentChannels,inviteEnabled: Ext.inviteEnabled || (()=>true),merchant,labels,secret,toggleProvider,
+        paymentChannels,inviteEnabled,merchant,labels,secret,toggleProvider,
         endpoints, setPrimary, locationOrigin:location.origin, defaults, busy, changed, edits, activeKeys, issues, errors, pending, dependency,
         review, resetKey, src, isDb, discard, status, loadExtra, adminLink, drafts,
         channels, busyCh, setChannel, backup, backingUp, backupNow, backupStale,
@@ -1344,12 +1346,20 @@
     setup(props) {
       const changes = ref([]), more = ref(true), loading = ref(false);
       const read = async () => {
+        if (loading.value || !more.value) return;
         loading.value = true;
         try {
           const args = { kind: props.kind, limit: 10 };
           if (props.target) args.target = props.target;
           if (changes.value.length) args.before = changes.value.at(-1).id;
           const r = await api("GET", "/admin/catalog/history?" + new URLSearchParams(args));
+          P.restoreRowIds(r.changes, ["id","actor_id"]);
+          for (const change of r.changes) {
+            for (const row of [change.before, change.after]) {
+              if (row?.group_id_str != null) P.restoreRecordIds(row, ["group_id"]);
+              if (row?.excluded_groups_str != null) P.restoreIdList(row, "excluded_groups");
+            }
+          }
           changes.value.push(...r.changes);
           more.value = r.changes.length === 10;
         } catch (e) { msg.error(e.message); }
@@ -1439,6 +1449,13 @@
 </section>`
   };
 
+  const pricingGroup = params => {
+    const raw = params.get("group_id");
+    if (!raw || raw === "0") return 0;
+    const id = P.userIdValue(raw);
+    if (id == null) throw new Error("分组编号无效，请从分组列表重新打开");
+    return id;
+  };
   const Models = {
     components: { Load, AdminIntro, AdminEditor, CatalogHistory, OfficialPicker, Ic: P.Ic },
     setup() {
@@ -1449,13 +1466,21 @@
         if(params.get("section")==="pricing") location.replace("#/admin?tab=models");
         else s.reload();
       };
-      const gid = ref(Number(params.get("group_id")) || null), state = ref(null), page = ref(1);
+      const gid = ref(null), state = ref(null), page = ref(1);
       const data = ref({ models: [], groups: [], group: {} }), draft = ref(null), saving = ref(false);
       const group = computed(() => data.value.group);
       const { currentSession, signal } = P.usePageSession();
       const chosen = ref(new Set()), deleting = ref(false);
       const clear = () => chosen.value.clear();
-      const s = useFetch(() => api("GET", "/admin/models" + qs({ group_id: gid.value }), undefined, { signal }), r => {
+      const s = useFetch(() => api("GET", "/admin/models" + qs({ group_id: gid.value ?? (pricingGroup(params) || null) }), undefined, { signal }), r => {
+        P.restoreRecordIds(r.group, ["id"]);
+        P.restoreRowIds(r.groups, ["id"]);
+        for (const row of r.models) {
+          if (row.price) P.restoreRecordIds(row.price, ["id", "group_id"]);
+          for (const field of ["allowed_groups", "excluded_groups"]) {
+            if (row[field] != null) P.restoreIdList(row, field);
+          }
+        }
         clear();
         data.value = r;
         gid.value = r.group.id;
@@ -1561,6 +1586,7 @@
           const result=await api("GET","/admin/models/bindings?model="+encodeURIComponent(r?.model||""));
           if(token!==seq)return;
           if(r && r.revision!==result.revision){await s.reload();return msg.warning("模型已变化，列表已刷新，请重新打开");}
+          P.restoreRowIds(result.groups, ["id"]);
           bindings.value={...result,channels:result.channels.map(a=>({...a,mapped:a.default,dest:a.default?a.upstream:""}))};
           draft.value=r?{...r,original:r.model,disabled_channels:r.disabled_channels.filter(n=>result.channels.some(a=>a.name===n && a.bound)),excluded_groups:r.excluded_groups||[]}:
             {fresh:true,model:"",title:"",provider:"",description:"",revision:0,published:false,featured:false,display_order:0,replacement:null,disabled_channels:[],excluded_groups:[]};
@@ -1941,7 +1967,9 @@
       const openNew = () => { officialName.value=""; Object.assign(p,blank()); showEditor.value = true; };
 
       const s = useFetch(() => Promise.all([api("GET", path),
-        api("GET", "/admin/groups")]).then((r) => {
+        api("GET", "/admin/groups")]), r => {
+        P.restoreRowIds(r[1].groups, ["id"]);
+        for (const row of r[0].pricing || []) P.restoreRecordIds(row, ["id", "group_id"]);
         rows.value = r[0].pricing || [];
         links.value = r[0].links || {};
         cat.value = r[0].catalog || {};
@@ -1950,7 +1978,7 @@
         groups.value = r[1].groups || [];
         if (first && props.target?.create) openNew();
         else if (first && initialQuery && !props.official) {
-          const gid = props.target?.group_id ?? (Number(params.get("group_id")) || 0);
+          const gid = props.target?.group_id ?? pricingGroup(params);
           const row = rows.value.find(x => x.model_pattern===initialQuery && (x.group_id || 0)===gid)
             || (r[0].case_sensitive===false && rows.value.filter(x => x.model_pattern.toLowerCase() === initialQuery.toLowerCase() && (x.group_id || 0) === gid).sort((a,b)=>a.model_pattern<b.model_pattern?-1:1)[0]);
           existing.value=row;
@@ -1962,7 +1990,7 @@
           }
         }
         first = false;
-      }));
+      });
 
       const syncNow=async()=>{
         if(busy.sync||busy.schedule)return;
@@ -2088,6 +2116,11 @@
           notes: p.notes || null,
         });
       };
+      const restorePreview = result => {
+        if (result.previous) P.restoreRecordIds(result.previous, ["id", "group_id"]);
+        for (const row of result.bound || []) P.restoreRecordIds(row, ["group_id"]);
+        for (const row of result.impacts || []) P.restoreRecordIds(row.group, ["id"]);
+      };
       const inspect = async (rule, id = null) => {
         busy.save = true;
         try {
@@ -2096,6 +2129,7 @@
           const inputs=rule.price_rules?.image_tokens ? {...sample,cache_write:0,units:1} : {...sample,image_input:0,image_cache_read:0};
           const result = await api("POST", path+"/preview", { rule, version:version.value, removing: id != null, ...inputs });
           if (version.value !== result.version) throw new Error("价格已更新，请关闭编辑并刷新列表后重试");
+          restorePreview(result);
           preview.value = { ...result, rule, id };
         } catch (e) { msg.error(e.message); }
         finally { busy.save = false; }
@@ -2108,6 +2142,7 @@
         try {
           const result = await api("POST", "/admin/pricing/preview", { remove_ids, version:version.value, ...sample, image_input:0, image_cache_read:0 });
           if (version.value !== result.version) throw new Error("定价已变化，请刷新列表");
+          restorePreview(result);
           preview.value = { ...result, batch, remove_ids };
         } catch (e) { msg.error(e.message); }
         finally { busy.save = false; }
@@ -2192,7 +2227,11 @@
         if (!f) return;
         busy.imp = true;
         f.text().then((txt) => {
-          const j = JSON.parse(txt);
+          const j = JSON.parse(txt, (key, value, context) => {
+            if (key !== "group_id" || typeof value !== "number" || Number.isSafeInteger(value)) return value;
+            if (!P.isRecordId(context?.source)) throw new Error("大分组编号请使用十进制字符串");
+            return context.source;
+          });
           const list = Array.isArray(j) ? j : j.pricing;
           if (!Array.isArray(list)) throw new Error("格式应为 {pricing:[...]}");
           return importList(list, "文件");
@@ -2582,7 +2621,7 @@
           P.restoreRecordIds(row, ["id", "user_id"]);
           const ref = row.reference;
           if (ref) P.restoreRecordIds(ref, ["source_user_id", "by", "actor", "reviewer", "inviter_id", "seat_user_id", "log_id",
-            "change_id", "grant_id", "order_id", "rebate_id", "seat_member_id"]
+            "change_id", "grant_id", "order_id", "rebate_id", "seat_member_id", "code_id", "case_id"]
             .filter(k => typeof ref[k] === "number"));
         }
         return data;
@@ -3137,17 +3176,25 @@
       const invite=props.invite, name=invite?"邀请码":"兑换码", route=adminParams();
       const cfg=ref(null), picked=ref(null), fresh=ref(null), showGenerator=ref(false), busy=ref(false);
       const gen=reactive({count:10,value:10,ttl:0,notes:""});
-      const list=useRecordList("/admin/codes",{type:invite?"invitation":"balance",limit:20,source:"manual",
+      const load=async filters=>{
+        for (const key of ["user_id","code_id"]) {
+          if (filters[key] && !P.isRecordId(filters[key])) throw new Error("请输入有效的用户或码编号");
+        }
+        const data=await api("GET","/admin/codes"+qs(filters));
+        for(const row of data.codes) P.restoreRecordIds(row,["id","ledger_id","used_by","order_id"]);
+        return data;
+      };
+      const list=useRecordList(load,{type:invite?"invitation":"balance",limit:20,source:"manual",
         user_id:null,code_id:null,state:null,range:null,q:""},{
-        user_id:Number(route.get("user_id"))||null,code_id:Number(route.get("code_id"))||null,
+        user_id:route.get("user_id"),code_id:route.get("code_id"),
         source:!invite && route.get("source")==="order"?"order":"manual",
         q:route.get("q")||"",
       });
       const policy=invite?useFetch(async()=>{cfg.value=await api("GET","/admin/settings");}):null;
       const registration=computed(()=>cfg.value?.registration_policy||{});
-      const allowed=computed(()=>!invite || !!cfg.value && !registration.value.closed);
+      const allowed=computed(()=>!invite || !!cfg.value && !registration.value.closed && inviteEnabled(cfg.value));
       const mode=computed(()=>!cfg.value?"注册方式读取中":registration.value.closed?"已关闭注册":
-        cfg.value.require_invite?"邮箱注册需邀请码":"开放邮箱注册");
+        !inviteEnabled(cfg.value)?"邮箱注册已停用":cfg.value.require_invite?"邮箱注册需邀请码":"开放邮箱注册");
       const refresh=()=>Promise.all([list.reload(),policy?.reload()]);
       const states={usable:["success",invite?"未过期未使用":"可兑换"],used:["info",invite?"已注册":"已兑换"],
         expired:["warning","已过期"],disabled:["default","已作废"],reserved:["warning","订单占用"]};
@@ -3215,8 +3262,8 @@
         </div>
         <form class="record-search" @submit.prevent="search">
           <n-input v-model:value="form.q" clearable :placeholder="form.source==='order'?'商户订单号或用户邮箱':'编号、码、备注或邮箱'"/>
-          <n-input-number v-model:value="form.user_id" :min="1" :precision="0" :show-button="false" clearable :placeholder="invite?'注册用户 ID':'兑换用户 ID'"/>
-          <n-input-number v-if="form.code_id" v-model:value="form.code_id" :min="1" :precision="0" clearable placeholder="码编号"/>
+          <n-input v-model:value="form.user_id" clearable :placeholder="invite?'注册用户 ID':'兑换用户 ID'"/>
+          <n-input v-if="form.code_id" v-model:value="form.code_id" clearable placeholder="码编号"/>
           <n-select v-model:value="form.state" clearable :options="options" placeholder="全部状态"/>
           <n-date-picker class="record-span" v-model:value="form.range" type="daterange" clearable start-placeholder="生成日期" end-placeholder="结束日期"/>
           <div class="record-actions"><n-button type="primary" attr-type="submit" :loading="loading">查询</n-button><n-button @click="reset">重置</n-button></div>
@@ -3317,6 +3364,8 @@
       const groups = ref([]);
       const s = useFetch(async () => {
         const [list,site] = await Promise.all([api("GET","/admin/announcements"),api("GET","/admin/site")]);
+        for (const row of list.announcements || []) P.restoreRecordIds(row, ["group_id"]);
+        for (const group of site.groups) P.restoreRecordIds(group, ["id"]);
         rows.value = list.announcements || [];
         groups.value = site.groups.map(g => ({value:g.id,label:g.name}));
       });
@@ -5745,6 +5794,10 @@
       const tab=ref(Object.hasOwn(sections,params.get("section"))?params.get("section"):"defaults");
       const viewing=ref("tasks"), q=ref(""), customOnly=ref(false), owner=ref(null), page=ref(1);
       const data=ref({}), users=ref([]), count=ref(0), editing=ref(null), busy=ref(false), fault=ref("");
+      const restoreUser = user => {
+        P.restoreRecordIds(user, ["id"]);
+        P.restoreRecordIds(user.terms, ["revision"]);
+      };
       const state=useFetch(async()=>{
         const offset=(page.value-1)*20, filter={view:viewing.value,owner:owner.value?.trim(),offset};
         if (tab.value === "records" && filter.owner && !P.userIdValue(filter.owner)) throw new Error("请输入有效的邀请人 ID");
@@ -5752,7 +5805,9 @@
           api("GET",base+"/users"+qs({q:q.value.trim().replace(/^#(?=\d+$)/,""),custom_only:customOnly.value,offset})):null]);
       },([rules,people])=>{
         for (const row of rules.items) P.restoreRecordIds(row, ["id", "owner", "ledger_id", "reversal_ledger", "revision", "usage_id", "actor"]);
-        for (const user of people?.items || []) P.restoreRecordIds(user, ["id"]);
+        if (rules.global_rule) P.restoreRecordIds(rules.global_rule, ["revision"]);
+        if (rules.consumption) P.restoreRecordIds(rules.consumption, ["revision","actor"]);
+        for (const user of people?.items || []) restoreUser(user);
         data.value=rules;users.value=people?.items||[];
         count.value=people?.total??rules.total;
         if(page.value>1 && count.value<=(page.value-1)*20) jump(Math.max(1,Math.ceil(count.value/20)));
@@ -5790,7 +5845,7 @@
         }
         try{
           const row=(await api("GET",base+"/users?owner="+r.owner)).items[0];
-          if (row) P.restoreRecordIds(row, ["id"]);
+          if (row) restoreUser(row);
           if (row && row.id === r.owner) open(row,r.newEntry?row.terms:r.spec??r);
           else msg.warning("该邀请人不存在");
         }catch(e){msg.error(e.message);}
@@ -7692,27 +7747,37 @@
     setup() {
       const config = ref(null), targets = ref([]), latest = ref([]), original = ref("");
       const busy = ref(false), running = ref(false), error = ref(""), search = ref(""), page = ref(1);
-      let timer, disposed = false;
+      let timer, revision = 0, disposed = false;
+      const invalidate = () => { clearTimeout(timer); return ++revision; };
       const results = async () => {
+        if (disposed) return;
+        const current = invalidate();
         try {
           const report = await api("GET","/admin/model-status");
+          if (current !== revision) return;
           latest.value = report.rows;
           running.value = report.running;
-          if (running.value && !disposed) timer = setTimeout(results, 4000);
-        } catch (e) { error.value = e.message; running.value = false; }
+          if (running.value) timer = setTimeout(results, 4000);
+        } catch (e) {
+          if (current !== revision) return;
+          error.value = e.message; running.value = false;
+        }
       };
       const state = useFetch(() => api("GET","/admin/model-status/settings"), data => {
         config.value = data.settings;
         original.value = JSON.stringify(data.settings);
         targets.value = data.targets;
         running.value = data.running;
-        clearTimeout(timer);
         results();
       });
-      Vue.onUnmounted(()=>{ disposed=true; clearTimeout(timer); });
+      Vue.onUnmounted(()=>{ disposed=true; invalidate(); });
       const dirty = computed(()=>JSON.stringify(config.value)!==original.value);
-      const selected = computed(()=>targets.value.filter(row=>config.value?.models == null
-        ? row.default : config.value.models.includes(row.model)));
+      const selected = computed(()=>{
+        const models = config.value?.models;
+        if (models == null) return targets.value.filter(row=>row.default);
+        const chosen = new Set(models);
+        return targets.value.filter(row=>chosen.has(row.model));
+      });
       const choices = computed(()=>targets.value.map(row=>({label:row.model,value:row.model})));
       const changeScope = value => {
         config.value.models = value === "default" ? null : selected.value.map(r=>r.model);
@@ -7723,31 +7788,37 @@
         if(!c.prompt?.trim()) return "请填写检测提示词";
         if(!c.interval || !c.max_tokens) return "请填写间隔与输出上限";
         if(c.models && !c.models.length) return "请至少选择一个模型";
+        if(c.models?.length>1000) return "最多可指定 1000 个监测模型";
         if(c.models && c.models.length!==selected.value.length) return "有已下线的模型，请移除后保存";
         return "";
       });
       const save = async () => {
         if(busy.value || issue.value) return;
+        const submitted = JSON.stringify(config.value);
         busy.value=true;error.value="";
         try {
           const data = await api("PUT","/admin/model-status/settings",config.value);
-          config.value=data.settings;
+          if (JSON.stringify(config.value) === submitted) config.value=data.settings;
           original.value=JSON.stringify(data.settings);
           window.dispatchEvent(new Event("bitapi:site-changed"));
           msg.success("监测设置已保存");
-          clearTimeout(timer);
           await results();
         } catch(e) {error.value=e.message;}
         finally {busy.value=false;}
       };
       const run = async () => {
-        if(dirty.value || !config.value?.enabled || running.value) return;
+        if(dirty.value || !config.value?.enabled || running.value || busy.value) return;
+        const current = invalidate();
         running.value=true;error.value="";
         try {
           const r=await api("POST","/admin/model-status/run",{});
+          if (current !== revision) return;
           msg.info(r.started?"已开始检测":"检测正在进行");
-          if(!disposed) timer=setTimeout(results,2000);
-        } catch(e) {running.value=false;error.value=e.message;}
+          timer=setTimeout(results,2000);
+        } catch(e) {
+          if (current !== revision) return;
+          running.value=false;error.value=e.message;
+        }
       };
       const rows=computed(()=>{
         const enabled=new Set(selected.value.map(r=>r.model));
@@ -7861,7 +7932,7 @@
 (function () {
   "use strict";
   const { ref, reactive, computed, onUnmounted } = Vue;
-  const { api, msg, nf, usd, copy } = window.BitPortal;
+  const { api, msg, nf, usd, copy, restoreRecordIds } = window.BitPortal;
   const { Load, useFetch, when, options, rangeOptions, since, listStart } = window.BitPortal;
   const names = { consumption_enabled:"消费分成",consumption_percent:"分成比例",registration_closed:"关闭注册",default_group:"默认分组",
     require_invite:"邮箱邀请码", false:"关闭",true:"开启",support:"客服", operations:"运营", finance:"财务", engineer:"运维", customers:"查看客户", traces:"历史调用查询",
@@ -8080,6 +8151,15 @@
           {...data,...await api("GET","/admin/proxy-pool")}:data);
         return api("GET", url());
       }, result => {
+        const fields = {
+          staff:["id","revision"], customers:["id","group_id","signup_group"],
+          requests:["id","actor_id","target_id","reviewer"], finance:["id","user_id"]
+        }[tab];
+        if (fields) for (const row of result.items) {
+          restoreRecordIds(row, fields);
+          for (const key of row.keys || []) restoreRecordIds(key, ["id"]);
+        }
+        if (tab==="requests") restoreRecordIds(result, ["me"]);
         d.value = result;
       });
       Vue.watch(fetch.error, error => {

@@ -103,7 +103,7 @@ pub fn admit(c: &Connection, ctx: &Value, estimate: f64) -> Result<Value> {
 fn invite(c: &Connection, b: &Value, tid: i64, uid: i64) -> Result<Value> {
     let mail = text(&b["email"]).trim();
     let username = text(&b["username"]).trim();
-    let days = b["days"].as_i64().unwrap_or(1);
+    let days = b.get("days").map_or(1, int);
     if !(1..=30).contains(&days) {
         return Err(Error::bad("有效天数须为 1 至 30"));
     }
@@ -151,9 +151,6 @@ fn join(c: &Connection, b: &Value, uid: i64, preview: bool) -> Result<Value> {
     if row.is_null() {
         return Err(Error::bad("邀请已失效或当前账号不符合条件"));
     }
-    if preview {
-        return Ok(row);
-    }
     let tid = int(&row["team_id"]);
     if scalar(
         c,
@@ -162,6 +159,9 @@ fn join(c: &Connection, b: &Value, uid: i64, preview: bool) -> Result<Value> {
     )? > 0
     {
         return Err(Error::conflict("已加入团队"));
+    }
+    if preview {
+        return Ok(row);
     }
     c.execute(
         "INSERT INTO team_members(team_id,user_id,joined) VALUES(?,?,?)",
@@ -364,4 +364,45 @@ pub(crate) fn handle(
         event(tx, uid, action, &tid.to_string())?;
         Ok(json!({"ok":true}))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invitation_preview_rechecks_membership_without_consuming_the_invite() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code) VALUES
+               (1,'owner@example.org','mock','owner'),(2,'member@example.org','mock','member');
+             INSERT INTO teams(id,name,owner_id,created) VALUES(1,'Team',1,1);",
+        )?;
+        let mut b = json!({"kind":"existing","email":"member@example.org","days":1.5});
+        assert_eq!(invite(&c, &b, 1, 1).unwrap_err().0, StatusCode::BAD_REQUEST);
+        b["days"] = json!(1);
+        let first = invite(&c, &b, 1, 1)?;
+        let second = invite(&c, &b, 1, 1)?;
+        let pending = json!({"token":second["invite_token"]});
+        assert_eq!(join(&c, &pending, 2, true)?["team_id"], 1);
+        join(&c, &json!({"token":first["invite_token"]}), 2, false)?;
+        for preview in [true, false] {
+            assert_eq!(
+                join(&c, &pending, 2, preview).unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+        }
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM team_invitations WHERE accepted IS NOT NULL",
+                []
+            )?,
+            1
+        );
+        Ok(())
+    }
 }

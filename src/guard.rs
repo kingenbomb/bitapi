@@ -23,14 +23,38 @@ fn scanners() -> Value {
 #[derive(Default)]
 pub struct Runtime {
     metrics: Mutex<HashMap<&'static str, i64>>,
-    nodes: Mutex<HashMap<String, Value>>,
+    nodes: Mutex<NodeStatus>,
     ready: tokio::sync::Notify,
+}
+#[derive(Default)]
+struct NodeStatus {
+    revision: i64,
+    entries: HashMap<String, Value>,
+}
+impl NodeStatus {
+    fn record(&mut self, revision: i64, id: &str, status: Value) {
+        if revision < self.revision {
+            return;
+        }
+        if revision > self.revision {
+            self.entries.clear();
+            self.revision = revision;
+        }
+        self.entries.insert(id.to_owned(), status);
+    }
+    fn view(&self, revision: i64) -> Value {
+        if revision == self.revision {
+            json!(self.entries)
+        } else {
+            json!({})
+        }
+    }
 }
 impl Runtime {
     fn count(&self, key: &'static str) {
         *self.metrics.lock().unwrap().entry(key).or_default() += 1;
     }
-    fn state(&self, app: &App) -> Result<Value> {
+    fn state(&self, app: &App, revision: i64) -> Result<Value> {
         let mut queue = json!({});
         for row in app.vault.run(|v| {
             rows(
@@ -42,7 +66,7 @@ impl Runtime {
             queue[text(&row["state"])] = row["n"].clone();
         }
         Ok(
-            json!({"metrics":*self.metrics.lock().unwrap(),"nodes":*self.nodes.lock().unwrap(),"queue":queue}),
+            json!({"metrics":*self.metrics.lock().unwrap(),"nodes":self.nodes.lock().unwrap().view(revision),"queue":queue}),
         )
     }
 }
@@ -243,9 +267,12 @@ fn save(app: &App, c: &Connection, user: i64, input: &Value) -> Result<Value> {
 }
 pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     match (cx.method.as_str(), path) {
-        ("GET", []) => Ok(
-            json!({"current":Policy::load(c)?.view(app),"runtime":app.guard.state(app)?,"scanners":scanners()}),
-        ),
+        ("GET", []) => {
+            let cfg = Policy::load(c)?;
+            Ok(
+                json!({"current":cfg.view(app),"runtime":app.guard.state(app, cfg.revision)?,"scanners":scanners()}),
+            )
+        }
         ("PUT", []) => {
             let result = write(c, |tx| save(app, tx, uid, &cx.body))?;
             app.guard.ready.notify_one();
@@ -253,4 +280,15 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
         }
         _ => events::handle(app, c, cx, uid, path),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn previous_guard_revision_cannot_degrade_current_nodes() {
+    let mut status = NodeStatus::default();
+    status.record(1, "removed", json!({"ok":false}));
+    assert_eq!(status.view(2), json!({}));
+    status.record(2, "active", json!({"ok":true}));
+    status.record(1, "active", json!({"ok":false}));
+    assert_eq!(status.view(2), json!({"active":{"ok":true}}));
 }

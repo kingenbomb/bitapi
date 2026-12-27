@@ -110,12 +110,15 @@ fn assign(c: &Connection, uid: i64, actor: i64, b: &Value) -> Result<Value> {
         return Err(Error::bad("只能向启用的普通账号分配岗位"));
     }
     let current = access(c, uid)?;
-    if current["revision"] != b["revision"] {
+    if current["revision"].as_i64() != portal::record_id(&b["revision"]) {
         return Err(Error::conflict("授权已变更，请刷新"));
     }
+    let next = int(&current["revision"])
+        .checked_add(1)
+        .ok_or_else(|| Error::conflict("岗位版本超出范围"))?;
     c.execute("INSERT INTO staff_access(user_id,profiles,denied,revision,actor_id,changed_at) VALUES(?,?,?,?,?,?)
         ON CONFLICT(user_id) DO UPDATE SET profiles=excluded.profiles,denied=excluded.denied,revision=excluded.revision,actor_id=excluded.actor_id,changed_at=excluded.changed_at",
-        params![uid,json!(profiles).to_string(),json!(denied).to_string(),int(&current["revision"])+1,actor,now()])?;
+        params![uid,json!(profiles).to_string(),json!(denied).to_string(),next,actor,now()])?;
     let label = if profiles.is_empty() {
         "撤销员工岗位"
     } else {
@@ -222,6 +225,7 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
                 [json!(ids).to_string()])? {
             let owner = int(&key["user_id"]);
             key.as_object_mut().unwrap().remove("user_id");
+            portal::preserve_large_ids(&mut key, &["id"]);
             by_owner.entry(owner).or_default().push(key);
         }
         reviewer(&tx, actor)?
@@ -234,6 +238,7 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
             for k in ["id", "email", "status", "role"] {
                 a[k] = u[k].clone();
             }
+            portal::preserve_large_ids(&mut a, &["id", "revision"]);
             items.push(a);
         } else {
             let keys = by_owner.remove(&uid).unwrap_or_default();
@@ -243,10 +248,12 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
             if u["effective_id"].is_null() {
                 return Err(Error::forbidden("用户分组不存在"));
             }
-            items.push(json!({"id":uid,"email":format!("{}***@{}",local.chars().take(2).collect::<String>(),domain),
+            let mut item = json!({"id":uid,"email":format!("{}***@{}",local.chars().take(2).collect::<String>(),domain),
                 "concurrency":u["concurrency_limit"],"group_id":u["effective_id"],"status":u["status"],"keys":keys,
                 "signup_group":u["signup_group"],"signup_limits":decode(&u["signup_limits"],Value::Null),
-                "eligible":u["role"]=="user"&&decode(&u["profiles"],json!([]))==json!([])&&uid!=actor,"version":version}));
+                "eligible":u["role"]=="user"&&decode(&u["profiles"],json!([]))==json!([])&&uid!=actor,"version":version});
+            portal::preserve_large_ids(&mut item, &["id", "group_id", "signup_group"]);
+            items.push(item);
         }
     }
     tx.commit()?;
@@ -288,7 +295,7 @@ fn validate(c: &Connection, uid: i64, actor: i64, action: &str, expected: &str) 
 }
 fn submit(c: &Connection, u: &Value, b: &Value) -> Result<Value> {
     require(c, u, &["requests", "customers"])?;
-    let uid = int(&b["target_id"]);
+    let uid = portal::record_id(&b["target_id"]).ok_or_else(Error::missing)?;
     let actor = int(&u["id"]);
     let action = required(b, "action")?;
     let key = required(b, "version")?;
@@ -372,7 +379,7 @@ fn finance(c: &Connection, cx: &Call) -> Result<Value> {
         &format!("SELECT count(*){filter}"),
         params![since, until],
     )?;
-    let items=rows(&tx,&format!("SELECT id,user_id,provider,amount,pay_amount,pay_amount_cny,pay_amount_mao,created_at,
+    let mut items=rows(&tx,&format!("SELECT id,user_id,provider,amount,pay_amount,pay_amount_cny,pay_amount_mao,created_at,
         out_trade_no,payment_trade_no,paid_at,completed_at,expires_at,
         CASE WHEN status='pending' AND expires_at>0 AND expires_at<=?3 THEN 'expired' ELSE status END status,
         coalesce((SELECT kind FROM checkout_quotes WHERE order_id=orders.id),'recharge') kind{filter}
@@ -382,6 +389,9 @@ fn finance(c: &Connection, cx: &Call) -> Result<Value> {
         sum(pay_amount) FILTER(WHERE pay_amount_mao IS NOT NULL) received_mao
         FROM orders WHERE status='completed' AND completed_at>=?1 AND (?2 IS NULL OR completed_at<?2)",params![since,until])?;
     tx.commit()?;
+    for item in &mut items {
+        portal::preserve_large_ids(item, &["id", "user_id"]);
+    }
     Ok(json!({"total":total,"items":items,"completed":completed}))
 }
 pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Value> {
@@ -410,7 +420,7 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
                     [uid],
                 )?
             };
-            let items = rows(
+            let mut items = rows(
                 &tx,
                 &format!(
                     "SELECT * FROM staff_requests{filter} ORDER BY state='pending' DESC,id DESC LIMIT 30 OFFSET ?1"
@@ -420,7 +430,12 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
                 ),
             )?;
             tx.commit()?;
-            Ok(json!({"items":items,"total":total,"review":admin,"me":uid}))
+            for item in &mut items {
+                portal::preserve_large_ids(item, &["id", "actor_id", "target_id", "reviewer"]);
+            }
+            let mut page = json!({"items":items,"total":total,"review":admin,"me":uid});
+            portal::preserve_large_ids(&mut page, &["me"]);
+            Ok(page)
         }
         ("POST", ["requests", id, "decision"]) if admin => {
             write(c, |tx| decide(tx, uid, parse(id)?, b))

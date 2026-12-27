@@ -16,10 +16,11 @@
 
   const dash = (v) => (v == null ? "—" : v);
   const routeParams = () => new URLSearchParams(location.hash.split("?")[1] || "");
-  const tryModel = (model, keyId) => "#/playground" + qs({ model, api_key_id: keyId });
+  const tryModel = (model, keyId) => "#/playground" + qs({ model, api_key_id: keyId }, { keepAll:true });
   const { usageLink } = P.UI;
-  const guideLink = (model) => "/" + qs({ model }) + "#hookup";
+  const guideLink = (model) => "/" + qs({ model }, { keepAll:true }) + "#hookup";
   const pxCell = (v) => (v == null ? "—" : "$" + Number(v).toFixed(4));
+  const costLabel = value => value && Math.abs(value) < 0.000001 ? P.usageAmount(value) : "$" + fmt(value);
 
   const MONO_ATTR = { style: MONO };
 
@@ -291,8 +292,8 @@
             href:"#/wallet", sub:"账面余额 $" + fmt(wallet.balance), hint:"可用余额已扣除预占金额。钱包累计支出 " + P.usageAmount(wallet.total_spent) },
           { label:"API 密钥", icon:"key", value:nf(keys.value.total), href:"#/keys", animate:true, sub:nf(keys.value.active) + " 把可用" },
           { label:"今日请求", icon:"pulse", value:nf(t.requests), animate:true, sub:"累计 " + nf(all.requests) + " 次", href:"#/usage" },
-          { label:"今日计量费用", icon:"dollar", value:"$" + fmt(t.actual_cost), title:P.usageAmount(t.actual_cost),
-            sub:"累计 $" + fmt(all.actual_cost), href:"#/usage", tone:"money",
+          { label:"今日计量费用", icon:"dollar", value:costLabel(t.actual_cost), title:P.usageAmount(t.actual_cost),
+            sub:"累计 " + costLabel(all.actual_cost), href:"#/usage", tone:"money",
             hint:"今日原价 " + P.usageAmount(t.cost) + "，累计原价 " + P.usageAmount(all.cost) + "。计量包含免费及套餐内用量，实际扣款见钱包流水。" },
           { label:"今日 Token", icon:"layers", tone:"token", value:kf(tokOf(t)), title:nf(tokOf(t)), animate:true,
             sub:"输入 " + kf(t.input_tokens) + " · 输出 " + kf(t.output_tokens), hint:detail(t) },
@@ -834,9 +835,9 @@
         { label: "活跃密钥", value: nf(stats.value.active), icon: "check",
           sub: stats.value.total - stats.value.active > 0
             ? (stats.value.total - stats.value.active) + " 把已失效" : stats.value.total ? "全部可用" : "暂无密钥" },
-        { label: "今日费用", value: "$" + fmt(stats.value.cost_today),
+        { label: "今日费用", value: costLabel(stats.value.cost_today),
           icon: "arrowUp", sub: "北京时间零点起" },
-        { label: "累计费用", value: "$" + fmt(stats.value.cost_all),
+        { label: "累计费用", value: costLabel(stats.value.cost_all),
           icon: "cube", sub: "全部密钥历史合计" },
       ]);
 
@@ -2700,7 +2701,12 @@
 
       const s = useFetch(() => Promise.all([
         api("GET", "/billing"), api("GET", "/plans"),
-      ]).then((r) => { b.value = r[0]; p.value = r[1]; }));
+      ]), ([billing, cards]) => {
+        P.restoreRowIds(cards.plans, ["id"]);
+        if (cards.current) P.restoreRecordIds(cards.current, ["group_id"]);
+        b.value = billing;
+        p.value = cards;
+      });
 
       const policy = computed(() => b.value.policy || "free");
       const plans = computed(() => p.value.plans || []);
@@ -2710,7 +2716,13 @@
       const onPlan = computed(() => !!(cur.value && cur.value.active));
       const left = computed(() => (cur.value
         ? (tick.value, planLeft(cur.value.expires_at)) : ""));
+      // 到期时由服务端重新确认分组和计费策略，避免仅倒计时变化而保留旧权益。
+      watch(() => {
+        tick.value;
+        return onPlan.value && cur.value.expires_at > 0 && cur.value.expires_at <= Date.now() / 1000;
+      }, expired => { if (expired) s.reload(); });
       const isCur = (pl) => !!(onPlan.value && cur.value.group_id === pl.id);
+      const isPermanent = pl => isCur(pl) && cur.value.expires_at === 0;
       const btnText = (pl) => (isCur(pl) ? "续费"
         : onPlan.value ? "换成这张" : "购买");
       /* 卡面规格。只列这张卡真正决定的东西:额度只有「额度限额」策略才有,
@@ -2736,6 +2748,7 @@
       };
 
       const buy = (pl) => {
+        if (isPermanent(pl)) return;
         const renew = isCur(pl);
         dlg.warning({
           title: (renew ? "续费「" : "购买「") + pl.name + "」",
@@ -2779,7 +2792,7 @@
       const models = computed(() => b.value.supported_models || []);
       const hasLong = computed(() => prices.value.some((r) => r.long_threshold));
       return Object.assign({ keyword,b, p, policy, quota, prices, models, hasLong,
-        plans, cur, bal, onPlan, left, isCur, btnText, specOf, buy, buying,
+        plans, cur, bal, onPlan, left, isCur, isPermanent, btnText, specOf, buy, buying,
         cols: priceCols(), pxCell, nf, fmt, usd, MONO, POLICY, go, absTime,
         planDur, planKind,
         unitText: computed(() => (b.value.limit_unit === "tokens"
@@ -2855,7 +2868,8 @@
           </div>
         </div>
         <div class="planfoot">
-          <n-button v-if="pl.price > bal" block size="small" secondary
+          <n-button v-if="isPermanent(pl)" block size="small" secondary disabled>已永久生效</n-button>
+          <n-button v-else-if="pl.price > bal" block size="small" secondary
             @click="go('#/wallet')">{{$site.features.recharge===false?'余额不足 · 查看钱包':'余额不足 · 去充值'}}</n-button>
           <n-button v-else block size="small" :secondary="isCur(pl)"
             :type="isCur(pl) ? 'default' : 'primary'"
@@ -3100,16 +3114,26 @@
     setup(props) {
       const d = ref({ data: [], rate_multiplier: 1 });
       const showPrices=computed(()=>d.value.price_access==="visible");
-      const s = useFetch(() => api("GET", "/models").then((r) => {
+      const s = useFetch(() => api("GET", "/models"), r => {
+        if (!Array.isArray(r.data)) throw new Error("模型目录响应不完整，请重试");
         d.value = r;
         if(!r.show_status) filters.health=[];
-        const available = new Set(r.data.flatMap(m=>m.channels || []));
-        filters.channel = filters.channel.filter(c=>available.has(c));
+        for (const id in filters) {
+          if (!filters[id].length) continue;
+          const available = new Set(rows.value.flatMap(row => row.info[id]));
+          filters[id] = filters[id].filter(value => available.has(value));
+        }
         if(r.price_access!=="visible"){
           filters.mode=[];
           compare.value=false;selection.value=[];estimates.value=[];detail.value=null;sort.value="featured";
+        } else {
+          if (detail.value) detail.value = rows.value.find(row => row.model === detail.value.model) || null;
+          if (selection.value.length) {
+            const available = new Set(choices.value.map(choice => choice.value));
+            selection.value = selection.value.filter(model => available.has(model));
+          }
         }
-      }));
+      });
       const q = ref(""), sort = ref("featured"), detail = ref(null);
       const view = computed({
         get: () => props.requestedView === "health" && d.value.show_status ? "health"
@@ -3180,19 +3204,32 @@
         {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读",cache_write:"缓存写",units:"按次数量"});
       const choices = computed(() => rows.value.flatMap(r => (r.variants.length ? r.variants : [r]).map(v =>
         ({ value: v.model, label: (v.title ? v.title + " · " : "") + v.model, item:v }))));
-      let revision = 0;
-      watch([selection, usage], () => { revision++; estimates.value = []; }, { deep:true, flush:"sync" });
+      let estimateRequest;
+      const cancelEstimate = () => {
+        estimateRequest?.abort();
+        estimateRequest = null;
+        pending.value = false;
+        estimates.value = [];
+      };
+      watch([selection, usage], cancelEstimate, { deep:true, flush:"sync" });
+      onUnmounted(cancelEstimate);
       const estimate = async () => {
+        if (pending.value) return;
         if (!selection.value.length) return msg.warning("请选择至少一个模型");
         if (Object.keys(fields.value).some(k=>usage[k]==null)) return msg.warning("请填写完整用量");
-        const id = revision;
+        estimateRequest = new AbortController();
+        const {signal} = estimateRequest;
         pending.value = true;
+        estimates.value = [];
         try {
           const result = await api("POST", "/models/estimate", { models: selection.value, ...usage,
-            ...(!images.value?{image_input:0,image_cache_read:0}:{}) });
-          if (id === revision) estimates.value = result.results;
-        } catch (e) { msg.error(e.message); }
-        finally { pending.value = false; }
+            ...(!images.value?{image_input:0,image_cache_read:0}:{}) },
+            {signal,timeout:20000,timeoutMessage:"费用试算超时，请重试"});
+          if (!signal.aborted) estimates.value = result.results;
+        } catch (e) { if (!signal.aborted) msg.error(e.message); }
+        finally {
+          if (!signal.aborted) { pending.value = false; estimateRequest = null; }
+        }
       };
       const compareWith = r => {
         const name = r?.model;
@@ -3278,7 +3315,7 @@
         healthText, timing, noticeText, kindNames, canShowHealth, absTime, visibleCols, tableWidth,
         compare, compareWith, usage, fields, choices, images, selection, estimate, estimates, amount, pending,
         showPrices,unitPrice,priceRows, callable, rowProps, tryModel, guideLink, channelFor, modelPath,
-        mediaLink:(r,name) => "#/media"+qs({kind:r.media[name],model:name}),
+        mediaLink:(r,name) => "#/media"+qs({kind:r.media[name],model:name}, {keepAll:true}),
         MODE, MODE_TAG, SRC_TEXT, SORT_OPTS, MONO, fmt, copy, priceBrief, go,
         total: computed(() => rows.value.length) }, s);
     },
@@ -3649,7 +3686,7 @@
         modelProblem.value=""; switching.value=!!k;
         if(!k){showCatalog(personal);return;}
         try{
-          const data=await api("GET","/models"+qs({[k.team_id?"team_key_id":"api_key_id"]:k.id,previous_model:requested}));
+          const data=await api("GET","/models"+qs({[k.team_id?"team_key_id":"api_key_id"]:k.id,previous_model:requested}, {keepAll:true}));
           if(version===catalogVersion) showCatalog(data);
         }catch(e){
           if(version===catalogVersion){modelProblem.value=e.message;models.value=[];model.value="";seat.value=null;}
@@ -3766,7 +3803,7 @@
         history, ...bills, busy, send, stop, clear:history.clear, MONO, SUBSTY, kf, nf, go, copy, usageLink, guideLink,
         key, keyOpts, selectedPlan, planId, teamKey, switching, modelProblem, missingKey, requested, canSend, policy, multiplier, temperature, maxTokens,
         suggestion: computed(() => replacement.value && allowed(replacement.value) ? replacement.value : null),
-        keysLink: computed(() => "#/keys" + qs({ model: model.value || requested })),
+        keysLink: computed(() => "#/keys" + qs({ model: model.value || requested }, { keepAll:true })),
         selected: computed(() => models.value.find((m) => m.model === model.value)),
         priceBrief,
         prompts: [
@@ -4145,7 +4182,7 @@
 (function () {
   "use strict";
   const {ref, computed, watch} = Vue;
-  const {api, msg, absTime, Load, useFetch, usePageSession, loadKeys, keyRecords} = window.BitPortal;
+  const {api, msg, absTime, Load, useFetch, usePageSession, loadKeys, keyRecords, restoreRowIds, restoreRecordIds} = window.BitPortal;
   const money = value => value == null ? "—" : new Intl.NumberFormat("en-US",{
     style:"currency",currency:"USD",maximumFractionDigits:10}).format(value);
   const status = {pending:"待支付",completed:"已完成",cancelled:"已取消",failed:"失败",expired:"已过期",
@@ -4428,16 +4465,21 @@
     components:{Load},emits:["transferred"],
     setup(_, {emit}){
       const d=ref({}),busy=ref(false);
-      const fetch=useFetch(async()=>{d.value=await api("GET","/referrals");});
+      const fetch=useFetch(()=>api("GET","/referrals"), result=>{
+        restoreRowIds(result.rebates, ["id","revision","ledger_id"]);
+        for (const task of result.tasks) restoreRecordIds(task, ["revision","ledger_id"]);
+        d.value=result;
+      });
+      const canTransfer=r=>r.amount>0 && !r.reversed_at && !r.ledger_id;
       const transfer=async r=>{
-        if(busy.value) return;
+        if(busy.value || !canTransfer(r)) return;
         busy.value=true;
         try{
           await api("POST","/referrals/"+r.id+"/transfer",{});
           msg.success("返利已转入余额");refreshBalance();await fetch.reload();emit("transferred");
         }catch(e){msg.error(e.message);}finally{busy.value=false;}
       };
-      return {d,transfer,busy,triggerName,money,absTime,...fetch};
+      return {d,transfer,canTransfer,busy,triggerName,money,absTime,...fetch};
     },
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
       <section class="console-panel ops-panel" v-if="d.rule">
@@ -4446,7 +4488,8 @@
         <div v-for="r in d.rebates" :key="r.id" class="ops-row">
           <div><b>返利 #{{r.id}} · {{money(r.amount)}}</b><p>{{absTime(r.created_at)}} · {{r.rate}}% · 规则 #{{r.revision}}</p></div>
           <span v-if="r.reversed_at">已冲回</span><span v-else-if="r.ledger_id">已转入 · 流水 #{{r.ledger_id}}</span>
-          <n-button v-else type="primary" size="small" :loading="busy" @click="transfer(r)">转入余额</n-button>
+          <n-button v-else-if="canTransfer(r)" type="primary" size="small" :loading="busy" @click="transfer(r)">转入余额</n-button>
+          <span v-else>无可转入金额</span>
         </div>
         <details class="sale-info"><summary>邀请任务 · {{d.tasks.length}}</summary>
           <div v-for="(r,i) in d.tasks" :key="i" class="ops-row">
@@ -4496,7 +4539,7 @@
       const p=new URLSearchParams(location.hash.split("?")[1]||"");
       const kind=ref(p.get("kind")||"all"),offset=ref(Math.max(0,Number(p.get("offset"))||0));
       const filter=reactive({q:p.get("q")||"",owner:p.get("owner")||"",state:p.get("state")||"",
-        category:p.get("category")||"",batch:p.get("batch")||"",uid:Number(p.get("uid"))||null,org_id:Number(p.get("org_id"))||null,pending:p.has("pending")});
+        category:p.get("category")||"",batch:p.get("batch")||"",uid:p.get("uid")||"",org_id:p.get("org_id")||null,pending:p.has("pending")});
       const list=ref({items:[],kinds:[],permissions:[]}),basis=ref(null),item=ref(null),panel=ref(false);
       const busy=ref(false),form=ref({}),file=ref(null),action=ref(""),feedback=ref(""),audit=ref(null);
       const isSource=computed(()=>staff && kind.value==="sources");
@@ -4520,9 +4563,12 @@
       const isAmount=computed(()=>["correct","draft"].includes(action.value)||(!item.value&&["chargeback","refund"].includes(current.value)));
       const actionTitle=a=>!staff&&a==="reply"?"补充材料":verbs[a]||a;
       let query={...filter},generation=0,first=true;
+      let detailVersion=0, auditVersion=0;
+      const invalidateDetail=()=>{detailVersion++;auditVersion++;audit.value=null;};
+      Vue.onUnmounted(()=>{generation++;invalidateDetail();});
       const permalink=()=>{
         const path=(staff?"#/ops":"#/support")+qs({tab:staff?"desk":null,kind:kind.value,...query,
-          pending:query.pending?1:null,offset:offset.value||null,id:item.value?.id});
+          pending:query.pending?1:null,offset:offset.value||null,id:item.value?.id}, {keepAll:true});
         history.replaceState(history.state,"",path);
       };
       const readBasis=async()=>{
@@ -4536,18 +4582,23 @@
         try {await readBasis();} catch(e) {feedback.value=e.message;}
       };
       const view=async (id,refresh=false)=>{
+        invalidateDetail();
+        const version=detailVersion;
         if(refresh) await fetch.reload();
-        feedback.value="";audit.value=null;action.value="";file.value=null;form.value={};
+        if(version!==detailVersion) return;
+        feedback.value="";action.value="";file.value=null;form.value={};
         item.value=null;
         try {
           const r=await api("GET","/service/cases/"+id+qs({staff}));
+          if(version!==detailVersion) return;
           item.value=r;panel.value=true;
           const row=list.value.items.find(v=>v.id===r.id && !v.source);
           if(row) row.unread=false;
           permalink();
-        } catch(e) { panel.value=false;msg.error(e.message); }
+          return item.value;
+        } catch(e) { if(version===detailVersion){panel.value=false;msg.error(e.message);} }
       };
-      const close=()=>{panel.value=false;item.value=null;action.value="";file.value=null;feedback.value="";permalink();};
+      const close=()=>{invalidateDetail();panel.value=false;item.value=null;action.value="";file.value=null;feedback.value="";permalink();};
       const blank=()=>({note:"",amount:null,buyer:"",assignee:null,policy:"unused",priority:"normal"});
       const choose=a=>{
         action.value=a;feedback.value="";file.value=null;
@@ -4557,10 +4608,11 @@
         if(a==="claim") submit();
       };
       const primary=async r=>{
-        await view(r.id);
-        if(item.value?.actions.includes(r.primary)) choose(r.primary);
+        const selected=await view(r.id);
+        if(selected && selected===item.value && selected.actions.includes(r.primary)) choose(r.primary);
       };
       const start=(k,linked=false)=>{
+        invalidateDetail();
         feedback.value="";item.value=null;file.value=null;action.value="";
         if(staff) basis.value=null;
         const number=linked?p.get("order_no")||"":"";
@@ -4574,7 +4626,7 @@
       const fetch=useFetch(async()=>{
         const gen=++generation;
         const base=await api("GET","/service/cases"+qs({staff,...(isSource.value?{}:query),
-          kind:isSource.value?"":kind.value,offset:offset.value}));
+          kind:isSource.value?"":kind.value,offset:offset.value}, {keepAll:true}));
         if(gen!==generation) return;
         list.value=base;
         if(staff&&!base.kinds.length) kind.value="sources";
@@ -4595,16 +4647,17 @@
       });
       const search=(n=0)=>{offset.value=n;query={...filter};permalink();fetch.reload();};
       const switchTab=k=>{
-        kind.value=k;Object.assign(filter,{q:"",uid:null,org_id:null,state:"",owner:"",category:"",batch:"",pending:false});search();
+        kind.value=k;Object.assign(filter,{q:"",uid:"",org_id:null,state:"",owner:"",category:"",batch:"",pending:false});search();
       };
       const getFile=(path,name)=>download("/service/cases/"+item.value.id+"/"+path+qs({staff}),name).catch(e=>msg.error(e.message));
       const document=red=>download("/service/cases/"+item.value.id+"/invoice"+qs({red,staff}),
         (red?item.value.invoice.red_document:item.value.invoice.document)+".txt").catch(e=>msg.error(e.message));
       const logs=async(offset=0)=>{
+        const version=++auditVersion;
         try {
           const data=await api("GET","/ops/desk/audit/"+item.value.id+qs({offset}));
-          audit.value={...data,offset};
-        } catch(e) {msg.error(e.message);}
+          if(version===auditVersion) audit.value={...data,offset};
+        } catch(e) {if(version===auditVersion) msg.error(e.message);}
       };
       const link=r=>{
         if(r.source==="usage")return props.manage?"#/admin"+qs({tab:"logs",request_id:query.q,user_id:r.user_id}):null;
@@ -4697,7 +4750,7 @@
       <template v-if="!isSource">
         <n-select v-model:value="filter.state" :options="opts({'':'全部状态',...states}).filter(o=>staff||o.value!=='draft')"/>
         <n-select v-if="staff" v-model:value="filter.owner" :options="opts({'':'全部处理人',mine:'我负责的',unassigned:'待认领'})"/>
-        <n-input-number v-if="staff" v-model:value="filter.uid" @update:value="v=>{if(v) filter.org_id=null}" :min="1" :precision="0" :show-button="false" clearable placeholder="用户 ID"/>
+        <n-input v-if="staff" v-model:value="filter.uid" @update:value="v=>{if(v) filter.org_id=null}" :input-props="{inputmode:'numeric'}" clearable placeholder="用户 ID"/>
         <n-input v-if="kind==='difference'" v-model:value="filter.batch" clearable placeholder="对账批次"/>
         <n-select v-if="['difference','ticket','refund'].includes(kind)" v-model:value="filter.category" :options="opts({'':'全部类型',...(kind==='difference'?diff:names)})"/>
         <n-checkbox v-model:checked="filter.pending">未结束</n-checkbox>

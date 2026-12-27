@@ -14,10 +14,24 @@ pub fn groups(c: &Connection) -> Result<Vec<Value>> {
 pub fn info(g: &Value) -> Value {
     json!({"id":g["id"],"name":g["name"],"policy":g["billing_policy"],"rate_multiplier":g["rate_multiplier"]})
 }
-pub fn inventory(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
-    read_snapshot(c, |tx| inventory_in(tx, gid, admin))
+pub(crate) fn admin_info(g: &Value) -> Value {
+    let mut row = info(g);
+    portal::preserve_large_ids(&mut row, &["id"]);
+    row
 }
-fn inventory_in(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
+pub fn inventory(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
+    read_snapshot(c, |tx| {
+        let (channels, access) = pool::ModelAccess::snapshot(tx)?;
+        inventory_in(tx, gid, admin, &channels, &access)
+    })
+}
+fn inventory_in(
+    c: &Connection,
+    gid: i64,
+    admin: bool,
+    channels: &[Value],
+    scoped: &pool::ModelAccess,
+) -> Result<Value> {
     let groups = groups(c)?;
     let g = groups
         .iter()
@@ -37,10 +51,9 @@ fn inventory_in(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
             routes.entry(name.clone()).or_default();
         }
     }
-    let (channels, scoped) = pool::ModelAccess::snapshot(c)?;
     let delete_version = if admin {
         Some(admin::delete_version(
-            c, &groups, &policies, &prices, &channels,
+            c, &groups, &policies, &prices, channels,
         )?)
     } else {
         None
@@ -52,7 +65,7 @@ fn inventory_in(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
                 && !channels::has(&ch["paused_models"], &name)
                 && scoped.allows(g, text(&ch["name"]), &name);
             routes.entry(name.clone()).or_default().push(json!({"name":ch["name"],"online":online,"active":active,
-                "shared_key":int(&ch["shared_key"])!=0,"priority":ch["priority"],"weight":ch["weight"],"chat":channels::chat_model(&ch,&name),"kind":channels::model_kind(&ch,&name)}));
+                "shared_key":int(&ch["shared_key"])!=0,"priority":ch["priority"],"weight":ch["weight"],"chat":channels::chat_model(ch,&name),"kind":channels::model_kind(ch,&name)}));
         }
     }
     let mut models = Vec::new();
@@ -66,7 +79,12 @@ fn inventory_in(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
         let authorized = |grp: &Value| {
             grp["status"] == "active" && !channels::excluded(&item["excluded_groups"], grp)
         };
-        let allowed: Vec<_> = groups
+        let visible_groups = if admin {
+            groups.as_slice()
+        } else {
+            std::slice::from_ref(g)
+        };
+        let allowed: Vec<_> = visible_groups
             .iter()
             .filter(|grp| {
                 authorized(grp)
@@ -104,11 +122,16 @@ fn inventory_in(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
             item["pricing_model"] = json!(prices.links.get(&name));
         }
         item["allowed_groups"] = json!(allowed);
+        if admin {
+            portal::preserve_large_ids(&mut item, &["allowed_groups", "excluded_groups"]);
+            portal::preserve_large_ids(&mut item["price"], &["id", "group_id"]);
+        }
         models.push(item);
     }
     models.sort_by_key(|m| Reverse((m["featured"] == true, int(&m["display_order"]))));
+    let describe = if admin { admin_info } else { info };
     Ok(
-        json!({"models":models,"group":info(g),"groups":groups.iter().map(info).collect::<Vec<_>>(),"delete_version":delete_version}),
+        json!({"models":models,"group":describe(g),"groups":groups.iter().map(describe).collect::<Vec<_>>(),"delete_version":delete_version}),
     )
 }
 fn policy(b: &Value) -> Result<Value> {
@@ -140,13 +163,13 @@ pub fn price_access(flags: &Value, guest: bool) -> &'static str {
         "visible"
     }
 }
-pub fn public(
-    app: &App,
+// Both the plaza and the estimate API need the same effective group and prices.
+// Only a page view needs monitoring history and channel display metadata.
+fn customer_catalog(
     c: &Connection,
     u: &Value,
     team: Option<&wallet::Identity>,
-    previous: &str,
-) -> Result<Value> {
+) -> Result<(Value, &'static str)> {
     let guest = u.is_null();
     let flags = &portal::site(c)?["features"];
     if guest && flags["public_models"] != true {
@@ -161,14 +184,31 @@ pub fn public(
     };
     let gid = int(&effective["id"]);
     let access = price_access(flags, guest);
-    let inv = inventory(c, gid, false)?;
-    let options = monitor::config(c)?;
-    let show = options["visible"] == true && (!guest || options["public"] == true);
-    let state = if show {
-        Some(monitor::market(app, c, &options)?)
-    } else {
-        None
-    };
+    let mut inv = inventory(c, gid, false)?;
+    if !effective.is_null() {
+        inv["group"]["rate_multiplier"] = effective["rate_multiplier"].clone();
+    }
+    Ok((inv, access))
+}
+
+pub fn public(
+    app: &App,
+    c: &Connection,
+    u: &Value,
+    team: Option<&wallet::Identity>,
+    previous: &str,
+) -> Result<Value> {
+    let guest = u.is_null();
+    let (inv, access, options, state) = read_snapshot(c, |tx| {
+        let (inv, access) = customer_catalog(tx, u, team)?;
+        let options = monitor::config(tx)?;
+        let show = options["visible"] == true && (!guest || options["public"] == true);
+        let state = show
+            .then(|| monitor::market(app, tx, &options))
+            .transpose()?;
+        Ok((inv, access, options, state))
+    })?;
+    let show = state.is_some();
     let mut data = vec![];
     for m in inv["models"].as_array().unwrap() {
         if m["state"] != "listed" {
@@ -180,6 +220,8 @@ pub fn public(
         let routes = m["routes"].as_array().unwrap();
         let active = routes.iter().filter(|r| r["active"] == true);
         let chat = active.clone().any(|r| r["chat"] == true);
+        let shared = active.clone().any(|r| r["shared_key"] == true);
+        let first = active.clone().next().ok_or_else(Error::internal)?;
         // Expose only public identifiers, never routing order, weights or account data.
         let channels: std::collections::BTreeSet<_> = active
             .map(|route| {
@@ -191,7 +233,7 @@ pub fn public(
             .collect();
         let mut d = json!({
             "model":m["model"], "channels":channels, "chat":chat, "variants":[],
-            "shared_key":routes.iter().any(|r|r["shared_key"]==true), "kind":routes[0]["kind"]
+            "shared_key":shared, "kind":first["kind"]
         });
         if let Some(v) = &state {
             d["status"] = v[text(&m["model"])].clone();
@@ -226,10 +268,7 @@ pub fn public(
         }
         data.push(d);
     }
-    let mut g = inv["group"].clone();
-    if !effective.is_null() {
-        g["rate_multiplier"] = effective["rate_multiplier"].clone();
-    }
+    let g = &inv["group"];
     let replacement = inv["models"]
         .as_array()
         .into_iter()
@@ -250,19 +289,21 @@ pub fn public(
 }
 
 pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {
+    read_snapshot(c, |tx| media_in(tx, u))
+}
+fn media_in(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     if portal::site(c)?["features"]["media"] != true {
         return Err(Error::forbidden("媒体体验已关闭"));
     }
-    if portal::site(c)?["features"]["media"] != true {
-        return Err(Error::forbidden("媒体生成功能已关闭"));
-    }
     let g = group(c, u)?;
-    let chs = channels::load(c)?;
+    let (chs, access) = pool::ModelAccess::snapshot(c)?;
+    let inv = inventory_in(c, int(&g["id"]), false, &chs, &access)?;
+    let specs_by_channel: BTreeMap<_, _> = chs
+        .iter()
+        .map(|ch| (text(&ch["name"]), &ch["video_specs"]))
+        .collect();
     let mut items = vec![];
-    for m in inventory(c, int(&g["id"]), false)?["models"]
-        .as_array()
-        .unwrap()
-    {
+    for m in inv["models"].as_array().unwrap() {
         if m["state"] != "listed" {
             continue;
         }
@@ -276,8 +317,8 @@ pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {
                 .filter(|r| r["active"] == true && r["kind"] == kind)
             {
                 active = true;
-                if let Some(ch) = chs.iter().find(|ch| ch["name"] == r["name"]) {
-                    specs.extend(keys::list_values(&ch["video_specs"])?);
+                if let Some(values) = specs_by_channel.get(text(&r["name"])) {
+                    specs.extend(keys::list_values(values)?);
                 }
             }
             if !active {
@@ -301,9 +342,9 @@ pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     }
     Ok(items)
 }
-pub fn estimate(app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Value> {
-    let inv = public(app, c, u, None, "")?;
-    if inv["price_access"] != "visible" {
+pub fn estimate(_app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Value> {
+    let (inv, access) = read_snapshot(c, |tx| customer_catalog(tx, u, None))?;
+    if access != "visible" {
         return Err(Error::forbidden("当前无法查看广场价格"));
     }
     let names = keys::list_values(&b["models"])?;
@@ -311,23 +352,24 @@ pub fn estimate(app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Value
         return Err(Error::bad("请选择一至三个模型"));
     }
     let mut results = vec![];
+    let g = &inv["group"];
     let at = now();
     let usage = pricing::sample(b)?;
     for name in names {
-        let model = inv["data"]
+        let model = inv["models"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|v| v["model"] == name)
+            .find(|v| v["model"] == name && v["state"] == "listed")
             .ok_or_else(Error::missing)?;
         let frozen = pricing::freeze(
-            model.clone(),
+            model["price"].clone(),
             &json!({"size":b["size"],"reasoning_effort":b["effort"]}),
             at,
             "",
         );
-        let (cost, amount, snap) = pricing::cost(&frozen, usage, num(&inv["rate_multiplier"]))?;
-        results.push(json!({"model":name,"tier":snap["tier"],"mode":snap["mode"],"cost":cost,"amount":amount,"debit":if inv["policy"]=="balance"{amount}else{0.}}));
+        let (cost, amount, snap) = pricing::cost(&frozen, usage, num(&g["rate_multiplier"]))?;
+        results.push(json!({"model":name,"tier":snap["tier"],"mode":snap["mode"],"cost":cost,"amount":amount,"debit":if g["policy"]=="balance"{amount}else{0.}}));
     }
-    Ok(json!({"results":results,"policy":inv["policy"],"group":inv["group"]}))
+    Ok(json!({"results":results,"policy":g["policy"],"group":g["name"]}))
 }

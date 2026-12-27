@@ -3,7 +3,7 @@ use crate::{db::*, *};
 use rusqlite::params;
 
 pub fn current(c: &Connection) -> Result<Value> {
-    let mut value = portal::site(c)?;
+    let mut value = read_snapshot(c, portal::site)?;
     let obj = value.as_object_mut().unwrap();
     obj.remove("api_endpoints");
     obj.remove("notices");
@@ -55,6 +55,9 @@ pub fn publish(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
     Ok(data)
 }
 pub fn public(c: &Connection) -> Result<Value> {
+    read_snapshot(c, public_in)
+}
+fn public_in(c: &Connection) -> Result<Value> {
     let mut value = portal::site(c)?;
     if value["features"]["home"] == true && value["features"]["announcements"] == true {
         value["notices"] = notices::public(c)?;
@@ -118,19 +121,32 @@ fn defaults(app: &App) -> Value {
     }
     defaults
 }
-fn get(app: &App, c: &Connection) -> Result<Value> {
-    let defaults = defaults(app);
+fn with_overrides(c: &Connection, defaults: Value) -> Result<Value> {
+    let keys: Vec<_> = defaults.as_object().unwrap().keys().collect();
     let mut v = defaults.clone();
     let mut from = json!({});
-    for k in defaults.as_object().unwrap().keys() {
-        let stored = setting(c, k, Value::Null)?;
-        from[k] = json!(!stored.is_null());
+    for k in &keys {
+        from[k.as_str()] = json!(false);
+    }
+    for row in rows(
+        c,
+        "SELECT key,value FROM settings WHERE key IN (SELECT value FROM json_each(?))",
+        [json!(keys).to_string()],
+    )? {
+        let k = text(&row["key"]);
+        let stored: Value =
+            serde_json::from_str(text(&row["value"])).map_err(|_| Error::internal())?;
         if !stored.is_null() {
+            from[k] = json!(true);
             v[k] = stored;
         }
     }
     v["defaults"] = defaults;
     v["from_db"] = from;
+    Ok(v)
+}
+fn get(app: &App, c: &Connection) -> Result<Value> {
+    let mut v = with_overrides(c, defaults(app))?;
     v["site"] = current(c)?;
     v["api_endpoints"] = setting(c, "api_endpoints", json!([]))?;
     v["pricing_catalog"] = pricing::status();
@@ -241,7 +257,7 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
 }
 pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     match (cx.method.as_str(), path) {
-        ("GET", []) => get(app, c),
+        ("GET", []) => read_snapshot(c, |tx| get(app, tx)),
         ("POST", ["test", "sms"]) => sms::preview(app, c, &cx.body),
         ("PATCH", []) => write(c, |tx| patch(app, tx, &cx.body, uid)),
         ("PUT", ["endpoints"]) => endpoints(c, &cx.body),
@@ -276,6 +292,28 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
         }
         _ => Err(Error::missing()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_overrides_keep_explicit_false_and_skip_unrelated_rows() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    put_setting(&c, "mail_enabled", &json!(false))?;
+    put_setting(&c, "signup_bonus", &Value::Null)?;
+    put_setting(&c, "unrelated", &json!(42))?;
+    let v = with_overrides(
+        &c,
+        json!({"mail_enabled":true,"signup_bonus":2,"backup_keep":7}),
+    )?;
+    assert_eq!(v["mail_enabled"], false);
+    assert_eq!(v["signup_bonus"], 2);
+    assert_eq!(
+        v["from_db"],
+        json!({"mail_enabled":true,"signup_bonus":false,"backup_keep":false})
+    );
+    assert!(v.get("unrelated").is_none());
+    Ok(())
 }
 
 pub fn terms(c: &Connection, uid: i64, b: &Value) -> Result<Value> {

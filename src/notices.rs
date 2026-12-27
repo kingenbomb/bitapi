@@ -205,18 +205,68 @@ fn edit_version(c: &Connection, item: &Value, at: i64) -> Result<i64> {
     ))
 }
 
+fn overview(c: &Connection) -> Result<Value> {
+    let mut items = all(c)?;
+    if !items.is_empty() {
+        let at = now();
+        let group = "CASE WHEN u.plan_group_id IS NOT NULL AND
+            (coalesce(u.plan_expires_at,0)=0 OR u.plan_expires_at>?) THEN u.plan_group_id ELSE u.group_id END";
+        // Count eligible members once, including those without a read marker.
+        let sizes = rows(
+            c,
+            &format!(
+                "SELECT {group} gid,count(*) n FROM users u WHERE u.status='active' GROUP BY 1"
+            ),
+            [at],
+        )?;
+        let total = sizes.iter().map(|s| int(&s["n"])).sum::<i64>();
+        let versions: Vec<_> = items
+            .iter()
+            .map(|item| {
+                json!({
+                    "notice":item["id"],"version":version(item),
+                    "group_id":(item["audience"]=="group").then(|| int(&item["group_id"]))
+                })
+            })
+            .collect();
+        let reads = rows(
+            c,
+            &format!(
+                "WITH targets AS (SELECT json_extract(value,'$.notice') notice,
+                CAST(json_extract(value,'$.version') AS BIGINT) version,
+                json_extract(value,'$.group_id') target FROM json_each(?))
+             SELECT x.announcement_id,count(*) n FROM targets t
+             JOIN announcement_reads x ON x.announcement_id=t.notice AND x.read_at>=t.version
+             JOIN users u ON x.user_id=u.id AND u.status='active'
+             WHERE t.target IS NULL OR {group}=t.target GROUP BY x.announcement_id"
+            ),
+            params![json!(versions).to_string(), at],
+        )?;
+        for item in &mut items {
+            let users = if item["audience"] == "group" {
+                sizes
+                    .iter()
+                    .find(|s| s["gid"] == item["group_id"])
+                    .map_or(0, |s| int(&s["n"]))
+            } else {
+                total
+            };
+            item["user_count"] = json!(users);
+            item["read_count"] = json!(
+                reads
+                    .iter()
+                    .find(|r| r["announcement_id"] == item["id"])
+                    .map_or(0, |r| int(&r["n"]))
+            );
+            portal::preserve_large_ids(item, &["group_id"]);
+        }
+    }
+    Ok(json!({"announcements":items}))
+}
+
 pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<Value> {
     if path.is_empty() && cx.method == "GET" {
-        let mut items = all(c)?;
-        for r in &mut items {
-            let count=one(c,"SELECT count(*) user_count,count(x.user_id) read_count FROM users u LEFT JOIN announcement_reads x
-                ON x.user_id=u.id AND x.announcement_id=? AND x.read_at>=? WHERE u.status='active' AND (? OR
-                CASE WHEN u.plan_group_id IS NOT NULL AND (coalesce(u.plan_expires_at,0)=0 OR u.plan_expires_at>?) THEN u.plan_group_id ELSE u.group_id END=?)",
-                params![text(&r["id"]),version(r),r["audience"]!="group",now(),int(&r["group_id"])])?;
-            r["user_count"] = count["user_count"].clone();
-            r["read_count"] = count["read_count"].clone();
-        }
-        return Ok(json!({"announcements":items}));
+        return read_snapshot(c, overview);
     }
     write(c, |tx| {
         let mut items = all(tx)?;
@@ -282,6 +332,11 @@ pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<
             }
             if item["audience"] != "group" {
                 item["group_id"] = Value::Null;
+            } else {
+                item["group_id"] = json!(
+                    portal::record_id(&item["group_id"])
+                        .ok_or_else(|| Error::bad("目标分组无效"))?
+                );
             }
             // updated_at can advance past wall time to supersede prior reads.
             item["edited_at"] = json!(at);
@@ -296,6 +351,39 @@ pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<
         tx.execute("INSERT INTO site_versions(domain,object_id,actor,at,action,snapshot) VALUES('notice',?,?,?,?,?)",
             params![text(&item["id"]),uid,at,action,item.to_string()])?;
         put_setting(tx, "announcements", &json!(items))?;
+        portal::preserve_large_ids(&mut item, &["group_id"]);
         Ok(json!({"ok":true,"announcement":item}))
     })
+}
+
+#[test]
+fn overview_counts_active_members_in_current_groups_and_current_reads() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(
+        "INSERT INTO groups(id,name) VALUES(1,'base'),(9007199254740993,'plan');
+         INSERT INTO users(id,email,password_hash,aff_code,status,group_id,plan_group_id,plan_expires_at) VALUES
+         (1,'a','-','A','active',1,9007199254740993,0),
+         (2,'b','-','B','active',1,9007199254740993,1),
+         (3,'c','-','C','disabled',9007199254740993,NULL,0),
+         (4,'d','-','D','active',1,NULL,0);
+         INSERT INTO announcement_reads(announcement_id,user_id,read_at) VALUES
+         ('plan',1,10),('plan',2,10),('plan',3,10),('all',1,8),('all',2,9),('all',3,9);",
+    )?;
+    put_setting(
+        &c,
+        "announcements",
+        &json!([
+            {"id":"plan","audience":"group","group_id":9007199254740993_i64,"created_at":10},
+            {"id":"all","audience":"members","created_at":7,"updated_at":9}
+        ]),
+    )?;
+    let result = read_snapshot(&c, overview)?;
+    let items = &result["announcements"];
+    assert_eq!(items[0]["group_id_str"], "9007199254740993");
+    assert_eq!(items[0]["user_count"], 1);
+    assert_eq!(items[0]["read_count"], 1);
+    assert_eq!(items[1]["user_count"], 3);
+    assert_eq!(items[1]["read_count"], 1);
+    Ok(())
 }

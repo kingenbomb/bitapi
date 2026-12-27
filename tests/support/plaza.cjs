@@ -13,7 +13,10 @@ module.exports = async function verifyPlaza(root) {
   const {ref,computed,reactive,watch} = ctx.Vue;
   const model = (id,provider,...channels)=>({model:id,provider,channels,variants:[],chat:true,billing_mode:'token'});
   let data = [model('one','A','east','west'),model('two','A','west'),model('three','B','east')];
-  Object.assign(ctx,{ref,computed,reactive,watch,useFetch:loader=>({reload:loader}),
+  Object.assign(ctx,{ref,computed,reactive,watch,onUnmounted:ctx.Vue.onUnmounted,useFetch:(loader,apply)=>({reload:async()=>{
+    const result=await loader();
+    apply?.(result);
+  }}),
     api:async()=>({data,show_status:true,price_access:'visible'})});
   const source = read('portal-pages.js');
   const body = source.slice(source.indexOf('  const Plaza = {'),source.indexOf('  /* ---- 在线体验 ----'));

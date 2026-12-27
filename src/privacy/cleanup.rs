@@ -120,29 +120,57 @@ pub(super) fn confirm(tx: &Connection, user: &Value, input: &Value, op: &str) ->
     Ok(json!({"id":id,"state":state}))
 }
 pub(super) fn pending(app: &App, c: &Connection) -> Result<()> {
-    for item in rows(
-        c,
-        "SELECT id,owner,CAST(payload AS TEXT) targets FROM jobs WHERE kind='clean' AND state IN ('cleaning','partial')",
-        [],
-    )? {
-        let targets = decode(&item["targets"], Value::Null);
+    pending_files(c, |name| media_file(app, name))
+}
+
+fn pending_files(c: &Connection, resolve: impl Fn(&str) -> Result<PathBuf>) -> Result<()> {
+    use rusqlite::types::ValueRef;
+
+    // Decode each blob separately. A corrupt task must not abort the whole sweep
+    // (PostgreSQL can reject invalid UTF-8 before returning any rows).
+    let mut jobs = vec![];
+    {
+        let mut stmt = c.prepare_cached(
+            "SELECT id,owner,payload FROM jobs WHERE kind='clean' AND state IN ('cleaning','partial')",
+        )?;
+        let mut data = stmt.query([])?;
+        while let Some(row) = data.next_row()? {
+            let targets = match row.get_ref(2)? {
+                ValueRef::Blob(raw) | ValueRef::Text(raw) => {
+                    serde_json::from_slice::<Vec<String>>(raw).ok()
+                }
+                _ => None,
+            };
+            jobs.push((row.get::<String>(0)?, row.get::<String>(1)?, targets));
+        }
+    }
+    for (id, owner, targets) in jobs {
+        let Some(targets) = targets else {
+            c.execute(
+                "UPDATE jobs SET state='partial' WHERE id=? AND state='cleaning'",
+                [id],
+            )?;
+            continue;
+        };
         let mut remaining = vec![];
-        for name in targets.as_array().ok_or_else(Error::internal)? {
+        for name in &targets {
             let registered = scalar(
                 c,
-                "SELECT count(*) FROM media WHERE name=? AND owner=? AND removed IS NOT NULL",
-                params![text(name), text(&item["owner"])],
+                "SELECT count(*) FROM media WHERE name=? AND owner=? AND removed>=0",
+                params![name, owner],
             )?;
             if registered != 1 {
                 continue;
             }
-            if let Ok(path) = media_file(app, text(name))
-                && (matches!(std::fs::remove_file(&path), Ok(()))
-                    || !path.try_exists().unwrap_or(true))
+            if let Ok(path) = resolve(name)
+                && match std::fs::remove_file(path) {
+                    Ok(()) => true,
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                }
             {
                 c.execute(
-                    "DELETE FROM media WHERE name=? AND owner=? AND removed IS NOT NULL",
-                    params![text(name), text(&item["owner"])],
+                    "DELETE FROM media WHERE name=? AND owner=? AND removed>=0",
+                    params![name, owner],
                 )?;
             } else {
                 remaining.push(name)
@@ -156,8 +184,47 @@ pub(super) fn pending(app: &App, c: &Connection) -> Result<()> {
         let payload = (!remaining.is_empty()).then(|| json!(remaining).to_string().into_bytes());
         c.execute(
             "UPDATE jobs SET state=?,payload=? WHERE id=?",
-            params![state, payload, text(&item["id"])],
+            params![state, payload, id],
         )?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_cleanup_payload_is_isolated_and_active_media_is_untouched() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(schema::PRIVACY)?;
+    c.execute_batch(
+        "INSERT INTO jobs(id,owner,kind,state,created,expires,items,proof,payload) VALUES
+            ('a','one','clean','cleaning',0,0,'{}','',X'FF'),
+            ('b','one','clean','cleaning',0,0,'{}','',CAST('[\"writing\",\"live\",\"other\",\"gone\"]' AS BLOB));
+         INSERT INTO media(name,owner,expires,size,removed) VALUES
+            ('writing','one',1,1,-1), ('live','one',1,1,NULL), ('other','two',1,1,1), ('gone','one',1,1,1);"
+    )?;
+    let dir = tempfile::tempdir().unwrap();
+    write(&c, |tx| {
+        pending_files(tx, |name| {
+            assert_eq!(name, "gone");
+            Ok(dir.path().join(name))
+        })
+    })?;
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM jobs WHERE id='a' AND state='partial' AND payload=X'FF'",
+            []
+        )?,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM jobs WHERE id='b' AND state='done' AND payload IS NULL",
+            []
+        )?,
+        1
+    );
+    assert_eq!(scalar(&c, "SELECT count(*) FROM media", [])?, 3);
     Ok(())
 }

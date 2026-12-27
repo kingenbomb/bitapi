@@ -282,7 +282,7 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
             args.push(json!(cx.n("uid", -1)));
         }
         if !cx.query("org_id").is_empty() {
-            clause.push_str(" AND 0");
+            clause.push_str(" AND 1=0");
         }
     }
     if !cx.query("batch").is_empty() {
@@ -933,19 +933,19 @@ pub fn handle(c: &Connection, cx: &Call, uid: i64, ops: bool, tail: &[&str]) -> 
             };
             principal::facts(tx, target)
         }),
-        ("GET", ["audit", id]) if ops => {
-            if actor_row(c, uid)?["role"] != "admin" {
+        ("GET", ["audit", id]) if ops => read_snapshot(c, |tx| {
+            if actor_row(tx, uid)?["role"] != "admin" {
                 return Err(denied());
             }
             let cid = parse(id)?;
-            let total = scalar(c, "SELECT count(*) FROM case_audit WHERE case_id=?", [cid])?;
+            let total = scalar(tx, "SELECT count(*) FROM case_audit WHERE case_id=?", [cid])?;
             let items = rows(
-                c,
+                tx,
                 "SELECT * FROM case_audit WHERE case_id=? ORDER BY id DESC LIMIT 50 OFFSET ?",
                 params![cid, cx.page().1],
             )?;
             Ok(json!({"total":total,"items":items}))
-        }
+        }),
         ("GET", ["cases"]) if !ops => {
             let tx = c.unchecked_transaction()?;
             let result = queue(&tx, cx, &Access::get(&tx, uid, staff)?)?;
@@ -971,6 +971,45 @@ pub fn handle(c: &Connection, cx: &Call, uid: i64, ops: bool, tail: &[&str]) -> 
         }
         _ => Err(Error::missing()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invoice_approval_does_not_drop_an_attachment_and_proceed() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    let reviewer = Access {
+        actor: 7,
+        staff: true,
+        rights: json!(["review_case"]),
+        kinds: vec!["invoice"],
+    };
+    let invoice = json!({"id":1,"creator":2,"kind":"invoice","state":"review","revision":1});
+    let body = json!({"action":"approve","revision":1,"note":"reviewed","file":{"name":"order.txt","content":"YQ=="}});
+    let err = write(&c, |tx| change(tx, &reviewer, &invoice, &body)).unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT);
+    assert_eq!(scalar(&c, "SELECT count(*) FROM case_events", [])?, 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dispute_correction_with_spaces_never_falls_through_to_rejection() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    let reviewer = Access {
+        actor: 7,
+        staff: true,
+        rights: json!(["review_case"]),
+        kinds: vec!["dispute"],
+    };
+    let dispute = json!({"id":1,"creator":2,"kind":"dispute","state":"open","revision":1});
+    let body = json!({"action":" correct ","revision":1,"note":"reviewed"});
+    let err = write(&c, |tx| change(tx, &reviewer, &dispute, &body)).unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("request_id"));
+    assert_eq!(scalar(&c, "SELECT count(*) FROM service_decisions", [])?, 0);
+    Ok(())
 }
 
 #[cfg(test)]

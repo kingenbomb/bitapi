@@ -118,37 +118,42 @@ async fn classify(app: &App, n: &Node, prompt: &str, cfg: &Policy) -> Result<Val
 pub(super) async fn run(app: &App, cfg: &Policy, prompt: &str, probe: bool) -> Result<Value> {
     let started = std::time::Instant::now();
     for n in cfg.nodes.iter().filter(|n| probe || n.enabled) {
+        let attempt = std::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_millis(n.timeout),
             classify(app, n, prompt, cfg),
         )
         .await;
-        let latency = started.elapsed().as_millis();
+        let latency = attempt.elapsed().as_millis();
         let timed_out = result.is_err();
         if let Ok(Ok(mut data)) = result {
-            data["latency"] = json!(latency);
-            app.guard.nodes.lock().unwrap().insert(
-                n.id.clone(),
-                json!({"ok":true,"latency":latency,"at":now()}),
-            );
+            // Event latency includes failover. Node health only describes this
+            // attempt, and an unsaved configuration probe is not live traffic.
+            data["latency"] = json!(started.elapsed().as_millis());
+            if !probe {
+                app.guard.nodes.lock().unwrap().record(
+                    cfg.revision,
+                    &n.id,
+                    json!({"ok":true,"latency":latency,"at":now()}),
+                );
+            }
             return Ok(data);
         }
-        if !probe {
-            if timed_out {
-                app.guard.count("timeouts")
-            }
-            app.guard.count("errors")
+        if probe {
+            continue;
         }
+        app.guard.count("errors");
         let err = if timed_out {
+            app.guard.count("timeouts");
             "节点超时"
         } else {
             "节点或响应不可用"
         };
-        app.guard
-            .nodes
-            .lock()
-            .unwrap()
-            .insert(n.id.clone(), json!({"ok":false,"error":err,"at":now()}));
+        app.guard.nodes.lock().unwrap().record(
+            cfg.revision,
+            &n.id,
+            json!({"ok":false,"error":err,"latency":latency,"at":now()}),
+        );
     }
     Err(Error::conflict("审计节点不可用，请检查连接、模型与凭据"))
 }

@@ -101,13 +101,22 @@ impl Pg {
         block_on(self.client.batch_execute(sql))?;
         Ok(())
     }
-    pub(super) fn begin(&self, mode: TransactionMode, timeout: Option<Duration>) -> Result<()> {
+    // No Transaction guard exists yet when a statement after BEGIN fails.
+    // Roll it back here so later work in the same job can reuse the session.
+    fn start(&self, sql: &str) -> Result<()> {
         if self.in_transaction.replace(true) {
             return Err(Error::internal());
         }
+        if let Err(error) = self.batch(sql) {
+            self.finish(false)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(super) fn begin(&self, mode: TransactionMode, timeout: Option<Duration>) -> Result<()> {
         let (begin, lock) = match mode {
             TransactionMode::Snapshot => {
-                return self.batch("BEGIN ISOLATION LEVEL REPEATABLE READ");
+                return self.start("BEGIN ISOLATION LEVEL REPEATABLE READ");
             }
             // Acquire before touching any account row. The statement trigger
             // for direct updates can reacquire this same transaction lock.
@@ -124,24 +133,18 @@ impl Pg {
         if let Some(timeout) = timeout {
             // The advisory lock itself must fit in the remaining budget.
             let ms = timeout.as_millis().max(1);
-            let sql = format!("{begin}; SET LOCAL statement_timeout={ms}; SELECT {lock}");
-            if let Err(e) = self.batch(&sql) {
-                self.finish(false)?;
-                return Err(e);
-            }
-            Ok(())
+            self.start(&format!(
+                "{begin}; SET LOCAL statement_timeout={ms}; SELECT {lock}"
+            ))
         } else {
-            self.batch(&format!("{begin}; SELECT {lock}"))
+            self.start(&format!("{begin}; SELECT {lock}"))
         }
     }
     // Lock the payer and all potential reward recipients in a stable order
     // before inspecting holds or balances. Other payers may book in parallel.
     // The shared advisory lock excludes cross-account administrative writes.
     pub(super) fn begin_wallet(&self, uid: i64) -> Result<()> {
-        if self.in_transaction.replace(true) {
-            return Err(Error::internal());
-        }
-        self.batch(&format!(
+        self.start(&format!(
             "BEGIN; SELECT {SHARED_BUSINESS_LOCK};
             SELECT id FROM users WHERE id={uid}
                 OR id=(SELECT inviter_id FROM users WHERE id={uid})
@@ -197,6 +200,32 @@ impl Pg {
         self.changes.set(self.changes.get() + n as u64);
         Ok(n)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "disposable PostgreSQL only"]
+async fn failed_lock_acquisition_leaves_the_session_reusable() -> Result<()> {
+    let url = std::env::var("BITAPI_PG_TEST_URL").unwrap();
+    let target = crate::test_postgres::test_database(&url).await;
+    let owner = Connection::postgres(target.as_str())?;
+    crate::storage::schema::create(&owner)?;
+    let waiter = Connection::postgres(target.as_str())?;
+    waiter.execute_batch("SET lock_timeout='20ms'")?;
+    let held = owner.write_transaction()?;
+    assert_eq!(
+        waiter.write_transaction().err().unwrap().0,
+        axum::http::StatusCode::CONFLICT
+    );
+    assert!(waiter.is_autocommit());
+    assert_eq!(
+        waiter.wallet_transaction(1).err().unwrap().0,
+        axum::http::StatusCode::CONFLICT
+    );
+    assert!(waiter.is_autocommit());
+    held.rollback()?;
+    waiter.wallet_transaction(1)?.commit()?;
+    waiter.write_transaction()?.commit()
 }
 
 // PostgreSQL infers the target type of each placeholder. Supply text protocol

@@ -68,6 +68,9 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     Some(format!("{prefix}:{}", url.port_or_known_default()?))
 }
 fn catalog(c: &Connection, refs_only: bool) -> Result<Vec<Value>> {
+    read_snapshot(c, |tx| catalog_in(tx, refs_only))
+}
+fn catalog_in(c: &Connection, refs_only: bool) -> Result<Vec<Value>> {
     let mut items = if refs_only {
         rows(c, "SELECT id,enabled FROM pool_proxies ORDER BY id", [])?
     } else {
@@ -189,10 +192,27 @@ fn batch(c: &Connection, b: &Value) -> Result<Value> {
 }
 pub(crate) fn save(c: &Connection, b: &Value) -> Result<Value> {
     let pid = portal::record_id(&b["id"]).unwrap_or_default();
+    let old = if pid > 0 {
+        let row = one(
+            c,
+            "SELECT p.url,p.name,p.enabled,i.region,i.exit_ip,i.expires_at
+             FROM pool_proxies p LEFT JOIN pool_proxy_info i ON i.proxy_id=p.id WHERE p.id=?",
+            [pid],
+        )?;
+        if row.is_null() {
+            return Err(Error::bad("该代理已移除"));
+        }
+        row
+    } else {
+        Value::Null
+    };
+    // A name-only edit must not enable a disabled proxy or erase its expiry.
+    // Explicit null still clears optional fields in the full editor.
+    let field = |key: &str| b.get(key).unwrap_or(&old[key]);
     let mut urls = vec![];
-    let name = text(&b["name"]).trim();
-    let region = text(&b["region"]);
-    let enabled = b["enabled"].as_bool().unwrap_or(true);
+    let name = text(field("name")).trim();
+    let region = text(field("region"));
+    let enabled = b["enabled"].as_bool().unwrap_or(old["enabled"] != 0);
     if (!b["id"].is_null() && pid <= 0)
         || name.chars().count() > 100
         || region.chars().count() > 50
@@ -214,10 +234,6 @@ pub(crate) fn save(c: &Connection, b: &Value) -> Result<Value> {
     }
     let mut ids = vec![];
     if pid > 0 {
-        let old = one(c, "SELECT url FROM pool_proxies WHERE id=?", [pid])?;
-        if old.is_null() {
-            return Err(Error::bad("该代理已移除"));
-        }
         if urls.is_empty() {
             urls.push(text(&old["url"]).to_owned());
         }
@@ -248,7 +264,7 @@ pub(crate) fn save(c: &Connection, b: &Value) -> Result<Value> {
         )?;
         c.execute("INSERT INTO pool_proxy_info(proxy_id,region,exit_ip,expires_at,created_at) VALUES(?,?,?,?,?)
             ON CONFLICT(proxy_id) DO UPDATE SET region=excluded.region,exit_ip=excluded.exit_ip,expires_at=excluded.expires_at",
-            params![id,region,b["exit_ip"].as_str(),b["expires_at"].as_i64(),(pid==0).then(now)])?;
+            params![id,region,field("exit_ip").as_str(),field("expires_at").as_i64(),(pid==0).then(now)])?;
         ids.push(id);
     }
     let mut result = json!({"ids":ids});
@@ -258,26 +274,28 @@ pub(crate) fn save(c: &Connection, b: &Value) -> Result<Value> {
 pub(crate) fn legacy(c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {
     match (cx.method.as_str(), tail) {
         ("GET", []) => (),
-        ("POST", []) => {
-            write(c, |tx| {
-                let b = &cx.body;
-                let mut url = required(b, "url")?.to_owned();
-                if !url.contains("://") && matches!(text(&b["scheme"]), "http" | "https") {
-                    url = format!("{}://{url}", text(&b["scheme"]))
-                }
-                let url = normalize(&url).ok_or_else(|| Error::bad("代理格式无效"))?;
-                let old = one(tx, "SELECT id,name FROM pool_proxies WHERE url=?", [&url])?;
-                let mut data =
-                    json!({"urls":[url],"name":b["name"],"enabled":b["enabled"],"id":old["id"]});
-                if old["id"].is_i64() {
-                    tx.execute("UPDATE pool_proxies SET enabled=?,name=coalesce(nullif(?,''),name) WHERE id=?",params![b["enabled"].as_bool().unwrap_or(true),text(&b["name"]).trim(),int(&old["id"])])?;
-                } else {
-                    data.as_object_mut().unwrap().remove("id");
-                    save(tx, &data)?;
-                }
-                Ok(())
-            })?
-        }
+        ("POST", []) => write(c, |tx| {
+            let b = &cx.body;
+            let mut url = required(b, "url")?.to_owned();
+            if !url.contains("://") && matches!(text(&b["scheme"]), "http" | "https") {
+                url = format!("{}://{url}", text(&b["scheme"]))
+            }
+            let url = normalize(&url).ok_or_else(|| Error::bad("代理格式无效"))?;
+            let old = one(tx, "SELECT id FROM pool_proxies WHERE url=?", [&url])?;
+            if let Some(id) = old["id"].as_i64() {
+                tx.execute(
+                    "UPDATE pool_proxies SET enabled=coalesce(?,enabled),
+                     name=coalesce(nullif(?,''),name) WHERE id=?",
+                    params![b["enabled"].as_bool(), text(&b["name"]).trim(), id],
+                )?;
+            } else {
+                save(
+                    tx,
+                    &json!({"urls":[url],"name":b["name"],"enabled":b["enabled"]}),
+                )?;
+            }
+            Ok(())
+        })?,
         ("DELETE", [id]) => {
             return write(c, |tx| {
                 batch(
@@ -367,6 +385,19 @@ pub async fn check(app: &App, path: &str) -> Result<Value> {
                 .and_then(|s| s.to_str().ok())
                 .is_some_and(|v| v.contains("json"))
         });
+    app.db
+        .run(move |c| record_check(c, id, &url, ok, ms, status))
+        .await
+}
+
+fn record_check(
+    c: &Connection,
+    id: i64,
+    url: &str,
+    ok: bool,
+    ms: i64,
+    status: Option<u16>,
+) -> Result<Value> {
     let msg = if ok {
         "连接正常"
     } else if status == Some(407) {
@@ -374,12 +405,56 @@ pub async fn check(app: &App, path: &str) -> Result<Value> {
     } else {
         "代理未返回有效响应"
     };
-    app.db.run(move|c|{
-        c.execute("INSERT INTO pool_proxy_info(proxy_id,checked_at,ok,latency_ms,http_status,message)
+    let changed = c.execute("INSERT INTO pool_proxy_info(proxy_id,checked_at,ok,latency_ms,http_status,message)
             SELECT id,?,?,?,?,? FROM pool_proxies WHERE id=? AND url=?
             ON CONFLICT(proxy_id) DO UPDATE SET checked_at=excluded.checked_at,ok=excluded.ok,
             latency_ms=excluded.latency_ms,http_status=excluded.http_status,message=excluded.message",
             params![now(),ok,ms,status,msg,id,url])?;
-        Ok(json!({"ok":ok,"latency_ms":ms,"http_status":status,"message":msg}))
-    }).await
+    if changed == 0 {
+        return Err(Error::conflict("代理地址已变化或已移除，请刷新后重新检测"));
+    }
+    Ok(json!({"ok":ok,"latency_ms":ms,"http_status":status,"message":msg}))
+}
+
+#[test]
+fn proxy_partial_edits_preserve_settings_and_reject_late_checks() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    let original = "http://127.0.0.1:8123";
+    let next = "http://127.0.0.1:8124";
+    let saved = save(
+        &c,
+        &json!({"name":"before","urls":[original],"enabled":false,
+        "region":"west","exit_ip":"192.0.2.1","expires_at":1200}),
+    )?;
+    let id = int(&saved["ids"][0]);
+    record_check(&c, id, original, true, 25, Some(200))?;
+    save(&c, &json!({"id":id,"name":"after"}))?;
+    let item = &catalog(&c, false)?[0];
+    assert_eq!(item["name"], "after");
+    assert_eq!(item["enabled"], 0);
+    assert_eq!(item["region"], "west");
+    assert_eq!(item["exit_ip"], "192.0.2.1");
+    assert_eq!(item["expires_at"], 1200);
+    assert_eq!(item["latency_ms"], 25);
+    save(
+        &c,
+        &json!({"id":id,"urls":[next],"exit_ip":null,"expires_at":null}),
+    )?;
+    assert_eq!(
+        record_check(&c, id, original, true, 1, Some(200))
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    let item = &catalog(&c, false)?[0];
+    assert!(item["checked_at"].is_null());
+    assert!(item["exit_ip"].is_null());
+    assert!(item["expires_at"].is_null());
+    assert_eq!(item["name"], "after");
+    assert_eq!(
+        record_check(&c, id, next, false, 15, Some(407))?["ok"],
+        false
+    );
+    Ok(())
 }

@@ -2,12 +2,33 @@
 use crate::{pricing::Usage, *};
 use std::collections::BTreeMap;
 
-pub(crate) fn reply_text(message: &Value) -> &Value {
-    if message["content"].is_null() || message["content"] == "" {
-        &message["refusal"]
-    } else {
-        &message["content"]
-    }
+pub(crate) fn text_parts(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_str()
+        .into_iter()
+        .chain(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part["text"].as_str()),
+        )
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn reply_text(message: &Value) -> impl Iterator<Item = &str> {
+    let mut parts = text_parts(&message["content"]).peekable();
+    let refusal = message["refusal"]
+        .as_str()
+        .filter(|s| !s.is_empty() && parts.peek().is_none());
+    parts.chain(refusal)
+}
+
+pub(crate) fn reply_reasoning(message: &Value) -> &str {
+    message["reasoning_content"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text(&message["reasoning"]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,16 +362,12 @@ impl Bridge {
             self.finish = s.to_owned();
         }
         let m = choice.get("delta").unwrap_or(&choice["message"]);
-        for (kind, val) in [
-            (
-                "thinking",
-                m.get("reasoning_content").unwrap_or(&m["reasoning"]),
-            ),
-            ("text", reply_text(m)),
-        ] {
-            if let Some(t) = val.as_str().filter(|t| !t.is_empty()) {
-                events += &self.delta(kind, kind, t, None)?;
-            }
+        let reasoning = reply_reasoning(m);
+        if !reasoning.is_empty() {
+            events += &self.delta("thinking", "thinking", reasoning, None)?;
+        }
+        for part in reply_text(m) {
+            events += &self.delta("text", "text", part, None)?;
         }
         for (i, tool) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
             let key = format!("tool:{}", tool["index"].as_u64().unwrap_or(i as u64));

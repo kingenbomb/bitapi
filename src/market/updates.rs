@@ -6,6 +6,12 @@ fn key(pkg: &str) -> String {
 fn changed() -> Error {
     Error::conflict("插件或更新目标已变化，请重新检查版本")
 }
+fn take_history(state: &mut Value) -> Vec<Value> {
+    match state.get_mut("history").map(Value::take) {
+        Some(Value::Array(entries)) => entries,
+        _ => Vec::new(),
+    }
+}
 fn version(v: &Value) -> Result<Version> {
     Version::parse(required(v, "version")?).map_err(|_| Error::bad("无效的插件版本"))
 }
@@ -23,13 +29,11 @@ fn check_old(c: &Connection, pkg: &str, digest: &str) -> Result<Value> {
 }
 pub(super) fn status(c: &Connection, pkg: &str, digest: &str) -> Result<Value> {
     let mut v = setting(c, &key(pkg), json!({}))?;
-    let mut history = v["history"].as_array().cloned().unwrap_or_default();
-    history.reverse();
-    history.truncate(20);
+    let history = take_history(&mut v).into_iter().rev().take(20).collect();
     if v["current"] != digest {
         v = json!({})
     }
-    v["history"] = json!(history);
+    v["history"] = Value::Array(history);
     v["auto"] = json!(v["auto"] == true);
     v["available"] = json!(v["available"] == true);
     if v["source"].is_null() {
@@ -94,13 +98,14 @@ pub(super) fn published(c: &Connection, prev: &Value, m: &Value) -> Result<()> {
         } else {
             "install"
         });
-    let mut history = state["history"].as_array().cloned().unwrap_or_default();
+    let mut history = take_history(&mut state);
     history.push(json!({"at":now(),"action":mode,"version":m["version"],"revision":m["revision"],"previous":prev["version"],"from_revision":prev["revision"],"error":""}));
     let auto = state["current"] == prev["integrity"]
         && state["source"] == m["source"]
         && state["auto"] == true;
     let latest = state["latest"].take();
-    state = json!({"history":history,"auto":auto,"source":m["source"],"current":m["integrity"]});
+    state = json!({"auto":auto,"source":m["source"],"current":m["integrity"]});
+    state["history"] = Value::Array(history);
     if updating {
         state["checked"] = json!(now());
         state["latest"] = latest
@@ -191,9 +196,9 @@ async fn upgrade(
         app.db.run(move|c|write(c,|tx|{
       if let Ok(old)=check_old(tx,&pkg,&digest){
         let mut state=setting(tx,&key(&pkg),json!({}))?;
-        let mut history=state["history"].as_array().cloned().unwrap_or_default();
+        let mut history=take_history(&mut state);
         history.push(json!({"at":now(),"action":mode,"version":latest["version"],"previous":old["version"],"revision":latest["revision"],"from_revision":old["revision"],"error":error}));
-        state["history"]=json!(history);state["error"]=json!(error);
+        state["history"]=Value::Array(history);state["error"]=json!(error);
         put_setting(tx,&key(&pkg),&state)?;
       }
       Ok(())
@@ -280,6 +285,28 @@ pub(super) async fn due(app: &App) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_release_view_keeps_the_full_stored_history() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)")?;
+        let history = (0..30).collect::<Vec<_>>();
+        put_setting(
+            &c,
+            &key("example"),
+            &json!({"current":"a","history":history}),
+        )?;
+        let old = json!({"integrity":"a", "version":"1.0.0"});
+        let next = json!({"integrity":"b","version":"2.0.0","package":"example","source":"upload"});
+        published(&c, &old, &next)?;
+        let view = status(&c, "example", "b")?;
+        assert_eq!(view["history"].as_array().unwrap().len(), 20);
+        assert_eq!(view["history"][0]["previous"], "1.0.0");
+        assert_eq!(view["history"][19], 11);
+        let stored = setting(&c, &key("example"), Value::Null)?;
+        assert_eq!(stored["history"].as_array().unwrap().len(), 31);
+        assert_eq!(stored["history"][0], 0);
+        Ok(())
+    }
     #[test]
     fn automation_revalidates_consent_target_and_permissions() {
         let c = Connection::open_in_memory().unwrap();

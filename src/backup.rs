@@ -1,12 +1,12 @@
 //! Back up the SQLite snapshot including WAL changes. Rotate only this database's Rust snapshots.
 use crate::storage::Connection;
 use crate::{db::*, *};
-use rusqlite::OpenFlags;
+use rusqlite::{OpenFlags, backup::StepResult};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Instant, UNIX_EPOCH},
 };
 struct Store {
     dir: PathBuf,
@@ -150,6 +150,32 @@ impl Store {
         );
         (retained, budget.min(available))
     }
+    fn copy(&self, source: &rusqlite::Connection, dest: &mut rusqlite::Connection) -> Result<()> {
+        // run_to_completion retries lock conflicts forever. Use the source
+        // connection's wait policy, without timing out a progressing large copy.
+        let timeout = source.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        let mut progress = Instant::now();
+        let backup = rusqlite::backup::Backup::new(source, dest)?;
+        loop {
+            match backup.step(256) {
+                Ok(StepResult::Done) => return Ok(()),
+                Ok(StepResult::More) => progress = Instant::now(),
+                Ok(_) if progress.elapsed() >= Duration::from_millis(timeout) => {
+                    return Err(Error::conflict("数据库备份等待锁超时，请稍后重试"));
+                }
+                Ok(_) => {}
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) => {
+                    return Err(capacity_error());
+                }
+                Err(e) => return Err(e.into()),
+            }
+            // Other writers can consume the reserve while a snapshot is copied.
+            if !disk::has_space(&self.dir, 0) {
+                return Err(capacity_error());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     fn save(&self, c: &Connection, files: &Inventory) -> Result<Value> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -185,10 +211,7 @@ impl Store {
             // The online source can grow between steps. Limit only the temporary copy.
             dest.pragma_update(None, "page_size", page_size)?;
             dest.pragma_update(None, "max_page_count", max_pages)?;
-            {
-                let backup = rusqlite::backup::Backup::new(source, &mut dest)?;
-                backup.run_to_completion(256, Duration::from_millis(2), None)?;
-            }
+            self.copy(source, &mut dest)?;
             if dest.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? != "ok" {
                 return Err(Error::internal());
             }
@@ -221,19 +244,24 @@ pub fn run(app: &App, c: &Connection, manual: bool) -> Result<Value> {
             Ok(Value::Null)
         };
     }
-    let store = Store::open(app, c)?;
     let _guard = match app.backup_lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) if !manual => return Ok(Value::Null),
         Err(std::sync::TryLockError::WouldBlock) => return Err(Error::conflict("正在备份数据库")),
         Err(_) => return Err(Error::internal()),
     };
-    let at = now();
-    let files = store.inventory(Some(at as u64))?;
-    if !manual && (store.interval <= 0 || store.next(&files).is_some_and(|next| next > at as f64)) {
-        return Ok(Value::Null);
-    }
-    store.save(c, &files).inspect_err(|_| {
+    let execute = || {
+        let store = Store::open(app, c)?;
+        let at = now();
+        let files = store.inventory(Some(at as u64))?;
+        if !manual
+            && (store.interval <= 0 || store.next(&files).is_some_and(|next| next > at as f64))
+        {
+            return Ok(Value::Null);
+        }
+        store.save(c, &files)
+    };
+    execute().inspect_err(|_| {
         app.alert(
             "backup.failed",
             "db",
@@ -264,6 +292,35 @@ mod tests {
             keep: 1,
             max_bytes: 100,
         }
+    }
+
+    #[test]
+    fn online_copy_honors_lock_timeout_and_maps_sqlite_full() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = store(dir.path());
+        let source = rusqlite::Connection::open_in_memory()?;
+        let mut target = rusqlite::Connection::open_in_memory()?;
+        source.busy_timeout(Duration::ZERO)?;
+        source.execute_batch(
+            "CREATE TABLE data(v BLOB); BEGIN; INSERT INTO data VALUES(zeroblob(65536));",
+        )?;
+        assert_eq!(
+            store.copy(&source, &mut target).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        source.execute_batch("COMMIT")?;
+        target.pragma_update(None, "max_page_count", 2)?;
+        assert_eq!(
+            store.copy(&source, &mut target).unwrap_err().0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        target.pragma_update(None, "max_page_count", 100)?;
+        store.copy(&source, &mut target)?;
+        assert_eq!(
+            target.query_row("SELECT length(v) FROM data", [], |r| r.get::<_, i64>(0))?,
+            65536
+        );
+        Ok(())
     }
 
     #[test]
