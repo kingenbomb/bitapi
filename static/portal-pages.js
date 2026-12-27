@@ -321,7 +321,7 @@
   <header class="dash-heading">
     <div><h1>工作台概览</h1><p>{{o.group||'未分配分组'}} · {{policyName}}　北京时间 {{updated}} 更新</p></div>
     <div class="dash-actions">
-      <a href="#/keys" class="dash-link">管理 API 密钥<Ic name="arrowUpRight" :size="16"/></a>
+      <a href="#/keys" class="dash-link">管理 API 密钥</a>
       <n-tooltip v-if="$site.features.checkin!==false">
         <template #trigger><span tabindex="0">
           <n-button :loading="checkingIn" :disabled="!!checkin.checked_in" @click="doCheckin">
@@ -354,12 +354,12 @@
       </div>
       <div v-else-if="last" class="dash-blank">
         <strong>今天还没有调用</strong>
-        <a class="dash-link" :href="usageLink(last.request_id)">最近一次 · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}} · {{last.end_reason && last.end_reason!=='done'?'检查异常':'查看明细'}}<Ic name="arrowUpRight" :size="16"/></a>
+        <a class="dash-link" :href="usageLink(last.request_id)">最近一次 · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}} · {{last.end_reason && last.end_reason!=='done'?'检查异常':'查看明细'}}</a>
       </div>
       <div v-else class="dash-blank">
         <strong>发起第一次调用后，在这里查看用量和费用</strong>
         <a v-if="$site.features.playground!==false" class="dash-link" href="#/playground">免建密钥试调<Ic name="arrowRight" :size="16"/></a>
-        <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="dash-link" href="/#hookup">选模型并复制接入代码<Ic name="arrowUpRight" :size="16"/></a>
+        <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="dash-link" href="/#hookup">选模型并复制接入代码</a>
       </div>
     </section>
     <n-card size="small" class="dashboard-plan" :title="policy === 'quota' ? '额度用量与套餐' : '当前套餐'">
@@ -425,7 +425,7 @@
       <header class="dash-head"><h2>快捷入口</h2></header>
       <a class="dash-shortcut" v-for="[id,title,icon,note] in links" :key="id" :href="'#/'+id">
         <i class="dash-badge"><Ic :name="icon" :size="18"/></i>
-        <strong>{{title}}</strong><span>{{note}}</span><Ic name="chevronRight" :size="16"/>
+        <strong>{{title}}</strong><span>{{note}}</span>
       </a>
     </section>
   </div>
@@ -742,7 +742,7 @@
         { title: "计费", key: "subscription_id", width: 98, render: r =>
             r.team && window.BitSite.features.teams===false ? "团队 · "+r.team :
             r.team&&!r.team_id ? "已退出 · "+r.team :
-            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"原分组 ↗") },
+            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"原分组") },
         { title: "分组", key: "group", width: 84, render: r =>
             (scopeFor(r).name ? tag("info", scopeFor(r).name) : muted("未分配")) },
         /* 只显示脱敏串,完整明文点复制按钮时按 id 单取。
@@ -869,9 +869,9 @@
       <n-button size="small" text type="primary" @click="copy(endpoint+'v1','已复制 OpenAI 地址')">
         <template #icon><Ic name="copy" :size="14"/></template>复制 OpenAI 地址
       </n-button>
-      <a v-if="$site.features.playground!==false" class="console-text-link" :href="tryModel(requested)">在线试调 {{ requested || '' }} ↗</a>
-      <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(requested)">接入代码 ↗</a>
-      <a class="console-text-link" href="/mcp-guide">MCP 指南 ↗</a>
+      <a v-if="$site.features.playground!==false" class="console-text-link" :href="tryModel(requested)">在线试调 {{ requested || '' }}</a>
+      <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(requested)">接入代码</a>
+      <a class="console-text-link" href="/mcp-guide">MCP 指南</a>
     </div>
   </div>
   <div class="key-scope">
@@ -914,7 +914,7 @@
     </n-data-table>
   </Load>
 </RecordPanel>
-<a v-if="teamId" href="#/keys" class="team-link">查看全部 API 密钥 ↗</a>
+<a v-if="teamId" href="#/keys" class="team-link">查看全部 API 密钥</a>
 
 </div>
 <n-drawer v-model:show="dr.show" width="min(520px, 100vw)" placement="right">
@@ -1305,8 +1305,8 @@
     <template #footer>
       <n-space :size="8">
         <n-button size="small" secondary @click="copyRid">复制请求 ID</n-button>
-        <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(detail.rid)">计费争议 ↗</a>
-        <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(detail.rid)">提交工单 ↗</a>
+        <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(detail.rid)">计费争议</a>
+        <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(detail.rid)">提交工单</a>
         <n-button size="small" quaternary @click="detail=null">关闭</n-button>
       </n-space>
     </template>
@@ -1479,9 +1479,9 @@
       </div>
       <div class="record-actions">
         <n-button v-if="bal.manual_frozen" @click="fundsOpen=false;show('changes')">查看手工冻结</n-button>
-        <a v-if="!staff && bal.after_sales" href="#/support?kind=refund">售后冻结 {{usd(bal.after_sales)}} ↗</a>
-        <a v-if="!staff && bal.refundable" href="#/support?kind=refund&create=1">提交退款工单 ↗</a>
-        <a v-if="!staff && !bal.verified_history" href="#/support?kind=ticket&create=1">历史流水不连续，申请人工核对 ↗</a>
+        <a v-if="!staff && bal.after_sales" href="#/support?kind=refund">售后冻结 {{usd(bal.after_sales)}}</a>
+        <a v-if="!staff && bal.refundable" href="#/support?kind=refund&create=1">提交退款工单</a>
+        <a v-if="!staff && !bal.verified_history" href="#/support?kind=ticket&create=1">历史流水不连续，申请人工核对</a>
       </div>
       <h3>已完成订单实付（有凭据）</h3>
       <div class="funds-list">
@@ -1554,8 +1554,8 @@
           <p v-if="r.recovered_by===0">系统已自动恢复结算</p>
           <p v-else-if="r.recovered_by">由管理员 #{{r.recovered_by}} 恢复</p>
           <div class="ops-line">
-            <a class="console-text-link" v-if="r.usage_id && !staff" :href="usageLink(r.request_id)">查看调用 ↗</a>
-            <a class="console-text-link" v-if="r.usage_id && r.request_id && !staff" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(r.request_id)">提出计费争议 ↗</a>
+            <a class="console-text-link" v-if="r.usage_id && !staff" :href="usageLink(r.request_id)">查看调用</a>
+            <a class="console-text-link" v-if="r.usage_id && r.request_id && !staff" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(r.request_id)">提出计费争议</a>
             <n-button size="tiny" secondary @click="copy(r.request_id)">复制请求编号</n-button>
             <n-button v-if="canReview && r.state==='pending'" size="small" type="primary" @click="open('retry',r)">恢复结算</n-button>
           </div>
@@ -1568,10 +1568,10 @@
           <p v-if="r.seat_user_id">团队席位 · 使用人 #{{r.seat_user_id}}</p></div>
         <div><b>{{r.amount>0?'+':''}}{{usd(r.amount)}}</b><p>变动后 {{usd(r.balance_after)}}</p></div>
         <div class="ops-line">
-          <a v-if="r.request_id && !staff" class="console-text-link" :href="usageLink(r.request_id)">查看调用 ↗</a>
+          <a v-if="r.request_id && !staff" class="console-text-link" :href="usageLink(r.request_id)">查看调用</a>
           <n-button v-if="r.request_id" size="small" @click="show('holds',r.request_id)">结算详情</n-button>
-          <a class="console-text-link" v-if="r.case_id && !staff && ['refund','usage_correction'].includes(r.reason)" :href="'#/support?id='+r.case_id">售后 #{{r.case_id}} ↗</a>
-          <a class="console-text-link" v-if="r.request_id && !staff && r.reason==='usage'" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(r.request_id)">咨询账单 ↗</a>
+          <a class="console-text-link" v-if="r.case_id && !staff && ['refund','usage_correction'].includes(r.reason)" :href="'#/support?id='+r.case_id">售后 #{{r.case_id}}</a>
+          <a class="console-text-link" v-if="r.request_id && !staff && r.reason==='usage'" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(r.request_id)">咨询账单</a>
           <n-button v-if="r.out_trade_no" size="small" @click="show('orders',r.out_trade_no)">查看订单</n-button>
           <n-button v-if="r.change_id" size="small" @click="show('changes',String(r.change_id))">申请 #{{r.change_id}}</n-button>
           <n-button v-if="r.grant_id" size="small" @click="show('grants',String(r.grant_id))">赠款 #{{r.grant_id}}</n-button>
@@ -1597,12 +1597,12 @@
             <n-button v-if="['pending','failed','expired','paid','recharging'].includes(r.status)" size="tiny" @click="cashier.act(r,'query')">查单</n-button>
             <n-popconfirm v-if="r.status==='pending'" @positive-click="cashier.act(r,'cancel')">
               <template #trigger><n-button size="tiny">取消订单</n-button></template>确认尚未支付？取消后收到款项需人工核对。</n-popconfirm>
-            <a class="console-text-link" v-if="r.seat_user_id && $site.features.teams!==false" href="#/orgs">查看团队 ↗</a>
-            <a class="console-text-link" v-else-if="r.status==='completed' && r.version_id" href="#/subscriptions">查看订阅 ↗</a>
-            <a class="console-text-link" :href="'#/support?kind=ticket&create=1&order_no='+encodeURIComponent(r.out_trade_no)">提交工单 ↗</a>
-            <a v-if="r.refunded || r.lock" class="console-text-link" :href="'#/support?q='+encodeURIComponent(r.out_trade_no)">查看售后记录 ↗</a>
-            <a v-if="r.refundable>0" class="console-text-link" :href="'#/support?kind=refund&create=1&order_no='+encodeURIComponent(r.out_trade_no)">申请退款 ↗</a>
-            <a v-if="r.billable>0 && $site.features.invoices!==false" class="console-text-link" :href="'#/support?kind=invoice&create=1&order_no='+encodeURIComponent(r.out_trade_no)">开票 ↗</a>
+            <a class="console-text-link" v-if="r.seat_user_id && $site.features.teams!==false" href="#/orgs">查看团队</a>
+            <a class="console-text-link" v-else-if="r.status==='completed' && r.version_id" href="#/subscriptions">查看订阅</a>
+            <a class="console-text-link" :href="'#/support?kind=ticket&create=1&order_no='+encodeURIComponent(r.out_trade_no)">提交工单</a>
+            <a v-if="r.refunded || r.lock" class="console-text-link" :href="'#/support?q='+encodeURIComponent(r.out_trade_no)">查看售后记录</a>
+            <a v-if="r.refundable>0" class="console-text-link" :href="'#/support?kind=refund&create=1&order_no='+encodeURIComponent(r.out_trade_no)">申请退款</a>
+            <a v-if="r.billable>0 && $site.features.invoices!==false" class="console-text-link" :href="'#/support?kind=invoice&create=1&order_no='+encodeURIComponent(r.out_trade_no)">开票</a>
           </div></div>
       </div>
     </template>
@@ -1975,7 +1975,7 @@
         </table>
         <div class="rank-summary">
           <span v-if="result.me">我的排名 <b>{{result.me.rank?'#'+nf(result.me.rank):'暂无排名'}}</b> ·
-            {{nf(result.me.total_tokens)}} Tokens <a href="#/usage">调用日志 ↗</a></span>
+            {{nf(result.me.total_tokens)}} Tokens <a href="#/usage">调用日志</a></span>
           <span>共 {{nf(result.total_users)}} 位用户 · 合计 {{nf(result.total_tokens)}} Tokens</span>
           <n-pagination v-if="result.total_users>pageSize" v-model:page="page" :page-size="pageSize"
             :item-count="result.total_users" :page-slot="5"/>
@@ -2205,7 +2205,7 @@
 ]"/>
 <div class="console-workspace-grid share-workspace">
   <n-card class="console-panel" size="small" title="提交共享 Key">
-    <template #header-extra><a href="#/keys" class="console-text-link">我的 API 密钥 ↗</a></template>
+    <template #header-extra><a href="#/keys" class="console-text-link">我的 API 密钥</a></template>
     <n-space vertical :size="14">
       <n-form-item label="渠道名" :show-feedback="false">
         <n-auto-complete v-model:value="form.channel" :options="options" :disabled="unavailable"
@@ -2938,7 +2938,7 @@
 
 
       <n-card v-else-if="policy === 'free'" size="small" title="免费套餐">
-        免费调用，受速率与模型范围限制。<a class="console-text-link" href="#/usage">查看调用日志 ↗</a>
+        免费调用，受速率与模型范围限制。<a class="console-text-link" href="#/usage">查看调用日志</a>
       </n-card>
       <n-card v-else size="small" title="扣费规则">
         <template #header-extra><InfoTip label="计价说明">
@@ -2947,7 +2947,7 @@
         </InfoTip></template>
         <p>模型费用合计 × 生效倍率 {{b.rate_multiplier}}</p>
         <p>按请求时的价格结算，改价不影响历史账单。</p>
-        <a class="console-text-link" href="#/usage">查看调用日志 ↗</a>
+        <a class="console-text-link" href="#/usage">查看调用日志</a>
       </n-card>
     </n-gi>
   </n-grid>
@@ -2955,7 +2955,7 @@
   <n-card v-if="policy === 'balance' || b.pricing?.length" class="console-table-card" size="small"
     title="模型单价 · 美元">
     <template #header-extra><n-input size="small" placeholder="搜索模型" v-model:value="keyword" clearable style="width:min(190px,38vw)"/></template>
-    <p class="console-section-note">Token 单价按每百万计，按次模型按实际份数计。<a class="console-text-link" href="#/plaza">打开模型广场 ↗</a></p>
+    <p class="console-section-note">Token 单价按每百万计，按次模型按实际份数计。<a class="console-text-link" href="#/plaza">打开模型广场</a></p>
     <n-empty v-if="!prices.length" :description="keyword?'未找到匹配的模型':'当前分组暂无可展示的价格'"/>
     <template v-else>
       <n-data-table :columns="cols" :data="prices" size="small" :bordered="false"
@@ -3826,8 +3826,8 @@
               <TurnBillCard :turn="t" :bill="turnBills[i]" @copy="copy"/>
             </n-popover>
           </template>
-          <a v-if="t.rid && t.ms!=null && t.teamId && $site.features.teams!==false" class="console-text-link" :href="'#/orgs?team='+t.teamId">查看团队用量 ↗</a>
-          <a v-else-if="t.rid && t.ms!=null" class="console-text-link" :href="usageLink(t.rid)">{{t.err?'查看调用日志':'核对用量和费用'}} ↗</a>
+          <a v-if="t.rid && t.ms!=null && t.teamId && $site.features.teams!==false" class="console-text-link" :href="'#/orgs?team='+t.teamId">查看团队用量</a>
+          <a v-else-if="t.rid && t.ms!=null" class="console-text-link" :href="usageLink(t.rid)">{{t.err?'查看调用日志':'核对用量和费用'}}</a>
         </div>
       </article>
     </div>
@@ -3843,7 +3843,7 @@
       <span v-else-if="planId && !selectedPlan">绑定的订阅未生效，请更换计费方式。</span>
       <span v-else-if="model">当前密钥或套餐未授权该模型，请更换密钥或模型。</span>
       <span v-else>没有可用的对话模型。</span>
-      <a class="console-text-link" href="#/plaza">模型广场 ↗</a>
+      <a class="console-text-link" href="#/plaza">模型广场</a>
     </div>
     <div class="studio-compose">
       <n-input ref="composer" type="textarea" :bordered="false" :autosize="{minRows:2,maxRows:6}" v-model:value="draft"
@@ -3882,7 +3882,7 @@
       <n-divider/>
       <div class="project-links">
         <a class="console-text-link" :href="keysLink">管理密钥</a><a class="console-text-link" href="#/subscriptions">选择订阅套餐</a>
-        <a v-if="model && $site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(model)">接入代码 ↗</a>
+        <a v-if="model && $site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(model)">接入代码</a>
       </div>
     </n-drawer-content>
   </n-drawer>
@@ -3914,7 +3914,7 @@
     },
     template:listStart + `<div class="ops-stack">
       <section class="console-panel ops-panel">
-        <div class="ops-line"><h3>登录设备</h3><a class="console-text-link" href="#/profile">资料与密码 ↗</a>
+        <div class="ops-line"><h3>登录设备</h3><a class="console-text-link" href="#/profile">资料与密码</a>
           <n-button size="small" @click="reload">刷新</n-button></div>
         <p v-if="d.legacy">旧版登录凭据无法单独退出。修改密码可使旧凭据失效。</p>
         <div v-for="r in d.sessions" :key="r.sid" class="ops-row">
@@ -4107,7 +4107,7 @@
       </section>
       <section class="art-panel">
         <header><div><h2>已生成{{kind==='image'?'图片':namesByKind[kind]}}</h2><p>生成结果仅保留在当前页面</p></div>
-          <a class="console-text-link" :href="result?.id ? '#/usage?request_id='+result.id : '#/usage'">调用记录 ↗</a></header>
+          <a class="console-text-link" :href="result?.id ? '#/usage?request_id='+result.id : '#/usage'">调用记录</a></header>
         <div class="art-body">
           <div v-if="busy || !result" class="art-empty" role="status"><n-spin v-if="busy"/>{{busy?'正在生成，请勿重复提交':kind==='image'?'暂无图片':'暂无结果'}}</div>
           <template v-else>
@@ -4354,7 +4354,7 @@
     <div class="ops-stack" v-if="d.items">
       <section class="console-panel ops-panel">
         <div class="ops-line"><h3>我的订阅 · {{active.length}} 个生效中</h3>
-          <a class="console-text-link" href="#/wallet?view=orders">查看订单 ↗</a>
+          <a class="console-text-link" href="#/wallet?view=orders">查看订单</a>
           <n-button size="small" @click="reload">刷新</n-button></div>
         <p class="console-section-note" v-if="$site.features.purchases===false">站点已暂停购买与续费。现有套餐仍可使用至到期，已授权的续费到期时若仍暂停，将停止续费。</p>
         <p class="console-section-note" v-else-if="!d.items.length">暂无订阅。</p>
@@ -4367,8 +4367,8 @@
         </article>
       </section>
       <section v-if="active.length || keys.some(k=>k.subscription_id)" class="console-panel ops-panel">
-        <div class="ops-line"><h3>密钥计费方式</h3><a class="console-text-link" href="#/keys">管理密钥 ↗</a>
-          <a v-if="$site.features.playground!==false" class="console-text-link" href="#/playground">在线体验 ↗</a></div>
+        <div class="ops-line"><h3>密钥计费方式</h3><a class="console-text-link" href="#/keys">管理密钥</a>
+          <a v-if="$site.features.playground!==false" class="console-text-link" href="#/playground">在线体验</a></div>
         <p class="console-section-note">只变更选中的密钥。绑定后仍受密钥额度和模型权限限制，套餐到期将停止调用，解除绑定后恢复原计费。</p>
         <div class="ops-line sale-bind" v-if="keys.length">
           <n-select v-model:value="keyId" :options="keyOpts" filterable placeholder="选择密钥"/>
@@ -4701,7 +4701,7 @@
           <p v-if="r.assignee!==undefined">{{r.assignee?'处理人 #'+r.assignee:'未分配'}} {{levels[r.priority]}}</p></div>
         <div><n-tag size="small" :type="['review','waiting','failed','unknown'].includes(r.state)?'warning':'default'">{{stateName(r.state)}}</n-tag>
           <p v-if="r.updated_at">{{absTime(r.updated_at)}}</p></div>
-        <a v-if="r.source && r.source!=='case' && link(r)" :href="link(r)" class="console-text-link">查看来源 ↗</a>
+        <a v-if="r.source && r.source!=='case' && link(r)" :href="link(r)" class="console-text-link">查看来源</a>
         <div v-else class="ops-line">
           <n-button v-if="r.primary" size="small" type="primary" secondary :disabled="busy" @click="primary(r)">{{actionTitle(r.primary)}}</n-button>
           <n-button size="small" @click="view(r.id)">查看详情</n-button>
@@ -4724,11 +4724,11 @@
           <p v-if="staff">{{item.user_id<0?'历史主体 #'+(-item.user_id):item.user_id?'用户 #'+item.user_id:'未匹配用户'}} · {{item.assignee?'处理人 #'+item.assignee:'未分配'}} · {{levels[item.priority]}}优先级</p>
           <p v-if="item.parent_id">原申请 <button class="ops-code" @click="view(item.parent_id)">#{{item.parent_id}}</button></p>
           <p v-if="item.order_no">订单 {{item.order_no}}
-            <a v-if="!staff" class="console-text-link" :href="'#/wallet?view=orders&query='+encodeURIComponent(item.order_no)">查看订单 ↗</a>
-            <a v-if="staff&&can('finance')" class="console-text-link" :href="'#/ops?tab=finance&source=order&number='+encodeURIComponent(item.order_no)">查看订单 ↗</a></p>
+            <a v-if="!staff" class="console-text-link" :href="'#/wallet?view=orders&query='+encodeURIComponent(item.order_no)">查看订单</a>
+            <a v-if="staff&&can('finance')" class="console-text-link" :href="'#/ops?tab=finance&source=order&number='+encodeURIComponent(item.order_no)">查看订单</a></p>
           <p v-if="item.external_ref">外部编号 {{item.external_ref}}</p>
           <p v-if="item.request_id">请求 {{item.request_id}}
-            <a v-if="!staff||manage" class="console-text-link" :href="(staff?'#/admin?tab=logs&user_id='+item.user_id+'&':'#/usage?')+'request_id='+encodeURIComponent(item.request_id)">查看调用 ↗</a></p>
+            <a v-if="!staff||manage" class="console-text-link" :href="(staff?'#/admin?tab=logs&user_id='+item.user_id+'&':'#/usage?')+'request_id='+encodeURIComponent(item.request_id)">查看调用</a></p>
           <p v-if="item.expected" class="case-text">期望结果 · {{item.expected}}</p>
           <p v-if="current==='difference'">批次 {{item.evidence.batch}} · {{diff[item.category]}} · {{item.evidence.difference}} {{item.evidence.unit}}</p>
           <p v-else-if="names[item.category]">提交类别 · {{names[item.category]}}<span v-if="item.topic"> · 经办分类 {{names[item.topic]}}</span></p>
@@ -5254,7 +5254,7 @@
     },
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
       <div class="ops-stack governance" v-if="f">
-        <header class="admin-split"><h2>{{tabs[tab]}}</h2><a class="admin-link-btn" href="#/admin?tab=settings">设置概览 ↗</a></header>
+        <header class="admin-split"><h2>{{tabs[tab]}}</h2><a class="admin-link-btn" href="#/admin?tab=settings">设置概览</a></header>
         <template v-if="tab==='publish'">
           <section class="console-panel ops-panel" v-if="tab==='publish'">
             <div class="ops-line"><h3>站点资料</h3><a class="console-text-link" v-if="d.current.features.home" href="/" target="_blank" rel="noopener">查看官网 ↗</a></div>

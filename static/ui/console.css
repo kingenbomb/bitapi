@@ -112,7 +112,7 @@
   min-width:0; padding:var(--ui-inset); background:var(--console-surface);
   border:var(--ui-panel); border-radius:var(--console-radius); box-shadow:var(--console-shadow);
 }
-.overview-metrics article { display:flex; flex-direction:column; justify-content:flex-start; }
+.overview-metrics article { position:relative; display:flex; flex-direction:column; justify-content:flex-start; }
 .workspace-dash > .overview-metrics,.usage-page > .usage-summary {
   gap:1px; overflow:clip; border:var(--ui-panel); border-radius:var(--console-radius); background:var(--console-rule);
 }
@@ -122,13 +122,23 @@
 .overview-metrics header,.console-inline-stat-label {
   font-size:13px; color:var(--console-secondary); line-height:20px; font-weight:400;
 }
-.overview-metrics article header { gap:4px; }
-.overview-metrics .info-tip { margin:-5px 0 -5px -4px; }
+.overview-metrics article header { min-height:24px; gap:4px; }
+/* 站内跳转覆盖整格，说明按钮在链接上方独立接收点击。 */
+.overview-metrics .info-tip { position:relative; z-index:2; flex:none; margin:-6px 0 -6px -4px; }
+.overview-metrics a.overview-value::after { content:""; position:absolute; inset:0; z-index:1; }
+.overview-metrics a.overview-value:focus-visible { outline:none; }
+.overview-metrics a.overview-value:focus-visible::after { outline:2px solid var(--console-accent); outline-offset:-3px; }
+.console-content .overview-metrics article:has(> a:is(:hover,:focus-visible)) { background:var(--console-soft); }
+.overview-metrics article:has(> a:is(:hover,:focus-visible)) header > span { color:var(--console-accent); text-decoration:underline; text-underline-offset:4px; }
+.console-content .overview-metrics article:has(> a:active) { background:var(--console-accent-soft); }
+@media (pointer:coarse) {
+  .overview-metrics .info-tip { width:48px; height:48px; margin:-12px -8px; }
+  .overview-metrics article:has(> a) header > span { color:var(--console-accent); }
+}
 .console-content .overview-value, .console-inline-stat-value {
   font:500 clamp(20px,13cqi,28px)/1.25 var(--mono); color:var(--console-ink);
   font-variant-numeric:tabular-nums; letter-spacing:0; margin:8px 0 4px;
 }
-.console-content .overview-value:is(a):hover { color:var(--console-accent); }
 .console-content .overview-metrics .is-danger .overview-value { color:var(--console-negative); }
 .overview-value .console-number { letter-spacing:0; }
 .overview-value .console-number:has(.console-number-display > :nth-child(11)) { font-size:clamp(15px,10.5cqi,1em); }
@@ -166,6 +176,18 @@
 .filter-field > span:first-child { font-size:13px; line-height:18px; color:var(--console-secondary); }
 .filter-field .n-date-picker { width:100%; }
 
+/* 主工作区随侧栏伸缩，按可用列宽排列，指标和快捷入口共用列线。 */
+@media (min-width:1200px) {
+  .workspace-dash { --ui-space:24px; --ui-inset:24px; }
+}
+.console-content .workspace-dash .n-card > .n-card-header { padding:16px var(--ui-inset); }
+.console-content .admin-trend-pair .metric-section .overview-metrics article {
+  padding:0 0 12px; border:0; border-radius:0;
+}
+.console-content .workspace-dash > .overview-metrics { grid-template-columns:repeat(4,minmax(0,1fr)); }
+@container workspace (width < 720px) {
+  .console-content .workspace-dash > .overview-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
 @media (max-width:1100px) {
   .console-shell { --ui-gutter:24px; }
   .console-search-trigger span { margin-right:4px; }

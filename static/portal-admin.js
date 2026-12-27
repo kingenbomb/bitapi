@@ -522,7 +522,7 @@
 <Load :loading="loading" :error="error" :on-retry="reload">
 <AdminIntro :title="area.label" :note="section==='overview'?'选择设置项查看和修改配置。':''">
   <n-tag v-if="changed.length" :bordered="false" type="warning">{{ changed.length }} 个分区未保存</n-tag>
-  <a v-if="section!=='overview'" class="admin-link-btn" href="#/admin?tab=settings">设置概览 ↗</a>
+  <a v-if="section!=='overview'" class="admin-link-btn" href="#/admin?tab=settings">设置概览</a>
   <n-input v-else v-model:value="search" clearable placeholder="搜索设置" style="width:235px" @keyup.enter="selectFirst"/>
 </AdminIntro>
 <div>
@@ -536,9 +536,9 @@
         <div><b>{{n.label}}</b><small>{{n.note}}</small></div>
         <span class="admin-indicator" :class="{warn:n.warn}">{{n.value}}</span><Ic name="chevronRight" :size="15"/>
       </a>
-      <div class="admin-related"><a href="#/admin?tab=models&section=pricing">模型定价 ↗</a>
-        <a href="#/admin?tab=settings&section=mail">通知模板 ↗</a><a href="#/admin?tab=plugins">插件商城 ↗</a>
-        <a href="#/admin?tab=governance&section=inspect">提示词审计 ↗</a></div>
+      <div class="admin-related"><a href="#/admin?tab=models&section=pricing">模型定价</a>
+        <a href="#/admin?tab=settings&section=mail">通知模板</a><a href="#/admin?tab=plugins">插件商城</a>
+        <a href="#/admin?tab=governance&section=inspect">提示词审计</a></div>
     </section>
     <n-alert v-if="errors[dependency]" type="warning" style="margin-bottom:12px">
       {{errors[dependency]}} <n-button text :loading="pending[dependency]" @click="loadExtra(dependency)">重新读取</n-button>
@@ -556,12 +556,12 @@
             @update:value="v=>{if(k==='home' && !v) features.public_ranking=false}"/>
         </div>
       </div>
-      <div class="admin-related"><a href="#/admin?tab=governance&section=publish">站点资料 ↗</a>
-        <a href="#/admin?tab=monitor">模型监测 ↗</a>
+      <div class="admin-related"><a href="#/admin?tab=governance&section=publish">站点资料</a>
+        <a href="#/admin?tab=monitor">模型监测</a>
         <a href="#/admin?tab=settings&section=rewards">签到奖励</a>
         <a href="#/admin?tab=settings&section=payment">支付与充值</a>
-        <a href="#/admin?tab=referrals">邀请返利 ↗</a>
-        <a href="#/admin?tab=plugins">插件商城 ↗</a></div>
+        <a href="#/admin?tab=referrals">邀请返利</a>
+        <a href="#/admin?tab=plugins">插件商城</a></div>
     </n-card>
   </section>
 
@@ -642,11 +642,11 @@
     </n-card>
     <n-card size="small" title="登录与安全">
       <div class="config-toggle"><div class="heading-line"><strong>邮箱登录与找回密码</strong><InfoTip label="邮箱登录与找回密码说明">通过邮箱和密码登录。注册验证和找回密码需要邮件服务。</InfoTip></div>
-        <a class="console-text-link" href="#/admin?tab=settings&section=mail">{{cfg.mail_configured?'已配置':'配置邮件'}} ↗</a></div>
+        <a class="console-text-link" href="#/admin?tab=settings&section=mail">{{cfg.mail_configured?'已配置':'配置邮件'}}</a></div>
       <div class="config-toggle"><div class="heading-line"><strong>注册短信验证</strong><InfoTip label="注册短信验证说明">新用户完成邮箱验证后，还需验证手机号。</InfoTip></div>
-        <a class="console-text-link" href="#/admin?tab=settings&section=sms">{{cfg.sms_enabled?'已开启':'设置短信'}} ↗</a></div>
+        <a class="console-text-link" href="#/admin?tab=settings&section=sms">{{cfg.sms_enabled?'已开启':'设置短信'}}</a></div>
       <div class="config-toggle"><div class="heading-line"><strong>人机验证</strong><InfoTip label="人机验证说明">分别控制登录、注册、发送验证码和找回密码。</InfoTip></div>
-        <a class="console-text-link" href="#/admin?tab=settings&section=verification">设置验证 ↗</a></div>
+        <a class="console-text-link" href="#/admin?tab=settings&section=verification">设置验证</a></div>
     </n-card>
   </section>
   <section v-if="section === 'endpoints' && endpoints.api_endpoints" class="console-panel ops-panel">
@@ -835,7 +835,7 @@
         <n-form-item label="单笔最低充值（美元）" label-placement="top"><n-input-number style="width:100%" v-model:value="pay.min_topup" :min="0.5" :max="10000" :precision="2"/></n-form-item>
         <n-form-item label="人民币汇率（1 美元）" label-placement="top"><n-input-number style="width:100%" v-model:value="pay.epay_usd_rate" :min="1" :max="50"/></n-form-item>
       </div>
-      <p class="config-note">已确认的订单按原汇率收款。<a href="#/admin?tab=catalog">商品与收银 ↗</a> · <a href="#/admin?tab=settings&section=features">管理充值和套餐开关 ↗</a></p>
+      <p class="config-note">已确认的订单按原汇率收款。<a href="#/admin?tab=catalog">商品与收银</a> · <a href="#/admin?tab=settings&section=features">管理充值和套餐开关</a></p>
     </n-card>
     <n-card size="small" title="支付渠道">
       <div v-for="p in paymentChannels" :key="p.id" class="merchant-settings">
@@ -1666,7 +1666,7 @@
     <n-button secondary :disabled="busy" @click="reload">刷新</n-button>
   </div>
   <div class="catalog-context"><span>{{ group.name }} · {{ POLICY[group.policy] }} · ×{{ group.rate_multiplier }} · {{ filtered.length }} 项</span>
-    <a :href="adminLink('groups',{edit:gid})">调整绑定账号 ↗</a></div>
+    <a :href="adminLink('groups',{edit:gid})">调整绑定账号</a></div>
   <div class="catalog-batch">
     <n-checkbox :checked="!!rows.length && pageCount===rows.length" :indeterminate="pageCount>0 && pageCount<rows.length"
       :disabled="busy || !rows.length" @update:checked="v=>choose(rows,v)">全选本页</n-checkbox>
@@ -1689,7 +1689,7 @@
     <div><n-tag size="small" :bordered="false" :type="colors[r.state] || 'default'">{{ states[r.state] }}</n-tag></div>
     <div><button type="button" class="channel-action" :aria-label="'渠道与 Key '+r.model" @click="edit(r,'routes')">{{r.routes.length?r.routes.filter(a=>a.active).length+' / '+r.routes.length+' 条启用':'绑定渠道'}}</button>
       <div class="catalog-meta">{{ r.routes.slice(0,3).map(a=>a.name).join(' · ') }}</div>
-      <a v-if="r.account_issue" class="catalog-meta" :href="r.account_issue==='pending'?adminLink('pool',{channel:r.routes.length===1?r.routes[0].name:null}):adminLink('groups',{edit:gid})">{{ r.account_issue==='pending'?'账号已停用或待检':'检查绑定账号与映射' }} ↗</a>
+      <a v-if="r.account_issue" class="catalog-meta" :href="r.account_issue==='pending'?adminLink('pool',{channel:r.routes.length===1?r.routes[0].name:null}):adminLink('groups',{edit:gid})">{{ r.account_issue==='pending'?'账号已停用或待检':'检查绑定账号与映射' }}</a>
     </div>
     <div><b>{{ rateText(r.price,group.rate_multiplier) }}</b><div class="catalog-meta">{{ r.pricing_model ? '跟随 '+r.pricing_model : source(r.price) }}</div></div>
     <div class="catalog-actions">
@@ -2250,7 +2250,7 @@
 <section class="official-sync" aria-label="价格同步">
   <div class="official-sync-status" aria-live="polite">
     <strong>{{busy.sync?'正在同步价格…':!syncState.available?'价格源已关闭':syncState.last_at?'上次同步 '+absTime(syncState.last_at):'尚未同步'}}</strong>
-    <n-button v-if="syncState.last_at" text type="primary" @click="syncDetails=true">同步详情 ↗</n-button>
+    <n-button v-if="syncState.last_at" text type="primary" @click="syncDetails=true">同步详情</n-button>
     <span v-if="syncState.errors?.length" class="catalog-danger">{{syncState.errors.join('、')}} 更新失败，已保留原价</span>
     <span v-else-if="syncState.last_at">新增 {{syncState.added}} · 更新 {{syncState.changed}} · 联动 {{syncState.updated}} 条定价</span>
     <small v-if="syncState.next_at!=null">{{syncState.next_at?'下次更新 '+absTime(syncState.next_at):'等待首次自动更新'}}</small>
@@ -2290,13 +2290,13 @@
   </template>
   <template #tools>
     <n-select style="width:164px" v-model:value="compareId" clearable :options="compareOptions" placeholder="对比分组价"/>
-    <n-button tag="a" secondary href="#/admin?tab=models&section=pricing">模型定价 ↗</n-button>
+    <n-button tag="a" secondary href="#/admin?tab=models&section=pricing">模型定价</n-button>
   </template>
 </AdminList>
 </template>
 <template v-else-if="!target">
 <n-space class="price-rule-tools" align="center" justify="end">
-  <a class="admin-link-btn" href="#/admin?tab=settings&section=features">广场价格展示 ↗</a>
+  <a class="admin-link-btn" href="#/admin?tab=settings&section=features">广场价格展示</a>
   <n-button secondary @click="history=true"><template #icon><Ic name="clock" :size="16"/></template>价格记录</n-button>
   <n-button type="primary" @click="openNew">＋ 新增定价</n-button>
 </n-space>
@@ -2623,11 +2623,11 @@
     },
     template:`<div :class="{'record-small':userId}">
       <AdminIntro v-if="!userId" title="余额流水" note="按账户追踪每笔变动，金额以美元计。汇总覆盖全部筛选结果。">
-        <a class="admin-link-btn" href="#/admin?tab=trade">订单与订阅 ↗</a>
+        <a class="admin-link-btn" href="#/admin?tab=trade">订单与订阅</a>
         <n-button secondary @click="reload" :loading="loading">刷新</n-button>
       </AdminIntro>
       <div :class="userId?'':'admin-surface admin-list'">
-        <div class="admin-split" v-if="userId"><b>余额流水</b><a class="console-text-link" :href="ledgerLink(null,userId)">完整列表 ↗</a></div>
+        <div class="admin-split" v-if="userId"><b>余额流水</b><a class="console-text-link" :href="ledgerLink(null,userId)">完整列表</a></div>
         <form class="record-search" @submit.prevent="search">
           <n-input v-model:value="form.q" clearable :placeholder="userId?'订单号、请求 ID 或流水号':'邮箱、订单号或请求 ID'"/>
           <n-input v-if="!userId" v-model:value="form.user_id" clearable placeholder="用户 ID"/>
@@ -2649,7 +2649,7 @@
               <div class="admin-split"><b>#{{r.id}} · {{reasonOf(r.reason)[1]}}</b><b :class="r.amount<0?'record-out':'record-in'">{{recordAmount(r.amount)}}</b></div>
               <div>{{recordSubject(r.user_id)}} · 余额 {{recordMoney(r.balance_after)}}</div>
               <small>{{r.account}} · {{recordTime(r.created_at)}}</small>
-              <div class="admin-split"><a v-if="reference(r)[1]" class="console-text-link" :href="reference(r)[1]">{{reference(r)[0]}} ↗</a>
+              <div class="admin-split"><a v-if="reference(r)[1]" class="console-text-link" :href="reference(r)[1]">{{reference(r)[0]}}</a>
                 <button class="admin-identity" @click="picked=r">详情</button></div>
             </template>
           </RecordGrid>
@@ -2664,8 +2664,8 @@
           <div><span>变动后余额</span><b>{{recordMoney(picked.balance_after)}}</b></div>
           <div v-for="(value,k) in picked.reference" :key="k"><span>{{titles[k]}}</span><b>{{k==='kind'?(kinds[value]||value):k==='consumption_percent'?value+'%':k==='consumption_revision'&&!value?'部署默认':value}}</b></div>
           <div class="admin-related">
-            <a v-if="reference(picked)[1]" :href="reference(picked)[1]">查看关联记录 ↗</a>
-            <a :href="ledgerLink(null,picked.user_id)" @click="picked=null">此账户全部流水 ↗</a>
+            <a v-if="reference(picked)[1]" :href="reference(picked)[1]">查看关联记录</a>
+            <a :href="ledgerLink(null,picked.user_id)" @click="picked=null">此账户全部流水</a>
           </div>
         </div>
       </n-modal>
@@ -2980,7 +2980,7 @@
     template: `
 <AdminIntro title="用户管理">
   <div class="admin-segments rubber-segment"><button v-for="n in [7,30,90]" :aria-pressed="days===n" @click="days=n">近 {{n}} 天</button></div>
-  <a href="#/admin?tab=groups" class="admin-link-btn">管理分组 ↗</a>
+  <a href="#/admin?tab=groups" class="admin-link-btn">管理分组</a>
   <n-button secondary :loading="loading" @click="reload">刷新</n-button>
 </AdminIntro>
 
@@ -3045,7 +3045,7 @@
       <div class="admin-split">
         <div class="admin-user-title"><i>{{nameOf(cur).slice(0,1).toUpperCase()}}</i>
           <span><b>{{nameOf(cur)}} <small>#{{cur.id}}</small></b><span>{{cur.email}}</span></span></div>
-        <a class="console-text-link" :href="adminLink('logs',{user_id:cur.id})">调用记录 ↗</a>
+        <a class="console-text-link" :href="adminLink('logs',{user_id:cur.id})">调用记录</a>
       </div>
       <div class="admin-summary-mini">
         <div>账面余额<b>{{'$'+fmt(cur.balance)}}</b></div>
@@ -3069,9 +3069,9 @@
           <n-select style="width:min(210px,60%)" :options="states" :value="cur.status" :disabled="protectedAdmin(cur)" @update:value="v=>patch(cur,{status:v})"/></div>
         <div><span>安全验证</span><b>{{cur.email_verified_at?'邮箱已验证':'邮箱未验证'}} · {{cur.totp_enabled?'已开 2FA':'未开 2FA'}}</b></div>
         <div><span>加入时间</span><b>{{displayDate(cur.created_at)}}</b></div>
-        <div><span>邀请人</span><a v-if="cur.inviter_id" :href="adminLink('users',{user_id:cur.inviter_id})">#{{cur.inviter_id}} ↗</a><b v-else>无</b></div>
+        <div><span>邀请人</span><a v-if="cur.inviter_id" :href="adminLink('users',{user_id:cur.inviter_id})">#{{cur.inviter_id}}</a><b v-else>无</b></div>
         <div><span>分享邀请码</span><button class="admin-identity" @click="copy(cur.custom_code||cur.aff_code,'已复制邀请码')">{{cur.custom_code||cur.aff_code}} · 复制</button>
-          <a class="console-text-link" :href="'#/admin?tab=referrals&section=users&user_id='+cur.id">设置专属返利 ↗</a></div>
+          <a class="console-text-link" :href="'#/admin?tab=referrals&section=users&user_id='+cur.id">设置专属返利</a></div>
         <h3>分组与调用</h3>
         <div><span>默认分组</span><n-select style="width:min(210px,60%)" :options="gopts" :value="cur.group_id" @update:value="v=>patch(cur,{group_id:v})"/></div>
         <div><span>生效分组</span><b>{{groupOf(cur)}}</b></div>
@@ -3079,7 +3079,7 @@
           <button v-if="grantError" type="button" class="channel-action" @click="readGrants">{{grantError}} · 重试</button>
           <n-select v-else-if="reading || grantOptions.length" style="width:68%" multiple filterable max-tag-count="responsive"
             :loading="reading" :disabled="busy.grant || reading" :options="grantOptions" :value="grants" @update:value="changeGrant" aria-label="用户专属分组" placeholder="选择授权分组"/>
-          <a v-else :href="adminLink('groups',{user:cur.id})" class="console-text-link">新建专属分组 ↗</a>
+          <a v-else :href="adminLink('groups',{user:cur.id})" class="console-text-link">新建专属分组</a>
         </div>
         <div v-if="rateGroups.length"><span>专属倍率</span>
           <section class="user-group-rate">
@@ -3100,7 +3100,7 @@
       </div>
       <div v-if="userTask === 'balance'" class="ops-inset">
         <p>资金变动需另一名管理员复核。</p>
-        <a class="console-text-link" :href="'#/ops?tab=funds&uid='+cur.id">打开账户 #{{cur.id}} 的钱包 ↗</a>
+        <a class="console-text-link" :href="'#/ops?tab=funds&uid='+cur.id">打开账户 #{{cur.id}} 的钱包</a>
       </div>
       <n-card v-if="userTask === 'security'" size="small" title="重置密码" :bordered="false" embedded>
         <n-input-group>
@@ -3188,7 +3188,7 @@
         {title:"到期时间",key:"expires",width:160,render:expiry},
         {title:"备注",key:"notes",width:130,ellipsis:{tooltip:true},render:r=>r.notes||"—"},
         ...(!invite?[{title:"关联流水",key:"ledger",width:94,
-          render:r=>r.ledger_id?recordLink("#"+r.ledger_id+" ↗",ledgerLink(r.ledger_id,r.used_by)):"—"}]:[]),
+          render:r=>r.ledger_id?recordLink("#"+r.ledger_id,ledgerLink(r.ledger_id,r.used_by)):"—"}]:[]),
         {title:"操作",key:"act",width:110,fixed:"right",render:r=>h("div",{class:"record-actions"},[
           recordButton("详情",()=>picked.value=r),r.state==="usable"&&allowed.value?recordButton("复制",()=>copy(r.code,"已复制"+name)):null])},
       ];
@@ -3199,7 +3199,7 @@
     },
     template:`<div>
       <AdminIntro :title="invite?'注册邀请码':'余额兑换码'" :note="invite?mode+'。一次性凭证只用于注册，不绑定返利关系。':'查询发放、兑换与入账情况。充值产生的内部码单独列出。'">
-        <a class="admin-link-btn" :href="invite?'#/admin?tab=referrals':'#/admin?tab=trade&kind=recharge'">{{invite?'邀请返利':'充值订单'}} ↗</a>
+        <a class="admin-link-btn" :href="invite?'#/admin?tab=referrals':'#/admin?tab=trade&kind=recharge'">{{invite?'邀请返利':'充值订单'}}</a>
         <n-button secondary @click="refresh" :loading="loading">刷新</n-button>
         <n-button v-if="allowed" type="primary" @click="showGenerator=true">生成{{name}}</n-button>
       </AdminIntro>
@@ -3231,7 +3231,7 @@
               <div>{{invite?'':recordMoney(r.value)+' · '}}{{r.notes||'无备注'}}</div>
               <small v-if="r.used_by">{{r.used_email}} · #{{r.used_by}} · {{recordTime(r.used_at)}}</small>
               <small v-else>{{r.expires_at?'到期时间 '+expiry(r):expiry(r)}}</small>
-              <div class="admin-split"><a v-if="r.ledger_id" class="console-text-link" :href="ledgerLink(r.ledger_id,r.used_by)">流水 #{{r.ledger_id}} ↗</a>
+              <div class="admin-split"><a v-if="r.ledger_id" class="console-text-link" :href="ledgerLink(r.ledger_id,r.used_by)">流水 #{{r.ledger_id}}</a>
                 <button class="admin-identity" @click="picked=r">详情</button></div>
             </template>
           </RecordGrid>
@@ -3245,10 +3245,10 @@
           <div><span>备注</span><b>{{picked.notes||'—'}}</b></div>
           <div><span>生成时间</span><b>{{recordTime(picked.created_at)}}</b></div>
           <div><span>到期时间</span><b>{{expiry(picked)}}</b></div>
-          <div><span>使用人</span><a v-if="picked.used_by" class="console-text-link" :href="adminLink('users',{user_id:picked.used_by})">{{picked.used_email}} · #{{picked.used_by}} ↗</a><b v-else>—</b></div>
+          <div><span>使用人</span><a v-if="picked.used_by" class="console-text-link" :href="adminLink('users',{user_id:picked.used_by})">{{picked.used_email}} · #{{picked.used_by}}</a><b v-else>—</b></div>
           <div><span>使用时间</span><b>{{recordTime(picked.used_at)}}</b></div>
-          <div v-if="picked.out_trade_no"><span>关联订单</span><a class="console-text-link" :href="adminLink('trade',{number:picked.out_trade_no})">{{picked.out_trade_no}} ↗</a></div>
-          <div v-if="!invite && picked.status==='used'"><span>余额流水</span><a v-if="picked.ledger_id" class="console-text-link" :href="ledgerLink(picked.ledger_id,picked.used_by)">#{{picked.ledger_id}} ↗</a><b v-else>未找到关联流水</b></div>
+          <div v-if="picked.out_trade_no"><span>关联订单</span><a class="console-text-link" :href="adminLink('trade',{number:picked.out_trade_no})">{{picked.out_trade_no}}</a></div>
+          <div v-if="!invite && picked.status==='used'"><span>余额流水</span><a v-if="picked.ledger_id" class="console-text-link" :href="ledgerLink(picked.ledger_id,picked.used_by)">#{{picked.ledger_id}}</a><b v-else>未找到关联流水</b></div>
           <div v-if="!picked.internal" class="record-actions">
             <n-button v-if="picked.status==='unused'" type="error" secondary @click="disable(picked)">作废</n-button>
             <n-button v-if="invite && allowed && picked.state==='usable'" @click="copyRegistration(picked)">复制注册链接</n-button>
@@ -3583,7 +3583,7 @@
           </div>
           <span :title="nf(detail.requests)+' 次请求'"><b>{{kf(detail.requests)}}</b> 次请求</span>
           <span :title="nf(detail.tokens)+' Token'"><b>{{kf(detail.tokens)}}</b> Token</span>
-          <a class="console-text-link" :href="adminLink('logs',{channel:active?.key,hours:168})" :aria-label="'查看'+label+'调用记录'">调用记录<Ic name="arrowUpRight" :size="16"/></a>
+          <a class="console-text-link" :href="adminLink('logs',{channel:active?.key,hours:168})" :aria-label="'查看'+label+'调用记录'">调用记录</a>
         </div>
       </div>
       <n-empty v-else description="近 7 天没有实扣" size="small" class="comet-empty"/>
@@ -3708,7 +3708,7 @@
     },
     template:`
     <n-card size="small" title="资金流向 · 近 30 天" class="balance-flow">
-      <template #header-extra><a class="console-text-link" href="#/admin?tab=ledger">余额流水<Ic name="arrowUpRight" :size="16"/></a></template>
+      <template #header-extra><a class="console-text-link" href="#/admin?tab=ledger">余额流水</a></template>
       <section class="flow-map" aria-label="用户余额变动">
         <div class="flow-labels"><span>余额入账</span><span>余额支出</span></div>
         <div class="flow-routing">
@@ -3732,7 +3732,7 @@
         </div>
         <div class="flow-caption" aria-live="polite">
           <div><b>{{current.name}}</b><strong>{{money(current.amount)}}</strong>
-            <a v-if="current.id!=='promo'" class="console-text-link" :href="adminLink('ledger',{reason:current.id})">同类流水<Ic name="arrowUpRight" :size="16"/></a>
+            <a v-if="current.id!=='promo'" class="console-text-link" :href="adminLink('ledger',{reason:current.id})">同类流水</a>
           </div>
           <span>{{current.info}}</span>
         </div>
@@ -3847,7 +3847,7 @@
 <header class="dash-heading">
   <div><h1>管理仪表盘</h1><p>全站数据 · {{absTime(updatedAt)}} 更新</p></div>
   <div class="dash-actions">
-    <a class="dash-link" href="#/admin?tab=settings">系统设置<Ic name="arrowUpRight" :size="15"/></a>
+    <a class="dash-link" href="#/admin?tab=settings">系统设置</a>
     <n-button :loading="loading" @click="refreshDashboard"><template #icon><Ic name="refresh" :size="16"/></template>刷新数据</n-button>
   </div>
 </header>
@@ -3856,7 +3856,6 @@
   <a class="desk-queue" href="#/ops?tab=desk&amp;kind=sources">
     <Ic name="doc" :size="18"/>
     <div><b :class="{'has-pending':pending.total}">待处理事项</b><span>{{pending.error?'加载失败':nf(pending.total)+' 项'+(pending.unavailable?.length?' · 部分来源不可用':'')}}</span></div>
-    <Ic name="arrowUpRight" :size="16"/>
   </a>
   <a class="desk-recent" :href="lastLink" :title="last?.request_id || '查看调用记录'">
     <Ic name="history" :size="18"/>
@@ -3864,12 +3863,10 @@
       <span v-if="last">{{last.user_id>0?'用户 #'+last.user_id:last.user_id<0?'历史主体 #'+(-last.user_id):'未记录用户'}} · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}}</span>
       <span v-else>暂无调用记录</span>
     </div>
-    <Ic name="arrowUpRight" :size="16"/>
   </a>
   <a class="desk-radar" href="#/admin?tab=monitor">
     <Ic name="pulse" :size="18"/>
     <div><b>模型监测</b><span>查看监测配置</span></div>
-    <Ic name="arrowUpRight" :size="16"/>
   </a>
 </nav>
 <div class="console-workspace-grid admin-trend-pair">
@@ -3880,8 +3877,8 @@
       <template v-else>
 
         <MetricSection label="渠道资源" :items="[
-          {label:'号池可用 / 总账号',icon:'users',value:nf(pool.active)+' / '+nf(pool.total),hint:'包含已下线渠道的号池。渠道与账号状态分别统计。'},
-          {label:'已上线 / 全部渠道',icon:'network',value:pool.online+' / '+poolChannels.length}
+          {label:'可用账号 / 总数',icon:'users',value:nf(pool.active)+' / '+nf(pool.total),hint:'包含已下线渠道的号池。渠道与账号状态分别统计。'},
+          {label:'上线渠道 / 总数',icon:'network',value:pool.online+' / '+poolChannels.length}
         ]"/>
         <div class="admin-pool-list">
           <a v-for="channel in poolChannels.slice(0, 6)" :key="channel.name" class="admin-pool-row" :href="adminLink('pool',{section:'channels',channel:channel.name})">
@@ -4607,7 +4604,7 @@
         <summary>{{r.result.reply || '查看回复'}}</summary>
         <span v-if="r.result.identity">账号 {{r.result.identity}}</span>
         <span v-if="r.result.usage">输入 {{r.result.usage.prompt_tokens ?? '—'}} · 输出 {{r.result.usage.completion_tokens ?? '—'}} Token</span>
-        <a v-if="plan.pricing && !active" class="console-text-link" :href="adminLink('models',{section:'pricing',model:r.model})">设置模型价格 ↗</a>
+        <a v-if="plan.pricing && !active" class="console-text-link" :href="adminLink('models',{section:'pricing',model:r.model})">设置模型价格</a>
       </details>
     </div>
   </div>
@@ -5033,7 +5030,7 @@
             return h(naive.NPopover, { trigger: "hover", placement: "bottom" }, {
               trigger: () => stack(
                 h("a", { class:"console-text-link", href:adminLink("models",{channel:r.name}) },
-                  r.models.length + " 个型号 ↗"),
+                  r.models.length + " 个型号"),
                 r.last_route.length + " 个唯一 · " + r.paused_models.length + " 个暂停"),
               /* 与别的渠道共享的模型标出来:站长要知道哪些模型有备胎、哪些是独苗 */
               default: () => h("div", { style: Object.assign({ fontSize: "12px",
@@ -5657,10 +5654,10 @@
   <n-drawer-content v-if="detail" title="请求详情" closable>
     <n-space vertical :size="12">
       <div class="admin-related">
-        <a v-if="detail.userId>0" :href="adminLink('users',{user_id:detail.userId})">用户 #{{detail.userId}} ↗</a>
-        <a v-if="detail.channel" :href="adminLink('pool',{section:'channels',channel:detail.channel})">渠道配置 ↗</a>
-        <a v-if="detail.model && detail.model!=='—'" :href="adminLink('models',{model:detail.model})">模型资料 ↗</a>
-        <a v-if="detail.keyId" :href="adminLink('logs',{api_key_id:detail.keyId,user_id:detail.userId})">同一密钥 ↗</a>
+        <a v-if="detail.userId>0" :href="adminLink('users',{user_id:detail.userId})">用户 #{{detail.userId}}</a>
+        <a v-if="detail.channel" :href="adminLink('pool',{section:'channels',channel:detail.channel})">渠道配置</a>
+        <a v-if="detail.model && detail.model!=='—'" :href="adminLink('models',{model:detail.model})">模型资料</a>
+        <a v-if="detail.keyId" :href="adminLink('logs',{api_key_id:detail.keyId,user_id:detail.userId})">同一密钥</a>
       </div>
       <n-alert v-if="!detail.ok" type="error" :bordered="false" :show-icon="false"
         title="失败原因">{{ detail.failure }}</n-alert>
@@ -5683,7 +5680,7 @@
         <n-descriptions-item v-if="detail.snapshot.time_window" label="时段">{{detail.snapshot.time_window}} × {{detail.snapshot.time_multiplier}}</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.attempts?.length" label="调度记录"><div v-for="(a,i) in detail.snapshot.attempts" :key="i">{{a.channel||'—'}} · {{a.reason||a.status||a.result||'—'}}</div></n-descriptions-item>
         <n-descriptions-item label="余额流水">
-          <a v-if="detail.ledgerId" :href="adminLink('ledger',{user_id:detail.userId,entry_id:detail.ledgerId})" class="console-text-link">{{detail.ledger}} ↗</a>
+          <a v-if="detail.ledgerId" :href="adminLink('ledger',{user_id:detail.userId,entry_id:detail.ledgerId})" class="console-text-link">{{detail.ledger}}</a>
           <span v-else>{{detail.ledger}}</span>
         </n-descriptions-item>
         <n-descriptions-item v-if="detail.mode!=='unmetered'" label="价目来源">{{ detail.source || '未记录' }}</n-descriptions-item>
@@ -5830,7 +5827,7 @@
     },
     template:`<div class="reward-center">
       <AdminIntro title="邀请返利" note="全站开关优先，用户专属设置只在对应奖励开启时生效。">
-        <a class="admin-link-btn" href="#/admin?tab=ledger&reason=affiliate">返利流水 ↗</a>
+        <a class="admin-link-btn" href="#/admin?tab=ledger&reason=affiliate">返利流水</a>
         <n-button type="primary" @click="switchTab('users')" v-if="tab!=='users'">设置用户专属返利</n-button>
       </AdminIntro>
       <div class="console-tabs"><button v-for="(v,k) in sections" :class="{active:tab===k}" @click="switchTab(k)">{{v}}</button></div>
@@ -5876,9 +5873,9 @@
               <div v-else>{{r.reversed_at||r.recovered>=r.amount?'已冲回':r.ledger_id?'已转入':'待转入'}} · 原返利 {{recordMoney(r.amount)}} · {{r.rate}}%
                 <p v-if="r.recovered||r.reversed_at">已冲回 {{recordMoney(r.reversed_at?r.amount:r.recovered)}} · 剩余 {{recordMoney(r.reversed_at?0:Math.max(0,r.amount-r.recovered))}}</p>
                 <p v-if="r.transferred_at">转入于 {{recordTime(r.transferred_at)}}</p>
-                <a v-if="r.out_trade_no" class="console-text-link" :href="adminLink('trade',{number:r.out_trade_no})">{{r.out_trade_no}} ↗</a></div>
-              <div v-if="r.ledger_id"><a class="console-text-link" :href="ledgerLink(r.ledger_id,r.owner)">流水 #{{r.ledger_id}} ↗</a>
-                <p v-if="r.reversal_ledger"><a class="console-text-link" :href="ledgerLink(r.reversal_ledger,r.owner)">冲回 #{{r.reversal_ledger}} ↗</a></p></div>
+                <a v-if="r.out_trade_no" class="console-text-link" :href="adminLink('trade',{number:r.out_trade_no})">{{r.out_trade_no}}</a></div>
+              <div v-if="r.ledger_id"><a class="console-text-link" :href="ledgerLink(r.ledger_id,r.owner)">流水 #{{r.ledger_id}}</a>
+                <p v-if="r.reversal_ledger"><a class="console-text-link" :href="ledgerLink(r.reversal_ledger,r.owner)">冲回 #{{r.reversal_ledger}}</a></p></div>
             </div>
 
           </template>
@@ -6105,7 +6102,7 @@
     },
     template:`<div>
       <AdminIntro v-if="!readonly" title="订单与订阅" note="核对付款主体、收款和履约结果。订单金额按美元汇总，支付金额保留原币种。">
-        <a href="#/admin?tab=ledger" class="admin-link-btn">余额流水 ↗</a><n-button secondary @click="reload" :loading="loading">刷新</n-button>
+        <a href="#/admin?tab=ledger" class="admin-link-btn">余额流水</a><n-button secondary @click="reload" :loading="loading">刷新</n-button>
       </AdminIntro>
       <section :class="readonly?'ops-panel':'admin-surface admin-list ops-panel'">
       <div class="admin-segments rubber-segment"><button v-for="(label,k) in pages" :key="k" :aria-pressed="view===k" @click="show(k)">{{label}}</button></div>
@@ -6129,7 +6126,7 @@
         ]"/>
         <p class="console-section-note" v-else-if="view==='unmatched'">共 {{d.total||0}} 条异常 · {{d.unresolved||0}} 条待核对</p>
         <p v-else class="console-section-note">订阅主体 {{d.customers||0}} 个 · 授权自动续费 {{d.renewals||0}} 份
-          <a v-if="!readonly" class="console-text-link" href="#/ops?tab=funds">申请赠送订阅 ↗</a></p>
+          <a v-if="!readonly" class="console-text-link" href="#/ops?tab=funds">申请赠送订阅</a></p>
         <RecordGrid v-if="view==='orders'" label="订单明细" :grid="grid" :items="d.items" :total="d.total" :page="page" @jump="jump">
           <template #default="{row:r}">
             <div class="admin-split"><b>{{recordSubject(r.user_id)}} · {{sources[r.kind]}}</b>
@@ -6142,8 +6139,8 @@
         <n-empty v-else-if="!d.total" description="暂无匹配记录"/>
         <template v-else-if="view==='unmatched'">
           <div class="ops-row" v-for="r in d.items" :key="r.id">
-            <div><b>#{{r.id}} · {{r.reason}}</b><p><button v-if="r.out_trade_no" class="admin-identity" @click="show('orders',{number:r.out_trade_no})">{{r.out_trade_no}} ↗</button><span v-else>订单号缺失</span> · {{absTime(r.created_at)}}</p>
-              <a v-if="!readonly" class="console-text-link" :href="'#/ops?tab=desk&kind=difference&create=1&order_no='+encodeURIComponent(r.out_trade_no||'')+'&external=check-'+r.id">登记对账差异 ↗</a></div>
+            <div><b>#{{r.id}} · {{r.reason}}</b><p><button v-if="r.out_trade_no" class="admin-identity" @click="show('orders',{number:r.out_trade_no})">{{r.out_trade_no}}</button><span v-else>订单号缺失</span> · {{absTime(r.created_at)}}</p>
+              <a v-if="!readonly" class="console-text-link" :href="'#/ops?tab=desk&kind=difference&create=1&order_no='+encodeURIComponent(r.out_trade_no||'')+'&external=check-'+r.id">登记对账差异</a></div>
             <div>{{provider(r)}} · {{r.origin}} · {{r.amount??'—'}} {{r.unit}}<p>渠道交易号 {{r.trade_no||'—'}}</p></div>
             <div v-if="r.reviewer">已核对 · #{{r.reviewer}}<p>{{recordTime(r.reviewed_at)}}</p><p>{{r.note}}</p></div>
             <n-button v-else-if="!readonly" size="small" @click="modal=r;note=''">记录核对结论</n-button>
@@ -6176,14 +6173,14 @@
             <div><span>应付 / 实付</span><b>{{amount(picked)}} / {{amount(picked,true)}}</b></div>
             <h3>履约时间</h3>
             <div v-for="(label,k) in {created_at:'创建',expires_at:'支付截止',paid_at:'收款',completed_at:'完成'}" :key="k"><span>{{label}}</span><b>{{recordTime(picked[k])}}</b></div>
-            <div v-if="picked.ledger_id"><span>余额流水</span><a v-if="!readonly" class="console-text-link" :href="ledgerLink(picked.ledger_id,picked.user_id)">#{{picked.ledger_id}} ↗</a><b v-else>#{{picked.ledger_id}}</b></div>
+            <div v-if="picked.ledger_id"><span>余额流水</span><a v-if="!readonly" class="console-text-link" :href="ledgerLink(picked.ledger_id,picked.user_id)">#{{picked.ledger_id}}</a><b v-else>#{{picked.ledger_id}}</b></div>
             <div v-if="picked.seat_user_id"><span>团队席位使用人</span><b>用户 #{{picked.seat_user_id}}</b></div>
-            <div v-if="picked.subscription_id"><span>客户订阅</span><button class="admin-identity" @click="show('subscriptions',{subscription_id:picked.subscription_id,uid:picked.seat_user_id||form.uid,org_id:null})">#{{picked.subscription_id}} ↗</button></div>
+            <div v-if="picked.subscription_id"><span>客户订阅</span><button class="admin-identity" @click="show('subscriptions',{subscription_id:picked.subscription_id,uid:picked.seat_user_id||form.uid,org_id:null})">#{{picked.subscription_id}}</button></div>
             <div class="admin-related">
-              <button class="admin-identity" @click="show('unmatched',{number:picked.out_trade_no,uid:null,org_id:null})">异常回款 ↗</button>
-              <a v-if="!readonly" :href="'#/ops?tab=desk&kind=sources&q='+encodeURIComponent(picked.out_trade_no)">关联案件 ↗</a>
-              <a v-if="!readonly && picked.code_id" :href="'#/admin?tab=codes&source=order&code_id='+picked.code_id">内部到账码 ↗</a>
-              <a v-if="!readonly" :href="'#/ops?tab=audit&q='+encodeURIComponent(picked.out_trade_no)">查单审计 ↗</a>
+              <button class="admin-identity" @click="show('unmatched',{number:picked.out_trade_no,uid:null,org_id:null})">异常回款</button>
+              <a v-if="!readonly" :href="'#/ops?tab=desk&kind=sources&q='+encodeURIComponent(picked.out_trade_no)">关联案件</a>
+              <a v-if="!readonly && picked.code_id" :href="'#/admin?tab=codes&source=order&code_id='+picked.code_id">内部到账码</a>
+              <a v-if="!readonly" :href="'#/ops?tab=audit&q='+encodeURIComponent(picked.out_trade_no)">查单审计</a>
             </div>
           </div>
           <template v-if="!readonly" #footer>
@@ -7077,7 +7074,7 @@
   </template>
   <template v-else-if="current">
     <n-select v-if="choices.length>1" v-model:value="channel" :options="choices" :disabled="testing" aria-label="试用渠道"/>
-    <div class="connect-wait"><a :href="adminLink('pool',{section:'channels',channel})" class="console-text-link">{{channel}} ↗</a>
+    <div class="connect-wait"><a :href="adminLink('pool',{section:'channels',channel})" class="console-text-link">{{channel}}</a>
       <small>{{current.offline?'仅供测试':'已上线'}} · {{models.length}} 个模型</small>
     </div>
     <div class="connect-picker">
@@ -7590,7 +7587,7 @@
         <h3 v-if="current.channels.length||!current.methods">关联渠道 · {{current.channels.length}}</h3>
         <p v-if="!current.channels.length&&!current.methods">{{current.active?'新建渠道后导入 Key，测试并配价，再将渠道上线。':'启用插件后可新建渠道。'}}</p>
         <div class="provider-channel" v-for="row in current.channels" :key="row.name">
-          <div><a :href="adminLink('pool',{section:'channels',channel:row.name})" class="console-text-link">{{row.name}} ↗</a>
+          <div><a :href="adminLink('pool',{section:'channels',channel:row.name})" class="console-text-link">{{row.name}}</a>
             <small>{{row.models}} 个模型 · {{row.offline?'已下线':current.active?'已上线':'插件未启用'}}</small></div>
           <a :href="adminLink('pool',{channel:row.name})" class="console-text-link">号池</a>
           <a :href="adminLink('logs',{channel:row.name})" class="console-text-link">调用记录</a>
@@ -7646,8 +7643,8 @@
         <p v-else-if="reading">读取中…</p>
         <p v-else-if="!contributions.length">暂时没有用户提交 Key。</p>
         <div v-for="r in contributions" :key="r.channel+'-'+r.identity" class="plugin-record">
-          <a class="console-text-link" :href="adminLink('pool',{channel:r.channel})">{{r.channel}} ↗</a>
-          <a v-if="r.userLink" class="console-text-link" :href="r.userLink">用户 #{{r.shared_by}} ↗</a>
+          <a class="console-text-link" :href="adminLink('pool',{channel:r.channel})">{{r.channel}}</a>
+          <a v-if="r.userLink" class="console-text-link" :href="r.userLink">用户 #{{r.shared_by}}</a>
           <span v-else>贡献者 {{r.shared_by}}</span>
           <p>{{r.shared_models?.join("、") || r.probe_model || "—"}} · {{absTime(r.shared_at)}}</p>
         </div>
@@ -7758,7 +7755,7 @@
     },
     template:`
 <AdminIntro title="模型监测" note="配置自动检测和模型广场的可用率展示。">
-  <a class="admin-link-btn" href="#/plaza?view=health">查看广场监测 ↗</a>
+  <a class="admin-link-btn" href="#/plaza?view=health">查看广场监测</a>
   <n-popconfirm @positive-click="run" positive-text="开始检测">
     <template #trigger><n-button secondary :loading="running" :disabled="dirty||!config?.enabled||!selected.length||busy">立即检测</n-button></template>
     将请求已保存的监测模型，可能产生上游费用。确认开始吗？

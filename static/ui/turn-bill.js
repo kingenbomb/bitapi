@@ -64,8 +64,8 @@
         <button v-if="turn.rid" type="button" class="studio-bill-rid" :title="turn.rid" @click="onCopy(turn.rid,'已复制请求 ID')">
           <Ic name="copy" :size="13"/>{{ turn.rid.length > 18 ? turn.rid.slice(0, 18) + '…' : turn.rid }}
         </button>
-        <a v-if="turn.rid && turn.teamId && $site.features.teams!==false" class="console-text-link" :href="'#/orgs?team='+turn.teamId" @click="onClose">团队用量 ↗</a>
-        <a v-else-if="turn.rid" class="console-text-link" :href="usageLink(turn.rid)" @click="onClose">完整账单 ↗</a>
+        <a v-if="turn.rid && turn.teamId && $site.features.teams!==false" class="console-text-link" :href="'#/orgs?team='+turn.teamId" @click="onClose">团队用量</a>
+        <a v-else-if="turn.rid" class="console-text-link" :href="usageLink(turn.rid)" @click="onClose">完整账单</a>
       </div>
     </div>`,
   };

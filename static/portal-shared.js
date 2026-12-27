@@ -1504,7 +1504,7 @@
   // 工作台和后台共用同一组排版，指标含义及跳转由各页面提供。
   const OverviewMetrics = {
     props: ["items", "label"],
-    components: { Ic, MetricValue },
+    components: { MetricValue },
     template: `
 <section class="overview-metrics" :aria-label="label">
   <article v-for="m in items" :key="m.label" :class="m.tone && 'is-'+m.tone">
@@ -1516,7 +1516,6 @@
     <component :is="m.href?'a':'div'" :href="m.href" class="overview-value" :title="m.title||m.value" :aria-label="m.href?m.label+' '+m.value:undefined">
       <MetricValue :value="m.value" :animate="m.animate"/>
       <small v-if="m.unit">{{m.unit}}</small>
-      <Ic v-if="m.href" name="arrowUpRight" :size="15"/>
     </component>
     <div v-if="m.sub" class="overview-caption">{{m.sub}}</div>
   </article>
@@ -1929,7 +1928,7 @@
         <circle cx="51" cy="9" r="4" fill="var(--console-surface)" stroke="currentColor" stroke-width="2"/>
       </svg>
       <strong>{{trendModels.length?'所选模型在此范围内没有调用记录':'此时段暂无调用记录'}}</strong>
-      <a v-if="dashboard && $site.features.playground!==false && !trendModels.length" class="console-text-link" href="#/playground">在线体验 ↗</a>
+      <a v-if="dashboard && $site.features.playground!==false && !trendModels.length" class="console-text-link" href="#/playground">在线体验</a>
       <n-button v-if="trendModels.length" text type="primary" @click="trendModels=[]">查看全部模型</n-button>
     </div>
   </section>
