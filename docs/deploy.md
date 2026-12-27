@@ -85,6 +85,8 @@ sudo journalctl -u bit-api.service -n 50
 
 ## 控制台模块与静态资源
 
+服务器资源监控随网关启动，无需新增端口、数据库表或特权挂载。将锁定依赖编译的服务与 `portal.html`、`portal-app.js` 和整个 `static/` 一起更新，包含按需加载的 `static/portal-resources.js` 和 `static/ui/resources.css`。以管理员打开「服务器资源」，核对两轮采样时间及当前工作目录所在卷的可用空间。
+
 工作台和调用记录共用 `static/ui/logs.js` 校验最近调用。代理绑定和仪表盘跳转依赖新服务提供的精确编号。更新后检查相邻大编号能否分别跳转到对应记录，并确认在线体验重开对话后可看到最终账单。
 
 更新[失败调用日志](operations.md#失败调用)时同步发布服务、日志脚本和样式以及 `static/ui/turn-bill.js`。沿用现有用量表，无需迁移或回填历史记录。反代应保留错误响应的 `X-Request-Id`。在隔离环境中暂停唯一模拟上游，核对 503 记录可查且不占用分组次数。

@@ -50,6 +50,7 @@ mod proxies;
 mod referrals;
 mod registration;
 mod reports;
+mod resources;
 mod rewards;
 mod settings;
 mod sharing;
@@ -315,6 +316,7 @@ pub struct App {
     official_sync: Arc<tokio::sync::Mutex<()>>,
     alerts: Arc<alerts::Alerts>,
     monitor: Arc<monitor::Monitor>,
+    resources: Arc<resources::History>,
     mcp: Arc<Mutex<mcp::Pool>>,
     native: Arc<pool::native::State>,
     market: Arc<market::Market>,
@@ -447,6 +449,7 @@ impl App {
             client: http_client().build()?,
             proxy_clients: Default::default(),
             monitor: Default::default(),
+            resources: Default::default(),
             mcp: Default::default(),
             native: Default::default(),
             market: Arc::new(market),
@@ -822,6 +825,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         None
     };
     let result = match (cx.method.as_str(), cx.path.as_str()) {
+        ("GET", "/api/admin/resources") => app.resources.snapshot(),
         ("POST", "/api/admin/pricing/official/sync") => {
             pricing::official::sync::run(&app, Some(int(&user["id"]))).await
         }

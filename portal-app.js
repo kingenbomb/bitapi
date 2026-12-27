@@ -64,6 +64,7 @@
   const commerce = key => screen("pages", () => window.BitCommerce?.[key]);
   const funds = userScreen("Funds");
   const poolAdmin = screen("pool", () => window.BitPortalPool && window.BitPortalAdmin?.Admin);
+  const resources = screen("resources", () => window.BitPortalResources?.Page);
   const admin = screen("admin", () => window.BitPortalAdmin?.Admin);
   const ops = screen("admin", () => window.BitOps?.Ops);
 
@@ -1106,7 +1107,10 @@ ${Ext.callbackView || ''}
         () => nextTick(() => viewport.value?.scrollTo({top:0,left:0})));
       const isAuth = computed(() => !!AUTHONLY[path.value] || !!AUTHFLOW[path.value]);
       const page = computed(() => {
-        if (path.value === "admin") return adminTab.value === "pool" ? poolAdmin : admin;
+        if (path.value === "admin") {
+          if (adminTab.value === "resources") return resources;
+          return adminTab.value === "pool" ? poolAdmin : admin;
+        }
         if (!isOps.value) return pagesByKey.get(path.value)?.component;
         if (opsTab.value === "desk") return pagesByKey.get("support").component;
         return opsTab.value === "funds" ? funds : ops;

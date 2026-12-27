@@ -3853,6 +3853,7 @@
 <header class="dash-heading">
   <div><h1>管理仪表盘</h1><p>全站数据 · {{absTime(updatedAt)}} 更新</p></div>
   <div class="dash-actions">
+    <a class="dash-link" href="#/admin?tab=resources">服务器资源</a>
     <a class="dash-link" href="#/admin?tab=settings">系统设置</a>
     <n-button :loading="loading" @click="refreshDashboard"><template #icon><Ic name="refresh" :size="16"/></template>刷新数据</n-button>
   </div>

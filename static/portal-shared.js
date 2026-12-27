@@ -520,6 +520,7 @@
     arrowUpRight: "M6 18 18 6M6 6h12v12",
     plug: "M5 9h14v2a7 7 0 0 1-14 0ZM9 3v6m6-6v6m-3 9v3",
     pulse: "M3 12h4l2.5-7 4.5 14 2.5-7H21",
+    server: "M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1",
     network: "M9 3h6v5H9V3Zm-6 13h6v5H3v-5Zm12 0h6v5h-6v-5ZM12 8v4m-6 4v-4h12v4",
     users: "M15 20v-2a5 5 0 0 0-10 0v2m13-8a4 4 0 0 1 3 4v3M14 4a4 4 0 0 1 0 8M14 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
     ticket: "M3 5h18v5a2 2 0 0 0 0 4v5H3v-5a2 2 0 0 0 0-4V5Zm12 0v3m0 3v2m0 3v3",
@@ -1437,6 +1438,7 @@
 
   const ADMIN_NAV = [
     { key: "stats", label: "仪表盘", icon: "grid", group: "平台管理", description: "请求趋势、消费与上游资源的运行视图" },
+    { key: "resources", label: "服务器资源", icon: "server", group: "平台管理", description: "查看当前网关服务器的 CPU、内存、磁盘和网络收发速率" },
     { key: "monitor", label: "模型监测", icon: "pulse", group: "平台管理", description: "配置自动检测、提示词、定时周期及广场可用率" },
     { key: "logs", label: "调用记录", icon: "doc", group: "运行管理", description: "从请求结果定位模型、用户与计费明细" },
     { key: "models", label: "模型管理", icon: "grid", group: "运行管理", description: "维护模型资料、发布状态、渠道映射与模型定价" },

@@ -2995,6 +2995,39 @@ function mailbox(messages) {
   });
 }
 
+async function checkServerResources(root, api, admin, buyer) {
+  const route = '/api/admin/resources';
+  await api(route, null, null, 401);
+  await api(route, null, buyer, 403);
+  const response = await fetch(root + route, {
+    headers: { Authorization: 'Bearer ' + admin }, redirect: 'manual', signal: AbortSignal.timeout(15000),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  let report = await response.json();
+  // A freshly started server may still be waiting for its first OS read.
+  for (let attempt = 0; report.samples?.length === 0 && attempt < 30; ++attempt) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    report = await api(route, null, admin);
+  }
+  const { server_time, interval_secs, window_secs, samples } = report;
+  assert.ok(Number.isInteger(server_time) && server_time > 0);
+  assert.equal(interval_secs, 5);
+  assert.equal(window_secs, 300);
+  assert.ok(Array.isArray(samples) && samples.length > 0 && samples.length <= 61);
+  let previous = server_time - window_secs - 1;
+  for (const sample of samples) {
+    assert.ok(Number.isInteger(sample.at) && sample.at > previous && sample.at <= server_time);
+    previous = sample.at;
+    for (const key of ['cpu_percent', 'logical_cpus', 'memory_total', 'memory_used', 'swap_total',
+      'swap_used', 'disk_total', 'disk_available', 'rx_bps', 'tx_bps', 'uptime_secs']) {
+      const value = sample[key];
+      assert.ok(value === null || (Number.isFinite(value) && value >= 0), key);
+    }
+    if (sample.cpu_percent !== null) assert.ok(sample.cpu_percent <= 100);
+  }
+}
+
 test('first boot, registration, recharge replay, redemption, quotas, request deduplication and ledger', async t => {
   const { start, listen } = fixture(t);
   const messages = [];
@@ -3120,6 +3153,7 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   assert.deepEqual([latest.user_id, latest.model, latest.actual_cost, latest.request_id], [id, 'local', 1, 'once']);
   assert.equal((await api('/api/overview', null, admin)).latest_call_detail, null);
   assert.deepEqual((await api('/api/overview', null, buyer)).latest_call_detail, latest);
+  await checkServerResources(root, api, admin, buyer);
   await api(user + '/balance', {amount: -25, notes: 'too much'}, admin, 400);
   assert.equal((await api(user + '/balance', {amount: -24, notes: 'fixture'}, admin)).balance, 0);
   const empty = (await send(credential, 'empty', 402)).detail;
