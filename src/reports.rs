@@ -260,7 +260,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
             }
             ("", Some(id), "") if pool::has_injected_id(id) => {
                 by_day = false;
-                let key = injected_index_key(c);
+                let key = injected_index_key(c.is_postgres());
                 w.push_str(&format!(
                     " AND l.upstream_account_id IS NULL AND ({INJECTED_ID}) IS NOT NULL AND ({key})=?"
                 ));

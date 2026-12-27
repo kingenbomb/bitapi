@@ -84,6 +84,9 @@ pub(crate) fn install(c: &Connection) -> Result<()> {
         filters = filters
     );
     if c.is_postgres() {
+        // Only legacy databases without the projection need an atomic backfill.
+        // The setting expires when the schema transaction ends.
+        c.execute_batch("SET LOCAL statement_timeout=0")?;
         c.execute_batch(&crate::storage::dialect::statement(&samples))?;
         let upsert = |table: &str, keys: &str| {
             let changes = SUMS

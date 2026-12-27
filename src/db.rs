@@ -146,12 +146,13 @@ impl Db {
                         }
                     }
                 }
-                // Indexing existing usage history can exceed the query timeout.
-                // SET LOCAL expires before this connection enters the pool.
                 if tx.is_postgres() {
-                    tx.execute_batch("SET LOCAL statement_timeout=0")?;
+                    // Even CREATE INDEX IF NOT EXISTS takes a table lock. Only
+                    // correctness-critical objects belong under the writer lock.
+                    Self::install_projections(tx)
+                } else {
+                    Self::install_reports(tx)
                 }
-                Self::install_reports(tx)
             })?;
         }
         let writers = if c.is_postgres() {
@@ -172,10 +173,11 @@ impl Db {
         })
     }
     pub(crate) fn install_reports(c: &Connection) -> Result<()> {
-        c.execute_batch(include_str!("report_indexes.sql"))?;
-        crate::pool::install_origin_indexes(c)?;
+        c.execute_batch(&crate::storage::indexes::definitions(c.is_postgres()))?;
+        Self::install_projections(c)
+    }
+    fn install_projections(c: &Connection) -> Result<()> {
         crate::monitor::install_inventory(c)?;
-        crate::pool::native::install_shadow_index(c)?;
         crate::reports::daily::install(c)
     }
     pub(crate) fn startup<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

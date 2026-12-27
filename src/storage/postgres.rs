@@ -60,7 +60,7 @@ impl From<tokio_postgres::Error> for Error {
 }
 
 impl Pg {
-    pub(super) fn connect(url: &str) -> Result<Self> {
+    pub(super) fn config(url: &str) -> Result<Config> {
         let mut config: Config = url
             .parse()
             .map_err(|_| Error::bad("PostgreSQL 连接配置无效"))?;
@@ -74,6 +74,10 @@ impl Pg {
         config
             .connect_timeout(Duration::from_secs(5))
             .application_name("bit-api");
+        Ok(config)
+    }
+    pub(super) fn connect(url: &str) -> Result<Self> {
+        let config = Self::config(url)?;
         let client = block_on(IO.spawn(async move {
             let (client, conn) = config.connect(NoTls).await?;
             tokio::spawn(async move {

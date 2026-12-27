@@ -14,6 +14,16 @@ Rust 进程通过 Axum 提供控制台、管理后台与 API。主库支持 Post
 
 空站点初次启动会创建 `bitapi` 和 `bitapi_privacy` 两个架构。`BITAPI_DB` 继续作为密钥、插件和其他本地文件的路径基准，保留持久化卷。既有站点保留原路径和密钥，设置 `BITAPI_REQUIRE_EXISTING_DB=1`，防止误连空库。未配置 PostgreSQL 时仍沿用 SQLite。
 
+### 在线准备查询索引
+
+升级已有 PostgreSQL 站点时，先用新版本二进制和原站点的 PostgreSQL 环境执行 `bit-api --prepare-postgres-indexes`。原服务继续处理请求。命令不监听端口，不启动其他业务任务，不初始化空库。等它成功退出后再切换单实例，避免建索引与启动时的触发器更新争锁。
+
+命令使用单独的连接，逐条执行 [CREATE INDEX CONCURRENTLY](https://www.postgresql.org/docs/16/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)，跳过可用索引，对同表同名的无效非唯一查询索引执行 `REINDEX INDEX CONCURRENTLY` 并复查。在线建索引允许业务继续写入，但仍会消耗 CPU 和磁盘带宽。单次只建一个索引，关闭该连接的并行维护工作进程。在支持的平台上，建索引时每 5 秒[检查客户端断连](https://www.postgresql.org/docs/16/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL)，以便进程退出后尽早停止扫描。
+
+并发任务冲突、缺少汇总表或建索引失败时返回非零，保留已完成的索引。核对报错、磁盘空间和长事务后重试。反复中断重建时还要检查 PostgreSQL 可能留下的 [`_ccnew`、`_ccold` 对象](https://www.postgresql.org/docs/16/sql-reindex.html)，程序不自动删除这些对象。
+
+未预建时，HTTP 服务启动不等待这批索引。后台用相同流程检查一次，失败写入日志，可另行执行上述命令。索引补齐前部分查询会变慢。若旧库连 `usage_daily` 和 `usage_totals` 都未建立，仍须安排首次汇总回填的维护窗口。先在隔离库演练耗时并预留索引、汇总表和 WAL 空间。
+
 ### 从 SQLite 离线导入
 
 1. 先隔离演练。正式切换需要停写并确认源库、目标库和可恢复的副本。使用同一版本和发行版的二进制及一致性快照，确保目标库没有 `bitapi` schema。不要提前启动空站点。
@@ -119,7 +129,7 @@ sudo journalctl -u bit-api.service -n 50
 
 ## 升级与恢复
 
-- 含报表优化的版本会在首次启动监听前创建[查询索引](../src/report_indexes.sql)和 GPT 主账号到影子账号的部分索引 `ix_gpt_parent`，并从历史调用记录生成 `usage_daily` 和 `usage_totals`。索引和汇总的创建在一个事务内完成，保留原始日志、订单、余额和已结算金额。旧库较大时需预留索引、汇总表和 WAL 的空间，并按隔离演练测得的启动耗时安排维护窗口。
+- 已有 PostgreSQL 库按[在线准备查询索引](#在线准备查询索引)处理[报表索引](../src/report_indexes.sql)、用量来源索引和 GPT 影子账号索引。SQLite、新库初始化和离线导入仍在事务中创建全部索引。汇总表、唯一性约束和触发器保持事务一致，保留原始日志、订单、余额和已结算金额。
 
 - 新库由 [schema.sql](../src/schema.sql) 创建。已有库通过必要的表和列检查后，若缺少 `channels.param_override`，首次启动自动增加此可空文本列。原有渠道默认无参数覆盖。其它不兼容的旧表结构仍需单独迁移。启动后会处理在途预占、到期、续订、查单和监测任务。不要把未验证的实例直接指向业务库。
 - 使用 SQLite 时，升级前通过一致性备份保存主库。另行保存密钥文件、环境配置、同级 `.privacy.sqlite3`、`.magpie/` 和外部媒体数据。自动备份只覆盖主库。WAL 模式下只复制运行中的主文件可能丢失提交。

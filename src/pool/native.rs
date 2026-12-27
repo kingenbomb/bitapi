@@ -918,9 +918,10 @@ pub(super) const SHADOW_SCOPE: &str = "channel='gpt' AND json_type(CASE WHEN jso
 const SHADOW_MODEL: &str =
     "EXISTS(SELECT 1 FROM json_each(accounts.meta,'$.gpt_settings.model_whitelist') WHERE value=?)";
 
-pub(crate) fn install_shadow_index(c: &Connection) -> Result<()> {
-    c.execute_batch(&format!("CREATE INDEX IF NOT EXISTS ix_gpt_parent ON accounts(({SHADOW_PARENT})) WHERE {SHADOW_SCOPE};"))?;
-    Ok(())
+pub(crate) fn shadow_index() -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS ix_gpt_parent ON accounts(({SHADOW_PARENT})) WHERE {SHADOW_SCOPE};"
+    )
 }
 
 // Use one row per parent. Paused shadows still reserve their models, just

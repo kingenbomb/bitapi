@@ -10,6 +10,17 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
     };
     let mut args = std::env::args_os().skip(1);
     if let Some(command) = args.next() {
+        if command == "--prepare-postgres-indexes" {
+            anyhow::ensure!(args.next().is_none(), "准备索引不接受额外参数");
+            anyhow::ensure!(
+                std::env::var_os("BITAPI_DB_DRIVER").is_none_or(|v| v == "postgres"),
+                "BITAPI_DB_DRIVER 必须为 postgres"
+            );
+            let url = postgres
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("需要 BITAPI_POSTGRES_URL"))?;
+            return crate::storage::indexes::prepare(url).await;
+        }
         let privacy = command == "--import-privacy-sqlite";
         anyhow::ensure!(privacy || command == "--import-sqlite", "未知参数");
         let source = args.next().map(std::path::PathBuf::from);
@@ -24,14 +35,23 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
     }
     let config = Config::from_env()?;
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
-    let app = match (std::env::var_os("BITAPI_DB_DRIVER"), postgres) {
+    let app = match (std::env::var_os("BITAPI_DB_DRIVER"), postgres.as_deref()) {
         (driver, Some(url)) if driver.as_deref().is_none_or(|d| d == "postgres") => {
-            App::open_postgres(config, &url)?
+            App::open_postgres(config, url)?
         }
         (driver, None) if driver.as_deref().is_none_or(|d| d == "sqlite") => App::open(config)?,
         _ => anyhow::bail!("BITAPI_DB_DRIVER 必须与 BITAPI_POSTGRES_URL 一致"),
     };
     app.release_interrupted().await?;
+    // An unattended upgrade may not have run the online preparation command.
+    // Missing query indexes affect speed, never correctness or HTTP readiness.
+    if let Some(url) = postgres {
+        tokio::spawn(async move {
+            if let Err(e) = crate::storage::indexes::prepare(&url).await {
+                eprintln!("PostgreSQL 查询索引未就绪，请重试 --prepare-postgres-indexes: {e:#}");
+            }
+        });
+    }
     tokio::spawn(app.clone().audit_worker());
     tokio::spawn(app.clone().plugin_maintenance());
     tokio::spawn(app.clone().pricing_worker());

@@ -9,6 +9,7 @@ use rusqlite::{
 use std::{ops::Deref, path::Path, time::Duration};
 pub(crate) mod dialect;
 pub(crate) mod import;
+pub(crate) mod indexes;
 mod postgres;
 pub(crate) mod schema;
 use postgres::Pg;

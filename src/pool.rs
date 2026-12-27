@@ -840,34 +840,29 @@ pub(crate) static UNASSIGNED: LazyLock<String> =
 // The prefix covers every signed i64 used by admission. Reports also check
 // the original marker when the requested value can reach the prefix length.
 pub(crate) const INJECTED_PREFIX: usize = 64;
-pub(crate) fn injected_index_key(c: &Connection) -> &'static str {
+pub(crate) fn injected_index_key(postgres: bool) -> &'static str {
     static PG_KEY: LazyLock<String> =
         LazyLock::new(|| format!("left(({INJECTED_ID}),{INJECTED_PREFIX})"));
-    if c.is_postgres() {
-        &PG_KEY
-    } else {
-        INJECTED_ID
-    }
+    if postgres { &PG_KEY } else { INJECTED_ID }
 }
 
-pub(crate) fn install_origin_indexes(c: &Connection) -> Result<()> {
-    let key = injected_index_key(c);
+pub(crate) fn origin_indexes(postgres: bool) -> String {
+    let key = injected_index_key(postgres);
     // Give SQLite both equality terms before the time range. Otherwise it
     // prefers idx_usage_account_time and visits every injected request.
     // SQLite already carries the row ID, PostgreSQL needs it for log pages.
-    let unassigned = if c.is_postgres() {
+    let unassigned = if postgres {
         "created_at,billing_mode,id".to_owned()
     } else {
         format!("upstream_account_id,({INJECTED_ID}),created_at,billing_mode")
     };
-    c.execute_batch(&format!(
+    format!(
         "CREATE INDEX IF NOT EXISTS ix_usage_injected_spend ON usage_logs(
             ({key}),channel,created_at,id,account_cost)
          WHERE upstream_account_id IS NULL AND ({INJECTED_ID}) IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS ix_usage_unassigned_time ON usage_logs({unassigned}) WHERE {}",
+         CREATE INDEX IF NOT EXISTS ix_usage_unassigned_time ON usage_logs({unassigned}) WHERE {};",
         *UNASSIGNED
-    ))?;
-    Ok(())
+    )
 }
 
 // The channel and the explicit snapshot marker identify a mounted credential.
@@ -935,7 +930,7 @@ pub(crate) fn injected_over_limits<'a>(
     // Aggregate once per input position. Grouping the joined history by
     // position would sort all matching usage in the SQLite wallet transaction.
     // Absent caps and empty windows yield NULL and cannot block an account.
-    let key = injected_index_key(c);
+    let key = injected_index_key(c.is_postgres());
     let sql = format!(
         "WITH requested AS MATERIALIZED ({requested})
          SELECT pos FROM requested WHERE (
@@ -972,7 +967,7 @@ fn injected_quota_windows_follow_the_same_clock_and_input_positions() -> Result<
         "CREATE TEMP TABLE usage_logs(id bigint,upstream_account_id bigint,channel text,
             created_at bigint,account_cost double precision,pricing_snapshot text,billing_mode text)",
     )?;
-    install_origin_indexes(&c)?;
+    c.execute_batch(&origin_indexes(c.is_postgres()))?;
     let seven = r#"{"injected_account_id":"7"}"#;
     for (id, stored, channel, cost, snapshot) in [
         (1, Some(7), "east", 9, "{}"),
@@ -2872,7 +2867,7 @@ pub(crate) fn handle(
 fn delegated_catalog_groups_lists_per_parent_without_merging_access() -> Result<()> {
     let c = Connection::open_in_memory()?;
     c.execute_batch(include_str!("schema.sql"))?;
-    native::install_shadow_index(&c)?;
+    c.execute_batch(&native::shadow_index())?;
     let first = 9_007_199_254_740_992_i64;
     let second = first + 1;
     let manifest = json!({"pool_gpt_manifest":{"models":["alpha","beta","gamma"]}});
