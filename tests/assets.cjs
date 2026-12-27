@@ -33,7 +33,11 @@ test('homepage routing controls share the SDK picker and each have a signal path
 test('deployment and CI use the Rust service', () => {
   const image = read('Dockerfile');
   const service = read('deploy/bit-api.service');
+  const compose = read('docker-compose.yml');
   const ci = read('.github/workflows/assurance.yml');
+  assert.match(compose, /^    logging:\s+driver: json-file\s+options:\s+max-size: "10m"\s+max-file: "3"$/m);
+  assert.match(service, /^LogRateLimitIntervalSec=30s$/m);
+  assert.match(service, /^LogRateLimitBurst=1000$/m);
   assert.match(image, /cargo build --release --locked/);
   assert.match(image, /ENTRYPOINT \["\/usr\/local\/bin\/bit-api"\]/);
   assert.match(service, /^ExecStart=\/opt\/bit-api\/target\/release\/bit-api\s*$/m);

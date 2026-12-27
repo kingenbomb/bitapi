@@ -59,16 +59,14 @@ pub(super) fn preview(tx: &Connection, user: &Value, input: &Value, op: &str) ->
     let counts = counts(&targets)?;
     let token = auth::random(24);
     let expires = now() + 600;
-    tx.execute(
-        "INSERT INTO approvals VALUES(?,?,?,?,?,?)",
-        params![
-            token,
-            proof(user),
-            expires,
-            op,
-            scope.to_string(),
-            targets.to_string()
-        ],
+    store_approval(
+        tx,
+        &token,
+        &proof(user),
+        expires,
+        op,
+        &scope.to_string(),
+        &targets.to_string(),
     )?;
     log(tx, &owner, &format!("{op}-preview"), &counts.to_string())?;
     Ok(json!({"preview_id":token,"counts":counts,"expires":expires,"scope":scope}))

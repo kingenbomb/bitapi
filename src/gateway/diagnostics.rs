@@ -1197,6 +1197,7 @@ pub(crate) async fn manual(
     aid: Option<i64>,
     b: &Value,
 ) -> Result<Value> {
+    app.admit_growth()?;
     let stream = b["stream"] == true;
     if aid.is_some() && stream {
         return Err(Error::bad("账号测试只支持非流式"));
@@ -1549,6 +1550,9 @@ fn record_probe(
 }
 
 pub(crate) async fn due(app: &App) -> Result<()> {
+    if app.admit_growth().is_err() {
+        return Ok(());
+    }
     let plans=app.db.run(|c|write(c,|tx|{
         let at=now();
         let plans=rows(tx,"SELECT p.account_id,p.model,p.interval_seconds FROM pool_test_plans p JOIN accounts a ON a.id=p.account_id
@@ -1616,6 +1620,7 @@ async fn generate(app: &App, r: &Route, prompt: &str) -> Result<Vec<Value>> {
     Ok(images)
 }
 pub(crate) async fn image(app: &App, id: i64, b: &Value) -> Result<Response> {
+    app.admit_growth()?;
     use axum::response::sse::{Event, KeepAlive, Sse};
     let prompt = required(b, "prompt")?.to_owned();
     if prompt.chars().count() > 2000 {
@@ -1676,6 +1681,7 @@ pub(crate) async fn image(app: &App, id: i64, b: &Value) -> Result<Response> {
 /// but the result does not mutate breaker state — recovery is either the
 /// half-open probe on real traffic or the manual reset button.
 pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
+    app.admit_growth()?;
     let targets = app
         .db
         .run(|c| {

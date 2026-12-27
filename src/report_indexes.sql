@@ -26,3 +26,9 @@ CREATE INDEX IF NOT EXISTS ix_holds_active ON wallet_holds(user_id, created_at)
 CREATE INDEX IF NOT EXISTS ix_holds_pending ON wallet_holds(id)
     WHERE state='pending' AND released_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_orders_completed ON orders(completed_at) WHERE status='completed';
+
+-- Restrict maintenance to abandoned quotes and expired probe samples.
+CREATE INDEX IF NOT EXISTS ix_cleanup_quotes ON checkout_quotes(order_id,expires_at)
+    WHERE order_id IS NULL AND pay_url IS NULL AND cancelled_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_cleanup_status ON model_status(checked_at);
+CREATE INDEX IF NOT EXISTS ix_latest_session ON personal_sessions(user_id,issued_at);

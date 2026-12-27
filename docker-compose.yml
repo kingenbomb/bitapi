@@ -11,6 +11,12 @@ services:
     container_name: bit-api
     restart: unless-stopped
     stop_grace_period: 30s
+    # 仅轮转此容器的标准输出和错误日志，保留 docker compose logs。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - path: .env
         required: false

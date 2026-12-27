@@ -8,8 +8,10 @@ mod cleanup;
 pub(crate) mod inspection;
 pub(crate) mod media;
 pub mod package;
+mod quota;
+pub(crate) use quota::{Bucket, store_approval};
 
-pub struct Vault(Mutex<Connection>, Option<String>);
+pub struct Vault(Mutex<(Connection, quota::Usage)>, Option<String>);
 impl Vault {
     pub fn open(path: &Path, postgres: Option<&str>, reuse: bool) -> anyhow::Result<Self> {
         let mut name = path.as_os_str().to_os_string();
@@ -42,30 +44,44 @@ impl Vault {
             [],
         )?;
         c.execute(
-            "UPDATE jobs SET state='failed' WHERE state IN ('queued','building')",
+            "UPDATE jobs SET state='failed',payload=NULL WHERE kind='personal' AND state IN ('queued','building')",
             [],
         )?;
-        Ok(Self(Mutex::new(c), postgres.map(str::to_owned)))
+        Ok(Self(
+            Mutex::new((c, quota::Usage::default())),
+            postgres.map(str::to_owned),
+        ))
     }
     pub fn run<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let mut c = self.0.lock().map_err(|_| Error::internal())?;
+        self.accounted(|c, _| f(c))
+    }
+    pub(crate) fn accounted<T>(
+        &self,
+        f: impl FnOnce(&Connection, &mut quota::Usage) -> Result<T>,
+    ) -> Result<T> {
+        let mut state = self.0.lock().map_err(|_| Error::internal())?;
+        let (c, usage) = &mut *state;
         if let Some(url) = &self.1
             && !c.is_autocommit()
         {
             *c = Connection::postgres_privacy(url)?;
+            *usage = quota::Usage::default();
         }
-        f(&c)
+        // The same lock serializes all vault writes. Publish counters only after commit.
+        let mut pending = *usage;
+        let result = f(c, &mut pending)?;
+        *usage = pending;
+        Ok(result)
     }
     pub fn maintain(&self, app: &App) -> Result<()> {
-        self.run(|c|write(c,|tx|{
-            for table in ["guard_queue","guard_events","approvals","inspection","response_sessions"] {
-                tx.execute(&format!("DELETE FROM {table} WHERE expires<=?"),[now()])?;
-            }
-            tx.execute("UPDATE jobs SET payload=NULL,state='expired' WHERE state IN ('queued','building','ready') AND expires<=?",[now()])?;
-            cleanup::pending(app,tx)?;
-            media::sweep(app,tx)?;
-            Ok(())
-        }))
+        quota::expire(self, now())?;
+        self.run(|c| {
+            write(c, |tx| {
+                cleanup::pending(app, tx)?;
+                media::sweep(app, tx)?;
+                Ok(())
+            })
+        })
     }
 }
 pub fn digest(s: &str) -> String {
@@ -150,7 +166,7 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
         return Err(Error::unauthorized());
     }
     let owner = identity(&u);
-    app.vault.run(|v|match(cx.method.as_str(),path){
+    app.vault.accounted(|v,usage|match(cx.method.as_str(),path){
         ("GET",[])=>summary(v,&u),
         ("POST",["preview"])=>write(v,|tx|cleanup::preview(tx,&u,&cx.body,"clean")),
         ("POST",["cleanup"])=>write(v,|tx|cleanup::confirm(tx,&u,&cx.body,"clean")),
@@ -159,7 +175,9 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
             tx.execute("INSERT INTO choices VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET zero=excluded.zero,changed=excluded.changed",params![owner,enabled,now()])?;
             if enabled{
                 tx.execute("DELETE FROM guard_queue WHERE owner=?",[&owner])?;
-                tx.execute("DELETE FROM response_sessions WHERE owner=?",[&owner])?;
+                if tx.execute("DELETE FROM response_sessions WHERE owner=?",[&owner])?>0 {
+                    usage.invalidate(Bucket::Response);
+                }
             }
             log(tx,&owner,"zero",if enabled{"True"}else{"False"})?;
             Ok(json!({"zero":enabled}))

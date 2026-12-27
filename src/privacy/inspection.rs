@@ -25,6 +25,7 @@ pub(crate) fn record(
 ) -> Result<()> {
     let p = setting(c, "inspection", Value::Null)?;
     if p["enabled"] != true
+        || app.admit_growth().is_err()
         || !p["groups"]
             .as_array()
             .is_some_and(|v| v.contains(&who.group["id"]))
@@ -72,9 +73,12 @@ pub(crate) fn record(
         }
         flags.push("diagnostic")
     }
-    app.vault.run(|v|{
-      if !zero(v,&owner)?&&policy(c)?==p{
-        v.execute("INSERT INTO inspection(group_id,model,rid,flag,at,expires,diagnostic) VALUES(?,?,?,?,?,?,?)",params![int(&who.group["id"]),text(&cx.body["model"]),rid,flags.join(","),now(),now()+int(&p["hours"])*3600,diagnostic])?;
+    let flags = flags.join(",");
+    let model = text(&cx.body["model"]);
+    let bytes = flags.len() + model.len() + rid.len() + diagnostic.as_ref().map_or(0, String::len);
+    app.vault.accounted(|v,usage|{
+      if !zero(v,&owner)? && policy(c)?==p && usage.reserve(v,Bucket::Inspection,bytes)? {
+        v.execute("INSERT INTO inspection(group_id,model,rid,flag,at,expires,diagnostic) VALUES(?,?,?,?,?,?,?)",params![int(&who.group["id"]),model,rid,flags,now(),now()+int(&p["hours"])*3600,diagnostic])?;
       }
       Ok(())
    })
@@ -144,9 +148,11 @@ pub(crate) fn handle(
         ("POST", ["preview"]) => app
             .vault
             .run(|v| write(v, |tx| cleanup::preview(tx, &u, &cx.body, "purge"))),
-        ("POST", ["cleanup"]) => app
-            .vault
-            .run(|v| write(v, |tx| cleanup::confirm(tx, &u, &cx.body, "purge"))),
+        ("POST", ["cleanup"]) => app.vault.accounted(|v, usage| {
+            let result = write(v, |tx| cleanup::confirm(tx, &u, &cx.body, "purge"))?;
+            usage.invalidate(Bucket::Inspection);
+            Ok(result)
+        }),
         ("GET", []) => {
             let q = cx.query("q");
             let gid = cx.n("group_id", 0);

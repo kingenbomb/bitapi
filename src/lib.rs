@@ -24,6 +24,7 @@ pub mod edition;
 mod server;
 pub use server::serve;
 pub mod db;
+pub mod disk;
 mod funds;
 mod gateway;
 mod guard;
@@ -317,6 +318,7 @@ pub struct App {
     alerts: Arc<alerts::Alerts>,
     monitor: Arc<monitor::Monitor>,
     resources: Arc<resources::History>,
+    capacity: Arc<Mutex<disk::Capacity>>,
     mcp: Arc<Mutex<mcp::Pool>>,
     native: Arc<pool::native::State>,
     market: Arc<market::Market>,
@@ -337,6 +339,11 @@ impl App {
         if let Ok(mut limits) = self.throttle.lock() {
             gateway::prune_throttles(&mut limits, now());
         }
+        // Expiry must still run if a later upstream reconciliation fails.
+        let worker = self.clone();
+        if let Err(e) = self.db.run(move |_| worker.vault.maintain(&worker)).await {
+            eprintln!("Privacy maintenance failed: {e}");
+        }
         let app = self.clone();
         if !self.pending() {
             market::maintenance(self).await;
@@ -350,7 +357,6 @@ impl App {
         }
         self.db
             .run(move |c| {
-                app.vault.maintain(&app)?;
                 wallet::expire(c, None)?;
                 let mut recovery = app.recovery.lock().map_err(|_| Error::internal())?;
                 if let Err(e) = recovery.run(c, now()) {
@@ -424,8 +430,11 @@ impl App {
             db.startup(market::hooks::active)?,
             std::sync::atomic::Ordering::Release,
         );
+        let vault = Arc::new(privacy::Vault::open(&cfg.path, postgres, reuse)?);
+        let capacity = db.startup(|c| disk::Capacity::read(c, &vault))?;
         Ok(Self {
-            vault: Arc::new(privacy::Vault::open(&cfg.path, postgres, reuse)?),
+            vault,
+            capacity: Arc::new(Mutex::new(capacity)),
             guard: Default::default(),
             db,
             cfg: Arc::new(cfg),
@@ -825,7 +834,11 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         None
     };
     let result = match (cx.method.as_str(), cx.path.as_str()) {
-        ("GET", "/api/admin/resources") => app.resources.snapshot(),
+        ("GET", "/api/admin/resources") => {
+            let mut snapshot = app.resources.snapshot()?;
+            snapshot["storage"] = app.storage_status()?;
+            Ok(snapshot)
+        }
         ("POST", "/api/admin/pricing/official/sync") => {
             pricing::official::sync::run(&app, Some(int(&user["id"]))).await
         }

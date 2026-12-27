@@ -97,14 +97,57 @@ fn install(t: Feed) {
     let previous = std::mem::replace(&mut *TABLE.write().unwrap_or_else(|e| e.into_inner()), t);
     drop(previous)
 }
+fn directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+// Exclusive creation keeps concurrent writers separate. A second slot allows
+// recovery after a crash without accumulating a new orphan on every restart.
+fn slots(path: &Path) -> [String; 2] {
+    let digest = hex::encode(Sha256::digest(
+        path.file_name().unwrap_or_default().as_encoded_bytes(),
+    ));
+    [0, 1].map(|n| format!(".bitapi-pricing-{}-{n}.partial", &digest[..24]))
+}
+
+fn expire_stages(path: &Path) {
+    for name in slots(path) {
+        let file = directory(path).join(name);
+        if let Ok(meta) = file.symlink_metadata()
+            && meta.is_file()
+            && let Ok(time) = meta.modified()
+            && time
+                .elapsed()
+                .is_ok_and(|age| age >= Duration::from_secs(86400))
+        {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+fn stage(path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let create = |name: &str| {
+        tempfile::Builder::new()
+            .prefix(name)
+            .rand_bytes(0)
+            .tempfile_in(directory(path))
+    };
+    let [first, second] = slots(path);
+    match create(&first) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => create(&second),
+        result => result,
+    }
+}
+
 fn save(path: &Path, raw: &[u8]) -> anyhow::Result<()> {
     let t = parse(raw, "remote")?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = directory(path);
     std::fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    expire_stages(path);
+    anyhow::ensure!(crate::disk::has_space(parent, raw.len() as u64));
+    let mut tmp = stage(path)?;
     tmp.write_all(raw)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
@@ -145,6 +188,7 @@ impl App {
             .unwrap_or(86400);
         let file = path.clone();
         let local = tokio::task::spawn_blocking(move || {
+            expire_stages(&file);
             if std::fs::metadata(&file).ok()?.len() > LIMIT as u64 {
                 return None;
             }
@@ -178,6 +222,35 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_refreshes_are_bounded_and_expire_only_their_own_stages() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("prices.json");
+        let sibling = d.path().join("other.json");
+        let stale = std::time::SystemTime::now() - Duration::from_secs(86401);
+        let old = stage(&path).unwrap().into_temp_path().keep().unwrap();
+        let other = stage(&sibling).unwrap().into_temp_path().keep().unwrap();
+        let fresh = stage(&path).unwrap();
+        std::fs::write(&path, b"previous").unwrap();
+        for file in [&old, &other, &path] {
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        }
+        assert_eq!(
+            stage(&path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        expire_stages(&path);
+        assert!(!old.exists());
+        assert!(other.exists() && fresh.path().exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(stage(&path).unwrap().path(), old);
+    }
+
     #[test]
     fn fallback_is_per_million_and_uses_long_context_threshold() {
         let input = json!({"image":{"per_image":2},"bad":{"input_cost_per_token":-1},"sample_spec":{"input_cost_per_token":1},

@@ -49,7 +49,7 @@ impl Contents {
         Ok(())
     }
 }
-pub(super) fn unpack(data: &[u8], root: Option<&Path>) -> Result<Value> {
+pub(super) fn unpack(data: &[u8], output: Option<(&Path, u64)>) -> Result<Value> {
     let mut list = Contents {
         names: HashSet::new(),
         files: Vec::new(),
@@ -110,6 +110,9 @@ pub(super) fn unpack(data: &[u8], root: Option<&Path>) -> Result<Value> {
     } else {
         return Err(Error::bad("请选择 ZIP、TGZ 或 TAR.GZ 插件包"));
     }
+    if let Some((_, room)) = output {
+        space::check(list.size as u64, room)?;
+    }
     let prefix = if list.names.contains("package.json") {
         String::new()
     } else {
@@ -125,7 +128,7 @@ pub(super) fn unpack(data: &[u8], root: Option<&Path>) -> Result<Value> {
             }
             manifest = Some(serde_json::from_slice::<Value>(&buf).map_err(|_| invalid())?);
         }
-        if let Some(r) = root {
+        if let Some((r, _)) = output {
             let dest = r.join("package").join(name);
             fs::create_dir_all(dest.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
             fs::File::create_new(dest)

@@ -54,6 +54,7 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
     }
     tokio::spawn(app.clone().audit_worker());
     tokio::spawn(app.resources.clone().collect());
+    tokio::spawn(crate::disk::watch(app.clone()));
     tokio::spawn(app.clone().plugin_maintenance());
     tokio::spawn(app.clone().pricing_worker());
     tokio::spawn(crate::pricing::official::sync::worker(app.clone()));

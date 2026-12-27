@@ -483,7 +483,7 @@ fn detail(c: &Connection, a: &Access, mut item: Value) -> Result<Value> {
     audit(c, a.actor, a.staff, cid, "view", "ok")?;
     Ok(item)
 }
-fn upload(c: &Connection, eid: i64, v: &Value) -> Result<()> {
+fn upload(c: &Connection, eid: i64, v: &Value, limit: u64) -> Result<()> {
     let name = required(v, "name")?;
     if name.chars().count() > 120
         || name.contains(['/', '\\', ':'])
@@ -512,6 +512,22 @@ fn upload(c: &Connection, eid: i64, v: &Value) -> Result<()> {
     if !matches || bytes.is_empty() || bytes.len() > 2097152 {
         return Err(Error::bad("请上传不超过 2 MB 的图片、PDF 或纯文本"));
     }
+    // Case creation and replies hold the same write lock through this insert.
+    // Count decoded bytes across all cases, including private staff attachments.
+    let used = u64::try_from(scalar(
+        c,
+        "SELECT coalesce(sum(size),0) FROM case_files",
+        [],
+    )?)
+    .map_err(|_| Error::internal())?;
+    let size = bytes.len() as u64;
+    if size > limit.saturating_sub(used) {
+        return Err(Error::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "工单附件容量已满，请移除附件或联系管理员".into(),
+        ));
+    }
+    disk::ensure_local(c, size)?;
     c.execute(
         "INSERT INTO case_files(event_id,name,digest,size,content) VALUES(?,?,?,?,?)",
         params![eid, name, digest(&bytes), bytes.len(), bytes],
@@ -559,7 +575,12 @@ fn emit(c: &Connection, access: &Access, r: &Value, m: Message<'_>) -> Result<i6
         params![cid,access.actor,access.staff,m.private,m.action,m.note,text(&r["state"]),m.state,m.details.to_string(),at])?;
     let eid = c.last_insert_rowid();
     if !m.file.is_null() {
-        upload(c, eid, m.file)?;
+        upload(
+            c,
+            eid,
+            m.file,
+            disk::budget("CASE_FILES", 2 * 1024 * 1024 * 1024),
+        )?;
     }
     if m.action != "create" {
         c.execute("UPDATE service_cases SET state=?,revision=revision+1,updated_at=CASE WHEN ? THEN updated_at ELSE ? END WHERE id=?",params![m.state,m.private,at,cid])?;
@@ -950,4 +971,30 @@ pub fn handle(c: &Connection, cx: &Call, uid: i64, ops: bool, tail: &[&str]) -> 
         }
         _ => Err(Error::missing()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_budget_counts_decoded_bytes_and_preserves_existing_files() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    let file = json!({"name":"sample.txt","content":STANDARD.encode("a")});
+    write(&c, |tx| upload(tx, 1, &file, 2))?;
+    let err = write(&c, |tx| {
+        upload(tx, 2, &file, 2)?;
+        upload(tx, 3, &file, 2)
+    })
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(scalar(&c, "SELECT count(*) FROM case_files", [])?, 1);
+    let original: Vec<u8> =
+        c.query_row("SELECT content FROM case_files WHERE event_id=1", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(original, b"a");
+    write(&c, |tx| upload(tx, 2, &file, 2))?;
+    assert_eq!(scalar(&c, "SELECT sum(size) FROM case_files", [])?, 2);
+    let blocked = write(&c, |tx| upload(tx, 3, &file, 0)).unwrap_err();
+    assert_eq!(blocked.0, StatusCode::INSUFFICIENT_STORAGE);
+    Ok(())
 }

@@ -46,6 +46,22 @@ const TABLES: &[(&str, &str)] = &[
     ),
 ];
 const MAX: usize = 64 * 1024 * 1024;
+fn ensure_capacity(c: &Connection, extra: u64, limit: u64) -> Result<()> {
+    // Include the actual encrypted payload and its envelope, not the public ZIP
+    // size. A pending media cleanup also uses jobs.payload and must stay separate.
+    let used = scalar(
+        c,
+        "SELECT coalesce(sum(octet_length(payload)),0) FROM jobs
+         WHERE kind='personal' AND payload IS NOT NULL",
+        [],
+    )? as u64;
+    if extra > limit || used > limit - extra {
+        return Err(Error::conflict(
+            "临时资料包容量不足，请清理旧资料包或稍后重试",
+        ));
+    }
+    disk::ensure_local(c, extra)
+}
 fn key(app: &App, id: &str) -> Result<LessSafeKey> {
     let material = auth::sign(&app.cfg.jwt, &format!("privacy-package:{id}"));
     Ok(LessSafeKey::new(
@@ -150,6 +166,8 @@ fn build(app: &App, c: &Connection, uid: i64, owner: &str, id: &str) -> Result<(
     }
     app.vault.run(|v|write(v,|tx|{
         if !media.is_empty()&&(zero(tx,owner)?||media_list(tx,owner)?!=media){return Err(Error::conflict("媒体范围已变化"))}
+        app.admit_growth()?;
+        ensure_capacity(tx,raw.len() as u64,disk::budget("EXPORT", 1 << 30))?;
         let n=tx.execute("UPDATE jobs SET state='ready',items=?,size=?,payload=? WHERE id=? AND state='building' AND proof=? AND expires>?",
             params![counts.to_string(),size,raw,id,proof(&user),now()])?;
         if n!=1{return Err(Error::conflict("授权已变化"))}
@@ -157,6 +175,7 @@ fn build(app: &App, c: &Connection, uid: i64, owner: &str, id: &str) -> Result<(
     }))
 }
 pub async fn submit(app: &App, user: &Value, input: &Value) -> Result<Value> {
+    app.admit_growth()?;
     let uid = int(&user["id"]);
     let owner = identity(user);
     let signed = proof(user);
@@ -175,6 +194,9 @@ pub async fn submit(app: &App, user: &Value, input: &Value) -> Result<Value> {
             if scalar(tx,"SELECT count(*) FROM jobs WHERE owner=? AND kind='personal' AND state='ready' AND expires>?",params![owner,now()])?>=3{
                 return Err(Error::conflict("已有三份有效资料包，请先下载或等候到期"))
             }
+            // Reject a full store before building. The final check uses the
+            // encrypted size under the same write lock as the ready transition.
+            ensure_capacity(tx,1,disk::budget("EXPORT",1 << 30))?;
             tx.execute("INSERT INTO jobs(id,owner,kind,state,created,expires,items,proof) VALUES(?,?,'personal','queued',?,?,'{}',?)",
               params![job,owner,now(),now()+86400,signed])?;
             log(tx,&owner,"enqueue",&job)
@@ -187,7 +209,7 @@ pub async fn submit(app: &App, user: &Value, input: &Value) -> Result<Value> {
         let db = worker.db.clone();
         let result=db.run(move|c|{
             if let Err(err)=build(&worker,c,uid,&owner,&job){
-                let msg=if err.0==StatusCode::CONFLICT{err.1}else{"生成失败，请核对文件有效期并重试".into()};
+                let msg=if matches!(err.0,StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE){err.1}else{"生成失败，请核对文件有效期并重试".into()};
                 worker.vault.run(|v|{
                     v.execute("UPDATE jobs SET state='failed',items=? WHERE id=? AND state IN ('queued','building')",params![json!({"error":msg}).to_string(),job])?;
                     Ok(())
@@ -234,4 +256,35 @@ pub fn download(app: &App, user: &Value, id: &str) -> Result<Response> {
         raw,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_budget_counts_ciphertext_from_all_owners_but_not_cleanup_tasks() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(schema::PRIVACY)?;
+        c.execute_batch(
+            "
+            INSERT INTO jobs(id,owner,kind,state,created,expires,items,proof,payload) VALUES
+                ('a','one','personal','ready',0,20,'{}','',X'1122'),
+                ('b','two','personal','ready',0,20,'{}','',X'33'),
+                ('c','one','clean','cleaning',0,0,'{}','',X'445566')
+        ",
+        )?;
+        ensure_capacity(&c, 2, 5)?;
+        assert!(ensure_capacity(&c, 3, 5).is_err());
+        assert!(ensure_capacity(&c, 1, 0).is_err());
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM jobs WHERE payload IS NOT NULL",
+                []
+            )?,
+            3
+        );
+        Ok(())
+    }
 }

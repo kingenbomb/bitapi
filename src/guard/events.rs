@@ -115,9 +115,14 @@ fn delete(tx: &Connection, owner: &str, input: &Value) -> Result<Value> {
         )?;
         let token = auth::random(24);
         let expires = now() + 300;
-        tx.execute(
-            "INSERT INTO approvals VALUES(?,?,?,'guard',?,?)",
-            params![token, owner, expires, scope, count["high"].to_string()],
+        privacy::store_approval(
+            tx,
+            &token,
+            owner,
+            expires,
+            "guard",
+            &scope,
+            &count["high"].to_string(),
         )?;
         return Ok(
             json!({"count":count["n"],"high":count["high"],"preview_id":token,"expires":expires}),
@@ -160,9 +165,13 @@ pub(super) fn handle(
                 detail(app, tx, &owner, id.parse().map_err(|_| Error::missing())?)
             })
         }),
-        ("POST", ["delete"]) => app
-            .vault
-            .run(|v| write(v, |tx| delete(tx, &owner, &cx.body))),
+        ("POST", ["delete"]) => app.vault.accounted(|v, usage| {
+            let result = write(v, |tx| delete(tx, &owner, &cx.body))?;
+            if int(&result["deleted"]) > 0 {
+                usage.invalidate(privacy::Bucket::GuardEvent);
+            }
+            Ok(result)
+        }),
         _ => Err(Error::missing()),
     }
 }

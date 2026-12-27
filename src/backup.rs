@@ -13,6 +13,24 @@ struct Store {
     prefix: String,
     interval: i64,
     keep: usize,
+    max_bytes: u64,
+}
+#[derive(serde::Serialize)]
+struct Snapshot {
+    name: String,
+    mtime: f64,
+    size: u64,
+}
+#[derive(Default)]
+struct Inventory {
+    snapshots: Vec<Snapshot>,
+    partial_bytes: u64,
+}
+fn capacity_error() -> Error {
+    Error::new(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "备份容量或磁盘可用空间不足，未轮换已有备份".into(),
+    )
 }
 fn io(_: std::io::Error) -> Error {
     Error::new(
@@ -38,10 +56,11 @@ impl Store {
             prefix,
             interval,
             keep,
+            max_bytes: disk::budget("BACKUP", 16 * 1024 * 1024 * 1024),
         })
     }
-    fn files(&self) -> Result<Vec<Value>> {
-        let mut files = vec![];
+    fn inventory(&self, cleanup_at: Option<u64>) -> Result<Inventory> {
+        let mut files = Inventory::default();
         if !self.dir.try_exists().map_err(io)? {
             return Ok(files);
         }
@@ -50,46 +69,88 @@ impl Store {
             let Ok(name) = item.file_name().into_string() else {
                 continue;
             };
-            let Some(part) = name
+            let Some((part, ext)) = name
                 .strip_prefix(&self.prefix)
-                .and_then(|v| v.strip_suffix(".db"))
+                .and_then(|v| v.split_once('.'))
             else {
                 continue;
             };
             let Some((stamp, nonce)) = part.split_once('-') else {
                 continue;
             };
-            if stamp.parse::<u64>().is_err()
+            if !matches!(
+                ext,
+                "db" | "partial" | "partial-journal" | "partial-wal" | "partial-shm"
+            ) || !stamp.bytes().all(|b| b.is_ascii_digit())
                 || nonce.len() != 16
                 || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
-                || !item.file_type().map_err(io)?.is_file()
             {
                 continue;
             }
-            let info = item.metadata().map_err(io)?;
-            let t = info
-                .modified()
-                .map_err(io)?
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64();
-            files.push(json!({"name":name,"mtime":t,"size":info.len()}));
+            let Ok(stamp) = stamp.parse::<u64>() else {
+                continue;
+            };
+            // DirEntry metadata never follows symlinks. A status read may race
+            // publication of a partial file or removal of its journal.
+            let info = match item.metadata() {
+                Ok(info) if info.is_file() => info,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(e)),
+            };
+            let modified = info.modified().map_err(io)?.duration_since(UNIX_EPOCH).ok();
+            if ext == "db" {
+                files.snapshots.push(Snapshot {
+                    name,
+                    mtime: modified.unwrap_or_default().as_secs_f64(),
+                    size: info.len(),
+                });
+            } else if let Some(cutoff) = cleanup_at.and_then(|at| at.checked_sub(86400))
+                && stamp <= cutoff
+                && modified.is_some_and(|t| t.as_secs() <= cutoff)
+            {
+                // Only the lock holder may reap a previous process's abandoned work.
+                fs::remove_file(item.path()).map_err(io)?;
+            } else {
+                files.partial_bytes = files.partial_bytes.saturating_add(info.len());
+            }
         }
-        files.sort_unstable_by(|a, b| num(&b["mtime"]).total_cmp(&num(&a["mtime"])));
+        files
+            .snapshots
+            .sort_unstable_by(|a, b| b.mtime.total_cmp(&a.mtime));
         Ok(files)
     }
-    fn status(&self) -> Result<Value> {
-        let files = self.files()?;
-        let latest = files.first();
-        let next = latest
+    fn next(&self, files: &Inventory) -> Option<f64> {
+        files
+            .snapshots
+            .first()
             .filter(|_| self.interval > 0)
-            .map(|f| num(&f["mtime"]) + self.interval as f64);
+            .map(|f| f.mtime + self.interval as f64)
+    }
+    fn status(&self) -> Result<Value> {
+        let files = self.inventory(None)?;
+        let total = files.snapshots.iter().map(|v| v.size).sum::<u64>();
         Ok(
-            json!({"dir":self.dir,"latest":latest,"count":files.len(),"total_size":files.iter().map(|v|int(&v["size"])).sum::<i64>(),
-            "next_at":next,"interval":self.interval,"keep":self.keep}),
+            json!({"dir":self.dir,"latest":files.snapshots.first(),"count":files.snapshots.len(),
+            "total_size":total,"max_bytes":self.max_bytes,"partial_bytes":files.partial_bytes,
+            "next_at":self.next(&files),"interval":self.interval,"keep":self.keep}),
         )
     }
-    fn save(&self, c: &Connection) -> Result<Value> {
+    // The old set stays on disk until the new snapshot has passed quick_check.
+    // Count only the copies that will remain against the final size budget.
+    fn plan(&self, files: &Inventory, available: u64) -> (usize, u64) {
+        let retained = if self.keep == 0 {
+            files.snapshots.len()
+        } else {
+            (self.keep - 1).min(files.snapshots.len())
+        };
+        let budget = files.snapshots[..retained].iter().fold(
+            self.max_bytes.saturating_sub(files.partial_bytes),
+            |remaining, v| remaining.saturating_sub(v.size),
+        );
+        (retained, budget.min(available))
+    }
+    fn save(&self, c: &Connection, files: &Inventory) -> Result<Value> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -98,6 +159,15 @@ impl Store {
             builder.mode(0o700);
         }
         builder.create(&self.dir).map_err(io)?;
+        let (retained, limit) = self.plan(files, disk::available(&self.dir));
+        let source = c.local()?;
+        let page_size = source.query_row("PRAGMA page_size", [], |row| row.get::<_, u64>(0))?;
+        // page_count includes committed pages still in WAL, unlike file metadata.
+        let pages = source.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))?;
+        let max_pages = (limit / page_size).min(u32::MAX as u64 - 1);
+        if max_pages == 0 || pages > max_pages {
+            return Err(capacity_error());
+        }
         let name = format!("{}{}-{}.db", self.prefix, now(), auth::random_hex::<8>());
         let path = self.dir.join(&name);
         let temp = path.with_extension("partial");
@@ -112,14 +182,20 @@ impl Store {
         let saved = (|| -> Result<()> {
             let mut dest =
                 rusqlite::Connection::open_with_flags(&temp, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            // The online source can grow between steps. Limit only the temporary copy.
+            dest.pragma_update(None, "page_size", page_size)?;
+            dest.pragma_update(None, "max_page_count", max_pages)?;
             {
-                let backup = rusqlite::backup::Backup::new(c.local()?, &mut dest)?;
+                let backup = rusqlite::backup::Backup::new(source, &mut dest)?;
                 backup.run_to_completion(256, Duration::from_millis(2), None)?;
             }
             if dest.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? != "ok" {
                 return Err(Error::internal());
             }
             drop(dest);
+            if temp.metadata().map_err(io)?.len() > limit || !disk::has_space(&self.dir, 0) {
+                return Err(capacity_error());
+            }
             fs::rename(&temp, &path).map_err(io)?;
             Ok(())
         })();
@@ -128,16 +204,9 @@ impl Store {
             return Err(e);
         }
         let mut pruned = 0;
-        if self.keep > 0 {
-            for old in self
-                .files()?
-                .iter()
-                .filter(|v| v["name"] != name)
-                .skip(self.keep - 1)
-            {
-                fs::remove_file(self.dir.join(text(&old["name"]))).map_err(io)?;
-                pruned += 1;
-            }
+        for old in &files.snapshots[retained..] {
+            fs::remove_file(self.dir.join(&old.name)).map_err(io)?;
+            pruned += 1;
         }
         Ok(
             json!({"ok":true,"name":name,"size":path.metadata().map_err(io)?.len(),"pruned":pruned,"status":self.status()?}),
@@ -159,16 +228,12 @@ pub fn run(app: &App, c: &Connection, manual: bool) -> Result<Value> {
         Err(std::sync::TryLockError::WouldBlock) => return Err(Error::conflict("正在备份数据库")),
         Err(_) => return Err(Error::internal()),
     };
-    if !manual {
-        if store.interval <= 0 {
-            return Ok(Value::Null);
-        }
-        let status = store.status()?;
-        if num(&status["next_at"]) > now() as f64 {
-            return Ok(Value::Null);
-        }
+    let at = now();
+    let files = store.inventory(Some(at as u64))?;
+    if !manual && (store.interval <= 0 || store.next(&files).is_some_and(|next| next > at as f64)) {
+        return Ok(Value::Null);
     }
-    store.save(c).inspect_err(|_| {
+    store.save(c, &files).inspect_err(|_| {
         app.alert(
             "backup.failed",
             "db",
@@ -185,4 +250,84 @@ pub fn status(app: &App, c: &Connection) -> Result<Value> {
         );
     }
     Store::open(app, c)?.status()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(dir: &Path) -> Store {
+        Store {
+            dir: dir.to_owned(),
+            prefix: "bitapi-rust-0123456789abcdef-".into(),
+            interval: 0,
+            keep: 1,
+            max_bytes: 100,
+        }
+    }
+
+    #[test]
+    fn interrupted_work_requires_owner_and_both_expiry_times() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = store(dir.path());
+        let cutoff = 1_700_000_000;
+        let file = |name: &str, modified: u64| -> std::io::Result<PathBuf> {
+            let path = dir.path().join(name);
+            fs::write(&path, b"ab")?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(modified))?;
+            Ok(path)
+        };
+        let base = format!("{}{cutoff}-0123456789abcdef", store.prefix);
+        let stale = file(&format!("{base}.partial"), cutoff)?;
+        let journal = file(&format!("{base}.partial-journal"), cutoff)?;
+        let keep = [
+            file(&format!("{base}.db"), cutoff)?,
+            file(&format!("{base}.partial-other"), cutoff)?,
+            file(&format!("{base}.partial-wal"), cutoff + 1)?,
+            file(
+                &format!("{}1700000001-0123456789abcdef.partial", store.prefix),
+                cutoff,
+            )?,
+            file(
+                "bitapi-rust-ffffffffffffffff-1700000000-0123456789abcdef.partial",
+                cutoff,
+            )?,
+            file(&format!("{}{cutoff}-short.partial", store.prefix), cutoff)?,
+        ];
+        assert_eq!(store.status()?["partial_bytes"], 8);
+        assert!(stale.exists() && journal.exists());
+        let files = store.inventory(Some(cutoff + 86400))?;
+        assert!(!stale.exists() && !journal.exists());
+        assert!(keep.iter().all(|path| path.exists()));
+        assert_eq!(files.partial_bytes, 4);
+        assert_eq!(files.snapshots.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn final_budget_never_credits_rotated_files_to_staging_space() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = store(dir.path());
+        let old = dir
+            .path()
+            .join(format!("{}1700000000-0123456789abcdef.db", store.prefix));
+        fs::write(&old, [0u8; 80])?;
+        let files = store.inventory(None)?;
+        assert_eq!(store.plan(&files, 40), (0, 40));
+        assert_eq!(store.plan(&files, 200), (0, 100));
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE sample(id INTEGER)")?;
+        let error = store.save(&c, &files).unwrap_err();
+        assert_eq!(error.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(fs::read(old)?, vec![0u8; 80]);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        store.keep = 0;
+        assert_eq!(store.plan(&files, 200), (1, 20));
+        store.max_bytes = 0;
+        assert_eq!(store.plan(&files, 200), (1, 0));
+        Ok(())
+    }
 }

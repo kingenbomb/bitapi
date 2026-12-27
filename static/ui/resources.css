@@ -18,6 +18,17 @@
 .resource-view .rs-refresh:hover { color:var(--console-accent); text-decoration:none; }
 .resource-view .rs-refresh:disabled { opacity:.6; cursor:wait; }
 .rs-empty { text-align:center; }
+.rs-storage {
+  border:var(--ui-panel); border-radius:var(--console-radius);
+  background:var(--console-surface); padding:14px var(--ui-inset);
+}
+.rs-storage header {
+  display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 20px;
+  color:var(--console-secondary); font-size:13px;
+}
+.rs-storage h3 { color:var(--console-ink); }
+.rs-storage small { color:var(--console-muted); font-size:12px; margin-left:auto; }
+.rs-storage p { margin:10px 0 0; }
 .rs-uptime::before { content:" · "; }
 .rs-warning {
   background:var(--warn-bg); color:var(--console-warning); padding:12px var(--ui-inset);

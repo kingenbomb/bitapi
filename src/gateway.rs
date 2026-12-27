@@ -2497,7 +2497,10 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
             auth::random_hex::<16>()
         }
     };
-    // Finish recording the outcome even if the HTTP caller disconnects.
+    // Do not generate another rejection log when storage itself is exhausted.
+    // Already admitted calls still finish and settle, even after a disconnect.
+    app.admit_growth()
+        .map_err(|e| e.with_request_id(rid.clone()))?;
     let worker = app.clone();
     let id = rid.clone();
     let result = tokio::spawn(async move {

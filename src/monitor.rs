@@ -263,6 +263,13 @@ fn save(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
     Ok(json!({"settings":config(c)?}))
 }
 pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
+    if let Err(e) = app.admit_growth() {
+        return if manual {
+            Err(e)
+        } else {
+            Ok(json!({"ok":true,"started":false}))
+        };
+    }
     let m = app.monitor.clone();
     let started = app
         .db

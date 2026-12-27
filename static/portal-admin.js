@@ -746,6 +746,10 @@
           <n-text v-if="backup.latest" style="font-size:12px">
             上次 {{ relTime(backup.latest.mtime) }} · 共 {{ backup.count }} 份 ·
             {{ kf(backup.total_size || 0) }} 字节</n-text>
+          <n-text v-if="backup.max_bytes!=null" style="font-size:12px">
+            {{backup.max_bytes ? '保留容量上限 '+kf(backup.max_bytes)+' 字节' : '已停用新增备份'}}
+            <template v-if="backup.partial_bytes"> · 暂存 {{kf(backup.partial_bytes)}} 字节</template>
+          </n-text>
           <n-button size="tiny" secondary :loading="backingUp" :disabled="!!edits.system.length" @click="backupNow">
             立即备份</n-button>
         </n-space>

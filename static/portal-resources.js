@@ -166,6 +166,19 @@
   <div v-if="error || stale" class="rs-warning" role="alert">
     {{error || '服务器采样延迟'}}<span v-if="latest">，显示 {{absTime(latest.at)}} 的数据</span>
   </div>
+  <section v-if="data?.storage" class="rs-storage" aria-label="数据库容量">
+    <header>
+      <h3>{{data.storage.postgres?'PostgreSQL':'SQLite'}} 数据库</h3>
+      <span>{{bytes(data.storage.database_bytes)}} / {{bytes(data.storage.database_max_bytes)}}</span>
+      <span v-if="valid(data.storage.available_bytes)">数据卷可用 {{bytes(data.storage.available_bytes)}} · 预留 {{bytes(data.storage.reserve_bytes)}}</span>
+      <span v-else>未监测数据库卷余量</span>
+      <small>{{clock(data.storage.checked_at)}} 检查</small>
+    </header>
+    <p v-if="data.storage.blocked" class="rs-warning" role="alert">
+      存储空间已达保护阈值，已暂停新调用、附件和导出。请检查数据库用量与数据卷余量，恢复后将自动开放。
+    </p>
+    <p v-else-if="data.server_time-data.storage.checked_at>30" class="rs-warning" role="alert">容量检查延迟，以上为上次读数。</p>
+  </section>
   <div v-if="!latest" class="console-panel rs-empty" role="status">
     {{error?'暂无可用读数，请点击刷新。':!data?'正在读取服务器资源…':'等待首次采样'}}
   </div>

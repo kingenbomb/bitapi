@@ -98,11 +98,16 @@ pub fn prepare(
     app.vault.run(|v|{
         if zero(v,&owner)?{return Ok(None)}
         if cfg.blocking{return Ok(Some(Job{policy:cfg,item,queued:None}))}
-        if scalar(v,"SELECT count(*) FROM guard_queue WHERE state<>'failed'",[])? >= cfg.capacity{
+        let queue=one(v,"SELECT count(CASE WHEN state<>'failed' THEN 1 END) n,coalesce(sum(octet_length(payload)),0) bytes FROM guard_queue",[])?;
+        if int(&queue["n"]) >= cfg.capacity || app.admit_growth().is_err() {
             app.guard.count("dropped");
             return Ok(None)
         }
         let encrypted=verification::cipher(app,CIPHER).encrypt(item.to_string().as_bytes());
+        if (int(&queue["bytes"]) as u64).saturating_add(encrypted.len() as u64) > disk::budget("GUARD_QUEUE", 256 << 20) {
+            app.guard.count("dropped");
+            return Ok(None)
+        }
         v.execute("INSERT INTO guard_queue(owner,revision,expires,state,payload) VALUES(?,?,?,'queued',?)",params![owner,cfg.revision,expires,encrypted.as_bytes()])?;
         app.guard.count("enqueued");
         app.guard.ready.notify_one();
@@ -122,7 +127,7 @@ fn store(app: &App, job: &Job, mut result: Value) -> Result<()> {
     let it = &job.item;
     let cfg = &job.policy;
     let owner = text(&it["owner"]);
-    app.vault.run(|v|write(v,|tx|{
+    app.vault.accounted(|v,usage|write(v,|tx|{
         if let Some((id,_))=job.queued&&tx.execute("DELETE FROM guard_queue WHERE id=?",[id])?==0{return Ok(())}
         if zero(tx,owner)?||int(&it["expires"])<=now()||(result["decision"]=="pass"&&!cfg.store_pass){return Ok(())}
         let s=text(&it["text"]);
@@ -131,9 +136,16 @@ fn store(app: &App, job: &Job, mut result: Value) -> Result<()> {
         result["mode"]=json!(if cfg.blocking{"blocking"}else{"async_audit"});
         result["preview"]=json!(format!("{} · {len} 字符","•".repeat(len.min(14))));
         let encrypted=verification::cipher(app,CIPHER).encrypt(s.as_bytes());
+        let meta = result.to_string();
+        let bytes = encrypted.len() + meta.len() + text(&it["model"]).len() + text(&it["rid"]).len();
+        if app.admit_growth().is_err() || !usage.reserve(tx, privacy::Bucket::GuardEvent, bytes)? {
+            // The synchronous decision still applies even when its copy cannot be retained.
+            app.guard.count("dropped");
+            return Ok(())
+        }
         tx.execute("INSERT INTO guard_events(owner,at,expires,uid,gid,key_id,endpoint,model,rid,digest,decision,risk,meta,prompt)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![owner,int(&it["at"]),int(&it["expires"]),int(&it["uid"]),it["gid"].as_i64(),it["key_id"].as_i64(),
-            text(&it["endpoint"]),text(&it["model"]),text(&it["rid"]),privacy::digest(s),text(&result["decision"]),text(&result["risk"]),result.to_string(),encrypted.as_bytes()])?;
+            text(&it["endpoint"]),text(&it["model"]),text(&it["rid"]),privacy::digest(s),text(&result["decision"]),text(&result["risk"]),meta,encrypted.as_bytes()])?;
         Ok(())
     }))
 }

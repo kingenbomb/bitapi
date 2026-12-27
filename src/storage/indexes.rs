@@ -138,7 +138,10 @@ fn online_indexes_are_only_the_non_unique_report_indexes() {
             assert!(body.contains(pool::INJECTED_ID));
         }
     }
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 23);
+    assert!(names.contains("ix_cleanup_quotes"));
+    assert!(names.contains("ix_cleanup_status"));
+    assert!(names.contains("ix_latest_session"));
     assert!(names.contains("ix_usage_injected_spend"));
     assert!(names.contains("ix_usage_unassigned_time"));
     assert!(names.contains("ix_gpt_parent"));

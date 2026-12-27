@@ -250,6 +250,7 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
         && let Ok(v) = serde_json::from_slice::<Value>(&raw)
         && v["method"] == "tools/call"
     {
+        app.admit_growth()?;
         let name = v["params"]["name"]
             .as_str()
             .unwrap_or("mcp")

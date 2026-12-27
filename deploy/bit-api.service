@@ -23,6 +23,9 @@ LimitNOFILE=65536
 # 日志走 journald;记录标准输出和错误
 StandardOutput=journal
 StandardError=journal
+# 由 journald 轮转，限制本服务在故障期间的日志突发。
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
 
 # 收紧:只能写自己的目录(库、备份、价目表都在这)
 NoNewPrivileges=true

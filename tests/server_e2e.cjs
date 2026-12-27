@@ -93,6 +93,50 @@ function fixture(t) {
 
 module.exports = { fixture };
 
+test('storage admission blocks new usage without dropping billing data or writing rejection logs', async t => {
+  const { start, listen } = fixture(t);
+  const login = {email:'storage@example.org', password:'storage-fixture-only'};
+  let calls = 0;
+  const port = await listen(http.createServer((req, res) => {
+    calls++;
+    req.resume();
+    res.writeHead(200, {'content-type':'application/json'});
+    res.end(JSON.stringify({model:'demo',choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+      usage:{prompt_tokens:10,completion_tokens:5,total_tokens:15}}));
+  }));
+  const original = await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const { token } = await original.api('/api/login', login);
+  await original.api('/api/admin/channels', {name:'storage-local', models:['demo'], base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'local-fixture',account:{group_ids:[1]}}, token);
+  await original.api('/api/admin/pricing', {model_pattern:'demo',billing_mode:'token',input_price:1,output_price:2}, token);
+  const key = (await original.api('/api/keys', {name:'test'}, token)).key;
+  const body = {model:'demo',messages:[{role:'user',content:'fixture'}]};
+  await original.api('/v1/chat/completions', body, key, 200, 'POST', {'X-Request-ID':'before'});
+  const prior = (await original.api('/api/admin/usage?request_id=before', null, token)).logs;
+  assert.equal(prior.length, 1);
+  const balance = (await original.api('/api/billing', null, token)).balance;
+  await original.stop();
+  for (const settings of [{BITAPI_DB_MAX_BYTES:'1'}, {BITAPI_DISK_RESERVE_BYTES:'9007199254740991'}]) {
+    const { api, stop } = await start(settings);
+    const {storage} = await api('/api/admin/resources', null, token);
+    assert.equal(storage.blocked, true);
+    assert.ok(storage.database_bytes > 0);
+    const response = await api('/v1/chat/completions', body, key, 507, 'POST', {'X-Request-ID':'blocked'});
+    assert.equal(response.code, 'storage_capacity');
+    await api('/mcp', {method:'tools/call',params:{name:'fixture'}}, key, 507);
+    await api('/api/admin/channels/storage-local/keys', {keys:['extra']}, token, 507);
+    await api('/api/admin/pricing/import', {pricing:[]}, token, 507);
+    assert.equal(calls, 1);
+    assert.equal((await api('/api/billing', null, token)).balance, balance);
+    assert.deepEqual((await api('/api/admin/usage?request_id=before', null, token)).logs, prior);
+    assert.equal((await api('/api/admin/usage?request_id=blocked', null, token)).total, 0);
+    await stop();
+  }
+  const restored = await start();
+  await restored.api('/v1/chat/completions', body, key, 200, 'POST', {'X-Request-ID':'after'});
+  assert.equal(calls, 2);
+});
+
 test('upstream cache affinity, read accounting and measured coverage survive failover', async t => {
   const {start,listen}=fixture(t), seen=[];
   let report={}, reject=0;

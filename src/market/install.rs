@@ -49,14 +49,14 @@ pub(super) async fn preview(app: &App, b: &Value) -> Result<Value> {
     Ok(resolve(app, b).await?.meta)
 }
 
-fn unpack(root: &Path, data: &[u8], release: &Release) -> Result<Value> {
+fn unpack(root: &Path, data: &[u8], release: &Release, room: u64) -> Result<Value> {
     let m = &release.meta;
     let github = m["revision"].is_string();
     if !github && integrity(data) != m["integrity"] {
         return Err(Error::conflict("下载包与确认版本不一致"));
     }
     if m["source"] == "upload" {
-        return upload::unpack(data, Some(root));
+        return upload::unpack(data, Some((root, room)));
     }
     let mut archive = tar::Archive::new(GzDecoder::new(data));
     let dir = root.join("package");
@@ -69,6 +69,7 @@ fn unpack(root: &Path, data: &[u8], release: &Release) -> Result<Value> {
         if i > 6000 || size > 96 << 20 || e.size() > 24 << 20 {
             return Err(invalid());
         }
+        space::check(size, room)?;
         let path = e.path().map_err(|_| invalid())?.to_path_buf();
         let Some(s) = path.to_str() else {
             return Err(invalid());
@@ -138,7 +139,7 @@ fn unpack(root: &Path, data: &[u8], release: &Release) -> Result<Value> {
     }
     Ok(info)
 }
-async fn dependencies(root: &Path, deps: &Value) -> Result<()> {
+async fn dependencies(root: &Path, deps: &Value, room: u64) -> Result<()> {
     if deps == &json!({}) {
         return Ok(());
     }
@@ -147,16 +148,18 @@ async fn dependencies(root: &Path, deps: &Value) -> Result<()> {
         .tempdir_in(root)
         .map_err(|_| invalid())?;
     let path = work.path();
-    fs::write(
-        path.join("package.json"),
-        json!({"private":true,"dependencies":deps}).to_string(),
-    )
-    .map_err(|_| invalid())?;
+    let manifest = json!({"private":true,"dependencies":deps}).to_string();
+    space::check(manifest.len() as u64, room)?;
+    space::verify(root, room - manifest.len() as u64).await?;
+    fs::write(path.join("package.json"), manifest).map_err(|_| invalid())?;
     let mut cmd = runtime::command("bun");
     cmd.current_dir(path)
         .env("HOME", path)
         .env("USERPROFILE", path)
         .env("BUN_INSTALL_CACHE_DIR", path.join(".cache"))
+        .env("TMPDIR", path)
+        .env("TEMP", path)
+        .env("TMP", path)
         .args([
             "install",
             "--ignore-scripts",
@@ -167,11 +170,26 @@ async fn dependencies(root: &Path, deps: &Value) -> Result<()> {
             "--registry=https://registry.npmjs.org/",
         ])
         .stdout(std::process::Stdio::null());
-    if !tokio::time::timeout(Duration::from_secs(90), cmd.status())
-        .await
-        .is_ok_and(|r| r.is_ok_and(|s| s.success()))
-    {
-        return Err(Error::conflict("依赖安装失败，请检查 Bun 及网络"));
+    let failed = || Error::conflict("依赖安装失败，请检查 Bun 及网络");
+    let mut child = cmd.spawn().map_err(|_| failed())?;
+    let result = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            tokio::select! {
+                status = child.wait() => {
+                    if !status.is_ok_and(|s| s.success()) {
+                        return Err(failed());
+                    }
+                    return space::verify(root, room).await;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => space::verify(root, room).await?,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(failed()));
+    if let Err(e) = result {
+        let _ = child.kill().await;
+        return Err(e);
     }
     fs::rename(path.join("node_modules"), root.join("node_modules")).map_err(|_| invalid())
 }
@@ -288,33 +306,32 @@ fn publish(app: &App, c: &Connection, meta: &Value) -> Result<Value> {
     Ok(json!({"providers":items}))
 }
 pub(super) async fn prepare(app: &App, rel: Release, data: Vec<u8>) -> Result<Value> {
+    app.admit_growth()?;
     app.market.stage("extract", 0, 0);
     let parent = store(app)?;
-    fs::create_dir_all(&parent).map_err(|_| invalid())?;
-    let temp = tempfile::Builder::new()
-        .prefix("install-")
-        .tempdir_in(&parent)
-        .map_err(|_| invalid())?;
-    let (temp, mut meta, info, deps) = tokio::task::spawn_blocking(move || {
-        let info = unpack(temp.path(), &data, &rel)?;
-        Ok::<_, Error>((temp, rel.meta, info, rel.deps))
+    let limit = disk::budget("PLUGIN", 2 << 30);
+    let (parent, temp, room, mut meta, info, deps) = tokio::task::spawn_blocking(move || {
+        let (temp, room) = space::stage(&parent, limit)?;
+        let info = unpack(&temp.path().join("bundle"), &data, &rel, room)?;
+        Ok::<_, Error>((parent, temp, room, rel.meta, info, rel.deps))
     })
     .await
     .map_err(|_| invalid())??;
     app.market.stage("dependencies", 0, 0);
-    dependencies(temp.path(), &deps).await?;
+    let bundle = temp.path().join("bundle");
+    dependencies(&bundle, &deps, room).await?;
     app.market.stage("inspect", 0, 0);
     meta["enabled"] = json!(false);
     meta["gateway"] = json!(false);
     meta["example"] = info["magpie"].get("options").cloned().unwrap_or(json!({}));
     if meta["package"] == FINGERPRINT {
-        meta["digest"] = json!(pages::digest(&temp.path().join("package"))?);
+        meta["digest"] = json!(pages::digest(&bundle.join("package"))?);
     } else if meta["kind"] == "page" {
         let file = required(&info["magpie"]["page"], "file")?;
-        pages::resource(&temp.path().join("package"), file)?;
+        pages::resource(&bundle.join("package"), file)?;
         meta["details"] = json!({"file":file})
     } else {
-        match inspect(app, temp.path(), &meta).await {
+        match inspect(app, &bundle, &meta).await {
             Ok(details) if meta["kind"] == "provider" => meta["providers"] = details,
             Ok(details) => meta["details"] = details,
             Err(e)
@@ -331,6 +348,7 @@ pub(super) async fn prepare(app: &App, rel: Release, data: Vec<u8>) -> Result<Va
         }
     }
     app.market.stage("publish", 0, 0);
+    space::verify(&parent, limit).await?;
     let a = app.clone();
     let package = required(&meta, "package")?.to_string();
     let result = app
@@ -345,7 +363,7 @@ pub(super) async fn prepare(app: &App, rel: Release, data: Vec<u8>) -> Result<Va
                     return Err(Error::conflict("安装状态已变化"));
                 }
                 let mut out = publish(&a, tx, &meta)?;
-                fs::rename(temp.path(), &dest)
+                fs::rename(temp.path().join("bundle"), &dest)
                     .map_err(|_| Error::conflict("插件文件发布失败，请检查目录权限或占用"))?;
                 for k in ["extension", "page"] {
                     if out[k].is_object() {

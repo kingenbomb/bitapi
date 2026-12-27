@@ -76,7 +76,10 @@ pub(super) async fn prepare(app: &App, cx: &mut Call) -> Result<History> {
 }
 impl History {
     pub async fn remember(mut self, aid: i64, result: &Value) {
-        if self.owner.is_empty() || result["status"] == "incomplete" || result["error"].is_object()
+        if self.owner.is_empty()
+            || result["status"] == "incomplete"
+            || result["error"].is_object()
+            || self.app.admit_growth().is_err()
         {
             return;
         }
@@ -94,9 +97,11 @@ impl History {
         let _=tokio::task::spawn_blocking(move||{
         let Ok(raw)=serde_json::to_string(&self.input)else{return};
         if raw.len()>2*1024*1024{return}
-        if self.app.vault.run(|v|{
-           if !privacy::zero(v,&self.owner)?{
-             v.execute("INSERT INTO response_sessions(id,owner,scope,account,expires,context) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![id,self.owner,self.scope,aid,now()+3600,raw])?;
+        if self.app.vault.accounted(|v, usage|{
+           let bucket = privacy::Bucket::Response;
+           if !privacy::zero(v,&self.owner)? && usage.reserve(v,bucket,raw.len())?
+               && v.execute("INSERT INTO response_sessions(id,owner,scope,account,expires,context) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![id,self.owner,self.scope,aid,now()+3600,raw])? == 0 {
+             usage.invalidate(bucket);
            }
            Ok(())
         }).is_err(){eprintln!("Could not retain response context")}

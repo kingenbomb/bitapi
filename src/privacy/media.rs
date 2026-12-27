@@ -1,7 +1,13 @@
 //! Short-lived bearer URLs for generated output. Only a registered, live name can resolve to a file.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::io::Write;
+use std::{fs::File, io::Write};
+
+const DEFAULT_BYTES: u64 = 1 << 30;
+const MAX_FILES: i64 = 16_384;
+// removed=-1 is a private reservation, never a downloadable or exportable link.
+// On interruption the regular expiry sweep reclaims it even after a restart.
+const WRITE_LEASE: i64 = 300;
 
 pub(crate) async fn serve(app: &App, req: Request) -> Result<Response> {
     let name = req
@@ -50,28 +56,88 @@ fn extension(b: &[u8]) -> Option<&'static str> {
         None
     }
 }
-fn store(app: &App, owner: &str, data: &[u8], ttl: i64) -> Result<String> {
+fn room(v: &Connection, size: u64, limit: u64) -> Result<Option<u64>> {
+    // Count reservations and expired / revoked files until unlink succeeds.
+    let row = one(
+        v,
+        "SELECT count(*) AS files,coalesce(sum(size),0) AS used,
+            coalesce(sum(CASE WHEN removed=-1 THEN size ELSE 0 END),0) AS pending FROM media",
+        [],
+    )?;
+    let used = int(&row["used"]) as u64;
+    if int(&row["files"]) >= MAX_FILES || size > limit.saturating_sub(used) {
+        return Ok(None);
+    }
+    Ok(Some(size.saturating_add(int(&row["pending"]) as u64)))
+}
+
+fn reserve(v: &Connection, path: &Path, name: &str, owner: &str, size: u64) -> Result<File> {
+    // Claim only an unused name. No payload is written until the reservation commits.
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let handle = options.open(path).map_err(|_| Error::internal())?;
+    if let Err(e) = v.execute(
+        "INSERT INTO media(name,owner,expires,size,removed) VALUES(?,?,?,?,-1)",
+        params![name, owner, now() + WRITE_LEASE, size],
+    ) {
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(handle)
+}
+
+fn store(app: &App, owner: &str, data: &[u8], ttl: i64, limit: u64) -> Result<String> {
     let ext = extension(data).ok_or_else(Error::missing)?;
+    let size = data.len() as u64;
+    if size > limit {
+        return Err(Error::missing());
+    }
     let name = format!("g7_{}.{ext}", auth::random(20));
     let file = media_file(app, &name)?;
     let parent = file.parent().ok_or_else(Error::internal)?;
     std::fs::create_dir_all(parent).map_err(|_| Error::internal())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| Error::internal())?;
-    tmp.write_all(data).map_err(|_| Error::internal())?;
-    app.vault.run(|v| {
+    // Check and reserve under the same per-instance lock, then release it for file IO.
+    let mut out = app.vault.run(|v| {
         if zero(v, owner)? {
             return Err(Error::missing());
         }
-        tmp.persist_noclobber(&file)
-            .map_err(|_| Error::internal())?;
-        if let Err(e) = v.execute(
-            "INSERT INTO media(name,owner,expires,size) VALUES(?,?,?,?)",
-            params![name, owner, now().saturating_add(ttl), data.len()],
-        ) {
-            let _ = std::fs::remove_file(file);
-            return Err(e);
+        let needed = match room(v, size, limit)? {
+            Some(needed) => needed,
+            None => {
+                sweep(app, v)?;
+                room(v, size, limit)?.ok_or_else(Error::missing)?
+            }
+        };
+        if !crate::disk::has_space(parent, needed) {
+            return Err(Error::missing());
         }
-        Ok(name)
+        reserve(v, &file, &name, owner, size)
+    })?;
+    let written = out.write_all(data);
+    drop(out);
+    app.vault.run(|v| {
+        if written.is_ok() && !zero(v, owner)? {
+            if v.execute(
+                "UPDATE media SET removed=NULL,expires=? WHERE name=? AND removed=-1",
+                params![now().saturating_add(ttl), name],
+            )? == 1
+            {
+                return Ok(name);
+            }
+        } else {
+            v.execute(
+                "UPDATE media SET expires=0 WHERE name=? AND removed=-1",
+                [&name],
+            )?;
+            sweep(app, v)?;
+        }
+        Err(Error::missing())
     })
 }
 async fn fetch(raw: &str) -> Result<Vec<u8>> {
@@ -115,7 +181,9 @@ pub(crate) async fn publish(app: &App, uid: i64, reply: &mut Value, want_base64:
     else {
         return;
     };
+    let limit = crate::disk::budget("MEDIA", DEFAULT_BYTES);
     let retain = ttl > 0
+        && limit > 0
         && app
             .vault
             .run(|v| zero(v, &owner))
@@ -138,7 +206,7 @@ pub(crate) async fn publish(app: &App, uid: i64, reply: &mut Value, want_base64:
         if retain {
             let (a, o) = (app.clone(), owner.clone());
             if let Ok(Ok(name)) =
-                tokio::task::spawn_blocking(move || store(&a, &o, &data, ttl)).await
+                tokio::task::spawn_blocking(move || store(&a, &o, &data, ttl, limit)).await
                 && !want_base64
             {
                 item["url"] = json!(format!("{site}/media/gen/{name}"))
@@ -147,13 +215,17 @@ pub(crate) async fn publish(app: &App, uid: i64, reply: &mut Value, want_base64:
     }
 }
 pub(super) fn sweep(app: &App, c: &Connection) -> Result<()> {
+    sweep_files(c, |name| media_file(app, name))
+}
+
+fn sweep_files(c: &Connection, resolve: impl Fn(&str) -> Result<PathBuf>) -> Result<()> {
     for row in rows(
         c,
-        "SELECT name FROM media WHERE expires<=? AND removed IS NULL LIMIT 500",
+        "SELECT name FROM media WHERE expires<=? AND (removed IS NULL OR removed=-1) LIMIT 500",
         [now()],
     )? {
         let name = text(&row["name"]);
-        if let Ok(file) = media_file(app, name)
+        if let Ok(file) = resolve(name)
             && match std::fs::remove_file(file) {
                 Ok(()) => true,
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -163,4 +235,49 @@ pub(super) fn sweep(app: &App, c: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservations_count_toward_capacity_and_interrupted_writes_expire() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let db = path("media.db");
+        let v = Connection::open(&db)?;
+        v.execute_batch(schema::PRIVACY)?;
+        std::fs::write(path("unregistered"), b"keep").unwrap();
+        assert!(reserve(&v, &path("unregistered"), "unregistered", "owner", 1).is_err());
+        for (name, removed) in [("live", None), ("revoked", Some(now()))] {
+            std::fs::write(path(name), b"keep").unwrap();
+            v.execute(
+                "INSERT INTO media VALUES(?,'owner',?,4,?)",
+                params![name, now() + 600, removed],
+            )?;
+        }
+        assert_eq!(room(&v, 5, 12)?, None);
+        assert_eq!(room(&v, 4, 12)?, Some(4));
+        let mut handle = reserve(&v, &path("partial"), "partial", "owner", 4)?;
+        handle.write_all(b"ab").unwrap();
+        drop(handle);
+        assert_eq!(room(&v, 1, 12)?, None);
+        assert_eq!(room(&v, 1, 13)?, Some(5));
+        assert_eq!(media_list(&v, "owner")?.len(), 1);
+        sweep_files(&v, |name| Ok(path(name)))?;
+        assert!(path("partial").is_file());
+        drop(v);
+
+        let v = Connection::open(&db)?;
+        assert_eq!(room(&v, 1, 12)?, None);
+        v.execute("UPDATE media SET expires=1 WHERE name='partial'", [])?;
+        sweep_files(&v, |name| Ok(path(name)))?;
+        assert!(!path("partial").exists());
+        assert_eq!(room(&v, 4, 12)?, Some(4));
+        for name in ["unregistered", "live", "revoked"] {
+            assert_eq!(std::fs::read(path(name)).unwrap(), b"keep");
+        }
+        Ok(())
+    }
 }

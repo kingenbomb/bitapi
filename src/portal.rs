@@ -73,13 +73,20 @@ fn me(c: &Connection, u: &Value) -> Result<Value> {
     Ok(profile)
 }
 pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+    if cx.method == "POST" && cx.path == "/admin/import-keys" {
+        app.admit_growth()?;
+    }
     if cx.method == "POST"
         && matches!(
             cx.path.as_str(),
             "/admin/gpt/import" | "/api/admin/gpt/import"
         )
     {
-        return pool::native::import(app, c, &cx.body, cx.body["dry_run"] == true);
+        let preview = cx.body["dry_run"] == true;
+        if !preview {
+            app.admit_growth()?;
+        }
+        return pool::native::import(app, c, &cx.body, preview);
     }
     if cx.method == "POST" && cx.path == "/api/admin/pool/oauth/gpt/start" {
         return pool::native::start(app, c, &cx.body, int(&u["id"]));
@@ -94,6 +101,14 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         .ok_or_else(Error::missing)?
         .split('/')
         .collect::<Vec<_>>();
+    if cx.method == "POST"
+        && matches!(
+            path.as_slice(),
+            ["admin", "pool" | "pricing", "import"] | ["admin", "channels", _, "keys"]
+        )
+    {
+        app.admit_growth()?;
+    }
     match (cx.method.as_str(), path.as_slice()) {
         (_, ["data", tail @ ..]) => privacy::handle(app, c, cx, uid, tail),
         (_, ["admin", "site", "prompt-audit", tail @ ..]) => guard::handle(app, c, cx, uid, tail),
@@ -183,8 +198,12 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
 
         (_, ["admin", "pool", tail @ ..]) => pool::handle(app, c, cx, tail, uid),
         ("GET", ["ops", "desk", "sources"]) => admin::sources(c, cx, u),
-        (_, ["service", tail @ ..]) => cases::handle(c, cx, uid, false, tail),
-        (_, ["ops", "desk", tail @ ..]) => cases::handle(c, cx, uid, true, tail),
+        (_, ["service", tail @ ..] | ["ops", "desk", tail @ ..]) => {
+            if cx.method == "POST" && !cx.body["file"].is_null() {
+                app.admit_growth()?;
+            }
+            cases::handle(c, cx, uid, cx.path.starts_with("/api/ops/"), tail)
+        }
         ("GET", ["admin", "audit"]) => audit::list(c, cx, false),
         ("GET", ["ops", "audit"]) if u["role"] == "admin" => audit::list(c, cx, true),
         ("GET", ["model-status"]) => monitor::user(app, c, u),

@@ -12,6 +12,7 @@ mod install;
 pub(crate) mod lifecycle;
 pub(crate) mod pages;
 mod runtime;
+mod space;
 mod updates;
 pub(crate) mod upload;
 pub(crate) use accounts::{Renewal, Request, send};
@@ -429,6 +430,7 @@ impl App {
             if self.pending() {
                 continue;
             }
+            space::cleanup(&self).await;
             if let Err(e) = pages::resume(&self).await {
                 eprintln!("Page service unavailable: {e}")
             }

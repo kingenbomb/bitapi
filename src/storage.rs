@@ -70,6 +70,12 @@ impl Connection {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let c = rusqlite::Connection::open(path)?;
         c.set_prepared_statement_cache_capacity(72);
+        // Bound reusable journal space after checkpoints. Changing auto_vacuum
+        // on an existing schema would require a full rewrite, so skip it there.
+        c.execute_batch("PRAGMA journal_size_limit=16777216; PRAGMA wal_autocheckpoint=1000;")?;
+        if c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))? == 0 {
+            c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        }
         Ok(Self(Driver::Local(c)))
     }
     #[cfg(test)]
