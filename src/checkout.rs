@@ -338,12 +338,15 @@ pub(crate) fn preview(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         "version_id":p["id"],"subscription_id":t.target,"expires_at":t.expires,"amount":amount,"name":p["name"],"unit":pay["unit"],"pay":pay["pay"],"provider":b["provider"]}),
     )
 }
+// Read paths must agree even before the periodic reconciler persists expiry.
+pub(crate) const ORDER_STATUS: &str = "CASE WHEN o.status='pending' AND o.expires_at>0 AND o.expires_at<=unixepoch() THEN 'expired' ELSE o.status END";
+
 pub(crate) fn details(c: &Connection, uid: i64, id: i64) -> Result<Value> {
-    let row=one(c,"SELECT o.id,o.user_id,o.out_trade_no,o.amount,o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,o.provider,o.created_at,o.expires_at,
-        CASE WHEN o.status='pending' AND o.expires_at>0 AND o.expires_at<=unixepoch() THEN 'expired' ELSE o.status END status,
+    let row=one(c,&format!("SELECT o.id,o.user_id,o.out_trade_no,o.amount,o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,o.provider,o.created_at,o.expires_at,
+        {ORDER_STATUS} status,
         o.paid_at,o.completed_at,coalesce(q.kind,'recharge') kind,q.version_id,v.name,p.subscription_id,json_extract(q.terms,'$.seat_user_id') seat_user_id
         FROM orders o LEFT JOIN checkout_quotes q ON q.order_id=o.id LEFT JOIN sales_versions v ON v.id=q.version_id
-        LEFT JOIN subscription_periods p ON p.business_key=o.out_trade_no WHERE o.id=? AND o.user_id=?",params![id,uid])?;
+        LEFT JOIN subscription_periods p ON p.business_key=o.out_trade_no WHERE o.id=? AND o.user_id=?"),params![id,uid])?;
     if row.is_null() {
         return Err(Error::missing());
     }

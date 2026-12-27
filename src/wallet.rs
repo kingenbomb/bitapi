@@ -182,6 +182,29 @@ impl Principal {
         Ok(Self { key, team, user })
     }
 }
+// Subscription and explicitly authorized overage calls share a frozen source
+// in the usage snapshot. Skip JSON decoding for accounts without subscriptions
+// and continue counting legacy logs with no recorded source.
+pub(crate) fn quota_usage(c: &Connection, uid: i64, start: i64, unit: &str) -> Result<i64> {
+    let aggregate = if unit == "tokens" {
+        "coalesce(sum(input_tokens+output_tokens),0)"
+    } else {
+        "count(*)"
+    };
+    scalar(
+        c,
+        &format!(
+            "SELECT {aggregate} FROM usage_logs WHERE user_id=?1 AND created_at>=?2
+             AND coalesce(billing_mode,'')<>'unmetered'
+             AND (NOT EXISTS(SELECT 1 FROM customer_subscriptions WHERE user_id=?1)
+               OR coalesce(CASE WHEN json_valid(pricing_snapshot) THEN
+                 json_extract(pricing_snapshot,'$.subscription.source') END,'')
+                 NOT IN ('subscription','overage'))"
+        ),
+        params![uid, start],
+    )
+}
+
 impl Identity {
     pub fn load(c: &Connection, cx: &Call, app: &App) -> Result<Self> {
         let Some(Principal {
@@ -282,15 +305,12 @@ impl Identity {
             if limit <= 0 {
                 continue;
             }
-            let sql = if g["limit_unit"] == "tokens" {
-                "SELECT coalesce(sum(input_tokens+output_tokens),0) FROM usage_logs WHERE user_id=? AND created_at>=?"
-            } else {
-                "SELECT count(*) FROM usage_logs WHERE user_id=? AND created_at>=? AND coalesce(billing_mode,'')<>'unmetered'"
-            };
-            let used = scalar(c, sql, params![self.uid, start])?;
+            let used = quota_usage(c, self.uid, start, text(&g["limit_unit"]))?;
             let held = scalar(
                 c,
-                "SELECT coalesce(sum(CASE WHEN ?='tokens' THEN coalesce(input_estimate,0)+coalesce(output_limit,0) ELSE 1 END),0) FROM wallet_holds WHERE user_id=? AND created_at>=? AND state IN ('held','pending') AND released_at IS NULL",
+                "SELECT coalesce(sum(CASE WHEN ?='tokens' THEN coalesce(input_estimate,0)+coalesce(output_limit,0) ELSE 1 END),0)
+                 FROM wallet_holds h WHERE user_id=? AND created_at>=? AND state IN ('held','pending') AND released_at IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM subscription_usage s WHERE s.hold_id=h.id)",
                 params![text(&g["limit_unit"]), self.uid, start],
             )?;
             if used.saturating_add(held) >= limit {
@@ -1084,6 +1104,46 @@ pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_quota_excludes_subscription_holds_and_preserves_legacy_usage() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO customer_subscriptions(id,user_id,family) VALUES(1,1,'basic');
+             INSERT INTO usage_logs(user_id,created_at,input_tokens,output_tokens,pricing_snapshot,billing_mode)
+             VALUES(1,unixepoch(),2,3,NULL,'token'),(1,unixepoch(),1,2,'{','token'),
+                   (1,unixepoch(),5,4,'{}','unmetered'),
+                   (1,unixepoch(),7,6,'{\"subscription\":{\"source\":\"overage\"}}','token');
+             INSERT INTO wallet_holds(id,user_id,request_id,model,policy,quote,created_at,input_estimate,
+                 output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
+             VALUES(1,1,'plan','m','subscription','{}',unixepoch(),1,1,1,0,0,0,0,'held'),
+                   (2,1,'extra','m','balance','{}',unixepoch(),1,1,1,0,0,0,0,'pending'),
+                   (3,1,'regular','m','quota','{}',unixepoch(),1,1,1,0,0,0,0,'held');
+             INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source)
+             VALUES(1,1,1,1,'subscription'),(2,1,1,1,'overage');",
+        )?;
+        for (unit, used, held) in [("tokens", 8, 2), ("requests", 2, 1)] {
+            assert_eq!(quota_usage(&c, 1, 0, unit)?, used);
+            let mut owner = Identity {
+                uid: 1,
+                kid: 0,
+                group: json!({"billing_policy":"quota","limit_unit":unit,"daily_limit":used+held+1}),
+                key: Value::Null,
+                limit: 0,
+                rpm: 0,
+                team: Value::Null,
+                plan: Value::Null,
+            };
+            owner.check_quota(&c)?;
+            owner.group["daily_limit"] = json!(used + held);
+            assert_eq!(
+                owner.check_quota(&c).unwrap_err().0,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn recovering_injected_usage_bills_once_without_touching_inventory() -> Result<()> {

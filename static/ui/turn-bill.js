@@ -1,7 +1,7 @@
 (function () {
   "use strict";
   const { ref, reactive, computed, watch, onUnmounted } = Vue;
-  const { UI, Ic, api, qs, nf, kf, normUsage, cacheWriteParts } = window.BitPortal;
+  const { UI, Ic, api, qs, nf, kf, normUsage, cacheWriteParts, usageAmount } = window.BitPortal;
   const { PIcon } = UI.components;
   const usageLink = id => "#/usage" + qs({request_id:id});
   const TurnBillCard = {
@@ -69,8 +69,35 @@
       </div>
     </div>`,
   };
+  // Match Usage::upstream until the frozen bill arrives. OpenAI counts cache
+  // tokens in the prompt. Native message usage reports them separately.
+  function previewUsage(u) {
+    const input = Number(u.prompt_tokens ?? u.input_tokens ?? 0);
+    const details = u.prompt_tokens_details ?? u.input_tokens_details;
+    const inclusive = u.prompt_tokens != null || details != null;
+    const split = details?.cache_write_tokens_details ?? u.cache_write_tokens_details;
+    const a = split?.ttl_30m_tokens, b = split?.ttl_12h_tokens;
+    const validSplit = [a,b].every(n => Number.isSafeInteger(n) && n >= 0);
+    const write = Math.max(0, [u.cache_creation_input_tokens, details?.cache_write_tokens, u.cache_write_tokens]
+      .find(Number.isSafeInteger) ?? (validSplit ? a + b : 0));
+    const standard = [u.cache_read_input_tokens, details?.cached_tokens]
+      .find(n => Number.isSafeInteger(n) && n > 0 && (!inclusive || n <= input - write));
+    const hit = u.prompt_cache_hit_tokens;
+    // A reported flat zero still identifies input_tokens as inclusive of cache writes.
+    const flat = Number.isSafeInteger(hit) && hit >= 0 && hit <= input - write
+      && (u.prompt_cache_miss_tokens === undefined || u.prompt_cache_miss_tokens === input - hit);
+    const read = standard ?? (flat ? hit : 0);
+    const uncached = inclusive || (!standard && flat) ? Math.max(0, input - read - write) : input;
+    return {
+      i: uncached, o: Number(u.completion_tokens ?? u.output_tokens ?? 0),
+      ctx: uncached + read + write, cacheRead: read, cacheWrite: write,
+      cacheWriteTTLValid: validSplit && a + b <= write,
+      cacheWrite30m: a, cacheWrite12h: b, cacheWriteUnclassified: validSplit ? write - a - b : null,
+    };
+  }
   function useTurnBills({ turns, models, multiplier, history }) {
-    const billLoading = reactive({});
+    const billLoading = reactive(new Set());
+    const requests = new AbortController();
     const billSheetTurn = ref(null);
     const billTimers = new Set();
     let disposed = false;
@@ -96,18 +123,16 @@
     const modelMap = computed(() => new Map(models.value.map((m) => [m.model, m])));
     const fmtBillUsd = (v) => {
       if (v == null || !Number.isFinite(Number(v))) return "—";
-      const n = Number(v);
-      if (n === 0) return "$0";
-      if (n >= 0.01) return "$" + n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
-      return "$" + n.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+      return usageAmount(Number(v)).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
     };
-    const fmtUnitPx = (v) => (v == null || !Number.isFinite(Number(v))) ? "—" : "$" + Number(v).toFixed(4).replace(/\.?0+$/, "") + " / M";
+    const fmtUnitPx = (v) => (v == null || !Number.isFinite(Number(v))) ? "—" : fmtBillUsd(v) + " / M";
     const fetchTurnBill = async (turn, retry = true, ticket = history.ticket()) => {
-      if (disposed || !turn || !turn.rid || turn.teamId || turn.bill || billLoading[turn.rid]) return;
+      if (disposed || !turn || !turn.rid || turn.teamId || turn.bill || billLoading.has(turn.rid)) return;
       const rid = turn.rid;
-      billLoading[rid] = true;
+      billLoading.add(rid);
       try {
-        const r = await api("GET", "/usage" + qs({ request_id: rid, limit: 1 }));
+        const r = await api("GET", "/usage" + qs({ request_id: rid, limit: 1 }), undefined,
+          { timeout: 20000, signal: requests.signal });
         if (disposed) return;
         const row = r?.recent?.[0];
         if (row) {
@@ -141,7 +166,7 @@
       } catch (e) {
         /* 静默降级为本地估算 */
       } finally {
-        billLoading[rid] = false;
+        billLoading.delete(rid);
       }
     };
     const billOf = (t) => {
@@ -153,6 +178,7 @@
       let ratio = multiplier.value ?? 1, tier = null;
       let iTok = 0, oTok = 0, crTok = 0, cwTok = 0, ctxTok = 0;
       let px = null, perPrice = null, units = null, listCost = null, actualCost = null;
+      let writes = b?.writes;
       let frt = t.frt, ms = t.ms;
       if (b && b.settled) {
         settled = true;
@@ -174,13 +200,12 @@
         if (b.frt != null) frt = b.frt;
         if (b.ms != null) ms = b.ms;
       } else {
-        const u = t.usage || {};
-        const promptTotal = Number(u.prompt_tokens || 0);
-        crTok = Number(u.prompt_tokens_details?.cached_tokens || u.cache_read_input_tokens || 0);
-        cwTok = Number(u.cache_creation_input_tokens || 0);
-        iTok = Math.max(0, promptTotal - crTok - cwTok);
-        oTok = Number(u.completion_tokens || 0);
-        ctxTok = promptTotal;
+        const u = previewUsage(t.usage || {});
+        crTok = u.cacheRead;
+        cwTok = u.cacheWrite;
+        iTok = u.i;
+        oTok = u.o;
+        ctxTok = u.ctx;
         free = mode === "free";
         perReq = mode === "per_request";
         if (perReq && m?.per_request_price != null) {
@@ -190,8 +215,11 @@
           actualCost = free ? 0 : perPrice * ratio;
         } else if (!perReq && m && (m.input_price != null || m.output_price != null)) {
           px = { i: m.input_price, o: m.output_price, cr: m.cache_read_price, cw: m.cache_write_price };
+          const baseWrite = px.cw ?? px.i;
+          writes = cacheWriteParts({...u, px:{...px, cw30:baseWrite, cw12:baseWrite == null ? null : baseWrite * 2}});
           const raw = (iTok * (Number(px.i) || 0) + oTok * (Number(px.o) || 0)
-            + crTok * (Number(px.cr ?? px.i) || 0) + cwTok * (Number(px.cw ?? px.i) || 0)) / 1e6;
+            + crTok * (Number(px.cr ?? px.i) || 0)
+            + writes.reduce((sum, part) => sum + part.tokens * (Number(part.price) || 0), 0)) / 1e6;
           listCost = raw;
           actualCost = free ? 0 : raw * ratio;
         }
@@ -230,7 +258,7 @@
             sub: p != null ? fmtBillUsd((crTok * Number(p)) / 1e6) : "—",
           });
         }
-        for (const part of b?.writes ?? cacheWriteParts({cacheWrite:cwTok, px})) {
+        for (const part of writes ?? cacheWriteParts({cacheWrite:cwTok, px})) {
           rows.push({
             label: part.label,
             unit: fmtUnitPx(part.price),
@@ -251,13 +279,14 @@
       const tps = oTok > 0 && ms > 0 ? (oTok / (ms / 1000)) : null;
       const ctxPct = ctxMax && ctxTok > 0 ? Math.min(100, (ctxTok / ctxMax) * 100) : null;
       const badge = !settled ? "估算" : free ? "免费" : "已结算";
-      const shortCost = free ? "免费" : (actualCost != null ? fmtBillUsd(actualCost) : (oTok || iTok ? kf(iTok + crTok + cwTok + oTok) + " tok" : "账单"));
+      const costText = free ? "免费" : fmtBillUsd(actualCost);
+      const listText = listCost != null && actualCost != null && listCost !== actualCost ? fmtBillUsd(listCost) : "";
+      const shortCost = free || actualCost != null ? costText : (oTok || iTok ? kf(iTok + crTok + cwTok + oTok) + " tok" : "账单");
       return {
-        settled, mode, free, perReq, ratio, tier, badge, shortCost,
-        costText: free ? "免费" : fmtBillUsd(actualCost),
-        listText: listCost != null && actualCost != null && Math.abs(listCost - actualCost) > 1e-8 ? fmtBillUsd(listCost) : "",
+        settled, mode, free, perReq, ratio, tier, badge, shortCost, costText,
+        listText: listText === costText ? "" : listText,
         segs, rows, iTok, oTok, crTok, cwTok, ctxTok, ctxMax, ctxPct,
-        frt, ms, tps, loading: !!(t.rid && billLoading[t.rid]),
+        frt, ms, tps, loading: billLoading.has(t.rid),
       };
     };
     const turnBills = computed(() => turns.value.map((t) =>
@@ -268,6 +297,7 @@
     watch([() => history.storageKey, () => history.activeId], () => { billSheetTurn.value = null; });
     onUnmounted(() => {
       disposed = true;
+      requests.abort();
       billTimers.forEach((id) => clearTimeout(id));
       billTimers.clear();
       if (mobileMq) {

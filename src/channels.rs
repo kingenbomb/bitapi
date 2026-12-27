@@ -1702,6 +1702,10 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 Ok(result)
             }
             ("DELETE", [name]) => {
+                tx.execute(
+                    "DELETE FROM pool_test_plans WHERE account_id IN (SELECT id FROM accounts WHERE channel=?)",
+                    [*name],
+                )?;
                 let n = tx.execute("DELETE FROM accounts WHERE channel=?", [*name])?;
                 tx.execute("DELETE FROM channels WHERE name=?", [*name])?;
                 let mut limits = key_groups(tx)?;
@@ -1792,6 +1796,47 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_channel_retires_only_its_account_plans() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO channels(name,base_url) VALUES('east',''),('west','');
+             INSERT INTO accounts(id,channel,identity) VALUES(1,'east','a'),(2,'west','b'),(3,'east','c');
+             INSERT INTO pool_test_plans(account_id,model,interval_seconds,enabled,next_run)
+             VALUES(1,'demo',300,1,900),(2,'demo',300,1,900),(3,'demo',300,0,900);
+             INSERT INTO pool_test_results(account_id,created_at,model,result) VALUES(1,600,'demo','{}');
+             INSERT INTO usage_logs(user_id,channel,upstream_account_id,created_at) VALUES(1,'east',3,600);",
+        )?;
+        let cx = Call {
+            method: "DELETE".into(),
+            path: "/api/admin/channels/east".into(),
+            q: Default::default(),
+            headers: Default::default(),
+            ip: [127, 0, 0, 1].into(),
+            body: Value::Null,
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: None,
+        };
+        assert_eq!(handle(&c, &cx, &["east"], 1)?["accounts_deleted"], 2);
+        assert_eq!(
+            rows(&c, "SELECT account_id FROM pool_test_plans", [])?,
+            vec![json!({"account_id":2})]
+        );
+        assert_eq!(
+            scalar(&c, "SELECT account_id FROM pool_test_results", [])?,
+            1
+        );
+        assert_eq!(
+            scalar(&c, "SELECT upstream_account_id FROM usage_logs", [])?,
+            3
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn single_probe_reloads_only_its_channel_and_donated_aliases() -> Result<()> {

@@ -10,6 +10,10 @@
 
 客户端可对 `/v1/responses` 和 `/backend-api/codex/responses` 使用 HTTP 或 WebSocket。原生工具仅路由到能保留其语义的渠道。开启工具命名空间展开后，服务会还原返回事件中的工具名，遇到同名冲突会拒绝请求。续接绑定调用身份，WebSocket 与 HTTP 共用计费。
 
+请求多份对话回答时，请使用 `/v1/chat/completions` 并传 `n > 1`。调度前会排除只支持单份回答的原生 GPT、Responses 和 Anthropic Messages 渠道。候选全部被排除，或在 Responses、Messages 入口请求多份回答时，返回 HTTP 400，不预占费用。
+
+Chat 流仅收到角色声明或用量就结束，或上游将 `finish_reason` 标为 `error`、`failed` 时，网关记录失败。Responses 的取消、排队和进行中状态不能作为成功终帧。转换为 Chat 时，终帧可以补全已发送前缀之后的正文、推理和工具参数。
+
 原生 GPT 按用户、密钥和分组隔离会话。客户端可传 `prompt_cache_key`，或依次使用 `session_id`、`x-session-id`、`x-codex-session-id` 请求头。网关取首个非空值，结合授权范围和上游账号生成会话标识，未指定时按授权范围生成。相同会话优先复用同渠道、同优先级内的账号，`previous_response_id` 续聊优先使用原账号。上游是否命中提示缓存以实际用量为准。
 
 OpenAI 兼容和 Anthropic Messages 对话在同一渠道、同一优先级内优先复用账号。网关按用户、密钥、分组和对外模型区分请求，再取 `prompt_cache_key` 或请求头 `session_id`、`x-session-id`、`x-codex-session-id` 中首个非空值区分会话。未传时按上述授权范围与模型选号。渠道权重、并发、限速、分组、可用状态和额度仍然生效。普通 Chat 上游在输出前明确返回 HTTP 503 时也可换号，网络超时或输出中断不重放。复用账号不能保证上游命中缓存。

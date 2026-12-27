@@ -261,7 +261,7 @@
         reads.latest = request;
         return request;
       };
-      let testOpenSeq = 0;
+      let testOpenSeq = 0, historyRequestSeq = 0;
       const loadTestModels = (row, detect = false, mode = "cached") => {
         if (!row || row.channel_type !== "gpt") return Promise.resolve();
         const seq = testOpenSeq;
@@ -414,6 +414,7 @@
         return Array.from(updates.values()).some(update => !update.synced);
       };
       const reload = async (forceSync = false, refreshChannels = true) => {
+        clearTimeout(reloadTimer);
         const seq = ++requestSeq;
         // The winning page inherits outstanding refreshes, even if a new
         // filter takes over while options or channel groups are loading.
@@ -481,9 +482,23 @@
       };
       const queueReload = (delay = 0) => { clearTimeout(reloadTimer); reloadTimer = setTimeout(()=>reload(false,false), delay); };
       const clearSelection = () => { selected.value = []; allResults.value = false; };
-      watch(() => JSON.stringify(filters), () => {
-        page.value = 1; clearSelection(); writePreference("filters-v2", filters); queueReload(300);
-      });
+      // Invalidate the old page immediately. Only the next network read is
+      // debounced, so neither layout can select rows outside the new filters.
+      watch(() => ({ ...filters }), (next, before) => {
+        page.value = 1;
+        clearSelection();
+        if (!initialized) return;
+        requestSeq++;
+        pendingPage = null;
+        rows.value = []; total.value = 0;
+        loading.value = true; error.value = "";
+        if (Object.keys(next).some(key => key !== "status" && next[key] !== before[key])) {
+          summary.value = { totals: {}, categories: summary.value.categories, channels: [] };
+          updatedAt.value = 0;
+        }
+        queueReload(300);
+      }, { flush: "sync" });
+      watch(filters, () => writePreference("filters-v2", filters));
       watch([page, pageSize], () => queueReload());
       watch(() => JSON.stringify(sort), () => { page.value = 1; queueReload(); });
       watch(autoSecs, (v) => { countdown.value = v; writePreference("auto", v); });
@@ -562,12 +577,8 @@
       const resetFilters = () => Object.keys(filters).forEach((k) => { if (k !== "pool_kind") filters[k] = k === "q" ? "" : null; });
       const switchPool = (kind) => {
         if (filters.pool_kind === kind) return;
-        if (initialized) requestSeq++;
-        rows.value = []; total.value = 0;
-        summary.value = {totals:{},categories:summary.value.categories,channels:[]};
         resetFilters(); filters.pool_kind = kind;
         hidden.value = readPreference("hidden-v2-" + kind, defaultHidden(kind));
-        clearSelection(); page.value = 1;
       };
       const drainSync = () => {
         while (!destroyed && syncActive < 2 && syncQueue.length) {
@@ -728,14 +739,6 @@
       };
       const changeColumn = (key, checked) => { hidden.value = checked ? hidden.value.filter((k) => k !== key) : hidden.value.concat(key); };
       const updateSort = (s) => { sort.key = s && s.order ? s.columnKey : "id"; sort.order = s && s.order === "ascend" ? "asc" : "desc"; };
-      const previewTargets = async (ids, pool_kind) => {
-        const targets = [];
-        for (let start = 0; start < ids.length; start += 500) {
-          const page = await api("POST", root + "/preview", { ids: ids.slice(start, start + 500), filters: {pool_kind} });
-          targets.push(...page.targets);
-        }
-        return targets;
-      };
       const selectingAll = ref(false);
       let selectionSeq = 0;
       // Clear, manual checks and failed-only retries all replace the selection.
@@ -809,15 +812,25 @@
       };
       const openBatch = async (action, ids = null) => {
         const seq = ++batchRequestSeq;
+        const current = () => !destroyed && seq === batchRequestSeq && batch.show;
         batch.action = action; batch.targets = []; batch.results = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
         batch.pool_kind = filters.pool_kind;
-        batchFields.group_ids=false;
-        batchForm.group_ids=[];
+        if (batch.edit) {
+          for (const key of Object.keys(batchFields)) batchFields[key] = false;
+          Object.assign(batchForm, blankForm());
+        }
         batch.show = true; busy.value = "preview";
         try {
-          const targets = await previewTargets(ids || selected.value.slice(), batch.pool_kind);
-          if (seq === batchRequestSeq && batch.show) batch.targets = targets;
-        } catch (e) { if (seq === batchRequestSeq) batch.error = e.message; }
+          const chosen = ids || selected.value.slice(), targets = [];
+          for (let start = 0; start < chosen.length; start += 500) {
+            const page = await api("POST", root + "/preview", {
+              ids: chosen.slice(start, start + 500), filters: { pool_kind: batch.pool_kind },
+            });
+            if (!current()) return;
+            targets.push(...page.targets);
+          }
+          batch.targets = targets;
+        } catch (e) { if (current()) batch.error = e.message; }
         finally { if (seq === batchRequestSeq) busy.value = ""; }
       };
       const runBatch = async () => {
@@ -845,7 +858,7 @@
         } finally { batch.running = false; }
       };
       const openDetails = async (row, tab = "info") => {
-        const seq = ++detailRequestSeq;
+        const seq = ++detailRequestSeq, historySeq = ++historyRequestSeq;
         detail.row = row; detail.tab = tab; detail.show = true; detail.stats = null; detail.history = []; detail.plan = null; detail.error = ""; detail.loading = true;
         Object.assign(planForm, { model: "", interval_seconds: 3600, enabled: false });
         const aid = row.id;
@@ -853,7 +866,8 @@
         try {
           const [, s, t] = await Promise.all([readDetailAccount(aid), api("GET", root + "/accounts/" + aid + "/stats"), api("GET", root + "/accounts/" + aid + "/tests"), catalog]);
           if (!detail.show || detail.row.id !== aid || seq !== detailRequestSeq) return;
-          detail.stats = s; detail.history = t.history; detail.plan = t.plan;
+          detail.stats = s; detail.plan = t.plan;
+          if (historySeq === historyRequestSeq) detail.history = t.history;
           Object.assign(planForm, { model: t.plan ? t.plan.model : (planOptions.value[0]?.value || ""), interval_seconds: t.plan ? t.plan.interval_seconds : 3600, enabled: !!(t.plan && t.plan.enabled) });
         } catch (e) { if (seq === detailRequestSeq) detail.error = e.message; }
         finally { if (seq === detailRequestSeq) detail.loading = false; }
@@ -898,13 +912,14 @@
         // Refreshes must not hold the test button or hide a completed answer.
         loadTestModels(row, false, "refresh");
         reload();
+        if (!showingAccount(aid)) return;
+        const historySeq = ++historyRequestSeq;
+        const current = () => historySeq === historyRequestSeq && showingAccount(aid);
         try {
-          if (detail.show && detail.row.id === aid) {
-            const history = await api("GET", root + "/accounts/" + aid + "/tests");
-            if (detail.show && detail.row.id === aid) detail.history = history.history;
-          }
+          const history = await api("GET", root + "/accounts/" + aid + "/tests");
+          if (current()) detail.history = history.history;
         }
-        catch (e) { if (detail.show && detail.row.id === aid) detail.error = e.message; }
+        catch (e) { if (current()) detail.error = e.message; }
       };
       const savingPlan = ref(false);
       const planBusy = computed(() => detail.loading || !!modelLoading[detail.row?.id] || !!modelScan(detail.row).running);

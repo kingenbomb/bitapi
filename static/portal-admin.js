@@ -3761,6 +3761,12 @@
         return trend();
       },([stats,[channels,work]])=>{
         pending.value=work;
+        // Use the same exact ID for the label, Vue row key and log link.
+        if (stats.latest_call_detail) P.restoreRecordIds(stats.latest_call_detail, ["user_id"]);
+        for (const row of stats.top_users || []) {
+          P.restoreRecordIds(row, ["user_id"]);
+          row.key = row.user_id ?? row.key;
+        }
         d.value=stats;
         updatedAt.value=Date.now()/1000;
         poolChannels.value=channels.channels || [];
@@ -3833,13 +3839,13 @@
       const userCols = [
         { title: "用户", key: "email", minWidth: 220, render: (r) => stack(
             h("a", { class:"console-text-link",title:"查看近 7 天调用",href:adminLink("logs",{user_id:r.key,hours:168}) },
-              r.key<0 ? "历史主体 #"+(-r.key) : r.email || ("#" + r.key)),
+              r.key<0 ? recordSubject(r.key) : r.email || ("#" + r.key)),
             "#" + r.key + (r.display_name ? " · " + r.display_name : "") +
               (r.status && r.status !== "active" ? " · 已禁用" : "")) },
       ].concat(aggCols("").slice(1));
 
       return Object.assign({ d, days, cards, pending, cachePanel, refreshDashboard:()=>{s.reload();cachePanel.value?.load();}, poolChannels, poolError, pool, updatedAt, availableCount,
-        month:computed(()=>w("month")),aggCols,userCols,nf,adminLink,MONO,absTime,usageAmount:P.usageAmount,last,lastLink },s);
+        month:computed(()=>w("month")),aggCols,userCols,nf,adminLink,MONO,absTime,usageAmount:P.usageAmount,last,lastLink,recordSubject },s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
@@ -3860,7 +3866,7 @@
   <a class="desk-recent" :href="lastLink" :title="last?.request_id || '查看调用记录'">
     <Ic name="history" :size="18"/>
     <div><b>最近调用 <time v-if="last" :title="absTime(last.created_at)">{{absTime(last.created_at).slice(5)}}</time></b>
-      <span v-if="last">{{last.user_id>0?'用户 #'+last.user_id:last.user_id<0?'历史主体 #'+(-last.user_id):'未记录用户'}} · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}}</span>
+      <span v-if="last">{{last.user_id>0 || last.user_id<0 ? recordSubject(last.user_id) : '未记录用户'}} · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}}</span>
       <span v-else>暂无调用记录</span>
     </div>
   </a>

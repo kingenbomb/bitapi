@@ -207,7 +207,12 @@ fn usage(u: &Value) -> Value {
     }
     let mut chat = json!({"prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],"total_tokens":u["total_tokens"],
         "prompt_tokens_details":u["input_tokens_details"],"completion_tokens_details":u["output_tokens_details"]});
-    for field in ["prompt_cache_hit_tokens", "prompt_cache_miss_tokens"] {
+    for field in [
+        "prompt_cache_hit_tokens",
+        "prompt_cache_miss_tokens",
+        "cache_write_tokens",
+        "cache_write_tokens_details",
+    ] {
         if let Some(value) = u.get(field) {
             chat[field] = value.clone();
         }
@@ -216,7 +221,11 @@ fn usage(u: &Value) -> Value {
 }
 fn finish(r: &Value) -> &'static str {
     if r["status"] == "incomplete" {
-        "length"
+        if r["incomplete_details"]["reason"] == "content_filter" {
+            "content_filter"
+        } else {
+            "length"
+        }
     } else if r["output"]
         .as_array()
         .is_some_and(|a| a.iter().any(|i| i["type"] == "function_call"))
@@ -226,28 +235,98 @@ fn finish(r: &Value) -> &'static str {
         "stop"
     }
 }
-pub(super) fn completion(r: &Value) -> Result<Value> {
+// A delta can span several terminal content parts. Emit only a matching
+// prefix's remainder, never splice in an unrelated replacement.
+fn append_remaining(out: &mut String, parts: Option<&Vec<Value>>, mut sent: &str) {
+    for part in parts.into_iter().flatten() {
+        let s = text(part.get("text").unwrap_or(&part["refusal"]));
+        if let Some(tail) = s.strip_prefix(sent) {
+            out.push_str(tail);
+            sent = "";
+        } else if let Some(rest) = sent.strip_prefix(s) {
+            sent = rest;
+        } else {
+            break;
+        }
+    }
+}
+
+// Some providers stream text but supply tools or reasoning only at the end.
+fn message(r: &Value, sent: Option<&Decoder>) -> Result<Value> {
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut calls = vec![];
-    for item in r["output"].as_array().ok_or_else(invalid)? {
-        match text(&item["type"]){
-            "function_call"=>calls.push(json!({"id":item["call_id"],"type":"function","function":{"name":item["name"],"arguments":item["arguments"]}})),
-            "message"=>for p in item["content"].as_array().into_iter().flatten(){content.push_str(text(p.get("text").unwrap_or(&p["refusal"])))},
-            "reasoning"=>for p in item["summary"].as_array().into_iter().flatten(){reasoning.push_str(text(&p["text"]))},
-            _=>()
+    let mut next = sent.map_or(0, |d| d.tools.len());
+    for (key, item) in r["output"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .enumerate()
+    {
+        let prefix = |field| sent.and_then(|d| d.sent(key, field)).unwrap_or_default();
+        match text(&item["type"]) {
+            "function_call" => {
+                if let Some(tool) = sent.and_then(|d| d.tools.get(&(key as i64))) {
+                    if let Some(tail) =
+                        text(&item["arguments"]).strip_prefix(tool.arguments.as_str())
+                        && !tail.is_empty()
+                    {
+                        calls.push(json!({"index":tool.index,"function":{"arguments":tail}}));
+                    }
+                    continue;
+                }
+                let mut call = json!({"id":item["call_id"],"type":"function","function":{"name":item["name"],"arguments":item["arguments"]}});
+                if sent.is_some() {
+                    call["index"] = json!(next);
+                    next += 1;
+                }
+                calls.push(call);
+            }
+            "message" => {
+                append_remaining(&mut content, item["content"].as_array(), prefix("content"));
+            }
+            "reasoning" => {
+                let parts = item["summary"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| item["content"].as_array());
+                append_remaining(&mut reasoning, parts, prefix("reasoning_content"));
+            }
+            _ => (),
         }
     }
-    let mut msg = json!({"role":"assistant","content":content});
+    let mut msg = json!({});
+    if sent.is_none_or(|d| d.fields.is_empty() && d.tools.is_empty()) {
+        msg["role"] = json!("assistant");
+        msg["content"] = Value::String(content);
+    } else if !content.is_empty() {
+        msg["content"] = Value::String(content);
+    }
     if !reasoning.is_empty() {
-        msg["reasoning_content"] = json!(reasoning);
+        msg["reasoning_content"] = Value::String(reasoning);
     }
     if !calls.is_empty() {
-        msg["tool_calls"] = json!(calls);
+        msg["tool_calls"] = Value::Array(calls);
     }
+    Ok(msg)
+}
+pub(super) fn completion(r: &Value) -> Result<Value> {
+    let msg = message(r, None)?;
     Ok(
         json!({"id":r["id"],"object":"chat.completion","model":r["model"],"created":r["created_at"],"choices":[{"index":0,"message":msg,"finish_reason":finish(r)}],"usage":usage(&r["usage"])}),
     )
+}
+fn validate_result(r: &Value) -> Result<()> {
+    // Compatible providers may omit status. An explicit nonterminal state
+    // must never become a successful reply just because output exists.
+    if !r["output"].is_array()
+        || !r["error"].is_null()
+        || !r["status"].is_null()
+            && !matches!(r["status"].as_str(), Some("completed" | "incomplete"))
+    {
+        return Err(super::provider_error(invalid(), &r["error"]));
+    }
+    Ok(())
 }
 pub(super) fn terminal(e: &Value) -> Result<bool> {
     match text(&e["type"]) {
@@ -259,8 +338,9 @@ pub(super) fn terminal(e: &Value) -> Result<bool> {
         "response.cancelled" => Err(invalid().with_log_reason("上游取消了响应")),
         "response.completed" | "response.incomplete" => {
             let r = &e["response"];
-            if !r["output"].is_array() || !r["error"].is_null() || r["status"] == "failed" {
-                return Err(super::provider_error(invalid(), &r["error"]));
+            validate_result(r)?;
+            if (e["type"] == "response.incomplete") != (r["status"] == "incomplete") {
+                return Err(invalid());
             }
             Ok(true)
         }
@@ -277,13 +357,25 @@ pub(super) fn frame(v: &Value) -> String {
     format!("event: {}\ndata: {v}\n\n", text(&v["type"]))
 }
 
+struct ToolDelta {
+    index: usize,
+    arguments: String,
+}
 #[derive(Default)]
 pub(super) struct Decoder {
     id: String,
-    indexes: HashMap<i64, usize>,
-    emitted: bool,
+    tools: HashMap<i64, ToolDelta>,
+    fields: HashMap<(Option<u64>, &'static str), String>,
 }
 impl Decoder {
+    fn sent(&self, index: usize, field: &'static str) -> Option<&str> {
+        // Older providers omit output_index on single-message streams.
+        self.fields
+            .get(&(Some(index as u64), field))
+            .or_else(|| self.fields.get(&(None, field)))
+            .map(String::as_str)
+    }
+
     pub(super) fn chat(&mut self, v: &Value, model: &str, done: bool) -> Result<Option<Value>> {
         let mut delta = json!({});
         let item = &v["item"];
@@ -294,30 +386,42 @@ impl Decoder {
         }
         match text(&v["type"]) {
             "response.created" => delta["role"] = json!("assistant"),
-            "response.output_text.delta" | "response.refusal.delta" => {
-                delta["content"] = v["delta"].clone()
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                delta["reasoning_content"] = v["delta"].clone()
+            kind @ ("response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta") => {
+                let field = if kind.starts_with("response.reasoning") {
+                    "reasoning_content"
+                } else {
+                    "content"
+                };
+                if !text(&v["delta"]).is_empty() {
+                    self.fields
+                        .entry((v["output_index"].as_u64(), field))
+                        .or_default()
+                        .push_str(text(&v["delta"]));
+                }
+                delta[field] = v["delta"].clone()
             }
             "response.output_item.added" if item["type"] == "function_call" => {
-                let idx = self.indexes.len();
-                self.indexes.insert(key, idx);
+                let idx = self.tools.len();
+                self.tools.insert(
+                    key,
+                    ToolDelta {
+                        index: idx,
+                        arguments: String::new(),
+                    },
+                );
                 delta["tool_calls"] = json!([{"index":idx,"id":item["call_id"],"type":"function","function":{"name":item["name"],"arguments":""}}]);
             }
             "response.function_call_arguments.delta" => {
-                let idx = self.indexes.get(&key).ok_or_else(invalid)?;
-                delta["tool_calls"] = json!([{"index":idx,"function":{"arguments":v["delta"]}}]);
+                let tool = self.tools.get_mut(&key).ok_or_else(invalid)?;
+                tool.arguments.push_str(text(&v["delta"]));
+                delta["tool_calls"] =
+                    json!([{"index":tool.index,"function":{"arguments":v["delta"]}}]);
             }
-            _ if done => {
-                if !self.emitted {
-                    delta = completion(r)?["choices"][0]["message"].clone()
-                }
-            }
+            _ if done => delta = message(r, Some(self))?,
             _ => return Ok(None),
-        }
-        if v["type"] != "response.created" {
-            self.emitted = true;
         }
         let mut data = json!({"object":"chat.completion.chunk","model":model,"id":self.id,"created":now(),"choices":[{"index":0,"delta":delta,"finish_reason":done.then(||finish(r))}]});
         if done {
@@ -471,7 +575,7 @@ fn append(field: &mut Value, part: &Value) -> Result<()> {
 
 impl ChatChoice {
     fn feed(&mut self, choice: &Value) -> Result<()> {
-        if !self.finish.is_null() || choice["finish_reason"] == "error" {
+        if !self.finish.is_null() || failed_choice(choice) {
             return Err(invalid());
         }
         let delta = &choice["delta"];
@@ -530,7 +634,10 @@ pub(super) async fn identify(
             return Err(invalid());
         }
         prefix.extend_from_slice(&chunk);
-        let start = prefix.trim_ascii_start();
+        let start = prefix
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(&prefix)
+            .trim_ascii_start();
         if start.starts_with(b"{") {
             break "application/json";
         }
@@ -559,18 +666,21 @@ pub(super) async fn identify(
         .into())
 }
 
+pub(super) fn is_event_stream(res: &reqwest::Response) -> bool {
+    res.headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
 pub(super) async fn collect_chat(
     res: reqwest::Response,
     limit: usize,
     expected: u64,
 ) -> Result<Value> {
     let res = identify(res, limit).await?;
-    if !res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/event-stream"))
-    {
+    if !is_event_stream(&res) {
         return Err(invalid());
     }
     let mut output = json!({"object":"chat.completion"});
@@ -635,17 +745,10 @@ pub(super) async fn collect(res: reqwest::Response) -> Result<Value> {
 }
 pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Result<Value> {
     let res = identify(res, limit).await?;
-    if !res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|s| s.to_str().ok())
-        .is_some_and(|s| s.starts_with("text/event-stream"))
-    {
+    if !is_event_stream(&res) {
         let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
             .map_err(|_| invalid())?;
-        if !r["output"].is_array() || !r["error"].is_null() || r["status"] == "failed" {
-            return Err(super::provider_error(invalid(), &r["error"]));
-        }
+        validate_result(&r)?;
         return Ok(r);
     }
     let mut src = res.bytes_stream();
@@ -659,9 +762,9 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
         }
         for &byte in chunk.iter() {
             if let Some(data) = parser.push(byte)? {
-                let event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
+                let mut event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
                 if terminal(&event)? {
-                    return Ok(event["response"].clone());
+                    return Ok(event["response"].take());
                 }
             }
         }
@@ -674,6 +777,49 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn responses_reject_unfinished_results_even_when_output_exists() {
+        let json_reply =
+            |r: &Value| axum::http::Response::new(reqwest::Body::from(r.to_string())).into();
+        for status in ["cancelled", "queued", "in_progress", "failed"] {
+            let r = json!({"status":status,"output":[]});
+            assert!(collect(json_reply(&r)).await.is_err());
+            assert!(terminal(&json!({"type":"response.completed","response":r})).is_err());
+        }
+        let partial = json!({"status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}});
+        assert_eq!(collect(json_reply(&partial)).await.unwrap(), partial);
+        assert!(terminal(&json!({"type":"response.incomplete","response":partial})).unwrap());
+        assert_eq!(finish(&partial), "length");
+        assert!(terminal(&json!({"type":"response.completed","response":partial})).is_err());
+        assert!(terminal(&json!({"type":"response.completed","response":{"output":[]}})).unwrap());
+    }
+
+    #[tokio::test]
+    async fn streaming_collectors_match_the_media_type_without_case_or_parameters() {
+        let stream = |body: String| {
+            axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, "Text/Event-Stream; charset=utf-8")
+                .body(reqwest::Body::from(body))
+                .unwrap()
+                .into()
+        };
+        let r = json!({"status":"completed","output":[]});
+        let event = json!({"type":"response.completed","response":r});
+        assert_eq!(collect(stream(frame(&event))).await.unwrap(), r);
+        let chat =
+            json!({"id":"chat","choices":[{"delta":{"content":"yes"},"finish_reason":"stop"}]});
+        let reply = collect_chat(stream(format!("data: {chat}\n\ndata: [DONE]\n\n")), 1024, 1)
+            .await
+            .unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "yes");
+        let mut other = stream(String::new());
+        other.headers_mut().insert(
+            header::CONTENT_TYPE,
+            "text/event-stream-other".parse().unwrap(),
+        );
+        assert!(!is_event_stream(&other));
+    }
+
+    #[tokio::test]
     async fn missing_content_type_preserves_json_and_split_sse_with_limits() {
         let untyped = |body| axum::http::Response::new(body).into();
         let reply = json!({"id":"ok","status":"completed","output":[]});
@@ -684,6 +830,16 @@ mod tests {
         let chunks = futures_util::stream::iter([
             Ok::<_, std::io::Error>(Bytes::from_static(b"da")),
             Ok(Bytes::from(format!("ta: {event}\n\n"))),
+        ]);
+        let sse = untyped(reqwest::Body::wrap_stream(chunks));
+        assert_eq!(collect_limit(sse, 256).await.unwrap(), reply);
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"\xef")),
+            Ok(Bytes::from_static(b"\xbb\xbf")),
+            Ok(Bytes::from_static(b"eve")),
+            Ok(Bytes::from(format!(
+                "nt: response.completed\ndata: {event}\n\n"
+            ))),
         ]);
         let sse = untyped(reqwest::Body::wrap_stream(chunks));
         assert_eq!(collect_limit(sse, 256).await.unwrap(), reply);
@@ -772,5 +928,136 @@ mod tests {
         let chunk = dec.chat(&ev, "m", true).unwrap().unwrap();
         assert_eq!(chunk["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(chunk["usage"]["completion_tokens"], 3);
+        let last = &chunk["choices"][0]["delta"];
+        assert!(last.get("content").is_none());
+        assert_eq!(last["tool_calls"][0]["index"], 0);
+        assert_eq!(last["tool_calls"][0]["id"], "c1");
+        assert_eq!(last["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn filtered_responses_keep_the_stop_reason_across_both_bridges() {
+        let r = json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"},
+            "output":[{"type":"message","content":[{"type":"refusal","refusal":"declined"}]}]});
+        let chat = completion(&r).unwrap();
+        assert_eq!(chat["choices"][0]["finish_reason"], "content_filter");
+        for wire in [Wire::Messages, Wire::Responses] {
+            let mut bridge = Bridge::new(wire, &Value::Null, "m");
+            bridge.feed(&chat).unwrap();
+            let (events, reply) = bridge.complete(&Value::Null, 0, 0).unwrap();
+            if wire == Wire::Messages {
+                assert_eq!(reply["stop_reason"], "refusal");
+                assert!(events.contains("refusal"));
+            } else {
+                assert_eq!(reply["status"], "incomplete");
+                assert_eq!(reply["incomplete_details"], r["incomplete_details"]);
+                assert!(events.contains("response.incomplete"));
+            }
+        }
+    }
+
+    #[test]
+    fn response_cache_write_lifetimes_survive_both_chat_bridges() {
+        let split = json!({"ttl_30m_tokens":30,"ttl_12h_tokens":50});
+        let r = json!({"output":[],"usage":{"input_tokens":110,"output_tokens":2,
+            "cache_write_tokens":85,"cache_write_tokens_details":split}});
+        let chat = completion(&r).unwrap();
+        let meter = pricing::Usage::upstream(&chat["usage"], 1);
+        assert_eq!(
+            (meter.input, meter.write, meter.ttls),
+            (25, 85, Some((30, 50)))
+        );
+        for wire in [Wire::Messages, Wire::Responses] {
+            let mut bridge = Bridge::new(wire, &Value::Null, "m");
+            bridge.feed(&chat).unwrap();
+            let (events, reply) = bridge.complete(&chat["usage"], 0, 0).unwrap();
+            let u = &reply["usage"];
+            assert!(events.contains("ttl_12h_tokens"));
+            if wire == Wire::Messages {
+                assert_eq!(u["input_tokens"], 25);
+                assert_eq!(u["cache_creation_input_tokens"], 85);
+                assert_eq!(u["cache_write_tokens_details"], split);
+            } else {
+                assert_eq!(u["input_tokens"], 110);
+                assert_eq!(u["input_tokens_details"]["cache_write_tokens"], 85);
+                assert_eq!(
+                    u["input_tokens_details"]["cache_write_tokens_details"],
+                    split
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_appends_matching_utf8_and_tool_suffixes_only() {
+        let tool = json!({"type":"function_call","call_id":"a","name":"f","arguments":""});
+        let mut dec = Decoder::default();
+        for ev in [
+            json!({"type":"response.output_item.added","output_index":0,"item":tool}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{"}),
+            json!({"type":"response.output_text.delta","output_index":1,"delta":"你好"}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":2,"delta":"original"}),
+        ] {
+            dec.chat(&ev, "m", false).unwrap().unwrap();
+        }
+        let ev = json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"function_call","call_id":"a","name":"f","arguments":"{}"},
+            {"type":"message","content":[{"text":"你"},{"text":"好世界"}]},
+            {"type":"reasoning","summary":[{"text":"replacement"}]}
+        ]}});
+        let chunk = dec.chat(&ev, "m", true).unwrap().unwrap();
+        let delta = &chunk["choices"][0]["delta"];
+        assert_eq!(
+            delta["tool_calls"],
+            json!([{"index":0,"function":{"arguments":"}"}}])
+        );
+        assert_eq!(delta["content"], "世界");
+        assert!(delta.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn terminal_fills_only_missing_tool_arguments_and_reasoning() {
+        let tool =
+            |id: &str| json!({"type":"function_call","call_id":id,"name":"run","arguments":"{}"});
+        let r = json!({"status":"completed","output":[
+            {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"why"}]},
+            tool("a"),tool("b"),tool("c"),
+            {"type":"message","content":[{"type":"output_text","text":"first"}]},
+            {"type":"message","content":[{"type":"output_text","text":"second"}]}
+        ]});
+        let chat = completion(&r).unwrap();
+        assert_eq!(chat["choices"][0]["message"]["reasoning_content"], "why");
+        assert!(
+            chat["choices"][0]["message"]["tool_calls"][0]
+                .get("index")
+                .is_none()
+        );
+        let mut dec = Decoder::default();
+        for i in [1usize, 2] {
+            let ev =
+                json!({"type":"response.output_item.added","output_index":i,"item":r["output"][i]});
+            let chunk = dec.chat(&ev, "m", false).unwrap().unwrap();
+            assert_eq!(
+                chunk["choices"][0]["delta"]["tool_calls"][0]["index"],
+                i - 1
+            );
+        }
+        let ev =
+            json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"});
+        dec.chat(&ev, "m", false).unwrap().unwrap();
+        let ev = json!({"type":"response.output_text.delta","output_index":4,"delta":"first"});
+        dec.chat(&ev, "m", false).unwrap().unwrap();
+        let ev = json!({"type":"response.completed","response":r});
+        let chunk = dec.chat(&ev, "m", true).unwrap().unwrap();
+        let delta = &chunk["choices"][0]["delta"];
+        assert_eq!(delta["reasoning_content"], "why");
+        assert_eq!(delta["content"], "second");
+        assert_eq!(
+            delta["tool_calls"],
+            json!([
+                {"index":0,"function":{"arguments":"{}"}},
+                {"index":2,"id":"c","type":"function","function":{"name":"run","arguments":"{}"}}
+            ])
+        );
     }
 }

@@ -53,7 +53,8 @@ let savedGptPlan = { ...savedPlan };
 let planAccount = fixtures[1], nextPlanAccount, nextPlanDetection, failedDetection = false;
 let manualCatalog, nextList;
 let nextPause = null;
-let nextSync = null, nextStats = null;
+let nextSync = null, nextStats = null, nextHistory = null;
+let actionCompleted = false;
 let nextTest = null, nextCatalog = null, nextProxyTest = null;
 let availableModels = [{ id: "fixture-model", test_status: "verified" }, { id: "fixture-new-model", test_status: "busy" },
   ...Array.from({ length: 6 }, (_, index) => ({ id: "fixture-upstream-" + index, test_status: "untested" })),
@@ -62,6 +63,17 @@ const api = async (method, url, body, options) => {
   calls.push({ method, url, body, options });
   const pathname = url.split("?")[0];
   const query = new URLSearchParams(url.split("?")[1]);
+  if (pathname.endsWith("/gpt-actions/preview")) return { action: body.action, request_id: "fixture-review" };
+  if (pathname.endsWith("/gpt-actions/execute")) {
+    assert.equal(body.request_id, "fixture-review");
+    assert.equal(body.confirmed, true);
+    actionCompleted = true;
+    return { ok: true };
+  }
+  if (pathname.endsWith("/gpt-actions")) {
+    if (actionCompleted) throw new Error("fixture history unavailable");
+    return { history: [] };
+  }
   const matching = allFixtures.filter(r => (!query.get("pool_kind") || r.pool_kind === query.get("pool_kind")) &&
     (!query.get("channel") || r.channel === query.get("channel")));
   if (pathname.endsWith("/options")) return { channels: [{ name: "gpt", channel_type: "gpt", pool_kinds: ["account"], loaded: true, can_proxy: true },
@@ -96,6 +108,7 @@ const api = async (method, url, body, options) => {
     else savedPlan = plan;
     return { ok: true };
   }
+  if (pathname.endsWith("/tests") && nextHistory) { const pending = nextHistory; nextHistory = null; return pending; }
   if (pathname.endsWith("/tests")) return { history: [], plan: pathname.endsWith("/4/tests") ? savedPlan : pathname.endsWith("/2/tests") ? savedGptPlan : null };
   if (pathname.endsWith("/accounts/2") && method === "GET") {
     if (nextPlanAccount) { const pending=nextPlanAccount; nextPlanAccount=null; return pending; }
@@ -127,7 +140,12 @@ const api = async (method, url, body, options) => {
   if (nextList) return nextList(matching);
   return { accounts: matching, total: matching.length, generated_at: 1 };
 };
-context.window.BitPortal = { api, narrow: V.ref(false), qs: value => "?" + new URLSearchParams(Object.entries(value).filter(([, v]) => v != null && v !== "")), msg: { success() {}, error(e) { throw Error(e); } },
+const shared = fs.readFileSync(path.join(repo, "static/portal-shared.js"), "utf8");
+const queryStart = shared.indexOf("  function qs(");
+const downloadStart = shared.indexOf("  function download(", queryStart);
+assert.ok(queryStart >= 0 && downloadStart > queryStart);
+vm.runInContext(shared.slice(queryStart, downloadStart), context);
+context.window.BitPortal = { api, narrow: V.ref(false), qs: context.qs, msg: { success() {}, error(e) { throw Error(e); } },
   BASE: "", token: () => "cookie", authHeaders: () => ({ "X-CSRF-Token": "fixture-csrf" }), clearToken() {},
   nf: n => String(n || 0), usd: n => "$" + Number(n || 0).toFixed(4), MONO: {}, C: {},
   poolStateLabel: row => row.status_label,
@@ -147,7 +165,9 @@ vm.runInContext(fs.readFileSync(path.join(repo, "static/portal-gpt.js"), "utf8")
 vm.runInContext(fs.readFileSync(path.join(repo, "static/portal-pool.js"), "utf8"), context);
 const component = context.window.BitPortalPool.Pool;
 assert.equal(context.window.BitPortalAdmin.Admin.components.Pool, component);
-component.render = V.compile(component.template, { decodeEntities: text => text });
+for (const entry of [component, context.window.BitPortalGPT.Operations]) {
+  entry.render = V.compile(entry.template, { decodeEntities: text => text });
+}
 const node = (type, text = "") => ({ type, text, children: [], props: {}, parent: null });
 const renderer = V.createRenderer({
   createElement: type => node(type), createText: text => node("text", text), createComment: text => node("comment", text),
@@ -170,8 +190,7 @@ app.config.errorHandler = error => { throw error; };
 const target = node("root");
 const textOf = n => n.text + n.children.map(textOf).join(" ");
 (async () => {
-  const shared = fs.readFileSync(path.join(repo, "static/portal-shared.js"), "utf8");
-  const apiSource = shared.slice(shared.indexOf("  const transportErrors ="), shared.indexOf("  /* 查询串"));
+  const apiSource = shared.slice(shared.indexOf("  const transportErrors ="), queryStart);
   for (const phase of ["headers", "body"]) {
     const timed = { BASE: "", Blob, AbortController, setTimeout, clearTimeout, token: () => "cookie", authHeaders: () => ({}), clearToken() {}, location: {} };
     timed.fetch = (_, options) => phase === "headers"
@@ -309,6 +328,21 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.equal(Object.keys(request.body.versions).length, 3);
   assert.equal(request.body.pool_kind, "account");
   instance.batch.show = false;
+  await instance.openBatch("edit", [1]);
+  Object.assign(instance.batchFields, { priority: true, note: true, group_ids: true, proxy_id: true });
+  Object.assign(instance.batchForm, { priority: 12, note: "first draft", group_ids: [11], proxy_id: 77 });
+  instance.batch.show = false;
+  await instance.openBatch("edit", [2]);
+  assert.equal(Object.values(instance.batchFields).some(Boolean), false, "cancelled edits must not follow a new selection");
+  assert.equal(instance.batchForm.note, "");
+  assert.equal(instance.batchForm.proxy_id, null);
+  instance.batchFields.concurrency = true;
+  instance.batchForm.concurrency = 4;
+  await instance.runBatch();
+  const secondEdit = calls.findLast(call => call.url.endsWith("/bulk")).body;
+  assert.deepEqual(Array.from(secondEdit.ids), [2]);
+  assert.deepEqual({ ...secondEdit.changes }, { concurrency: 4 });
+  instance.batch.show = false;
   await instance.openDetails(instance.rows[0], "stats"); await V.nextTick();
   assert.equal(instance.detail.stats.summary.requests, 892);
   instance.detail.stats.summary.requests = 0; await V.nextTick();
@@ -379,6 +413,29 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert(textOf(target).includes("Hello from the selected model!"));
   assert.equal(calls.find(call => /\/accounts\/\d+\/test$/.test(call.url)).body.model, "manual-fixture-model");
   assert.equal(calls.find(call => /\/accounts\/\d+\/test$/.test(call.url)).options.timeout, 35000);
+  for (const reopen of [false, true]) {
+    const oldHistory = Promise.withResolvers();
+    nextHistory = oldHistory.promise;
+    const previousTest = instance.runTest();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(nextHistory, null);
+    assert.equal(instance.test.running, false);
+    nextHistory = { history: [{ id: 2, ok: true, reply: "newest answer", elapsed_ms: 125 }] };
+    if (reopen) {
+      instance.test.show = false;
+      instance.detail.show = false;
+      await instance.openDetails(instance.rows[0], "tests");
+      await instance.openTest(instance.rows[0]);
+      oldHistory.reject(new Error("obsolete history error"));
+    } else {
+      await instance.runTest();
+      oldHistory.resolve({ history: [{ id: 1, ok: true, reply: "obsolete answer", elapsed_ms: 200 }] });
+    }
+    await previousTest; await V.nextTick();
+    assert.equal(instance.detail.error, "");
+    assert.equal(instance.detail.history[0].reply, "newest answer");
+    assert.ok(textOf(target).includes("newest answer"));
+  }
   let finishTest, finishCatalog;
   nextTest = new Promise(resolve => { finishTest = resolve; });
   const testing = instance.runTest();
@@ -910,14 +967,40 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.equal(instance.allResults, true);
   assert.equal(instance.selectingAll, false);
   instance.clearSelection();
+  const oldPage = Promise.withResolvers();
+  nextList = () => oldPage.promise;
+  const listing = instance.reload(false, false);
+  nextList = null;
   let resolveStaleSelection;
   nextPreview = new Promise(resolve => { resolveStaleSelection = resolve; });
   const selecting = instance.selectAllResults();
   instance.filters.q = "changed filter";
   await V.nextTick();
+  assert.equal(instance.rows.length, 0, "previous filter results must not remain selectable during debounce");
+  oldPage.resolve({ accounts: [fixtures[1]], total: 1, generated_at: 2 });
+  await listing; await V.nextTick();
+  assert.equal(instance.rows.length, 0, "a previous page must not repopulate the new filter");
+  assert.equal(instance.total, 0);
+  assert.equal(instance.loading, true);
   resolveStaleSelection({ ids: [99], count: 1 });
   await selecting;
   assert.equal(instance.selected.length, 0, "stale selection must not cross filter scopes");
+  instance.filters.q = "all";
+  await V.nextTick();
+  const startSearch = calls.length;
+  await instance.reload(false, false);
+  await instance.selectAllResults();
+  const search = calls.slice(startSearch);
+  for (const path of ["/admin/pool", "/admin/pool/summary"]) {
+    const request = search.find(call => call.url.split("?")[0] === path);
+    assert.equal(new URLSearchParams(request.url.split("?")[1]).get("q"), "all");
+  }
+  assert.equal(search.find(call => call.url.endsWith("/preview")).body.filters.q, "all");
+  instance.filters.q = "";
+  await V.nextTick();
+  await instance.reload(false, false);
+  assert.equal(instance.rows.length, 3);
+  assert.equal(instance.loading, false);
   let resolveOldPreview;
   nextPreview = new Promise(resolve => { resolveOldPreview = resolve; });
   const oldPreview = instance.openBatch("delete", [1]);
@@ -927,6 +1010,19 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.equal(instance.batch.action, "pause");
   assert.equal(instance.batch.targets[0].id, 2, "late preview must not replace the current operation targets");
   instance.batch.show = false;
+  for (const replaced of [false, true]) {
+    const firstChunk = Promise.withResolvers(), start = calls.length;
+    nextPreview = firstChunk.promise;
+    const abandoned = instance.openBatch("edit", Array.from({ length: 1001 }, (_, i) => i + 1));
+    instance.batch.show = false;
+    if (replaced) await instance.openBatch("pause", [2]);
+    firstChunk.resolve({ targets: [{ id: 1 }], count: 1 });
+    await abandoned;
+    const previewSizes = calls.slice(start).filter(call => call.url.endsWith("/preview")).map(call => call.body.ids.length);
+    assert.deepEqual(previewSizes, replaced ? [500, 1] : [500], "closed previews must stop requesting subsequent chunks");
+    assert.deepEqual(Array.from(instance.batch.targets, row => row.id), replaced ? [2] : []);
+    instance.batch.show = false;
+  }
   let resolveSync;
   nextSync = new Promise(resolve => { resolveSync = resolve; });
   const syncing = instance.syncAccount(instance.rows[0], true);
@@ -1057,6 +1153,24 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   await instance.reload();
   assert.equal(instance.total,1);
   assert(!instance.channelsOnly);
+  // A completed operation must refresh its account even if history is unavailable.
+  instance.switchPool("account");
+  await instance.reload();
+  await instance.openDetails(instance.rows[0], "gpt");
+  await new Promise(resolve => setImmediate(resolve));
+  const actionButton = label => nodesOf(target).find(n => n.props.onClick && textOf(n).trim() === label);
+  await actionButton("预览使用 1 张重置券").props.onClick();
+  await V.nextTick();
+  const confirmation = nodesOf(target).find(n => n.props["onUpdate:checked"] && textOf(n).includes("确认执行并消耗"));
+  confirmation.props["onUpdate:checked"](true);
+  await V.nextTick();
+  const beforeExecution = calls.length;
+  await actionButton("确认执行").props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!actionButton("确认执行"), "a completed review must no longer offer execution");
+  assert.ok(textOf(target).includes("操作已完成"));
+  assert.ok(textOf(target).includes("fixture history unavailable"));
+  assert.ok(calls.slice(beforeExecution).some(c => c.method === "GET" && c.url.endsWith("/accounts/1")));
   app.unmount();
   console.log("Production Vue compile, GPT row fields, category scope, late sync, cross-page selection, preview, batch execution and details passed.");
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });

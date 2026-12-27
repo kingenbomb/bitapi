@@ -99,7 +99,7 @@ async fn chat_events(res: reqwest::Response) -> Result<Value> {
                 return Err(invalid());
             }
             let choice = &frame["choices"][0];
-            if choice["finish_reason"] == "error" {
+            if failed_choice(choice) {
                 return Err(invalid());
             }
             let delta = &choice["delta"];
@@ -236,13 +236,8 @@ async fn probe(
         return Ok(json!({"ok":false,"error_code":code,"error":format!("上游返回 HTTP {code}")}));
     }
     let data = if responses || (stream && r.provider == "gpt") {
-        if stream
-            && !response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("text/event-stream"))
-        {
+        let response = super::codex::identify(response, PROBE_LIMIT).await?;
+        if stream && !super::codex::is_event_stream(&response) {
             return Ok(json!({"ok":false,"error":"上游未返回流式响应"}));
         }
         super::codex::completion(&super::codex::collect_limit(response, PROBE_LIMIT).await?)?
@@ -268,7 +263,7 @@ async fn probe(
             reply = text(&msg["reasoning"]).to_owned();
         }
     }
-    if reply.trim().is_empty() || !data["error"].is_null() {
+    if reply.trim().is_empty() || !data["error"].is_null() || failed_choice(&data["choices"][0]) {
         return Ok(json!({"ok":false,"error":"上游响应无有效内容"}));
     }
     if !r.secret.is_empty() {

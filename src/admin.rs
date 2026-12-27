@@ -655,6 +655,7 @@ pub(crate) fn sources(c: &Connection, cx: &Call, user: &Value) -> Result<Value> 
     let off = cx.n("offset", 0).max(0);
     let tx = c.unchecked_transaction()?;
     let request_key = usage_id_sql!("", "");
+    let order_status = checkout::ORDER_STATUS;
     let sql=format!("WITH work AS (
         SELECT 1 kind_order,'case' source,id,title,state,user_id,assignee FROM service_cases x WHERE x.user_id IS NOT ?1
         AND (({tickets}=1 AND x.kind='ticket') OR ({care}=1 AND x.kind IN ('refund','invoice','dispute','complaint','chargeback','difference')))
@@ -665,7 +666,7 @@ pub(crate) fn sources(c: &Connection, cx: &Call, user: &Value) -> Result<Value> 
                 OR id IN (SELECT case_id FROM service_invoices WHERE document=?2 OR red_document=?2)
                 OR order_no IN (SELECT out_trade_no FROM orders WHERE payment_trade_no=?2))) END
         UNION ALL SELECT 2,'receipt',id,out_trade_no,reason,NULL,NULL FROM payment_checks WHERE {finances}=1 AND reason<>'matched' AND CASE WHEN ?2='' THEN reviewer IS NULL ELSE out_trade_no=?2 OR trade_no=?2 END
-        UNION ALL SELECT 3,'order',id,out_trade_no,status,user_id,NULL FROM orders WHERE {finances}=1 AND CASE WHEN ?2='' THEN status IN ('paid','recharging') ELSE out_trade_no=?2 OR payment_trade_no=?2 END
+        UNION ALL SELECT 3,'order',id,out_trade_no,{order_status},user_id,NULL FROM orders o WHERE {finances}=1 AND CASE WHEN ?2='' THEN status IN ('paid','recharging') ELSE out_trade_no=?2 OR payment_trade_no=?2 END
         UNION ALL SELECT 4,'renewal',s.id,p.business_key,r.result,s.user_id,NULL FROM subscription_renewals r JOIN subscription_periods p ON p.id=r.period_id JOIN customer_subscriptions s ON p.subscription_id=s.id WHERE {finances}=1 AND CASE WHEN ?2='' THEN r.result<>'completed' AND p.id=s.current_period ELSE p.business_key=?2 END
         UNION ALL SELECT 5,'fund',id,action,state,user_id,NULL FROM wallet_changes WHERE {funds}=1 AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END
         UNION ALL SELECT 6,'usage',id,model,CASE WHEN billing_mode='unmetered' THEN 'rejected' ELSE 'settled' END,user_id,NULL FROM usage_logs WHERE {traces}=1 AND ?2<>'' AND ({request_key})=?2

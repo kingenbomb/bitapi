@@ -152,7 +152,7 @@ pub(super) fn targets(
     tx: &Connection,
     cx: &Call,
     selection: Selection<'_>,
-) -> Result<(i64, i64, Vec<Value>)> {
+) -> Result<(i64, Vec<Value>)> {
     let input = &cx.body;
     let offset = input["offset"].as_i64().unwrap_or(0);
     if !(0..=i32::MAX as i64).contains(&offset) {
@@ -162,12 +162,11 @@ pub(super) fn targets(
         Selection::Preview => (offset, 500),
         Selection::Export(_) => (0, i64::MAX),
     };
-    let (total, extent, items) = if !input["ids"].is_null() {
+    let (sql, args, order) = if !input["ids"].is_null() {
         let selected = ids(&input["ids"], MAX_SELECTION)?;
         let list = json!(selected).to_string();
         let kind = text(&input["filters"]["pool_kind"]);
         let stmt = "FROM json_each(?1) j JOIN accounts a ON a.id=j.value";
-        let total = scalar(tx, &format!("SELECT count(*) {stmt}"), [&list])?;
         if !matches!(kind, "" | "all")
             && scalar(
                 tx,
@@ -179,12 +178,11 @@ pub(super) fn targets(
         {
             return Err(Error::conflict("选择包含其他资源类型，请重新预览"));
         }
-        let rows = rows(
-            tx,
-            &format!("SELECT a.*,{TYPE} kind {stmt} ORDER BY j.key LIMIT ?2 OFFSET ?3"),
-            params![list, limit, offset],
-        )?;
-        (total, selected.len() as i64, rows)
+        (
+            format!("SELECT a.*,{TYPE} kind {stmt}"),
+            vec![Value::String(list)],
+            "j.key",
+        )
     } else {
         let loaded;
         let channels = match selection {
@@ -194,22 +192,31 @@ pub(super) fn targets(
             }
             Selection::Export(channels) => channels,
         };
-        let (sql, mut args) = filtered_query(tx, cx, channels)?;
-        let total = scalar(
+        let (sql, args) = filtered_query(tx, cx, channels)?;
+        (sql, args, "id DESC")
+    };
+    let page = rows(
+        tx,
+        &format!("{sql} ORDER BY {order} LIMIT ? OFFSET ?"),
+        params_from_iter(
+            args.iter()
+                .map(bind)
+                .chain([bind(&json!(limit)), bind(&json!(offset))]),
+        ),
+    )?;
+    // An export or a short final page already establishes the exact count.
+    // A request beyond the last page still needs the actual number of rows.
+    let size = page.len() as i64;
+    let total = if size < limit && (offset == 0 || size > 0) {
+        offset + size
+    } else {
+        scalar(
             tx,
             &format!("SELECT count(*) FROM ({sql})"),
             params_from_iter(args.iter().map(bind)),
-        )?;
-        args.push(json!(limit));
-        args.push(json!(offset));
-        let rows = rows(
-            tx,
-            &format!("{sql} ORDER BY id DESC LIMIT ? OFFSET ?"),
-            params_from_iter(args.iter().map(bind)),
-        )?;
-        (total, total, rows)
+        )?
     };
-    Ok((total, extent, items))
+    Ok((total, page))
 }
 pub(super) fn preview(c: &Connection, cx: &Call) -> Result<Value> {
     if cx.body["ids_only"] == true {
@@ -217,7 +224,7 @@ pub(super) fn preview(c: &Connection, cx: &Call) -> Result<Value> {
     }
     let offset = cx.body["offset"].as_i64().unwrap_or(0);
     let tx = c.unchecked_transaction()?;
-    let (total, extent, items) = targets(&tx, cx, Selection::Preview)?;
+    let (total, items) = targets(&tx, cx, Selection::Preview)?;
     let mut catalog = KeyCatalog::default();
     catalog.preload(&tx, &items)?;
     // Version the captured rows and channels after releasing the read snapshot.
@@ -238,7 +245,9 @@ pub(super) fn preview(c: &Connection, cx: &Call) -> Result<Value> {
         portal::preserve_large_ids(&mut target, &["id"]);
         targets.push(target);
     }
-    let next = (offset + 500 < extent).then_some(offset + 500);
+    // LIMIT and OFFSET apply after the join has excluded missing accounts.
+    let end = offset + targets.len() as i64;
+    let next = (end < total).then_some(end);
     Ok(json!({"targets":targets,"count":total,"truncated":next.is_some(),"next_offset":next}))
 }
 fn account(c: &Connection, aid: i64) -> Result<Value> {
@@ -711,6 +720,52 @@ fn verify(c: &Connection, row: &Value, b: &Value, catalog: &mut KeyCatalog) -> R
     {
         return Err(Error::conflict("账号在预览后发生变化，请重新预览"));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn preview_paginates_only_existing_accounts() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("../schema.sql"))?;
+    c.execute_batch(
+        "WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<501)
+         INSERT INTO accounts(id,channel,identity) SELECT id,'demo',id FROM ids;",
+    )?;
+    let mut cx = Call {
+        method: "POST".into(),
+        path: "/api/admin/pool/preview".into(),
+        q: Default::default(),
+        headers: Default::default(),
+        ip: [127, 0, 0, 1].into(),
+        body: json!({"ids":(1..=502).rev().collect::<Vec<_>>()}),
+        models: vec![],
+        session_uid: None,
+        audio: None,
+        image_edit: None,
+        upstream_ws: None,
+    };
+    let first = preview(&c, &cx)?;
+    assert_eq!(first["count"], 501);
+    assert_eq!(first["targets"][0]["id"], 501);
+    assert_eq!(first["next_offset"], 500);
+    cx.body["offset"] = first["next_offset"].clone();
+    let last = preview(&c, &cx)?;
+    assert_eq!(last["targets"][0]["id"], 1);
+    assert_eq!(last["truncated"], false);
+
+    cx.body["ids"].as_array_mut().unwrap().pop();
+    cx.body["offset"] = json!(0);
+    let exact = preview(&c, &cx)?;
+    assert_eq!(exact["count"], 500);
+    assert_eq!(exact["targets"].as_array().unwrap().len(), 500);
+    assert_eq!(exact["truncated"], false);
+    assert!(exact["next_offset"].is_null());
+    cx.body["offset"] = json!(501);
+    let beyond = preview(&c, &cx)?;
+    assert_eq!(beyond["count"], 500);
+    assert_eq!(beyond["targets"], json!([]));
+    assert!(beyond["next_offset"].is_null());
     Ok(())
 }
 

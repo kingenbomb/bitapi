@@ -128,6 +128,10 @@ pub trait Channels: Sync {
     fn transport(&self, channel: &Value) -> Option<&'static str>;
     fn needs_key(&self, channel: &Value) -> bool;
     fn tools(&self, provider: &str) -> bool;
+    /// Whether a Chat request can return more than one choice (n > 1).
+    fn multiple_choices(&self, _provider: &str) -> bool {
+        true
+    }
     fn send<'a>(
         &self,
         app: &'a App,

@@ -35,7 +35,7 @@
 | 请求 / 实扣 / 原价 / 失败率 / 平均响应 | `usage_logs`，失败 = `pricing_snapshot.end_reason` 不是 `done` |
 | 充值 | 已完成充值订单的笔数（排除订阅开通和升级）、美元额度、按原单位分列有凭据的实收（`pay_amount`），报价单独保留 |
 | 余额负债 | 所有用户 `balance` 之和 —— 这是你对用户的负债，不是收入 |
-| 钱的去向 | `credit_ledger` 按 `reason` 求和：`recharge` 充值、`redeem` 兑码、`plan` 套餐（购买是负数，取反）、`usage` 消费（取反）、赠出 = `checkin + signup + affiliate + admin(正数)` |
+| 钱的去向 | `credit_ledger` 按 `reason` 求和。`recharge` 充值、`redeem` 兑码、`plan` 套餐（购买是负数，取反）、`usage` 消费（取反）。赠出计入 `checkin`、`signup`、`affiliate` 和每笔正数 `admin`。手工扣减只影响流水净额。 |
 | 活跃 / 新增用户 | 有用量记录的去重用户数 / `users.created_at` |
 | 全站总 Token 数 | 所有历史 `usage_logs` 的输入 + 输出 + 缓存（沿用用量明细 `total_ctx` 口径），不受趋势图时间范围影响 |
 
@@ -52,6 +52,10 @@
 对应端点：`GET /api/admin/stats?days=14`、`GET /api/admin/usage`、`GET /api/admin/usage/export.csv`、`GET /api/admin/users?q=`。
 
 `GET /api/admin/stats` 返回全站最近调用，`GET /api/overview` 仅返回当前用户的最近调用。`latest_call` 保留原时间戳，`latest_call_detail` 提供用户编号、模型、调用时间、计量费用、请求号和结束原因。同秒有多条时取日志编号最大的一条，查不到明细时返回 `null`。从管理仪表盘点「最近调用」会按用户及已有请求号打开调用记录。
+
+`latest_call_detail` 和管理仪表盘的 `top_users` 各行保留数字字段 `user_id`。编号绝对值达到 2⁵³ 时另附 `user_id_str`，浏览器优先用这段十进制文本显示编号和打开该用户的调用记录。
+
+个人概览和计费信息分别在一次读快照中查询余额与用量。查询期间完成的结算在下次刷新时显示。
 
 ### 维护定价日历
 
@@ -77,12 +81,13 @@
 - 在「用户管理」用 `GET /api/admin/users` 组合 `q`、`group_id`（默认分组）、`role`、`status`、`verified` 和 `totp` 筛选。`include_activity=true` 仅为当页用户附上 `activity`，包含生效分组、个人密钥数量、最近调用及选定天数内的请求、输入输出与计量费用。团队调用按结算账户统计，团队页另按成员资格归集。无调用用户保留，最近调用为空。账号的累计消费和余额仍沿用账务数据。用 `days`、`scope`、`sort` 设置统计周期、用户范围及排序。
 - 在「后台设置 → API 端点」以 `PUT /api/admin/settings/endpoints` 保存 `api_endpoints`。每项包含名称与完整 HTTP(S) 地址，首项为默认值，清空后回落到当前站点。`GET /api/site` 向客户端公开地址。这里的地址供用户选择与复制，不改变内部上游路由。
 - 「调用日志」和「调用记录」的筛选汇总、总数与当页明细取自同一读快照。查询时新产生的调用在下一次刷新时显示。
+- 个人 `GET /api/usage` 的 `summary.by_model` 列出所选时段用过的全部模型。自选起止时间优先于快捷范围，包含 `since`、不含 `until`。模型、密钥和请求号等条件只缩小列表与 `totals` 的范围，便于直接切换模型。
 - `GET /api/usage` 和 `GET /api/admin/usage` 的列表响应包含 `total`、`limit`、`offset` 和 `totals.requests`。日志行的 `id`、`user_id`、`api_key_id`、`ledger_id`、管理端的 `upstream_account_id` 以及 `GET /api/keys` 中每把密钥的 `id` 保留数字类型。绝对值达到 2⁵³ 时，另附同名加 `_str` 的十进制文本。浏览器应优先使用该文本关联记录、筛选和导出，避免相邻 ID 被舍入成同一个数。后台用户和密钥 ID 使用有符号 64 位十进制整数，不带多余前导零。
 - 密钥列表的 `route_group_id` 和可选路由分组的 `id` 遵循相同规则。保存密钥分组和登录后在线试调时，`route_group_id` 和 `api_key_id` 可用规范十进制文本提交超大编号。试调仍按当前用户、密钥状态、有效期和权限检查。
 - `POST /api/keys` 和 `POST /api/teams/{team_id}/keys` 返回的顶层 `id` 指向第一把密钥。它与每项 `keys[].id` 都遵循上述 `id_str` 规则。批量创建后，使用所选项的编号打开试调。若创建响应不完整，先刷新列表确认创建结果，避免重复提交。
 - 日志详情链接的 `GET /api/admin/users` 和 `GET /api/admin/ledger/records` 也按上述规则提供用户、邀请人、当前操作人及流水编号。上游账号和分组筛选使用正整数。查询和 CSV 优先读取非空独立请求号，历史记录没有独立请求号时读取计价快照。
 - 个人「调用日志」和后台「调用记录」共用「列设置」。勾选显示字段、拖动表头或设置中的行排序，拖表头分隔线调整列宽，也可用上下按钮排序、输入像素值。两页分别保存在本机浏览器，点击「恢复默认」可重置。手机端按所选字段和顺序显示。
-- `GET /api/usage` 和 `GET /api/admin/usage` 的 `pricing_snapshot` 记录入站端点、上游标准路径、User-Agent、客户端 IP 和请求 ID。延迟自上而下为首字、总耗时、输出速度，Token 分列展示输入、输出、缓存读写。上游路径仅保留可识别的接口后缀。只有管理日志及其 CSV 提供上游响应头返回的 `upstream_request_id`。未采集的历史字段不补值。
+- `GET /api/usage` 和 `GET /api/admin/usage` 的 `pricing_snapshot` 记录入站端点、上游标准路径、User-Agent、客户端 IP 和请求 ID。延迟自上而下为首字、总耗时、输出速度，Token 分列展示输入、输出、缓存读写。上游路径仅保留可识别的接口后缀。只有管理日志及其 CSV 提供上游响应头返回的 `upstream_request_id`。未采集的历史字段不补值。调用时间缺失或超出可表示的日期范围时，CSV 保留该行并将 `time` 列留空。
 - 「调用记录」和 CSV 支持 `api_key_id`、`slow_ms` 和 `first_ms`。时间阈值单位为毫秒，严格大于阈值才命中。前者看总耗时，后者只看快照记录的首字延迟。`duration_samples` 和 `frt_samples` 分别为耗时、首字均值的样本数。非流式历史记录的完整响应时间仅供详情参考，不计入首字样本。文本条件修改后先查询再导出。
 - 「后台设置」支持 `/portal#/admin?tab=settings&section=mail` 等分区链接。草稿仅在当前页面内存中保留。提交前从 `GET /api/admin/settings` 重新比对可见值，`PATCH` 仅提交修改字段。预读或人机验证期间换号，页面会停止后续提交。比对无法排除读取后同时写入或只写密钥同时轮换的情况。恢复默认调用 `DELETE /api/admin/settings/{key}`，仅替换该项。邮件测试使用已保存的配置。
 - 在「号池管理」的上游渠道行选择优先级或权重，核对同名模型的路由后点击「保存路由」。账号池与 Key 池按渠道支持类型分别显示。号池的正常状态指上游账号状态，可调度数量另计，未加载渠道、暂停等因素会阻止调度。
@@ -281,6 +286,8 @@ BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 ### 代理与调用记录
 
 「代理池」位于 `/portal#/ops?tab=proxies`。管理员通过 `GET/POST /api/admin/proxy-pool` 查询、批量新增或编辑，通过 `POST /api/admin/proxy-pool/batch` 批量管理，使用 `POST /api/admin/proxy-pool/{id}/check` 检查连通性。地区和出口 IP 手动维护。账号编辑器也支持添加和测试代理。岗位成员继续按原授权查看脱敏绑定，导出前核对授权与引用版本。
+
+代理池、号池选项和绑定清单中的超大编号沿用 `_str` 规则。代理和关联账号的 `id` 附带 `id_str`，账号的 `proxy_id` 附带 `proxy_id_str`，新增或编辑返回的 `ids` 附带 `ids_str`。编辑、批量管理、绑定和导出时按十进制文本提交超大编号，普通编号仍提交整数。
 
 管理员通过「调用记录」查询实际落库的请求与费用。未落库的前置拒绝不计入请求统计，历史缺失的首字、切换过程和缓存数据不补造。原模型服务、推理追踪及告警与事件页面已移除。历史记录、通知和受权限控制的兼容接口保留。
 

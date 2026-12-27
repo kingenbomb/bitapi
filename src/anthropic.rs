@@ -148,11 +148,20 @@ fn usage(v: &Value) -> Value {
     };
     let mut input = i;
     let mut details = json!({});
-    for (source, target) in [
-        ("cache_read_input_tokens", "cached_tokens"),
-        ("cache_creation_input_tokens", "cache_write_tokens"),
+    let mut write = v["cache_creation_input_tokens"].as_u64();
+    if v["cache_write_tokens_details"].is_object() {
+        details["cache_write_tokens_details"] = v["cache_write_tokens_details"].clone();
+        // A complete split can be the only write count supplied. Chat's
+        // prompt_tokens must include writes before the meter subtracts them.
+        write = pricing::Usage::upstream(v, 1)
+            .reported_write
+            .map(|n| n as u64);
+    }
+    for (count, target) in [
+        (v["cache_read_input_tokens"].as_u64(), "cached_tokens"),
+        (write, "cache_write_tokens"),
     ] {
-        if let Some(count) = v[source].as_u64() {
+        if let Some(count) = count {
             input = input.saturating_add(count);
             details[target] = json!(count);
         }
@@ -365,4 +374,30 @@ pub async fn models(app: &App, base: &str, key: &str) -> Result<Value> {
         cursor = required(&v, "last_id")?.to_owned()
     }
     Ok(json!({"models":names}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_cache_write_split_is_included_exactly_once() {
+        let mut raw = json!({"input_tokens":25,"output_tokens":2,"cache_read_input_tokens":5,
+            "cache_write_tokens_details":{"ttl_30m_tokens":30,"ttl_12h_tokens":50}});
+        for total in [80, 85] {
+            if total == 85 {
+                raw["cache_creation_input_tokens"] = json!(total);
+            }
+            let chat = usage(&raw);
+            assert_eq!(chat["prompt_tokens"], 30 + total);
+            let meter = pricing::Usage::upstream(&chat, 1);
+            assert_eq!((meter.input, meter.read, meter.write), (25, 5, total));
+            assert_eq!(meter.ttls, Some((30, 50)));
+        }
+        raw["cache_creation_input_tokens"] = Value::Null;
+        raw["cache_write_tokens_details"]["ttl_12h_tokens"] = Value::Null;
+        let chat = usage(&raw);
+        assert_eq!(chat["prompt_tokens"], 30);
+        assert_eq!(pricing::Usage::upstream(&chat, 1).reported_write, None);
+    }
 }

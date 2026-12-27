@@ -245,7 +245,7 @@ pub(super) fn export(c: &Connection, cx: &Call) -> Result<Value> {
     } else {
         channels::load(&tx)?
     };
-    let (_, _, members) = batch::targets(&tx, cx, batch::Selection::Export(&channels))?;
+    let (_, members) = batch::targets(&tx, cx, batch::Selection::Export(&channels))?;
     if explicit {
         channels = selected_channels(&tx, &members)?;
     }

@@ -2,6 +2,14 @@
 use crate::{pricing::Usage, *};
 use std::collections::BTreeMap;
 
+pub(crate) fn reply_text(message: &Value) -> &Value {
+    if message["content"].is_null() || message["content"] == "" {
+        &message["refusal"]
+    } else {
+        &message["content"]
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Wire {
     Chat,
@@ -221,6 +229,10 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
     let measured = count.input > 0 || count.output > 0 || count.read > 0 || count.write > 0;
     let i = if measured { count.input } else { input };
     let o = if measured { count.output } else { output };
+    let split = count
+        .ttls
+        .filter(|&(a, b)| a >= 0 && b >= 0)
+        .map(|(a, b)| json!({"ttl_30m_tokens":a,"ttl_12h_tokens":b}));
     if wire == Wire::Messages {
         let mut v = json!({"input_tokens":i,"output_tokens":o});
         if count.reported_read.is_some() {
@@ -229,11 +241,8 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         if count.reported_write.is_some() {
             v["cache_creation_input_tokens"] = json!(count.write);
         }
-        if let Some((a, b)) = count.ttls
-            && a >= 0
-            && b >= 0
-        {
-            v["cache_write_tokens_details"] = json!({"ttl_30m_tokens":a,"ttl_12h_tokens":b});
+        if let Some(split) = split {
+            v["cache_write_tokens_details"] = split;
         }
         v
     } else {
@@ -248,6 +257,11 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         }
         if let Some(write) = count.reported_write {
             v["input_tokens_details"]["cache_write_tokens"] = json!(write);
+        }
+        if let Some(split) = split
+            && v["input_tokens_details"]["cache_write_tokens_details"].is_null()
+        {
+            v["input_tokens_details"]["cache_write_tokens_details"] = split;
         }
         if u["completion_tokens_details"].is_object() {
             v["output_tokens_details"] = u["completion_tokens_details"].clone();
@@ -332,7 +346,7 @@ impl Bridge {
                 "thinking",
                 m.get("reasoning_content").unwrap_or(&m["reasoning"]),
             ),
-            ("text", &m["content"]),
+            ("text", reply_text(m)),
         ] {
             if let Some(t) = val.as_str().filter(|t| !t.is_empty()) {
                 events += &self.delta(kind, kind, t, None)?;
@@ -508,30 +522,34 @@ impl Bridge {
         }
         self.base["usage"] = usage(self.wire, raw, input, output);
         if self.wire == Wire::Messages {
-            let stop = if self.finish == "length" {
-                "max_tokens"
-            } else if tools || self.finish == "tool_calls" {
-                "tool_use"
-            } else {
-                "end_turn"
+            let stop = match self.finish.as_str() {
+                "length" => "max_tokens",
+                "content_filter" => "refusal",
+                "tool_calls" => "tool_use",
+                _ if tools => "tool_use",
+                _ => "end_turn",
             };
             self.base["content"] = Value::Array(done);
             self.base["stop_reason"] = json!(stop);
             events+=&self.frame("message_delta",json!({"delta":{"stop_reason":stop,"stop_sequence":null},"usage":self.base["usage"]}));
             events += &self.frame("message_stop", json!({}));
         } else {
-            let incomplete = self.finish == "length";
-            if incomplete {
-                self.base["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            let reason = match self.finish.as_str() {
+                "length" => Some("max_output_tokens"),
+                "content_filter" => Some("content_filter"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                self.base["incomplete_details"] = json!({"reason":reason});
             }
-            self.base["status"] = json!(if incomplete {
+            self.base["status"] = json!(if reason.is_some() {
                 "incomplete"
             } else {
                 "completed"
             });
             self.base["output"] = Value::Array(done);
             events += &self.frame(
-                if incomplete {
+                if reason.is_some() {
                     "response.incomplete"
                 } else {
                     "response.completed"

@@ -23,23 +23,26 @@ async function page(name, storage = new Map(), keys, rate) {
     },
   };
   const context = vm.createContext({
-    window, console, AbortController, Event, File, setTimeout, clearTimeout,
+    window, console, AbortController, Event, File, TextDecoder, setTimeout, clearTimeout,
     localStorage:{getItem:k=>storage.get(k) ?? null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
     FileReader:class { readAsDataURL(file) {
       reads.push(()=>{ this.result='data:'+file.type+';base64,AQID'; this.onload(); });
     }},
-    fetch:async (url,init)=>{sent.push(JSON.parse(init.body));return {ok:true,headers:{get:()=>null}};},
-    readSSE:async (_response,delta)=>delta('reply',false),
+    fetch:async (url,init)=>{
+      sent.push(JSON.parse(init.body));
+      const frame={choices:[context.choice ?? {delta:{content:'reply'}}],usage:context.usage};
+      return new Response('data: '+JSON.stringify(frame)+'\n\ndata: [DONE]\n\n');
+    },
     routeParams:()=>new URLSearchParams(), POLICY:{}, qs:()=>'?id', listStart:'', Load:{}, SectionHead:{}, Ic:{}, PIcon:{},
     MONO:{}, SUBSTY:{}, nf:String, kf:String, go(){}, copy(){}, usageLink(){}, guideLink(){},
     priceBrief(){}, BASE:'', msg:{success(){},warning(){},error(err){throw Error(err);}},
-    async api(method,url,body) {
+    async api(method,url,body,options) {
       if(url==='/keys')return info;
       if(url==='/subscriptions')return {items:[]};
       if(url.startsWith('/models'))return {policy:'balance',rate_multiplier:rate,data:[model]};
       if(url==='/media/models')return {items:[model]};
       if(url==='/playground/media'){sent.push(body);return {request_id:'demo',data:[]};}
-      if(url.startsWith('/usage'))return {recent:[context.row]};
+      if(url.startsWith('/usage'))return context.loadBill ? context.loadBill(options) : {recent:[context.row]};
       throw Error(url);
     },
   });
@@ -50,21 +53,35 @@ async function page(name, storage = new Map(), keys, rate) {
   context.Vue = {...context.Vue,onUnmounted};
   const shared = read('portal-shared.js');
   vm.runInContext(shared.slice(shared.indexOf('  function isRecordId('),shared.indexOf('  function userLookup(')),context);
-  vm.runInContext(shared.slice(shared.indexOf('  function normUsage('),shared.indexOf('  const tpsOf =')),context);
+  vm.runInContext(shared.slice(shared.indexOf('  const chargeFormat ='),shared.indexOf('  const tpsOf =')),context);
   window.BitPortal = context.P = { UI:{components:{}}, nf:String, kf:String, api:context.api, qs:()=>'?id', keyRecords:context.keyRecords, loadKeys:context.loadKeys,
-    msg:context.msg, authHeaders:()=>({}), normUsage:context.normUsage, cacheWriteParts:context.cacheWriteParts };
+    msg:context.msg, authHeaders:()=>({}), normUsage:context.normUsage, cacheWriteParts:context.cacheWriteParts, usageAmount:context.usageAmount };
   context.useFetch=(loader,apply)=>{
     mounted.push(async()=>{const result=await loader();apply?.(result);});
     return {};
   };
   for(const file of ['chat-history','turn-bill','image-references'])vm.runInContext(read('ui/'+file+'.js'),context);
   const pages=read('portal-pages.js');
-  const source=pages.slice(pages.indexOf('  const '+name+' = {'),pages.indexOf(name==='Media'?'  window.BitPortalPages =':'  const Security ='));
+  const source=pages.slice(pages.indexOf(name==='Media'?'  const Media = {':'  async function readSSE('),pages.indexOf(name==='Media'?'  window.BitPortalPages =':'  const Security ='));
   const view=vm.runInContext(source+'\n'+name+'.setup()',context);
   for(const init of mounted)await init();
   await context.Vue.nextTick();
   return {view,sent,events,reads,fetched,context,storage};
 }
+
+test('playground preserves refusal text and displays each reasoning delta once',async()=>{
+  const {view,context}=await page('Playground');
+  context.choice={delta:{content:null,refusal:'declined',reasoning:'trace'},finish_reason:'content_filter'};
+  view.draft.value='first';
+  await view.send();
+  assert.equal(view.turns.value.at(-1).text,'declined');
+  assert.equal(view.turns.value.at(-1).reasoning,'trace');
+  context.choice={message:{content:'reply',refusal:'other',reasoning:'alias',reasoning_content:'trace'}};
+  view.draft.value='second';
+  await view.send();
+  assert.equal(view.turns.value.at(-1).text,'reply');
+  assert.equal(view.turns.value.at(-1).reasoning,'trace');
+});
 
 test('playground sends the selected key without rounding adjacent 64-bit IDs',async()=>{
   const ids=['9007199254740992','9007199254740993'];
@@ -128,6 +145,48 @@ test('tab deletion survives delayed saves, late bills and another turn',async()=
   assert.equal(storage.has(active.scope),false);
 });
 
+test('reopening the same conversation while settlement is loading refreshes its visible reply',async()=>{
+  const {view:p,context,storage}=await page('Playground');
+  p.draft.value='first';
+  await p.send();
+  const reply=p.turns.value[1];
+  reply.rid='late';
+  p.history.save();
+  context.row={billing_mode:'token',cost:0.25,actual_cost:0.25};
+  const pending=p.fetchTurnBill(reply);
+  p.clear();
+  p.history.selectSession(p.history.sessions[0]);
+  assert.notEqual(p.turns.value[1],reply);
+  await pending;
+  assert.equal(p.turnBills.value[1].settled,true);
+  assert.equal(p.turnBills.value[1].costText,'$0.25');
+  const reopened=await page('Playground',storage);
+  assert.equal(reopened.view.turnBills.value[1].costText,'$0.25');
+});
+
+test('a bill lookup has a deadline and a failed lookup can be retried',async()=>{
+  const {view:p,context}=await page('Playground');
+  let timeout,fail,calls=0;
+  context.loadBill=options=>new Promise((resolve,reject)=>{
+    calls++;
+    timeout=options?.timeout;
+    fail=reject;
+  });
+  p.turns.value=[{role:'assistant',ms:10,rid:'retry',model:'fixture'}];
+  const reply=p.turns.value[0];
+  const pending=p.fetchTurnBill(reply);
+  await p.fetchTurnBill(reply);
+  assert.equal(calls,1);
+  assert.equal(p.turnBills.value[0].loading,true);
+  fail(Error('timeout'));
+  await pending;
+  assert.equal(timeout,20000);
+  assert.equal(p.turnBills.value[0].loading,false);
+  context.loadBill=()=>({recent:[{billing_mode:'token',actual_cost:0.12}]});
+  await p.fetchTurnBill(reply);
+  assert.equal(p.turnBills.value[0].costText,'$0.12');
+});
+
 test('pending picker, paste, drop and URL reuse block generation until bytes are ready',async()=>{
   const {view:m,reads,sent,fetched}=await page('Media');
   const file=new File(['abc'],'ref.png',{type:'image/png'});
@@ -161,6 +220,33 @@ test('pending picker, paste, drop and URL reuse block generation until bytes are
   assert.equal(images.refs.length,0);
 });
 
+test('a stalled result download unlocks the image editor and allows another reference',async()=>{
+  const {view:m,context,reads}=await page('Media');
+  const errors=[];
+  context.msg.error=message=>errors.push(message);
+  let expire;
+  context.setTimeout=(fn,ms)=>{assert.equal(ms,20000);expire=fn;return 1;};
+  const fetch=context.window.fetch;
+  context.window.fetch=async (_url,{signal})=>new Response(new ReadableStream({
+    start(controller){signal.addEventListener('abort',()=>controller.error(signal.reason));},
+  }),{headers:{'content-type':'image/png'}});
+  const pending=m.images.useAsRef('/media/gen/stalled');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(m.images.locked,true);
+  assert.equal(typeof expire,'function');
+  expire();
+  await pending;
+  assert.match(errors[0],/超时/);
+  assert.equal(m.images.locked,false);
+  assert.equal(m.images.refs.length,0);
+  context.window.fetch=fetch;
+  const retry=m.images.useAsRef('/media/gen/ok');
+  await new Promise(resolve=>setImmediate(resolve));
+  reads.shift()();
+  await retry;
+  assert.equal(m.images.refs.length,1);
+});
+
 test('a zero rate remains zero in the playground and its provisional bill',async()=>{
   const {view:p}=await page('Playground',new Map(),[],0);
   assert.equal(p.multiplier.value,0);
@@ -169,6 +255,54 @@ test('a zero rate remains zero in the playground and its provisional bill',async
   assert.equal(bill.ratio,0);
   assert.equal(bill.listText,'$1');
   assert.equal(bill.costText,'$0');
+});
+
+test('a small settled charge remains visible in the turn total, trigger and breakdown',async()=>{
+  const {view:p,context}=await page('Playground');
+  context.row={billing_mode:'token',input_tokens:1,cost:0.00000015,actual_cost:0.00000015,
+    pricing_snapshot:{input_price:0.15,output_price:0.6,rate_multiplier:1}};
+  const turn={role:'assistant',rid:'small',ms:30,model:'fixture'};
+  await p.fetchTurnBill(turn);
+  p.turns.value=[turn];
+  const bill=p.turnBills.value[0];
+  assert.equal(bill.costText,'$0.00000015');
+  assert.equal(bill.shortCost,bill.costText);
+  assert.equal(bill.rows[0].sub,bill.costText);
+});
+
+test('streaming estimates keep cache reads, writes and uncached input separate',async()=>{
+  const {view:p,context}=await page('Playground');
+  Object.assign(p.models.value[0],{cache_read_price:0.1,cache_write_price:2});
+  const estimate=async usage=>{
+    context.usage=usage;
+    p.draft.value='price';
+    await p.send();
+    assert.equal(p.turns.value.at(-1).text,'reply');
+    return p.turnBills.value.at(-1);
+  };
+  for(const usage of [
+    {prompt_tokens:100,prompt_tokens_details:{cached_tokens:80,cache_write_tokens:10}},
+    {prompt_tokens:100,prompt_tokens_details:{cached_tokens:0},prompt_cache_hit_tokens:80,prompt_cache_miss_tokens:20,cache_write_tokens:10},
+    {input_tokens:10,cache_read_input_tokens:80,cache_creation_input_tokens:10},
+  ]){
+    const b=await estimate(usage);
+    assert.deepEqual([b.iTok,b.crTok,b.cwTok,b.ctxTok],[10,80,10,100]);
+    assert.equal(b.costText,'$0.000038');
+  }
+  const invalid=await estimate({prompt_tokens:100,prompt_cache_hit_tokens:80,prompt_cache_miss_tokens:30});
+  assert.deepEqual([invalid.iTok,invalid.crTok,invalid.cwTok],[100,0,0]);
+  const input={input_tokens:100,cache_write_tokens:10};
+  const zero=await estimate({...input,prompt_cache_hit_tokens:0});
+  assert.deepEqual([zero.iTok,zero.crTok,zero.cwTok,zero.ctxTok],[90,0,10,100]);
+  assert.equal(zero.costText,'$0.00011');
+  const missing=await estimate(input);
+  assert.deepEqual([missing.iTok,missing.crTok,missing.cwTok,missing.ctxTok],[100,0,10,110]);
+  assert.equal(missing.costText,'$0.00012');
+  const split=await estimate({prompt_tokens:100,prompt_tokens_details:{
+    cache_write_tokens_details:{ttl_30m_tokens:30,ttl_12h_tokens:50}}});
+  assert.deepEqual([split.iTok,split.cwTok],[20,80]);
+  assert.deepEqual(Array.from(split.rows,r=>r.sub),['$0.00002','$0.00006','$0.0002']);
+  assert.equal(split.costText,'$0.00028');
 });
 
 test('bill rows use frozen 30m and 12h rates, with base-price fallback for invalid splits',async()=>{

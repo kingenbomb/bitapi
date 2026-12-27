@@ -56,6 +56,12 @@ fn endpoint(s: &str) -> Result<Url> {
 pub(super) fn option() -> Value {
     json!({"name":"gpt","channel_type":"gpt","models":models(),"loaded":true,"capabilities":["chat"],"can_proxy":true,"pool_kinds":["account"]})
 }
+fn selected_proxy(b: &Value) -> Result<Option<i64>> {
+    b.get("proxy_id")
+        .filter(|id| !id.is_null())
+        .map(proxies::selected_id)
+        .transpose()
+}
 fn proxy(c: &Connection, id: Option<i64>) -> Result<String> {
     let Some(id) = id else {
         return Ok(String::new());
@@ -372,7 +378,7 @@ pub(crate) fn start(app: &App, c: &Connection, b: &Value, actor: i64) -> Result<
     if id.is_some() && !decode(&previous["meta"], json!({}))["parent_account_id"].is_null() {
         return Err(Error::bad("请在主账号上重新授权"));
     }
-    let pid = b["proxy_id"].as_i64().or(previous["proxy_id"].as_i64());
+    let pid = selected_proxy(b)?.or(previous["proxy_id"].as_i64());
     proxy(c, pid)?;
     let state = auth::random(32);
     let verifier = auth::random(48);
@@ -1036,7 +1042,7 @@ pub(crate) async fn pat(app: &App, b: &Value) -> Result<Value> {
     {
         return Err(Error::bad("请提供完整的 PAT"));
     }
-    let pid = b["proxy_id"].as_i64();
+    let pid = selected_proxy(b)?;
     let p = app.db.run(move |c| proxy(c, pid)).await?;
     let url = endpoint(&opt(
         "GPT_PAT_URL",

@@ -731,6 +731,49 @@ fn validate(c: &Connection, b: &Value) -> Result<Value> {
     }
     validate_fields(c, b)
 }
+
+fn validate_windows(windows: &Value) -> Result<()> {
+    if windows.is_null() {
+        return Ok(());
+    }
+    let windows = windows
+        .as_array()
+        .ok_or_else(|| Error::bad("时段规则无效"))?;
+    let minute = |v: &Value| {
+        Time::parse(text(v), format_description!("[hour]:[minute]"))
+            .map(|t| usize::from(t.hour()) * 60 + usize::from(t.minute()))
+            .map_err(|_| Error::bad("时段规则无效"))
+    };
+    const DAY: usize = 24 * 60;
+    let mut occupied = [false; DAY];
+    for w in windows {
+        let start = minute(&w["start"])?;
+        let end = if w["end"] == "24:00" {
+            DAY
+        } else {
+            minute(&w["end"])?
+        };
+        if start == end
+            || w["multiplier"].as_f64().is_none_or(|x| x < 0.)
+            || !(w["calendar"].is_null()
+                || w["calendar"] == "cn_weekday"
+                || w["calendar"] == "daily")
+        {
+            return Err(Error::bad("时段规则无效"));
+        }
+        // Both calendars include working days. A wrapped interval also occupies
+        // the minutes after midnight, with its end excluded.
+        let end = if end < start { end + DAY } else { end };
+        for i in start..end {
+            if occupied[i % DAY] {
+                return Err(Error::bad("时段不能重叠"));
+            }
+            occupied[i % DAY] = true;
+        }
+    }
+    Ok(())
+}
+
 fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
     let pattern = required(b, "model_pattern")?;
     if pattern.len() > 256
@@ -792,18 +835,7 @@ fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
             return Err(Error::bad("价格和倍率必须为非负数"));
         }
     }
-    for w in rules["windows"].as_array().into_iter().flatten() {
-        if w["multiplier"].as_f64().is_none_or(|x| x < 0.)
-            || !(w["calendar"].is_null()
-                || w["calendar"] == "cn_weekday"
-                || w["calendar"] == "daily")
-            || text(&w["start"]) >= "24:00"
-            || text(&w["end"]) > "24:00"
-            || w["start"] == w["end"]
-        {
-            return Err(Error::bad("时段规则无效"));
-        }
-    }
+    validate_windows(&rules["windows"])?;
     let mut upper = -1;
     for t in rules["tiers"].as_array().into_iter().flatten() {
         let min = int(&t["minimum"]);
@@ -1187,6 +1219,25 @@ mod tests {
             ),
             (20, Some(80), Some(7))
         );
+    }
+
+    #[test]
+    fn pricing_windows_reject_invalid_times_and_overlap_across_midnight() {
+        let night = json!({"start":"22:00","end":"06:00","multiplier":0.5});
+        let day = json!({"start":"06:00","end":"22:00","calendar":"cn_weekday","multiplier":2});
+        assert!(validate_windows(&json!([night, day])).is_ok());
+        let mut overlap = day.clone();
+        overlap["start"] = json!("05:59");
+        assert!(validate_windows(&json!([night, overlap])).is_err());
+        let mut overlap = day;
+        overlap["end"] = json!("22:01");
+        assert!(validate_windows(&json!([overlap, night])).is_err());
+        let mut full = json!({"start":"00:00","end":"24:00","multiplier":1});
+        assert!(validate_windows(&json!([full])).is_ok());
+        for invalid in ["", "1:00", "09:60", "24:00", "00:00:00"] {
+            full["start"] = json!(invalid);
+            assert!(validate_windows(&json!([full])).is_err());
+        }
     }
 
     #[test]

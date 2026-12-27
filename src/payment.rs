@@ -529,14 +529,19 @@ pub fn manage(c: &Connection, cx: &Call, uid: i64, tail: &[&str]) -> Result<Valu
     }
 }
 pub fn read(c: &Connection, uid: i64, number: &str) -> Result<Value> {
-    let order = one(
+    let mut order = one(
         c,
-        "SELECT * FROM orders WHERE out_trade_no=? AND user_id=?",
+        &format!(
+            "SELECT o.*, {} display_status FROM orders o WHERE o.out_trade_no=? AND o.user_id=?",
+            checkout::ORDER_STATUS
+        ),
         params![number, uid],
     )?;
-    if order.is_null() {
-        return Err(Error::missing());
-    }
+    let status = order
+        .as_object_mut()
+        .and_then(|row| row.remove("display_status"))
+        .ok_or_else(Error::missing)?;
+    order["status"] = status;
     Ok(json!({"order":order}))
 }
 async fn process(app: &App, uid: i64, oid: i64, query: bool) -> Result<Value> {
@@ -571,7 +576,8 @@ async fn process(app: &App, uid: i64, oid: i64, query: bool) -> Result<Value> {
                 })
                 .await;
         }
-        return Ok(item);
+        // A notification, cancellation or timeout can land during the query.
+        return app.db.run(move |c| checkout::details(c, uid, oid)).await;
     }
     let spec = decode(&q["terms"], json!({}));
     let title = format!(
@@ -695,4 +701,63 @@ pub async fn reconcile(app: &App) -> Result<()> {
         })
         .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_poll_and_lists_share_expiry_before_reconciliation() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        c.execute_batch(
+            "INSERT INTO orders(user_id,out_trade_no,amount,provider,status,expires_at)
+             VALUES(1,'due',1,'mock','pending',unixepoch()),(1,'paid',1,'mock','paid',1),
+                   (1,'open',1,'mock','pending',0),(2,'other',1,'mock','pending',unixepoch()+3600);",
+        )?;
+        let mut call = Call {
+            method: "GET".into(),
+            path: "/api/orders".into(),
+            q: Default::default(),
+            headers: Default::default(),
+            ip: [127, 0, 0, 1].into(),
+            body: Value::Null,
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: None,
+        };
+        let list = statements::orders(&c, &call, Some(1))?;
+        let orders = list["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 3);
+        for (item, expected) in orders.iter().zip(["pending", "paid", "expired"]) {
+            assert_eq!(item["status"], expected);
+            let poll = read(&c, 1, text(&item["out_trade_no"]))?;
+            assert_eq!(poll["order"]["status"], expected);
+            assert!(poll["order"].get("display_status").is_none());
+            assert_eq!(
+                checkout::details(&c, 1, int(&item["id"]))?["status"],
+                expected
+            );
+        }
+        call.path = "/api/admin/orders".into();
+        call.q.insert("status".into(), "expired".into());
+        let filtered = statements::orders(&c, &call, None)?;
+        assert_eq!(filtered["orders"].as_array().unwrap(), &orders[2..]);
+        call.path = "/api/ops/desk/sources".into();
+        call.q.clear();
+        call.q.insert("q".into(), "due".into());
+        let desk = admin::sources(&c, &call, &json!({"id":1,"role":"admin"}))?;
+        assert_eq!(desk["items"][0]["source"], "order");
+        assert_eq!(desk["items"][0]["state"], "expired");
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM orders WHERE status='pending'", [])?,
+            3
+        );
+        Ok(())
+    }
 }

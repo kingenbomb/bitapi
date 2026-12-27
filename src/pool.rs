@@ -1142,12 +1142,16 @@ fn options(c: &Connection) -> Result<Value> {
         "SELECT id,name,key_access,status FROM groups ORDER BY id",
         [],
     )?;
-    for group in &mut groups {
-        portal::preserve_large_ids(group, &["id"]);
+    let mut proxies = rows(
+        c,
+        "SELECT id,name,enabled FROM pool_proxies ORDER BY id",
+        [],
+    )?;
+    for row in groups.iter_mut().chain(&mut proxies) {
+        portal::preserve_large_ids(row, &["id"]);
     }
     Ok(
-        json!({"channels":channels.into_values().collect::<Vec<_>>(),"groups":groups,
-        "proxies":rows(c,"SELECT id,name,enabled FROM pool_proxies ORDER BY id",[])?}),
+        json!({"channels":channels.into_values().collect::<Vec<_>>(),"groups":groups,"proxies":proxies}),
     )
 }
 // Use the same fields and time boundary for the account filters and for
@@ -2172,7 +2176,10 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
         for (key, map) in &mut costs {
             item[*key]=map.remove(&aid).unwrap_or(json!({"requests":0,"tokens":0,"cost":0,"user_cost":0,"standard_cost":0,"costed":0}));
         }
-        portal::preserve_large_ids(&mut item, &["id", "parent_account_id", "group_ids"]);
+        portal::preserve_large_ids(
+            &mut item,
+            &["id", "parent_account_id", "group_ids", "proxy_id"],
+        );
         accounts.push(item);
     }
     if id.is_some() {
@@ -2324,11 +2331,14 @@ impl AccountFields {
                     return Err(Error::bad("名称或备注无效"));
                 }
                 "proxy_id" if !value.is_null() => {
+                    let id = proxies::selected_id(value)?;
                     proxy_available = scalar(
                         c,
                         "SELECT count(*) FROM pool_proxies WHERE id=? AND enabled=1",
-                        [int(value)],
+                        [id],
                     )? > 0;
+                    columns.push((k, json!(id)));
+                    continue;
                 }
                 "group_ids" => {
                     columns.push((k, channels::checked_groups(c, value)?));
@@ -2737,7 +2747,9 @@ pub(crate) fn handle(
         }),
         ("GET", []) => list(app, c, cx, None),
         ("GET", ["accounts", _]) => list(app, c, cx, Some(id()?)),
-        ("GET", ["accounts", _, "stats"]) => stats(c, id()?, cx.n("days", 30).clamp(1, 90)),
+        ("GET", ["accounts", _, "stats"]) => {
+            read_snapshot(c, |tx| stats(tx, id()?, cx.n("days", 30).clamp(1, 90)))
+        }
         ("GET", ["accounts", _, "models"]) => read_snapshot(c, |c| {
             let ch = test_channel(c, id()?, &Value::Null)?;
             if ch["type"] == "gpt" {
@@ -2806,7 +2818,7 @@ pub(crate) fn handle(
                 params![aid,model,interval,enabled,now()+interval])?;
             Ok(json!({"ok":true}))
         }),
-        ("GET", ["accounts", _, "tests"]) => {
+        ("GET", ["accounts", _, "tests"]) => read_snapshot(c, |c| {
             let aid = id()?;
             if scalar(c, "SELECT count(*) FROM accounts WHERE id=?", [aid])? == 0 {
                 return Err(Error::missing());
@@ -2825,7 +2837,7 @@ pub(crate) fn handle(
                 }
             }
             Ok(json!({"plan":plan,"history":history}))
-        }
+        }),
         ("POST", ["accounts"]) | ("PATCH", ["accounts", _]) => write(c, |tx| {
             let routes = cx
                 .body

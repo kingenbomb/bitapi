@@ -194,10 +194,11 @@
       const o = ref({});
       const sum = ref({});
       const trendPanel = ref(null), updated = ref('');
-      const recent = ref([]);
+      const recent = ref([]), recentLimit = 5;
       const s = useFetch(() => Promise.all([
-        api("GET", "/overview"), api("GET", "/usage?range=day&limit=5"),
+        api("GET", "/overview"), api("GET", "/usage?range=day&limit=" + recentLimit),
       ]), ([overview, usage]) => {
+        P.UI.checkUsagePage(usage, false, recentLimit, 0);
         o.value = overview;
         updated.value = new Date().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
         sum.value = usage.summary || {};
@@ -1741,17 +1742,17 @@
       const cashier = ref(null), initial = ref(routeParams().get("view")==="orders"?"orders":"holds");
       const s = useFetch(() => Promise.all([
         api("GET", "/payment/providers"), api("GET", "/invite"),
-      ]).then((r) => {
-        providers.value = r[0].recharge || [];
-        if (r[0].min_topup) {
-          minTopup.value = r[0].min_topup;
-          if (amount.value < r[0].min_topup) amount.value = r[0].min_topup;
+      ]), ([payment, profile]) => {
+        providers.value = payment.recharge || [];
+        if (payment.min_topup) {
+          minTopup.value = payment.min_topup;
+          if (amount.value < payment.min_topup) amount.value = payment.min_topup;
         }
         if (!providers.value.some((p) => p.value === provider.value))
           provider.value = providers.value[0]?.value || null;
-        inv.value = r[1];
+        inv.value = profile;
         revision.value++;
-      }));
+      });
 
       const pay = async () => {
         if (!providers.value.some((p) => p.value === provider.value)) return msg.warning("请选择支付方式");
@@ -1992,9 +1993,10 @@
     setup() {
       const inv = ref({});
       const affRows = ref([]), affPage=ref(1), affTotal=ref(0);
-      const s = useFetch(async()=>{
-        const [profile,records]=await Promise.all([api("GET","/invite"),
-          api("GET","/ledger"+qs({limit:10,offset:(affPage.value-1)*10,reason:"affiliate"}))]);
+      const s = useFetch(() => Promise.all([
+        api("GET","/invite"),
+        api("GET","/ledger"+qs({limit:10,offset:(affPage.value-1)*10,reason:"affiliate"})),
+      ]), ([profile,records]) => {
         inv.value=profile;
         affRows.value=records.entries||[];
         affTotal.value=records.total??affRows.value.length;
@@ -3531,9 +3533,11 @@
       }
       if (obj.usage) onUsage(obj.usage);
       const choice = (obj.choices || [])[0] || {};
-      const delta = choice.delta || {};
-      if (delta.content) onDelta(delta.content);
-      if (delta.reasoning_content) onDelta(delta.reasoning_content, true);
+      const delta = choice.delta || choice.message || {};
+      const content = delta.content || delta.refusal;
+      const reasoning = delta.reasoning_content || delta.reasoning;
+      if (content) onDelta(content);
+      if (reasoning) onDelta(reasoning, true);
       if (["error", "failed"].includes(choice.finish_reason)) throw new Error("生成失败，请按请求 ID 核对用量");
       if (choice.finish_reason != null) terminal = true;
     };
@@ -4140,8 +4144,8 @@
 /* 商品和订单沿用门户会话，付款前始终以服务端冻结的报价为准。 */
 (function () {
   "use strict";
-  const {ref, computed, watch, onUnmounted} = Vue;
-  const {api, msg, absTime, Load, useFetch, loadKeys, keyRecords} = window.BitPortal;
+  const {ref, computed, watch} = Vue;
+  const {api, msg, absTime, Load, useFetch, usePageSession, loadKeys, keyRecords} = window.BitPortal;
   const money = value => value == null ? "—" : new Intl.NumberFormat("en-US",{
     style:"currency",currency:"USD",maximumFractionDigits:10}).format(value);
   const status = {pending:"待支付",completed:"已完成",cancelled:"已取消",failed:"失败",expired:"已过期",
@@ -4156,26 +4160,37 @@
     emits:["changed"],
     setup(_, {emit,expose}) {
       const quote = ref(null), order = ref(null), busy = ref(false), problem = ref("");
-      let timer = null;
-      const stop = () => { clearInterval(timer); timer = null; };
-      onUnmounted(stop);
+      let timer = null, polling = null;
+      const stop = () => {
+        clearInterval(timer); timer = null;
+        polling?.abort(); polling = null;
+      };
+      const {currentSession} = usePageSession(stop);
       const close = () => {
         if (busy.value) return;
         stop(); quote.value = order.value = null; problem.value = "";
       };
       function receive(r) {
+        if (!currentSession()) return;
         stop(); order.value = r; quote.value = null;
         emit("changed",r);
         if (r.status === "completed") refreshBalance();
         if (!["pending","paid","recharging"].includes(r.status)) return;
-        let left = 120;
+        // 同一订单手动查询后也要作废上轮响应，避免已完成的订单退回待履约。
+        polling = new AbortController();
+        const {signal} = polling;
+        let left = 120, pending = false;
         timer = setInterval(async () => {
+          if (signal.aborted || !currentSession()) return;
           if (--left < 0) return stop();
+          if (pending || busy.value) return;
+          pending = true;
           try {
-            const data = await api("GET","/orders/"+encodeURIComponent(r.out_trade_no));
-            if (order.value?.id === r.id && !busy.value && data.order.status !== order.value.status)
+            const data = await api("GET","/orders/"+encodeURIComponent(r.out_trade_no),undefined,{signal,timeout:20000});
+            if (!signal.aborted && !busy.value && data.order.status !== order.value.status)
               receive({...order.value,status:data.order.status});
           } catch { /* 查询按钮可随时重试 */ }
+          finally { pending = false; }
         },2500);
       }
       const run = async fn => {
@@ -4306,15 +4321,16 @@
       const options=computed(()=>[{label:"解除绑定 · 恢复原分组计费",value:0},...active.value.map(s=>({label:s.name+" · #"+s.id,value:s.id}))]);
       const reset=()=>{target.value=key.value?.subscription_id||0;};
       watch(keyId,reset);
-      const fetch=useFetch(async()=>{
-        if(tab!=="plans")return;
-        const [info,list]=await Promise.all([api("GET","/subscriptions?team_options=true"),loadKeys()]);
+      const fetch=useFetch(()=>Promise.all([
+        api("GET","/subscriptions?team_options=true",undefined,{timeout:20000,timeoutMessage:"套餐列表加载超时，请重试"}),loadKeys()
+      ]),([info,list])=>{
+        const personal=keyRecords(list).filter(k=>!k.team);
         seat.value=0;
-        d.value=info; keys.value=keyRecords(list).filter(k=>!k.team);
+        d.value=info; keys.value=personal;
         if(!key.value) keyId.value=keys.value.find(k=>k.status==="active")?.id||keys.value[0]?.id||null;
         reset();
         if(!info.channels.some(v=>v.value===channel.value)) channel.value=info.channels[0]?.value;
-      });
+      },tab==="plans");
       const family=p=>active.value.find(s=>s.family===p.spec.family);
       const offer=p=>{
         if(seat.value) return "为成员购买";

@@ -60,8 +60,8 @@
       });
       const execute = () => run("execute", async () => {
         state.result = await api("POST", path() + "/gpt-actions/execute", { request_id: state.review.request_id, confirmed: state.confirmed });
+        state.review = null; state.confirmed = false; emit("saved");
         if (!props.resetOnly) await history();
-        state.review = null; emit("saved");
         if (props.resetOnly && state.result.ok && !state.result.warning) {
           msg.success("上游额度已重置"); emit("close");
         }

@@ -2,7 +2,7 @@ use crate::pool::{INJECTED_ID, INJECTED_PREFIX, UNASSIGNED, injected_index_key};
 use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
-use time::{Duration as Span, OffsetDateTime};
+use time::{OffsetDateTime, UtcOffset};
 pub(crate) mod daily;
 const DAY: i64 = 86400;
 pub fn today() -> i64 {
@@ -11,15 +11,19 @@ pub fn today() -> i64 {
 pub(crate) fn day_start(at: i64) -> i64 {
     (at + 28800) / DAY * DAY - 28800
 }
-fn local(epoch: i64) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(epoch).unwrap() + Span::hours(8)
+fn local(epoch: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(epoch)
+        .ok()?
+        .checked_to_offset(UtcOffset::from_hms(8, 0, 0).unwrap())
 }
 pub fn date(epoch: i64) -> String {
-    local(epoch).date().to_string()
+    local(epoch)
+        .map(|dt| dt.date().to_string())
+        .unwrap_or_default()
 }
 pub fn periods() -> [(&'static str, i64); 3] {
     let d = today();
-    let t = local(d);
+    let t = local(d).expect("current day must fit the calendar");
     [
         ("daily_limit", d),
         (
@@ -30,6 +34,9 @@ pub fn periods() -> [(&'static str, i64); 3] {
     ]
 }
 pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
+    read_snapshot(c, |tx| billing_summary(tx, u))
+}
+fn billing_summary(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
     let g = group(c, u)?;
     let mut value = wallet::funds(c, uid)?;
@@ -42,13 +49,9 @@ pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
     value["group_status"] = g["status"].clone();
     for (field, start) in periods() {
         if int(&g[field]) > 0 {
-            let used = one(
-                c,
-                "SELECT count(*) requests,coalesce(sum(input_tokens+output_tokens),0) tokens FROM usage_logs WHERE user_id=? AND created_at>=? AND coalesce(billing_mode,'')<>'unmetered'",
-                params![uid, start],
-            )?;
+            let used = wallet::quota_usage(c, uid, start, text(&g["limit_unit"]))?;
             value[field] = g[field].clone();
-            value[field.replace("_limit", "_used")] = used[text(&g["limit_unit"])].clone();
+            value[field.replace("_limit", "_used")] = json!(used);
         }
     }
     Ok(value)
@@ -94,7 +97,7 @@ fn split(
     key: &str,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let source = daily::breakdown(uid, start);
+    let source = daily::breakdown(uid, start, None);
     let extra = if key == "user_id" {
         ",(SELECT email FROM users WHERE id=l.user_id) email,(SELECT display_name FROM users WHERE id=l.user_id) display_name,(SELECT status FROM users WHERE id=l.user_id) status"
     } else {
@@ -146,7 +149,7 @@ fn latest_call_detail(c: &Connection, uid: Option<i64>, at: &Value) -> Result<Va
     let (scope, mut args) = scope(uid, 0);
     args.push(json!(at));
     let request_id = usage_id_sql!("", "");
-    one(
+    let mut detail = one(
         c,
         &format!(
             "SELECT l.user_id,l.model,l.created_at,l.actual_cost,{request_id} request_id,
@@ -154,12 +157,17 @@ fn latest_call_detail(c: &Connection, uid: Option<i64>, at: &Value) -> Result<Va
             WHERE {scope} AND l.created_at=? ORDER BY l.id DESC LIMIT 1"
         ),
         params_from_iter(args.iter().map(bind)),
-    )
+    )?;
+    portal::preserve_large_ids(&mut detail, &["user_id"]);
+    Ok(detail)
 }
 
 pub fn overview(c: &Connection, u: &Value) -> Result<Value> {
+    read_snapshot(c, |tx| overview_summary(tx, u))
+}
+fn overview_summary(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
-    let mut out = billing(c, u)?;
+    let mut out = billing_summary(c, u)?;
     let keys = one(
         c,
         "SELECT count(*) total,coalesce(sum(status='active' AND (expires_at=0 OR expires_at>?) AND (quota=0 OR used_quota<quota)),0) active FROM api_keys WHERE user_id=?",
@@ -457,7 +465,9 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     if admin {
         data["logs"] = Value::Array(logs);
     } else {
-        let source = daily::window(uid, default, None);
+        // Offer all models used in the selected time window, even when the
+        // current page is narrowed to a specific model, key or request.
+        let source = daily::breakdown(uid, since, (until > 0).then_some(until));
         let mut summary=one(&tx,&format!("SELECT coalesce(sum(requests),0) requests,coalesce(sum(input_tokens),0) input_tokens,
             coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(cost),0) cost FROM {source} WHERE first_at>=0"),[])?;
         summary["by_model"] = json!(rows(
@@ -516,12 +526,19 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
     for (key, start) in [("today", today()), ("week", week), ("month", month)] {
         let totals = aggregate(&tx, &daily::window(None, start, None), &[])?;
         let mut ledger = json!({});
-        for r in rows(
+        let mut admin_credits = 0.;
+        for mut r in rows(
             &tx,
-            "SELECT reason,count(*) count,sum(amount) amount FROM credit_ledger INDEXED BY ix_ledger_window WHERE created_at>=? GROUP BY reason",
+            "SELECT reason,count(*) count,sum(amount) amount,sum(amount) FILTER(WHERE amount>0) credits
+             FROM credit_ledger INDEXED BY ix_ledger_window WHERE created_at>=? GROUP BY reason",
             [start],
         )? {
             let k = text(&r["reason"]).to_string();
+            // Manual debits affect the ledger net, not the amount given away.
+            if k == "admin" {
+                admin_credits = num(&r["credits"]);
+            }
+            r.as_object_mut().unwrap().remove("credits");
             ledger[k] = r;
         }
         let amt = |k: &str| num(&ledger[k]["amount"]);
@@ -536,7 +553,7 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         )?;
         users[format!("active_{key}")] = totals["users"].clone();
         windows[key] = json!({"usage":totals,"orders":orders,"ledger":ledger,"recharge":amt("recharge"),"redeem":amt("redeem"),
-            "consumed":-amt("usage"),"plans":-amt("plan"),"giveaway":amt("checkin")+amt("signup")+amt("affiliate")+amt("admin").max(0.)});
+            "consumed":-amt("usage"),"plans":-amt("plan"),"giveaway":amt("checkin")+amt("signup")+amt("affiliate")+admin_credits});
     }
     let total = aggregate(&tx, "usage_totals", &[])?;
     let balances = one(
@@ -545,8 +562,12 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         [],
     )?;
     let latest = latest_call_detail(&tx, None, &total["last_at"])?;
+    let mut top_users = split(&tx, None, week, "user_id", 10)?;
+    for row in &mut top_users {
+        portal::preserve_large_ids(row, &["user_id"]);
+    }
     let out = json!({"generated_at":at,"windows":windows,"users":users,"latest_call":total["last_at"],"latest_call_detail":latest,"total_usage":total,"balances":balances,
-        "series":series(&tx,None,days)?,"by_channel":split(&tx,None,week,"channel",20)?,"by_model":split(&tx,None,week,"model",12)?,"top_users":split(&tx,None,week,"user_id",10)?});
+        "series":series(&tx,None,days)?,"by_channel":split(&tx,None,week,"channel",20)?,"by_model":split(&tx,None,week,"model",12)?,"top_users":top_users});
     tx.commit()?;
     Ok(out)
 }
@@ -890,8 +911,10 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
                 data.push(',');
             }
             let v = match *k {
-                "time" => local(int(&log["created_at"]))
-                    .format(stamp)
+                "time" => log["created_at"]
+                    .as_i64()
+                    .and_then(local)
+                    .and_then(|at| at.format(stamp).ok())
                     .unwrap_or_default(),
                 "cache_tokens" => snap["total_ctx"]
                     .as_i64()
@@ -937,4 +960,124 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
         data,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database() -> Result<Connection> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        write(&c, Db::install_reports)?;
+        Ok(c)
+    }
+
+    fn request(path: &str, query: &[(&str, &str)]) -> Call {
+        Call {
+            method: "GET".into(),
+            path: path.into(),
+            q: query.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+            headers: Default::default(),
+            ip: [127, 0, 0, 1].into(),
+            body: Value::Null,
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_csv_keeps_missing_and_out_of_range_times_blank() -> Result<()> {
+        let c = database()?;
+        c.execute_batch(
+            "INSERT INTO usage_logs(user_id,created_at) VALUES
+             (1,NULL),(1,1700000000000),(1,253402300799),(1,0);",
+        )?;
+        for (path, owner) in [
+            ("/api/usage/export.csv", Some(1)),
+            ("/api/admin/usage/export.csv", None),
+        ] {
+            let call = request(path, &[("range", "all")]);
+            let response = export(&c, &call, owner)?;
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let lines = std::str::from_utf8(&bytes).unwrap();
+            let times = lines
+                .lines()
+                .skip(1)
+                .map(|s| s.split(',').nth(1).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(times, ["1970-01-01 08:00:00", "", "", ""]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn personal_models_follow_custom_window_across_midnight_before_model_filter() -> Result<()> {
+        let c = database()?;
+        c.execute_batch(
+            "INSERT INTO usage_logs(user_id,model,created_at) VALUES
+             (1,'before',57598),(1,'left',57599),(1,'inside',57600),(1,'right',57601),
+             (2,'other',57599);",
+        )?;
+        let call = request(
+            "/api/usage",
+            &[
+                ("range", "all"),
+                ("since", "57599"),
+                ("until", "57601"),
+                ("model", "left"),
+            ],
+        );
+        let view = usage(&c, &call, Some(1))?;
+        assert_eq!(view["total"], 1);
+        assert_eq!(view["recent"][0]["model"], "left");
+        assert_eq!(view["summary"]["requests"], 2);
+        let mut models = view["summary"]["by_model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| text(&row["model"]))
+            .collect::<Vec<_>>();
+        models.sort_unstable();
+        assert_eq!(models, ["inside", "left"]);
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_preserves_caller_ids_and_counts_manual_credits_before_debits() -> Result<()> {
+        let c = database()?;
+        let at = now();
+        let uid = 1_i64 << 53;
+        c.execute(
+            "INSERT INTO usage_logs(user_id,actual_cost,created_at) VALUES(?1,2,?3),(?2,1,?3)",
+            params![uid, uid + 1, at],
+        )?;
+        c.execute(
+            "INSERT INTO credit_ledger(user_id,reason,amount,idem_key,created_at) VALUES
+             (1,'admin',10,'credit',?1),(2,'admin',-12,'debit',?1),(1,'checkin',1,'reward',?1)",
+            [at],
+        )?;
+        let dashboard = stats(&c, 1)?;
+        let month = &dashboard["windows"]["month"];
+        assert_eq!(month["giveaway"], 11.);
+        assert_eq!(
+            month["ledger"]["admin"],
+            json!({"reason":"admin","amount":-2.0,"count":2})
+        );
+        assert_eq!(
+            dashboard["latest_call_detail"]["user_id_str"],
+            (uid + 1).to_string()
+        );
+        for (index, id) in [uid, uid + 1].into_iter().enumerate() {
+            let row = &dashboard["top_users"][index];
+            assert_eq!(row["user_id"], id);
+            assert_eq!(row["user_id_str"], id.to_string());
+        }
+        Ok(())
+    }
 }

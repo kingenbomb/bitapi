@@ -144,7 +144,13 @@
       return ticket();
     }
     function attachBill(t, rid, bill) {
-      if (!t?.id || t.scope !== storageKey.value || !enabled.value || !readPreference()) return;
+      if (!t?.id || t.scope !== storageKey.value) return;
+      // Reopening a conversation replaces its turn objects while a bill can still be in flight.
+      if (current(t)) {
+        const visible = turns.value.find(x => x.rid === rid);
+        if (visible) visible.bill = bill;
+      }
+      if (!enabled.value || !readPreference()) return;
       const latest = readStoredSessions();
       const turn = latest.find(item => item.id === t.id)?.turns.find(x => x.rid === rid);
       if (!turn) return;

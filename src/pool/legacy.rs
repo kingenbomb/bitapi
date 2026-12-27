@@ -186,7 +186,7 @@ fn remove(c: &Connection, cx: &Call) -> Result<Value> {
 }
 pub(crate) fn handle(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     match (cx.method.as_str(), cx.path.as_str()) {
-        ("GET", "/admin/stats") => stats(app, c),
+        ("GET", "/admin/stats") => read_snapshot(c, |tx| stats(app, tx)),
         ("GET", "/admin/accounts") => read_snapshot(c, |c| {
             let mut data = list(app, c, cx, None)?;
             data["count"] = json!(data["accounts"].as_array().map_or(0, Vec::len));
@@ -198,7 +198,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
                 &channels::load(c)?,
                 None,
                 false,
-                &Readiness::new(),
+                &Readiness::at(int(&data["generated_at"])),
             )?;
             data["by_status"] = json!({});
             for v in rows(

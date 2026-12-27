@@ -76,8 +76,39 @@ impl Mock {
                 .into_response();
         }
         let usage = json!({"prompt_tokens":250,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":100}});
+        if prompt == "decline" {
+            return Json(
+                json!({"choices":[{"message":{"content":null,"refusal":"declined"},
+                "finish_reason":"content_filter"}],"usage":usage}),
+            )
+            .into_response();
+        }
+        if prompt == "failed-choice" {
+            let reason = if b["stream"] == true {
+                "failed"
+            } else {
+                "error"
+            };
+            let v = json!({"choices":[{"index":0,"finish_reason":reason,"message":{"content":"partial"},
+                "error":{"message":"private provider text"}}],"usage":usage});
+            if b["stream"] != true {
+                return Json(v).into_response();
+            }
+            return (
+                [("content-type", "text/event-stream")],
+                format!("data: {v}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response();
+        }
         if b["stream"] == true {
             let mut parts=vec!["data: {\"model\":\"upstream\",\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n".to_string()];
+            if prompt == "mixed-sse" {
+                parts[0] = "\u{feff}data: {\"model\":\"upstream\",\rdata: \"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\r".to_owned();
+            } else if prompt == "usage-only" {
+                parts.clear();
+            } else if prompt == "role-only" {
+                parts[0] = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n".into();
+            }
             if prompt != "cut" {
                 parts.push(format!(
                     "data: {{\"choices\":[],\"usage\":{usage}}}\n\ndata: [DONE]\n\n"
@@ -92,7 +123,7 @@ impl Mock {
                     .collect::<Vec<_>>(),
             );
             return (
-                [("content-type", "text/event-stream")],
+                [("content-type", "Text/Event-Stream; charset=utf-8")],
                 Body::from_stream(stream),
             )
                 .into_response();
@@ -807,6 +838,85 @@ async fn webhook_only_notifies_settled_calls_and_coalesces_repeats() {
         .error_for_status()
         .unwrap();
 }
+#[tokio::test]
+async fn failed_choices_and_usage_only_streams_do_not_complete_or_charge() {
+    let s = TestSite::new().await;
+    for (id, prompt, stream) in [
+        ("json-error", "failed-choice", false),
+        ("stream-error", "failed-choice", true),
+        ("missing", "usage-only", true),
+        ("role", "role-only", true),
+    ] {
+        let reply = s.call(id, prompt, stream, 50).send().await.unwrap();
+        assert_eq!(reply.status(), if stream { 200 } else { 502 });
+        let body = reply.text().await.unwrap();
+        assert!(!body.contains("private provider text"));
+        if stream {
+            assert!(!body.contains("[DONE]") && body.contains("error"), "{body}");
+        }
+        let logs = s.get(&format!("usage?request_id={id}")).await;
+        assert_eq!(logs["total"], 1);
+        let log = &logs["recent"][0];
+        assert_eq!(log["pricing_snapshot"]["end_reason"], "error");
+        close(&log["actual_cost"], 0.);
+    }
+    close(&s.get("billing").await["balance"], 1.);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.);
+}
+
+#[tokio::test]
+async fn translated_chat_rejects_multiple_choices_and_keeps_refusal_text() {
+    let s = TestSite::new().await;
+    for (path, mut body) in [
+        (
+            "messages",
+            json!({"model":"local","messages":[{"role":"user","content":"decline"}],"max_tokens":30}),
+        ),
+        (
+            "responses",
+            json!({"model":"local","input":"decline","max_output_tokens":30}),
+        ),
+    ] {
+        let send = |body: &Value| {
+            s.client
+                .post(format!("{}/v1/{path}", s.root))
+                .bearer_auth(&s.key)
+                .json(body)
+                .send()
+        };
+        body["n"] = json!(2);
+        assert_eq!(send(&body).await.unwrap().status(), 400);
+        body["n"] = json!(1);
+        let reply = value(send(&body).await.unwrap()).await;
+        if path == "messages" {
+            assert_eq!(reply["content"][0]["text"], "declined");
+            assert_eq!(reply["stop_reason"], "refusal");
+        } else {
+            assert_eq!(reply["output"][0]["content"][0]["text"], "declined");
+            assert_eq!(reply["incomplete_details"]["reason"], "content_filter");
+        }
+    }
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn streamed_reply_preserves_the_first_event_across_split_bom_and_mixed_line_endings() {
+    let s = TestSite::new().await;
+    let reply = s
+        .call("bom", "mixed-sse", true, 50)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(reply.matches("你好").count(), 1, "{reply}");
+    assert!(reply.ends_with("data: [DONE]\n\n"));
+    let logs = s.get("usage?request_id=bom").await;
+    assert_eq!(logs["totals"]["tokens"], 300);
+    assert_eq!(logs["recent"][0]["pricing_snapshot"]["end_reason"], "done");
+}
+
 #[tokio::test]
 async fn login_channel_accounting_and_streams() {
     let s = TestSite::new().await;
@@ -2058,6 +2168,28 @@ async fn subscription_checkout_binding_and_explicit_overage() {
         s.get("wallet?view=ledger").await["items"][0]["request_id"],
         "personal"
     );
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE groups SET billing_policy='quota',daily_limit=2,limit_unit='requests'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(s.get("billing").await["daily_used"], 1);
+    value(s.call("ordinary", "hi", false, 30).send().await.unwrap()).await;
+    assert_eq!(s.get("billing").await["daily_used"], 2);
+    assert_eq!(
+        s.call("quota-full", "hi", false, 30)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
 }
 
 #[tokio::test]
@@ -2535,6 +2667,60 @@ async fn proxy_binding_never_falls_back_to_direct() {
     value(bind(Value::Null).send().await.unwrap()).await;
     value(remove().send().await.unwrap()).await;
     assert_eq!(s.get("admin/proxy-pool").await["items"], json!([]));
+}
+
+#[tokio::test]
+async fn proxy_management_and_binding_keep_adjacent_large_ids_distinct() {
+    let s = TestSite::new().await;
+    let id = (1_i64 << 53) + 1;
+    s.app.db.run(move |c| {
+        c.execute("INSERT INTO pool_proxies(id,name,url) VALUES(?, 'left','http://127.0.0.1:1'),(?, 'right','http://127.0.0.1:2')", [id - 1, id])?;
+        Ok(())
+    }).await.unwrap();
+    let options = s.get("admin/pool/options").await;
+    let right = &options["proxies"][1]["id_str"];
+    assert_eq!(right, &json!(id.to_string()));
+    assert_eq!(options["proxies"][0]["id_str"], (id - 1).to_string());
+    let saved = s
+        .post("admin/proxy-pool", json!({"id":right,"name":"edited"}))
+        .await;
+    assert_eq!(saved["ids_str"], json!([right]));
+    value(
+        s.client
+            .patch(format!("{}/api/admin/pool/accounts/1", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"proxy_id":right}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let detail = s.get("admin/pool/accounts/1").await;
+    assert_eq!(detail["account"]["proxy_id"], id);
+    assert_eq!(detail["account"]["proxy_id_str"], id.to_string());
+    let refs = s.get("ops/proxies").await;
+    let output = s
+        .post(
+            "ops/proxies/export",
+            json!({"ids":[right],"version":refs["version"]}),
+        )
+        .await;
+    let csv = output["csv"].as_str().unwrap();
+    assert!(csv.contains(&format!("{id},1,\"demo\",1,")));
+    assert!(!csv.contains(&(id - 1).to_string()));
+    s.post(
+        "admin/proxy-pool/batch",
+        json!({"ids":[right],"action":"disable"}),
+    )
+    .await;
+    let list = s.get("admin/proxy-pool").await;
+    let items = &list["items"];
+    assert_eq!(items[0]["name"], "edited");
+    assert_eq!(items[0]["enabled"], 0);
+    assert_eq!(items[0]["references"][0]["proxy_id_str"], id.to_string());
+    assert_eq!(items[1]["name"], "left");
+    assert_eq!(items[1]["enabled"], 1);
+    assert_eq!(items[1]["references"], json!([]));
 }
 
 #[tokio::test]

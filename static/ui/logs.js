@@ -45,7 +45,7 @@
   const isRecord = value => value && typeof value === "object" && !Array.isArray(value);
   const logIds = ["id", "user_id", "api_key_id", "ledger_id", "upstream_account_id"];
 
-  function checkPage(usage, site, limit, offset) {
+  P.UI.checkUsagePage = (usage, site, limit, offset) => {
     const records = site ? usage?.logs : usage?.recent;
     const models = usage?.summary?.by_model;
     if (!Number.isSafeInteger(usage?.total) || usage.total < 0 ||
@@ -61,7 +61,7 @@
       if (typeof snapshot?.group_id === "number") P.restoreRecordIds(snapshot, ["group_id"]);
     }
     return usage;
-  }
+  };
 
   // 输入可能还在防抖，重查期间也会保留旧行。只有 useFetch 接受的最新结果可操作。
   P.UI.useUsageQuery = ({ site = false, params, rows, total, validate, apply }) => {
@@ -121,7 +121,7 @@
       const batch = start(endpoint + search);
       active = batch;
       batch.search = search;
-      const logs = batch.request.then(data => checkPage(data, site, limit, offset));
+      const logs = batch.request.then(data => P.UI.checkUsagePage(data, site, limit, offset));
       batch.request = Promise.all([logs, site ? null : fetchKeys(batch.controller.signal)]).catch(error => {
         batch.controller.abort();
         if (active === batch) {

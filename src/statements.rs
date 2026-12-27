@@ -72,7 +72,12 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
     );
     let (mut cols,extra,mut from)=match view{
         "holds"|"pending"=>(HOLD_COLUMNS,",h.recovered_by",holds.as_str()),
-        "changes"=>("id,action,amount,model,expires_at,reason,state,created_at,reviewed_at,ledger_id",",actor,reviewer,decision",
+        "changes"=>("id,action,amount,model,expires_at,reason,state,created_at,reviewed_at,ledger_id,
+            CASE WHEN action='gift_plan' THEN (
+                SELECT json_object('version_id',g.version_id,'name',v.name,'starts_at',g.starts_at)
+                FROM subscription_gifts g JOIN sales_versions v ON v.id=g.version_id
+                WHERE g.change_id=wallet_changes.id
+            ) END gift",",actor,reviewer,decision",
             "wallet_changes WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2)"),
         "grants"=>("g.id,g.amount,g.remaining,g.expires_at,g.model,g.reason,g.ledger_id,coalesce((SELECT sum(spent) FROM wallet_allocations WHERE grant_id=g.id),0) spent","",
             "wallet_grants g WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2)"),
@@ -153,12 +158,12 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
                 }
                 r["resumable"] = json!(false);
             }
-            "changes" if r["action"] == "gift_plan" => {
-                r["gift"] = one(
-                    &tx,
-                    "SELECT g.version_id,g.starts_at,v.name FROM subscription_gifts g JOIN sales_versions v ON v.id=g.version_id WHERE g.change_id=?",
-                    [int(&r["id"])],
-                )?
+            "changes" => {
+                if r["action"] == "gift_plan" {
+                    r["gift"] = decode(&r["gift"], Value::Null);
+                } else {
+                    r.as_object_mut().unwrap().remove("gift");
+                }
             }
             _ => (),
         }
@@ -246,15 +251,18 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         AND (?2='' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.request_id=?2))
         AND (?3<>'pending' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.state='pending'))
         AND (?3<>'changes' OR EXISTS(SELECT 1 FROM wallet_changes x WHERE x.user_id=u.id AND x.state='pending'))";
-    let total = scalar(
-        c,
-        &format!("SELECT count(*) {source}"),
-        params![q, rid, queue],
-    )?;
     let sql=format!("SELECT id,substr(email,1,2)||'***'||substr(email,instr(email,'@')) email,status,
         (SELECT count(*) FROM wallet_holds WHERE user_id=u.id AND state='pending') pending,(SELECT count(*) FROM wallet_changes WHERE user_id=u.id AND state='pending') changes
         {source} ORDER BY u.id DESC LIMIT 20 OFFSET ?4");
-    let mut items = rows(c, &sql, params![q, rid, queue, cx.n("offset", 0).max(0)])?;
+    let (total, mut items) = read_snapshot(c, |tx| {
+        let total = scalar(
+            tx,
+            &format!("SELECT count(*) {source}"),
+            params![q, rid, queue],
+        )?;
+        let items = rows(tx, &sql, params![q, rid, queue, cx.n("offset", 0).max(0)])?;
+        Ok((total, items))
+    })?;
     for item in &mut items {
         portal::preserve_large_ids(item, &["id"]);
     }
@@ -275,10 +283,16 @@ pub fn orders(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
     } else {
         ""
     };
-    let data=rows(c,"SELECT id,user_id,out_trade_no,amount,pay_amount,pay_amount_cny,pay_amount_mao,provider,status,expires_at,paid_at,completed_at,created_at,payment_trade_no
-        FROM orders o WHERE (?1 IS NULL OR user_id=?1) AND (?2='' OR status=?2)
-        AND (?3=0 OR NOT EXISTS(SELECT 1 FROM checkout_quotes q WHERE q.order_id=o.id AND q.version_id IS NOT NULL)) ORDER BY id DESC LIMIT ?4 OFFSET ?5",
-        params![uid,status,recharge,limit,cx.page().1])?;
+    let sql = format!(
+        "SELECT * FROM (
+            SELECT id,user_id,out_trade_no,amount,pay_amount,pay_amount_cny,pay_amount_mao,provider,{} status,
+                   expires_at,paid_at,completed_at,created_at,payment_trade_no
+            FROM orders o WHERE (?1 IS NULL OR user_id=?1)
+            AND (?3=0 OR NOT EXISTS(SELECT 1 FROM checkout_quotes q WHERE q.order_id=o.id AND q.version_id IS NOT NULL))
+        ) visible WHERE (?2='' OR status=?2) ORDER BY id DESC LIMIT ?4 OFFSET ?5",
+        checkout::ORDER_STATUS
+    );
+    let data = rows(c, &sql, params![uid, status, recharge, limit, cx.page().1])?;
     Ok(json!({"orders":data}))
 }
 pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {

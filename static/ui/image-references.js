@@ -46,7 +46,17 @@
       pending = controller;
       loading.value = true;
       try {
-        const list = url ? [await fromResult(url, controller.signal)] : Array.from(files || []);
+        let list;
+        if (url) {
+          const timer = setTimeout(() => controller.abort(), 20000);
+          try {
+            list = [await fromResult(url, controller.signal)];
+          } finally {
+            clearTimeout(timer);
+          }
+        } else {
+          list = Array.from(files || []);
+        }
         for (const file of list) {
           if (controller.signal.aborted) break;
           if (refs.value.length >= MAX_REFS) { msg.warning("最多支持 4 张参考图"); break; }
@@ -66,7 +76,12 @@
           refs.value.push({id:++id, name:file.name, mime:file.type, size:file.size, preview, data:preview.split(",")[1]});
         }
       } catch (error) {
-        if (!controller.signal.aborted) msg.error(error instanceof TypeError ? "无法读取图片，请保存后上传" : error.message);
+        if (controller !== pending) return;
+        if (controller.signal.aborted) msg.error("参考图下载超时，请重试或保存后上传");
+        else {
+          controller.abort();
+          msg.error(error instanceof TypeError ? "无法读取图片，请保存后上传" : error.message);
+        }
       } finally {
         if (controller === pending) {
           pending = null;

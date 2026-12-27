@@ -32,13 +32,15 @@ fn roster(c: &Connection, mut info: Value, u: &Value) -> Result<Value> {
     let tid = int(&info["team_id"]);
     let mid = int(&info["member_id"]);
     let owner = info["owner_id"] == uid;
+    // Calls without seats reserve the owner's wallet, including when a member
+    // views their own allocation. Limit the aggregate to that wallet's open holds.
     let mut people=rows(c,"WITH holds AS (SELECT a.member_id,sum(h.reserved) n FROM team_calls a JOIN wallet_holds h ON a.hold_id=h.id
-        WHERE h.state IN ('held','pending') AND h.released_at IS NULL AND a.seat_id IS NULL GROUP BY a.member_id)
+        WHERE h.user_id=?5 AND h.state IN ('held','pending') AND h.released_at IS NULL AND a.seat_id IS NULL GROUP BY a.member_id)
         SELECT m.id,m.user_id,m.joined,m.allocation,m.spent,u.status,coalesce(nullif(u.display_name,''),substr(u.email,1,1)||'***') name,
         coalesce(holds.n,0) reserved,(SELECT json_object('id',s.id,'name',v.name,'ends_at',p.ends_at) FROM team_seats x
         JOIN customer_subscriptions s ON s.id=x.subscription_id JOIN subscription_periods p ON p.id=s.current_period
         JOIN sales_versions v ON v.id=p.version_id WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1 ORDER BY s.id DESC LIMIT 1) seat
-        FROM team_members m JOIN users u ON m.user_id=u.id LEFT JOIN holds ON m.id=holds.member_id WHERE m.team_id=?2 AND m.ended IS NULL AND (?3 OR m.id=?4) ORDER BY m.id",params![now(),tid,owner,mid])?;
+        FROM team_members m JOIN users u ON m.user_id=u.id LEFT JOIN holds ON m.id=holds.member_id WHERE m.team_id=?2 AND m.ended IS NULL AND (?3 OR m.id=?4) ORDER BY m.id",params![now(),tid,owner,mid,int(&info["owner_id"])])?;
     for p in &mut people {
         p["seat"] = decode(&p["seat"], Value::Null);
     }
@@ -62,9 +64,9 @@ fn roster(c: &Connection, mut info: Value, u: &Value) -> Result<Value> {
     info["members"] = Value::Array(people);
     Ok(info)
 }
-fn pending(c: &Connection, mid: i64) -> Result<f64> {
+fn pending(c: &Connection, mid: i64, owner: i64) -> Result<f64> {
     Ok(num(&one(c,"SELECT sum(h.reserved) n FROM team_calls a JOIN wallet_holds h ON a.hold_id=h.id
-        WHERE a.member_id=? AND a.seat_id IS NULL AND h.state IN ('held','pending') AND h.released_at IS NULL",[mid])?["n"]))
+        WHERE a.member_id=? AND a.seat_id IS NULL AND h.user_id=? AND h.state IN ('held','pending') AND h.released_at IS NULL",[mid,owner])?["n"]))
 }
 pub fn context(c: &Connection, kid: i64, holder: i64) -> Result<Value> {
     let ctx=one(c,"SELECT m.id member_id,m.team_id,m.user_id holder_id,t.owner_id,m.allocation,m.spent,
@@ -84,8 +86,9 @@ pub fn admit(c: &Connection, ctx: &Value, estimate: f64) -> Result<Value> {
         return Ok(Value::Null);
     }
     if ctx["holder_id"] != ctx["owner_id"] && ctx["seat_id"].is_null() {
-        let left =
-            num(&ctx["allocation"]) - num(&ctx["spent"]) - pending(c, int(&ctx["member_id"]))?;
+        let left = num(&ctx["allocation"])
+            - num(&ctx["spent"])
+            - pending(c, int(&ctx["member_id"]), int(&ctx["owner_id"]))?;
         if left <= 0. || estimate > left + 1e-12 {
             return Err(Error::new(
                 StatusCode::PAYMENT_REQUIRED,
@@ -316,7 +319,8 @@ pub(crate) fn handle(
                         .as_f64()
                         .filter(|n| (0.0..=1e9).contains(n))
                         .ok_or_else(|| Error::bad("额度无效"))?;
-                    if amount != 0. && amount + 1e-12 < num(&row["spent"]) + pending(tx, mid)? {
+                    if amount != 0. && amount + 1e-12 < num(&row["spent"]) + pending(tx, mid, uid)?
+                    {
                         return Err(Error::bad("累计额度低于已用与预占之和"));
                     }
                     tx.execute(

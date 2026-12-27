@@ -138,8 +138,8 @@ pub(crate) fn install(c: &Connection) -> Result<()> {
 pub(crate) fn window(uid: Option<i64>, since: i64, until: Option<i64>) -> String {
     query_window(uid, since, until, false)
 }
-pub(super) fn breakdown(uid: Option<i64>, since: i64) -> String {
-    query_window(uid, since, None, true)
+pub(super) fn breakdown(uid: Option<i64>, since: i64, until: Option<i64>) -> String {
+    query_window(uid, since, until, true)
 }
 fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: bool) -> String {
     let owner = uid
@@ -171,7 +171,7 @@ fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: boo
     // A channel/model/user breakdown uses only the original numeric columns.
     // In particular, boundary rows need no snapshot or cache calculations.
     let columns = if breakdown {
-        "user_id,model,channel,requests,input_tokens,output_tokens,raw_tokens,cost,actual_cost"
+        "user_id,model,channel,requests,input_tokens,output_tokens,raw_tokens,cost,actual_cost,first_at"
     } else {
         "*"
     };
@@ -179,7 +179,7 @@ fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: boo
     for range in edges {
         if breakdown {
             let range = range.replace("first_at", "created_at");
-            sql.push_str(&format!(" UNION ALL SELECT user_id,model,channel,1,input_tokens,output_tokens,input_tokens+output_tokens,cost,actual_cost FROM usage_logs WHERE {range}{owner}"));
+            sql.push_str(&format!(" UNION ALL SELECT user_id,model,channel,1,input_tokens,output_tokens,input_tokens+output_tokens,cost,actual_cost,created_at FROM usage_logs WHERE {range}{owner}"));
         } else {
             sql.push_str(&format!(" UNION ALL SELECT {KEYS},{SUMS},first_at,last_at FROM usage_samples WHERE {range}{owner}"));
         }

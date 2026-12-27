@@ -180,7 +180,7 @@
         }
         if (j?.authenticated) setToken();
         if (path.startsWith("/admin/pool") || path.startsWith("/admin/channels") || path.startsWith("/admin/gpt/import") ||
-            path.startsWith("/admin/groups/accounts"))
+            path.startsWith("/admin/groups/accounts") || path.startsWith("/admin/proxy-pool") || path.startsWith("/ops/proxies"))
           restorePoolIds(path.split("?")[0], j);
         return j;
       }), error => {
@@ -195,12 +195,13 @@
       });
   }
 
-  /* 查询串默认把下拉框的 "all" 视为未选。请求 ID 和使用字面值的筛选保留它。 */
+  /* 下拉框的 "all" 表示不限。搜索文字和请求 ID 始终按原值传递。 */
   function qs(params, { keepAll = false } = {}) {
     const p = new URLSearchParams();
     Object.keys(params || {}).forEach((k) => {
       const v = params[k];
-      if (v === null || v === undefined || v === "" || (v === "all" && k !== "request_id" && !keepAll)) return;
+      if (v === null || v === undefined || v === "") return;
+      if (v === "all" && !keepAll && !["request_id", "q", "query"].includes(k)) return;
       p.set(k, Array.isArray(v) ? v.join(",") : String(v));
     });
     const s = p.toString();
@@ -1363,9 +1364,18 @@
     const groups = row => {
       if (row?.group_ids != null || row?.group_ids_str != null) restoreIdList(row, "group_ids");
     };
-    if (path === "/admin/pool") restoreRowIds(data.accounts, ["id", "parent_account_id"]);
-    if (data.account?.id != null) restoreRecordIds(data.account, ["id", "parent_account_id"]);
+    if (path === "/admin/pool") restoreRowIds(data.accounts, ["id", "parent_account_id", "proxy_id"]);
+    if (data.account?.id != null) restoreRecordIds(data.account, ["id", "parent_account_id", "proxy_id"]);
     if (path === "/admin/pool/options" && data.groups) restoreRowIds(data.groups, ["id"]);
+    if ((path === "/admin/pool/options" || path === "/admin/pool/proxies") && data.proxies)
+      restoreRowIds(data.proxies, ["id"]);
+    if (path === "/admin/proxy-pool" || path === "/ops/proxies") {
+      if (data.ids) restoreIdList(data, "ids");
+      if (data.items) {
+        restoreRowIds(data.items, ["id"]);
+        for (const row of data.items) restoreRowIds(row.references, ["id", "proxy_id"]);
+      }
+    }
     for (const row of data.accounts || []) groups(row);
     groups(data.account);
     groups(data.channel);

@@ -1122,6 +1122,10 @@ async fn route_client(app: &App, route: &Route) -> Result<reqwest::Client> {
     }
 }
 type Sender = mpsc::Sender<std::io::Result<Bytes>>;
+fn failed_choice(choice: &Value) -> bool {
+    matches!(text(&choice["finish_reason"]), "error" | "failed")
+}
+
 struct RequestState {
     continuation: Option<responses::History>,
     shared: bool,
@@ -1148,9 +1152,15 @@ impl RequestState {
             return Err(provider_error(Error::upstream("上游返回错误"), &v["error"]));
         }
         for choice in v["choices"].as_array().into_iter().flatten() {
+            if failed_choice(choice) {
+                return Err(provider_error(
+                    Error::upstream("上游生成失败"),
+                    &choice["error"],
+                ));
+            }
             let msg = choice.get("delta").unwrap_or(&choice["message"]);
             for part in [
-                &msg["content"],
+                protocol::reply_text(msg),
                 &msg["reasoning_content"],
                 &msg["reasoning"],
                 &choice["text"],
@@ -1245,6 +1255,7 @@ impl RequestState {
         let mut parser = Events::default();
         let mut decoder = codex::Decoder::default();
         let mut terminal = None;
+        let mut received_choice = false;
         let reason = 'read: loop {
             let chunk = tokio::select! {
                 _=tx.closed()=>break "client_gone",
@@ -1260,7 +1271,10 @@ impl RequestState {
                     }
                 };
                 if event.trim() == "[DONE]" {
-                    break 'read if native.is_some() { "error" } else { "done" };
+                    if native.is_some() || !received_choice {
+                        break 'read self.stream_error(Error::upstream("上游未返回完整的流式结果"));
+                    }
+                    break 'read "done";
                 }
                 let mut value = match serde_json::from_str::<Value>(&event) {
                     Ok(v) if v.is_object() => v,
@@ -1324,6 +1338,19 @@ impl RequestState {
                 };
                 if let Err(e) = self.record(&mut value) {
                     break 'read self.stream_error(e);
+                }
+                // A role announcement or a usage frame alone is not a reply.
+                if !received_choice {
+                    received_choice = !self.out.output.is_empty()
+                        || value["choices"].as_array().is_some_and(|items| {
+                            items.iter().any(|choice| {
+                                let msg = choice.get("delta").unwrap_or(&choice["message"]);
+                                !text(&choice["finish_reason"]).is_empty()
+                                    || msg["function_call"].is_object()
+                                    || msg["audio"].is_object()
+                                    || msg["content"].as_array().is_some_and(|a| !a.is_empty())
+                            })
+                        });
                 }
                 if value.get("model").is_some() {
                     value["model"] = json!(self.ticket.model);
@@ -1389,21 +1416,30 @@ impl RequestState {
 pub(crate) struct Events {
     line: Vec<u8>,
     data: String,
+    after_cr: bool,
+    seen_line: bool,
 }
 impl Events {
     pub(crate) fn push(&mut self, b: u8) -> Result<Option<String>> {
-        if b != b'\n' {
+        // CR, LF and CRLF are line endings, including across HTTP chunks.
+        if std::mem::take(&mut self.after_cr) && b == b'\n' {
+            return Ok(None);
+        }
+        if !matches!(b, b'\n' | b'\r') {
             if self.line.len() + self.data.len() >= 4 * 1024 * 1024 {
                 return Err(Error::upstream("上游事件过长"));
             }
             self.line.push(b);
             return Ok(None);
         }
-        if self.line.last() == Some(&b'\r') {
-            self.line.pop();
-        }
+        self.after_cr = b == b'\r';
         let line =
             std::str::from_utf8(&self.line).map_err(|_| Error::upstream("无效的上游事件"))?;
+        let line = if std::mem::replace(&mut self.seen_line, true) {
+            line
+        } else {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        };
         let mut event = None;
         if line.is_empty() && !self.data.is_empty() {
             event = Some(std::mem::take(&mut self.data));
@@ -1887,6 +1923,9 @@ async fn forward(
     }
     required(&cx.body, "model")?;
     let wire = Wire::for_path(&cx.path);
+    if kind == "chat" && wire != Wire::Chat && int(&cx.body["n"]) > 1 {
+        return Err(Error::bad("多份回答仅支持 Chat Completions 接口"));
+    }
     let mut continuation = if wire == Wire::Responses || kind == "compact" {
         Some(responses::prepare(&app, cx).await?)
     } else {
@@ -1988,8 +2027,17 @@ async fn forward(
                             return Err(e);
                         }
                     }
-                    if int(&q.body["n"]) > 1 {
-                        choices.retain(|r| !r.responses_upstream);
+                    if kind == "chat" && int(&q.body["n"]) > 1 {
+                        choices.retain(|r| {
+                            !r.responses_upstream
+                                && !matches!(r.provider.as_str(), "gpt" | "anthropic-messages")
+                                && edition::current()
+                                    .channels
+                                    .is_none_or(|e| e.multiple_choices(&r.provider))
+                        });
+                        if choices.is_empty() {
+                            return Err(Error::bad("该模型没有支持多份回答的渠道"));
+                        }
                     }
                     let preferred = if let Some((expected, preferred)) = &scope {
                         responses::check(&q, &who, expected)?;
@@ -2188,14 +2236,9 @@ async fn forward(
             }
         };
     }
-    let mime = res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_lowercase();
     if ctx.ticket.stream {
-        if native.is_some() && !mime.starts_with("text/event-stream") {
+        let sse = codex::is_event_stream(&res);
+        if native.is_some() && !sse {
             let names = res.extensions_mut().remove::<codex::Namespaces>();
             let v = match codex::collect(res).await {
                 Ok(v) => v,
@@ -2218,7 +2261,7 @@ async fn forward(
             if let Some(names) = names {
                 res.extensions_mut().insert(names);
             }
-        } else if !mime.starts_with("text/event-stream") {
+        } else if !sse {
             return ctx.fail(Error::upstream("上游未返回事件流")).await;
         }
         let (tx, rx) = mpsc::channel(12);
@@ -2244,6 +2287,12 @@ async fn forward(
             }
         }
     } else {
+        let mime = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let raw = match read_response(res).await {
             Ok(raw) => raw,
             Err(e) => {
