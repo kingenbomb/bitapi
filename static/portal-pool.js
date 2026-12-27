@@ -1166,7 +1166,7 @@
       <n-space :size="8" align="center">
         <n-select v-model:value="autoSecs" size="small" style="width:142px" :options="[{label:'不自动刷新',value:0},...[5,10,15,30,60].map(n=>({label:n+' 秒自动刷新',value:n}))]"/>
         <n-text v-if="autoSecs" depth="3" style="font-size:11px">{{ countdown }}s</n-text>
-        <div class="admin-segments"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button><button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
+        <div class="admin-segments rubber-segment"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button><button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
         <n-popover v-if="layout==='list'" trigger="click" placement="bottom-end"><template #trigger><ColumnButton/></template>
           <div class="pool-column-picker"><n-checkbox v-for="col in columnOptions" :key="col.key" :checked="!hidden.includes(col.key)" @update:checked="v=>changeColumn(col.key,v)">{{ col.title }}</n-checkbox></div>
         </n-popover>

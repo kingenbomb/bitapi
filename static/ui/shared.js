@@ -16,15 +16,15 @@
       primaryColorSuppl:primary, infoColor:color("signal"), successColor:color("positive"),
       warningColor:color("warning"), errorColor:color("negative"),
       bodyColor:color("canvas"), cardColor:surface, modalColor:surface, popoverColor:surface,
-      textColorBase:ink, textColor1:ink, textColor2:secondary, textColor3:faint,
+      textColorBase:ink, textColor1:ink, textColor2:secondary, textColor3:faint, placeholderColor:faint,
       borderColor:color("line"), dividerColor:color("rule"), fontFamily:color("font"),
-      heightMedium:"38px", heightSmall:"32px",
+      heightMedium:"36px", heightSmall:"32px",
     });
-    Object.assign(theme.Card, { borderRadius:"16px", titleFontWeight:"650" });
-    Object.assign(theme.Button, { heightMedium:"38px", fontWeight:"500" });
-    Object.assign(theme.Input, { color:P.dark.value ? soft : surface, colorFocus:surface, heightMedium:"38px" });
+    Object.assign(theme.Card, { borderRadius:color("radius"), titleFontWeight:"600" });
+    Object.assign(theme.Button, { heightMedium:"36px", fontWeight:"500" });
+    Object.assign(theme.Input, { color:P.dark.value ? soft : surface, colorFocus:surface, heightMedium:"36px" });
     Object.assign(theme.DataTable, { thColor:soft, tdColor:surface, thTextColor:ink, tdTextColor:secondary,
-      borderColor:color("rule"), tdColorHover:soft, thFontWeight:"600" });
+      borderColor:color("rule"), tdColorHover:soft, tdColorSorting:color("accent-soft"), thFontWeight:"500" });
     Object.assign(theme.Layout, { color:color("canvas"), siderColor:surface });
     Object.assign(theme.Menu, { itemColorActive:color("accent-soft"), itemColorActiveHover:color("accent-soft"),
       itemColorHover:soft, itemTextColor:secondary, itemIconColor:secondary,

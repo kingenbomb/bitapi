@@ -51,7 +51,7 @@
       const metrics = { tokens:"Token", requests:"请求数", cost:"消费" };
       const lines = {
         tokens:[["input_tokens","输入","blue"],["output_tokens","输出","teal"],["cache_tokens","可计缓存","purple"]],
-        requests:[["requests","请求数","blue"]], cost:[["cost","计量费用（USD）","teal"]]
+        requests:[["requests","请求数","blue"]], cost:[["cost","计量费用（USD）","blue"]]
       };
       const days = computed(() => (props.series || []).slice(-range.value));
       const hasCalls = computed(() => days.value.some(r=>r.requests));
@@ -90,10 +90,10 @@
 <section class="dash-panel dash-history">
   <header class="dash-head">
     <h2>调用趋势</h2>
-    <div class="dash-segments" role="group" aria-label="趋势指标">
+    <div class="dash-segments rubber-segment" role="group" aria-label="趋势指标">
       <button type="button" v-for="(name,k) in metrics" :key="k" :aria-pressed="metric===k" @click="metric=k">{{name}}</button>
     </div>
-    <label class="dash-period"><select v-model.number="range" aria-label="趋势时间范围"><option :value="7">近 7 天</option><option :value="14">近 14 天</option></select><Ic name="chevronDown" :size="13"/></label>
+    <label class="dash-period"><select v-model.number="range" aria-label="趋势时间范围"><option :value="7">近 7 天</option><option :value="14">近 14 天</option></select><Ic name="chevronDown" :size="16"/></label>
   </header>
   <div v-if="hasCalls" class="dash-curve-key">
     <span v-for="s in curves" :key="s.key"><i :style="{background:s.color}"></i>{{s.name}}</span>
@@ -106,11 +106,8 @@
       @keydown.home.prevent="focus=0" @keydown.end.prevent="focus=days.length-1" @keydown.esc="focus=null">
       <div v-for="n in 5" :key="n" class="dash-gridline" :style="{top:(n-1)*25+'%'}"><span>{{tick(maximum*(5-n)/4)}}</span></div>
       <svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">
-        <defs><linearGradient v-for="s in curves" :key="s.key" :id="'history-'+s.key" x1="0%" y1="0%" x2="0%" y2="100%">
-          <stop offset="0" :stop-color="s.color" stop-opacity=".19"/><stop offset="1" :stop-color="s.color" stop-opacity=".008"/>
-        </linearGradient></defs>
-        <path v-for="s in curves" :key="s.key" :d="s.path+' L1000 200 L0 200 Z'" :fill="'url(#history-'+s.key+')'"/>
-        <path v-for="s in curves" :key="'stroke'+s.key" :d="s.path" fill="none" :stroke="s.color" stroke-width="2.35" vector-effect="non-scaling-stroke" stroke-linecap="round"/>
+        <path v-if="curves.length===1" :d="curves[0].path+' L1000 200 L0 200 Z'" fill="var(--console-accent-soft)"/>
+        <path v-for="s in curves" :key="s.key" :d="s.path" fill="none" :stroke="s.color" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linecap="round"/>
       </svg>
       <div class="dash-xlabel" :class="{'is-long':days.length>7}">
         <span v-for="(d,i) in days" :key="d.date" :style="{left:i*100/(days.length-1)+'%'}">{{d.label.replace('-','/')}}</span>
@@ -124,13 +121,7 @@
     </div>
   </div>
   <div class="dash-blank" v-else>
-    <svg viewBox="0 0 144 76" width="136" height="72" aria-hidden="true" fill="none" stroke="currentColor">
-      <path d="M4 62h136M4 40h136M4 18h136" opacity=".24" stroke-dasharray="4 4"/>
-      <g stroke-width="1.6" stroke-linejoin="round"><path d="M42 52l30-15 30 15-30 15z" fill="var(--console-accent-soft)"/>
-      <path d="M42 39l30-15 30 15-30 15z" fill="var(--console-surface)"/><path d="M42 26l30-15 30 15-30 15z" fill="var(--console-accent-soft)"/>
-      <path d="m62 26 10-5 10 5-10 5z" fill="currentColor"/></g>
-    </svg>
-    <strong>近 {{range}} 天还没有调用</strong><a v-if="$site.features.playground!==false" class="dash-link" href="#/playground">去在线体验<Ic name="arrowRight" :size="14"/></a>
+    <strong>近 {{range}} 天还没有调用</strong><a v-if="$site.features.playground!==false" class="dash-link" href="#/playground">去在线体验<Ic name="arrowRight" :size="16"/></a>
   </div>
 </section>`
   };
@@ -163,7 +154,7 @@
     template:`
 <section class="dash-panel dash-mix">
   <header class="dash-head"><h2>今日模型分布</h2>
-    <div class="dash-segments" role="group" aria-label="模型占比指标">
+    <div class="dash-segments rubber-segment" role="group" aria-label="模型占比指标">
       <button type="button" :aria-pressed="metric==='reqs'" @click="metric='reqs'">请求数</button>
       <button type="button" :aria-pressed="metric==='tokens'" @click="metric='tokens'">Token</button>
     </div>
@@ -187,8 +178,8 @@
     </div>
     <p v-else class="dash-muted">今日暂无{{metric==='tokens'?'输入与输出 Token':'请求'}}记录</p>
   </div>
-  <button v-if="rows.length" type="button" class="dash-link dash-share-all" @click="details=true">查看全部 {{rows.length}} 个模型<Ic name="chevronRight" :size="14"/></button>
-  <a v-else class="dash-link dash-share-all" href="#/plaza">浏览模型广场<Ic name="chevronRight" :size="14"/></a>
+  <button v-if="rows.length" type="button" class="dash-link dash-share-all" @click="details=true">查看全部 {{rows.length}} 个模型<Ic name="chevronRight" :size="16"/></button>
+  <a v-else class="dash-link dash-share-all" href="#/plaza">浏览模型广场<Ic name="chevronRight" :size="16"/></a>
   <n-modal v-model:show="details" preset="card" title="今日模型分布" style="width:min(740px,94vw)">
     <p class="dash-muted">表内 Token 及其占比按输入与输出合计，不含缓存。</p>
     <n-data-table :columns="columns" :data="rows" :bordered="false" size="small" :scroll-x="580" :pagination="{pageSize:8}"/>
@@ -313,10 +304,10 @@
         ];
       });
       const links = computed(() => [
-        ["plaza","模型广场","cube","blue","查看模型能力"],
-        ["playground","在线体验","chat","purple","免建密钥试调"],
-        ["keys","API 密钥","key","teal",keys.value.total ? nf(keys.value.active)+" / "+nf(keys.value.total)+" 启用" : "创建第一把密钥"],
-        ["subscriptions","订阅套餐","ticket","gold",o.value.group || "未分配分组"],
+        ["plaza","模型广场","cube","查看模型能力"],
+        ["playground","在线体验","chat","免建密钥试调"],
+        ["keys","API 密钥","key",keys.value.total ? nf(keys.value.active)+" / "+nf(keys.value.total)+" 启用" : "创建第一把密钥"],
+        ["subscriptions","订阅套餐","ticket",o.value.group || "未分配分组"],
       ].filter(([k])=>k!=="playground" || window.BitSite.features.playground!==false));
       return Object.assign({ policyName: computed(() => POLICY[policy.value] || policy.value),
         metrics, links, updated, trendPanel, refreshAll:()=>{s.reload(); trendPanel.value?.load();}, recent, absTime, END_TEXT, byModel, cols, quota, o, policy, last: computed(() => o.value.latest_call_detail), usageLink, usageAmount: P.usageAmount,
@@ -330,11 +321,11 @@
   <header class="dash-heading">
     <div><h1>工作台概览</h1><p>{{o.group||'未分配分组'}} · {{policyName}}　北京时间 {{updated}} 更新</p></div>
     <div class="dash-actions">
-      <a href="#/keys" class="dash-link">管理 API 密钥<Ic name="arrowUpRight" :size="15"/></a>
+      <a href="#/keys" class="dash-link">管理 API 密钥<Ic name="arrowUpRight" :size="16"/></a>
       <n-tooltip v-if="$site.features.checkin!==false">
         <template #trigger><span tabindex="0">
           <n-button :loading="checkingIn" :disabled="!!checkin.checked_in" @click="doCheckin">
-            <template #icon><Ic name="calendar" :size="17"/></template>{{checkin.checked_in ? '已签到' : '立即签到'}}
+            <template #icon><Ic name="calendar" :size="16"/></template>{{checkin.checked_in ? '已签到' : '立即签到'}}
           </n-button>
         </span></template>
         <template v-if="checkin.checked_in">今日已领取 {{'$'+fmt(checkin.reward,4)}}，明天再来。</template>
@@ -350,11 +341,11 @@
     <CallTrend :series="o.series"/>
     <ModelShare :rows="byModel" :columns="cols"/>
     <section class="dash-panel dash-log">
-      <header class="dash-head"><h2>最近调用</h2><a class="dash-link" href="#/usage">查看全部<Ic name="chevronRight" :size="14"/></a></header>
+      <header class="dash-head"><h2>最近调用</h2><a class="dash-link" href="#/usage">查看全部<Ic name="chevronRight" :size="16"/></a></header>
       <div v-if="recent.length" class="dash-calls">
         <div class="dash-row"><span>模型</span><span>调用时间</span><span>状态</span><span>耗时</span><span>计量费用</span></div>
         <a v-for="r in recent" :key="r.id" :href="usageLink(r.rid)" class="dash-row" :title="r.rid || '查看调用日志'">
-          <span><PIcon :model="r.model" :size="19"/><b :title="r.model">{{r.model}}</b></span>
+          <span><PIcon :model="r.model" :size="18"/><b :title="r.model">{{r.model}}</b></span>
           <span :title="absTime(r.t)">{{absTime(r.t).slice(11)}}</span>
           <span><em :class="{'has-issue':!r.ok}" :title="r.failure || END_TEXT[r.end]">{{r.ok?'成功':'异常'}}</em></span>
           <span>{{r.ms==null?'—':fmt(r.ms/1000,2)+'s'}}</span>
@@ -363,44 +354,41 @@
       </div>
       <div v-else-if="last" class="dash-blank">
         <strong>今天还没有调用</strong>
-        <a class="dash-link" :href="usageLink(last.request_id)">最近一次 · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}} · {{last.end_reason && last.end_reason!=='done'?'检查异常':'查看明细'}} ↗</a>
+        <a class="dash-link" :href="usageLink(last.request_id)">最近一次 · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}} · {{last.end_reason && last.end_reason!=='done'?'检查异常':'查看明细'}}<Ic name="arrowUpRight" :size="16"/></a>
       </div>
       <div v-else class="dash-blank">
-        <i class="dash-badge"><Ic name="terminal" :size="21"/></i>
         <strong>发起第一次调用后，在这里查看用量和费用</strong>
-        <a v-if="$site.features.playground!==false" class="dash-link" href="#/playground">免建密钥试调<Ic name="arrowRight" :size="15"/></a>
-        <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="dash-link" href="/#hookup">选模型并复制接入代码 ↗</a>
+        <a v-if="$site.features.playground!==false" class="dash-link" href="#/playground">免建密钥试调<Ic name="arrowRight" :size="16"/></a>
+        <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="dash-link" href="/#hookup">选模型并复制接入代码<Ic name="arrowUpRight" :size="16"/></a>
       </div>
     </section>
     <n-card size="small" class="dashboard-plan" :title="policy === 'quota' ? '额度用量与套餐' : '当前套餐'">
       <template #header-extra>
-        <n-tag v-if="o.group" size="small" round :bordered="false" type="info">
-          {{ o.group }}</n-tag>
-        <n-tag v-else size="small" round :bordered="false">未分配</n-tag>
+        <span class="dash-muted">{{o.group || '未分配'}}</span>
       </template>
-      <n-space vertical :size="14">
+      <n-space vertical :size="16">
         <div v-if="quota.length">
-          <div v-for="q in quota" :key="q.label" style="margin-bottom:10px">
+          <div v-for="q in quota" :key="q.label" style="margin-bottom:12px">
             <n-space justify="space-between" style="margin-bottom:4px">
               <n-text depth="3" style="font-size:12px">{{ q.label }}</n-text>
-              <n-text :style="MONO" style="font-size:11.5px">
+              <n-text :style="MONO" style="font-size:12px">
                 {{ nf(q.used) }} / {{ nf(q.limit) }} {{ q.unit }}
               </n-text>
             </n-space>
-            <n-progress type="line" :percentage="q.pct" :height="7"
-              :show-indicator="false" :border-radius="99"
+            <n-progress type="line" :percentage="q.pct" :height="8"
+              :show-indicator="false" :border-radius="4"
               :status="q.pct >= 90 ? 'error' : q.pct >= 60 ? 'warning' : 'success'"/>
           </div>
         </div>
 
         <n-descriptions :column="1" size="small" label-placement="left"
-          :label-style="{opacity:.75,width:'102px'}">
+          :label-style="{color:'var(--console-secondary)',width:'100px'}">
           <n-descriptions-item v-for="r in planRows" :key="r[0]" :label="r[0]">
             <span :style="r[0] === '倍率' || r[0] === '并发上限' ? MONO : null">
               {{ r[1] }}</span>
           </n-descriptions-item>
           <n-descriptions-item v-if="policy === 'balance'" label="可用余额">
-            <span :style="MONO" style="font-weight:650;color:var(--console-positive)">
+            <span :style="MONO" style="font-weight:600">
               \${{ fmt(o.available) }}</span>
           </n-descriptions-item>
           <n-descriptions-item v-if="policy === 'balance'" label="钱包累计支出">
@@ -435,7 +423,7 @@
     </n-card>
     <section class="dash-panel dash-quick">
       <header class="dash-head"><h2>快捷入口</h2></header>
-      <a class="dash-shortcut" v-for="[id,title,icon,color,note] in links" :key="id" :href="'#/'+id" :style="{'--series':'var(--console-graph-'+color+')'}">
+      <a class="dash-shortcut" v-for="[id,title,icon,note] in links" :key="id" :href="'#/'+id">
         <i class="dash-badge"><Ic :name="icon" :size="18"/></i>
         <strong>{{title}}</strong><span>{{note}}</span><Ic name="chevronRight" :size="16"/>
       </a>
@@ -472,7 +460,7 @@
     const left = Math.max(0, q - used);
     return h("div", { style: { minWidth: 0 } }, [
       h("div", { style: Object.assign({ fontSize: "12.5px", fontWeight: 600,
-        color: left <= 0 ? "#b91c1c" : undefined }, MONO) },
+        color: left <= 0 ? "var(--console-negative)" : undefined }, MONO) },
         "$" + fmt(left) + " / $" + fmt(q)),
       h(naive.NProgress, { type: "line", percentage: pct, height: 4,
         showIndicator: false, borderRadius: 99, style: { marginTop: "3px" },
@@ -762,12 +750,12 @@
            而且 67 字符全文要吃掉近 430px,把其余九列挤成横向滚动。 */
         { title: "密钥", key: "key_masked", width: 154, render: (r) =>
             h(naive.NSpace, { size: 2, wrap: false, align: "center" }, () => [
-              h("code", { style: Object.assign({ fontSize: "11.5px",
-                whiteSpace: "nowrap", opacity: 0.82 }, MONO) }, r.key_masked),
+              h("code", { style: Object.assign({ fontSize: "12px",
+                whiteSpace: "nowrap", color: "var(--console-secondary)" }, MONO) }, r.key_masked),
               wrapTip(h(naive.NButton, { size: "tiny", quaternary: true,
                 disabled: r.status === "compromised", onClick: () => copyKey(r), "aria-label": "复制完整密钥" },
                 () => ic(copied[r.id] ? "check" : "copy", 13,
-                  copied[r.id] ? "#15803d" : undefined)),
+                  copied[r.id] ? "var(--console-positive)" : undefined)),
                 [copied[r.id] ? "已复制" : "复制完整密钥"], "top"),
             ]) },
         { title: "可用模型", key: "allowed_models", width: 94, render: (r) =>
@@ -784,12 +772,12 @@
             if (!ts) return muted("从未使用");
             const zombie = (Date.now() / 1000 - ts) > 90 * 86400;
             return wrapTip(h("span", { class: "dtl", style: { fontSize: "12px",
-              color: zombie ? "#a17a10" : undefined } }, relTime(ts)),
+              color: zombie ? "var(--console-warning)" : undefined } }, relTime(ts)),
               [absTime(ts)], "top"); } },
         { title: "过期时间", key: "expires_at", width: 90, render: (r) =>
             (r.expires_at
               ? h("span", { style: { fontSize: "12px",
-                  color: r.expired ? "#b91c1c" : undefined } },
+                  color: r.expired ? "var(--console-negative)" : undefined } },
                 absTime(r.expires_at).slice(0, 10))
               : muted("永不过期")) },
         { title: "操作", key: "act", width: 168, fixed: "right", align: "center",
@@ -807,11 +795,11 @@
                 btn("link", "导入到 CC Switch", undefined, () => openCC(r)),
                 btn("pencil", "编辑", undefined, () => openEdit(r)),
                 btn(off ? "ban" : "check", off ? "禁用" : "启用",
-                  off ? undefined : "#15803d",
+                  off ? undefined : "var(--console-positive)",
                   () => patch(r, { status: off ? "disabled" : "active" },
                     off ? "已禁用" : "已启用")),
-                btn("ban", "上报密钥失陷", "#b91c1c", () => reportKey(r))]),
-                btn("trash", "删除", "#b91c1c", () => remove(r)),
+                btn("ban", "上报密钥失陷", "var(--console-negative)", () => reportKey(r))]),
+                btn("trash", "删除", "var(--console-negative)", () => remove(r)),
               ]);
           } },
       ];
@@ -840,17 +828,15 @@
          小额自动给 6 位,否则一笔 $0.0002 的消费会显示成 $0.00 像没扣钱。 */
       const cards = computed(() => [
         { label: "密钥总数", value: nf(stats.value.total), icon: "key",
-          color: "#4a6fa5",
           sub: view.value.length === stats.value.total ? "含已禁用与已过期"
             : "当前筛选 " + view.value.length + " 条" },
         { label: "活跃密钥", value: nf(stats.value.active), icon: "check",
-          color: "#15803d", tint: true,
           sub: stats.value.total - stats.value.active > 0
             ? (stats.value.total - stats.value.active) + " 把已失效" : stats.value.total ? "全部可用" : "暂无密钥" },
         { label: "今日费用", value: "$" + fmt(stats.value.cost_today),
-          icon: "arrowUp", color: "#3f6b8a", sub: "北京时间零点起" },
+          icon: "arrowUp", sub: "北京时间零点起" },
         { label: "累计费用", value: "$" + fmt(stats.value.cost_all),
-          icon: "cube", color: "#6b5b95", sub: "全部密钥历史合计" },
+          icon: "cube", sub: "全部密钥历史合计" },
       ]);
 
       return Object.assign({ rows, view, created, dr, narrow:P.narrow, stacked:P.UI.stackedColumns(cols),
@@ -3317,7 +3303,7 @@
     <aside class="market-filters" :class="{'is-expanded':expanded}">
       <header><strong>筛选条件</strong><button type="button" @click="reset" :disabled="!q&&!filterCount&&sort==='featured'">重置</button></header>
       <details v-for="f in facets" :key="f.id" :data-filter="f.id" open>
-        <summary>{{f.title}}<Ic name="chevronDown" :size="14"/></summary>
+        <summary>{{f.title}}<small>可多选</small><Ic name="chevronDown" :size="16"/></summary>
         <button v-for="o in f.options" :key="o.value" class="market-option" type="button" :aria-pressed="filters[f.id].includes(o.value)"
           :disabled="!o.count && !filters[f.id].includes(o.value)" @click="toggle(f.id,o.value)">
           <i><Ic v-if="filters[f.id].includes(o.value)" name="check" :size="12"/></i>
@@ -3330,7 +3316,7 @@
       <div class="market-toolbar">
         <div><strong>{{list.length}} 个结果</strong><span>{{d.guest?'默认分组':'当前分组'}} · {{d.group||'未分配'}}</span></div>
         <n-select v-model:value="sort" :options="showPrices?SORT_OPTS:SORT_OPTS.slice(0,2)" size="small" style="width:130px" aria-label="排序"/>
-        <div class="dash-segments">
+        <div class="dash-segments rubber-segment" role="group" aria-label="模型展示方式">
           <button v-if="canShowHealth" type="button" class="market-health-tab" aria-label="监测视图" title="监测视图" :aria-pressed="view==='health'" @click="view='health'"><Ic name="pulse" :size="16"/><span>监测</span></button>
           <button v-for="m in ['card','table']" :key="m" type="button" :aria-label="m==='card'?'卡片':'表格'" :aria-pressed="view===m" @click="view=m"><Ic :name="m==='card'?'grid':'list'" :size="16"/></button>
         </div>
@@ -3341,7 +3327,7 @@
         <span v-else>{{d.policy==='free'?'分组免费':'按额度限制'}} · 原始单价仅供参考</span>
         <span v-if="d.guest">登录后的价格和可用范围以你的分组为准</span>
         </template>
-        <span v-if="canShowHealth">近 {{d.status_days}} 天 · 每天一格，灰色为未检测，悬停可查看详情</span>
+        <span v-if="canShowHealth">近 {{d.status_days}} 天 · 每天一格，灰色表示未检测，选中可查看详情</span>
       </div>
       <n-empty v-if="!list.length" :description="q || filterCount ? '没有符合条件的模型' : '当前分组暂无可用模型'">
         <template #extra><n-button v-if="q || filterCount" secondary @click="reset">清空筛选</n-button></template>
@@ -3365,7 +3351,7 @@
           </div>
           <p v-if="r.description" :title="r.description">{{r.description}}</p>
           <div class="market-tags">
-            <span v-if="r.featured">推荐</span><span v-for="k in r.info.kind" :key="k">{{kindNames[k]||k}}</span>
+            <span v-if="r.featured" class="market-featured">推荐</span><span v-for="k in r.info.kind" :key="k">{{kindNames[k]||k}}</span>
             <span>{{MODE[r.billing_mode] || '混合计费'}}</span><span v-if="r.shared_key">共享 Key</span>
             <span v-if="r.variants.length">{{r.variants.length}} 种规格</span>
           </div>
@@ -3780,9 +3766,9 @@
         selected: computed(() => models.value.find((m) => m.model === model.value)),
         priceBrief,
         prompts: [
-          { label: "理解一个概念", note: "观察解释是否清晰、准确。", text: "请用一个具体例子解释什么是 API，以及它如何连接两个应用。" },
-          { label: "整理一段思路", note: "把输入变成清晰的执行步骤。", text: "我准备给应用接入 AI 对话功能，请帮我列出从原型到上线最关键的五个步骤。" },
-          { label: "检查一段代码", note: "粘贴代码，验证分析与建议。", text: "请检查以下代码，指出潜在错误并给出修改建议。\n\n" },
+          { label: "解释 API", note: "用例子解释 API 如何连接两个应用", text: "请用一个具体例子解释什么是 API，以及它如何连接两个应用。" },
+          { label: "规划接入", note: "列出接入 AI 对话的步骤", text: "我准备给应用接入 AI 对话功能，请帮我列出从原型到上线最关键的五个步骤。" },
+          { label: "检查代码", note: "粘贴代码，查看问题和修改建议", text: "请检查以下代码，指出潜在错误并给出修改建议。\n\n" },
         ] }, s);
     },
     template: `
@@ -3799,10 +3785,10 @@
   </header>
   <section ref="conversation" class="studio-transcript" aria-label="对话内容" @scroll="checkScroll">
     <div v-if="!turns.length" class="studio-welcome">
-      <div class="studio-mark"><Ic name="spark" :size="36"/></div>
-      <h2>今天想聊点什么？</h2>
-      <p v-if="selected"><PIcon :model="model" :size="17"/>{{selected.title || model}}</p>
-      <p v-else>在下方选择对话模型</p>
+      <h2 v-if="selected"><PIcon :model="model" :size="28"/>{{selected.title || model}}</h2>
+      <h2 v-else>选择对话模型</h2>
+      <p v-if="models.length">输入消息，或选择一条示例</p>
+      <p v-else>在下方选择计费方式和对话模型</p>
       <div class="studio-prompts">
         <button type="button" v-for="(p,i) in prompts" :key="p.label" :disabled="!models.length" @click="fill(p.text)" :title="p.note">
           <Ic :name="['bolt','layers','terminal'][i]" :size="16"/>{{p.label}}
@@ -3831,7 +3817,7 @@
               <Ic name="coins" :size="14"/><span>{{ turnBills[i].shortCost }}</span>
             </button>
             <n-popover v-else trigger="click" placement="top" :show-arrow="false"
-              style="padding:0; border-radius:18px; max-width:calc(100vw - 24px)" @update:show="v => v && fetchTurnBill(t, false)">
+              style="padding:0; border-radius:12px; max-width:calc(100vw - 24px)" @update:show="v => v && fetchTurnBill(t, false)">
               <template #trigger>
                 <button type="button" class="studio-bill-trigger" title="查看本轮 Token 与费用账单" aria-label="查看本轮 Token 与费用账单">
                   <Ic name="coins" :size="14"/><span>{{ turnBills[i].shortCost }}</span>
@@ -4051,13 +4037,13 @@
       <section class="art-panel">
         <header><div><h1><Ic :name="kind==='image'?'image':'cube'" :size="18"/>{{namesByKind[kind]}}游乐场</h1>
           </div>
-          <nav class="art-switch"><button type="button" v-for="(label,k) in namesByKind" :key="k" :disabled="busy"
+          <nav class="art-switch rubber-segment" aria-label="生成类型"><button type="button" v-for="(label,k) in namesByKind" :key="k" :disabled="busy"
             :aria-pressed="k===kind" @click="kind=k">{{label}}</button></nav>
         </header>
         <div class="art-body">
           <div class="art-field"><b>模型</b>
             <n-popover :show="picker" trigger="click" placement="bottom-start" :show-arrow="false" :disabled="busy"
-              style="padding:0; border-radius:17px" @update:show="openPicker">
+              style="padding:0; border-radius:16px" @update:show="openPicker">
               <template #trigger><button class="art-model" type="button" :disabled="busy" aria-label="选择模型与分组">
                 <Ic name="cube" :size="15"/><span>{{model || '选择模型'}}</span><small>{{chosen.label}}</small><Ic name="chevronDown" :size="14"/>
               </button></template>
@@ -4067,7 +4053,7 @@
                     <span>{{g.label}}</span><Ic v-if="candidate===g.key" name="check" :size="14"/></button>
                 </aside>
                 <main>
-                  <n-input round v-model:value="lookup" clearable placeholder="搜索模型…" size="small"><template #prefix><Ic name="search" :size="14"/></template></n-input>
+                  <n-input v-model:value="lookup" clearable placeholder="搜索模型" size="small" :input-props="{'aria-label':'搜索生成模型'}"><template #prefix><Ic name="search" :size="16"/></template></n-input>
                   <div><button type="button" v-for="r in targets" :key="r.model" :aria-pressed="r.model===model&&candidate===payment" @click="choose(r)">
                     <span>{{r.model}}</span><Ic v-if="r.model===model&&candidate===payment" name="check" :size="14"/></button>
                   <p v-if="!targets.length">暂无匹配的模型</p></div>
@@ -4075,27 +4061,27 @@
               </div>
             </n-popover>
           </div>
-          <p v-if="!selected" class="art-help">{{chosen.rows.length?'请选择可用模型。':'当前分组暂无可用模型，配置渠道和价格后即可生成。'}}</p>
+          <p v-if="!selected" class="art-help">{{chosen.rows.length?'请选择可用模型':'当前分组暂无可用模型，配置渠道和价格后即可生成'}}</p>
           <template v-if="kind==='image'">
             <div class="art-field"><b>尺寸比例</b>
-              <div class="art-segments"><button v-for="s in ['自动','1:1','2:3','3:2','自定义']" :key="s" :aria-pressed="s===ratio" :disabled="busy" @click="ratio=s">{{s}}</button></div>
+              <div class="art-segments rubber-segment"><button v-for="s in ['自动','1:1','2:3','3:2','自定义']" :key="s" :aria-pressed="s===ratio" :disabled="busy" @click="ratio=s">{{s}}</button></div>
             </div>
             <div class="art-field"><div class="art-line"><b>分辨率</b><span>{{dimension.replace('x',' × ')||'由模型决定'}}</span></div>
               <n-input v-if="ratio==='自定义'" v-model:value="custom" :disabled="busy" placeholder="例如 1024x1024"/>
-              <div v-else class="art-segments">
+              <div v-else class="art-segments rubber-segment">
                 <button v-for="s in ['自动','1K','2K','4K']" :key="s" :disabled="busy"
                   :aria-pressed="(ratio==='自动'?'自动':resolution)===s"
                   @click="s==='自动' ? (ratio='自动') : (resolution=s,ratio=ratio==='自动'?'1:1':ratio)">{{s}}</button></div>
-              <p v-if="invalidSize" role="alert" class="art-help">请按宽x高填写像素尺寸。</p>
+              <p v-if="invalidSize" role="alert" class="art-help">按宽 x 高填写像素尺寸，例如 1024x1024</p>
 
             </div>
           </template>
           <div v-if="kind==='image'||countLimit>1" class="art-field"><b>{{kind==='image'?'图片数量':'生成数量'}}</b>
-            <div v-if="countLimit<=4" class="art-segments"><button v-for="i in countLimit" :key="i" :aria-pressed="i===n" :disabled="busy" @click="n=i">{{i}}</button></div>
+            <div v-if="countLimit<=4" class="art-segments rubber-segment"><button v-for="i in countLimit" :key="i" :aria-pressed="i===n" :disabled="busy" @click="n=i">{{i}}</button></div>
             <n-input-number v-else v-model:value="n" :min="1" :max="countLimit" :precision="0" :disabled="busy"/>
           </div>
           <div v-if="kind==='image'" class="art-field"><b>格式</b>
-            <div v-if="formats.length||!selected" class="art-segments"><button v-for="s in ['png','jpeg','webp']" :key="s" :disabled="busy" :aria-pressed="s===format" @click="format=s">{{s.toUpperCase()}}</button></div>
+            <div v-if="formats.length||!selected" class="art-segments rubber-segment"><button v-for="s in ['png','jpeg','webp']" :key="s" :disabled="busy" :aria-pressed="s===format" @click="format=s">{{s.toUpperCase()}}</button></div>
             <span v-else class="art-help">由渠道决定</span>
           </div>
           <div class="art-field" v-if="kind==='video'"><b>分辨率与时长</b>
@@ -4120,7 +4106,7 @@
         </div>
       </section>
       <section class="art-panel">
-        <header><div><h2>已生成{{kind==='image'?'图片':namesByKind[kind]}}</h2><p>生成结果仅保留在当前页面。</p></div>
+        <header><div><h2>已生成{{kind==='image'?'图片':namesByKind[kind]}}</h2><p>生成结果仅保留在当前页面</p></div>
           <a class="console-text-link" :href="result?.id ? '#/usage?request_id='+result.id : '#/usage'">调用记录 ↗</a></header>
         <div class="art-body">
           <div v-if="busy || !result" class="art-empty" role="status"><n-spin v-if="busy"/>{{busy?'正在生成，请勿重复提交':kind==='image'?'暂无图片':'暂无结果'}}</div>
@@ -4155,8 +4141,7 @@
 (function () {
   "use strict";
   const {ref, computed, watch, onUnmounted} = Vue;
-  const {api, msg, absTime} = window.BitPortal;
-  const {Load, useFetch} = window.BitPortal;
+  const {api, msg, absTime, Load, useFetch, loadKeys, keyRecords} = window.BitPortal;
   const money = value => value == null ? "—" : new Intl.NumberFormat("en-US",{
     style:"currency",currency:"USD",maximumFractionDigits:10}).format(value);
   const status = {pending:"待支付",completed:"已完成",cancelled:"已取消",failed:"失败",expired:"已过期",
@@ -4323,9 +4308,9 @@
       watch(keyId,reset);
       const fetch=useFetch(async()=>{
         if(tab!=="plans")return;
-        const [info,list]=await Promise.all([api("GET","/subscriptions?team_options=true"),P.loadKeys()]);
+        const [info,list]=await Promise.all([api("GET","/subscriptions?team_options=true"),loadKeys()]);
         seat.value=0;
-        d.value=info; keys.value=P.keyRecords(list).filter(k=>!k.team);
+        d.value=info; keys.value=keyRecords(list).filter(k=>!k.team);
         if(!key.value) keyId.value=keys.value.find(k=>k.status==="active")?.id||keys.value[0]?.id||null;
         reset();
         if(!info.channels.some(v=>v.value===channel.value)) channel.value=info.channels[0]?.value;
@@ -5111,7 +5096,7 @@
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
       <div class="ops-stack guard" v-if="f">
         <div class="admin-split"><p>通过 OpenAI 兼容的 Qwen3Guard 节点复核用户输入。审计事件包含完整提示词，仅供管理员复核。</p><span>配置版本 v{{f.revision}}</span></div>
-        <div class="admin-segments"><button :aria-pressed="tab==='config'" @click="switchTab('config')">配置</button><button :aria-pressed="tab==='events'" @click="switchTab('events')">事件</button></div>
+        <div class="admin-segments rubber-segment"><button :aria-pressed="tab==='config'" @click="switchTab('config')">配置</button><button :aria-pressed="tab==='events'" @click="switchTab('events')">事件</button></div>
         <template v-if="tab==='config'">
           <section class="console-panel ops-panel">
             <div class="admin-split"><h3>运行概览</h3><n-button size="small" :loading="busy" @click="refresh">刷新运行态</n-button></div>
@@ -5154,7 +5139,7 @@
             </div><div>
               <b>Qwen3Guard 输入风险分类</b>
               <div class="guard-rule" v-for="(name,k) in d.scanners"><span>{{name}}</span>
-                <div class="admin-segments"><button v-for="a in actions" :aria-pressed="f.scanners[k]===a.value" @click="f.scanners[k]=a.value">{{a.label}}</button></div></div>
+                <div class="admin-segments rubber-segment"><button v-for="a in actions" :aria-pressed="f.scanners[k]===a.value" @click="f.scanners[k]=a.value">{{a.label}}</button></div></div>
             </div></div>
           </section>
           <div class="admin-savebar guard-controls">
@@ -5584,7 +5569,7 @@
       </template>
       <template v-if="action==='invite'">
         <p>生成一次性邀请链接。请将链接发送给受邀人。</p>
-        <b>邀请类型</b><div class="art-segments">
+        <b>邀请类型</b><div class="art-segments rubber-segment">
           <button type="button" :aria-pressed="form.kind==='register'" @click="form.kind='register'">注册链接</button>
           <button type="button" :aria-pressed="form.kind==='existing'" @click="form.kind='existing'">已有用户</button>
         </div>

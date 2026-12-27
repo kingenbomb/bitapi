@@ -2979,7 +2979,7 @@
     },
     template: `
 <AdminIntro title="用户管理">
-  <div class="admin-segments"><button v-for="n in [7,30,90]" :aria-pressed="days===n" @click="days=n">近 {{n}} 天</button></div>
+  <div class="admin-segments rubber-segment"><button v-for="n in [7,30,90]" :aria-pressed="days===n" @click="days=n">近 {{n}} 天</button></div>
   <a href="#/admin?tab=groups" class="admin-link-btn">管理分组 ↗</a>
   <n-button secondary :loading="loading" @click="reload">刷新</n-button>
 </AdminIntro>
@@ -3052,7 +3052,7 @@
         <div>累计消费<b>{{'$'+fmt(cur.total_spent)}}</b></div>
         <div>近 {{days}} 天请求<b>{{cur.activity?nf(cur.activity.requests):'—'}}</b></div>
       </div>
-      <div class="admin-segments" aria-label="用户操作">
+      <div class="admin-segments rubber-segment" aria-label="用户操作">
         <button v-for="(name,k) in {profile:'账户资料',ledger:'余额流水',balance:'调整余额',security:'账号安全'}"
           :key="k" :aria-pressed="userTask===k" @click="userTask=k">{{name}}</button>
       </div>
@@ -3205,7 +3205,7 @@
       </AdminIntro>
       <n-alert v-if="policy?.error" type="error">{{policy.error}} <n-button text @click="refresh">重试</n-button></n-alert>
       <div class="admin-surface admin-list">
-        <div v-if="!invite" class="admin-segments">
+        <div v-if="!invite" class="admin-segments rubber-segment">
           <button v-for="(label,s) in {manual:'手工发放',order:'订单内部码'}" :key="s" :aria-pressed="form.source===s"
             @click="form.source=s; form.code_id=null;form.state=null;search()">{{label}}</button>
         </div>
@@ -3469,14 +3469,12 @@
 
   /* ---------------- tab 0 看板 ---------------- */
 
-  // Each track has its own starting bearing. Sweep and list bars both use
-  // the same denominator across every page of the seven-day ranking.
+  // 各圈从十二点方向开始，环形图和排行条都以全部渠道的实扣合计为分母。
   const ChannelSpend = {
     props:["items"],
     components:{Ic:P.Ic},
     setup(props) {
-      const colors=["#15b5a2","#8566f4","#f49c32","#ec699c","#408ff2"];
-      const starts=[235,4,155,286,68];
+      const colors=["blue","teal","purple","gold","pink"].map(h=>"var(--console-graph-"+h+")");
       const size=colors.length;
       const page=ref(0), selected=ref(0), hover=ref(0);
       const totals=computed(()=>props.items.reduce((sum,r)=>({
@@ -3486,25 +3484,11 @@
       const pages=computed(()=>Math.ceil(props.items.length/size));
       const amount=n=>n>0 && n<.000001?"<$0.000001":"$"+fmt(n), compact=n=>n>=100000?"$"+kf(n):amount(n);
       const percent=share=>share===0?"0%":share<.001?"<0.1%":share>.999 && share<1?">99.9%":Number((share*100).toFixed(1))+"%";
-      const point=(r,deg)=>[r*Math.sin(deg*Math.PI/180),-r*Math.cos(deg*Math.PI/180)];
-      const ticks=Array.from({length:72},(_,i)=>({angle:i*5,major:i%6===0}));
-      const ring=(i,share)=>{
-        const r=122-i*13,start=starts[i],sweep=360*share;
-        const count=Math.ceil(sweep/3)||1;
-        const inner=[],outer=[];
-        for(let j=0;j<=count;j++){
-          const t=j/count, angle=start+t*sweep, width=.3+4.2*t;
-          outer.push(point(r+width,angle));
-          inner.push(point(r-width,angle));
-        }
-        return {r,head:point(r,start+sweep),tail:"M"+outer.concat(inner.reverse()).join("L")+"Z"};
-      };
       const rows=computed(()=>props.items.map((row,index)=>{
         const i=index%size,share=totals.value.actual_cost?row.actual_cost/totals.value.actual_cost:0;
-        return {...row,rank:index+1,name:row.key||"未记录渠道",share,percent:percent(share),color:colors[i],...ring(i,share)};
+        return {...row,rank:index+1,name:row.key||"未记录渠道",share,percent:percent(share),color:colors[i],r:122-i*13};
       }));
       const visible=computed(()=>rows.value.slice(page.value*size,(page.value+1)*size));
-      const spare=computed(()=>colors.map((_,i)=>122-i*13).slice(visible.value.length));
       const active=computed(()=>rows.value[(hover.value||selected.value)-1]);
       const detail=computed(()=>active.value||totals.value);
       const label=computed(()=>active.value?.name || (rows.value.length===20?"前 20 名合计":"实扣合计"));
@@ -3543,7 +3527,7 @@
         if(!drag.moved)toggle(drag.rank);
         drag=null;
       };
-      return {page,pages,rows,visible,spare,active,selected,hover,totals,detail,display,label,ticks,
+      return {page,pages,rows,visible,active,selected,hover,totals,detail,display,label,
         grab,turn,release,cancel:()=>{drag=null;hover.value=0;},toggle,select,browse,stepBy,
         amount,compact,priceText,adminLink,nf,kf};
     },
@@ -3565,33 +3549,15 @@
             @keydown.left.prevent="stepBy(-1)" @keydown.down.prevent="stepBy(-1)" @keydown.right.prevent="stepBy(1)"
             @keydown.up.prevent="stepBy(1)" @keydown.home.prevent="page=0;select(0)" @keydown.end.prevent="select(rows.length)" @keydown.esc="select(0)">
             <svg viewBox="-140 -140 280 280" aria-hidden="true">
-              <g class="comet-ticks">
-                <line v-for="tick in ticks" :key="tick.angle" :transform="'rotate('+tick.angle+')'" x1="0" x2="0" y1="-136" :y2="tick.major?-129:-133" :class="{major:tick.major}"/>
-              </g>
-              <circle v-for="radius in spare" :key="'spare-'+radius" :r="radius" class="comet-spare" fill="none"/>
-              <g v-for="(p,i) in visible" :key="p.rank" :data-orbit="p.rank" class="comet-orbit"
-                :class="{'is-current':active===p,'is-dim':active && active!==p}" :style="{'--comet':p.color,'--delay':(i*65)+'ms'}">
+              <g v-for="p in visible" :key="p.rank" :data-orbit="p.rank" class="comet-orbit"
+                :class="{'is-current':active===p,'is-dim':active && active!==p}" :style="{color:p.color}">
                 <circle :r="p.r" class="comet-track" fill="none"/>
+                <circle v-if="p.share>0" :r="p.r" fill="none" stroke="currentColor" :stroke-width="active===p?10:8"
+                  transform="rotate(-90)" pathLength="100" :stroke-dasharray="p.share*100+' 100'"/>
                 <circle :r="p.r" stroke="transparent" stroke-width="13" fill="none"/>
-                <g v-if="p.share" class="comet-trail">
-                  <defs>
-                    <radialGradient :id="'comet-tail-'+i" gradientUnits="userSpaceOnUse" :cx="p.head[0]" :cy="p.head[1]" :r="p.r*2">
-                      <stop stop-color="currentColor"/>
-                      <stop offset=".6" stop-color="currentColor" stop-opacity=".88"/>
-                      <stop offset="1" stop-color="currentColor" stop-opacity=".32"/>
-                    </radialGradient>
-                  </defs>
-                  <path :d="p.tail" :fill="'url(#comet-tail-'+i+')'"/>
-                  <g :transform="'translate('+p.head.join(' ')+')'">
-                    <circle r="10" fill="currentColor" opacity=".17" class="comet-halo"/>
-                    <circle r="6.2" fill="currentColor" class="comet-head"/>
-                    <circle r="3" fill="white"/>
-                  </g>
-                </g>
               </g>
             </svg>
-            <div class="comet-core" :style="{'--comet':active?.color || 'var(--console-accent)'}">
-              <i :style="{transform:'rotate('+(active?(active.rank-1)*360/rows.length+16:0)+'deg)'}"></i>
+            <div class="comet-core">
               <small>{{label}}</small>
               <strong :class="{long:display.length>8}">{{display}}</strong>
               <span v-if="active">{{active.percent}}</span>
@@ -3602,7 +3568,7 @@
             <button v-for="p in visible" type="button" :key="p.rank" :style="{'--comet':p.color}"
               :class="{'is-current':active===p}" :aria-pressed="selected===p.rank" :title="p.name+' · '+priceText(p.actual_cost)+' · '+nf(p.requests)+' 次 · '+nf(p.tokens)+' Token'"
               @pointerenter="e=>{if(e.pointerType==='mouse')hover=p.rank}" @pointerleave="hover=0" @click="toggle(p.rank)">
-              <i>{{String(p.rank).padStart(2,'0')}}</i>
+              <i>{{p.rank}}</i>
               <b>{{p.name}}</b><strong>{{p.percent}}</strong>
               <span class="comet-meter"><span :style="{width:p.share*100+'%'}"></span></span>
               <small>{{compact(p.actual_cost)}}</small>
@@ -3610,14 +3576,14 @@
             <small v-if="visible.every(p=>!p.share)" class="comet-count">本页渠道均无实扣</small>
           </div>
         </div>
-        <div class="comet-detail" :style="{'--comet':active?.color || 'var(--console-accent)'}">
+        <div class="comet-detail">
           <div class="comet-detail-name">
-            <button v-if="active" type="button" @click="select(0)" aria-label="返回实扣合计">×</button>
+            <button v-if="active" type="button" @click="select(0)" aria-label="返回实扣合计"><Ic name="xCircle" :size="16"/></button>
             <Ic v-else name="network" :size="16"/><b :title="label">{{active?label:rows.length===20?'实扣前 20 名':'全部渠道'}}</b>
           </div>
           <span :title="nf(detail.requests)+' 次请求'"><b>{{kf(detail.requests)}}</b> 次请求</span>
           <span :title="nf(detail.tokens)+' Token'"><b>{{kf(detail.tokens)}}</b> Token</span>
-          <a class="console-text-link" :href="adminLink('logs',{channel:active?.key,hours:168})" :aria-label="'查看'+label+'调用记录'">记录<Ic name="arrowUpRight" :size="13"/></a>
+          <a class="console-text-link" :href="adminLink('logs',{channel:active?.key,hours:168})" :aria-label="'查看'+label+'调用记录'">调用记录<Ic name="arrowUpRight" :size="16"/></a>
         </div>
       </div>
       <n-empty v-else description="近 7 天没有实扣" size="small" class="comet-empty"/>
@@ -3630,10 +3596,10 @@
     components:{Ic:P.Ic},
     setup(props) {
       const metrics=[
-        {key:"requests",label:"请求",unit:"次",color:"#536fea",tip:"#36d9d2"},
-        {key:"tokens",label:"Token",unit:"Token",color:"#8960e6",tip:"#e38cfa"},
-        {key:"cost",label:"实扣",unit:"",color:"#178f99",tip:"#5cdc99"},
-        {key:"users",label:"活跃用户",unit:"人",color:"#e36d4c",tip:"#ffbe50"}
+        {key:"requests",label:"请求",unit:"次"},
+        {key:"tokens",label:"Token",unit:"Token"},
+        {key:"cost",label:"实扣",unit:""},
+        {key:"users",label:"活跃用户",unit:"人"}
       ];
       const metric=ref(metrics[0]),index=ref(0),playing=ref(false);
       const n=computed(()=>props.series.length);
@@ -3677,8 +3643,8 @@
           <n-radio-button v-for="d in [7,14,30,90]" :value="d" :key="d">{{d}} 天</n-radio-button>
         </n-radio-group>
       </template>
-      <div class="daily-meter" :style="{'--wave':metric.color,'--tip':metric.tip}">
-        <div class="meter-metrics" role="group" aria-label="趋势指标">
+      <div class="daily-meter">
+        <div class="meter-metrics rubber-segment" role="group" aria-label="趋势指标">
           <button type="button" v-for="m in metrics" :key="m.key" :aria-pressed="metric.key===m.key" @click="metric=m">{{m.label}}</button>
         </div>
         <template v-if="selected">
@@ -3703,7 +3669,7 @@
           </div>
           <div class="meter-transport">
             <button type="button" class="meter-play" :disabled="n<2" :aria-label="playing?'暂停播放':'逐日播放'" @click="play">
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor" aria-hidden="true"><path :d="playing?'M6 4h4v16H6zM14 4h4v16h-4z':'M6 3.5 21 12 6 20.5Z'"/></svg>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path :d="playing?'M6 4h4v16H6zM14 4h4v16h-4z':'M6 3.5 21 12 6 20.5Z'"/></svg>
             </button>
             <button type="button" :disabled="!index" aria-label="前一天" @click="seek(index-1)"><Ic name="chevronRight" :size="16"/></button>
             <time>{{selected.date}}</time>
@@ -3718,6 +3684,7 @@
 
   const BalanceFlow = {
     props:["month"],
+    components:{Ic:P.Ic},
     setup(props) {
       const picked=ref("recharge"),preview=ref(null);
       const rows=computed(()=>{
@@ -3727,11 +3694,11 @@
         if(orders.received_mao!=null)got.push(nf(orders.received_mao)+" 毛");
         const receipt="已完成 "+nf(orders.count)+" 笔订单"+(got.length?"，实收 "+got.join(" / "):"");
         return [
-          {id:"recharge",name:"充值到账",amount:m.recharge,info:receipt,y:16,path:"M28 16 C40 16 34 43 48 43",color:"#18aa8f"},
-          {id:"redeem",name:"兑换码入账",amount:m.redeem,info:"包括自售和赠送的兑换码。",y:50,path:"M28 50 H48",color:"#308cdf"},
-          {id:"promo",name:"营销赠出",amount:m.giveaway,info:"签到、注册赠额、返佣和手工加额。",y:84,path:"M28 84 C40 84 34 57 48 57",color:"#916af2"},
-          {id:"usage",name:"消费扣款",amount:m.consumed,info:"调用时实际从用户余额中扣除的金额。",out:true,y:30,path:"M52 45 C65 45 60 30 72 30",color:"#ed8850"},
-          {id:"plan",name:"套餐售出",amount:m.plans,info:"用户用余额购买时长卡的金额。",out:true,y:70,path:"M52 55 C65 55 60 70 72 70",color:"#e06391"}
+          {id:"recharge",name:"充值到账",amount:m.recharge,info:receipt,y:16,path:"M28 16 C40 16 34 43 48 43"},
+          {id:"redeem",name:"兑换码入账",amount:m.redeem,info:"包括自售和赠送的兑换码。",y:50,path:"M28 50 H48"},
+          {id:"promo",name:"营销赠出",amount:m.giveaway,info:"签到、注册赠额、返佣和手工加额。",y:84,path:"M28 84 C40 84 34 57 48 57"},
+          {id:"usage",name:"消费扣款",amount:m.consumed,info:"调用时实际从用户余额中扣除的金额。",out:true,y:30,path:"M52 45 C65 45 60 30 72 30"},
+          {id:"plan",name:"套餐售出",amount:m.plans,info:"用户用余额购买时长卡的金额。",out:true,y:70,path:"M52 55 C65 55 60 70 72 70"}
         ];
       });
       const current=computed(()=>rows.value.find(r=>r.id===(preview.value || picked.value)));
@@ -3741,57 +3708,31 @@
     },
     template:`
     <n-card size="small" title="资金流向 · 近 30 天" class="balance-flow">
-      <template #header-extra><a class="console-text-link" href="#/admin?tab=ledger">余额流水 ↗</a></template>
+      <template #header-extra><a class="console-text-link" href="#/admin?tab=ledger">余额流水<Ic name="arrowUpRight" :size="16"/></a></template>
       <section class="flow-map" aria-label="用户余额变动">
         <div class="flow-labels"><span>余额入账</span><span>余额支出</span></div>
         <div class="flow-routing">
           <svg class="flow-lines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-            <g v-for="r in rows" :key="r.id" :style="{color:r.color}" :class="{'is-selected':current.id===r.id,'is-idle':!r.amount}"
+            <g v-for="r in rows" :key="r.id" :class="{'is-selected':current.id===r.id,'is-idle':!r.amount}"
               @pointerenter="preview=r.id" @pointerleave="preview=null" @click="inspect(r.id)">
               <path :d="r.path" class="flow-pipe"/>
-              <path v-if="r.amount" :d="r.path" pathLength="100" class="flow-spark" :class="{'is-reverse':r.amount<0}"/>
               <path :d="r.path" stroke="transparent" stroke-width="18" fill="none"/>
             </g>
           </svg>
           <div class="flow-wallet">
-            <svg viewBox="0 0 112 116" fill="none" aria-hidden="true">
-              <defs>
-                <linearGradient id="purse-front" x1=".1" y1="0" x2=".8" y2="1">
-                  <stop stop-color="#819aff"/><stop offset=".57" stop-color="#576cee"/><stop offset="1" stop-color="#4149c6"/>
-                </linearGradient>
-                <linearGradient id="purse-gold" x1="0" y1="0" x2="1" y2="1">
-                  <stop stop-color="#fff5ad"/><stop offset=".52" stop-color="#ffd24d"/><stop offset="1" stop-color="#ff992e"/>
-                </linearGradient>
-              </defs>
-              <ellipse cx="55" cy="103" rx="40" ry="5" fill="#454a9940"/>
-              <path d="M14 49Q14 42 22 39L78 24Q91 21 91 31V79L14 84Z" fill="#3438af"/>
-              <path d="M23 46 80 32M24 52 82 38" stroke="#97a8ff" stroke-width="3" stroke-linecap="round"/>
-              <g class="flow-coin">
-                <circle cx="55" cy="30" r="22" fill="#e78221"/>
-                <circle cx="55" cy="27" r="22" fill="url(#purse-gold)" stroke="#ffc04c"/>
-                <circle cx="55" cy="27" r="17" stroke="#fff4ae" stroke-width="2"/>
-                <path d="M60 20q-12 -4 -11 3c1 5 13 2 12 8q-1 6-12 3m6-18v22" stroke="#bb6a17" stroke-width="3.2" stroke-linecap="round"/>
-                <path d="m23 16 2.5 6.5L32 25l-6.5 2-2.5 7-2.5-7L14 25l6.5-2.5ZM85 4l1.7 4.3L91 10l-4.3 1.7L85 16l-1.7-4.3L79 10l4.3-1.7Z" fill="#ffbd32"/>
-              </g>
-              <rect x="13" y="43" width="84" height="57" rx="11" fill="#313ca6"/>
-              <rect x="13" y="41" width="84" height="55" rx="11" fill="url(#purse-front)" stroke="#8f9ffe" stroke-width="1.5"/>
-              <rect x="19" y="47" width="72" height="43" rx="6" stroke="#ffffff77" stroke-dasharray="3 3"/>
-              <path d="M89 58H77a12 12 0 1 0 0 24h20q5 0 5-5V61q0-4-5-4Z" fill="#323ea9"/>
-              <rect x="66" y="57" width="36" height="22" rx="9" fill="#cad9ff" stroke="#e1eaff" stroke-width="1.5"/>
-              <circle cx="78" cy="68" r="5" fill="#5262db"/><circle cx="77" cy="67" r="2" fill="#95acff"/>
-            </svg>
+            <Ic name="wallet" :size="18"/>
             <b>用户余额</b>
           </div>
-          <button v-for="r in rows" type="button" :key="r.id" :style="{top:r.y+'%','--flow':r.color}"
-            :class="{'is-out':r.out,'is-current':current.id===r.id}" :aria-pressed="picked===r.id"
+          <button v-for="r in rows" type="button" :key="r.id" :style="{top:r.y+'%'}"
+            :class="{'is-out':r.out,'is-idle':!r.amount,'is-reverse':r.amount<0,'is-current':current.id===r.id}" :aria-pressed="picked===r.id"
             @pointerenter="e=>{if(e.pointerType==='mouse')preview=r.id}" @pointerleave="preview=null"
             @focus="preview=r.id" @blur="preview=null" @click="inspect(r.id)">
             <span>{{r.name}}</span><strong>{{money(r.amount)}}</strong>
           </button>
         </div>
-        <div class="flow-caption" :style="{'--flow':current.color}" aria-live="polite">
+        <div class="flow-caption" aria-live="polite">
           <div><b>{{current.name}}</b><strong>{{money(current.amount)}}</strong>
-            <a v-if="current.id!=='promo'" class="console-text-link" :href="adminLink('ledger',{reason:current.id})">同类流水 ↗</a>
+            <a v-if="current.id!=='promo'" class="console-text-link" :href="adminLink('ledger',{reason:current.id})">同类流水<Ic name="arrowUpRight" :size="16"/></a>
           </div>
           <span>{{current.info}}</span>
         </div>
@@ -3913,49 +3854,22 @@
 <OverviewMetrics :items="cards" label="全站经营与调用"/>
 <nav class="dashboard-tasks" aria-label="管理快捷入口">
   <a class="desk-queue" href="#/ops?tab=desk&amp;kind=sources">
-    <svg class="desk-art" viewBox="0 0 76 60" aria-hidden="true">
-      <path d="M10 34 18 15h39l9 19v14H10Z" fill="#cc7121"/>
-      <g class="desk-paper" stroke-linejoin="round">
-        <rect x="23" y="7" width="34" height="35" rx="4" transform="rotate(9 40 24)" fill="#ffda88" stroke="#eca444"/>
-        <g transform="rotate(-8 35 27)"><rect x="17" y="11" width="34" height="31" rx="4" fill="#fff8e6" stroke="#e3a543"/>
-          <path d="M24 19h20M24 24h13M24 29h17" stroke="#e6a951" stroke-width="2.5" stroke-linecap="round"/></g>
-      </g>
-      <path d="M10 33h16l5 6h14l5-6h16v15q0 5-5 5H15q-5 0-5-5Z" fill="#f6a736"/>
-      <path d="M11 34h14l5 6h16l5-6h14" fill="none" stroke="#ffd571" stroke-width="2"/>
-      <path d="M32 46h12" stroke="white" stroke-linecap="round" stroke-width="2.5"/>
-      <circle v-if="pending.total" cx="59" cy="14" r="6" fill="#fb7253" stroke="var(--console-surface)" stroke-width="2"/>
-    </svg>
-    <div><b>待处理事项</b><span>{{pending.error?'加载失败':nf(pending.total)+' 项'+(pending.unavailable?.length?' · 部分来源不可用':'')}}</span></div>
-    <Ic name="arrowUpRight" :size="15"/>
+    <Ic name="doc" :size="18"/>
+    <div><b :class="{'has-pending':pending.total}">待处理事项</b><span>{{pending.error?'加载失败':nf(pending.total)+' 项'+(pending.unavailable?.length?' · 部分来源不可用':'')}}</span></div>
+    <Ic name="arrowUpRight" :size="16"/>
   </a>
   <a class="desk-recent" :href="lastLink" :title="last?.request_id || '查看调用记录'">
-    <svg class="desk-art" viewBox="0 0 76 60" aria-hidden="true" fill="none" stroke="currentColor">
-      <path d="M7 30H69M7 17H69M7 43H69M14 10V50M26 10V50M38 10V50M50 10V50M62 10V50" opacity=".16" stroke-dasharray="2 2"/>
-      <g stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M4 32h12l5-8 7 16 8-30 9 38 7-22 4 6h13" opacity=".85"/>
-        <path d="M4 32h12l5-8 7 16 8-30 9 38 7-22 4 6h13" class="desk-trace" pathLength="100"/>
-      </g>
-      <circle cx="68" cy="32" r="6.5" fill="currentColor" opacity=".16"/><circle cx="68" cy="32" r="3.4" stroke="none" fill="currentColor"/>
-    </svg>
+    <Ic name="history" :size="18"/>
     <div><b>最近调用 <time v-if="last" :title="absTime(last.created_at)">{{absTime(last.created_at).slice(5)}}</time></b>
       <span v-if="last">{{last.user_id>0?'用户 #'+last.user_id:last.user_id<0?'历史主体 #'+(-last.user_id):'未记录用户'}} · {{last.model || '未记录模型'}} · {{last.actual_cost==null?'费用未记录':usageAmount(last.actual_cost)}}</span>
       <span v-else>暂无调用记录</span>
     </div>
-    <Ic name="arrowUpRight" :size="15"/>
+    <Ic name="arrowUpRight" :size="16"/>
   </a>
   <a class="desk-radar" href="#/admin?tab=monitor">
-    <svg class="desk-art" viewBox="0 0 76 60" aria-hidden="true" fill="none" stroke="currentColor">
-      <g transform="translate(38 30)">
-        <circle r="24" fill="currentColor" fill-opacity=".06" stroke-opacity=".55"/>
-        <path d="M-26 0H26M0-26V26" stroke-opacity=".26"/>
-        <circle r="16" stroke-opacity=".35"/><circle r="8" stroke-opacity=".42"/>
-        <g class="desk-scan"><path d="M0 0V-24a24 24 0 0 1 22 14Z" fill="currentColor" fill-opacity=".2" stroke="none"/>
-          <path d="M0 0 22-10" stroke-width="1.8" stroke-linecap="round"/></g>
-        <g fill="currentColor" stroke="none"><circle r="2.6"/><circle cx="-10" cy="8" r="2.6"/><circle cx="11" cy="-8" r="2.6"/></g>
-      </g>
-    </svg>
+    <Ic name="pulse" :size="18"/>
     <div><b>模型监测</b><span>查看监测配置</span></div>
-    <Ic name="arrowUpRight" :size="15"/>
+    <Ic name="arrowUpRight" :size="16"/>
   </a>
 </nav>
 <div class="console-workspace-grid admin-trend-pair">
@@ -5185,7 +5099,7 @@
     <n-button secondary @click="reload" :loading="loading">刷新</n-button>
   </div>
   <div class="probe-bar">
-    <div class="admin-segments" aria-label="测活范围">
+    <div class="admin-segments rubber-segment" aria-label="测活范围">
       <button :aria-pressed="healthScope==='first'" @click="healthScope='first'">每渠道 1 个</button>
       <button :aria-pressed="healthScope==='all'" @click="healthScope='all'">全部模型</button>
     </div>
@@ -5679,7 +5593,7 @@
     </template>
     <template #filters>
       <div class="admin-split">
-        <div class="admin-segments" aria-label="快捷时间范围">
+        <div class="admin-segments rubber-segment" aria-label="快捷时间范围">
           <button v-for="r in ranges" :key="r.h" :aria-pressed="preset===r.h" @click="selectRange(r.h)">{{r.label}}</button>
         </div>
         <div class="record-actions">
@@ -5948,7 +5862,7 @@
             </div>
           </template>
           <template v-else>
-            <div class="admin-split"><div class="admin-segments"><button v-for="(v,k) in tabs" :aria-pressed="viewing===k" @click="viewing=k;jump()">{{v}}</button></div>
+            <div class="admin-split"><div class="admin-segments rubber-segment"><button v-for="(v,k) in tabs" :aria-pressed="viewing===k" @click="viewing=k;jump()">{{v}}</button></div>
               <form class="record-actions" @submit.prevent="jump()"><n-input v-model:value="owner" clearable placeholder="邀请人 ID" style="width:190px"/>
               <n-button attr-type="submit">查询</n-button><n-button @click="owner=null;jump()">重置</n-button></form></div>
             <div class="ops-row" v-for="r in data.items" :key="r.id">
@@ -6194,7 +6108,7 @@
         <a href="#/admin?tab=ledger" class="admin-link-btn">余额流水 ↗</a><n-button secondary @click="reload" :loading="loading">刷新</n-button>
       </AdminIntro>
       <section :class="readonly?'ops-panel':'admin-surface admin-list ops-panel'">
-      <div class="admin-segments"><button v-for="(label,k) in pages" :key="k" :aria-pressed="view===k" @click="show(k)">{{label}}</button></div>
+      <div class="admin-segments rubber-segment"><button v-for="(label,k) in pages" :key="k" :aria-pressed="view===k" @click="show(k)">{{label}}</button></div>
       <form class="record-search" @submit.prevent="search">
         <n-input v-if="view!=='subscriptions'" v-model:value="form.number" clearable placeholder="完整商户订单号"/>
         <n-input v-if="view!=='subscriptions'" v-model:value="form.trade_no" clearable placeholder="完整渠道交易号"/>

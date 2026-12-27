@@ -5,10 +5,9 @@
   var themeButton = document.getElementById("themebtn");
   function paintTheme() {
     var dark = root.classList.contains("dark");
-    themeButton.textContent = dark ? "☀" : "◐";
     themeButton.setAttribute("aria-pressed", String(dark));
     themeButton.setAttribute("aria-label", dark ? "切换浅色模式" : "切换深色模式");
-    var themeColor = dark ? "#08090c" : "#ffffff";
+    var themeColor = dark ? "#141619" : "#ffffff";
     document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) { m.content = themeColor; });
   }
   themeButton.addEventListener("click", function () {
@@ -86,7 +85,7 @@
     pre.textContent = "";
     text.split("\n").forEach(function (line, i) {
       if (i) pre.appendChild(document.createTextNode("\n"));
-      if (/^\s*#/.test(line)) {
+      if (/^\s*(?:#|\/\/)/.test(line)) {
         var comment = document.createElement("span");
         comment.className = "c";
         comment.textContent = line;
@@ -113,8 +112,8 @@
       else if (event.key === "End") next = tabs.length - 1;
       else return;
       event.preventDefault();
-      selectTab(tabs[next]);
       tabs[next].focus();
+      tabs[next].click();
     });
   });
   renderCode(active);
@@ -216,11 +215,10 @@
     set("n-models", rows.length);
     /* 渠道数不再对外展示 */
     set("n-price", lowest === null ? "—" : money(data.policy === "free" ? 0 : lowest * multiplier));
-    var note = ["实时目录 · 单价单位：美元 / 1M token。"];
-    note.push(data.group ? "按「" + data.group + "」分组口径。" : "按默认分组口径。");
+    var note = [data.group ? "按「" + data.group + "」分组显示价格。" : "按默认分组显示价格。"];
     if (multiplier !== 1) note.push("已含 ×" + multiplier + " 倍率。");
     if (data.policy === "free") note.push("该分组当前免费，不扣余额。");
-    else if (data.policy === "quota") note.push("该分组当前为配额限额。");
+    else if (data.policy === "quota") note.push("该分组按配额限制用量。");
     if (!rows.length) note.push("当前暂无可用模型，可稍后前往模型广场查看。");
     if (data.price_access && data.price_access !== "visible") {
       document.getElementById("n-price").closest(".stat").hidden = true;
@@ -243,9 +241,8 @@
     picker.disabled = !names.size;
     if (requested && names.has(requested)) picker.value = requested;
     if (!data.guest) {
-      if (canTry) set("guide-note", "可直接试调，也可以选择密钥或订阅套餐。");
+      if (canTry) set("guide-note", "可直接试调，也可以选择密钥或订阅套餐");
       document.querySelector(".hero-actions a").href = "/portal#/dashboard";
-      document.querySelector(".hero-actions a").firstChild.textContent = "进入控制台 ";
     }
     chooseModel();
     var box = document.getElementById("vendrow");
@@ -376,7 +373,7 @@
     canTry = flags.playground !== false;
     if (!canTry) {
       set("guide-try", "查看模型");
-      set("guide-note", "先确认可用模型与价格，再使用密钥接入。");
+      set("guide-note", "先确认可用模型与价格，再使用密钥接入");
     }
     if (flags.public_models) loadModels();
     else {

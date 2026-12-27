@@ -1,60 +1,73 @@
-/* 首页、指南、控制台以及 Naive UI 从这里取色。 */
+/* 站点与 Naive UI 共用色阶。组件库需要能直接解析的颜色。 */
 :root {
-  --console-font:"Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
-  --console-canvas:#f7f8fb;
+  --console-font: -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --mono: ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+  --console-canvas:#f6f7f9;
   --console-surface:#fff;
-  --console-soft:#f6f8fb;
-  --console-line:#dfe5f0;
-  --console-rule:#e9edf4;
-  --console-ink:#20293c;
-  --console-secondary:#58657e;
-  --console-muted:#636f88;
-  --console-faint:#8994ac;
-  --console-accent:#415bb8;
-  --console-accent-hover:#516dce;
-  --console-accent-pressed:#354da3;
-  --console-accent-soft:#ecf1fe;
-  --console-hero:var(--console-accent-soft);
-  --console-positive:#287858;
-  --console-negative:#bb4252;
-  --console-warning:#9d6415;
-  --console-signal:#4166c4;
+  --console-soft:#f2f4f7;
+  --console-line:#dfe3e8;
+  --console-rule:#e9ecf0;
+  --console-ink:#181e27;
+  --console-secondary:#46515f;
+  --console-muted:#626e7d;
+  --console-faint:var(--console-muted);
+  --console-accent:#195dc5;
+  --console-accent-hover:#124fae;
+  --console-accent-pressed:#103f8b;
+  --console-accent-soft:#eaf1fc;
+  --console-hero:var(--console-soft);
+  --console-positive:#187353;
+  --console-negative:#b33243;
+  --console-warning:#925408;
+  --console-signal:var(--console-accent);
+  --console-signal-cyan:#107782;
   --console-series-requests:var(--console-accent);
-  --console-series-tokens:#7761c5;
+  --console-series-tokens:#6554a3;
   --console-series-cost:var(--console-positive);
-  --console-graph-blue:#526dcc;
-  --console-shadow:0 2px 6px #26395803,0 6px 20px #26395804;
-  --console-radius:16px;
-  --console-heading:clamp(27px,2.05vw,34px);
+  --console-graph-blue:var(--console-accent);
+  --console-graph-teal:#218a82;
+  --console-graph-purple:var(--console-series-tokens);
+  --console-graph-gold:#bd7922;
+  --console-graph-pink:#ba5679;
+  --console-shadow:none;
+  --console-radius:12px;
+  --console-heading:24px;
   --ui-control-radius:8px;
-  --ui-space:clamp(16px,1.25vw,22px);
-  --ui-inset:clamp(18px,1.4vw,26px);
+  --ui-space:20px;
+  --ui-inset:20px;
   --ui-panel:1px solid var(--console-line);
+  --console-ease:cubic-bezier(.22,1,.36,1);
+  --console-press:120ms;
+  --console-enter:180ms;
 }
 html.dark {
-  --console-canvas:#101522;
-  --console-surface:#192132;
-  --console-soft:#212b40;
-  --console-line:#344158;
-  --console-rule:#2c374b;
-  --console-ink:#ebf0fc;
-  --console-secondary:#c1cbe1;
-  --console-muted:#a6b3ce;
-  --console-faint:#8997b5;
-  --console-accent:#a0b6ff;
-  --console-accent-hover:#bed0ff;
-  --console-accent-pressed:#8da8ff;
-  --console-accent-soft:#28375a;
-  --console-hero:var(--console-accent-soft);
-  --console-positive:#73d4b1;
-  --console-negative:#ff96a9;
-  --console-warning:#ecc07b;
-  --console-signal:#93b7ff;
-  --console-shadow:none;
+  --console-canvas:#141619;
+  --console-surface:#1d2024;
+  --console-soft:#25292e;
+  --console-line:#363b42;
+  --console-rule:#2b2f35;
+  --console-ink:#eff2f5;
+  --console-secondary:#b7bfc9;
+  --console-muted:#9aa4b0;
+  --console-accent:#8db9ff;
+  --console-accent-hover:#accdff;
+  --console-accent-pressed:#73a7f7;
+  --console-accent-soft:#233652;
+  --console-positive:#72d4ac;
+  --console-negative:#ff929c;
+  --console-warning:#f2bc73;
+  --console-signal-cyan:#7bcdd4;
+  --console-series-tokens:#b8acf2;
+  --console-graph-teal:#61c3b6;
+  --console-graph-gold:#eaae63;
+  --console-graph-pink:#e98fac;
+}
+@media (max-width:1100px) {
+  :root { --ui-inset:16px; --ui-space:16px; }
 }
 @media (max-width:860px) {
-  :root { --console-radius:13px; --console-heading:25px; --ui-inset:16px; --ui-space:14px; }
+  :root { --console-heading:22px; }
 }
 @media (max-width:540px) {
-  :root { --ui-inset:14px; --ui-space:12px; }
+  :root { --ui-space:12px; }
 }

@@ -238,53 +238,15 @@
     });
   }
 
-  const overrides = {
-    common: {
-      primaryColor: "#285abb", primaryColorHover: "#376dcc",
-      primaryColorPressed: "#204b9e", primaryColorSuppl: "#285abb",
-      infoColor: "#2864b3", successColor: "#087c68",
-      warningColor: "#976000", errorColor: "#c23e51",
-      bodyColor: "#f6f8fb", cardColor: "#ffffff", modalColor: "#ffffff",
-      popoverColor: "#ffffff", textColorBase: "#1c293c",
-      textColor1: "#1c293c", textColor2: "#536276", textColor3: "#627186",
-      placeholderColor: "#78869d", textColorDisabled: "#8c97a9",
-      borderColor: "#dfe5ec", dividerColor: "#e9edf2",
-      borderRadius: "8px", borderRadiusSmall: "6px", fontSize: "14px", heightMedium: "40px",
-      fontFamily: '"Manrope","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif',
-      fontFamilyMono: "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
-    },
-    Card: { borderRadius: "20px", titleFontSizeSmall: "17px", titleFontWeight: "600" },
-    Button: { fontWeight: "600", heightMedium: "40px", heightSmall: "32px" },
-    Input: { color: "#ffffff", colorFocus: "#ffffff", heightMedium: "40px" },
-    DataTable: { thColor: "#f6f8fb", tdColorHover: "#f3f7fc", thFontWeight: "600" },
-    Layout: { color: "#f6f8fb", siderColor: "#ffffff" },
-    Menu: { itemHeight: "44px", borderRadius: "8px", itemColorActive: "#eaf1fd",
-      itemColorActiveHover: "#e0ebfc", itemColorHover: "#f6f8fb",
-      itemTextColor: "#536276", itemIconColor: "#536276",
-      itemTextColorActive: "#285abb", itemIconColorActive: "#285abb" },
-  };
-  const overridesDark = {
-    common: Object.assign({}, overrides.common, {
-      primaryColor: "#94baff", primaryColorHover: "#adbeff",
-      primaryColorPressed: "#7d9bff", primaryColorSuppl: "#84a1ff",
-      infoColor: "#92bfff", successColor: "#51d8b4",
-      warningColor: "#ffca79", errorColor: "#ff8999",
-      bodyColor: "#101722", cardColor: "#192331", modalColor: "#1c2536",
-      popoverColor: "#212e40", textColorBase: "#edf2ff",
-      textColor1: "#edf2ff", textColor2: "#c5d0e4", textColor3: "#a4b1c9",
-      placeholderColor: "#92a3bf", textColorDisabled: "#8191ac",
-      borderColor: "#35435c", dividerColor: "#314056",
-    }),
-    Card: overrides.Card,
-    Button: overrides.Button,
-    Input: { color: "#151d2b", colorFocus: "#212e40", heightMedium: "40px" },
-    DataTable: { thColor: "#212e40", tdColorHover: "#222e44", thFontWeight: "600" },
-    Layout: { color: "#101722", siderColor: "#192331" },
-    Menu: { itemHeight: "44px", borderRadius: "8px", itemColorActive: "#203c61",
-      itemColorActiveHover: "#294771", itemColorHover: "#212e40",
-      itemTextColor: "#c5d0e4", itemIconColor: "#a4b1c9",
-      itemTextColorActive: "#b0c4ff", itemIconColorActive: "#94baff" },
-  };
+  // 两个主题保留独立的对象引用，具体颜色由 ui/shared.js 从当前 CSS 变量读取。
+  const makeOverrides = () => ({
+    common: { borderRadius:"8px", borderRadiusSmall:"6px", fontSize:"14px", fontFamilyMono:"var(--mono)" },
+    Card: { titleFontSizeSmall:"16px" },
+    Button: { heightSmall:"32px" },
+    Input: {}, DataTable: {}, Layout: {},
+    Menu: { itemHeight:"36px", borderRadius:"8px" },
+  });
+  const overrides = makeOverrides(), overridesDark = makeOverrides();
   /* 主题只有一个来源:这个 ref。html.dark 供页面级 CSS 用,localStorage 供刷新前置脚本用。 */
   const dark = ref(localStorage.getItem(THEME_KEY) === "dark");
   watchEffect(() => {
@@ -653,8 +615,8 @@
   };
   const ic = (name, size, color, sw) => h("svg", { viewBox: "0 0 24 24",
     class: "console-icon", "aria-hidden": "true", focusable: "false",
-    width: size || 13, height: size || 13, fill: "none", stroke: "currentColor",
-    "stroke-width": sw || 1.75, "stroke-linecap": "round", "stroke-linejoin": "round",
+    width: size || 16, height: size || 16, fill: "none", stroke: "currentColor",
+    "stroke-width": sw || 1.5, "stroke-linecap": "round", "stroke-linejoin": "round",
     style: { color: color, flex: "0 0 auto", display: "block" } },
     h("path", { d: ICONS[name] }));
   const Ic = { props: ["name", "size", "color", "sw"],
@@ -1548,7 +1510,7 @@
   <article v-for="m in items" :key="m.label" :class="m.tone && 'is-'+m.tone">
     <button v-if="m.select" type="button" class="metric-action" :aria-pressed="m.selected"
         :aria-label="m.label+' '+m.value" @click="m.select()"></button>
-    <header><Ic :name="m.icon" :size="17"/><span>{{m.label}}</span>
+    <header><span>{{m.label}}</span>
       <InfoTip v-if="m.hint" :label="m.label+'统计说明'" :text="m.hint"/>
     </header>
     <component :is="m.href?'a':'div'" :href="m.href" class="overview-value" :title="m.title||m.value" :aria-label="m.href?m.label+' '+m.value:undefined">
@@ -1832,14 +1794,14 @@
     <div class="model-cache-trend-heading">
       <div><h3 v-if="!dashboard">Token 使用趋势</h3><p class="console-section-note">北京时间 · {{ trendCaption }}<template v-if="trend"> · 截至 {{ trendTime(trend.as_of) }}</template></p></div>
       <n-select v-model:value="trendModels" class="model-cache-trend-select" :options="trendOptions" multiple :max-tag-count="2"
-        filterable clearable :disabled="loading" placeholder="选择模型对比" aria-label="多选 Token 使用趋势模型"/>
+        filterable clearable :disabled="loading" placeholder="选择模型对比（可多选）" aria-label="多选 Token 使用趋势模型"/>
     </div>
     <n-alert v-if="error" type="error" :show-icon="false">{{ error }} <n-button text @click="load">重试</n-button></n-alert>
     <div v-else-if="loading || trendLoading" class="model-cache-trend-loading"><n-spin size="small"/>正在读取按天趋势</div>
     <n-alert v-else-if="trendError" type="error" :show-icon="false">{{ trendError }} <n-button text @click="loadTrend">重试趋势</n-button></n-alert>
     <template v-else-if="trend && trend.summary.requests">
       <div class="cache-view">
-        <div role="group" aria-label="缓存趋势视图">
+        <div class="rubber-segment" role="group" aria-label="缓存趋势视图">
           <button type="button" :aria-pressed="layout==='tracks'" @click="layout='tracks'">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h4l2-2 3 4 3-2h4M2 10h2l2-2 3 4 3-2h6M2 16h7l2-2 3 4 2-2h2"/></svg>分轨
           </button>
@@ -1847,10 +1809,11 @@
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 16 6-8 4 3 6-9M2 5l5 5 5-6 6 11"/></svg>叠加
           </button>
         </div>
-        <span v-if="layout==='tracks'">各轨独立刻度，命中率按 0–100% 显示</span>
+        <span v-if="layout==='tracks'">指标可多选，各轨独立刻度，命中率按 0–100% 显示</span>
         <span v-else>左轴 Token，右轴命中率</span>
       </div>
       <div v-if="layout==='overlay'" class="model-cache-trend-legend" aria-label="Token 使用趋势图例">
+        <span class="rubber-caption">可多选</span>
         <button v-for="metric in metricDefs" :key="metric.key" type="button" :style="{'--metric-color':metric.color}"
           :aria-pressed="!hiddenMetrics.includes(metric.key)" :class="{'is-hidden':hiddenMetrics.includes(metric.key)}" @click="toggleMetric(metric.key)">
           <i></i>{{ metric.label }}

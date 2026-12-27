@@ -30,12 +30,6 @@
 [data-engrave="deepseek"]{--engrave-accent:#3d7eff;--engrave-accent-2:#8fc4ff;--engrave-ghost:rgba(61,126,255,.2);--engrave-dim:#3b4a66;--engrave-glow:rgba(77,107,254,.32)}
 [data-engrave="gemini"]{--engrave-accent:#7ab8ff;--engrave-accent-2:#b69cff;--engrave-ghost:rgba(122,184,255,.2);--engrave-dim:#41526b;--engrave-glow:rgba(122,184,255,.32)}
 
-/* 浅色暖纸白登录页提高 4 家模型刻印对比度 */
-html:not(.dark) .authwrap [data-engrave="gpt"]{--engrave-accent:#3a3d45;--engrave-accent-2:#1d1d1f;--engrave-ghost:rgba(31,30,29,.22);--engrave-dim:#86868b;--engrave-glow:rgba(31,30,29,.18)}
-html:not(.dark) .authwrap [data-engrave="claude"]{--engrave-accent:#a8552f;--engrave-accent-2:#c96e43;--engrave-ghost:rgba(168,85,47,.22);--engrave-glow:rgba(168,85,47,.2)}
-html:not(.dark) .authwrap [data-engrave="deepseek"]{--engrave-accent:#2952cc;--engrave-accent-2:#3d6df5;--engrave-ghost:rgba(41,82,204,.22);--engrave-glow:rgba(41,82,204,.2)}
-html:not(.dark) .authwrap [data-engrave="gemini"]{--engrave-accent:#2d5be3;--engrave-accent-2:#6c4bd9;--engrave-ghost:rgba(45,91,227,.22);--engrave-glow:rgba(108,75,217,.2)}
-
 @media (prefers-reduced-motion:reduce){
   .engrave.shake{animation:none}
 }

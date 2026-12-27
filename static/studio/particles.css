@@ -1,49 +1,23 @@
-/* 纯粒子雕塑样式：完全隐藏静态实心 SVG，100% 由粒子动态勾勒官方轮廓 */
+/* 点阵以容器为尺寸基准，预留空间避免加载或切换模型时跳动。 */
 .hero-particle-stage {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 16 / 10;
-  min-height: 400px;
-  max-height: 520px;
-  cursor: pointer;
-  overflow: visible;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
+  position:relative;
+  width:100%;
+  height:clamp(280px,28vw,384px);
 }
-
-.hero-particle-stage canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-
 .model-stage {
-  position: relative;
-  overflow: hidden;
-  cursor: pointer;
+  position:relative;
+  aspect-ratio:1;
+  overflow:hidden;
 }
-
+.hero-particle-stage canvas,
 .model-stage .particle-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 2;
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  pointer-events:none;
 }
-
-/* 彻底隐藏静态实心图标，交给 100% 纯粒子渲染 */
-.model-stage .engrave {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
-
-@media (max-width: 734px) {
-  .hero-particle-stage {
-    aspect-ratio: 4 / 3;
-    min-height: 280px;
-  }
+.model-stage .engrave { display:none; }
+@media (max-width:800px) {
+  .hero-particle-stage { height:clamp(188px,54vw,288px); }
 }

@@ -10,79 +10,76 @@
      挂母版等于每次打开都下 946 KB。 -->
 <link rel="icon" type="image/png" sizes="32x32" href="/static/bit-api-icon-32.png">
 <link rel="apple-touch-icon" href="/static/bit-api-icon-180.png">
-<script src="/static/theme-init.js"></script>
+<script src="/static/theme-init.js?v=interface-2"></script>
 <style>
   html,body { margin:0; height:100%; }
   #app { height:100%; }
   /* Vue 挂载前的一帧也给深色底,配合上面的前置脚本消掉白闪。 */
-  html.dark body { background:#101014; }
-  .brand { display:flex; align-items:center; gap:9px; padding:16px 18px 14px;
-           font-size:16px; font-weight:750; letter-spacing:-.02em; }
+  html.dark body { background:var(--console-canvas); }
+  .brand { display:flex; align-items:center; gap:8px; padding:16px 18px 14px;
+           font-size:16px; font-weight:600; letter-spacing:0; }
   .brandmark { display:block; width:30px; height:30px; flex:0 0 auto;
     border-radius:9px; object-fit:cover; }
   /* 右侧那组(铃铛/主题/余额/账号)贴顶对齐,不跟着标题+副标题两行的中线走 ——
      居中会把它压到标题下方去,离页面上边太远。 */
   .pagehead { display:flex; align-items:flex-start; justify-content:space-between;
     flex-wrap:wrap; gap:12px; margin-bottom:18px; }
-  .pagehead h2 { margin:0; font-size:21px; letter-spacing:-.02em; }
+  .pagehead h2 { margin:0; font-size:21px; letter-spacing:0; }
   .headright { margin-top:-3px; }
   .sub { display:flex; flex-wrap:wrap; align-items:center; gap:7px;
     margin:7px 0 0; font-size:13px; opacity:.72; }
-  /* 顶栏账号入口:整块可点,悬浮才描边,避免和右侧留白抢注意力。
-     等宽字体栈用变量给 JS 内联样式复用(Naive 的 --n-font-family-mono
-     在普通元素上取不到)。 */
-  :root { --mono: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  /* 顶栏账号入口整块可点，悬浮时描边。 */
   .usertrig { display:flex; align-items:center; gap:8px; cursor:pointer;
     padding:4px 8px 4px 4px; border-radius:999px; user-select:none;
     border:1px solid transparent; transition:background .15s,border-color .15s; }
   .usertrig:hover { background:rgba(127,127,127,.1);
     border-color:rgba(127,127,127,.22); }
   .uava { display:grid; place-items:center; width:28px; height:28px;
-    border-radius:50%; flex:0 0 auto; font-size:12.5px; font-weight:700;
-    color:#fff; line-height:1;
+    border-radius:50%; flex:0 0 auto; font-size:13px; font-weight:600;
+    color:var(--console-surface); line-height:1;
     background:var(--console-accent); }
   .uinfo { line-height:1.2; }
-  .uname { font-size:12.5px; font-weight:600; }
-  .urole { font-size:10.5px; opacity:.55; margin-top:1px; }
+  .uname { font-size:13px; font-weight:600; }
+  .urole { font-size:12px; opacity:.55; margin-top:1px; }
   /* 个人资料页的身份横幅:一层中性淡底。原先是品牌色三段渐变,那是纯装饰 ——
      横幅要表达的是「这块归你」,一层比页面深一点的底就够,不需要色相。 */
   .hero { background-color:rgba(127,127,127,.06); }
   html.dark .hero { background-color:rgba(255,255,255,.045); }
-  .herorow { display:flex; align-items:center; gap:18px; }
-  .heroname { font-size:20px; font-weight:750; letter-spacing:-.02em; }
-  .herosub { font-size:12.5px; opacity:.6; margin-top:2px;
+  .herorow { display:flex; align-items:center; gap:16px; }
+  .heroname { font-size:20px; font-weight:600; letter-spacing:0; }
+  .herosub { font-size:13px; opacity:.6; margin-top:2px;
     font-family:var(--mono); }
   /* 指标格用半透明白底:压在横幅的淡灰上仍能拉出一层,不必再写一个实色。 */
-  .herocell { padding:10px 13px; border-radius:11px;
+  .herocell { padding:12px; border-radius:8px;
     background:rgba(255,255,255,.55); border:1px solid rgba(127,127,127,.13); }
   html.dark .herocell { background:rgba(255,255,255,.05); }
-  .herok { font-size:11.5px; opacity:.55; }
-  .herov { font-size:19px; font-weight:700; letter-spacing:-.02em;
+  .herok { font-size:12px; opacity:.55; }
+  .herov { font-size:20px; font-weight:600; letter-spacing:0;
     line-height:1.25; margin-top:2px; }
-  .herou { font-size:11.5px; font-weight:500; opacity:.55; }
+  .herou { font-size:12px; font-weight:500; opacity:.55; }
   /* 分节内的子面板:比卡片浅一层的容器,用来把「头像」「表单」两组分开。 */
   .subpanel { height:100%; padding:16px; border-radius:12px;
     background:rgba(127,127,127,.05); border:1px solid rgba(127,127,127,.11); }
-  .bindrow { display:flex; align-items:flex-start; gap:12px; padding:14px;
+  .bindrow { display:flex; align-items:flex-start; gap:12px; padding:16px;
     border-radius:12px; border:1px solid rgba(127,127,127,.14); }
   .bindicon { display:grid; place-items:center; width:36px; height:36px;
     border-radius:10px; flex:0 0 auto; }
-  .bindsub { font-size:11.5px; opacity:.55; margin-top:3px; }
+  .bindsub { font-size:12px; opacity:.55; margin-top:3px; }
   /* 套餐卡:和 .subpanel 同族的浅容器,多一个「当前生效」的选中态。
      选中用品牌色描边 + 一层同色淡底,两套主题下都够分辨,不必写 dark 变体。 */
-  .plan { position:relative; height:100%; box-sizing:border-box; padding:14px;
+  .plan { position:relative; height:100%; box-sizing:border-box; padding:16px;
     border-radius:12px; border:1px solid rgba(127,127,127,.16);
     background:rgba(127,127,127,.04);
-    display:flex; flex-direction:column; gap:9px; }
+    display:flex; flex-direction:column; gap:8px; }
   .plan.on { border-color:var(--console-accent); background:var(--console-accent-soft); }
-  .planname { font-size:14.5px; font-weight:700; letter-spacing:-.01em; }
-  .planprice { font-size:23px; font-weight:750; letter-spacing:-.02em;
+  .planname { font-size:14px; font-weight:600; letter-spacing:0; }
+  .planprice { font-size:23px; font-weight:600; letter-spacing:0;
     line-height:1.1; font-family:var(--mono);
     font-variant-numeric:tabular-nums; }
   .planunit { font-size:12px; font-weight:500; opacity:.55; }
   .plannote { font-size:12px; opacity:.72; line-height:1.55; }
   /* 规格键值:键固定宽度,值换行时对齐在同一列上。 */
-  .planrow { display:flex; gap:8px; font-size:11.5px; line-height:1.75; }
+  .planrow { display:flex; gap:8px; font-size:12px; line-height:1.75; }
   .plank { opacity:.5; flex:0 0 30px; }
   .planv { flex:1; min-width:0; }
   /* 按钮压在卡片底部,几张卡的高度不同时按钮仍成一行。 */
@@ -105,7 +102,7 @@
   .usage-hint:active { background:rgba(127,127,127,.14); }
   .usage-hint-content { display:flex; align-items:center; gap:6px; min-width:0;
     width:100%; }
-  .usage-identity { min-width:0; font-size:12px; font-weight:550; }
+  .usage-identity { min-width:0; font-size:12px; font-weight:500; }
   .usage-ellipsis { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .usage-model { display:flex; align-items:center; gap:4px; min-width:0; }
   .usage-model > .usage-identity { flex:1; }
@@ -137,7 +134,7 @@
   /* 顶栏公告面板 */
   .annpanel { width:330px; }
   .annhead { display:flex; align-items:center; justify-content:space-between;
-    padding:11px 14px 9px; font-size:13px; font-weight:650;
+    padding:11px 14px 9px; font-size:13px; font-weight:600;
     border-bottom:1px solid rgba(127,127,127,.14); }
   .annempty { padding:26px 14px; text-align:center; }
   .annitem { padding:10px 14px; border-bottom:1px solid rgba(127,127,127,.1);
@@ -153,16 +150,16 @@
   /* 额度胶囊上的三个点:日/周/月各一个,颜色按各自用量。 */
   .qdot { width:6px; height:6px; border-radius:50%; display:inline-block; }
   .annrow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
-  .anntitle { font-size:12.5px; font-weight:600; }
+  .anntitle { font-size:13px; font-weight:600; }
   .annbody { font-size:12px; opacity:.72; line-height:1.5; margin:4px 0 3px;
     white-space:pre-wrap; word-break:break-word; }
   /* 额度面板:参考图那种「键值三行 + 分隔线」的紧凑浮层。 */
   .crpanel { width:224px; padding:12px 14px 13px; }
-  .crtitle { font-size:12.5px; font-weight:650; margin-bottom:9px; }
+  .crtitle { font-size:13px; font-weight:600; margin-bottom:9px; }
   .crrow { display:flex; align-items:baseline; justify-content:space-between;
-    gap:14px; font-size:12.5px; line-height:1.9; }
+    gap:14px; font-size:13px; line-height:1.9; }
   .crk { opacity:.62; white-space:nowrap; }
-  .crv { font-family:var(--mono); font-weight:650;
+  .crv { font-family:var(--mono); font-weight:600;
     font-variant-numeric:tabular-nums; text-align:right; }
   .crdim { font-weight:500; opacity:.55; }
   .crtop { border-top:1px solid rgba(127,127,127,.16); margin-top:6px;
@@ -196,38 +193,38 @@
       max-width:calc(100vw - 34px); }
   }
 </style>
-<link rel="stylesheet" href="/static/portal-console.css?v=channel-keys-1">
-<link rel="stylesheet" href="/static/ui/theme.css?v=console-1">
-<link rel="stylesheet" href="/static/ui/console.css?v=nav-cleanup-1">
-<link rel="stylesheet" href="/static/ui/sections.css?v=console-1">
-<link rel="stylesheet" href="/static/ui/logs.css?v=usage-columns-1">
-<link rel="stylesheet" href="/static/ui/playground.css?v=playground-2">
+<link rel="stylesheet" href="/static/portal-console.css?v=interface-2">
+<link rel="stylesheet" href="/static/ui/theme.css?v=interface-2">
+<link rel="stylesheet" href="/static/ui/console.css?v=interface-2">
+<link rel="stylesheet" href="/static/ui/sections.css?v=interface-2">
+<link rel="stylesheet" href="/static/ui/logs.css?v=interface-2">
+<link rel="stylesheet" href="/static/ui/playground.css?v=interface-2">
 <!-- Studio UI：设计变量 + 控制台排版 + 四模型刻印 -->
-<link rel="stylesheet" href="/static/studio/tokens.css?v=studio-1">
-<link rel="stylesheet" href="/static/studio/console.css?v=nav-cleanup-1">
-<link rel="stylesheet" href="/static/studio/engrave.css?v=studio-1">
+<link rel="stylesheet" href="/static/studio/tokens.css?v=interface-2">
+<link rel="stylesheet" href="/static/studio/console.css?v=interface-2">
+<link rel="stylesheet" href="/static/studio/engrave.css?v=interface-2">
 </head>
 <body>
 <div id="app"></div>
 <!-- /portal 从根路径提供,资源必须写绝对路径:相对路径会被解析成 /portal/... 而 404。 -->
 <script src="/static/vue.global.prod.js"></script>
 <script src="/static/naive-ui.prod.js"></script>
-<script src="/static/portal-shared.js?v=channel-keys-9"></script>
+<script src="/static/portal-shared.js?v=interface-2"></script>
 <!-- portal-extension -->
-<script src="/static/ui/shared.js?v=usage-query-1"></script>
+<script src="/static/ui/shared.js?v=interface-2"></script>
 <script src="/static/ui/logs.js?v=usage-query-1"></script>
 <script src="/static/ui/chat-history.js?v=playground-2"></script>
 <script src="/static/ui/turn-bill.js?v=model-pricing-2"></script>
 <script src="/static/ui/image-references.js?v=playground-2"></script>
 <template id="portal-modules">
-  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=cache-usage-1"></script>
-  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=channel-keys-16"></script>
+  <script data-module="pages" data-export="BitPortalPages" src="/static/portal-pages.js?v=interface-2"></script>
+  <script data-module="admin" data-needs="pages" data-export="BitOps" src="/static/portal-admin.js?v=interface-2"></script>
   <script data-module="gpt" data-export="BitPortalGPT" src="/static/portal-gpt.js?v=model-routes-1"></script>
-  <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=channel-keys-19"></script>
+  <script data-module="pool" data-needs="admin gpt" data-export="BitPortalPool" src="/static/portal-pool.js?v=interface-2"></script>
 </template>
-<script src="/portal-app.js?v=channel-keys-1"></script>
+<script src="/portal-app.js?v=interface-2"></script>
 <script src="/static/studio/engrave.js?v=studio-1" defer></script>
-<script src="/static/studio/particles.js?v=studio-1" defer></script>
-<script src="/static/studio/portal-engrave.js?v=studio-1" defer></script>
+<script src="/static/studio/particles.js?v=interface-2" defer></script>
+<script src="/static/studio/portal-engrave.js?v=interface-2" defer></script>
 </body>
 </html>

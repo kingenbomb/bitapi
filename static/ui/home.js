@@ -6,7 +6,6 @@
   const navigation = document.getElementById("navigation");
   const faq = document.getElementById("faq");
   const art = document.querySelector(".hero-art");
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
   function toggleMenu(open) {
     menu.setAttribute("aria-expanded", String(open));
@@ -36,7 +35,6 @@
   const links = [...navigation.querySelectorAll('a[href^="#"]')];
   const sections = links.map(link => document.querySelector(link.hash));
   function activeLink() {
-    header.classList.toggle("scrolled", window.scrollY > 4);
     const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
     const edge = atEnd ? window.innerHeight : header.offsetHeight + 100;
     let current = 0;
@@ -101,23 +99,26 @@
     for (const item of nodes) {
       const selected = item === (activeNode || defaultNode);
       item.setAttribute("aria-pressed", String(selected));
-      const pulseEl = art.querySelector(".pulses ." + item.dataset.model);
-      if (pulseEl) pulseEl.classList.toggle("on", selected);
     }
     info.hidden = !activeNode;
     window.BitAPIHeroParticles?.setModel(activeNode?.dataset.model || "bitapi");
     if (!activeNode) return;
     updateGuide();
-    if (!reduced.matches) {
-      art.querySelector(".crown").animate(
-        [{transform:"translateY(0)"},{transform:"translateY(-18px)"},{transform:"translateY(0)"}],
-        {duration:550,easing:"ease-in-out"}
-      );
-    }
   }
-  nodes.forEach(node => node.addEventListener("click", () => {
-    selectNode(node === activeNode ? null : node);
-  }));
+  nodes.forEach((node, index) => {
+    node.addEventListener("click", () => selectNode(node === activeNode ? null : node));
+    node.addEventListener("keydown", event => {
+      let next;
+      if (event.key === "ArrowRight") next = (index + 1) % nodes.length;
+      else if (event.key === "ArrowLeft") next = (index + nodes.length - 1) % nodes.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = nodes.length - 1;
+      else return;
+      event.preventDefault();
+      nodes[next].focus();
+      if (nodes[next] !== (activeNode || defaultNode)) nodes[next].click();
+    });
+  });
   info.querySelector("button").addEventListener("click", () => {
     activeNode.focus({preventScroll:true});
     selectNode(null);
@@ -142,18 +143,4 @@
   catalog.observe(picker, {childList:true});
   catalog.observe(hookup, {attributes:true, attributeFilter:["hidden"]});
   syncCatalog();
-
-  function rest() {
-    art.style.removeProperty("--mx");
-    art.style.removeProperty("--my");
-  }
-  art.addEventListener("pointermove", e => {
-    if (reduced.matches || e.pointerType !== "mouse") return;
-    const rect = art.getBoundingClientRect();
-    art.style.setProperty("--mx", ((e.clientX - rect.left) / rect.width - .5) * 22 + "px");
-    art.style.setProperty("--my", ((e.clientY - rect.top) / rect.height - .5) * 20 + "px");
-  });
-  art.addEventListener("pointerleave", rest);
-  art.addEventListener("pointercancel", rest);
-  reduced.addEventListener("change", rest);
 })();

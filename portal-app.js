@@ -152,109 +152,46 @@
     return route.query.size ? "?" + route.query : "";
   }
 
-  // 点阵球只在挂载时绘制一次。光点和轨道的运动由 CSS 驱动，切换表单时保持连续。
-  const GLOBE_RADIUS = 202;
-  function paintGlobe(canvas) {
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const r = GLOBE_RADIUS, tau = 2 * Math.PI;
-    ctx.setTransform(canvas.width / 720, 0, 0, canvas.height / 720, canvas.width / 2, canvas.height / 2);
-    const disk = (x, y, radius, paint) => {
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, tau);
-      ctx.fillStyle = paint;
-      ctx.fill();
-    };
-    const light = (x, y, radius, colors) => {
-      const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
-      for (const [position, color] of colors) gradient.addColorStop(position, color);
-      return gradient;
-    };
-    disk(0, 0, 355, light(0, 0, 355, [[0,"#3264ff"],[.53,"#245bffa6"],[.64,"#175cff46"],[1,"#2544ff00"]]));
-    disk(0, 0, r, light(88, -155, 390, [[0,"#2673fa"],[.32,"#123ba6"],[.7,"#081b59"],[1,"#3226b1"]]));
-    disk(0, 0, r, light(0, 0, r, [[0,"#02093236"],[.76,"#09257200"],[.96,"#418eff50"],[1,"#abe8ffab"]]));
-
-    // 用经纬线采样球面，前后两层有不同的亮度。纬度的偏移构成流动的波纹。
-    for (let row = 1; row < 114; row++) {
-      const lat = Math.PI * (row / 114 - .5);
-      const count = Math.round(Math.cos(lat) * 224);
-      for (let col = 0; col < count; col++) {
-        const lon = tau * col / count;
-        const wave = Math.sin(3 * lon + 5 * lat) + .5 * Math.sin(6 * lon - 4 * lat);
-        const phi = lat + .1 * wave * Math.cos(lat);
-        const x = Math.cos(phi) * Math.sin(lon);
-        const y = Math.sin(phi), z = Math.cos(phi) * Math.cos(lon);
-        const band = .5 + .5 * Math.sin(12 * lat + 3.5 * wave);
-        const strength = .32 + .5 * band + .18 * (1 - Math.abs(z));
-        ctx.globalAlpha = z > 0 ? strength : .12 * strength;
-        disk(r * x, r * (.94 * y - .341 * z), .42 + .79 * strength,
-          band > .82 ? "#d4faff" : x + y > .6 ? "#a4a6ff" : "#72cdff");
-      }
-    }
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = "lighter";
-    disk(100, -174, 122, light(100, -174, 122, [[0,"#b7edff"],[.09,"#65caffbc"],[.38,"#2082ff65"],[1,"#0c5bfa00"]]));
-    disk(-114, 162, 102, light(-114, 162, 102, [[0,"#967fffbd"],[.2,"#754aff75"],[1,"#672cff00"]]));
-  }
-
-  // 省略球背面被遮住的弧段，光点沿同一条可见曲线运行。
-  function signalOrbit(rx, ry, tilt, color, period, delay) {
-    const y = ry * Math.sqrt((rx * rx - GLOBE_RADIUS ** 2) / (rx * rx - ry * ry));
-    const x = Math.sqrt(GLOBE_RADIUS ** 2 - y * y);
-    return { path: "M " + x + " " + -y + " A " + rx + " " + ry + " 0 1 1 " + -x + " " + -y,
-      transform: "rotate(" + tilt + ")", style: {color, "--period": period + "s", "--delay": -delay + "s"} };
-  }
-
   const AuthFrame = {
     components: { Ic:P.Ic },
     setup() {
-      const globe = ref(null);
-      const orbits = [
-        signalOrbit(308, 83, -24, "#85cdff", 11, 3.25),
-        signalOrbit(276, 128, 29, "#98a8ff", 16, 10.6),
-        signalOrbit(260, 64, -61, "#64baff", 13, 1.5),
-      ];
-      onMounted(() => paintGlobe(globe.value));
-      // 鼠标坐标以装饰区中心为原点，移动时只更新背景层，不触发表单重绘。
-      const motion = window.matchMedia("(prefers-reduced-motion: no-preference)");
-      function follow(event) {
-        if (event.pointerType !== "mouse" || !motion.matches) return;
-        const panel = event.currentTarget;
-        const rect = panel.getBoundingClientRect();
-        panel.style.setProperty("--aim-x", (event.clientX - rect.left) * 2 / rect.width - 1);
-        panel.style.setProperty("--aim-y", (event.clientY - rect.top) * 2 / rect.height - 1);
-        panel.classList.add("is-tracking");
-      }
-      function recenter({currentTarget:panel}) {
-        panel.classList.remove("is-tracking");
-        panel.style.removeProperty("--aim-x");
-        panel.style.removeProperty("--aim-y");
-      }
-      return { dark, globe, orbits, follow, recenter };
+      const mark = ref(null), models = ref([]);
+      let art;
+      const mountArt = () => {
+        art = window.BitAPIAuthArt?.(mark.value);
+        if (art) models.value = art.models;
+      };
+      onMounted(() => {
+        // 首次加载时图形脚本用 defer，后续进入账号页时已经可用。
+        if (window.BitAPIAuthArt) mountArt();
+        else document.addEventListener("DOMContentLoaded", mountArt, {once:true});
+      });
+      onUnmounted(() => {
+        document.removeEventListener("DOMContentLoaded", mountArt);
+        art?.destroy();
+      });
+      return { dark, mark, models };
     },
     template:`
 <main class="authwrap">
-  <aside class="auth-scene" @pointermove="follow" @pointerleave="recenter" @pointercancel="recenter">
-    <div class="auth-sky" aria-hidden="true">
-      <canvas ref="globe" width="1440" height="1440"></canvas>
-      <svg viewBox="-360 -360 720 720" fill="none" stroke-linecap="round">
-        <g v-for="o in orbits" :key="o.transform" :transform="o.transform" :style="o.style">
-          <path :d="o.path" stroke="currentColor" stroke-width="0.95" opacity=".55"/>
-          <path :d="o.path" class="auth-signal" pathLength="100" stroke="currentColor" stroke-width="2" stroke-dasharray="7 113" opacity=".6"/>
-          <path :d="o.path" class="auth-signal" pathLength="100" stroke="currentColor" stroke-width="14" stroke-dasharray=".01 119.99" filter="blur(4px)"/>
-          <path :d="o.path" class="auth-signal" pathLength="100" stroke="white" stroke-width="6" stroke-dasharray=".01 119.99"/>
-        </g>
-      </svg>
-    </div>
+  <aside class="auth-scene">
     <a class="authbrand" :href="$site.features.home===false ? undefined : '/'">
       <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
       <span>{{ $site.name }}</span>
     </a>
-    <strong class="auth-caption">一个 API，连接多种模型</strong>
+    <div class="auth-illustration">
+      <div class="auth-particle-stage" aria-hidden="true"><canvas ref="mark"></canvas></div>
+      <p class="auth-caption">一个 API，连接多种模型</p>
+      <div class="auth-models" aria-hidden="true">
+        <svg v-for="model in models" :key="model.label" viewBox="0 0 24 24" fill="currentColor">
+          <path :d="model.d"/>
+        </svg>
+      </div>
+    </div>
   </aside>
   <button type="button" class="auth-theme" @click="dark=!dark"
     :aria-label="dark?'切换为浅色模式':'切换为深色模式'" :title="dark?'浅色模式':'深色模式'">
-    <Ic :name="dark?'sun':'moon'" :size="19"/>
+    <Ic :name="dark?'sun':'moon'" :size="18"/>
   </button>
   <section class="auth-panel">
     <div class="authcard"><slot/></div>
@@ -320,7 +257,7 @@
             <n-input readonly :value="created.generated_password" :input-props="{id:'setup-result'}"/>
             <n-button @click="copy(created.generated_password,'密码已复制')">复制</n-button>
           </div>
-          <small>密码只显示一次，请先保存再进入后台。</small>
+          <small>密码只显示一次，请先保存再进入后台</small>
         </div>
         <p class="auth-error" v-if="error" role="alert">{{error}}</p>
         <n-button class="auth-submit" type="primary" block :loading="busy" @click="enter">
@@ -331,7 +268,7 @@
     </template>
     <template v-else>
       <h1>初始化 bit-api</h1>
-      <p class="auth-subtitle">创建管理员账号。邮件服务可以稍后配置。</p>
+      <p class="auth-subtitle">先创建管理员账号，邮件服务可稍后配置</p>
       <form class="auth-form" @submit.prevent="create">
         <div class="auth-field">
           <label for="setup-code">安装码</label>
@@ -406,7 +343,7 @@
           <n-button attr-type="button" :loading="pending" :disabled="wait>0" @click="send">{{ wait ? wait+' 秒后重发' : '发送短信' }}</n-button>
         </div>
         <small v-if="error" class="auth-error" role="alert">{{error}}</small>
-        <small v-else-if="sent" role="status">短信已发送，{{sent}} 分钟内有效。</small>
+        <small v-else-if="sent" role="status">短信已发送，{{sent}} 分钟内有效</small>
       </div>`
   };
 
@@ -462,7 +399,7 @@
       const finish = (r) => {
         if (extra?.complete(r)) return;
         setToken(r.token);
-        if (reg.value) msg.success("注册成功,你的邀请码 " + r.aff_code);
+        if (reg.value) msg.success("注册成功，你的邀请码为 " + r.aff_code);
         location.hash = "#/" + authDestination(props.next);
       };
       const submit = () => {
@@ -523,7 +460,7 @@
     template: `
 <template v-if="ticket">
   <h1>二次验证</h1>
-  <p class="auth-subtitle">输入 {{ f.email }} 的身份验证器中显示的 6 位验证码。</p>
+  <p class="auth-subtitle">输入身份验证器中 {{ f.email }} 对应的 6 位验证码</p>
   <form class="auth-form" @submit.prevent="submit">
     <div class="auth-field">
       <label for="login-otp">验证码</label>
@@ -545,15 +482,14 @@ ${Ext.callbackView || ''}
   <n-alert v-if="err" type="error">{{err}}</n-alert><n-spin v-else size="small" aria-label="正在加载注册方式"/>
 </template>
 <template v-else>
-  <h1>{{reg ? '创建账号' : '欢迎回来'}}</h1>
-  <p v-if="!reg" class="auth-subtitle">登录 {{ $site.name }} 控制台</p>
+  <h1>{{reg ? '创建账号' : '登录 ' + $site.name + ' 控制台'}}</h1>
   ${Ext.registrationIntro || ''}
   <form ${Ext.registrationIntro ? "v-else" : ""} class="auth-form" :class="{'is-register':reg}" novalidate @submit.prevent="submit">
     <div class="auth-field">
       <label for="auth-email">邮箱</label>
-      <n-input v-model:value="f.email" placeholder="请输入邮箱地址"
+      <n-input v-model:value="f.email" placeholder="邮箱地址"
         :input-props="{id:'auth-email',type:'email',autocomplete:'username'}">
-        <template #prefix><Ic name="mail" :size="19"/></template>
+        <template #prefix><Ic name="mail" :size="18"/></template>
       </n-input>
       <small v-if="reg">{{ registrationPolicy.email_domains?.length ? '支持 '+registrationPolicy.email_domains.join('、')+'。' : '' }}QQ 和 Gmail 请使用主邮箱。</small>
     </div>
@@ -567,7 +503,7 @@ ${Ext.callbackView || ''}
             {{mailWait ? mailWait+' 秒后重发' : '发送验证码'}}
           </n-button>
         </div>
-        <small v-if="mailSent" role="status">已发送至 {{mailSent.email}}，{{mailSent.minutes}} 分钟内有效。</small>
+        <small v-if="mailSent" role="status">已发送至 {{mailSent.email}}，{{mailSent.minutes}} 分钟内有效</small>
       </div>
       <SmsProof v-if="registrationPolicy.sms_required" v-model:phone="f.phone" v-model:code="f.sms_code" :email="f.email"/>
     </template>
@@ -638,7 +574,7 @@ ${Ext.callbackView || ''}
       };
       const doReset = () => {
         err.value = "";
-        if (!props.token) return (err.value = "链接里没有令牌,请从邮件重新点开");
+        if (!props.token) return (err.value = "链接缺少重置令牌，请从邮件中重新打开");
         if (pw.value.length < 6) return (err.value = "新密码至少 6 位");
         if (pw.value !== pw2.value) return (err.value = "两次输入的密码不一致");
         busy.value = true;
@@ -646,7 +582,7 @@ ${Ext.callbackView || ''}
           .then((r) => {
             /* 旧会话此刻已作废,本机若还挂着 token 也一起清掉再去登录 */
             clearToken();
-            msg.success("密码已重置,请用新密码登录");
+            msg.success("密码已重置，请用新密码登录");
             location.hash = "#/login";
             email.value = r.email || "";
           })
@@ -657,7 +593,7 @@ ${Ext.callbackView || ''}
     },
     template: `
 <h1>{{ isReset ? '设置新密码' : '找回密码' }}</h1>
-<p class="auth-subtitle" v-if="!isReset && !done">我们会将重置链接发到你的注册邮箱。</p>
+<p class="auth-subtitle" v-if="!isReset && !done">重置链接将发送至注册邮箱</p>
 <n-alert v-if="done" class="auth-sent" type="success" :bordered="false">
   如果 <b>{{ email }}</b> 已注册，你会收到重置链接，30 分钟内有效。请同时检查垃圾邮件。
 </n-alert>
@@ -676,8 +612,8 @@ ${Ext.callbackView || ''}
   </template>
   <div v-else class="auth-field">
     <label for="recover-email">注册邮箱</label>
-    <n-input v-model:value="email" placeholder="请输入邮箱地址" :input-props="{id:'recover-email',type:'email',autocomplete:'username'}">
-      <template #prefix><Ic name="mail" :size="19"/></template>
+    <n-input v-model:value="email" placeholder="邮箱地址" :input-props="{id:'recover-email',type:'email',autocomplete:'username'}">
+      <template #prefix><Ic name="mail" :size="18"/></template>
     </n-input>
   </div>
   <p v-if="err" class="auth-error" role="alert">{{err}}</p>
@@ -971,7 +907,7 @@ ${Ext.callbackView || ''}
     <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
     <span v-if="!collapsed" :title="$site.name">{{ $site.name }}</span>
   </a>
-  <div v-if="(canManage || staff) && !collapsed" class="console-workspace-switch" aria-label="切换工作区">
+  <div v-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
     <button type="button" :aria-pressed="!admin" :class="{active:!admin}" @click="$emit('nav','dashboard')">控制台</button>
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
@@ -1595,7 +1531,7 @@ ${Ext.callbackView || ''}
 <n-layout v-else class="console-shell" has-sider position="absolute">
   <!-- 桌面保留折叠图标栏；手机以独立抽屉呈现同一套导航。 -->
   <n-layout-sider v-if="!narrow" id="console-desktop-nav" class="console-sider" bordered collapse-mode="width"
-    :collapsed-width="72" :width="272" :collapsed="collapsed"
+    :collapsed-width="72" :width="248" :collapsed="collapsed"
     :native-scrollbar="false"
     @collapse="setSider(true)" @expand="setSider(false)">
     <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed"

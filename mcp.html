@@ -7,61 +7,61 @@
   <meta name="description" content="使用 bit-api API 密钥接入 TinyFish MCP：Codex、Claude Code、Cursor、OpenCode 配置，网页搜索与抓取示例，以及费用和常见问题。">
   <title>MCP 接入与使用指南 · bit-api</title>
   <link rel="icon" type="image/png" href="/static/bit-api-icon-32.png">
-  <script src="/static/theme-init.js"></script>
-  <link rel="stylesheet" href="/static/portal-console.css">
-  <link rel="stylesheet" href="/static/ui/theme.css?v=console-1">
-  <link rel="stylesheet" href="/static/mcp-guide.css">
-  <link rel="stylesheet" href="/static/ui/guide.css?v=console-1">
-  <!-- Studio UI：设计变量 + 文档排版 -->
-  <link rel="stylesheet" href="/static/studio/tokens.css?v=studio-1">
-  <link rel="stylesheet" href="/static/studio/guide.css?v=studio-1">
-  <script src="/static/mcp-guide.js" defer></script>
+  <script src="/static/theme-init.js?v=interface-2"></script>
+  <link rel="stylesheet" href="/static/ui/theme.css?v=interface-2">
+  <link rel="stylesheet" href="/static/studio/tokens.css?v=interface-2">
+  <link rel="stylesheet" href="/static/mcp-guide.css?v=interface-2">
+  <link rel="stylesheet" href="/static/ui/guide.css?v=interface-2">
+  <link rel="stylesheet" href="/static/studio/guide.css?v=interface-2">
+  <script src="/static/mcp-guide.js?v=interface-2" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#content">跳到正文</a>
   <header class="guide-header">
     <a class="guide-brand" href="/portal" aria-label="bit-api 控制台"><svg class="logo" viewBox="0 0 40 40" aria-hidden="true"><g transform="translate(7 0) skewX(-19)" fill="currentColor"><rect x="5" y="10" width="8.5" height="26" rx="3.4"/><rect x="16" y="3" width="8.5" height="26" rx="3.4"/><rect x="27" y="10" width="8.5" height="26" rx="3.4"/></g></svg><span>bit-api</span></a>
     <div class="header-actions">
-      <button class="quiet-button" id="theme-toggle" type="button" aria-label="切换深色模式" hidden>深色模式</button>
-      <a class="quiet-button" href="/portal">返回控制台 <span aria-hidden="true">↗</span></a>
+      <button class="quiet-button" id="theme-toggle" type="button" aria-label="深色模式" aria-pressed="false" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 13.4A9 9 0 0 1 10.6 3.5a8.7 8.7 0 1 0 9.9 9.9Z"/></svg>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+      </button>
+      <a class="quiet-button" href="/portal">返回控制台 <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
     </div>
   </header>
   <div class="guide-layout">
     <aside class="guide-aside">
       <nav aria-label="本页目录">
-        <p class="eyebrow">接入指南 / MCP</p>
-        <a href="#prepare"><span>01</span> 准备密钥</a>
-        <a href="#connect"><span>02</span> 配置客户端</a>
-        <a href="#use"><span>03</span> 开始使用</a>
-        <a href="#usage">费用与限制</a>
+        <p class="eyebrow">本页目录</p>
+        <a href="#prepare" aria-label="准备密钥"><span class="index">01</span><span><span class="full">准备</span>密钥</span></a>
+        <a href="#connect" aria-label="配置客户端"><span class="index">02</span><span>配置<span class="full">客户端</span></span></a>
+        <a href="#use" aria-label="调用示例"><span class="index">03</span><span><span class="full">调用</span>示例</span></a>
+        <a href="#usage" aria-label="费用与限制"><span>费用<span class="full">与限制</span></span></a>
         <a href="#faq">常见问题</a>
       </nav>
     </aside>
     <main id="content">
       <div class="guide-intro">
-        <p class="eyebrow">TINYFISH × BIT-API</p>
-        <h1>让 AI 助手<br>搜索、读取网页。</h1>
-        <p class="intro-text">用一把 bit-api 密钥，把 TinyFish 的网页工具接到你正在使用的 AI 客户端。配置一次，之后直接用自然语言提问。</p>
+        <h1>TinyFish MCP 接入指南</h1>
+        <p class="intro-text">用 bit-api 密钥连接 TinyFish，配置后就能在 AI 客户端里用自然语言搜索和读取网页</p>
         <div class="endpoint-box">
           <div class="endpoint-label"><span>MCP 服务地址</span><span class="protocol">Streamable HTTP</span></div>
           <div class="endpoint-value"><code id="endpoint">https://YOUR_BITAPI_HOST/mcp</code><button class="copy-button" type="button" data-copy="endpoint" aria-label="复制 MCP 服务地址" hidden>复制地址</button></div>
-          <p>使用本站 API 密钥鉴权，无需另行注册 TinyFish。</p>
+          <p>使用 bit-api 的 API 密钥，无需另行注册 TinyFish</p>
         </div>
       </div>
 
       <section id="prepare" class="guide-section" aria-labelledby="prepare-title">
-        <div class="section-title"><span class="step-number">01</span><h2 id="prepare-title">准备一把本站密钥</h2></div>
+        <div class="section-title"><span class="step-number">01</span><h2 id="prepare-title">准备 API 密钥</h2></div>
         <ol class="instructions">
           <li>进入 <a href="/portal#/keys" data-key-link>控制台 → API 密钥</a>，登录或注册 bit-api 账号。</li>
-          <li>点击「创建密钥」，建议命名为 <code>TinyFish MCP</code>；也可以使用已有的有效密钥。</li>
-          <li>复制完整密钥，将下方配置中的 <code>YOUR_BITAPI_KEY</code> 替换为它，保留前面的 <code>Bearer </code> 和空格。</li>
+          <li>点击「创建密钥」，建议命名为 <code>TinyFish MCP</code>，也可以使用已有的有效密钥。</li>
+          <li>用完整密钥替换下方配置里的 <code>YOUR_BITAPI_KEY</code>，保留前面的 <code>Bearer</code> 和空格。</li>
         </ol>
         <p class="callout">请妥善保管配置中的密钥。不要把含真实密钥的配置提交到代码仓库，或贴进公开截图和对话。</p>
       </section>
 
       <section id="connect" class="guide-section" aria-labelledby="connect-title">
-        <div class="section-title"><span class="step-number">02</span><h2 id="connect-title">选择你的客户端</h2></div>
-        <p>展开对应说明，完成其中一种配置即可。已有配置文件时，只合并 <code>tinyfish</code> 这一项，保留原来的其他设置。</p>
+        <div class="section-title"><span class="step-number">02</span><h2 id="connect-title">配置客户端</h2></div>
+        <p>展开你使用的客户端，按说明完成一种配置即可。已有配置文件时，只合并 <code>tinyfish</code> 一项，保留其他设置。</p>
         <div class="client-list">
           <details class="client" open>
             <summary><span>Codex <small>桌面端 / CLI / IDE</small></span></summary>
@@ -135,24 +135,24 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
       </section>
 
       <section id="use" class="guide-section" aria-labelledby="use-title">
-        <div class="section-title"><span class="step-number">03</span><h2 id="use-title">在对话里试一次</h2></div>
+        <div class="section-title"><span class="step-number">03</span><h2 id="use-title">调用示例</h2></div>
         <p>先确认客户端已加载 <code>tinyfish</code> 工具，再复制下面的话发送给 AI。客户端询问是否允许工具调用时，按需确认。</p>
         <article class="example">
           <div class="example-heading"><h3>搜索公开网页</h3><code>search</code></div>
           <p id="search-example" class="prompt">请使用 tinyfish 的 search 搜索 Rust Tokio 官方文档，列出前 3 条结果的标题、链接和简短说明。</p>
-          <div class="example-footer"><span>确认结果：看到真实搜索结果及来源链接。</span><button class="copy-button" type="button" data-copy="search-example" aria-label="复制搜索示例" hidden>复制示例</button></div>
+          <div class="example-footer"><span>检查结果中是否有搜索条目和来源链接</span><button class="copy-button" type="button" data-copy="search-example" aria-label="复制搜索示例" hidden>复制示例</button></div>
         </article>
         <article class="example">
           <div class="example-heading"><h3>读取指定网页</h3><code>fetch_content</code></div>
           <p id="fetch-example" class="prompt">请使用 tinyfish 的 fetch_content 抓取 https://example.com，以 Markdown 读取正文，然后告诉我页面标题和主要内容。</p>
-          <div class="example-footer"><span>确认结果：返回内容包含「Example Domain」。</span><button class="copy-button" type="button" data-copy="fetch-example" aria-label="复制网页抓取示例" hidden>复制示例</button></div>
+          <div class="example-footer"><span>检查结果中是否有「Example Domain」</span><button class="copy-button" type="button" data-copy="fetch-example" aria-label="复制网页抓取示例" hidden>复制示例</button></div>
         </article>
         <p class="supporting">只回复「可以帮你搜索」不代表工具已运行。展开客户端的工具调用记录，确认调用的是 <code>tinyfish</code> 下的 <code>search</code> 或 <code>fetch_content</code>，并且返回了内容。以上两条路径已于 2026 年 10 月 13 日通过本站线上端点实测。</p>
         <details class="more-tools"><summary>还可以用来做什么？</summary><p>日常可以先搜索资料，再抓取其中的网页，要求 AI 对比、提取要点并附来源。TinyFish 还提供 <code>run_web_automation</code>、<code>create_browser_session</code>、<code>create_monitor</code> 等工具；可用项和参数以客户端实际加载的列表为准，涉及外部网站操作时先确认目标和操作范围。这些进阶工具不在上述搜索、抓取实测范围内。</p><p><a href="https://docs.tinyfish.ai/mcp-integration" target="_blank" rel="noopener noreferrer">查看 TinyFish 工具说明 ↗</a></p></details>
       </section>
 
       <section id="usage" class="guide-section" aria-labelledby="usage-title">
-        <h2 id="usage-title">费用与使用限制</h2>
+        <h2 id="usage-title">费用与限制</h2>
         <dl class="usage-list">
           <div><dt>本站 MCP 费用</dt><dd>当前工具调用记录为免费用量，不扣 bit-api 余额。AI 模型的对话费用仍由你使用的客户端或模型服务另行计算。</dd></div>
           <div><dt>请求频率</dt><dd>默认每位用户每分钟最多 <strong>60 次 MCP 请求</strong>，同一用户的多把密钥共用额度。初始化、读取工具列表等协议请求也计入，实际限制以服务返回提示为准。</dd></div>
@@ -162,7 +162,7 @@ http_headers = { Authorization = "Bearer YOUR_BITAPI_KEY" }</code></pre></div>
       </section>
 
       <section id="faq" class="guide-section" aria-labelledby="faq-title">
-        <h2 id="faq-title">遇到问题时</h2>
+        <h2 id="faq-title">常见问题</h2>
         <div class="faq-list">
           <details><summary>401 / Unauthorized：密钥未通过验证</summary><p>确认使用的是 bit-api「API 密钥」页复制的完整密钥，已替换 <code>YOUR_BITAPI_KEY</code>，且密钥仍有效。请求头必须保留 <code>Authorization: Bearer </code>，不要使用登录密码或 TinyFish 官方密钥。</p></details>
           <details><summary>429：请求过于频繁</summary><p>暂停调用约一分钟，减少并发或反复重连，再试一次。换同一账号下的另一把密钥不会增加每用户限额；如果提示来自上游，以其返回的配额说明为准。</p></details>
