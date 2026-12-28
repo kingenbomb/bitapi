@@ -1,12 +1,17 @@
 //! Bounded, instance-local history. Reading the admin page never starts a probe.
 mod probe;
+mod store;
 
 use crate::{Error, Result, now};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,7 +22,7 @@ const DAY: i64 = 24 * HOUR;
 const LIMIT: usize = (FIVE_MINUTES / INTERVAL_SECS + 1) as usize;
 const HISTORY_LIMIT: usize = (DAY / INTERVAL_SECS + 1) as usize;
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Sample {
     at: i64,
     cpu_percent: Option<f64>,
@@ -34,12 +39,18 @@ struct Sample {
     uptime_secs: Option<u64>,
 }
 
-pub(super) struct History(Mutex<VecDeque<Sample>>);
+pub(super) struct History {
+    samples: Mutex<VecDeque<Sample>>,
+    persistent: AtomicBool,
+}
 
 impl Default for History {
     fn default() -> Self {
         // Allocate the bounded ring once instead of doubling it on the last resize.
-        Self(Mutex::new(VecDeque::with_capacity(HISTORY_LIMIT)))
+        Self {
+            samples: Mutex::new(VecDeque::with_capacity(HISTORY_LIMIT)),
+            persistent: AtomicBool::new(false),
+        }
     }
 }
 
@@ -76,7 +87,7 @@ fn summarize(history: &VecDeque<Sample>, mut start: usize, end: usize, step: i64
 
 impl History {
     fn record(&self, sample: Sample) {
-        let mut samples = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = samples.back() {
             // A slow probe can finish in the same second as the next tick.
             // Keep its longer measurement interval. Only reset on a clock rollback.
@@ -95,26 +106,28 @@ impl History {
         samples.push_back(sample);
     }
 
-    pub(super) async fn collect(self: Arc<Self>) {
+    pub(super) async fn collect(self: Arc<Self>, db: PathBuf) {
         let mut tick = tokio::time::interval(Duration::from_secs(INTERVAL_SECS as u64));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut probe = probe::Probe::default();
+        let mut writer = store::Writer::new(&db);
         loop {
             tick.tick().await;
-            // Keep OS calls off the reactor, outside the lock and the database pool.
+            // One writer owns the file. Never do file I/O under the snapshot lock.
+            let history = self.clone();
             match tokio::task::spawn_blocking(move || {
                 let sample = probe.sample();
-                (probe, sample)
+                writer.record(&history, sample);
+                (probe, writer)
             })
             .await
             {
-                Ok((next, sample)) => {
-                    self.record(sample);
-                    probe = next;
-                }
+                Ok(next) => (probe, writer) = next,
                 Err(e) => {
                     eprintln!("Resource sampling failed: {e}");
                     probe = probe::Probe::default();
+                    writer = store::Writer::new(&db);
+                    self.persistent.store(false, Ordering::Relaxed);
                 }
             }
         }
@@ -131,7 +144,7 @@ impl History {
             "24h" => (DAY, FIVE_MINUTES),
             _ => return Err(Error::bad("window 仅支持 5m、1h 或 24h")),
         };
-        let history = self.0.lock().map_err(|_| Error::internal())?;
+        let history = self.samples.lock().map_err(|_| Error::internal())?;
         let start = history.partition_point(|s| s.at < server_time - window_secs);
         let end = history.partition_point(|s| s.at <= server_time);
         let latest = history.range(start..end).next_back().cloned();
@@ -149,6 +162,7 @@ impl History {
             "interval_secs": INTERVAL_SECS,
             "window_secs": window_secs,
             "sample_secs": sample_secs,
+            "history_persistent": self.persistent.load(Ordering::Relaxed),
             "latest": latest,
             "samples": samples
         }))
@@ -213,7 +227,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!(history.0.lock().unwrap().len(), HISTORY_LIMIT);
+        assert_eq!(history.samples.lock().unwrap().len(), HISTORY_LIMIT);
         for (window, span, step, limit) in [
             ("5m", FIVE_MINUTES, 5, 61),
             ("1h", HOUR, 30, 121),
@@ -240,7 +254,7 @@ mod tests {
         let expired = history.snapshot_at("24h", end)?;
         assert_eq!(expired["samples"], json!([]));
         assert!(expired["latest"].is_null());
-        assert_eq!(history.0.lock().unwrap().len(), 1);
+        assert_eq!(history.samples.lock().unwrap().len(), 1);
         // A burst of early ticks must stay bounded even before age-based eviction.
         for at in end..=end + HISTORY_LIMIT as i64 {
             history.record(Sample {
@@ -248,7 +262,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        let samples = history.0.lock().unwrap();
+        let samples = history.samples.lock().unwrap();
         assert_eq!(samples.len(), HISTORY_LIMIT);
         assert_eq!(samples.front().unwrap().at, end + 1);
         Ok(())

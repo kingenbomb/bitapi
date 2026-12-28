@@ -211,6 +211,9 @@
   <div v-if="error || stale" class="rs-warning" role="alert">
     {{error || '服务器采样延迟'}}<span v-if="latest">，显示 {{absTime(latest.at)}} 的数据</span>
   </div>
+  <div v-if="latest && data.history_persistent===false" class="rs-warning" role="alert">
+    资源历史暂时无法保存。新读数仅保留在内存中，请检查磁盘余量和文件写入权限。
+  </div>
   <section v-if="data?.storage" class="rs-storage" aria-label="数据库容量">
     <header>
       <h3>{{data.storage.postgres?'PostgreSQL':'SQLite'}} 数据库</h3>

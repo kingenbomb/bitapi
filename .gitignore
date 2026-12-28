@@ -15,6 +15,7 @@ pool.db-*
 # 本地隐私偏好、媒体授权及短期资料包
 *.privacy.sqlite3
 *.privacy.sqlite3-*
+*.resources
 
 # 凭据(样板 .env.example 例外,它不含真值)
 .env

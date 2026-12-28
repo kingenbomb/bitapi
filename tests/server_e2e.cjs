@@ -3136,6 +3136,68 @@ function assertResourceWindow(report, seconds, step) {
   }
 }
 
+test('resource history survives restart and respects the disk reserve', async t => {
+  const { start, dir } = fixture(t);
+  const route = '/api/admin/resources';
+  const file = path.join(dir, 'fixture.db.resources');
+  const login = {email:'resources@example.org', password:'resources-fixture-only'};
+  const original = await start({AUTO_SETUP:'true', ADMIN_EMAIL:login.email, ADMIN_PASSWORD:login.password});
+  const { token } = await original.api('/api/login', login);
+
+  async function readings(app, ready) {
+    const deadline = Date.now() + 15000;
+    do {
+      const report = await app.api(route, null, token);
+      if (ready(report)) {
+        assertResourceWindow(report, 300, 5);
+        return report;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    } while (Date.now() < deadline);
+    assert.fail('Timed out waiting for a new resource sample');
+  }
+  function historyBytes() {
+    const { size } = fs.statSync(file);
+    assert.ok(size > 0 && size < 9 * 1024 * 1024);
+    return fs.readFileSync(file);
+  }
+
+  const before = await readings(original, r => r.samples.length >= 2);
+  assert.equal(before.history_persistent, true);
+  await original.stop();
+  const stored = historyBytes();
+  function assertHistoryRestored(report) {
+    for (const old of before.samples) {
+      const sample = report.samples.find(s => s.at === old.at);
+      assert.ok(sample, 'missing pre-restart sample at ' + old.at);
+      assert.equal(sample.memory_used, old.memory_used);
+      assert.equal(sample.disk_available, old.disk_available);
+    }
+  }
+
+  // Restored samples alone must not count as evidence that the live probe still works.
+  const low = await start({BITAPI_DISK_RESERVE_BYTES:'9007199254740991'});
+  const fallback = await readings(low, r => r.latest?.at > before.latest.at);
+  assert.equal(fallback.history_persistent, false);
+  assertHistoryRestored(fallback);
+  assert.equal((await low.api('/health')).ok, true);
+  await low.stop();
+  assert.ok(historyBytes().equals(stored), 'low space must leave recent persisted readings intact');
+
+  const restored = await start();
+  const after = await readings(restored, r => r.latest?.at > fallback.latest.at);
+  assert.equal(after.history_persistent, true);
+  assertHistoryRestored(after);
+  for (const [window, seconds, step] of [['1h', 3600, 30], ['24h', 86400, 300]]) {
+    const report = await restored.api(route + '?window=' + window, null, token);
+    assertResourceWindow(report, seconds, step);
+    assert.equal(report.history_persistent, true);
+    assert.equal(Math.floor(report.samples[0].at / step), Math.floor(before.samples[0].at / step));
+  }
+  await restored.stop();
+  assert.ok(!historyBytes().equals(stored), 'persistence must resume after space recovers');
+});
+
 test('first boot, registration, recharge replay, redemption, quotas, request deduplication and ledger', async t => {
   const { start, listen } = fixture(t);
   const messages = [];
