@@ -492,6 +492,13 @@
     setup(props) {
       const endpoint=computed(()=>ccServerAddress()+"/");
       const endpointChoice=computed({get:ccServerAddress,set:value=>{P.selectedEndpoint.value=value;}});
+      const endpointLabel = ({label, value}) => h("span", {class:"key-endpoint-option", title:label}, [
+        h("span", null, label), h("code", null, value + "/")
+      ]);
+      const filterEndpoint = (term, {label, value}) => {
+        const query = term.trim().toLowerCase();
+        return label.toLowerCase().includes(query) || (value + "/").toLowerCase().includes(query);
+      };
       const rows = ref([]);
       const requested = routeParams().get("model");
       const owner = ref("");
@@ -843,9 +850,10 @@
 
       return Object.assign({ rows, view, created, dr, narrow:P.narrow, stacked:P.UI.stackedColumns(cols),
         ...P.UI.responsiveColumns("keys", cols, ["name","status","key_masked","act"],
-          ["created_at","last_used_at","group","expires_at","allowed_ips","allowed_models","subscription_id"]), save, openCreate, owner, requested, tryModel, guideLink,
-        cc, ccFields, fireCC, copy:copyHere, grp, groupOpts, setGroup, q, fstatus, statusOpts, cards,
+          ["created_at","last_used_at","group","expires_at","allowed_ips","allowed_models","subscription_id"]), save, openCreate, owner, requested, tryModel,
+        cc, ccFields, fireCC, copy:copyHere, groupOpts, setGroup, q, fstatus, statusOpts, cards,
         setExp, EXP_QUICK, MONO, endpoint, endpointChoice, endpointOptions:P.endpointOptions,
+        endpointLabel, filterEndpoint,
         copyEndpoint: () => copyHere(endpoint.value, "已复制 API 端点"),
         pagination: computed(() => ({ pageSize: 20, itemCount: view.value.length,
           showSizePicker: true, pageSizes: [10, 20, 50],
@@ -855,37 +863,6 @@
     },
     template: `
 <div class="console-page-stack console-keys">
-<section v-if="!teamId" class="console-panel key-connect">
-  <div class="key-setup">
-    <h2 class="console-section-title"><Ic name="terminal" :size="18"/>接入应用</h2>
-    <div class="key-address">
-      <span>API 端点</span>
-      <n-select v-if="endpointOptions.length>1" aria-label="选择 API 端点" style="width:min(140px,100%)" :options="endpointOptions" v-model:value="endpointChoice"/>
-      <n-input-group>
-        <n-input :value="endpoint" readonly :input-props="{'aria-label':'API 端点'}"/>
-        <n-button secondary aria-label="复制 API 端点" @click="copyEndpoint">
-          <template #icon><Ic name="copy" :size="15"/></template>复制</n-button>
-      </n-input-group>
-    </div>
-    <div class="project-links">
-      <n-button size="small" text type="primary" @click="copy(endpoint+'v1','已复制 OpenAI 地址')">
-        <template #icon><Ic name="copy" :size="14"/></template>复制 OpenAI 地址
-      </n-button>
-      <a v-if="$site.features.playground!==false" class="console-text-link" :href="tryModel(requested)">在线试调 {{ requested || '' }}</a>
-      <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(requested)">接入代码</a>
-      <a class="console-text-link" href="/mcp-guide">MCP 指南</a>
-    </div>
-  </div>
-  <div class="key-scope">
-    <h2 class="console-section-title"><Ic name="network" :size="18"/>访问范围</h2>
-    <p class="console-section-note" v-if="owner">持有人 {{owner}}</p>
-    <div class="project-links">
-      <span>{{grp.name || '未分配'}} · {{grp.models.length}} 个可选模型</span>
-      <a class="console-text-link" href="#/subscriptions?tab=billing">计费规则</a>
-      <a class="console-text-link" href="#/subscriptions">绑定套餐</a>
-    </div>
-  </div>
-</section>
 <MetricGrid v-if="!teamId" :items="cards" label="密钥统计"/>
 <RecordPanel ref="records" :title="teamId?'团队密钥':'我的密钥'"
   :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人钱包计费。':'可单独限制额度、模型和 IP。可选公开或已授权的专属分组，模型留空时跟随分组。密钥只显示首尾片段，复制时获取完整值。'">
@@ -895,6 +872,18 @@
       <RefreshButton :loading="loading" @refresh="reload"/>
       <n-button type="primary" @click="openCreate">
         <template #icon><Ic name="key" :size="16"/></template>{{teamId?"创建团队密钥":"创建密钥"}}
+      </n-button>
+    </div>
+  </template>
+  <template v-if="!teamId" #live>
+    <div class="key-endpoint" :class="{'has-options':endpointOptions.length>1}">
+      <span class="key-endpoint-label"><Ic name="link" :size="16"/>API 端点</span>
+      <n-select v-if="endpointOptions.length>1" aria-label="选择 API 端点" v-model:value="endpointChoice"
+        :options="endpointOptions" :render-label="endpointLabel" :consistent-menu-width="false"
+        :virtual-scroll="false" :filterable="endpointOptions.length>6" :filter="filterEndpoint"/>
+      <code class="key-endpoint-url" aria-live="polite">{{endpoint}}</code>
+      <n-button type="primary" secondary size="small" aria-label="复制 API 端点" @click="copyEndpoint">
+        <template #icon><Ic name="copy" :size="15"/></template>复制
       </n-button>
     </div>
   </template>
