@@ -90,7 +90,7 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 
 ## 控制台模块与静态资源
 
-服务器资源监控随网关启动，无需新增端口、数据库表或特权挂载。将锁定依赖编译的服务与 `portal.html`、`portal-app.js` 和整个 `static/` 一起更新，包含按需加载的 `static/portal-resources.js` 和 `static/ui/resources.css`。以管理员打开「服务器资源」，核对两轮采样时间及当前工作目录所在卷的可用空间。
+服务器资源监控随网关启动，无需新增端口、数据库表或特权挂载。将锁定依赖编译的服务与 `portal.html`、`portal-app.js` 和整个 `static/` 一起更新，包含按需加载的 `static/portal-resources.js` 和 `static/ui/resources.css`。以管理员打开「服务器资源」，切换 5M、1H、24H，核对两轮采样时间及当前工作目录所在卷的可用空间。重启后各档趋势仅显示本次启动以来采集的数据。
 
 工作台和调用记录共用 `static/ui/logs.js` 校验最近调用。代理绑定和仪表盘跳转依赖新服务提供的精确编号。更新后检查相邻大编号能否分别跳转到对应记录，并确认在线体验重开对话后可看到最终账单。
 

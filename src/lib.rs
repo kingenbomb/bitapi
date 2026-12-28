@@ -837,7 +837,8 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
     };
     let result = match (cx.method.as_str(), cx.path.as_str()) {
         ("GET", "/api/admin/resources") => {
-            let mut snapshot = app.resources.snapshot()?;
+            let window = cx.q.get("window").map(String::as_str).unwrap_or("5m");
+            let mut snapshot = app.resources.snapshot(window)?;
             snapshot["storage"] = app.storage_status()?;
             Ok(snapshot)
         }

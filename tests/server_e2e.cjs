@@ -3090,8 +3090,12 @@ function mailbox(messages) {
 
 async function checkServerResources(root, api, admin, buyer) {
   const route = '/api/admin/resources';
-  await api(route, null, null, 401);
-  await api(route, null, buyer, 403);
+  for (const path of [route, route + '?window=24h']) {
+    await api(path, null, null, 401);
+    await api(path, null, buyer, 403);
+  }
+  await api(route + '?window=', null, admin, 400);
+  await api(route + '?window=7d', null, admin, 400);
   const response = await fetch(root + route, {
     headers: { Authorization: 'Bearer ' + admin }, redirect: 'manual', signal: AbortSignal.timeout(15000),
   });
@@ -3100,14 +3104,25 @@ async function checkServerResources(root, api, admin, buyer) {
   let report = await response.json();
   // A freshly started server may still be waiting for its first OS read.
   for (let attempt = 0; report.samples?.length === 0 && attempt < 30; ++attempt) {
+    assert.equal(report.latest, null);
     await new Promise(resolve => setTimeout(resolve, 100));
     report = await api(route, null, admin);
   }
-  const { server_time, interval_secs, window_secs, samples } = report;
+  assertResourceWindow(report, 300, 5);
+  for (const [window, seconds, step] of [['5m', 300, 5], ['1h', 3600, 30], ['24h', 86400, 300]]) {
+    assertResourceWindow(await api(route + '?window=' + window, null, admin), seconds, step);
+  }
+}
+
+function assertResourceWindow(report, seconds, step) {
+  const { server_time, interval_secs, window_secs, sample_secs, samples, latest } = report;
   assert.ok(Number.isInteger(server_time) && server_time > 0);
   assert.equal(interval_secs, 5);
-  assert.equal(window_secs, 300);
-  assert.ok(Array.isArray(samples) && samples.length > 0 && samples.length <= 61);
+  assert.equal(window_secs, seconds);
+  assert.equal(sample_secs, step);
+  assert.ok(Array.isArray(samples) && samples.length > 0 && samples.length <= seconds / step + 1);
+  assert.equal(latest.at, samples.at(-1).at);
+  if (step === interval_secs) assert.deepEqual(latest, samples.at(-1));
   let previous = server_time - window_secs - 1;
   for (const sample of samples) {
     assert.ok(Number.isInteger(sample.at) && sample.at > previous && sample.at <= server_time);
