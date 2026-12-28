@@ -356,6 +356,7 @@ BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 | `BITAPI_EXPORT_MAX_BYTES` | 1 GiB | 全站个人导出的加密包，沿用每人 3 份、每份 64 MiB、有效期 24 小时 |
 | `BITAPI_CASE_FILES_MAX_BYTES` | 2 GiB | 工单附件解码后的总大小，单件 2 MiB，满额仍可发文字和下载原附件 |
 | `BITAPI_PLUGIN_MAX_BYTES` | 2 GiB | 共计已安装包、旧版本、持久资料及安装和运行暂存。超限中止安装和可写插件进程，保留只读插件和持久数据 |
+| `BITAPI_PLUGIN_DISK_RESERVE_BYTES` | 沿用全局预留 | 仅供独立插件卷配置，控制安装、解包校验和可写进程的可用空间。留空或格式无效沿用 `BITAPI_DISK_RESERVE_BYTES`，不改变数据库、媒体及备份的预留 |
 | `BITAPI_RESPONSE_MAX_BYTES` | 1 GiB | Responses 上下文，保留 1 小时。满额时当前响应照常返回，新上下文不再保存 |
 | `BITAPI_GUARD_QUEUE_MAX_BYTES` | 256 MiB | 异步审计队列密文，沿用条数上限与丢弃计数 |
 | `BITAPI_GUARD_EVENT_MAX_BYTES` | 1 GiB | 提示词审计临时副本，满额跳过保存，保留同步审计判定 |

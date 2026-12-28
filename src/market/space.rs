@@ -55,7 +55,7 @@ fn remaining(root: &Path, mut room: u64) -> Result<u64> {
 pub(super) fn stage(parent: &Path, limit: u64) -> Result<(tempfile::TempDir, u64)> {
     check(1, limit)?;
     fs::create_dir_all(parent).map_err(|_| Error::internal())?;
-    let room = remaining(parent, limit)?.min(disk::available(parent));
+    let room = remaining(parent, limit)?.min(disk::plugin_available(parent));
     check(1, room)?;
     Ok((create_stage(parent)?, room))
 }
@@ -104,7 +104,7 @@ impl RuntimeBudget {
         let max = self.max;
         let status = tokio::task::spawn_blocking(move || {
             if root.is_symlink()
-                || disk::available(&root) == 0
+                || disk::plugin_available(&root) == 0
                 || !remaining(&root, max).is_ok_and(|room| room > 0)
             {
                 return Err(Error::new(
@@ -155,7 +155,7 @@ pub(super) async fn verify(root: &Path, limit: u64) -> Result<()> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         remaining(&root, limit)?;
-        if disk::available(&root) == 0 {
+        if disk::plugin_available(&root) == 0 {
             return Err(Error::conflict("磁盘预留空间不足，已停止安装"));
         }
         Ok(())

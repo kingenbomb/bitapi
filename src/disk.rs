@@ -34,7 +34,21 @@ fn free(path: &Path) -> Option<u64> {
 
 /// Bytes available to a new optional write, after retaining the safety margin.
 pub fn available(path: &Path) -> u64 {
-    free(path).unwrap_or_default().saturating_sub(reserve())
+    available_after(path, reserve())
+}
+
+// A dedicated plugin volume need not hold space for database settlements.
+// Shared storage keeps the global reserve unless explicitly configured.
+pub(crate) fn plugin_available(path: &Path) -> u64 {
+    let margin = opt("PLUGIN_DISK_RESERVE_BYTES", "")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| reserve());
+    available_after(path, margin)
+}
+
+fn available_after(path: &Path, margin: u64) -> u64 {
+    free(path).unwrap_or_default().saturating_sub(margin)
 }
 
 pub fn has_space(path: &Path, extra: u64) -> bool {
