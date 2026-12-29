@@ -119,6 +119,10 @@ struct ErrorInfo {
     request_id: Option<String>,
     log_reason: Option<String>,
     upstream_http: Option<StatusCode>,
+    // Internal meter for an unsuccessful collected Responses stream.
+    // Never included in the public error response.
+    upstream_usage: Option<Value>,
+    duplicate_request: bool,
     retry_until: Option<i64>,
 }
 #[derive(Debug, Clone)]
@@ -191,6 +195,17 @@ impl Error {
     }
     pub fn conflict(s: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, s.into())
+    }
+    fn duplicate_request() -> Self {
+        let mut error = Self::conflict("该请求已处理");
+        error
+            .2
+            .get_or_insert_with(Default::default)
+            .duplicate_request = true;
+        error
+    }
+    fn is_duplicate_request(&self) -> bool {
+        self.2.as_ref().is_some_and(|info| info.duplicate_request)
     }
     pub fn missing() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not found".into())

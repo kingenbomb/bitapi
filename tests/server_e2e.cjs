@@ -240,6 +240,101 @@ test('admin catalog opens the exact subscribed version and checks the original l
   assert.equal(after.rules.revision_str,'9007199254740994');
 });
 
+test('native Responses retain measured usage across cumulative events, errors and disconnects', async t => {
+  const {start,listen}=fixture(t);
+  const input={input_tokens:1000,input_tokens_details:{cached_tokens:300}};
+  const output=[{type:'message',content:[{type:'output_text',text:'ok'}]}];
+  let mode;
+  const port=await listen(http.createServer((req,res)=>{
+    req.resume();
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    const emit=value=>res.write('data: '+JSON.stringify(value)+'\n\n');
+    if (mode.startsWith('disconnect-')) {
+      const usage={...input,output_tokens:5};
+      if (mode==='disconnect-before') emit({type:'response.in_progress',response:{usage}});
+      else emit({type:'response.output_text.done',text:'ok',usage});
+      return;
+    }
+    emit({type:'response.in_progress',response:{usage:input}});
+    for (const [delta,count] of [['o',2],['k',5]]) {
+      emit({type:'response.output_text.delta',delta,usage:mode==='input-only'?undefined:{output_tokens:count}});
+    }
+    if (mode==='failed' || mode==='cancelled') {
+      emit({type:'response.'+mode,response:{status:mode,usage:{output_tokens:7}}});
+    } else {
+      const usage=mode==='zero'?{input_tokens:1000,output_tokens:0,input_tokens_details:{cached_tokens:0}}:undefined;
+      emit({type:mode==='done'?'response.done':'response.completed',usage:mode==='envelope'?{output_tokens:7}:undefined,
+        response:{status:'completed',id:'resp_'+mode,output,usage}});
+    }
+    res.end();
+  }));
+  const login={email:'responses-usage@example.org',password:'local-fixture-token'};
+  const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
+  await api('/api/admin/channels',{name:'responses-provider',models:['tokens','once'],chat_path:'/responses',
+    base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture',account:{group_ids:[group.id]}},token);
+  await api('/api/admin/pricing',{model_pattern:'tokens',billing_mode:'token',
+    input_price:3,output_price:10,cache_read_price:1},token);
+  await api('/api/admin/pricing',{model_pattern:'once',billing_mode:'per_request',per_request_price:1},token);
+  const {key}=await api('/api/keys',{name:'responses-client',quota:10},token);
+  const logs=async id=>(await api('/api/admin/usage?request_id='+id,null,token)).logs;
+  const send=async (id,stream,native)=>{
+    mode=id;
+    const body=native?{input:'hello'}:{messages:[{role:'user',content:'hello'}]};
+    const reply=await api(native?'/v1/responses':'/v1/chat/completions',{...body,model:'tokens',stream},
+      key,200,'POST',{'X-Request-ID':id});
+    const rows=await logs(id);
+    assert.equal(rows.length,1);
+    return {reply,log:rows[0]};
+  };
+  for (const stream of [false,true]) for (const native of [false,true]) {
+    const {reply,log}=await send('usage-'+stream+'-'+native,stream,native);
+    assert.deepEqual([log.token_source,log.input_tokens,log.output_tokens,log.pricing_snapshot.cache_read_tokens],
+      ['upstream',700,5,300]);
+    assert.ok(Math.abs(log.actual_cost-0.00245)<1e-10);
+    if (stream) assert.match(reply,native?/"output_tokens":5/:/"completion_tokens":5/);
+    else assert.equal(reply.usage[native?'output_tokens':'completion_tokens'],5);
+  }
+  const {log:zero}=await send('zero',true,false);
+  assert.deepEqual([zero.input_tokens,zero.output_tokens,zero.pricing_snapshot.cache_read_tokens],[1000,0,0]);
+  assert.equal((await send('envelope',false,true)).reply.usage.output_tokens,7);
+  assert.equal((await send('done',false,true)).reply.usage.output_tokens,5);
+  const {log:estimated}=await send('input-only',true,true);
+  assert.equal(estimated.token_source,'estimate');
+  assert.ok(estimated.output_tokens>0);
+  for (const id of ['failed','cancelled']) {
+    const {reply,log}=await send(id,true,id==='failed');
+    assert.match(reply,/"error"/);
+    assert.deepEqual([log.pricing_snapshot.end_reason,log.token_source,log.input_tokens,log.output_tokens,log.actual_cost],
+      ['error','upstream',700,7,0]);
+    const collected='collected-'+id;
+    await api('/v1/responses',{model:'tokens',input:'hello'},key,502,'POST',{'X-Request-ID':collected});
+    const [row]=await logs(collected);
+    assert.deepEqual([row.pricing_snapshot.end_reason,row.token_source,row.input_tokens,row.output_tokens,row.actual_cost],
+      ['error','upstream',700,7,0]);
+  }
+  for (const id of ['disconnect-before','disconnect-after']) {
+    mode=id;
+    const res=await fetch(root+'/v1/responses',{method:'POST',signal:AbortSignal.timeout(5000),
+      headers:{Authorization:'Bearer '+key,'Content-Type':'application/json','X-Request-ID':id},
+      body:JSON.stringify({model:'once',input:'hello',stream:true})});
+    assert.equal(res.status,200);
+    const reader=res.body.getReader();
+    assert.equal((await reader.read()).done,false);
+    await reader.cancel();
+    let rows=[];
+    for (let i=0;i<80 && !rows.length;i++) {
+      await new Promise(r=>setTimeout(r,25));
+      rows=await logs(id);
+    }
+    assert.deepEqual(rows.map(r=>[r.pricing_snapshot.end_reason,r.token_source,r.output_tokens,r.actual_cost]),
+      [['client_gone','upstream',5,id==='disconnect-after'?1:0]]);
+  }
+});
+
 test('in-band provider errors override partial Chat, translation, stream-required retry and Responses completion', async t => {
   const {start,listen}=fixture(t), calls=[];
   const detail={code:'rate_limit_exceeded',message:'private-provider-detail'};
@@ -2783,6 +2878,120 @@ test('channel resets discard in-flight key checks even when timestamps have not 
       else await api(west,config,token,200,'PATCH');
     }
   } finally { db.close(); }
+});
+
+test('native GPT preserves HTTP caps and isolates unbounded usage from other wallet callers', async t => {
+  const {start,listen}=fixture(t);
+  const model='fixture-gpt',seen=[];
+  let gate;
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    res.setHeader('Content-Type','application/json');
+    if(req.url==='/token')return res.end(JSON.stringify({access_token:'fixture-local',refresh_token:'fixture-refresh',
+      email:'mock@example.org',account_id:'mock-account',expires_in:3600}));
+    if(req.url.startsWith('/models'))return res.end(JSON.stringify({models:[{id:model}]}));
+    const b=JSON.parse(raw);
+    seen.push([req.url,b.max_output_tokens,b.max_tokens,b.max_completion_tokens]);
+    const pending=gate;
+    if(pending){gate=null;pending.started.resolve();await pending.finish.promise;}
+    if(b.max_output_tokens===7) {
+      res.statusCode=400;
+      return res.end(JSON.stringify({error:{code:'unsupported_parameter',param:'max_output_tokens'}}));
+    }
+    const compact=req.url.endsWith('/compact');
+    const result={id:'resp_native_'+seen.length,model,status:'completed',
+      output:compact?[{type:'compaction',encrypted_content:'sample'}]:
+        [{type:'message',role:'assistant',content:[{type:'output_text',text:'ok'}]}],
+      usage:{input_tokens:1,output_tokens:pending?.actual??2}};
+    if(compact)return res.end(JSON.stringify(result));
+    res.setHeader('Content-Type','text/event-stream');
+    res.end('data: '+JSON.stringify({type:'response.completed',response:result})+'\n\n');
+  }));
+  const login={email:'native-billing@example.org',password:'local-fixture-test'};
+  const mock='http://127.0.0.1:'+port;
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password,
+    BITAPI_GPT_BASE_URL:mock,BITAPI_GPT_BACKEND_URL:mock,BITAPI_GPT_AUTHORIZE_URL:mock+'/auth',
+    BITAPI_GPT_TOKEN_URL:mock+'/token',BITAPI_GPT_MODELS:model});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,concurrency_limit:6},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:1,notes:'fixture'},token);
+  const oauth='/api/admin/pool/oauth/gpt/';
+  const {session_id,auth_url}=await api(oauth+'start',{},token);
+  const params=new URL(auth_url).searchParams,callback=new URL(params.get('redirect_uri'));
+  callback.searchParams.set('state',params.get('state'));
+  callback.searchParams.set('code',params.get('code_challenge'));
+  const {account}=await api(oauth+'finish',{session_id,callback_url:callback.href},token);
+  await api('/api/admin/pool/accounts/'+account.id,{group_ids:[group.id],concurrency:6},token,200,'PATCH');
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
+  const {key:a}=await api('/api/keys',{name:'a'},token);
+  const {key:b}=await api('/api/keys',{name:'b'},token);
+  const send=(id,key,options={},code=200,compact=false)=>api('/v1/responses'+(compact?'/compact':''),
+    {model,input:id,...options},key,code,'POST',{'X-Request-ID':id});
+  const wallet=id=>api('/api/wallet?query='+id,null,token);
+  const block=async(actual,request,check)=>{
+    const active=gate={started:Promise.withResolvers(),finish:Promise.withResolvers(),actual};
+    const result=request();
+    try {
+      await Promise.race([active.started.promise,result.then(()=>assert.fail('expected an in-flight request'))]);
+      await check();
+    } finally {active.finish.resolve();await result;}
+  };
+  await send('compact-too-small',a,{max_output_tokens:1},402,true);
+  assert.equal(seen.length,0);
+  await api('/api/admin/settings',{default_output_tokens:100},token,200,'PATCH');
+  await block(2,()=>send('bounded',a,{max_completion_tokens:25}),async()=>{
+    await send('compact-busy',b,{max_tokens:1},429,true);
+    await send('parallel-bounded',b,{max_tokens:17});
+  });
+  await block(800,()=>send('compact',a,{max_tokens:3,max_output_tokens:2,max_completion_tokens:1},200,true),async()=>{
+    const {items:[hold],summary}=await wallet('compact');
+    assert.deepEqual([hold.output_estimate,hold.output_limit,hold.ignored_output_limit,hold.reserved],[100,null,3,0.1]);
+    assert.deepEqual([summary.unbounded_active,summary.available],[true,0]);
+    await send('blocked-other-key',b,{max_output_tokens:300},429);
+    await send('blocked-no-cap',a,{},429);
+    assert.equal((await wallet('blocked-other-key')).total,0);
+  });
+  const {items:[hold],summary}=await wallet('compact');
+  assert.deepEqual([hold.state,hold.paid,hold.debt,summary.unbounded_active],['settled',0.8,0,false]);
+  assert.ok(Math.abs(summary.available-0.196)<1e-9);
+  await send('after-excess',b,{max_output_tokens:300},402);
+  await send('duplicate',a,{max_output_tokens:7},400);
+  await send('after-error',b,{max_output_tokens:12});
+  assert.deepEqual(seen,[
+    ['/responses',25,undefined,undefined],['/responses',17,undefined,undefined],
+    ['/responses/compact',undefined,undefined,undefined],['/responses',7,undefined,undefined],
+    ['/responses',12,undefined,undefined],
+  ]);
+  assert.ok(Math.abs((await api('/api/billing',null,token)).balance-0.194)<1e-9);
+  // Without a balance charge, only callers sharing an actual limit conflict.
+  const groupPath='/api/admin/groups/'+group.id;
+  await api(groupPath,{billing_policy:'quota',limit_unit:'tokens',daily_limit:10000},token,200,'PATCH');
+  const publicGroup=await api('/api/admin/groups',{name:'alternate',billing_policy:'balance',
+    key_access:'public',account_ids:[account.id],supported_models:[model]},token);
+  const {key:alternate}=await api('/api/keys',{name:'alternate',route_group_id:publicGroup.id},token);
+  await block(2,()=>send('group-compact',a,{max_output_tokens:250},200,true),async()=>{
+    const [hold]=(await wallet('group-compact')).items;
+    assert.deepEqual([hold.output_estimate,hold.output_limit,hold.default_output_tokens],[250,null,100]);
+    await send('group-blocked',b,{max_tokens:10},429);
+    await send('group-blocked-alternate',alternate,{max_tokens:10},429);
+  });
+  await block(2,()=>send('group-bounded',a,{max_tokens:5}),async()=>{
+    await send('group-blocked-alternate-unbounded',alternate,{},429);
+    await send('group-allowed-alternate-bounded',alternate,{max_tokens:10});
+  });
+  await api(groupPath,{limit_unit:'requests'},token,200,'PATCH');
+  const {key:limited}=await api('/api/keys',{name:'limited',quota:1},token);
+  await block(2,()=>send('limited-open',limited),async()=>{
+    await send('same-key',limited,{max_tokens:10},429);
+    await send('other-key',b,{max_tokens:10});
+  });
+  assert.equal(seen.length,10);
+  assert.ok(Math.abs((await api('/api/billing',null,token)).balance-0.192)<1e-9);
+  await api('/v1/messages',{model,messages:[{role:'user',content:'aliases'}],
+    max_tokens:13,max_output_tokens:60},a);
+  assert.deepEqual(seen.at(-1),['/responses',13,undefined,undefined]);
 });
 
 test('GPT probes discard stale results after reauthorization or policy changes', async t => {

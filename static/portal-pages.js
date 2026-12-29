@@ -1022,6 +1022,14 @@
   </template>
 </n-modal>`,
   };
+  // 同一个请求编号可以出现在不同账户。后台回查始终带上账单归属用户。
+  function settlementLink(row, admin=false) {
+    const rid=typeof row?.rid==="string"?row.rid.trim():"";
+    if(!rid || row.mode==="unmetered") return null;
+    if(!admin) return "#/wallet"+qs({view:"holds",query:rid});
+    return P.userIdValue(row.userId)==null ? null :
+      "#/ops"+qs({tab:"funds",uid:row.userId,view:"holds",request_id:rid});
+  }
   const Usage = {
     components: { Load, UsageMetrics: P.LiveUsageMetrics, Ic, StatCard },
     setup() {
@@ -1030,9 +1038,10 @@
       const totals = ref({});
       const byModel = ref([]);
       const keyNames = ref({});
-      const range = ref("day");
+      const route=routeParams();
+      const range = ref(route.get("request_id")?.trim() && route.get("range")==="all" ? "all" : "day");
       const f = reactive({ span: null, model: "", key: "", failed: false,
-        rid: routeParams().get("request_id") || "" });
+        rid: route.get("request_id") || "" });
 
       /* 列表、统计卡、导出三处用同一份条件:卡片说 40 次而翻页翻出 43 条,
          用户会先怀疑账。时间上自选区间优先,没选就按近 24 小时/7 天/30 天。 */
@@ -1078,6 +1087,7 @@
       const rowClass = (r) => (!r.ok ? "row-err" : "");
       return Object.assign({ rows, rowClass, totals, total, ...P.UI.usageLayout(cols),
         range, f, modelOpts, keyOpts, reset, nf, usd: P.usageAmount, kf, fmt, MONO,
+        walletLink:computed(()=>settlementLink(s.detail.value)),
         tpsOf, C, dash, pxCell, absTime, END_TEXT, MODE, POLICY,
       }, s);
     },
@@ -1096,7 +1106,7 @@
       <div class="usage-filters">
         <FilterField label="时间范围" class="period-field">
           <n-date-picker v-model:value="f.span" type="datetimerange" clearable format="yyyy/MM/dd HH:mm:ss"
-            :start-placeholder="range==='day'?'今日 00:00':range==='week'?'近 7 天':'近 30 天'"
+            :start-placeholder="range==='day'?'今日 00:00':range==='week'?'近 7 天':range==='all'?'全部时间':'近 30 天'"
             end-placeholder="至今"/>
         </FilterField>
         <FilterField label="模型">
@@ -1110,6 +1120,7 @@
           <n-radio-button value="day">今日</n-radio-button>
           <n-radio-button value="week">7 天</n-radio-button>
           <n-radio-button value="month">30 天</n-radio-button>
+          <n-radio-button v-if="range==='all'||f.rid.trim()" value="all">累计</n-radio-button>
         </n-radio-group>
         <QueryActions :loading="loading" :exporting="exporting" :export-disabled="exportDisabled"
           @reset="reset" @query="query" @export="exportCsv"/>
@@ -1298,6 +1309,7 @@
     <template #footer>
       <n-space :size="8">
         <n-button size="small" secondary @click="copyRid">复制请求 ID</n-button>
+        <a v-if="walletLink" class="console-text-link" :href="walletLink">查看调用结算</a>
         <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(detail.rid)">计费争议</a>
         <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(detail.rid)">提交工单</a>
         <n-button size="small" quaternary @click="detail=null">关闭</n-button>
@@ -1319,13 +1331,21 @@
   const choiceList = labels => Object.entries(labels).map(([value,label]) => ({value,label}));
   const Statement = {
     components:{ Load },
-    props:{ uid:[Number,String], actor:[Number,String], permissions:{type:Array,default:()=>[]}, initial:String, requestId:String, initialAction:String },
+    props:{ uid:[Number,String], actor:[Number,String], permissions:{type:Array,default:()=>[]}, manage:Boolean, initial:String, requestId:String, initialAction:String },
     setup(props) {
       const staff = !!props.uid, view = ref(props.initial || "holds"), input = ref(props.requestId || "");
       const page = ref(1), response = ref({}), busy = ref(false), warning = ref(null), modal = ref(null);
       const form = reactive({}), summary = computed(()=>response.value.summary);
       const canApply = staff && props.permissions.includes("fund_request") && props.actor !== props.uid;
       const canReview = staff && props.permissions.includes("review");
+      const matchedRequest = ref("");
+      const callLink = row => {
+        const rid=typeof row.request_id==="string"?row.request_id.trim():"";
+        if(!rid || (view.value!=="ledger" && row.usage_id==null)) return null;
+        if(!staff) return usageLink(rid)+"&range=all";
+        if(!props.manage || P.userIdValue(props.uid)==null) return null;
+        return "#/admin"+qs({tab:"logs",user_id:props.uid,request_id:rid});
+      };
       const actions = choiceList(actionNames), products=ref([]), cashier=ref(null);
       watch(()=>form.action,async action=>{
         if(action!=="gift_plan") return;
@@ -1350,6 +1370,7 @@
             for (const batch of row.batches || []) P.restoreRecordIds(batch, ["id"]);
           }
           response.value = r; warning.value = r.summary.warning;
+          matchedRequest.value=query;
           if (!staff && refreshBalance === true) window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
         } catch(e) { if (id === version) error.value = e.message; }
         finally { if (id === version) loading.value = false; }
@@ -1411,7 +1432,7 @@
       };
       return {fundsOpen:ref(false),products,cashier,staff,channels:window.BitCommerce.channels,canApply,canReview,view,views,input,show,page,loading,error,reload,
         data:response,bal:summary,actions,busy,modal,form,open,submit,warning,saveWarning,
-        actionNames,stateNames,MODE,reasonOf,fmt,usd:usdDetail,absTime,usageLink,copy,
+        actionNames,stateNames,MODE,reasonOf,fmt,usd:usdDetail,absTime,callLink,matchedRequest,copy,
         dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算"},
         orderUnit:r=>r.pay_amount_mao!=null?"毛":r.pay_amount_cny!=null?"CNY":(["balance","mock"].includes(r.provider)?"USD":null),
         day:t=>new Date((t+28800)*1000).toISOString().slice(5,10),
@@ -1484,6 +1505,8 @@
     </div>
   </n-drawer-content>
 </n-drawer>
+<n-alert v-if="bal.unbounded_active" type="info">原生请求正在生成，未设置可执行的输出上限。此钱包暂不可用于其他扣款，结算后按实耗更新可用余额。</n-alert>
+<n-alert v-else-if="bal.reservation_shortfall>1e-12" type="warning">在途费用超出可用现金 {{usd(bal.reservation_shortfall)}}，暂缓使用余额和赠款。请在调用结算中核对待结算记录。</n-alert>
 <RecordPanel title="账户记录">
   <template #tools>
     <div class="record-actions">
@@ -1517,7 +1540,7 @@
     </template>
     <n-empty v-else-if="!data.total" class="wallet-empty" :description="input?'未找到匹配的记录':'暂无记录'"/>
     <template v-else-if="view==='holds'||view==='pending'">
-      <details class="ops-detail" v-for="r in data.items" :key="r.id">
+      <details class="ops-detail" v-for="r in data.items" :key="r.id" :open="!!matchedRequest && r.request_id===matchedRequest">
         <summary><div class="ops-row">
 
           <div><strong>{{r.model}}</strong><p>{{absTime(r.created_at)}}</p></div>
@@ -1535,7 +1558,8 @@
           <b v-if="r.state!=='legacy'">{{MODE[r.mode]}} · 预估 {{usd(r.estimate)}} · 倍率 {{r.multiplier}}</b>
           <p v-if="r.image_input_price!=null">每百万 Token 文字输入 {{usd(r.input_price)}} · 图片输入 {{usd(r.image_input_price)}} · 图片输出 {{usd(r.output_price)}} · 文字缓存读 {{usd(r.cache_read_price)}} · 图片缓存读 {{usd(r.image_cache_read_price)}}</p>
           <p v-else-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，
-            <template v-if="r.default_output_tokens!=null">默认输出预估 {{r.output_estimate}} Token<span v-if="r.units>1">（每份 {{r.default_output_tokens}} × {{r.units}} 份）</span></template>
+            <template v-if="r.unbounded_native">输出预估 {{r.output_estimate}} Token，原生请求没有可执行的输出上限<span v-if="r.ignored_output_limit">（上限参数 {{r.ignored_output_limit}}，站点预估 {{r.default_output_tokens}}，取较大值）</span></template>
+            <template v-else-if="r.default_output_tokens!=null">默认输出预估 {{r.output_estimate}} Token<span v-if="r.units>1">（每份 {{r.default_output_tokens}} × {{r.units}} 份）</span></template>
             <template v-else-if="r.output_limit!=null">预占采用的输出上限 {{r.output_limit}} Token</template>
             <template v-else>本次仅预估输入</template>。
             基础输入 / 输出单价 {{usd(r.input_price)}} / {{usd(r.output_price)}} 每百万 Token。</p>
@@ -1552,9 +1576,9 @@
           <p v-if="r.recovered_by===0">系统已自动恢复结算</p>
           <p v-else-if="r.recovered_by">由管理员 #{{r.recovered_by}} 恢复</p>
           <div class="ops-line">
-            <a class="console-text-link" v-if="r.usage_id && !staff" :href="usageLink(r.request_id)">查看调用</a>
+            <a class="console-text-link" v-if="callLink(r)" :href="callLink(r)">查看调用日志</a>
             <a class="console-text-link" v-if="r.usage_id && r.request_id && !staff" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(r.request_id)">提出计费争议</a>
-            <n-button size="tiny" secondary @click="copy(r.request_id)">复制请求编号</n-button>
+            <n-button v-if="r.request_id" size="tiny" secondary @click="copy(r.request_id)">复制请求编号</n-button>
             <n-button v-if="canReview && r.state==='pending'" size="small" type="primary" @click="open('retry',r)">恢复结算</n-button>
           </div>
         </div>
@@ -1566,7 +1590,7 @@
           <p v-if="r.seat_user_id">团队席位 · 使用人 #{{r.seat_user_id}}</p></div>
         <div><b>{{r.amount>0?'+':''}}{{usd(r.amount)}}</b><p>变动后 {{usd(r.balance_after)}}</p></div>
         <div class="ops-line">
-          <a v-if="r.request_id && !staff" class="console-text-link" :href="usageLink(r.request_id)">查看调用</a>
+          <a v-if="callLink(r)" class="console-text-link" :href="callLink(r)">查看调用日志</a>
           <n-button v-if="r.request_id" size="small" @click="show('holds',r.request_id)">结算详情</n-button>
           <a class="console-text-link" v-if="r.case_id && !staff && ['refund','usage_correction'].includes(r.reason)" :href="'#/support?id='+r.case_id">售后 #{{r.case_id}}</a>
           <a class="console-text-link" v-if="r.request_id && !staff && r.reason==='usage'" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(r.request_id)">咨询账单</a>
@@ -1666,37 +1690,41 @@
   };
 
   const Funds = {
-    props:["permissions","tab"], components:{Statement, Load},
+    props:["permissions","tab","manage"], components:{Statement, Load},
     setup(){
-      const queue = ref("all"), q = ref(""), rid = ref(""), page = ref(1), d = ref({});
       const target=routeParams(), view=target.get("view");
       const selected = ref(P.userIdValue(target.get("uid")));
-      const initialView=["changes","grants"].includes(view)?view:null;
-      const reference=initialView?target.get("id")||"":"";
+      const invalidTarget=ref(target.has("uid") && !selected.value);
+      const queue = ref(view==="pending"?"pending":"all"), q = ref(""), page = ref(1), d = ref({});
+      const byId=["changes","grants"].includes(view);
+      const rid=ref(byId?"":target.get("request_id")?.trim()||"");
+      const initialView=byId||view==="pending"?view:"holds";
+      const reference=byId?target.get("id")||"":rid.value;
       const queues = choiceList({all:"全部账户",changes:"有待复核申请",pending:"有待补结算"});
-      let filter = {};
-      const direct=ref(!!initialView && !!selected.value);
+      let filter = {request_id:rid.value,queue:queue.value};
+      const direct=ref(!!selected.value);
       const initialAction=ref(selected.value ? target.get("action") : null);
       const f = useFetch(
-        () => api("GET","/ops/funds"+qs({...filter,offset:(page.value-1)*20})),
+        () => api("GET","/ops/funds"+qs({...filter,...(direct.value?{q:"#"+selected.value}:{}),offset:(page.value-1)*20})),
         result => {
           P.restoreRecordIds(result, ["actor"]);
           for (const row of result.items) P.restoreRecordIds(row, ["id"]);
           d.value = result;
-        }
+        }, !invalidTarget.value
       );
       const search = () => {
         filter={q:q.value.trim(),request_id:rid.value.trim(),queue:queue.value};
         selected.value=null; page.value=1; f.reload();
       };
       const open = uid => {selected.value=uid;};
-      const back = ()=>{ selected.value=null; direct.value=false; initialAction.value=null; f.reload(); };
-      return {...f,d,selected,q,rid,queue,queues,search,open,back,page,initialAction,
+      const back = ()=>{ selected.value=null; invalidTarget.value=false; direct.value=false; initialAction.value=null; f.reload(); };
+      return {...f,d,selected,invalidTarget,q,rid,queue,queues,search,open,back,page,initialAction,
         initial:()=>direct.value?initialView:filter.queue==="changes"?"changes":filter.queue==="pending"?"pending":"holds",
         request:()=>direct.value?reference:filter.queue==="changes"?"":filter.request_id||"", pageTo:n=>{page.value=n;f.reload();}};
     },
     template:`
-<Load :loading="loading" :error="error" :on-retry="reload">
+<n-alert v-if="invalidTarget" type="error">钱包账户编号无效。<n-button text @click="back">返回账户列表</n-button></n-alert>
+<Load v-else :loading="loading" :error="error" :on-retry="reload">
   <div class="ops-stack">
     <section v-if="!selected" class="console-panel ops-panel">
       <form class="ops-line wallet-search" @submit.prevent="search">
@@ -1719,7 +1747,7 @@
     </section>
     <template v-else-if="d.actor">
       <div><n-button secondary size="small" @click="back">← 返回账户列表</n-button></div>
-      <Statement :uid="selected" :actor="d.actor" :permissions="permissions" :initial="initial()" :request-id="request()" :initial-action="initialAction"/>
+      <Statement :uid="selected" :actor="d.actor" :permissions="permissions" :manage="manage" :initial="initial()" :request-id="request()" :initial-action="initialAction"/>
     </template>
   </div>
 </Load>`,
@@ -4183,7 +4211,7 @@
   };
 
   window.BitPortalPages = { Load, useFetch, Security, Media,
-    Dashboard: Dashboard, Keys: Keys, Usage: Usage, Wallet: Wallet, Funds,
+    Dashboard: Dashboard, Keys: Keys, Usage: Usage, Wallet: Wallet, Funds, settlementLink,
     Billing: Billing, Invite: Invite, Share: Share, Leaderboard: Leaderboard,
     Profile: Profile, Plaza: Plaza,
     Playground: Playground };

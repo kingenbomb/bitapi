@@ -133,8 +133,14 @@ impl Wire {
                 "prompt_cache_retention",
             ],
         );
+        // Translating Responses and Messages collapses two spellings into
+        // max_tokens. A later alias must not raise a tighter ceiling.
+        if !b["max_output_tokens"].is_null()
+            && let Some(limit) = crate::channels::output_cap(b)
+        {
+            out["max_tokens"] = json!(limit);
+        }
         for (a, k) in [
-            (&b["max_output_tokens"], "max_tokens"),
             (&b["reasoning"]["effort"], "reasoning_effort"),
             (&b["stop_sequences"], "stop"),
         ] {

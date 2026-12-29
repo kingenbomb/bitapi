@@ -34,13 +34,13 @@ fn roster(c: &Connection, mut info: Value, u: &Value) -> Result<Value> {
     let owner = info["owner_id"] == uid;
     // Calls without seats reserve the owner's wallet, including when a member
     // views their own allocation. Limit the aggregate to that wallet's open holds.
-    let mut people=rows(c,"WITH holds AS (SELECT a.member_id,sum(h.reserved) n FROM team_calls a JOIN wallet_holds h ON a.hold_id=h.id
+    let mut people=rows(c,concat!("WITH holds AS (SELECT a.member_id,sum(",wallet::held_amount_sql!(balance),") n FROM team_calls a JOIN wallet_holds h ON a.hold_id=h.id
         WHERE h.user_id=?5 AND h.state IN ('held','pending') AND h.released_at IS NULL AND a.seat_id IS NULL GROUP BY a.member_id)
         SELECT m.id,m.user_id,m.joined,m.allocation,m.spent,u.status,coalesce(nullif(u.display_name,''),substr(u.email,1,1)||'***') name,
         coalesce(holds.n,0) reserved,(SELECT json_object('id',s.id,'name',v.name,'ends_at',p.ends_at) FROM team_seats x
         JOIN customer_subscriptions s ON s.id=x.subscription_id JOIN subscription_periods p ON p.id=s.current_period
         JOIN sales_versions v ON v.id=p.version_id WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1 ORDER BY s.id DESC LIMIT 1) seat
-        FROM team_members m JOIN users u ON m.user_id=u.id LEFT JOIN holds ON m.id=holds.member_id WHERE m.team_id=?2 AND m.ended IS NULL AND (?3 OR m.id=?4) ORDER BY m.id",params![now(),tid,owner,mid,int(&info["owner_id"])])?;
+        FROM team_members m JOIN users u ON m.user_id=u.id LEFT JOIN holds ON m.id=holds.member_id WHERE m.team_id=?2 AND m.ended IS NULL AND (?3 OR m.id=?4) ORDER BY m.id"),params![now(),tid,owner,mid,int(&info["owner_id"])])?;
     for p in &mut people {
         p["seat"] = decode(&p["seat"], Value::Null);
     }
@@ -65,8 +65,8 @@ fn roster(c: &Connection, mut info: Value, u: &Value) -> Result<Value> {
     Ok(info)
 }
 fn pending(c: &Connection, mid: i64, owner: i64) -> Result<f64> {
-    Ok(num(&one(c,"SELECT sum(h.reserved) n FROM team_calls a JOIN wallet_holds h ON a.hold_id=h.id
-        WHERE a.member_id=? AND a.seat_id IS NULL AND h.user_id=? AND h.state IN ('held','pending') AND h.released_at IS NULL",[mid,owner])?["n"]))
+    Ok(num(&one(c,concat!("SELECT sum(",wallet::held_amount_sql!(balance),") n FROM team_calls a JOIN wallet_holds h ON a.hold_id=h.id
+        WHERE a.member_id=? AND a.seat_id IS NULL AND h.user_id=? AND h.state IN ('held','pending') AND h.released_at IS NULL"),[mid,owner])?["n"]))
 }
 pub fn context(c: &Connection, kid: i64, holder: i64) -> Result<Value> {
     let ctx=one(c,"SELECT m.id member_id,m.team_id,m.user_id holder_id,t.owner_id,m.allocation,m.spent,
@@ -369,6 +369,33 @@ pub(crate) fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_meter_protects_member_allocation_and_roster() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            r#"INSERT INTO users(id,email,password_hash,aff_code) VALUES
+                 (1,'owner@example.org','mock','owner'),(2,'member@example.org','mock','member');
+               INSERT INTO teams(id,name,owner_id,created) VALUES(1,'Team',1,1);
+               INSERT INTO team_members(id,team_id,user_id,joined,allocation) VALUES(2,1,2,1,5);
+               INSERT INTO wallet_holds(id,user_id,request_id,model,policy,quote,created_at,units,
+                 estimate,reserved,gift_reserved,key_reserved,state,payload)
+               VALUES(1,1,'due','m','balance','{}',1,1,1,1,0,1,'pending','{"actual_cost":4}'),
+                     (2,1,'seat','m','subscription','{}',1,1,1,0,0,1,'pending','{"actual_cost":2}');
+               INSERT INTO team_calls(hold_id,member_id,seat_id,at) VALUES(1,2,NULL,1),(2,2,42,1);"#,
+        )?;
+        let mut ctx = member(&c, 1, 2)?;
+        let info = roster(&c, ctx.clone(), &json!({"id":2}))?;
+        assert_eq!(num(&info["members"][0]["reserved"]), 4.);
+        ctx["holder_id"] = json!(2);
+        admit(&c, &ctx, 1.)?;
+        assert_eq!(
+            admit(&c, &ctx, 2.).unwrap_err().0,
+            StatusCode::PAYMENT_REQUIRED
+        );
+        Ok(())
+    }
 
     #[test]
     fn invitation_preview_rechecks_membership_without_consuming_the_invite() -> Result<()> {

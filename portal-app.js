@@ -78,7 +78,7 @@
     routeEntry("playground", "工作台", "在线体验", "chat", "选择模型开始对话，调用按当前计费方式结算", userScreen("Playground"), ["model", "api_key_id"]),
     routeEntry("media", "工作台", "生图游乐场", "image", "多媒体生成，选择图片、视频或语音模型，生成结果并核对调用记录", userScreen("Media"), ["kind", "model"]),
     routeEntry("keys", "开发与集成", "API 密钥", "key", "管理应用凭据、访问范围与消费限额", userScreen("Keys"), ["model"]),
-    routeEntry("usage", "开发与集成", "使用记录", "doc", "按请求 ID 核对调用归属、密钥、用量和费用", userScreen("Usage"), ["request_id"]),
+    routeEntry("usage", "开发与集成", "使用记录", "doc", "按请求 ID 核对调用归属、密钥、用量和费用", userScreen("Usage"), ["request_id", "range"]),
     routeEntry("leaderboard", "开发与集成", "用量排行", "bars", "查看 Token 消耗榜与自己的位置", userScreen("Leaderboard")),
     routeEntry("orgs", "开发与集成", "团队", "users", "管理团队成员、邀请、密钥、额度和成员套餐",
       screen("pages", () => window.BitTeams?.Center), ["team", "invite"]),
@@ -165,6 +165,7 @@
     if (route.path === "admin" && tab === "groups") fields = [...fields,"account","user","edit"];
     if (route.path === "admin" && tab === "users") fields = [...fields,"view"];
     if (route.path === "ops" && tab === "desk") fields = [...fields,"kind","uid","org_id","id"];
+    if (route.path === "ops" && tab === "funds") fields = [...fields,"uid","view","id","action"];
     const params = new URLSearchParams();
     for (const name of fields) {
       const value = route.query.get(name);
@@ -1269,7 +1270,7 @@ ${Ext.callbackView || ''}
       Vue.provide("openLogSection",openLogSection);
       Vue.provide("privateLogFilters",privateLogFilters);
       Vue.provide("managementHeader", true);
-      const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(opsTab.value==="desk"?{manage:canManage.value}:{}) }
+      const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(["desk","funds"].includes(opsTab.value)?{manage:canManage.value}:{}) }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
       const routeKey = computed(() => {

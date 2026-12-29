@@ -146,8 +146,14 @@ impl Session {
                     _=>continue,
                 };
                 let Ok(value)=parsed else {break};
-                let Ok(done)=codex::terminal(&value) else {break};
+                // Let the common stream parser record any measured usage
+                // and translate the failure. Never reuse a failed socket.
+                let done=codex::terminal(&value);
                 let frame=Bytes::from(codex::frame(&value));
+                let Ok(done)=done else {
+                    yield Ok::<_,std::io::Error>(frame);
+                    break
+                };
                 if done {
                     if keep {
                         *session.0.lock().await=Some(Idle{key,socket});

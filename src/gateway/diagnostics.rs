@@ -50,7 +50,7 @@ fn update_result(c: &Connection, r: &Route, error: &str, status: &str, until: i6
     Ok(())
 }
 
-fn update_failure(c: &Connection, r: &Route, code: u16, until: i64) -> Result<()> {
+pub(super) fn update_failure(c: &Connection, r: &Route, code: u16, until: i64) -> Result<()> {
     let status = match code {
         401 | 403 => "cooldown",
         402 => "exhausted",
@@ -195,7 +195,11 @@ pub(super) async fn ping(
         // local conflict invalidates the sample before the snapshot recheck.
         Err(e) => match e.upstream_http_status() {
             Some(status) if matches!(status.as_u16(), 401..=403 | 409 | 429) => {
-                Ok(json!({"ok":false,"error_code":status.as_u16()}))
+                let mut report = json!({"ok":false,"error_code":status.as_u16()});
+                if let Some(until) = cooldown::deadline(&e) {
+                    report["retry_until"] = json!(until);
+                }
+                Ok(report)
             }
             None if e.0 == StatusCode::CONFLICT => Err(e),
             _ => Ok(json!({"ok":false})),

@@ -1182,7 +1182,14 @@ async fn failed_booking_refunds_only_account_rpm_and_dispatch_consumes_it() {
     let over = s.call("over", "hello", false, 1000).send().await.unwrap();
     assert_eq!(over.status(), StatusCode::PAYMENT_REQUIRED);
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    // A logged rejection is also final. Its replay cannot take the last
+    // available user RPM slot away from the next distinct request.
+    let repeated = s.call("over", "hello", false, 10).send().await.unwrap();
+    assert_eq!(repeated.status(), StatusCode::CONFLICT);
     value(s.call("accepted", "hello", false, 10).send().await.unwrap()).await;
+    let replay = s.call("accepted", "hello", false, 10).send().await.unwrap();
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert_eq!(s.get("usage?request_id=accepted").await["total"], 1);
     let capped = s.call("capped", "hello", false, 10).send().await.unwrap();
     assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
     let log = s.get("usage?request_id=capped").await;
@@ -1288,6 +1295,41 @@ async fn failed_settlement_fixture() -> TestSite {
     assert_eq!(held["summary"]["pending"], 1);
     assert!(held["items"][0].get("payload").is_none());
     s
+}
+
+#[tokio::test]
+async fn pending_meter_protects_balance_and_key_until_settlement() {
+    let s = failed_settlement_fixture().await;
+    let billing = s.get("billing").await;
+    close(&billing["reserved"], 0.30);
+    close(&billing["available"], 0.70);
+    let original = s.get("ops/funds/1?view=pending").await;
+    let frozen = &original["items"][0];
+    assert!(frozen["reserved"].as_f64().unwrap() < 0.11);
+    close(&frozen["rated"], 0.30);
+
+    // The second call needs $0.741. It would fit if the first call still
+    // occupied only its original estimate instead of its known $0.30 cost.
+    for code in ["INSUFFICIENT_BALANCE", "KEY_QUOTA_EXHAUSTED"] {
+        if code == "KEY_QUOTA_EXHAUSTED" {
+            s.app
+                .db
+                .run(|c| c.execute("UPDATE api_keys SET quota=1 WHERE id=1", []))
+                .await
+                .unwrap();
+        }
+        let reply = s.call(code, "hi", false, 370).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(reply.json::<Value>().await.unwrap()["detail"]["code"], code);
+    }
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    s.post("ops/funds/retry/1", json!({})).await;
+    let settled = s.get("billing").await;
+    close(&settled["reserved"], 0.);
+    close(&settled["available"], 0.70);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.30);
+    let receipt = s.get("ops/funds/1?view=holds&query=rollback").await;
+    assert_eq!(receipt["items"][0]["reserved"], frozen["reserved"]);
 }
 
 #[tokio::test]
@@ -3147,6 +3189,95 @@ async fn duration_cards_and_redacted_audit() {
         s.get("ops/audit?result=failed&q=admin%40example.org").await["total"],
         1
     );
+}
+
+#[tokio::test]
+async fn monitor_429_cools_only_the_dispatched_credential_before_live_traffic() {
+    for provider in ["openai", "anthropic-messages"] {
+        let s = TestSite::new().await;
+        if provider == "anthropic-messages" {
+            let plugin = "admin/plugins/providers/anthropic-messages";
+            for action in ["install", "enable"] {
+                s.post(plugin, json!({"action":action})).await;
+            }
+        }
+        let app = s.app.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let address = spawn(Router::new().route(
+            "/messages",
+            post(move |headers: HeaderMap| {
+                let app = app.clone();
+                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    let expected = if first {
+                        "fake-upstream"
+                    } else {
+                        "replacement"
+                    };
+                    if provider == "openai" {
+                        assert_eq!(
+                            headers["authorization"].to_str().unwrap(),
+                            format!("Bearer {expected}")
+                        );
+                    } else {
+                        assert_eq!(headers["x-api-key"], expected);
+                    }
+                    if first {
+                        // The old credential's late rejection must be discarded.
+                        app.db
+                            .run(|c| {
+                                c.execute(
+                                    "UPDATE accounts SET secret=? WHERE channel='demo'",
+                                    [json!({"api_key":"replacement"}).to_string()],
+                                )?;
+                                Ok(())
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "91")])
+                }
+            }),
+        ))
+        .await;
+        s.app
+            .db
+            .run(move |c| {
+                c.execute(
+                    "UPDATE channels SET type=?,base_url=?,chat_path='/messages' WHERE name='demo'",
+                    [provider, address.as_str()],
+                )?;
+                db::put_setting(c, "published_site", &json!({"features":{"probes":true}}))
+            })
+            .await
+            .unwrap();
+        run_monitor(&s).await;
+        let account = "admin/pool/accounts/1";
+        assert_eq!(s.get(account).await["account"]["schedulable"], true);
+        let before = bit_api::now();
+        run_monitor(&s).await;
+        let row = s.get(account).await;
+        let until = row["account"]["upstream_until"].as_i64().unwrap();
+        assert!((before + 91..=bit_api::now() + 91).contains(&until));
+        assert_eq!(row["account"]["schedulable"], false);
+        s.app
+            .db
+            .run(|c| {
+                assert_eq!(
+                    db::rows(c, "SELECT ok,error FROM model_status", [])?,
+                    vec![json!({"ok":0,"error":"上游返回 HTTP 429"})]
+                );
+                assert_eq!(db::scalar(c, "SELECT count(*) FROM wallet_holds", [])?, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        run_monitor(&s).await;
+        let live = s.call("cooled", "hi", false, 16).send().await.unwrap();
+        assert_eq!(live.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[tokio::test]
@@ -5333,6 +5464,10 @@ async fn native_authorization_single_use_and_streaming() {
             }
             assert_eq!(body["store"],false);
             assert_eq!(body["stream"],true);
+            if body["tools"][0]["type"]=="web_search" {
+                assert_eq!(body["max_output_tokens"],12);
+                assert!(body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none());
+            }
             let mut output=vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]})];
             if body["tools"][0]["type"]=="web_search"{output.push(json!({"type":"web_search_call","status":"completed"}));}
             if body["tools"][0]["type"]=="image_generation"{output.push(json!({"type":"image_generation_call","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lmNEAAAAASUVORK5CYII="}));}
@@ -5759,6 +5894,45 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
     );
     let (mut socket, _) = connect_async(req).await.unwrap();
     let before = s.get("me").await["balance"].as_f64().unwrap();
+    // This transport cannot forward the requested cap. At $2000/M a
+    // 12-token hint must not bypass the default 8192-token reservation.
+    value(
+        s.client
+            .patch(format!("{}/api/admin/pool/accounts/{aid}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"gpt_settings":{"ws_mode":"passthrough","passthrough":false}}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    socket
+        .send(Message::Text(
+            json!({"type":"response.create","model":"local",
+        "input":"hello","max_output_tokens":12})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let rejected = tokio::time::timeout(std::time::Duration::from_secs(6), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let error: Value = serde_json::from_str(rejected.to_text().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], 402, "{error}");
+    close(&s.get("me").await["balance"], before);
+    value(
+        s.client
+            .patch(format!("{}/api/admin/settings", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"default_output_tokens":32}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     for (mode, expected, hints) in [
         ("passthrough", ["resp_0_1", "resp_0_2"], [None, None]),
         ("ctx_pool", ["resp_1_1", "resp_2_1"], [None, None]),
@@ -5796,6 +5970,12 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
         }
     }
     close(&s.get("me").await["balance"], before - 0.12);
+    let holds = s.get("wallet?view=holds").await;
+    for h in &holds["items"].as_array().unwrap()[..6] {
+        assert_eq!(h["output_estimate"], 32);
+        assert_eq!(h["output_limit"], Value::Null);
+        assert_eq!(h["ignored_output_limit"], 12);
+    }
 }
 
 #[tokio::test]

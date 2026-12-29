@@ -22,16 +22,43 @@ pub(crate) fn total(values: impl Iterator<Item = f64>) -> f64 {
     values.reduce(|a, b| a + b).unwrap_or_default()
 }
 
+// A failed settlement leaves its meter durable but the ledger unchanged.
+// Protect the larger amount until commit, without changing the frozen hold.
+// Keep json_type inside the validity check for malformed legacy payloads.
+macro_rules! held_amount_sql {
+    (balance) => {
+        concat!(
+            "CASE WHEN h.policy='balance' THEN ",
+            $crate::wallet::held_amount_sql!("h.reserved"),
+            " ELSE h.reserved END"
+        )
+    };
+    ($base:literal) => {
+        concat!(
+            "max(0,",
+            $base,
+            ",CASE WHEN h.state='pending' AND json_valid(h.payload) THEN
+                CASE WHEN json_type(h.payload,'$.actual_cost') IN ('integer','real')
+                    THEN json_extract(h.payload,'$.actual_cost') ELSE 0 END
+                ELSE 0 END)"
+        )
+    };
+}
+pub(crate) use held_amount_sql;
+
 pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
-    let f=one(c,"SELECT balance,total_spent,
+    let f=one(c,concat!("SELECT balance,total_spent,
         (SELECT coalesce(sum(remaining),0) FROM wallet_grants WHERE user_id=?1) gifts,
         (SELECT coalesce(sum(CASE action WHEN 'freeze' THEN amount ELSE -amount END),0) FROM wallet_changes
           WHERE user_id=?1 AND state='approved' AND action IN ('freeze','unfreeze')) manual,
         (SELECT coalesce(sum(locked),0) FROM service_locks WHERE user_id=?1 AND state='locked') after_sales
-        ,h.amount AS held,h.gift AS gift_reserved FROM users
-        CROSS JOIN (SELECT sum(reserved) amount,sum(gift_reserved) gift FROM wallet_holds
-            WHERE user_id=?1 AND state IN ('held','pending') AND released_at IS NULL) h
-        WHERE id=?1",[uid])?;
+        ,active.amount AS held,active.gift AS gift_reserved,active.unbounded_active FROM users
+        CROSS JOIN (SELECT sum(",held_amount_sql!(balance),") amount,sum(gift_reserved) gift,
+            max(CASE WHEN h.state='held' AND json_valid(h.quote) THEN
+                CASE WHEN CAST(json_extract(h.quote,'$.unbounded_balance') AS TEXT)='1' THEN 1 ELSE 0 END
+                ELSE 0 END) unbounded_active
+            FROM wallet_holds h WHERE user_id=?1 AND state IN ('held','pending') AND released_at IS NULL) active
+        WHERE id=?1"),[uid])?;
     if f.is_null() {
         return Err(Error::missing());
     }
@@ -41,10 +68,20 @@ pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
     let frozen = money(manual)? + money(num(&f["after_sales"]))?;
     let reserved = num(&f["held"]);
     let gift_reserved = num(&f["gift_reserved"]);
+    let unbounded = f["unbounded_active"] == 1;
+    // A pending overrun may still require unallocated grants on retry.
+    // Never advertise those grants as spendable while the cash side is
+    // short. This is an in-flight shortfall, not a second ledger debit.
+    let held_cash = money(reserved)? - money(gift_reserved)?;
+    let available = cash - frozen - held_cash;
+    let shortfall = real((held_cash - (cash - frozen).max(Decimal::ZERO)).max(Decimal::ZERO))?;
+    let blocked = unbounded || shortfall > 1e-12;
     Ok(
         json!({"balance":f["balance"],"total_spent":f["total_spent"],"frozen":real(frozen)?,"manual_frozen":manual,
         "after_sales":f["after_sales"],"gifts":gifts,"debt":real((frozen-cash).max(Decimal::ZERO))?,"cash":real(cash)?,"reserved":reserved,
-        "gift_reserved":gift_reserved,"available":real((cash-frozen-(money(reserved)?-money(gift_reserved)?)).max(Decimal::ZERO))?,"gift_available":real((money(gifts)?-money(gift_reserved)?).max(Decimal::ZERO))?}),
+        "unbounded_active":unbounded,"reservation_shortfall":shortfall,"gift_reserved":gift_reserved,
+        "available":if blocked {0.} else {real(available.max(Decimal::ZERO))?},
+        "gift_available":if blocked {0.} else {real((money(gifts)?-money(gift_reserved)?).max(Decimal::ZERO))?}}),
     )
 }
 pub fn credit(
@@ -313,19 +350,29 @@ impl Identity {
         } else {
             1
         };
-        for (k, start) in reports::periods() {
-            let limit = int(&g[k]);
-            if limit <= 0 {
-                continue;
-            }
+        let limits = reports::periods().map(|(k, start)| (int(&g[k]), start));
+        if limits.iter().all(|(limit, _)| *limit <= 0) {
+            return Ok(());
+        }
+        // Group usage is dated at settlement. An unfinished request from
+        // the previous period can still settle in every current window.
+        let held = scalar(
+            c,
+            "SELECT coalesce(sum(CASE WHEN ?='tokens' THEN max(0,
+                 coalesce(input_estimate,0)+coalesce(output_limit,0),
+                 CASE WHEN h.state='pending' AND json_valid(h.payload) THEN
+                     CASE WHEN json_type(h.payload,'$.input_tokens')='integer'
+                          AND json_type(h.payload,'$.output_tokens')='integer'
+                          THEN json_extract(h.payload,'$.input_tokens')+json_extract(h.payload,'$.output_tokens')
+                          ELSE 0 END
+                     ELSE 0 END)
+                 ELSE 1 END),0)
+             FROM wallet_holds h WHERE user_id=? AND state IN ('held','pending') AND released_at IS NULL
+             AND NOT EXISTS(SELECT 1 FROM subscription_usage s WHERE s.hold_id=h.id)",
+            params![unit, self.uid],
+        )?;
+        for (limit, start) in limits.into_iter().filter(|(limit, _)| *limit > 0) {
             let used = quota_usage(c, self.uid, start, unit)?;
-            let held = scalar(
-                c,
-                "SELECT coalesce(sum(CASE WHEN ?='tokens' THEN coalesce(input_estimate,0)+coalesce(output_limit,0) ELSE 1 END),0)
-                 FROM wallet_holds h WHERE user_id=? AND created_at>=? AND state IN ('held','pending') AND released_at IS NULL
-                 AND NOT EXISTS(SELECT 1 FROM subscription_usage s WHERE s.hold_id=h.id)",
-                params![unit, self.uid, start],
-            )?;
             let remaining = i128::from(limit) - i128::from(used) - i128::from(held);
             if remaining <= 0 {
                 return Err(Error::limited().with_log_reason("分组周期额度已用尽"));
@@ -338,7 +385,7 @@ impl Identity {
     }
 }
 
-fn request_exists(c: &Connection, uid: i64, rid: &str) -> Result<bool> {
+pub(crate) fn request_exists(c: &Connection, uid: i64, rid: &str) -> Result<bool> {
     Ok(scalar(
         c,
         usage_id_sql!(
@@ -347,6 +394,12 @@ fn request_exists(c: &Connection, uid: i64, rid: &str) -> Result<bool> {
         ),
         params![uid, rid],
     )? != 0)
+}
+
+pub(crate) enum Rejection {
+    Skipped,
+    Recorded,
+    Duplicate,
 }
 
 // A rejection has no ticket. Serialize with reservations for the same payer
@@ -358,15 +411,15 @@ pub(crate) fn record_rejection(
     rid: &str,
     error: &Error,
     elapsed: i64,
-) -> Result<()> {
+) -> Result<Rejection> {
     let principal = match Principal::authenticate(c, cx, app) {
         Ok(Some(p)) => p,
-        Ok(None) | Err(Error(StatusCode::UNAUTHORIZED, ..)) => return Ok(()),
+        Ok(None) | Err(Error(StatusCode::UNAUTHORIZED, ..)) => return Ok(Rejection::Skipped),
         Err(Error(StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, ..)) => {
             // A signed-in playground user may have selected an unavailable
             // key. Attribute the attempt to the session, never to the supplied ID.
             let Some(uid) = cx.session_uid else {
-                return Ok(());
+                return Ok(Rejection::Skipped);
             };
             Principal::resolve(c, json!({"id":0,"user_id":uid}))?
         }
@@ -398,7 +451,14 @@ pub(crate) fn record_rejection(
     }
     wallet_write(c, if team.is_null() { uid } else { 0 }, |tx| {
         if request_exists(tx, uid, rid)? {
-            return Ok(());
+            // A queue timeout can precede the first authenticated booking
+            // check. Only identify a replay for an eligible caller.
+            if error.0 == StatusCode::TOO_MANY_REQUESTS
+                && Identity::load(tx, cx, app).is_ok_and(|who| who.uid == uid && who.allows(model))
+            {
+                return Ok(Rejection::Duplicate);
+            }
+            return Ok(Rejection::Skipped);
         }
         let values = params![
             uid,
@@ -420,7 +480,7 @@ pub(crate) fn record_rejection(
             .execute(crate::storage::params_from_iter(
                 values.iter().copied().chain(extra),
             ))?;
-        Ok(())
+        Ok(Rejection::Recorded)
     })
 }
 
@@ -455,6 +515,57 @@ fn output_limit(body: &Value) -> Result<Option<i64>> {
     }
     Ok(max)
 }
+
+// Only an in-flight, unbounded native generation needs exclusive access.
+// Pending requests already have a durable meter, so their known amounts
+// can share a budget again. Run this inside the same transaction as INSERT.
+enum Budget {
+    Balance,
+    Subscription,
+    GroupTokens { limited: bool },
+}
+fn budget_busy() -> Error {
+    Error::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "无输出上限的原生请求需要独占同一计费额度，请等待在途请求结算后重试".into(),
+    )
+}
+fn check_inflight(c: &Connection, budget: Budget, id: i64, unbounded: bool) -> Result<()> {
+    let scope = match budget {
+        Budget::Balance => "h.user_id=? AND h.policy='balance'",
+        Budget::Subscription => {
+            "EXISTS(SELECT 1 FROM subscription_usage s WHERE s.hold_id=h.id AND s.subscription_id=? AND s.source='subscription')"
+        }
+        Budget::GroupTokens { .. } => {
+            "h.user_id=? AND NOT EXISTS(SELECT 1 FROM subscription_usage s WHERE s.hold_id=h.id)"
+        }
+    };
+    // quota_usage is per payer, including keys routed through another
+    // group. At least one side must have a token window to need this lock.
+    let window = if matches!(budget, Budget::GroupTokens { limited: false }) {
+        " AND CASE WHEN json_valid(h.quote) THEN json_extract(h.quote,'$.group_token_limit')=1 ELSE FALSE END"
+    } else {
+        ""
+    };
+    let token_price = if matches!(budget, Budget::GroupTokens { .. }) {
+        ""
+    } else {
+        " AND json_extract(h.quote,'$.price.billing_mode')='token'"
+    };
+    // Keep the partial-index predicate intact. A subscription may belong to
+    // multiple payers, so its open holds cannot be found by user_id alone.
+    let check = format!(
+        "SELECT EXISTS(SELECT 1 FROM wallet_holds h WHERE {scope}
+         AND h.state IN ('held','pending') AND h.released_at IS NULL
+         AND h.state='held'{window} AND (?=1 OR CASE WHEN json_valid(h.quote) THEN
+             json_extract(h.quote,'$.unbounded_native')=1{token_price} ELSE FALSE END))"
+    );
+    if scalar(c, &check, params![id, i64::from(unbounded)])? != 0 {
+        return Err(budget_busy());
+    }
+    Ok(())
+}
+
 impl Ticket {
     pub fn reserve(
         c: &Connection,
@@ -462,6 +573,7 @@ impl Ticket {
         owner: &Identity,
         final_body: &Value,
         kind: &str,
+        unbounded_native: bool,
         rid: String,
     ) -> Result<Self> {
         if c.is_autocommit() {
@@ -495,9 +607,6 @@ impl Ticket {
         if !matches!(policy, "quota" | "free" | "balance") {
             return Err(Error::forbidden("未识别的计费策略"));
         }
-        if request_exists(c, uid, &rid)? {
-            return Err(Error::conflict("该请求已处理"));
-        }
         let mut frozen_group = g.clone();
         let mut subscription = Value::Null;
 
@@ -514,19 +623,22 @@ impl Ticket {
         // the request and of the actual meter. Existing holds keep their value
         // even if the operator changes the default while a call is in flight.
         let limit = output_limit(final_body)?;
-        let default_output = if matches!(kind, "chat" | "compact") && limit.unwrap_or(0) == 0 {
-            Some(
-                setting(c, "default_output_tokens", json!(DEFAULT_OUTPUT_TOKENS))?
-                    .as_i64()
-                    .filter(|n| (1..=128_000).contains(n))
-                    .ok_or_else(|| Error::bad("网关默认输出预估配置无效"))?,
-            )
-        } else {
-            None
-        };
+        let default_output =
+            if unbounded_native || matches!(kind, "chat" | "compact") && limit.unwrap_or(0) == 0 {
+                Some(
+                    setting(c, "default_output_tokens", json!(DEFAULT_OUTPUT_TOKENS))?
+                        .as_i64()
+                        .filter(|n| (1..=128_000).contains(n))
+                        .ok_or_else(|| Error::bad("网关默认输出预估配置无效"))?,
+                )
+            } else {
+                None
+            };
         let copies = if kind == "chat" { units } else { 1 };
+        // A cap discarded by the transport can raise the estimate, never
+        // lower it below the configured fallback or masquerade as a wire cap.
         let max = default_output
-            .or(limit)
+            .max(limit)
             .map(|tokens| {
                 tokens
                     .checked_mul(copies)
@@ -540,6 +652,20 @@ impl Ticket {
             units,
             ..Default::default()
         };
+        let group_token_limit = owner.plan.is_null()
+            && policy == "quota"
+            && g["limit_unit"] == "tokens"
+            && reports::periods().iter().any(|(k, _)| int(&g[*k]) > 0);
+        if owner.plan.is_null() {
+            check_inflight(
+                c,
+                Budget::GroupTokens {
+                    limited: group_token_limit,
+                },
+                uid,
+                unbounded_native,
+            )?;
+        }
         owner.check_quota(c, &usage)?;
         let mut rate = num(&g["rate_multiplier"]);
         let mut price = Value::Null;
@@ -550,6 +676,14 @@ impl Ticket {
             }
             let frozen = pricing::freeze(rate_card.clone(), final_body, at, &cx.path);
             let charge = pricing::estimate(&frozen, usage, 1.)?;
+            if frozen["billing_mode"] != "free" {
+                check_inflight(
+                    c,
+                    Budget::Subscription,
+                    int(&owner.plan["id"]),
+                    unbounded_native && frozen["billing_mode"] == "token",
+                )?;
+            }
             subscription = subscriptions::admit(
                 c,
                 &owner.plan,
@@ -579,13 +713,29 @@ impl Ticket {
             return Err(Error::bad("图片 Token 定价仅适用于图片生成和编辑接口"));
         }
         let estimate = pricing::estimate(&price, usage, rate)?;
+        let unbounded_cost = unbounded_native && price["billing_mode"] == "token";
         let quota = num(&key["quota"]);
         if quota > 0. {
+            // Compute exclusivity and the outstanding amount in one lookup
+            // on ix_key_pending. Filtering by 'held' alone scans old bills.
             let active = one(
                 c,
-                "SELECT sum(key_reserved) amount FROM wallet_holds WHERE key_id=? AND state IN ('held','pending') AND released_at IS NULL",
-                [kid],
+                concat!(
+                    "SELECT sum(",
+                    held_amount_sql!("h.key_reserved"),
+                    ") amount,max(CASE WHEN state='held' THEN
+                        CASE WHEN ?=1 THEN 1 WHEN json_valid(h.quote) THEN
+                            CASE WHEN json_extract(h.quote,'$.unbounded_native')=1
+                                AND json_extract(h.quote,'$.price.billing_mode')='token'
+                                THEN 1 ELSE 0 END ELSE 0 END
+                        ELSE 0 END) busy FROM wallet_holds h
+                    WHERE key_id=? AND state IN ('held','pending') AND released_at IS NULL"
+                ),
+                [i64::from(unbounded_cost), kid],
             )?;
+            if price["billing_mode"] != "free" && active["busy"] == 1 {
+                return Err(budget_busy());
+            }
             let used = num(&key["used_quota"]) + num(&active["amount"]);
             if used >= quota || used + estimate > quota + 1e-12 {
                 return Err(Error::payment(
@@ -601,6 +751,18 @@ impl Ticket {
         let mut gifts = vec![];
         if policy == "balance" {
             let f = funds(c, uid)?;
+            if f["unbounded_active"] == true {
+                return Err(budget_busy());
+            }
+            if num(&f["reservation_shortfall"]) > 1e-12 {
+                return Err(Error::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "在途费用超出可用现金，请等待结算或补足余额后重试".into(),
+                ));
+            }
+            if unbounded_cost {
+                check_inflight(c, Budget::Balance, uid, true)?;
+            }
             let mut eligible = false;
             if num(&f["gifts"]) > 0. {
                 for grant in grants(c, uid, name, 0)? {
@@ -629,8 +791,20 @@ impl Ticket {
             }
         }
         let mut quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team});
+        if group_token_limit {
+            quote["group_token_limit"] = json!(1);
+        }
         if let Some(tokens) = default_output {
             quote["default_output_tokens"] = json!(tokens);
+        }
+        if unbounded_native {
+            quote["unbounded_native"] = json!(1);
+            if let Some(tokens) = limit {
+                quote["ignored_output_limit"] = json!(tokens);
+            }
+            if unbounded_cost && policy == "balance" {
+                quote["unbounded_balance"] = json!(1);
+            }
         }
         c.prepare_cached("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,input_estimate,output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'held')")?.execute(params![uid,rid,(kid>0).then_some(kid),name,policy,quote.to_string(),at,input,max,units,estimate,reserved,reserved-left,if kid>0{estimate}else{0.}])?;
@@ -1215,6 +1389,97 @@ pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outstanding_holds_protect_cash_gifts_and_current_quota_windows() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'test@example.org','mock','test');",
+        )?;
+        write(&c, |tx| {
+            credit(tx, 1, 10., "admin", "deposit", json!({}))?;
+            let ledger = credit(tx, 1, 5., "grant", "demo", json!({}))?;
+            tx.execute(
+                "INSERT INTO wallet_grants(user_id,amount,remaining,expires_at,reason,ledger_id)
+                 VALUES(1,5,5,?,'demo',?)",
+                params![now() + 3600, ledger],
+            )?;
+            Ok(())
+        })?;
+        c.execute_batch(
+            r#"INSERT INTO wallet_holds(id,user_id,request_id,model,policy,quote,created_at,input_estimate,
+                output_limit,units,estimate,reserved,gift_reserved,key_reserved,state,payload)
+               VALUES(1,1,'open','m','balance','{"unbounded_balance":1}',1,1,1,1,2,2,1,0,'held',NULL),
+                     (2,1,'due','m','balance','{}',1,1,1,1,1,1,0,0,'pending',
+                        '{"actual_cost":3.5,"input_tokens":5,"output_tokens":3}'),
+                     (3,1,'broken','m','balance','{',1,1,1,1,1,1,0,0,'pending','{'),
+                     (4,1,'bad-types','m','balance','{}',1,1,1,1,1,1,0,0,'pending',
+                        '{"actual_cost":"99","input_tokens":"99","output_tokens":1}'),
+                     (5,1,'free','m','free','{}',1,1,1,1,2,0,0,0,'pending',
+                        '{"actual_cost":9,"input_tokens":1,"output_tokens":0}');"#,
+        )?;
+        let active = funds(&c, 1)?;
+        assert_eq!(active["unbounded_active"], true);
+        assert_eq!(num(&active["reserved"]), 7.5);
+        assert_eq!(num(&active["gift_reserved"]), 1.);
+        assert_eq!(num(&active["available"]), 0.);
+        assert_eq!(num(&active["gift_available"]), 0.);
+
+        let mut owner = Identity {
+            uid: 1,
+            kid: 0,
+            group: json!({"billing_policy":"quota"}),
+            key: Value::Null,
+            limit: 0,
+            rpm: 0,
+            team: Value::Null,
+            plan: Value::Null,
+        };
+        for (unit, held) in [("tokens", 16), ("requests", 5)] {
+            let usage = Usage {
+                input: 1,
+                ..Default::default()
+            };
+            owner.group["limit_unit"] = json!(unit);
+            for (key, _) in reports::periods() {
+                owner.group[key] = json!(held);
+                assert_eq!(
+                    owner.check_quota(&c, &usage).unwrap_err().0,
+                    StatusCode::TOO_MANY_REQUESTS
+                );
+                owner.group[key] = json!(held + 1);
+                owner.check_quota(&c, &usage)?;
+                owner.group[key] = json!(0);
+            }
+        }
+        c.execute(
+            "UPDATE wallet_holds SET state='pending',payload=? WHERE id=1",
+            [json!({"actual_cost":1}).to_string()],
+        )?;
+        let pending = funds(&c, 1)?;
+        assert_eq!(pending["unbounded_active"], false);
+        assert_eq!(num(&pending["reserved"]), 7.5);
+        assert_eq!(num(&pending["available"]), 3.5);
+        assert_eq!(num(&pending["gift_available"]), 4.);
+        c.execute(
+            "UPDATE wallet_holds SET state='held',released_at=1 WHERE id=1",
+            [],
+        )?;
+        let released = funds(&c, 1)?;
+        assert_eq!(released["unbounded_active"], false);
+        assert_eq!(num(&released["reserved"]), 5.5);
+        assert_eq!(num(&released["gift_available"]), 5.);
+        c.execute(
+            "UPDATE wallet_holds SET payload=? WHERE id=2",
+            [json!({"actual_cost":9.}).to_string()],
+        )?;
+        let short = funds(&c, 1)?;
+        assert_eq!(num(&short["reservation_shortfall"]), 1.);
+        assert_eq!(num(&short["gift_available"]), 0.);
+        assert_eq!(num(&short["debt"]), 0.);
+        Ok(())
+    }
 
     #[test]
     fn group_quota_excludes_subscription_holds_and_preserves_legacy_usage() -> Result<()> {

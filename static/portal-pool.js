@@ -26,6 +26,31 @@
     catch (_) { return fallback; }
   };
   const writePreference = (key, value) => localStorage.setItem("bitapi-pool-" + key, JSON.stringify(value));
+  // Keep searches and account IDs in the active session, never in shared
+  // preferences or history.state. An expired entry must not replay a previous
+  // operator's deep link when the same document changes identity.
+  const positions = new Map();
+  let positionSession;
+  function poolPosition() {
+    const history = window.history;
+    if (!history) return {};
+    const session = P.sessionSignal();
+    if (positionSession !== session) {
+      positionSession = session;
+      session.addEventListener("abort", () => {
+        for (const id of positions.keys()) positions.set(id, null);
+      }, { once:true });
+    }
+    const previous = history.state?.poolPositionId, position = positions.get(previous);
+    const current = position?.owns();
+    if (current && position.hash === location.hash) return position;
+    const owns = P.captureSession();
+    const next = { hash:location.hash, owns:()=>!session.aborted && owns(), expired:positions.has(previous) && !current };
+    const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    history.replaceState({ ...history.state, poolPositionId:id }, "");
+    positions.set(id, next);
+    return next;
+  }
   const compact = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : nf(n || 0);
   const clock = (v) => v ? absTime(v) : "—";
   async function imageTest(path, body, progress, controller) {
@@ -85,11 +110,15 @@
     setup() {
       const query = new URLSearchParams(typeof location==="undefined" ? "" : location.hash.split("?")[1] || "");
       const connect = query.get("connect")==="1" || query.has("provider");
+      const position = connect ? {} : poolPosition(), saved = position.list;
+      const useLink = !saved && !position.expired;
       const channelPanel = ref(null);
       const rows = ref([]), total = ref(0), summary = ref({ totals: {}, channels: [] });
       const options = ref({ channels: [], groups: [], proxies: [] });
-      const filters = reactive(Object.assign({ q: "", pool_kind: "account", channel: null, account_type: null, status: null, group_id: null, schedulable: null, privacy_mode: null }, readPreference("filters-v2", {})));
-      const page = ref(1), pageSize = ref(20), sort = reactive({ key: "id", order: "desc" });
+      const filters = reactive({ q: "", pool_kind: "account", channel: null, account_type: null, status: null,
+        group_id: null, schedulable: null, privacy_mode: null, ...saved?.filters });
+      const page = ref(saved?.page || 1), pageSize = ref(saved?.size || 20);
+      const sort = reactive({ key: "id", order: "desc", ...saved?.sort });
       const selected = ref([]), allResults = ref(false), loading = ref(true), error = ref(""), updatedAt = ref(0);
       const busy = reactive(new Set()), autoSecs = ref(readPreference("auto", 0)), countdown = ref(autoSecs.value);
       const defaultHidden = kind => ["id","week","groups","proxy","rate","created","note","last_used_at","priority",
@@ -97,9 +126,8 @@
       const layout = ref(readPreference("layout",window.innerWidth <= 760 ? "cards" : "list"));
       watch(layout,v=>writePreference("layout",v));
       const hasFilters = computed(()=>Object.keys(filters).some(k=>k!=="pool_kind" && !!filters[k]));
-      const expanded = ref(!!(filters.privacy_mode || filters.group_id || filters.account_type || filters.schedulable));
-      const saved = readPreference("filters-v2",null);
-      let preferInventory = !saved || (saved.pool_kind === "account" && saved.channel === "gpt" && !saved.q && !saved.status);
+      const expanded = ref(saved?.expanded ?? false);
+      let preferInventory = !saved;
       const hidden = ref(readPreference("hidden-v2-" + filters.pool_kind, defaultHidden(filters.pool_kind)));
       const syncing = reactive({}), syncErrors = reactive({}), now = ref(Math.floor(Date.now() / 1000));
       const syncQueue = [], syncPending = new Map();
@@ -378,9 +406,9 @@
       let channelRevision = 1, receivedRevision = 0, forcePending = false;
       const initPool = async () => {
         await loadOptions();
-        const requested = query.get("channel");
+        const requested = useLink && query.get("channel");
         const channels = options.value.channels;
-        if (connect || query.get("section")==="channels") {
+        if (connect || useLink && query.get("section")==="channels") {
           resetFilters();
           switchPool("key");
         }
@@ -502,9 +530,14 @@
         }
         queueReload(300);
       }, { flush: "sync" });
-      watch(filters, () => writePreference("filters-v2", filters));
+      watch(pageSize, () => { page.value = 1; });
       watch([page, pageSize], () => queueReload());
       watch(() => JSON.stringify(sort), () => { page.value = 1; queueReload(); });
+      watch([filters,page,pageSize,sort,expanded,()=>detail.show,()=>detail.row?.id,()=>detail.tab], () => {
+        if (!initialized || destroyed || !position.owns?.() || position.hash!==location.hash) return;
+        position.list = { filters:{...filters}, page:page.value, size:pageSize.value, sort:{...sort}, expanded:expanded.value,
+          detail:detail.show && detail.row ? { id:detail.row.id, channel:detail.row.channel, tab:detail.tab } : null };
+      });
       watch(autoSecs, (v) => { countdown.value = v; writePreference("auto", v); });
       watch(hidden, (v) => writePreference("hidden-v2-" + filters.pool_kind, v), { deep: true });
       const focusChannel = (name) => {
@@ -543,7 +576,8 @@
       onMounted(async () => {
         await reload();
         if (destroyed) return;
-        if (!connect && query.has("account_id") && !detailRequestSeq) openLinkedAccount();
+        if (!connect && !detailRequestSeq && (saved?.detail || useLink && query.has("account_id")))
+          openLinkedAccount(saved?.detail);
         autoTimer = setInterval(() => {
           const currentTime = Math.floor(Date.now() / 1000);
           if (currentTime - now.value >= 60) now.value = currentTime;
@@ -878,20 +912,24 @@
       const accountLogs = (row, scope) => "#/"+P.adminPath("logs",scope==="switch"
         ? {switched_from:row.id,hours:720}
         : {channel:row.channel,account_id:row.id,hours:720,...(scope==="failed"?{end_reason:"failed"}:{})});
-      const openLinkedAccount = async () => {
-        const id = P.userIdValue(query.get("account_id")), channel = query.get("channel");
-        const current = () => !destroyed && !detailRequestSeq && !modalOpen.value && filters.channel===channel;
-        if (id==null || !channel || filters.channel!==channel) {
+      const openLinkedAccount = async restored => {
+        const id = restored?.id ?? P.userIdValue(query.get("account_id")), channel = restored?.channel ?? query.get("channel");
+        const seq = requestSeq;
+        const current = () => !destroyed && !detailRequestSeq && !modalOpen.value && seq===requestSeq &&
+          (!position.owns || position.owns() && position.hash===location.hash);
+        if (!current()) return;
+        if (id==null || !channel || (filters.channel!==channel && (!restored || filters.channel))) {
           msg.warning("无法定位原账号，请核对渠道和账号编号");
           return;
         }
+        const tab = row => restored?.tab==="gpt" && row.channel_type!=="gpt" ? "info" : restored?.tab || "info";
         const visible = rows.value.find(r=>r.id===id && r.channel===channel);
-        if (visible) return openDetails(visible);
+        if (visible) return openDetails(visible,tab(visible));
         try {
           const {account} = await api("GET",root+"/accounts/"+id);
           if (!current()) return;
           if (account?.id!==id || account.channel!==channel) throw new Error("原账号已不在此渠道");
-          await openDetails(account,"info",true);
+          await openDetails(account,tab(account),true);
         } catch(e) { if (current()) msg.warning(e.message); }
       };
       const openDetails = async (row, tab = "info", loaded = false) => {

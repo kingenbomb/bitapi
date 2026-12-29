@@ -212,6 +212,44 @@ fn usage(u: &Value) -> Value {
     }
     chat
 }
+
+// Responses providers can report cumulative usage on the event itself or
+// inside response, sometimes only before the terminal event.
+#[derive(Default)]
+pub(super) struct StreamUsage(Value);
+
+impl StreamUsage {
+    pub(super) fn observe(&mut self, event: &mut Value) {
+        let mut explicit_output = false;
+        for current in [&event["usage"], &event["response"]["usage"]] {
+            if current.is_object() {
+                explicit_output |= current["output_tokens"].is_u64();
+                let mut next = current.clone();
+                super::usage::fill_missing(&mut next, &self.0);
+                self.0 = next;
+            }
+        }
+        // Input-only progress must not replace output estimation. A final
+        // explicit zero, however, is a correction to a previous observation.
+        if matches!(
+            text(&event["type"]),
+            "response.completed" | "response.incomplete" | "response.done"
+        ) && (explicit_output || int(&self.0["output_tokens"]) > 0)
+            && event["response"].is_object()
+        {
+            let target = &mut event["response"]["usage"];
+            if target.is_null() || target.is_object() {
+                super::usage::fill_missing(target, &self.0);
+            }
+        }
+    }
+
+    pub(super) fn interrupted(&self, disconnected: bool) -> Option<Value> {
+        (self.0.is_object() && (!disconnected || int(&self.0["output_tokens"]) > 0))
+            .then(|| usage(&self.0))
+    }
+}
+
 fn finish(r: &Value) -> &'static str {
     if r["status"] == "incomplete" {
         if r["incomplete_details"]["reason"] == "content_filter" {
@@ -324,10 +362,12 @@ fn validate_result(r: &Value) -> Result<()> {
 pub(super) fn terminal(e: &Value) -> Result<bool> {
     check_provider_error(e)?;
     match text(&e["type"]) {
-        "response.completed" | "response.incomplete" => {
+        "response.completed" | "response.incomplete" | "response.done" => {
             let r = &e["response"];
             validate_result(r)?;
-            if (e["type"] == "response.incomplete") != (r["status"] == "incomplete") {
+            if e["type"] != "response.done"
+                && (e["type"] == "response.incomplete") != (r["status"] == "incomplete")
+            {
                 return Err(invalid());
             }
             Ok(true)
@@ -475,14 +515,20 @@ pub(super) async fn start(
                 )
             });
         }
-        for k in [
-            "temperature",
-            "top_p",
-            "max_output_tokens",
-            "max_tokens",
-            "background",
-        ] {
-            payload.as_object_mut().unwrap().remove(k);
+        // Normalize the effective cap *after* policy filtering. Never retry
+        // an unsupported HTTP field by silently sending an uncapped request.
+        let fields = payload.as_object_mut().unwrap();
+        for k in ["temperature", "top_p", "background"]
+            .into_iter()
+            .chain(crate::channels::TOKEN_CAPS)
+        {
+            fields.remove(k);
+        }
+        if !compact
+            && ws.is_none()
+            && let Some(limit) = crate::channels::output_cap(body)
+        {
+            fields.insert("max_output_tokens".to_owned(), json!(limit));
         }
         tools::prepare(&mut payload, &r.policy, compact)?
     } else {
@@ -779,9 +825,26 @@ pub(super) async fn collect(res: reqwest::Response) -> Result<Value> {
 }
 pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Result<Value> {
     let res = identify(res, limit).await?;
+    let mut observed = StreamUsage::default();
+    collect_measured(res, limit, &mut observed)
+        .await
+        .map_err(|mut error| {
+            if let Some(measured) = observed.interrupted(false) {
+                error.2.get_or_insert_with(Default::default).upstream_usage = Some(measured);
+            }
+            error
+        })
+}
+
+async fn collect_measured(
+    res: reqwest::Response,
+    limit: usize,
+    usage: &mut StreamUsage,
+) -> Result<Value> {
     if !is_event_stream(&res) {
-        let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
+        let mut r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
             .map_err(|_| invalid())?;
+        usage.observe(&mut r);
         validate_result(&r)?;
         return Ok(r);
     }
@@ -797,6 +860,7 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
         for &byte in chunk.iter() {
             if let Some(data) = parser.push(byte)? {
                 let mut event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
+                usage.observe(&mut event);
                 if terminal(&event)? {
                     return Ok(event["response"].take());
                 }

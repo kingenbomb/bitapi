@@ -80,8 +80,8 @@ fn windows(c: &Connection, sub: &Value, at: i64) -> Result<Vec<Value>> {
     let month = months(anchor, t)?;
     let week = anchor + (t - anchor) / 604800 * 604800;
     let month_start = boundary(anchor, month)?;
-    let totals=one(c,"WITH items AS (
-        SELECT h.state,h.created_at,h.estimate,h.released_at,max(0,u.charge-coalesce(a.amount,0)) charge
+    let totals=one(c,concat!("WITH items AS (
+        SELECT h.state,h.created_at,",wallet::held_amount_sql!("h.estimate")," estimate,h.released_at,max(0,u.charge-coalesce(a.amount,0)) charge
         FROM subscription_usage u JOIN wallet_holds h ON h.id=u.hold_id
         LEFT JOIN usage_adjustments a ON a.hold_id=u.hold_id JOIN subscription_periods p ON p.id=u.period_id
         WHERE u.subscription_id=?1 AND u.source='subscription' AND p.anchor=?2 AND p.version_id=?3 AND
@@ -90,7 +90,7 @@ fn windows(c: &Connection, sub: &Value, at: i64) -> Result<Vec<Value>> {
             sum(charge) FILTER (WHERE state='settled' AND created_at>?5) five_hour,
             sum(charge) FILTER (WHERE state='settled' AND created_at>=?6) seven_day,
             sum(charge) FILTER (WHERE state='settled' AND created_at>=?7) monthly,
-            min(created_at+18000) FILTER (WHERE state='settled' AND created_at>?5 AND charge>0) next_reset FROM items",
+            min(created_at+18000) FILTER (WHERE state='settled' AND created_at>?5 AND charge>0) next_reset FROM items"),
         params![int(&sub["id"]),anchor,int(&sub["version_id"]),month_start.min(week).min(t-18000),t-18000,week,month_start])?;
     let held = num(&totals["held"]);
     let mut out = Vec::new();
@@ -450,6 +450,42 @@ pub fn purchase(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_meter_protects_all_subscription_windows() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        let anchor = 1_706_702_400;
+        let end = boundary(anchor, 1)?;
+        let sub = json!({"id":42,"anchor":anchor,"state":"active","ends_at":end,"version_id":7,
+            "current_period":1,"spec":{"five_hour":5,"seven_day":5,"monthly":5}});
+        c.execute(
+            "INSERT INTO subscription_periods(id,subscription_id,version_id,anchor,starts_at,ends_at,
+             origin,business_key,paid,created_at) VALUES(1,42,7,?1,?1,?2,'gift','sample',0,?1)",
+            params![anchor, end],
+        )?;
+        c.execute_batch(
+            r#"INSERT INTO wallet_holds(id,user_id,request_id,model,policy,quote,created_at,units,
+                 estimate,reserved,gift_reserved,key_reserved,state,payload)
+               VALUES(1,1,'plan','m','subscription','{}',1706702400,1,1,0,0,1,'pending','{"actual_cost":4}'),
+                     (2,1,'extra','m','balance','{}',1706702400,1,1,1,0,1,'pending','{"actual_cost":2}');
+               INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source)
+               VALUES(1,42,1,7,'subscription'),(2,42,1,7,'overage');"#,
+        )?;
+        let at = anchor + 60;
+        let periods = windows(&c, &sub, at)?;
+        assert_eq!(periods.len(), 3);
+        for period in periods {
+            assert_eq!(num(&period["held"]), 4.);
+            assert_eq!(num(&period["remaining"]), 1.);
+        }
+        admit(&c, &sub, false, 1., false, at)?;
+        assert_eq!(
+            admit(&c, &sub, false, 2., false, at).unwrap_err().0,
+            StatusCode::PAYMENT_REQUIRED
+        );
+        Ok(())
+    }
 
     #[test]
     fn duration_cards_keep_adjacent_large_group_ids_distinct() -> Result<()> {

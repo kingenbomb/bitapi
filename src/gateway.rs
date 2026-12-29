@@ -1368,7 +1368,12 @@ impl RequestState {
         }
         Ok(result)
     }
-    async fn fail(mut self, error: Error) -> Result<Response> {
+    async fn fail(mut self, mut error: Error) -> Result<Response> {
+        if !self.shared
+            && let Some(usage) = error.2.as_mut().and_then(|info| info.upstream_usage.take())
+        {
+            self.out.usage = usage;
+        }
         self.out.http_status = Some(error.0.as_u16());
         self.out.upstream_http_status = error.upstream_http_status().map(|s| s.as_u16());
         self.out
@@ -1472,6 +1477,7 @@ impl RequestState {
         let mut stream = res.bytes_stream();
         let mut parser = Events::default();
         let mut decoder = codex::Decoder::default();
+        let mut response_usage = codex::StreamUsage::default();
         let mut terminal = None;
         let reason = 'read: loop {
             let chunk = tokio::select! {
@@ -1501,6 +1507,9 @@ impl RequestState {
                     }
                 };
                 let done = if let Some(wire) = native {
+                    if !self.shared {
+                        response_usage.observe(&mut value);
+                    }
                     let done = match codex::terminal(&value) {
                         Ok(v) => v,
                         Err(e) => break 'read self.stream_error(e),
@@ -1523,7 +1532,22 @@ impl RequestState {
                             terminal = Some((codex::frame(&value), value["response"].take()));
                             break 'read "done";
                         }
-                        if let Some(part) = value["delta"].as_str() {
+                        // Some compatible servers send a final text part
+                        // without preceding deltas. Do not count it twice.
+                        let part = match text(&value["type"]) {
+                            "response.output_text.done"
+                            | "response.reasoning_summary_text.done"
+                            | "response.reasoning_text.done"
+                                if self.out.output.is_empty() =>
+                            {
+                                text(&value["text"])
+                            }
+                            "response.refusal.done" if self.out.output.is_empty() => {
+                                text(&value["refusal"])
+                            }
+                            _ => text(&value["delta"]),
+                        };
+                        if !part.is_empty() {
                             self.out
                                 .first
                                 .get_or_insert_with(|| self.started.elapsed().as_millis() as i64);
@@ -1539,9 +1563,7 @@ impl RequestState {
                         .await
                         {
                             Ok(Ok(())) => {
-                                if self.out.partial_units == 0
-                                    && !text(&value["delta"]).trim().is_empty()
-                                {
+                                if self.out.partial_units == 0 && !part.trim().is_empty() {
                                     self.out.partial_units = 1;
                                 }
                                 continue;
@@ -1601,6 +1623,11 @@ impl RequestState {
                 }
             }
         };
+        if reason != "done"
+            && let Some(usage) = response_usage.interrupted(reason == "client_gone")
+        {
+            self.out.usage = usage;
+        }
         let completed = if native == Some(Wire::Responses) {
             terminal
         } else if reason == "done" {
@@ -1825,7 +1852,7 @@ impl RouteRequirements {
 async fn choose_probe(
     app: &App,
     pending: &mut std::collections::HashSet<scheduler::Target>,
-    overrides: &Value,
+    previous: &Route,
     request: &Arc<Call>,
     ticket: &Ticket,
     requirements: &RouteRequirements,
@@ -1838,7 +1865,8 @@ async fn choose_probe(
     let q = request.clone();
     let owner = (ticket.uid, ticket.kid, int(&ticket.group["id"]));
     let check_ttl = ticket.price["price_rules"]["cache_write_1h_price"].is_number();
-    let overrides = overrides.clone();
+    let overrides = previous.param_override.clone();
+    let unbounded = unbounded_native(previous, &q, "chat");
     let requirements = requirements.clone();
     let (route, slot, token, rest) = app
         .db
@@ -1856,6 +1884,7 @@ async fn choose_probe(
                     requirements.candidates(tx, &worker, &q, &who, "chat", Some(&key))?;
                 choices.retain(|r| {
                     remaining.contains(&scheduler::Target::from(r))
+                        && unbounded_native(r, &q, "chat") == unbounded
                         && same_budget(&overrides, &r.param_override, check_ttl.then_some(&*q))
                 });
                 if choices.is_empty() {
@@ -2243,7 +2272,7 @@ async fn send_attempt(
             app,
             route,
             &attempt,
-            (wire == Wire::Responses || kind == "compact").then_some(&cx.body),
+            (wire == Wire::Responses || kind == "compact").then_some(&attempt),
             kind == "compact",
             &route.codex_session,
             cx.upstream_ws.as_ref(),
@@ -2290,6 +2319,17 @@ async fn send_attempt(
         64 * 1024 * 1024,
     )
     .await
+}
+
+// The native WebSocket and compact transports omit the output limit. A
+// request without a positive client or channel limit is also unbounded.
+// Re-evaluate this for each retry before allowing it to reuse the same hold.
+fn unbounded_native(route: &Route, cx: &Call, kind: &str) -> bool {
+    route.provider == "gpt"
+        && (kind == "compact"
+            || cx.upstream_ws.is_some()
+            || channels::output_cap(&cx.body).is_none()
+                && channels::output_cap(&route.param_override).is_none())
 }
 
 // Select the same top-level options as Ticket::reserve, before translating
@@ -2524,6 +2564,12 @@ async fn forward(
                     } else {
                         None
                     };
+                    // Keep eligibility errors (including unavailable routes)
+                    // ahead of replay detection. Check under the same payer
+                    // lock as Ticket::reserve, before consuming slots or RPM.
+                    if who.uid > 0 && wallet::request_exists(tx, who.uid, &rid)? {
+                        return Err(Error::duplicate_request());
+                    }
                     let mut session =
                         if let Some((hint, key)) = conversation.filter(|_| !choices.is_empty()) {
                             prefer_cache_session(
@@ -2590,7 +2636,15 @@ async fn forward(
                         &q.body
                     };
                     connected()?;
-                    let t = Ticket::reserve(tx, &q, &who, final_body, kind, rid.clone())?;
+                    let t = Ticket::reserve(
+                        tx,
+                        &q,
+                        &who,
+                        final_body,
+                        kind,
+                        unbounded_native(&route, &q, kind),
+                        rid.clone(),
+                    )?;
                     if let Some(s) = &mut session {
                         // A temporary spill still has a measurable cache loss.
                         s.temporary = primary.is_some_and(|target| !target.matches(&route));
@@ -2673,11 +2727,12 @@ async fn forward(
     let mut upstream_failure = false;
     let mut trace;
     let response = loop {
-        let mut attempt = if route.responses_upstream && wire == Wire::Responses {
-            cx.body.clone()
-        } else {
-            body.clone()
-        };
+        let mut attempt =
+            if (route.responses_upstream || route.provider == "gpt") && wire == Wire::Responses {
+                cx.body.clone()
+            } else {
+                body.clone()
+            };
         if cx.session_uid.is_some() {
             for field in ["api_key_id", "project_id", "request_id", "subscription_id"] {
                 if let Some(obj) = attempt.as_object_mut() {
@@ -2687,6 +2742,7 @@ async fn forward(
         }
         if ticket.stream
             && !route.responses_upstream
+            && !(route.provider == "gpt" && wire == Wire::Responses)
             && (attempt["stream_options"].is_null() || attempt["stream_options"].is_object())
             && attempt["stream_options"].get("include_usage").is_none()
         {
@@ -2746,15 +2802,8 @@ async fn forward(
             channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
         }
         if retryable
-            && let Ok((other, acquired, token)) = choose_probe(
-                &app,
-                &mut pending,
-                &route.param_override,
-                &cx,
-                &ticket,
-                &requirements,
-            )
-            .await
+            && let Ok((other, acquired, token)) =
+                choose_probe(&app, &mut pending, &route, &cx, &ticket, &requirements).await
         {
             // Only a transient failure of the original binding preserves it.
             // A later 503 cannot undo an earlier credential rejection.
@@ -3136,18 +3185,20 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
         };
         if !request.reserved
             && let Err(error) = &result
+            && !error.is_duplicate_request()
         {
             let elapsed = started.elapsed().as_millis() as i64;
             let error = error.clone();
             let db = worker.db.clone();
-            if db
+            match db
                 .run(move |c| {
                     wallet::record_rejection(c, &worker, &request.call, &id, &error, elapsed)
                 })
                 .await
-                .is_err()
             {
-                eprintln!("Could not record rejected gateway request");
+                Ok(wallet::Rejection::Duplicate) => return Err(Error::duplicate_request()),
+                Ok(_) => {}
+                Err(_) => eprintln!("Could not record rejected gateway request"),
             }
         }
         result
@@ -3377,6 +3428,9 @@ fn monitor_choice<T: std::borrow::Borrow<Value>>(
         "chat",
         candidates,
         |route| {
+            if !app.scheduler.injected_ready(&route) {
+                return true;
+            }
             let candidate = ProbeCandidate::reserve(app, route);
             selected = Some(match candidate.permit {
                 Err((err, bucket)) if err.0 == StatusCode::TOO_MANY_REQUESTS => {
@@ -3579,7 +3633,10 @@ pub(crate) async fn probe(
                 Err(e) if e.0 == StatusCode::CONFLICT => return Ok(()),
                 result => result?,
             };
-            drop(guard);
+            // Only an upstream 429 supplies a deadline. Keep the permit until
+            // the validated cooldown is visible to the next waiting request.
+            let retry_until = report["retry_until"].as_i64();
+            let cooldown_guard = retry_until.map(|_| guard);
             let (ok, message) = if report["ok"] == true {
                 (1, String::new())
             } else {
@@ -3591,9 +3648,12 @@ pub(crate) async fn probe(
                 (0, message)
             };
             let elapsed = started.elapsed().as_millis() as i64;
+            let scheduler = app.scheduler.clone();
             app.db
                 .run(move |c| {
-                    write(c, |tx| {
+                    let _guard = cooldown_guard;
+                    let mut injected_until = None;
+                    let event = write(c, |tx| {
                         if !monitor::tracks(tx, &model)? {
                             return Ok(None);
                         }
@@ -3609,8 +3669,19 @@ pub(crate) async fn probe(
                             Err(e) if e.0 == StatusCode::CONFLICT => return Ok(None),
                             result => result?,
                         }
+                        if let Some(until) = retry_until {
+                            if route.injected {
+                                injected_until = Some(until);
+                            } else {
+                                diagnostics::update_failure(tx, &route, 429, until)?;
+                            }
+                        }
                         store_sample(tx, &channel, &model, ok, elapsed, &message)
-                    })
+                    })?;
+                    if let Some(until) = injected_until {
+                        scheduler.cool_injected(&route, until);
+                    }
+                    Ok(event)
                 })
                 .await?
         }

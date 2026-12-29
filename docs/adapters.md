@@ -10,6 +10,10 @@
 
 客户端可对 `/v1/responses` 和 `/backend-api/codex/responses` 使用 HTTP 或 WebSocket。原生工具仅路由到能保留其语义的渠道。开启工具命名空间展开后，服务会还原返回事件中的工具名，遇到同名冲突会拒绝请求。续接绑定调用身份，WebSocket 与 HTTP 共用计费。
 
+原生 GPT 的普通 HTTP Responses 将客户端与渠道配置合并后的最小正数上限归一为 `max_output_tokens`。上游明确拒绝时保留失败，不去掉上限自动重发。原生 WebSocket 和 `/responses/compact` 移除三种上限字段。重试不得在有上限的报价下切到未封顶的原生传输。详见[预占与实耗](pricing.md#预占与实耗)。
+
+Responses 支持 `response.completed`、`response.incomplete` 和 `response.done` 终态，仍校验响应状态与实际输出。多帧累计用量按字段补齐，末帧显式的零值生效。失败与取消保留可确认的计量，失败不扣款。
+
 请求多份对话回答时，请使用 `/v1/chat/completions` 并传 `n > 1`。调度前会排除只支持单份回答的原生 GPT、Responses 和 Anthropic Messages 渠道。候选全部被排除，或在 Responses、Messages 入口请求多份回答时，返回 HTTP 400，不预占费用。
 
 Chat 使用旧版 `functions`、`function_call` 或 `role=function` 历史时，网关会在预占前排除无法保留这些字段的原生 GPT、Responses 和 Anthropic Messages 渠道。没有兼容候选时返回 HTTP 400。
@@ -27,6 +31,8 @@ Chat、Messages、Responses 和原生 GPT 对话按用户、密钥、分组、�
 已绑定账号并发满时最多等 3 秒，释放后重新检查资格。排队不占用数据库连接、上游并发或余额。队满或超时可临时换号，保留原绑定。原绑定账号首次派发即遇到可切换的 HTTP 503 时，也保留绑定。原账号因 HTTP 429 换号后，即使中途再遇 503，最终成功结算的账号仍可接替原绑定。
 
 对话请求在输出前遇到 HTTP 401、402、403、429 或[允许切换的 503](#优先级与故障转移) 时，可从原候选中重选。每次重新核对身份、分组、渠道、模型映射和账号资格。此前繁忙但尚未派发的账号可重新参与，已派发的账号不再尝试。全程使用同一笔预占，最多尝试 5 个账号。网络超时或输出中断不重放。
+
+自动模型监测收到上游 HTTP 429 时，只冷却实际派发且凭据仍有效的账号。本地并发占满不会触发上游冷却。
 
 上游模型请求返回 HTTP 429 时，账号冷却优先采用有效的 `Retry-After`，其次取响应头中适用窗口最晚的重置时间，最后检查错误体的 `resets_at`、`resets_in_seconds` 等字段。无有效提示时冷却 30 秒，最长 7 天。库存账号详情的 `upstream_until` 和 `upstream_reason` 显示恢复时间与原因，到期重新判断资格。本地并发和 RPM 拒绝不会触发上游冷却。
 

@@ -6188,6 +6188,7 @@
         upstream_http_status:r.snapshot.upstream_http_status,
       }, null, 2), "已复制诊断摘要", () => s.ready.value && s.detail.value === r);
       return Object.assign({title,analysis,errorsOnly,reasons,sort,sortChoices,modelRows,modelCount,modelLogs,
+        walletLink:computed(()=>window.BitPortalPages.settlementLink(s.detail.value,true)),
         copyDiagnostic,advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,poolLink,modelLink,
         ...P.UI.usageLayout(cols,true), cacheFilters, params, inspectCache, setAccount, accountFilter,
         ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
@@ -6322,6 +6323,7 @@
       <div class="admin-related">
         <a v-if="poolLink(detail.channel,detail.accountId)" :href="poolLink(detail.channel,detail.accountId)">上游账号 #{{detail.accountId}}</a>
         <a v-if="detail.userId>0" :href="adminLink('users',{user_id:detail.userId})">用户 #{{detail.userId}}</a>
+        <a v-if="walletLink" :href="walletLink">查看调用结算</a>
         <a v-if="detail.channel" :href="adminLink('pool',{section:'channels',channel:detail.channel})">渠道配置</a>
         <a v-if="detail.model && detail.model!=='—'" :href="modelLink(detail)">模型与定价</a>
         <a v-if="detail.keyId" :href="adminLink('logs',{api_key_id:detail.keyId,user_id:detail.userId})">同一密钥</a>

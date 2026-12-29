@@ -43,6 +43,7 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
 const HOLD_COLUMNS:&str="h.id,h.request_id,h.model,h.policy,h.created_at,h.input_estimate,
     CASE WHEN json_extract(h.quote,'$.default_output_tokens') IS NULL THEN h.output_limit END output_limit,
     h.output_limit output_estimate,json_extract(h.quote,'$.default_output_tokens') default_output_tokens,h.units,h.estimate,
+    json_extract(h.quote,'$.unbounded_native') unbounded_native,json_extract(h.quote,'$.ignored_output_limit') ignored_output_limit,
     h.reserved,h.gift_reserved,h.state,h.released,h.release_reason,h.released_at,h.settled_at,h.usage_id,h.paid,h.gift_used,h.debt,
     json_extract(h.quote,'$.multiplier') multiplier,json_extract(h.quote,'$.subscription.subscription_id') subscription_id,
     json_extract(h.quote,'$.subscription.source') subscription_source,json_extract(h.quote,'$.price.billing_mode') mode,
