@@ -85,6 +85,7 @@ pub(crate) fn statement(sql: &str) -> String {
             | "cache_write_1h_price"
             | "per_request_price"
             | "cache_switch_subsidy"
+            | "debt_increase"
             | "before_subsidy_cost" => "::double precision",
             _ => "",
         };

@@ -3116,31 +3116,51 @@
       const pw = ref(""), busy = reactive({pw:false,grant:false,rate:false});
       const policies=ref([]),reading=ref(false),grantError=ref("");
       const exclusive=computed(()=>policies.value.filter(g=>g.key_access==="exclusive"));
-      const rateGroup=ref(null),personalRate=ref(null);
+      const publicGroups=computed(()=>policies.value.filter(g=>g.key_access==="public"&&g.status==="active"));
+      const rateGroup=ref(null),personalRate=ref(null),rateInput=ref(null);
+      const grantSearch=ref(""),grantPage=ref(1),grantSize=10;
+      const matching=computed(()=>{
+        const term=grantSearch.value?.trim().toLowerCase();
+        return !term?exclusive.value:exclusive.value.filter(g=>term.startsWith("#")
+          ?"#"+g.id===term:g.name.toLowerCase().includes(term)||String(g.id)===term);
+      });
+      const grants=computed(()=>exclusive.value.filter(g=>g.key_user_ids.includes(cur.value?.id)).map(g=>g.id));
+      const grantRows=computed(()=>matching.value.slice((grantPage.value-1)*grantSize,grantPage.value*grantSize).map(g=>{
+        const rate=g.user_rates?.[cur.value?.id];
+        return {id:g.id,name:g.name,policy:POLICY[g.billing_policy]||"未记录",enabled:g.status==="active",
+          granted:grants.value.includes(g.id),rate:rate??g.rate_multiplier,personal:rate!=null};
+      }));
+      watch(grantSearch,()=>{grantPage.value=1;});
+      const editRate=id=>{
+        rateGroup.value=id;
+        Vue.nextTick(()=>rateInput.value?.focus());
+      };
       const rateScope=computed(()=>policies.value.find(g=>g.id===rateGroup.value));
       const currentRate=computed(()=>rateScope.value?.user_rates?.[cur.value?.id]??null);
       const rateGroups=computed(()=>policies.value.map(g=>({value:g.id,label:g.name+" · ×"+(g.user_rates?.[cur.value?.id]??g.rate_multiplier)
         +(g.user_rates?.[cur.value?.id]!=null?" 专属":"")})));
       watch([rateScope,currentRate],()=>{personalRate.value=currentRate.value;});
       let grantSeq=0;
-      const readGrants=async()=>{
+      const readGrants=async(preferred=null)=>{
         const token=++grantSeq;
         policies.value=[];grantError.value="";rateGroup.value=null;
-        if(!cur.value)return;
+        if(!cur.value){reading.value=false;return;}
         reading.value=true;
         try{
           const groups=await adminGroups();
           if(token===grantSeq){
             policies.value=groups;
-            rateGroup.value=cur.value.activity?.effective_group_id||cur.value.group_id;
+            rateGroup.value=groups.some(g=>g.id===preferred)?preferred:cur.value.activity?.effective_group_id||cur.value.group_id;
+            grantPage.value=Math.min(grantPage.value,Math.max(1,Math.ceil(matching.value.length/grantSize)));
           }
         }catch(e){if(token===grantSeq)grantError.value=e.message;}
         finally{if(token===grantSeq)reading.value=false;}
       };
-      watch(()=>cur.value?.id,readGrants);
+      watch(()=>cur.value?.id,()=>{grantSearch.value="";grantPage.value=1;readGrants();});
+      Vue.onUnmounted(()=>{grantSeq++;});
       const saveRate=async()=>{
         const user=cur.value,group=rateScope.value,token=grantSeq;
-        if(!user||!group||busy.rate||reading.value||personalRate.value===currentRate.value)return;
+        if(!user||!group||busy.rate||busy.grant||reading.value||personalRate.value===currentRate.value)return;
         const user_rates={...group.user_rates};
         if(personalRate.value==null)delete user_rates[user.id];
         else user_rates[user.id]=personalRate.value;
@@ -3153,35 +3173,43 @@
           group.user_rates=user_rates;
           msg.success("已更新 "+user.email+" 在 "+group.name+" 的倍率");
         }catch(e){
-          if(token===grantSeq){msg.error(e.message);if(e.status===409)await readGrants();}
+          if(token===grantSeq){msg.error(e.message);if(e.status===409)await readGrants(group.id);}
         }finally{busy.rate=false;}
       };
-      const grants=computed(()=>exclusive.value.filter(g=>g.key_user_ids.includes(cur.value?.id)).map(g=>g.id));
-      const grantOptions=computed(()=>exclusive.value.map(g=>({value:g.id,label:g.name+(g.status==="active"?"":" · 停用"),
-        disabled:g.status!=="active" && !grants.value.includes(g.id)})));
       const changeGrant=ids=>{
-        const user=cur.value, granting=ids.length>grants.value.length;
-        const group=exclusive.value.find(g=>ids.includes(g.id)!==grants.value.includes(g.id));
-        if(!group || busy.grant)return;
+        const user=cur.value,token=grantSeq;
+        if(!user||reading.value||busy.grant||busy.rate)return;
+        const delta=exclusive.value.filter(g=>ids.includes(g.id)!==grants.value.includes(g.id));
+        if(delta.length!==1)return;
+        const group=delta[0],granting=ids.includes(group.id);
+        if(granting&&group.status!=="active")return;
         const version=group.config_version;
         const key_user_ids=granting?[...group.key_user_ids,user.id]:group.key_user_ids.filter(id=>id!==user.id);
         dlg.warning({
           title:(granting?"授权":"撤销")+"专属分组 · "+group.name,
-          content:user.email+(granting?" 将能通过个人密钥使用此组的模型和定价。":" 绑定此组的个人密钥将停止访问。"),
+          content:user.email+" · #"+user.id+(granting?" 将能通过个人密钥使用此组的模型和定价。":" 绑定此组的个人密钥将停止访问。"),
           positiveText:granting?"确认授权":"确认撤销",negativeText:"取消",
           onPositiveClick:async()=>{
-            busy.grant=true;
+            if(busy.grant||busy.rate||token!==grantSeq||cur.value?.id!==user.id)return;
+            busy.grant=group.id;
             try{
               const saved=await api("PATCH","/admin/groups/"+group.id,{key_user_ids,expected_key_user_ids:group.key_user_ids,
                 expected_config_version:version});
+              if(token!==grantSeq)return;
               if(saved.config_version)group.config_version=saved.config_version;
               group.key_user_ids=key_user_ids;
-              msg.success(granting?"已授权":"已撤销");
-            }catch(e){msg.error(e.message);await readGrants();}
+              msg.success(group.name+(granting?" 已授权":" 已撤销授权"));
+            }catch(e){
+              if(token!==grantSeq)return;
+              msg.error(e.status===409?"分组配置已变更，请核对最新授权后重试。":e.message);
+              await readGrants(rateGroup.value);
+            }
             finally{busy.grant=false;}
           }
         });
       };
+      const toggleGrant=id=>changeGrant(grants.value.includes(id)
+        ?grants.value.filter(key=>key!==id):[...grants.value,id]);
       const filtered = computed(() => !!(q.value || Object.values(filters).some(v=>v!=null)));
       const s = useFetch(() => {
         const term = (q.value || "").trim();
@@ -3399,7 +3427,9 @@
       const resize = n => { pageSize.value = n; refresh(); };
       return {overview,segments,segment,days,userSort,scopes,advanced,moreCount,rows,total,page,q,draft,search,cur,userTask,userTasks,openUser,closeDetails,protectedAdmin,
         callsLink,referralLink,recordMoney,
-        pw,busy,actor,grants,grantOptions,grantError,reading,changeGrant,readGrants,rateGroup,rateGroups,personalRate,rateScope,currentRate,saveRate,UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
+        pw,busy,actor,grants,grantRows,grantPage,grantSize,grantSearch,grantTotal:computed(()=>matching.value.length),publicGroups,
+        grantError,reading,changeGrant,toggleGrant,readGrants,rateGroup,rateGroups,personalRate,rateScope,currentRate,rateInput,editRate,saveRate,
+        UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
         nameOf,groupOf,copy,patch,security,verification,compact:useCompactList(),pageSize,resize,refresh,fmt,nf,absTime,MONO,...tableView("users-directory",cols,["name","act"],defaultHidden),...s };
     },
     template: `
@@ -3520,23 +3550,48 @@
       <div v-if="userTask==='groups'" class="admin-profile">
         <div><span>默认分组</span><n-select style="width:min(210px,60%)" :options="gopts" :value="cur.group_id" @update:value="v=>patch(cur,{group_id:v})"/></div>
         <div><span>生效分组</span><b>{{groupOf(cur)}}</b></div>
-        <div><span>专属分组</span>
-          <button v-if="grantError" type="button" class="channel-action" @click="readGrants">{{grantError}} · 重试</button>
-          <n-select v-else-if="reading || grantOptions.length" style="width:68%" multiple filterable max-tag-count="responsive"
-            :loading="reading" :disabled="busy.grant || reading" :options="grantOptions" :value="grants" @update:value="changeGrant" aria-label="用户专属分组" placeholder="选择授权分组"/>
-          <a v-else :href="adminLink('groups',{user:cur.id})" class="console-text-link">新建专属分组</a>
-        </div>
+        <div v-if="cur.plan_group_id"><span>订阅分组</span><b>{{gname(cur.plan_group_id)}} · {{cur.plan_expires_at?absTime(cur.plan_expires_at)+' 到期':'长期'}}</b></div>
+        <section aria-label="用户专属分组">
+          <h3>专属分组授权</h3>
+          <p class="catalog-meta">授权后，用户可以在创建或编辑个人密钥时选择该组。撤销后，已绑定的密钥也会停止访问。</p>
+          <p v-if="reading" role="status">正在读取分组…</p>
+          <button v-else-if="grantError" type="button" class="channel-action" @click="readGrants()">{{grantError}} · 重试</button>
+          <template v-else>
+            <div class="admin-split">
+              <n-input v-model:value="grantSearch" clearable size="small" style="width:min(284px,100%)" aria-label="搜索专属分组" placeholder="分组名称或 #分组编号"/>
+              <a :href="adminLink('groups',{user:cur.id})" class="console-text-link">新建专属分组</a>
+            </div>
+            <div v-for="row in grantRows" :key="row.id" class="group-rate-row">
+              <span><strong>{{row.name}}</strong> <small>#{{row.id}} · {{row.policy}}</small>
+                <button v-if="row.rate!=null" type="button" class="channel-action" :disabled="busy.rate||!!busy.grant"
+                  :aria-label="'调整 '+row.name+' 倍率'" @click="editRate(row.id)">{{row.personal?'专属倍率':'分组倍率'}} ×{{row.rate}}</button>
+              </span>
+              <span>
+                <span :class="{'user-badge is-active':row.granted}">{{row.granted?'已授权':'未授权'}}</span>
+                <small v-if="!row.enabled">分组已停用</small>
+              </span>
+              <n-button size="small" secondary :type="row.granted?'warning':'primary'"
+                :loading="busy.grant===row.id" :disabled="!!busy.grant||busy.rate||(!row.enabled&&!row.granted)"
+                :aria-label="(row.granted?'撤销授权 ':'授权 ')+row.name" @click="toggleGrant(row.id)">{{row.granted?'撤销授权':'授权'}}</n-button>
+            </div>
+            <n-empty v-if="!grantTotal" style="padding:18px 0" :description="grantSearch?'未找到匹配的专属分组':'暂无专属分组'"/>
+            <n-pagination v-if="grantTotal>grantSize" v-model:page="grantPage" :item-count="grantTotal" :page-size="grantSize" :simple="compact" :page-slot="5"/>
+            <div v-if="publicGroups.length" class="record-actions" style="margin-top:12px">
+              <span>默认可用的公开分组</span>
+              <n-tag v-for="group in publicGroups" :key="group.id" size="small">{{group.name}}</n-tag>
+            </div>
+          </template>
+        </section>
         <div v-if="rateGroups.length"><span>专属倍率</span>
           <section class="user-group-rate">
-            <n-select size="small" v-model:value="rateGroup" :options="rateGroups" :disabled="busy.rate" filterable aria-label="专属倍率分组"/>
-            <n-input-number size="small" v-model:value="personalRate" :disabled="busy.rate" :min="0" :show-button="false" clearable
+            <n-select size="small" v-model:value="rateGroup" :options="rateGroups" :disabled="busy.rate||!!busy.grant" filterable aria-label="专属倍率分组"/>
+            <n-input-number ref="rateInput" size="small" v-model:value="personalRate" :disabled="busy.rate||!!busy.grant" :min="0" :show-button="false" clearable
               aria-label="用户专属倍率" :placeholder="'默认 ×'+rateScope?.rate_multiplier"><template #prefix>×</template></n-input-number>
-            <n-button size="small" secondary type="primary" :loading="busy.rate" :disabled="currentRate===personalRate || !rateScope" @click="saveRate">保存倍率</n-button>
+            <n-button size="small" secondary type="primary" :loading="busy.rate" :disabled="!!busy.grant||currentRate===personalRate || !rateScope" @click="saveRate">保存倍率</n-button>
             <small>留空恢复分组倍率，设置倍率不会自动授权。</small>
             <a v-if="rateScope" class="console-text-link" :href="adminLink('models',{group_id:rateScope.id})">查看分组模型与价格</a>
           </section>
         </div>
-        <div v-if="cur.plan_group_id"><span>订阅分组</span><b>{{gname(cur.plan_group_id)}} · {{cur.plan_expires_at?absTime(cur.plan_expires_at)+' 到期':'长期'}}</b></div>
       </div>
       <div v-if="userTask==='usage'" class="admin-profile">
         <template v-if="cur.activity">
@@ -4266,7 +4321,10 @@
           { label:"累计 Token", icon:"layers", tone:"token", value:kf(all.tokens), title:nf(all.tokens), animate:true,
             sub:"累计缓存率 " + cacheRate, hint:"输入、输出与缓存合计 " + nf(all.tokens) + "。缓存率为缓存读写合计 " + nf(all.cache_tokens) + " ÷ 总输入 " + nf(totalInput) + "。" },
           { label:"用户余额合计", icon:"coins", value:"$"+fmt(bal.value.owed), href:adminLink("ledger"),
-            sub:"透支 $" + fmt(Math.abs(bal.value.overdrawn||0)) },
+            subHref:bal.value.debt_users>0?"#/ops?tab=funds&queue=debt":null,
+            sub:bal.value.debt_users>0?nf(bal.value.debt_users)+" 个账户欠费 "+window.BitPortalPages.usdDetail(bal.value.debt):
+              "透支 $" + fmt(Math.abs(bal.value.overdrawn||0)),
+            hint:"余额合计只统计正余额。欠费按扣除赠款及冻结后的现金缺口计算，不含未结算的预占。"},
           { label:"今日失败率", icon:"alert", tone:t.failed?"danger":"money", value:failure(t),
             sub:nf(t.failed||0) + " 次异常 · 近 7 天 " + failure(wk), href:adminLink("logs",{end_reason:"failed"}) },
           { label:"今日平均响应", icon:"clock", value:t.avg_ms != null && t.requests ? fmt(t.avg_ms / 1000,2)+" s" : "—",

@@ -361,6 +361,11 @@ test('in-band provider errors override partial Chat, translation, stream-require
     }
     res.writeHead(200,{'content-type':'text/event-stream'});
     const partial={id:'chat_fixture',choices:[{index:0,delta:{content:'partial'}}]};
+    if (forceStream) {
+      partial.usage={prompt_tokens:100,completion_tokens:2,prompt_tokens_details:{cached_tokens:30},
+        extra:'private-provider-detail'};
+      if (failure==='eof') return res.end(event(partial));
+    }
     const stop={choices:[{index:0,delta:{},finish_reason:'stop'}]};
     const failed=typeof failure==='string'?failure:event(failure);
     res.end(event(partial)+failed+event(stop)+'data: [DONE]\n\n');
@@ -377,7 +382,8 @@ test('in-band provider errors override partial Chat, translation, stream-require
     await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
   }
   const {key}=await api('/api/keys',{name:'inband',quota:10},token);
-  const send=async (id,endpoint,stream,error,model='chat',retry=false)=>{
+  const send=async (id,endpoint,stream,error,model='chat',retryOutput=null)=>{
+    const retry=retryOutput!==null;
     failure=error;
     forceStream=retry;
     calls.length=0;
@@ -393,6 +399,11 @@ test('in-band provider errors override partial Chat, translation, stream-require
     const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
     assert.deepEqual(logs.map(r=>[r.pricing_snapshot.end_reason,r.actual_cost]),[['error',0]]);
     assert.doesNotMatch(JSON.stringify(logs),/private-provider-detail/);
+    if (retry) {
+      const [log]=logs;
+      assert.deepEqual([log.token_source,log.input_tokens,log.output_tokens,log.pricing_snapshot.cache_read_tokens],
+        ['upstream',70,retryOutput,30]);
+    }
     return logs[0].pricing_snapshot.failure_reason;
   };
   const chat='chat/completions', bare={type:'error',...detail};
@@ -403,9 +414,10 @@ test('in-band provider errors override partial Chat, translation, stream-require
   await send('bare-messages','messages',true,bare);
   await send('delta-error','responses',true,{choices:[{delta:{error:detail}}]});
   await send('event-only',chat,true,'event: error\ndata: '+JSON.stringify(detail)+'\n\n');
-  await send('retry-error',chat,false,bare,'chat',true);
-  await send('retry-choice',chat,false,{choices:[{index:0,delta:{},error:detail}]},'chat',true);
-  assert.equal(await send('retry-array',chat,false,[],'chat',true),'上游事件不是有效的 JSON 对象');
+  await send('retry-error',chat,false,{...bare,usage:{completion_tokens:7}},'chat',7);
+  await send('retry-choice',chat,false,{choices:[{index:0,delta:{},error:detail}]},'chat',2);
+  assert.equal(await send('retry-array',chat,false,[],'chat',2),'上游事件不是有效的 JSON 对象');
+  await send('retry-eof',chat,false,'eof','chat',2);
   const cancelled={type:'response.canceled',message:detail.message};
   await send('cancel-native','responses',true,cancelled,'native');
   await send('cancel-translated',chat,true,cancelled,'native');
@@ -2992,6 +3004,34 @@ test('native GPT preserves HTTP caps and isolates unbounded usage from other wal
   await api('/v1/messages',{model,messages:[{role:'user',content:'aliases'}],
     max_tokens:13,max_output_tokens:60},a);
   assert.deepEqual(seen.at(-1),['/responses',13,undefined,undefined]);
+  // The final compact meter can exceed even the entire available balance.
+  // Bill the actual usage once, then reject further wallet calls until paid.
+  const {key:second}=await api('/api/keys',{name:'another',route_group_id:publicGroup.id},token);
+  const count=seen.length;
+  await block(600,()=>send('single-overdraft',alternate,{max_output_tokens:1},200,true),async()=>{
+    await send('before-overdraft',second,{max_tokens:5},429);
+  });
+  const overdue=await wallet('single-overdraft');
+  const debt=overdue.items[0];
+  assert.deepEqual([debt.reserved,debt.paid,debt.output_tokens,debt.debt_increase,debt.debt],
+    [0.1,0.6,600,0.408,0.408]);
+  assert.deepEqual([overdue.summary.balance,overdue.summary.available],[-0.408,0]);
+  const recovered=await api('/api/ops/funds/retry/'+debt.id,{},token);
+  assert.equal(recovered.usage_id,debt.usage_id);
+  assert.equal((await wallet('single-overdraft')).summary.balance,-0.408);
+  await send('single-overdraft',alternate,{},409,true);
+  const blocked=await send('during-overdraft',second,{max_tokens:5},402);
+  assert.equal(blocked.detail.debt,0.408);
+  const topup=amount=>api('/api/admin/users/1/balance',{amount,notes:'fixture repayment'},token);
+  await topup(0.4);
+  assert.equal((await send('partial-repayment',second,{max_tokens:5},402)).detail.debt,0.008);
+  assert.equal(seen.length,count+1);
+  await topup(0.1);
+  await send('paid-again',second,{max_tokens:5});
+  const after=await wallet('single-overdraft');
+  assert.deepEqual([after.summary.balance,after.summary.debt,after.items[0].debt_increase],[0.09,0,0.408]);
+  assert.equal((await api('/api/admin/usage?request_id=single-overdraft',null,token)).total,1);
+  assert.equal(seen.length,count+2);
 });
 
 test('GPT probes discard stale results after reauthorization or policy changes', async t => {

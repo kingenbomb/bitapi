@@ -1620,7 +1620,10 @@
       <MetricValue :value="m.value" :animate="m.animate"/>
       <small v-if="m.unit">{{m.unit}}</small>
     </component>
-    <div v-if="m.sub" class="overview-caption">{{m.sub}}</div>
+    <div v-if="m.sub" class="overview-caption">
+      <a v-if="m.subHref" :href="m.subHref" class="console-text-link">{{m.sub}}</a>
+      <template v-else>{{m.sub}}</template>
+    </div>
   </article>
 </section>`,
   };

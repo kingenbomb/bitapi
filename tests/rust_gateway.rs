@@ -2112,8 +2112,7 @@ async fn team_key_filters_distinguish_ids_across_the_int32_boundary() {
     }
 }
 
-#[tokio::test]
-async fn team_keys_charge_the_owner_only_with_an_active_allocation() {
+async fn team_member_fixture() -> (TestSite, String) {
     let mut s = TestSite::new().await;
     s.app.db.run(|c|{
         c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) SELECT 'member@example.org',password_hash,group_id,'M12345',created_at FROM users WHERE id=1",[])?;
@@ -2158,6 +2157,100 @@ async fn team_keys_charge_the_owner_only_with_an_active_allocation() {
     )
     .await;
     s.key = team_key["key"].as_str().unwrap().to_owned();
+    (s, token.to_owned())
+}
+
+#[tokio::test]
+async fn team_overrun_blocks_until_the_owner_increases_the_allocation() {
+    let (s, _) = team_member_fixture().await;
+    let allocate = |amount: f64| {
+        s.client
+            .put(format!("{}/api/teams/1/members/2/allocation", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"amount":amount}))
+    };
+    value(allocate(0.20).send().await.unwrap()).await;
+    value(s.call("team-excess", "hi", false, 50).send().await.unwrap()).await;
+    let bill = s.get("wallet?query=team-excess").await;
+    close(&bill["items"][0]["reserved"], 0.101);
+    close(&bill["items"][0]["paid"], 0.30);
+    let team = s.get("teams/1").await;
+    close(&team["balance"], 0.70);
+    close(&team["members"][1]["spent"], 0.30);
+    close(&team["members"][1]["reserved"], 0.);
+    close(&team["unspent"], 0.);
+    assert_eq!(
+        s.call("team-blocked", "hi", false, 1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYMENT_REQUIRED
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(s.get("wallet?query=team-blocked").await["total"], 0);
+    assert_eq!(
+        allocate(0.25).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    value(allocate(0.70).send().await.unwrap()).await;
+    value(
+        s.call("team-restored", "hi", false, 50)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let restored = s.get("teams/1").await;
+    close(&restored["balance"], 0.40);
+    close(&restored["members"][1]["spent"], 0.60);
+    close(&restored["unspent"], 0.10);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn team_member_cannot_read_owner_funds_from_payment_errors() {
+    let (s, _) = team_member_fixture().await;
+    value(
+        s.client
+            .put(format!("{}/api/teams/1/members/2/allocation", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"amount":5}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    s.post(
+        "admin/users/1/balance",
+        json!({"amount":-0.8,"notes":"fixture"}),
+    )
+    .await;
+    for rid in ["team-no-funds", "team-in-debt"] {
+        let response = s.call(rid, "hi", false, 200).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        let error = response.json::<Value>().await.unwrap();
+        let detail = &error["detail"];
+        assert_eq!(detail["code"], "INSUFFICIENT_BALANCE");
+        assert!(detail.get("balance").is_none() && detail.get("debt").is_none());
+        if rid == "team-no-funds" {
+            value(
+                s.call("team-unexpected-usage", "hi", false, 5)
+                    .send()
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            close(&s.get("wallet").await["summary"]["debt"], 0.1);
+        }
+    }
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn team_keys_charge_the_owner_only_with_an_active_allocation() {
+    let (s, token) = team_member_fixture().await;
+    let token = token.as_str();
     assert_eq!(
         s.call("denied", "hi", false, 50)
             .send()
@@ -2251,10 +2344,106 @@ async fn team_keys_charge_the_owner_only_with_an_active_allocation() {
 }
 
 async fn publish_plan(s: &TestSite) -> i64 {
+    publish_plan_with_window(s, 0.30).await
+}
+
+async fn publish_plan_with_window(s: &TestSite, five_hour: f64) -> i64 {
     let service=s.post("admin/catalog/services",json!({"code":"basic","name":"Basic","commitment":"demo","scenario":"text","exclusions":"media","delivery":"online","effective_at":0,"position":0,"revision":0})).await;
-    let product=s.post("admin/catalog/products",json!({"code":"tier1","name":"Tier1","service_id":service["id"],"family":"text","position":1,"revision":0,"price":0.25,"models":["local"],"level":1,"months":1,"five_hour":0.30,"seven_day":1,"monthly":2})).await;
+    let product=s.post("admin/catalog/products",json!({"code":"tier1","name":"Tier1","service_id":service["id"],"family":"text","position":1,"revision":0,"price":0.25,"models":["local"],"level":1,"months":1,"five_hour":five_hour,"seven_day":1,"monthly":2})).await;
     product["id"].as_i64().unwrap()
 }
+
+#[tokio::test]
+async fn subscription_overrun_blocks_until_the_short_window_recovers() {
+    let s = TestSite::new().await;
+    let vid = publish_plan_with_window(&s, 0.20).await;
+    let quote = s
+        .post(
+            "checkout/quotes",
+            json!({"kind":"purchase","version_id":vid,"provider":"balance"}),
+        )
+        .await;
+    s.post(
+        &format!(
+            "checkout/quotes/{}/confirm",
+            quote["quote_id"].as_str().unwrap()
+        ),
+        json!({}),
+    )
+    .await;
+    let sub = s.get("subscriptions").await["items"][0].clone();
+    value(
+        s.client
+            .put(format!("{}/api/keys/1/subscription", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"subscription_id":sub["id"]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    value(s.call("plan-excess", "hi", false, 30).send().await.unwrap()).await;
+    let after = s.get("subscriptions").await;
+    let record = &after["items"][0]["records"][0];
+    assert_eq!(record["source"], "subscription");
+    close(&record["estimate"], 0.061);
+    close(&record["charge"], 0.30);
+    close(&record["paid"], 0.);
+    let short = &after["items"][0]["windows"][0];
+    assert_eq!(short["key"], "five_hour");
+    close(&short["limit"], 0.20);
+    close(&short["used"], 0.30);
+    close(&short["remaining"], 0.);
+    assert_eq!(
+        s.call("plan-blocked", "hi", false, 1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYMENT_REQUIRED
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    close(&s.get("billing").await["balance"], 0.75);
+    // Only the rolling five-hour window expires in this isolated fixture.
+    let period = sub["current_period"].as_i64().unwrap();
+    s.app
+        .db
+        .run(move |c| {
+            let start = bit_api::now() - 18_100;
+            c.execute(
+                "UPDATE subscription_periods SET starts_at=?,anchor=? WHERE id=?",
+                [start, start, period],
+            )?;
+            c.execute(
+                "UPDATE wallet_holds SET created_at=? WHERE request_id='plan-excess'",
+                [start + 1],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let recovered = s.get("subscriptions").await;
+    let windows = &recovered["items"][0]["windows"];
+    close(&windows[0]["remaining"], 0.20);
+    close(&windows[1]["used"], 0.30);
+    close(&windows[2]["used"], 0.30);
+    value(
+        s.call("plan-restored", "hi", false, 30)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let settled = s.get("subscriptions").await;
+    let windows = &settled["items"][0]["windows"];
+    close(&windows[0]["used"], 0.30);
+    close(&windows[1]["used"], 0.60);
+    close(&windows[2]["used"], 0.60);
+    close(&s.get("billing").await["balance"], 0.75);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.60);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn bound_subscription_renews_once_on_the_first_call_after_expiry() {
     let s = TestSite::new().await;
@@ -4489,6 +4678,70 @@ async fn channel_override_reserves_effective_limit_and_settles_unexpected_usage(
             .contains("可用余额不足")
     );
     close(&next["actual_cost"], 0.);
+}
+
+#[tokio::test]
+async fn debt_tracks_only_each_debit_and_includes_restricted_balances() {
+    let s = TestSite::new().await;
+    // The available cash is $0.10. Both calls fit at admission. Each later
+    // settles at $0.30, while the frozen balance stays positive on the books.
+    s.app.db.run(|c| {
+        c.execute("INSERT INTO wallet_changes(user_id,actor,action,amount,reason,version,created_at,state)
+            VALUES(1,2,'freeze',0.9,'fixture','fixture',?,'approved')", [bit_api::now()])?;
+        Ok(())
+    }).await.unwrap();
+    let earlier = tokio::spawn(s.call("slow-debit", "wait", false, 1).send());
+    tokio::time::timeout(std::time::Duration::from_secs(10), s.mock.inside.notified())
+        .await
+        .unwrap();
+    value(s.call("first-debit", "hi", false, 1).send().await.unwrap()).await;
+    s.mock.go.notify_one();
+    value(earlier.await.unwrap().unwrap()).await;
+    for (rid, increase, total) in [("first-debit", 0.2, 0.2), ("slow-debit", 0.3, 0.5)] {
+        let wallet = s.get(&format!("wallet?query={rid}")).await;
+        let hold = &wallet["items"][0];
+        close(&hold["paid"], 0.3);
+        close(&hold["debt_increase"], increase);
+        close(&hold["debt"], total);
+        close(&wallet["summary"]["debt"], 0.5);
+        close(&wallet["summary"]["balance"], 0.4);
+    }
+    let stats = s.get("admin/stats").await;
+    close(&stats["balances"]["overdrawn"], 0.);
+    close(&stats["balances"]["debt"], 0.5);
+    assert_eq!(stats["balances"]["debt_users"], 1);
+    let accounts = s.get("ops/funds?queue=debt&request_id=slow-debit").await;
+    assert_eq!(accounts["total"], 1);
+    close(&accounts["items"][0]["debt"], 0.5);
+    assert_eq!(
+        s.get("ops/funds?queue=debt&request_id=absent").await["total"],
+        0
+    );
+    let blocked = s.call("overdrawn", "hi", false, 1).send().await.unwrap();
+    assert_eq!(blocked.status(), 402);
+    close(
+        &blocked.json::<Value>().await.unwrap()["detail"]["debt"],
+        0.5,
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    s.post(
+        "admin/users/1/balance",
+        json!({"amount":1,"notes":"fixture"}),
+    )
+    .await;
+    assert_eq!(s.get("ops/funds?queue=debt").await["total"], 0);
+    let history = s.get("ops/funds/1?query=slow-debit").await;
+    close(&history["items"][0]["debt_increase"], 0.3);
+    close(&history["summary"]["debt"], 0.);
+    value(
+        s.call("after-repayment", "hi", false, 1)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    close(&s.get("billing").await["available"], 0.2);
+    assert_eq!(s.get("ledger?reason=usage").await["total"], 3);
 }
 
 #[tokio::test]

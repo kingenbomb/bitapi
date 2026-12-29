@@ -126,6 +126,7 @@
 /* 站内跳转覆盖整格，说明按钮在链接上方独立接收点击。 */
 .overview-metrics .info-tip { position:relative; z-index:2; flex:none; margin:-6px 0 -6px -4px; }
 .overview-metrics a.overview-value::after { content:""; position:absolute; inset:0; z-index:1; }
+.overview-metrics .overview-caption a { position:relative; z-index:2; text-underline-offset:3px; text-decoration:underline; }
 .overview-metrics a.overview-value:focus-visible { outline:none; }
 .overview-metrics a.overview-value:focus-visible::after { outline:2px solid var(--console-accent); outline-offset:-3px; }
 .console-content .overview-metrics article:has(> a:is(:hover,:focus-visible)) { background:var(--console-soft); }

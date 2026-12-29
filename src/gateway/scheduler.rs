@@ -3,7 +3,7 @@ use super::*;
 use crate::wallet::subsidy::{Policy, Switch};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use tokio::sync::oneshot;
 
 const BINDING_TTL: Duration = Duration::from_secs(3600);
@@ -361,7 +361,7 @@ impl Scheduler {
             return Ok(None);
         }
         let (tx, rx) = oneshot::channel();
-        queue.push_back(tx);
+        queue.push(tx);
         queues.total += 1;
         Ok(Some(Waiter {
             scheduler: self.clone(),
@@ -374,25 +374,23 @@ impl Scheduler {
         let Ok(mut queues) = self.queues.lock() else {
             return;
         };
-        if let Some(queue) = queues.by_account.get_mut(key) {
-            let before = queue.len();
-            while let Some(tx) = queue.pop_front() {
-                if tx.send(()).is_ok() {
-                    break;
-                }
-            }
-            let removed = before - queue.len();
-            if queue.is_empty() {
-                queues.by_account.remove(key);
-            }
-            queues.total -= removed;
+        let Some(queue) = queues.by_account.remove(key) else {
+            return;
+        };
+        queues.total -= queue.len();
+        drop(queues);
+        // A notification grants no permit. The first waiter may disconnect
+        // or fail revalidation without ever releasing another slot. Notify
+        // this account's bounded batch in arrival order so all can recheck.
+        for tx in queue {
+            let _ = tx.send(());
         }
     }
 }
 
 #[derive(Default)]
 struct Queues {
-    by_account: HashMap<String, VecDeque<oneshot::Sender<()>>>,
+    by_account: HashMap<String, Vec<oneshot::Sender<()>>>,
     total: usize,
 }
 
@@ -460,6 +458,39 @@ mod tests {
         primary.rpm = 1;
         let _busy = choose(&app, [primary.clone()].into_iter())?;
         assert!(app.scheduler.wait_if_busy(&app, &primary)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_ineligible_head_cannot_strand_an_idle_slot() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = super::super::tests::gateway_test_app(&dir.path().join("handoff.db"));
+        let primary = route("west", 1);
+        let acquire = || Permit::acquire(&app, primary.account_bucket().active_key(), 1);
+        let wait = || app.scheduler.wait_if_busy(&app, &primary).unwrap().unwrap();
+        let busy = acquire()?;
+        let cancelled = wait();
+        let mut denied = wait();
+        let mut eligible = wait();
+        drop(busy);
+        // One client disconnects before reading the notification. Another
+        // reads it but no longer passes admission. Neither releases a permit.
+        drop(cancelled);
+        assert!(denied.rx.try_recv().is_ok());
+        drop(denied);
+        assert!(eligible.rx.try_recv().is_ok());
+        let active = acquire()?;
+        assert!(acquire().is_err());
+        let mut next = wait();
+        drop(eligible);
+        assert_eq!(app.scheduler.queues.lock().unwrap().total, 1);
+        assert!(matches!(
+            next.rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(active);
+        assert!(next.rx.try_recv().is_ok());
+        assert_eq!(app.scheduler.queues.lock().unwrap().total, 0);
         Ok(())
     }
 

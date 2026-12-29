@@ -1321,7 +1321,7 @@
   /* 流水来源的中文映射放在 portal-shared.js 的 reasonOf,管理台共用同一份。 */
 
   const usdDetail = n => n == null ? "—" : new Intl.NumberFormat("en-US", {
-    style:"currency", currency:"USD", minimumFractionDigits:2, maximumFractionDigits:10 }).format(n);
+    style:"currency", currency:"USD", minimumFractionDigits:2, maximumFractionDigits:12 }).format(n);
   const actionNames = {gift_plan:"赠送订阅", freeze:"冻结", unfreeze:"解冻", grant:"发放赠款", compensate:"补偿", adjust:"余额调整"};
   const stateNames = {legacy:"历史用量",held:"预占中", settled:"已结算", released:"已释放", pending:"待处理",
     approved:"已通过", rejected:"已驳回", cancelled:"已取消", paid:"已支付", recharging:"到账中", completed:"已到账",
@@ -1452,7 +1452,7 @@
   {label:'可用赠款',icon:'gift',value:usd(bal.gift_available)},
   {label:'已冻结',icon:'shield',value:usd(bal.frozen),sub:bal.after_sales?'含售后冻结 '+usd(bal.after_sales):''}
 ]"/>
-<n-alert type="error" v-if="bal.debt>1e-12">欠费 {{usd(bal.debt)}}。补足欠费并留有可用余额后可继续按余额调用。</n-alert>
+<n-alert type="error" v-if="bal.debt>1e-12">当前欠费 {{usd(bal.debt)}}。余额计费的调用按实际费用全额结算，可能超过预占金额。补足欠费并留有可用余额后可继续按余额调用。</n-alert>
 <n-alert type="warning" v-else-if="!staff && bal.warning && bal.available<=bal.warning">
   可用余额已达到预警线 {{usd(bal.warning)}}。<n-button text @click="fundsOpen=true">调整预警</n-button>
 </n-alert>
@@ -1484,7 +1484,7 @@
         <div><span>专项赠款</span><b>{{usd(bal.gifts)}}</b></div>
         <div v-if="bal.gift_reserved"><span>赠款已预占</span><b>{{usd(bal.gift_reserved)}}</b></div>
         <div v-if="!staff"><span>其他不可退余额</span><b>{{usd(bal.other)}}</b></div>
-        <div><span>欠费</span><b>{{usd(bal.debt)}}</b></div>
+        <div><span>当前欠费</span><b>{{usd(bal.debt)}}</b></div>
         <div><span>累计充值到账</span><b>{{usd(bal.recharged)}}</b></div>
         <div><span>累计发放赠款</span><b>{{usd(bal.granted)}}</b></div>
         <div><span>累计补偿</span><b>{{usd(bal.compensated)}}</b></div>
@@ -1545,7 +1545,10 @@
 
           <div><strong>{{r.model}}</strong><p>{{absTime(r.created_at)}}</p></div>
           <div v-if="r.subscription_source==='subscription'">套餐消耗 {{usd(r.state==='settled'?r.rated:0)}}</div>
-          <div v-else><b>余额实扣 {{usd(r.paid)}}</b><p v-if="r.debt">结算后欠费 {{usd(r.debt)}}</p></div>
+          <div v-else><b>余额实扣 {{usd(r.paid)}}</b>
+            <p v-if="r.debt_increase>1e-12">本次新增欠费 {{usd(r.debt_increase)}}</p>
+            <p v-else-if="r.debt>1e-12">当时欠费 {{usd(r.debt)}}</p>
+          </div>
           <n-tag size="small" :type="r.state==='pending'?'warning':r.state==='settled'?'success':'default'">
             {{r.state==='pending'?'待补结算':stateNames[r.state]}}</n-tag>
         </div></summary>
@@ -1553,8 +1556,15 @@
           <p>请求 {{r.request_id}}</p>
           <p v-if="r.subscription_id">订阅 #{{r.subscription_id}} · {{r.subscription_source==='subscription'?'套餐内':'超额按量'}}</p>
           <p v-if="r.state==='legacy'">无历史预占数据</p>
-          <p v-else-if="r.subscription_source==='subscription'">余额实扣 {{usd(r.paid)}} · 结算后欠费 {{usd(r.debt)}}</p>
+          <p v-else-if="r.subscription_source==='subscription'">余额实扣 {{usd(r.paid)}}</p>
           <p v-else>预占 {{usd(r.reserved)}} · 释放 {{usd(r.released)}}</p>
+          <div v-if="r.debt>1e-12 || r.debt_increase>1e-12">
+            <p>本次按实际费用全额结算。<span v-if="r.debt_increase!=null">本次新增欠费 {{usd(r.debt_increase)}}。</span><span v-if="r.debt!=null">结算后账户欠费 {{usd(r.debt)}}。</span></p>
+            <div class="ops-line">
+              <b v-if="bal.debt!=null">{{bal.debt>1e-12?'当前欠费 '+usd(bal.debt):'当前无欠费'}}</b>
+              <n-button size="tiny" secondary @click="show('ledger')">核对余额流水</n-button>
+            </div>
+          </div>
           <b v-if="r.state!=='legacy'">{{MODE[r.mode]}} · 预估 {{usd(r.estimate)}} · 倍率 {{r.multiplier}}</b>
           <p v-if="r.image_input_price!=null">每百万 Token 文字输入 {{usd(r.input_price)}} · 图片输入 {{usd(r.image_input_price)}} · 图片输出 {{usd(r.output_price)}} · 文字缓存读 {{usd(r.cache_read_price)}} · 图片缓存读 {{usd(r.image_cache_read_price)}}</p>
           <p v-else-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，
@@ -1695,12 +1705,13 @@
       const target=routeParams(), view=target.get("view");
       const selected = ref(P.userIdValue(target.get("uid")));
       const invalidTarget=ref(target.has("uid") && !selected.value);
-      const queue = ref(view==="pending"?"pending":"all"), q = ref(""), page = ref(1), d = ref({});
+      const queue = ref(view==="pending"?"pending":target.get("queue")==="debt"?"debt":"all");
+      const q = ref(""), page = ref(1), d = ref({});
       const byId=["changes","grants"].includes(view);
       const rid=ref(byId?"":target.get("request_id")?.trim()||"");
       const initialView=byId||view==="pending"?view:"holds";
       const reference=byId?target.get("id")||"":rid.value;
-      const queues = choiceList({all:"全部账户",changes:"有待复核申请",pending:"有待补结算"});
+      const queues = choiceList({all:"全部账户",debt:"有欠费",changes:"有待复核申请",pending:"有待补结算"});
       let filter = {request_id:rid.value,queue:queue.value};
       const direct=ref(!!selected.value);
       const initialAction=ref(selected.value ? target.get("action") : null);
@@ -1718,7 +1729,7 @@
       };
       const open = uid => {selected.value=uid;};
       const back = ()=>{ selected.value=null; invalidTarget.value=false; direct.value=false; initialAction.value=null; f.reload(); };
-      return {...f,d,selected,invalidTarget,q,rid,queue,queues,search,open,back,page,initialAction,
+      return {...f,d,selected,invalidTarget,q,rid,queue,queues,search,open,back,page,initialAction,usd:usdDetail,
         initial:()=>direct.value?initialView:filter.queue==="changes"?"changes":filter.queue==="pending"?"pending":"holds",
         request:()=>direct.value?reference:filter.queue==="changes"?"":filter.request_id||"", pageTo:n=>{page.value=n;f.reload();}};
     },
@@ -1735,7 +1746,9 @@
       </form>
       <n-empty class="wallet-empty" v-if="!d.total" description="未找到匹配的账户"/>
       <div v-for="r in d.items" :key="r.id" class="ops-row">
-        <div><b>#{{r.id}} · {{r.email}}</b><p>{{r.status==='active'?'启用':'停用'}}</p></div>
+        <div><b>#{{r.id}} · {{r.email}}</b><p>{{r.status==='active'?'启用':'停用'}}</p>
+          <strong v-if="r.debt>1e-12">当前欠费 {{usd(r.debt)}}</strong>
+        </div>
         <div>待复核 {{r.changes}} 笔</div><div>待补结算 {{r.pending}} 笔</div>
         <n-button size="small" @click="open(r.id)">查看钱包</n-button>
       </div>
@@ -4210,7 +4223,7 @@
     </div></Load>`
   };
 
-  window.BitPortalPages = { Load, useFetch, Security, Media,
+  window.BitPortalPages = { Load, useFetch, Security, Media, usdDetail,
     Dashboard: Dashboard, Keys: Keys, Usage: Usage, Wallet: Wallet, Funds, settlementLink,
     Billing: Billing, Invite: Invite, Share: Share, Leaderboard: Leaderboard,
     Profile: Profile, Plaza: Plaza,

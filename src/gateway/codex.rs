@@ -750,13 +750,35 @@ pub(super) async fn collect_chat(
     res: reqwest::Response,
     limit: usize,
     expected: u64,
-    mut trace: Option<&mut super::usage::Trace>,
+    trace: Option<&mut super::usage::Trace>,
 ) -> Result<Value> {
     let res = identify(res, limit).await?;
     if !is_event_stream(&res) {
         return Err(invalid());
     }
     let mut output = json!({"object":"chat.completion"});
+    collect_chat_frames(res, limit, expected, trace, &mut output)
+        .await
+        .map_err(|mut error| {
+            // A stream-required retry may fail after reporting usage. Keep
+            // the measured counters, never the partial answer or raw metadata.
+            let mut measured = Value::Null;
+            super::usage::fill_missing(&mut measured, &output["usage"]);
+            if measured.is_object() {
+                error.2.get_or_insert_with(Default::default).upstream_usage = Some(measured);
+            }
+            error
+        })?;
+    Ok(output)
+}
+
+async fn collect_chat_frames(
+    res: reqwest::Response,
+    limit: usize,
+    expected: u64,
+    mut trace: Option<&mut super::usage::Trace>,
+    output: &mut Value,
+) -> Result<()> {
     let mut choices = std::collections::BTreeMap::<u64, ChatChoice>::new();
     let mut src = res.bytes_stream();
     let mut parser = Events::default();
@@ -782,13 +804,12 @@ pub(super) async fn collect_chat(
                         .map(|(i, c)| c.complete(i))
                         .collect::<Result<_>>()?,
                 );
-                return Ok(output);
+                return Ok(());
             }
             let mut v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
             if !v.is_object() {
                 return Err(invalid().with_log_reason("上游事件不是有效的 JSON 对象"));
             }
-            check_provider_error(&v)?;
             if v["usage"].is_object() {
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.observe(&v["usage"]);
@@ -796,6 +817,7 @@ pub(super) async fn collect_chat(
                 super::usage::fill_missing(&mut v["usage"], &output["usage"]);
                 output["usage"] = v["usage"].take();
             }
+            check_provider_error(&v)?;
             for key in [
                 "id",
                 "model",

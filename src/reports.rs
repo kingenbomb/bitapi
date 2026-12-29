@@ -617,7 +617,13 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
     let total = aggregate(&tx, "usage_totals", &[])?;
     let balances = one(
         &tx,
-        "SELECT count(*) users,coalesce(sum(max(balance,0)),0) owed,coalesce(sum(min(balance,0)),0) overdrawn FROM users",
+        &format!(
+            "SELECT count(*) users,coalesce(sum(max(balance,0)),0) owed,
+            coalesce(sum(min(balance,0)),0) overdrawn,
+            count(*) FILTER (WHERE debt>1e-12) debt_users,
+            coalesce(sum(debt) FILTER (WHERE debt>1e-12),0) debt FROM ({}) accounts",
+            wallet::ACCOUNT_BALANCES
+        ),
         [],
     )?;
     let latest = latest_call_detail(&tx, None, &total["last_at"])?;

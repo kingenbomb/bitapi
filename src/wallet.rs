@@ -46,6 +46,19 @@ macro_rules! held_amount_sql {
 }
 pub(crate) use held_amount_sql;
 
+// List and dashboard projections of funds(). A restricted grant or a
+// freeze can hide an outstanding cash debt behind a positive balance.
+// Group each source first: joining individual grants to changes would
+// multiply amounts. Reservations only affect available funds, not debt.
+pub(crate) const ACCOUNT_BALANCES: &str = "
+    SELECT u.id,u.email,u.display_name,u.status,u.balance,
+        max(0,coalesce(g.gifts,0)+max(0,coalesce(m.manual,0))+coalesce(a.locked,0)-u.balance) debt
+    FROM users u
+    LEFT JOIN (SELECT user_id,sum(remaining) gifts FROM wallet_grants GROUP BY user_id) g ON g.user_id=u.id
+    LEFT JOIN (SELECT user_id,sum(CASE action WHEN 'freeze' THEN amount ELSE -amount END) manual
+        FROM wallet_changes WHERE state='approved' AND action IN ('freeze','unfreeze') GROUP BY user_id) m ON m.user_id=u.id
+    LEFT JOIN (SELECT user_id,sum(locked) locked FROM service_locks WHERE state='locked' GROUP BY user_id) a ON a.user_id=u.id";
+
 pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
     let f=one(c,concat!("SELECT balance,total_spent,
         (SELECT coalesce(sum(remaining),0) FROM wallet_grants WHERE user_id=?1) gifts,
@@ -75,10 +88,11 @@ pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
     let held_cash = money(reserved)? - money(gift_reserved)?;
     let available = cash - frozen - held_cash;
     let shortfall = real((held_cash - (cash - frozen).max(Decimal::ZERO)).max(Decimal::ZERO))?;
-    let blocked = unbounded || shortfall > 1e-12;
+    let debt = real((frozen - cash).max(Decimal::ZERO))?;
+    let blocked = unbounded || shortfall > 1e-12 || debt > 1e-12;
     Ok(
         json!({"balance":f["balance"],"total_spent":f["total_spent"],"frozen":real(frozen)?,"manual_frozen":manual,
-        "after_sales":f["after_sales"],"gifts":gifts,"debt":real((frozen-cash).max(Decimal::ZERO))?,"cash":real(cash)?,"reserved":reserved,
+        "after_sales":f["after_sales"],"gifts":gifts,"debt":debt,"cash":real(cash)?,"reserved":reserved,
         "unbounded_active":unbounded,"reservation_shortfall":shortfall,"gift_reserved":gift_reserved,
         "available":if blocked {0.} else {real(available.max(Decimal::ZERO))?},
         "gift_available":if blocked {0.} else {real((money(gifts)?-money(gift_reserved)?).max(Decimal::ZERO))?}}),
@@ -751,6 +765,25 @@ impl Ticket {
         let mut gifts = vec![];
         if policy == "balance" {
             let f = funds(c, uid)?;
+            let insufficient = |message: String, details: Value| {
+                // An ordinary team member can see their own allocation,
+                // but the balance and debt belong to the wallet owner.
+                if team["holder_id"].as_i64().is_some_and(|id| id != uid) {
+                    Error::payment(
+                        "INSUFFICIENT_BALANCE",
+                        "团队可用余额不足，请联系团队负责人".into(),
+                        json!({}),
+                    )
+                } else {
+                    Error::payment("INSUFFICIENT_BALANCE", message, details)
+                }
+            };
+            if num(&f["debt"]) > 1e-12 {
+                return Err(insufficient(
+                    "可用余额不足，请先补足欠费并预留本次调用费用".into(),
+                    json!({"balance":f["available"],"debt":f["debt"],"estimate":reserved}),
+                ));
+            }
             if f["unbounded_active"] == true {
                 return Err(budget_busy());
             }
@@ -779,12 +812,8 @@ impl Ticket {
                 }
             }
             let cash = num(&f["available"]);
-            if num(&f["debt"]) > 1e-12
-                || left > cash + 1e-12
-                || (reserved == 0. && cash <= 0. && !eligible)
-            {
-                return Err(Error::payment(
-                    "INSUFFICIENT_BALANCE",
+            if left > cash + 1e-12 || (reserved == 0. && cash <= 0. && !eligible) {
+                return Err(insufficient(
                     format!("可用余额不足，本次预计需要 {reserved:.8} USD"),
                     json!({"balance":cash}),
                 ));
@@ -1067,6 +1096,7 @@ impl Ticket {
             0.
         };
         let mut gift = 0.;
+        let mut debt = 0.;
         let mut referral = None;
         if amount > 0. {
             // Once the upstream has performed the work, settle actual usage even
@@ -1094,6 +1124,11 @@ impl Ticket {
                 required(&log["pricing_snapshot"], "ledger_key")?,
                 json!({"request_id":self.rid,"model":self.model,"channel":log["channel"],"gift":gift}),
             )?;
+            // Only the cash portion can create debt. Another admitted call
+            // may have settled first, so do not attribute its debt again.
+            debt = num(&funds(c, self.uid)?["debt"]);
+            let cash_paid = (money(amount)? - money(gift)?).max(Decimal::ZERO);
+            log["pricing_snapshot"]["debt_increase"] = json!(real(money(debt)?.min(cash_paid))?);
         }
         let actual = num(&log["actual_cost"]);
         let snap = &log["pricing_snapshot"];
@@ -1166,11 +1201,6 @@ impl Ticket {
             c.prepare_cached("UPDATE accounts SET last_used_at=? WHERE id=?")?
                 .execute(params![at, id])?;
         }
-        let debt = if amount > 0. {
-            num(&funds(c, self.uid)?["debt"])
-        } else {
-            0.
-        };
         if c.prepare_cached("UPDATE wallet_holds SET state='settled',usage_id=?,paid=?,gift_used=?,debt=?,settled_at=?,released=max(0,reserved-?),released_at=?,
             release_reason=?,payload=NULL WHERE id=? AND state='pending'")?.execute(params![log_id,amount,gift,debt,at,amount,at,if amount>0.{"settlement"}else{"no_charge"},self.id])?!=1{return Err(Error::conflict("结算状态已改变"))}
         Ok(amount)
@@ -1478,6 +1508,17 @@ mod tests {
         assert_eq!(num(&short["reservation_shortfall"]), 1.);
         assert_eq!(num(&short["gift_available"]), 0.);
         assert_eq!(num(&short["debt"]), 0.);
+        c.execute("UPDATE wallet_holds SET state='settled',released_at=1", [])?;
+        write(&c, |tx| {
+            credit(tx, 1, -11., "usage", "overrun", json!({}))?;
+            Ok(())
+        })?;
+        let owed = funds(&c, 1)?;
+        assert_eq!(num(&owed["balance"]), 4.);
+        assert_eq!(num(&owed["debt"]), 1.);
+        assert_eq!(num(&owed["gift_available"]), 0.);
+        let accounts = one(&c, ACCOUNT_BALANCES, [])?;
+        assert_eq!(num(&accounts["debt"]), 1.);
         Ok(())
     }
 

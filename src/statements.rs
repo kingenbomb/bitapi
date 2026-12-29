@@ -53,6 +53,7 @@ const HOLD_COLUMNS:&str="h.id,h.request_id,h.model,h.policy,h.created_at,h.input
     coalesce(json_extract(u.pricing_snapshot,'$.cache_write_1h_price'),json_extract(h.payload,'$.pricing_snapshot.cache_write_1h_price')) cache_write_1h_price,
     json_extract(u.pricing_snapshot,'$.before_subsidy_cost') before_subsidy_cost,
     json_extract(u.pricing_snapshot,'$.cache_switch_subsidy') cache_switch_subsidy,
+    json_extract(u.pricing_snapshot,'$.debt_increase') debt_increase,
     json_extract(h.quote,'$.price.price_rules.image_tokens.input_price') image_input_price,
     json_extract(h.quote,'$.price.price_rules.image_tokens.cache_read_price') image_cache_read_price,
     json_extract(h.quote,'$.price.output_price') output_price,coalesce(u.cost,json_extract(h.payload,'$.cost')) original,
@@ -254,7 +255,7 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     let q = cx.query("q").trim();
     let rid = cx.query("request_id").trim();
     let queue = cx.query("queue");
-    if !matches!(queue, "" | "all" | "pending" | "changes") {
+    if !matches!(queue, "" | "all" | "pending" | "changes" | "debt") {
         return Err(Error::bad("无效的队列"));
     }
     // Opening a pending wallet applies the request ID and state to the same
@@ -263,19 +264,25 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         "SELECT user_id FROM usage_logs WHERE coalesce(billing_mode,'')<>'unmetered' AND (",
         ")=?2"
     );
-    let source=format!("FROM users u WHERE (?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.display_name),lower(?1))>0 OR CAST(u.id AS TEXT)=ltrim(?1,'#'))
+    let filter=format!("WHERE (?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.display_name),lower(?1))>0 OR CAST(u.id AS TEXT)=ltrim(?1,'#'))
         AND CASE WHEN ?3='pending' THEN EXISTS(
             SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.state='pending' AND (?2='' OR h.request_id=?2))
         ELSE ?2='' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.request_id=?2)
             OR u.id IN ({legacy}) END
         AND (?3<>'changes' OR EXISTS(SELECT 1 FROM wallet_changes x WHERE x.user_id=u.id AND x.state='pending'))");
-    let sql=format!("SELECT id,substr(email,1,2)||'***'||substr(email,instr(email,'@')) email,status,
+    let accounts = format!("({}) u", wallet::ACCOUNT_BALANCES);
+    let (count_from, condition) = if queue == "debt" {
+        (accounts.as_str(), " AND u.debt>1e-12")
+    } else {
+        ("users u", "")
+    };
+    let sql=format!("SELECT id,substr(email,1,2)||'***'||substr(email,instr(email,'@')) email,status,u.debt,
         (SELECT count(*) FROM wallet_holds WHERE user_id=u.id AND state='pending') pending,(SELECT count(*) FROM wallet_changes WHERE user_id=u.id AND state='pending') changes
-        {source} ORDER BY u.id DESC LIMIT 20 OFFSET ?4");
+        FROM {accounts} {filter}{condition} ORDER BY u.id DESC LIMIT 20 OFFSET ?4");
     let (total, mut items) = read_snapshot(c, |tx| {
         let total = scalar(
             tx,
-            &format!("SELECT count(*) {source}"),
+            &format!("SELECT count(*) FROM {count_from} {filter}{condition}"),
             params![q, rid, queue],
         )?;
         let items = rows(tx, &sql, params![q, rid, queue, cx.n("offset", 0).max(0)])?;

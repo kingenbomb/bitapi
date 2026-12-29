@@ -151,7 +151,7 @@ assert.ok(queryStart >= 0 && downloadStart > queryStart);
 vm.runInContext(shared.slice(queryStart, downloadStart), context);
 vm.runInContext(shared.slice(shared.indexOf("  function adminPath("), shared.indexOf("  const OPS_NAV")), context);
 context.window.BitPortal = { api, narrow: V.ref(false), qs: context.qs, msg: { success() {}, error(e) { throw Error(e); } },
-  adminPath: context.adminPath,
+  adminPath: context.adminPath, useAdminDraftGuard() {},
   BASE: "", token: () => "cookie", authHeaders: () => ({ "X-CSRF-Token": "fixture-csrf" }), clearToken() {},
   nf: n => String(n || 0), usd: n => "$" + Number(n || 0).toFixed(4), MONO: {}, C: {},
   poolStateLabel: row => row.status_label,

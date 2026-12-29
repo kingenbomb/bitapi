@@ -181,6 +181,9 @@
       const sameField = (a, b, key) => a[key] === b[key] ||
         (key === "group_ids" && sameIds(a[key], b[key])) ||
         ((key === "gpt_settings" || key === "model_routes") && JSON.stringify(a[key]) === JSON.stringify(b[key]));
+      const editorFields = [...Object.keys(blankForm()), "gpt_settings"];
+      const editorDirty = computed(() => editor.show && editorFields.some(key => !sameField(editor.form, editor.initial, key)));
+      P.useAdminDraftGuard(editorDirty);
       // Edits, syncs, probes and settlements advance independently. A full explicit subset
       // and inheritance can have identical models and channel versions.
       const accountOrder = (listed, received) => {
@@ -794,8 +797,17 @@
           if (seq === selectionSeq) selectingAll.value = false;
         }
       };
-      const openEditor = (row) => {
-        editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
+      const closeEditor = () => {
+        if (editor.saving || (editorDirty.value && !window.confirm("放弃尚未保存的账号修改？"))) return false;
+        editor.form.credentials = "";
+        editor.show = false;
+        return true;
+      };
+      const openEditor = (row, duplicate = false) => {
+        if (editor.saving || (editor.show && !closeEditor())) return;
+        editor.id = row && !duplicate ? row.id : null;
+        editor.sourceId = duplicate ? row.id : null;
+        editor.error = "";
         const initial = Object.assign(blankForm(), row, { credentials: "", group_ids: [...(row?.group_ids || [])], gpt_settings: row?.gpt_settings || {} });
         // A displayed default of 1 is not confirmation of the provider's cost.
         if(!row || (row.rate_multiplier===1 && row.cost_rate_confirmed===false))initial.rate_multiplier=null;
@@ -806,13 +818,22 @@
           editor.form.channel = filters.channel || channelOptions.value[0]?.value || "";
           editor.form.group_ids=[...(selectedChannel.value?.group_ids||[])];
           editor.form.account_type = filters.pool_kind === "key" ? "apikey" : editingGpt.value ? "oauth" : "token";
+        } else if (duplicate) {
+          if (row.can_proxy === false || selectedChannel.value?.can_proxy === false) editor.form.proxy_id = null;
+          editor.form.identity = "";
+          editor.form.name = row.name + "（副本）";
         }
+        // Creation and copying prefill fields. The discard check compares the
+        // displayed defaults, while writes still use the source snapshot.
+        editor.initial = { ...editor.form, group_ids:[...editor.form.group_ids], gpt_settings:initial.gpt_settings };
         editor.show = true;
       };
       const keyExpectations = (row) => (row.managed || row.can_map_models) && row.channel_type !== "gpt"
         ? { expected_model_routes: row.model_routes ?? null, expected_model_version: row.model_version }
         : {};
       const saveEditor = async () => {
+        if (!editor.show || editor.saving) return;
+        const id = editor.id, seq = detailRequestSeq;
         editor.saving = true; editor.error = "";
         try {
           const body = {};
@@ -839,9 +860,22 @@
           }
           const path = editor.sourceId ? "/accounts/" + editor.sourceId + "/duplicate" : "/accounts" + (editor.id ? "/" + editor.id : "");
           await api(editor.id ? "PATCH" : "POST",root+path,body);
-          editor.show = false; msg.success("账号已保存"); await reload();
-          if (detail.show && detail.row?.id === editor.id) await readDetailAccount(editor.id);
-        } catch (e) { editor.error = e.message; } finally { editor.saving = false; }
+        } catch (e) { editor.error = e.message; return; }
+        finally { editor.saving = false; }
+        editor.form.credentials = "";
+        editor.show = false;
+        if (destroyed) return;
+        msg.success("账号已保存");
+        const sameDetail = () => id != null && seq === detailRequestSeq && showingAccount(id);
+        if (!sameDetail()) return reload();
+        detail.loading = true;
+        try {
+          await reload();
+          if (sameDetail()) await readDetailAccount(id);
+        } catch (e) {
+          if (sameDetail())
+            detail.error = "账号已保存，详情刷新失败。请重新打开账号详情。" + e.message;
+        } finally { if (seq === detailRequestSeq) detail.loading = false; }
       };
       const setPaused = async (row, paused) => {
         if (busy.has(row.id)) return;
@@ -1024,12 +1058,7 @@
       };
       const rowAction = (key, row) => {
         if (key === "sync") return syncAccount(row, true);
-        if (key === "duplicate") {
-          openEditor(row); editor.sourceId = row.id; editor.id = null;
-          if (row.can_proxy === false || selectedChannel.value?.can_proxy === false) editor.form.proxy_id = null;
-          editor.form.identity = ""; editor.form.name = row.name + "（副本）";
-          return;
-        }
+        if (key === "duplicate") return openEditor(row, true);
         if (key === "oauth") return openOAuth(row);
         if (key === "edit") return openEditor(row);
         if (key === "stats") return openDetails(row, "stats");
@@ -1225,7 +1254,7 @@
         capacity, atLimit, limitReason, accountCost, costCoverage,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
-        reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
+        reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, closeEditor, editorDirty, saveEditor,
         openBatch, runBatch, openDetails, accountLogs, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
         saveProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
@@ -1342,9 +1371,9 @@
   </div>
 
 
-  <n-modal v-model:show="editor.show" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : '新建账号'" class="pool-editor-modal" :mask-closable="!editor.saving" :close-on-esc="!editor.saving" :closable="!editor.saving">
+  <n-modal :show="editor.show" @update:show="v=>{if(!v)closeEditor()}" preset="card" :title="editor.id ? '编辑账号 · #'+editor.id : editor.sourceId ? '复制账号 · #'+editor.sourceId : '新建账号'" class="pool-editor-modal" :mask-closable="false" :close-on-esc="!editor.saving" :closable="!editor.saving">
     <n-alert v-if="editor.error" type="error" :show-icon="false" style="margin-bottom:16px">{{ editor.error }}</n-alert>
-    <n-form label-placement="top" :show-feedback="false" class="pool-form-grid">
+    <n-form label-placement="top" :show-feedback="false" class="pool-form-grid" :disabled="editor.saving" :inert="editor.saving || undefined">
       <n-form-item label="渠道"><n-select v-model:value="editor.form.channel" :options="channelOptions" :disabled="!!editor.id || !!editor.sourceId" placeholder="选择已有渠道"/></n-form-item>
       <n-form-item label="认证类型"><n-select v-model:value="editor.form.account_type" :options="editingGpt ? typeOptions.filter(o=>o.value==='oauth') : typeOptions"/></n-form-item>
       <n-form-item label="账号标识"><n-input v-model:value="editor.form.identity" :disabled="!!editor.id" :placeholder="editor.sourceId?'请填写唯一标识':'留空按 Key 自动生成'"/></n-form-item>
@@ -1366,7 +1395,7 @@
       <n-form-item v-if="!editor.form.parent_account_id" :label="editor.id ? '更新凭据（留空保留现有凭据）' : editor.sourceId ? '访问凭据（留空复制来源账号的静态凭据）' : '访问凭据'" class="pool-span-2"><n-input v-model:value="editor.form.credentials" type="textarea" :autosize="{minRows:4,maxRows:9}" placeholder='粘贴 API Key、access_token，或完整 JSON 凭据对象；支持 Agent Identity' :input-props="{spellcheck:false,autocomplete:'off'}"/></n-form-item>
       <GPTSettings v-if="editingGpt && editor.id" :key="editKey" v-model:value="editor.form.gpt_settings" :shadow="editor.form.parent_account_id" class="pool-span-2"/>
     </n-form>
-    <template #footer><n-space justify="end"><n-button :disabled="editor.saving" @click="editor.show=false">取消</n-button><n-button type="primary" :loading="editor.saving" @click="saveEditor">保存账号</n-button></n-space></template>
+    <template #footer><n-space justify="end"><n-button :disabled="editor.saving" @click="closeEditor">取消</n-button><n-button type="primary" :disabled="!!editor.id && !editorDirty" :loading="editor.saving" @click="saveEditor">保存账号</n-button></n-space></template>
   </n-modal>
 
   <n-modal v-model:show="batch.show" preset="card" :title="ACTION[batch.action]+' · 操作预览'" class="pool-editor-modal" :mask-closable="!batch.running" :close-on-esc="!batch.running" :closable="!batch.running">
@@ -1420,7 +1449,7 @@
       <div class="pool-identity-mark"><Ic name="user" :size="23"/></div>
       <div class="pool-identity-copy"><h2>{{ detail.row.name }}</h2><div><span>#{{ detail.row.id }}</span><span>{{ detail.row.channel_type==='gpt' ? 'OpenAI' : detail.row.channel }} · {{ TYPE[detail.row.account_type] }}</span><n-tag size="small" :type="detail.row.schedulable ? 'success' : 'warning'" :bordered="false">{{ stateLabel(detail.row) }}</n-tag></div></div>
       <n-button v-if="detail.row?.can_map_models" secondary type="primary" size="small" @click="setupIds=[detail.row.id]">模型与分组</n-button>
-      <n-button secondary size="small" @click="openEditor(detail.row)"><template #icon><Ic name="pencil" :size="14"/></template>编辑</n-button>
+      <n-button secondary size="small" :disabled="detail.loading" @click="openEditor(detail.row)"><template #icon><Ic name="pencil" :size="14"/></template>编辑</n-button>
     </div>
     <div v-if="detail.row" class="admin-related">
       <a :href="accountLogs(detail.row)">近 30 天调用</a>
