@@ -936,21 +936,72 @@ impl Ticket {
         if self.uid == 0 {
             return Ok(0.);
         }
+        enum Attempt {
+            Paid(f64),
+            RetryPending(Value, String),
+        }
         let t = self.clone();
-        db.settle(move|c|{
-            let known = out.multiplier.is_some_and(|m| m > 0. && m <= 10000.);
-            let mut usage=t.meter(out)?;
-            if known && let Some(switch) = switched {
-                subsidy::quote(&mut usage, switch)?;
+        let first = db
+            .settle(move |c| {
+                let known = out.multiplier.is_some_and(|m| m > 0. && m <= 10000.);
+                let mut usage = t.meter(out)?;
+                if known && let Some(switch) = switched {
+                    subsidy::quote(&mut usage, switch)?;
+                }
+                // A stream can already be minutes old when metering finishes.
+                usage["pending_at"] = json!(now());
+                let payload = usage.to_string();
+                match t.persist_pending(c, &payload) {
+                    Ok(1) => t.finish_pending(c, usage).map(Attempt::Paid),
+                    Ok(_) => Err(Error::conflict("预占状态已改变")),
+                    Err(_) => Ok(Attempt::RetryPending(usage, payload)),
+                }
+            })
+            .await?;
+        let (usage, payload) = match first {
+            Attempt::Paid(amount) => return Ok(amount),
+            Attempt::RetryPending(usage, payload) => (usage, payload),
+        };
+        // Retry only the durable handoff, once. Release the booking slot
+        // during backoff and let the pool replace a disconnected session.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let t = self.clone();
+        db.settle(move |c| {
+            if t.persist_pending(c, &payload)? != 1 {
+                // The first write may have committed before its reply was lost.
+                // Never replace a different meter or resurrect a released hold.
+                if scalar(
+                    c,
+                    "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE id=? AND user_id=? AND request_id=?
+                     AND key_id IS ? AND ((state='pending' AND released_at IS NULL AND payload=?)
+                         OR (state='settled' AND usage_id IS NOT NULL)))",
+                    params![t.id, t.uid, t.rid, (t.kid > 0).then_some(t.kid), payload],
+                )? == 0
+                {
+                    return Err(Error::conflict("预占状态已改变"));
+                }
             }
-            // A streaming request can already be minutes old when metering finishes.
-            usage["pending_at"] = json!(now());
-            // Persist a retryable metering event before changing any financial projection.
-            if c.prepare_cached("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held' AND released_at IS NULL")?.execute(params![usage.to_string(),t.id])?!=1{
-                return Err(Error::conflict("预占状态已改变"))
-            }
-            wallet_write(c,if t.team.is_null(){t.uid}else{0},|tx|t.finish(tx,usage))
-        }).await
+            t.finish_pending(c, usage)
+        })
+        .await
+    }
+    fn persist_pending(&self, c: &Connection, payload: &str) -> Result<usize> {
+        c.prepare_cached(
+            "UPDATE wallet_holds SET state='pending',payload=?
+             WHERE id=? AND user_id=? AND request_id=? AND key_id IS ?
+             AND state='held' AND released_at IS NULL",
+        )?
+        .execute(params![
+            payload,
+            self.id,
+            self.uid,
+            self.rid,
+            (self.kid > 0).then_some(self.kid)
+        ])
+    }
+    fn finish_pending(&self, c: &Connection, usage: Value) -> Result<f64> {
+        let payer = if self.team.is_null() { self.uid } else { 0 };
+        wallet_write(c, payer, |tx| self.finish(tx, usage))
     }
     fn meter(&self, out: Outcome) -> Result<Value> {
         let usage = &out.usage;
@@ -969,20 +1020,20 @@ impl Ticket {
             units: self.units,
             ..Default::default()
         };
-        // An accepted text reply still consumes the group's token allowance
-        // when its price is per request. Leave failed/partial pricing unchanged.
-        let quota_text = out.reason == "done"
+        let text_call = matches!(
+            text(&self.price["_dimensions"]["endpoint"]),
+            "/v1/chat/completions"
+                | "/v1/messages"
+                | "/v1/responses"
+                | "/v1/responses/compact"
+                | "/backend-api/codex/responses"
+                | "/backend-api/codex/responses/compact"
+        );
+        let partial = out.reason == "client_gone" && out.partial_units > 0;
+        let quota_text = text_call
+            && out.reason == "done"
             && self.group["billing_policy"] == "quota"
-            && self.group["limit_unit"] == "tokens"
-            && matches!(
-                text(&self.price["_dimensions"]["endpoint"]),
-                "/v1/chat/completions"
-                    | "/v1/messages"
-                    | "/v1/responses"
-                    | "/v1/responses/compact"
-                    | "/backend-api/codex/responses"
-                    | "/backend-api/codex/responses/compact"
-            );
+            && self.group["limit_unit"] == "tokens";
         let source = if self.price["price_rules"]["image_tokens"].is_object() {
             if let Some(measured) = self.image_usage(usage) {
                 meter = measured;
@@ -992,9 +1043,26 @@ impl Ticket {
                 // Do not estimate tokens from the prompt or encoded image.
                 "none"
             }
+        } else if text_call
+            && (partial
+                || reported
+                    && Usage::input_count(usage).is_some()
+                    && Usage::output_count(usage).is_some()
+                || out.reason == "done"
+                    && (reported || quota_text || self.price["billing_mode"] != "per_request"))
+        {
+            let (measured, estimated) =
+                Usage::text_meter(usage, self.units, self.input, || tokens(&out.output));
+            meter = measured;
+            if estimated { "estimate" } else { "upstream" }
         } else if reported {
             meter = Usage::upstream(usage, self.units);
-            if meter.input == 0 && meter.output == 0 && meter.read == 0 && meter.write == 0 {
+            if !text_call
+                && meter.input == 0
+                && meter.output == 0
+                && meter.read == 0
+                && meter.write == 0
+            {
                 meter.output = int(&usage["total_tokens"]).max(0);
             }
             "upstream"
@@ -1007,9 +1075,7 @@ impl Ticket {
         };
         let (mut base, mut actual, mut snap) =
             pricing::cost(&self.price, meter, num(&self.group["rate_multiplier"]))?;
-        if out.reason != "done"
-            && !(out.reason == "client_gone" && out.partial_units > 0 && meter.output > 0)
-        {
+        if out.reason != "done" && !(partial && meter.output > 0) {
             base = 0.;
             actual = 0.;
         }
@@ -1018,6 +1084,13 @@ impl Ticket {
         snap["group_id"] = self.group["id"].clone();
         snap["group_name"] = self.group["name"].clone();
         snap["end_reason"] = json!(out.reason);
+        if text_call
+            && source == "upstream"
+            && let Some(visible) = Usage::output_count(usage)
+            && meter.output > visible
+        {
+            snap["separate_reasoning_tokens"] = json!(meter.output - visible);
+        }
         if !out.attempts.is_empty() {
             let mut attempts = out.attempts;
             let mut last = json!({
@@ -1095,18 +1168,37 @@ impl Ticket {
         } else {
             0.
         };
+        // Recovery can commit after the pending event is durable but before
+        // the original worker obtains the wallet lock. Return its receipt,
+        // including any subsidy, before attempting any financial writes.
+        let hold = one(
+            c,
+            "SELECT h.state,h.paid,h.usage_id,h.released_at,
+                CASE WHEN ?=1 THEN EXISTS(SELECT 1 FROM credit_ledger l
+                    WHERE l.user_id=h.user_id AND l.idem_key=? AND l.reason='usage')
+                ELSE FALSE END legacy_debit
+             FROM wallet_holds h WHERE h.id=? AND h.user_id=? AND h.request_id=?",
+            params![
+                i64::from(amount > 0.),
+                format!("usage:{}", self.rid),
+                self.id,
+                self.uid,
+                self.rid
+            ],
+        )?;
+        if hold["state"] == "settled" && !hold["usage_id"].is_null() {
+            return hold["paid"].as_f64().ok_or_else(Error::internal);
+        }
+        if hold["state"] != "pending" || !hold["released_at"].is_null() {
+            return Err(Error::conflict("结算状态已改变"));
+        }
         let mut gift = 0.;
         let mut debt = 0.;
         let mut referral = None;
         if amount > 0. {
             // Once the upstream has performed the work, settle actual usage even
             // when it exceeds the hold. Existing debt blocks the next admission.
-            if scalar(
-                c,
-                "SELECT EXISTS(SELECT 1 FROM credit_ledger WHERE user_id=? AND idem_key=? AND reason='usage')",
-                params![self.uid, format!("usage:{}", self.rid)],
-            )? != 0
-            {
+            if hold["legacy_debit"] == 1 {
                 return Err(Error::conflict("已有扣款记录"));
             }
             // Grants are spent first. Protection can reduce only the cash
@@ -1575,6 +1667,123 @@ mod tests {
         Ok(())
     }
 
+    fn injected_fixture(account: i64) -> (Ticket, Outcome) {
+        let ticket = Ticket {
+            id: 1,
+            uid: 1,
+            kid: 1,
+            rid: "injected".into(),
+            price: json!({"billing_mode":"per_request","per_request_price":2}),
+            group: json!({"billing_policy":"balance","rate_multiplier":1.5}),
+            model: "model".into(),
+            input: 0,
+            units: 1,
+            stream: false,
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            team: Value::Null,
+            subscription: Value::Null,
+        };
+        let out = Outcome {
+            attempts: Vec::new(),
+            partial_units: 0,
+            reason: "done",
+            failure_reason: None,
+            http_status: None,
+            upstream_http_status: None,
+            user_agent: String::new(),
+            upstream_endpoint: None,
+            upstream_request_id: None,
+            channel: "demo".into(),
+            account,
+            injected: true,
+            multiplier: Some(2.),
+            elapsed: 10,
+            first: None,
+            usage: Value::Null,
+            output: String::new(),
+        };
+        (ticket, out)
+    }
+
+    #[tokio::test]
+    async fn pending_write_retries_once_with_the_same_meter() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("pending.db"), "free")?;
+        db.run(|c| {
+            // SQLite FAIL retains preceding trigger statements. Record each
+            // attempt, fail the first write for hold 1 and every write for 2.
+            // Holds 3 and 4 simulate a lost acknowledgement after persistence,
+            // respectively with the original payload and a conflicting one.
+            c.execute_batch(
+                "INSERT INTO users(email,password_hash,aff_code) VALUES('test@example.org','mock','test');
+                 INSERT INTO api_keys(user_id,key) VALUES(1,'mock-key');
+                 INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
+                     units,estimate,reserved,gift_reserved,key_reserved,state)
+                 VALUES(1,1,'injected','model','balance','{}',1,1,3,3,0,3,'held'),
+                       (1,1,'unavailable','model','balance','{}',1,1,3,3,0,3,'held'),
+                       (1,1,'ack-lost','model','balance','{}',1,1,3,3,0,3,'held'),
+                       (1,1,'conflict','model','balance','{}',1,1,3,3,0,3,'held');
+                 CREATE TABLE attempted_meters(hold_id INTEGER, payload TEXT);
+                 CREATE TRIGGER fail_meter BEFORE UPDATE OF state ON wallet_holds
+                 WHEN NEW.state='pending' BEGIN
+                     INSERT INTO attempted_meters VALUES(NEW.id,NEW.payload);
+                     SELECT CASE WHEN NEW.id=2 OR (SELECT count(*) FROM attempted_meters)=1
+                         THEN RAISE(FAIL,'simulated handoff failure') END;
+                 END;
+                 CREATE TRIGGER lose_ack AFTER UPDATE OF state ON wallet_holds
+                 WHEN NEW.state='pending' AND NEW.id IN (3,4) BEGIN
+                     UPDATE wallet_holds SET payload='{}' WHERE id=NEW.id AND NEW.id=4;
+                     SELECT RAISE(FAIL,'simulated lost acknowledgement');
+                 END;",
+            )?;
+            write(c, |tx| credit(tx, 1, 20., "admin", "fixture", json!({})))
+        })
+        .await?;
+        for (id, rid) in [
+            (1, "injected"),
+            (2, "unavailable"),
+            (3, "ack-lost"),
+            (4, "conflict"),
+        ] {
+            let (mut ticket, out) = injected_fixture(11);
+            ticket.id = id;
+            ticket.rid = rid.into();
+            let result = ticket.settle(&db, out, None).await;
+            if id == 1 || id == 3 {
+                assert_eq!(result?, 3.);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        db.run(|c| {
+            for id in 1..=4 {
+                let attempts = one(
+                    c,
+                    "SELECT count(*) attempts,count(DISTINCT payload) meters
+                     FROM attempted_meters WHERE hold_id=?",
+                    [id],
+                )?;
+                assert_eq!(attempts["attempts"], if id <= 2 { 2 } else { 1 });
+                assert_eq!(attempts["meters"], 1);
+            }
+            assert_eq!(scalar(c, "SELECT count(*) FROM usage_logs", [])?, 2);
+            assert_eq!(scalar(c, "SELECT count(*) FROM credit_ledger WHERE reason='usage'", [])?, 2);
+            assert_eq!(scalar(c, "SELECT count(*) FROM api_keys WHERE used_quota=6", [])?, 1);
+            assert_eq!(
+                scalar(c, "SELECT count(*) FROM wallet_holds WHERE id IN (1,3) AND state='settled' AND paid=3", [])?,
+                2
+            );
+            let failed = one(c, "SELECT state,payload FROM wallet_holds WHERE id=2", [])?;
+            assert_eq!(failed["state"], "held");
+            assert!(failed["payload"].is_null());
+            let conflict = one(c, "SELECT state,payload FROM wallet_holds WHERE id=4", [])?;
+            assert_eq!(conflict["state"], "pending");
+            assert_eq!(conflict["payload"], "{}");
+            Ok(())
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn recovering_injected_usage_bills_once_without_touching_inventory() -> Result<()> {
         const ID: i64 = (1 << 53) + 1;
@@ -1606,48 +1815,25 @@ mod tests {
                 params![id, format!("stored-{id}")],
             )?;
         }
-        let ticket = Ticket {
-            id: 1,
-            uid: 1,
-            kid: 1,
-            rid: "injected".into(),
-            price: json!({"billing_mode":"per_request","per_request_price":2}),
-            group: json!({"billing_policy":"balance","rate_multiplier":1.5}),
-            model: "model".into(),
-            input: 0,
-            units: 1,
-            stream: false,
-            ip: std::net::Ipv4Addr::LOCALHOST.into(),
-            team: Value::Null,
-            subscription: Value::Null,
-        };
-        let log = ticket.meter(Outcome {
-            attempts: Vec::new(),
-            partial_units: 0,
-            reason: "done",
-            failure_reason: None,
-            http_status: None,
-            upstream_http_status: None,
-            user_agent: String::new(),
-            upstream_endpoint: None,
-            upstream_request_id: None,
-            channel: "demo".into(),
-            account: ID,
-            injected: true,
-            multiplier: Some(2.),
-            elapsed: 10,
-            first: None,
-            usage: Value::Null,
-            output: String::new(),
-        })?;
+        let (ticket, out) = injected_fixture(ID);
+        let log = ticket.meter(out)?;
         assert_eq!(log.get("upstream_account_id"), Some(&Value::Null));
         c.execute(
             "INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
-                units,estimate,reserved,gift_reserved,key_reserved,state,payload)
-             VALUES(1,1,'injected','model','balance','{}',1,1,3,3,0,3,'pending',?)",
-            [log.to_string()],
+                units,estimate,reserved,gift_reserved,key_reserved,state)
+             VALUES(1,1,'injected','model','balance','{}',1,1,3,3,0,3,'held')",
+            [],
         )?;
+        assert_eq!(ticket.persist_pending(&c, &log.to_string())?, 1);
         let settled = retry(&c, ticket.id, 1)?;
+        // Force the winner to be recovery: the original worker resumes with
+        // its in-memory meter only after the retry transaction has committed.
+        let paid = ticket.finish_pending(&c, log.clone())?;
+        assert_eq!(paid, 3.);
+        assert_eq!(
+            scalar(&c, "SELECT recovered_by FROM wallet_holds WHERE id=1", [])?,
+            1
+        );
         assert_eq!(retry(&c, ticket.id, 1)?, settled);
         assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 1);
         let row = one(&c, "SELECT * FROM usage_logs", [])?;

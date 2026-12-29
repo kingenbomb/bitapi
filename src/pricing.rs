@@ -517,11 +517,60 @@ impl Usage {
         })
     }
 
+    pub(crate) fn input_count(v: &Value) -> Option<i64> {
+        ["prompt_tokens", "input_tokens"]
+            .into_iter()
+            .find_map(|k| v[k].as_i64().filter(|&n| n >= 0))
+    }
+    pub(crate) fn output_count(v: &Value) -> Option<i64> {
+        ["completion_tokens", "output_tokens"]
+            .into_iter()
+            .find_map(|k| v[k].as_i64().filter(|&n| n >= 0))
+    }
+    // Preserve each reported dimension (including corrected zeros). A total
+    // alone does not tell us which rate applies to the tokens.
+    pub(crate) fn text_meter(
+        v: &Value,
+        units: i64,
+        input: i64,
+        output: impl FnOnce() -> i64,
+    ) -> (Self, bool) {
+        let mut meter = Self::upstream(v, units);
+        let estimate_input = Self::input_count(v).is_none();
+        let estimate_output = Self::output_count(v).is_none();
+        if estimate_input {
+            meter.input = input
+                .saturating_sub(meter.read)
+                .saturating_sub(meter.write)
+                .max(0);
+        }
+        if estimate_output {
+            meter.output = output();
+        } else if !estimate_input {
+            // Some providers report reasoning outside visible completion
+            // tokens. Only bill the part confirmed by the reported total,
+            // accounting for cache tokens already removed from input.
+            let reasoning = ["completion_tokens_details", "output_tokens_details"]
+                .into_iter()
+                .find_map(|k| v[k]["reasoning_tokens"].as_i64().filter(|&n| n >= 0))
+                .unwrap_or_default();
+            let accounted = meter
+                .input
+                .saturating_add(meter.read)
+                .saturating_add(meter.write)
+                .saturating_add(meter.output);
+            if let Some(total) = v["total_tokens"].as_i64().filter(|&n| n > accounted) {
+                meter.output += reasoning.min(total - accounted);
+            }
+        }
+        (meter, estimate_input || estimate_output)
+    }
     pub fn upstream(v: &Value, units: i64) -> Self {
-        let input = int(v.get("prompt_tokens").unwrap_or(&v["input_tokens"])).max(0);
-        let output = int(v.get("completion_tokens").unwrap_or(&v["output_tokens"])).max(0);
+        let input = Self::input_count(v).unwrap_or_default();
+        let output = Self::output_count(v).unwrap_or_default();
         let details = v
             .get("prompt_tokens_details")
+            .filter(|v| !v.is_null())
             .unwrap_or(&v["input_tokens_details"]);
         let split = details
             .get("cache_write_tokens_details")
@@ -542,7 +591,7 @@ impl Usage {
                 split["ttl_12h_tokens"].as_i64().unwrap_or(-1),
             )
         });
-        let inclusive = v.get("prompt_tokens").is_some() || details.is_object();
+        let inclusive = !v["prompt_tokens"].is_null() || details.is_object();
         let hits = v["prompt_cache_hit_tokens"].as_i64().filter(|&n| {
             (0..=input).contains(&n)
                 && v.get("prompt_cache_miss_tokens")

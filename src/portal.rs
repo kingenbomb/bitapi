@@ -172,7 +172,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("POST", ["admin", "mail", "test"]) => mail::test(c, &cx.body),
         ("POST", ["admin", "backup"]) => backup::run(app, c, true),
         ("POST", ["ops", "funds", "retry", id]) if u["role"] == "admin" => {
-            wallet::retry(c, id.parse().map_err(|_| Error::missing())?, uid)
+            let mut result = wallet::retry(c, id.parse().map_err(|_| Error::missing())?, uid)?;
+            preserve_large_ids(&mut result, &["usage_id"]);
+            Ok(result)
         }
         ("GET", ["announcements"]) => read_snapshot(c, |tx| notices::members(tx, u, None)),
         ("POST", ["announcements", "read"]) => {

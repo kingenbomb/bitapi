@@ -205,7 +205,15 @@
   const originalRow = P.normUsage, originalColumns = P.usageColumns;
   P.normUsage = (row, names) => {
     const s = row.pricing_snapshot || {};
-    return {...originalRow(row,names), effort:s.reasoning_effort, endpoint:s.endpoint,
+    const normalized = originalRow(row,names);
+    // 报表仅把缺失值和 done 视为正常结束。历史空字符串仍计入异常。
+    if (s.end_reason === "") {
+      const reason = s.failure_reason || "历史记录未注明异常原因";
+      Object.assign(normalized, {ok:false, end:"", reason,
+        failure:[normalized.status,reason].filter(Boolean).join(" · "),
+        fallbackFirst:false, frt:normalized.fallbackFirst ? null : normalized.frt});
+    }
+    return {...normalized, effort:s.reasoning_effort, endpoint:s.endpoint,
       upstreamEndpoint:s.upstream_endpoint, upstreamRid:s.upstream_request_id, upstreamStatus:s.upstream_http_status, agent:s.user_agent,
       resolution:s.resolution, group:s.group_name || (s.group_id != null ? "#"+s.group_id : null)};
   };

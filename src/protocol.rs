@@ -264,10 +264,9 @@ fn content(value: &Value) -> Result<Value> {
     Ok(json!(parts))
 }
 fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
-    let count = Usage::upstream(u, 1);
-    let measured = count.input > 0 || count.output > 0 || count.read > 0 || count.write > 0;
-    let i = if measured { count.input } else { input };
-    let o = if measured { count.output } else { output };
+    let (count, _) = Usage::text_meter(u, 1, input, || output);
+    let i = count.input;
+    let o = count.output;
     let split = count
         .ttls
         .filter(|&(a, b)| a >= 0 && b >= 0)
@@ -310,6 +309,8 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         }
         if u["completion_tokens_details"].is_object() {
             v["output_tokens_details"] = u["completion_tokens_details"].clone();
+        } else if u["output_tokens_details"].is_object() {
+            v["output_tokens_details"] = u["output_tokens_details"].clone();
         }
         v
     }

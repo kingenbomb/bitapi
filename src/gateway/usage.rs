@@ -1,10 +1,90 @@
 //! Chat usage frames are cumulative, but a later frame may omit the cache split.
 use super::{Outcome, Route, Ticket};
 use crate::{edition, pricing::Usage, privacy};
+use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
+
+// A trailing usage event can arrive after the consumer closes, or just
+// after a bare Responses error. Keep the original decoder and unread bytes.
+// Never forward more data, count new choices, or run middleware here.
+pub(super) enum Tail<'a> {
+    Responses(&'a mut super::codex::StreamUsage),
+    Chat(&'a mut Value),
+}
+
+impl Tail<'_> {
+    pub(super) async fn read(
+        mut self,
+        parser: &mut super::Events,
+        mut bytes: Bytes,
+        stream: &mut (impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
+    ) -> crate::Result<()> {
+        let mut provider_failure = None;
+        let read = async {
+            let mut left = 4 * 1024 * 1024usize;
+            loop {
+                for &byte in bytes.iter().take(left) {
+                    let Some(event) = parser.push(byte)? else {
+                        continue;
+                    };
+                    if event.trim() == "[DONE]" {
+                        return Ok(());
+                    }
+                    let mut value = serde_json::from_str::<Value>(&event)
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or_else(|| crate::Error::upstream("上游事件不是有效的 JSON 对象"))?;
+                    match &mut self {
+                        Self::Responses(observed) => {
+                            observed.observe(&mut value);
+                            match super::codex::terminal(&value) {
+                                Ok(true) => return Ok(()),
+                                Ok(false) => (),
+                                // Some providers emit error and response.failed
+                                // separately. Keep the failure even on timeout.
+                                Err(error)
+                                    if value["type"] == "error" && value["response"].is_null() =>
+                                {
+                                    provider_failure = Some(error);
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        Self::Chat(usage) => {
+                            if value["usage"].is_object() {
+                                fill_missing(&mut value["usage"], usage);
+                                **usage = value["usage"].take();
+                            }
+                            super::check_provider_error(&value)?;
+                            for choice in value["choices"].as_array().into_iter().flatten() {
+                                super::check_choice(choice)?;
+                            }
+                        }
+                    }
+                }
+                left = left.saturating_sub(bytes.len());
+                if left == 0 {
+                    return Ok(());
+                }
+                let Some(next) = stream.next().await else {
+                    return Ok(());
+                };
+                // Native adapters also signal explicit provider errors via
+                // the body stream. Never bill these as a client cancellation.
+                bytes = next.map_err(|_| crate::Error::upstream("上游响应流读取失败"))?;
+            }
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+            .await
+            .unwrap_or(Ok(()));
+        provider_failure.map_or(result, Err)
+    }
+}
 
 const INPUT: [&str; 2] = ["prompt_tokens", "input_tokens"];
 const OUTPUT: [&str; 2] = ["completion_tokens", "output_tokens"];
+const OUTPUT_DETAILS: [&str; 2] = ["completion_tokens_details", "output_tokens_details"];
 const DETAILS: [&str; 2] = ["prompt_tokens_details", "input_tokens_details"];
 const WRITE: [&str; 2] = ["cache_creation_input_tokens", "cache_write_tokens"];
 const TTL: [&str; 4] = [
@@ -139,6 +219,21 @@ pub(crate) fn fill_missing(next: &mut Value, prev: &Value) {
         && counter(prev, &OUTPUT) == counter(next, &OUTPUT)
     {
         inherit(next, prev, &["total_tokens"]);
+    }
+    // Carry only the matching cumulative breakdown. A corrected output
+    // or total invalidates earlier independent reasoning charges.
+    if counter(prev, &OUTPUT).is_some()
+        && counter(prev, &OUTPUT) == counter(next, &OUTPUT)
+        && (prev["total_tokens"].is_null() || prev["total_tokens"] == next["total_tokens"])
+        && let Some(old) = OUTPUT_DETAILS
+            .into_iter()
+            .find(|k| prev[k]["reasoning_tokens"].is_u64())
+    {
+        let key = OUTPUT_DETAILS
+            .into_iter()
+            .find(|k| next[k].is_object())
+            .unwrap_or(old);
+        inherit(&mut next[key], &prev[old], &["reasoning_tokens"]);
     }
     let hit = "prompt_cache_hit_tokens";
     let miss = "prompt_cache_miss_tokens";

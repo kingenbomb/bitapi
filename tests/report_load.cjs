@@ -197,3 +197,76 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
     assert.equal(count("SELECT count(*) n FROM wallet_holds h JOIN usage_logs l ON h.usage_id=l.id WHERE h.request_id LIKE 'paid-%' AND h.paid=1 AND l.actual_cost=1"),calls);
   } finally {check.close();}
 });
+
+test('concurrent late usage after disconnect', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
+  const {start,listen,dir}=fixture(t), release=Promise.withResolvers();
+  t.after(() => release.resolve());
+  const n=32, seen=new Map();
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';for await (const chunk of req) raw+=chunk;
+    const id=JSON.parse(raw).messages.at(-1).content;
+    const index=Number(id.split('-')[1]);
+    seen.set(id,(seen.get(id)||0)+1);
+    const event=v=>'data: '+JSON.stringify(v)+'\n\n';
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.write(event({choices:[{index:0,delta:{content:'delivered'}}],usage:{prompt_tokens:100}}));
+    await release.promise;
+    const usage={completion_tokens:(index+1)*11};
+    res.end(event(index%4===3?{error:{code:'server_error'},usage}:{choices:[],usage})+'data: [DONE]\n\n');
+  }));
+  const login={email:'parallel@example.org',password:'local-fixture-password'};
+  const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,supported_models:['*'],concurrency_limit:0},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:50,notes:'fixture'},token);
+  await api('/api/admin/channels',{name:'demo',type:'openai',models:['local'],base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture',account:{group_ids:[group.id]}},token);
+  await api('/api/admin/pricing',{model_pattern:'local',billing_mode:'token',input_price:10,output_price:1000},token);
+  const {key}=await api('/api/keys',{name:'fixture',quota:50},token);
+  const ids=Array.from({length:n},(_,i)=>'late-'+i);
+  const call=id=>fetch(root+'/v1/chat/completions',{
+    method:'POST',signal:AbortSignal.timeout(5000),
+    headers:{Authorization:'Bearer '+key,'X-Request-ID':id,'Content-Type':'application/json'},
+    body:JSON.stringify({model:'local',stream:true,max_tokens:1,messages:[{role:'user',content:id}]}),
+  });
+  // Each stream returns a real segment before the client goes away. Keep
+  // every usage tail in flight until the same-ID retries have raced it.
+  const readers=await Promise.all(ids.map(async id=>{
+    const res=await call(id);
+    assert.equal(res.status,200);
+    const reader=res.body.getReader();
+    assert.match(Buffer.from((await reader.read()).value).toString(),/delivered/);
+    return reader;
+  }));
+  await Promise.all(readers.map(r=>r.cancel()));
+  const duplicates=await Promise.all(ids.map(async id=>{const res=await call(id);await res.body.cancel();return res.status;}));
+  assert.ok(duplicates.every(code=>code===409),JSON.stringify(duplicates));
+  await new Promise(r=>setTimeout(r,50));
+  release.resolve();
+  const db=new DatabaseSync(path.join(dir,'fixture.db'),{readOnly:true});
+  try {
+    const pending=()=>db.prepare("SELECT count(*) n FROM wallet_holds WHERE state<>'settled'").get().n;
+    for(let i=0;pending()&&i<100;i++)await new Promise(r=>setTimeout(r,25));
+    assert.equal(pending(),0);
+    assert.equal(seen.size,n);
+    assert.ok([...seen.values()].every(v=>v===1));
+    const rows=db.prepare(`SELECT h.request_id,h.paid,l.output_tokens,l.actual_cost,l.token_source,
+      json_extract(l.pricing_snapshot,'$.end_reason') AS reason
+      FROM wallet_holds h JOIN usage_logs l ON l.id=h.usage_id`).all();
+    assert.equal(rows.length,n);
+    assert.deepEqual(new Set(rows.map(r=>r.request_id)),new Set(ids));
+    let expected=0;
+    for(const r of rows){
+      const i=Number(r.request_id.split('-')[1]),tokens=(i+1)*11,fee=i%4===3?0:(1+tokens)/1000;
+      assert.deepEqual([r.token_source,r.reason,r.output_tokens],['upstream',i%4===3?'error':'client_gone',tokens]);
+      assert.ok(Math.abs(r.paid-fee)<1e-9&&Math.abs(r.actual_cost-fee)<1e-9);
+      expected+=fee;
+    }
+    const ledger=db.prepare("SELECT count(*) n,sum(-amount) debited FROM credit_ledger WHERE reason='usage'").get();
+    assert.equal(ledger.n,24);
+    assert.ok(Math.abs(ledger.debited-expected)<1e-9);
+    assert.ok(Math.abs((await api('/api/billing',null,token)).balance-(50-expected))<1e-9);
+    assert.ok(Math.abs((await api('/api/keys',null,token)).keys[0].used_quota-expected)<1e-9);
+    console.log({unique:seen.size,duplicates409:duplicates.length,zeroFee:8,settled:rows.length,ledger,pending:pending()});
+  } finally {db.close()}
+});

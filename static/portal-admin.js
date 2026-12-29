@@ -6063,8 +6063,7 @@
         {value:"failed",label:"异常次数"}, {value:"actual_cost",label:"计量费用"},
       ];
       const sort = ref(sortChoices.find(o=>o.value===route.get("analysis_sort"))?.value || "tokens");
-      const reasons = [{value:"failed",label:"全部异常"}, ...Object.entries(END_TEXT)
-        .filter(([k])=>!errorsOnly || k!=="done").map(([value,label])=>({value,label}))];
+      const linkedReason = route.get("end_reason");
       const ranges = [{label:"全部时间",h:0},{label:"近 1 小时",h:1},{label:"近 24 小时",h:24},{label:"近 7 天",h:168},{label:"近 30 天",h:720},{label:"近 90 天",h:2160}];
       const live=ref({}),auto=ref(false),advanced=ref(false);
       const refreshMetrics=async(light=false)=>{
@@ -6098,7 +6097,7 @@
       const linkedAccount = Object.fromEntries(accountFields.map(k=>[k,route.get(k)]));
       const f = reactive({...empty(),model:route.get("model") || "",modelMatch:route.get("model_match"),channel:route.get("channel") || null,
         group_id:route.get("group_id"),failover:route.get("failover")==="1",switched_from:route.get("switched_from"),
-        reason:reasons.find(r=>r.value===route.get("end_reason"))?.value ?? (errorsOnly?"failed":null),
+        reason:errorsOnly && (!linkedReason || linkedReason==="done") ? "failed" : linkedReason || null,
         uid:route.get("user_id") || "", email:route.get("email") || "", keyword:route.get("keyword") || "",client_ip:route.get("client_ip") || "",
         ...linkedAccount, selectedInjection:linkedAccount.injected_account_id,
         rid:route.get("request_id") || "",keyId:route.get("api_key_id") || ""});
@@ -6184,6 +6183,31 @@
         },
       });
       const { query } = s;
+      // 用完整筛选范围的统计，不能从当前页行数推算。窄化后不沿用旧范围的次数。
+      const reasons = computed(() => {
+        const labels = new Map(Object.entries(END_TEXT));
+        labels.set("first_output_timeout","首帧超时");
+        const counts = totals.value.end_reasons || {};
+        for (const value of [...Object.keys(counts), f.reason]) {
+          if (value && value!=="failed" && !labels.has(value)) labels.set(value,value);
+        }
+        if (errorsOnly) labels.delete("done");
+        const options = [{value:"failed",label:"全部异常", count:f.reason==="failed"?totals.value.failed:null}];
+        for (const [value,label] of labels) options.push({value,label,count:counts[value]});
+        return options;
+      });
+      const quickReasons = computed(() => reasons.value.filter(r =>
+        r.value==="failed" || r.value===f.reason || (f.reason==="failed" && r.count>0)));
+      // 空字符串和 failed 是接口保留值，不能当作可单独筛选的历史原因。
+      const unfilterable = computed(() => {
+        const counts = totals.value.end_reasons;
+        return (counts?.[""] || 0) + (counts?.failed || 0);
+      });
+      const pickReason = value => {
+        if (!s.ready.value || value===f.reason || !quickReasons.value.some(r=>r.value===value)) return;
+        f.reason=value;
+        return query();
+      };
       const channelError = ref(false);
       Vue.onMounted(async () => {
         try { chans.value = (await api("GET","/admin/channels?view=routing")).channels; }
@@ -6245,7 +6269,7 @@
         end_reason:r.snapshot.end_reason, http_status:r.snapshot.http_status, duration_ms:r.ms,
         upstream_http_status:r.snapshot.upstream_http_status,
       }, null, 2), "已复制诊断摘要", () => s.ready.value && s.detail.value === r);
-      return Object.assign({title,analysis,errorsOnly,reasons,sort,sortChoices,modelRows,modelCount,modelLogs,
+      return Object.assign({title,analysis,errorsOnly,reasons,quickReasons,unfilterable,pickReason,sort,sortChoices,modelRows,modelCount,modelLogs,
         walletLink:computed(()=>window.BitPortalPages.settlementLink(s.detail.value,true)),
         copyDiagnostic,advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,poolLink,modelLink,
         ...P.UI.usageLayout(cols,true), cacheFilters, params, inspectCache, setAccount, accountFilter,
@@ -6287,10 +6311,21 @@
         </div></div>
         <div class="record-actions">
           <n-select aria-label="耗时筛选" class="latency-filter" :value="threshold" :options="latency" @update:value="v=>{threshold=v;query()}"/>
-          <n-select :aria-label="errorsOnly?'异常原因':'调用结果筛选'" class="latency-filter" :clearable="!errorsOnly" :value="f.reason"
+          <n-select v-if="!errorsOnly" aria-label="调用结果筛选" class="latency-filter" clearable :value="f.reason"
             :options="reasons" placeholder="全部结果" @update:value="v=>{f.reason=v;query()}"/>
           <n-checkbox :checked="f.failover || !!f.switched_from" @update:checked="v=>{f.failover=v;f.switched_from=null;query()}">发生切换</n-checkbox>
         </div>
+      </div>
+      <div v-if="!analysis && f.reason && f.reason!=='done'" class="record-actions" style="margin-top:12px">
+        <span class="catalog-meta">异常原因（单选）</span>
+        <div class="admin-segments rubber-segment" role="group" aria-label="按异常原因筛选">
+          <button v-for="r in quickReasons" type="button" :key="r.value" :title="r.label"
+            :aria-pressed="f.reason===r.value" :aria-disabled="!ready" @click="pickReason(r.value)">
+            <span class="usage-ellipsis" style="max-width:min(14em,48vw)">{{r.label}}</span>
+            <template v-if="ready && r.count!=null">{{' '+nf(r.count)+' 次'}}</template>
+          </button>
+        </div>
+        <span v-if="ready && unfilterable" class="catalog-meta">其中 {{nf(unfilterable)}} 次历史异常的原因为空或 failed，仅计入全部异常，无法按原值单独筛选。</span>
       </div>
       <div class="admin-query" @keyup.enter="query">
         <FilterField label="关键词"><n-input v-model:value="f.keyword" clearable placeholder="用户、密钥、ID"/></FilterField>
@@ -6306,6 +6341,8 @@
         <n-button :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'收起筛选':'更多筛选'}}{{moreCount?' · '+moreCount:''}}</n-button>
       </div>
       <div v-show="advanced" class="maas-advanced" @keyup.enter="query">
+        <n-select v-if="errorsOnly" aria-label="异常原因" :value="f.reason" :options="reasons"
+          @update:value="v=>{f.reason=v;query()}"/>
         <n-input v-model:value="f.keyId" clearable placeholder="密钥 ID"/>
         <n-input v-model:value="f.email" clearable placeholder="完整用户邮箱" @update:value="v=>{if(v) f.uid=''}"/>
         <n-input v-model:value="f.uid" clearable placeholder="用户 ID" @update:value="v=>{if(v) f.email=''}"/>

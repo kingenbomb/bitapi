@@ -122,7 +122,10 @@ pub(crate) fn from_hints<'a>(get: impl Fn(&str) -> Option<&'a str>, at: i64) -> 
 }
 
 pub(super) fn from_body(body: &Value, at: i64) -> Option<i64> {
-    let e = &body["error"];
+    error_reset(&body["error"], at)
+}
+
+fn error_reset(e: &Value, at: i64) -> Option<i64> {
     e["resets_at"]
         .as_i64()
         .or_else(|| e["resets_at"].as_str()?.trim().parse().ok())
@@ -140,6 +143,31 @@ pub(super) fn from_body(body: &Value, at: i64) -> Option<i64> {
         })
 }
 
+// A successful upgrade can precede many turns. Only use the failed turn's
+// own signal, never a quota snapshot from the original 101 response.
+pub(super) fn websocket_error(event: &Value, at: i64) -> Option<i64> {
+    if failure_event(text(&event["type"])) != Some("error")
+        && !event["error"].is_object()
+        && !event["response"]["error"].is_object()
+    {
+        return None;
+    }
+    let error = [&event["error"], &event["response"]["error"]]
+        .into_iter()
+        .find(|e| e.is_object())
+        .unwrap_or(event);
+    let limited = [&event["status"], &error["status"], &error["code"]]
+        .into_iter()
+        .any(|v| int(v) == 429 || text(v).trim() == "429");
+    let code = text(&error["code"]).trim().to_ascii_lowercase();
+    let kind = text(&error["type"]).trim().to_ascii_lowercase();
+    let signal = [code.as_str(), kind.as_str()]
+        .into_iter()
+        .any(|s| s.starts_with("rate_limit") || s.starts_with("usage_limit"));
+    (limited || signal || code == "insufficient_quota")
+        .then(|| error_reset(error, at).unwrap_or(at + FALLBACK))
+}
+
 pub(super) fn deadline(error: &Error) -> Option<i64> {
     (error.upstream_http_status() == Some(StatusCode::TOO_MANY_REQUESTS)).then(|| {
         error
@@ -153,6 +181,29 @@ pub(super) fn deadline(error: &Error) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_rate_limits_require_a_signal_and_use_the_failed_turns_reset() {
+        let at = 1_700_000_000_i64;
+        let reset = (at + 75) * 1000;
+        let event = json!({"type":"response.failed","response":{
+            "error":{"type":"usage_limit_reached","resets_at":reset}
+        }});
+        assert_eq!(websocket_error(&event, at), Some(at + 75));
+        for error in [
+            json!({"type":"error","status":429}),
+            json!({"type":"error","error":{"code":"rate_limit_exceeded"}}),
+            json!({"type":"error","error":{"code":"insufficient_quota"}}),
+        ] {
+            assert_eq!(websocket_error(&error, at), Some(at + FALLBACK));
+        }
+        let invalid = json!({"type":"error","status":400,"error":{
+            "code":"invalid_request_error","message":"rate_limit_exceeded","resets_in_seconds":60
+        }});
+        assert_eq!(websocket_error(&invalid, at), None);
+        let snapshot = json!({"type":"rate_limits.updated","rate_limits":[{"remaining":0}]});
+        assert_eq!(websocket_error(&snapshot, at), None);
+    }
 
     #[test]
     fn retry_after_takes_precedence_and_cannot_pause_forever() {

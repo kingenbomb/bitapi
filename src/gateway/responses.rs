@@ -2,11 +2,16 @@
 use super::*;
 use axum::extract::{
     FromRequestParts,
-    ws::{Message, WebSocket, WebSocketUpgrade},
+    ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code},
 };
 use rusqlite::params;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use tokio::time::timeout;
+
+const MAX_MESSAGE: usize = 8 << 20;
+const MAX_PENDING_TURNS: usize = 32;
+
 pub(super) fn scope(cx: &Call, who: &Identity) -> String {
     privacy::digest(&format!(
         "{}:{}:{}:{}",
@@ -156,8 +161,8 @@ pub(crate) async fn upgrade(
         .map_err(|_| Error::bad("需要 WebSocket 升级请求"))?;
     let a = app.clone();
     Ok(socket
-        .max_message_size(8 << 20)
-        .max_frame_size(8 << 20)
+        .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |ws| session(a, cx, ws)))
 }
 async fn send(ws: &mut WebSocket, data: String) -> bool {
@@ -165,43 +170,123 @@ async fn send(ws: &mut WebSocket, data: String) -> bool {
         .await
         .is_ok_and(|r| r.is_ok())
 }
-async fn session(app: App, mut cx: Call, mut ws: WebSocket) {
+
+#[derive(Default)]
+struct PendingTurns {
+    messages: VecDeque<Utf8Bytes>,
+    bytes: usize,
+}
+
+enum SessionEnd {
+    Closed,
+    Overloaded,
+}
+
+impl PendingTurns {
+    // Even at the limit, read the next frame: it may be a Close or Ping.
+    // Reject an extra turn instead of leaving a disconnect hidden behind it.
+    async fn while_open<T>(
+        &mut self,
+        ws: &mut WebSocket,
+        work: impl Future<Output = T>,
+    ) -> std::result::Result<T, SessionEnd> {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => return Ok(result),
+                frame = ws.recv() => {
+                    match frame {
+                        Some(Ok(Message::Text(s))) => {
+                            if self.messages.len() >= MAX_PENDING_TURNS
+                                || self.bytes + s.len() > MAX_MESSAGE
+                            {
+                                return Err(SessionEnd::Overloaded);
+                            }
+                            self.bytes += s.len();
+                            self.messages.push_back(s);
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            return Err(SessionEnd::Closed);
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn session(app: App, cx: Call, mut ws: WebSocket) {
+    // Drop pending work, the response receiver and the queue before sending
+    // anything. A slow peer must not delay cancellation or tail settlement.
+    if let Err(SessionEnd::Overloaded) = run_turns(app, cx, &mut ws).await {
+        let message = "WebSocket 待处理请求过多或总大小超限，会话已结束";
+        let error = json!({"type":"error","error":{"code":429,"message":message}});
+        let _ = timeout(Duration::from_secs(1), async {
+            ws.send(Message::Text(error.to_string().into())).await?;
+            ws.send(Message::Close(Some(CloseFrame {
+                code: close_code::AGAIN,
+                reason: message.into(),
+            })))
+            .await
+        })
+        .await;
+    }
+}
+
+async fn run_turns(
+    app: App,
+    mut cx: Call,
+    ws: &mut WebSocket,
+) -> std::result::Result<(), SessionEnd> {
     cx.method = "POST".into();
     cx.upstream_ws = Some(super::socket::Session::default());
     cx.headers.remove("x-request-id");
-    while let Ok(Some(Ok(frame))) = timeout(Duration::from_secs(120), ws.recv()).await {
-        let source = match frame {
-            Message::Text(s) => s,
-            Message::Close(_) => return,
-            _ => continue,
+    let mut queued = PendingTurns::default();
+    loop {
+        let source = if let Some(text) = queued.messages.pop_front() {
+            queued.bytes -= text.len();
+            text
+        } else {
+            match timeout(Duration::from_secs(120), ws.recv()).await {
+                Ok(Some(Ok(Message::Text(s)))) => s,
+                Ok(Some(Ok(Message::Close(_)))) => return Ok(()),
+                Ok(Some(Ok(_))) => continue,
+                _ => return Ok(()),
+            }
         };
         let mut body = serde_json::from_str::<Value>(source.as_str()).unwrap_or(Value::Null);
         if body["type"] != "response.create" {
-            if !send(&mut ws,json!({"type":"error","error":{"code":"invalid_request","message":"expected response.create"}}).to_string()).await{return}
+            let error = json!({
+                "type":"error","error":{"code":"invalid_request","message":"expected response.create"}
+            });
+            if !send(ws, error.to_string()).await {
+                return Ok(());
+            }
             continue;
         }
         body.as_object_mut().unwrap().remove("type");
         body["stream"] = json!(true);
         let mut call = cx.clone();
         call.body = body;
-        let res = match handle(&app, call).await {
+        let res = match queued.while_open(ws, handle(&app, call)).await? {
             Ok(res) => res,
             Err(e) => {
                 if !send(
-                    &mut ws,
+                    ws,
                     json!({"type":"error","error":{"code":e.0.as_u16(),"message":e.1}}).to_string(),
                 )
                 .await
                 {
-                    return;
+                    return Ok(());
                 }
                 continue;
             }
         };
         let mut parser = Events::default();
         let mut bytes = res.into_body().into_data_stream();
-        while let Some(b) = bytes.next().await {
-            let Ok(b) = b else { return };
+        while let Some(b) = queued.while_open(ws, bytes.next()).await? {
+            let Ok(b) = b else { return Ok(()) };
             for byte in b {
                 match parser.push(byte) {
                     Ok(Some(data)) => {
@@ -210,11 +295,11 @@ async fn session(app: App, mut cx: Call, mut ws: WebSocket) {
                         } else {
                             data
                         };
-                        if !send(&mut ws, frame).await {
-                            return;
+                        if !send(ws, frame).await {
+                            return Ok(());
                         }
                     }
-                    Err(_) => return,
+                    Err(_) => return Ok(()),
                     _ => (),
                 }
             }

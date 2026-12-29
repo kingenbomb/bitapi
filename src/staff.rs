@@ -456,7 +456,11 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
             require(c, u, &["finance", "amounts"])?;
             statements::commerce(c, cx)
         }
-        ("POST", ["funds", "changes"]) => funds::submit(c, uid, b),
+        ("POST", ["funds", "changes"]) => {
+            let mut result = funds::submit(c, uid, b)?;
+            portal::preserve_large_ids(&mut result, &["id"]);
+            Ok(result)
+        }
         ("POST", ["funds", "changes", id, "decision"]) if admin => {
             funds::decide(c, uid, parse(id)?, b)
         }

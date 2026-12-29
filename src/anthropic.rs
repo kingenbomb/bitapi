@@ -283,13 +283,26 @@ impl Decoder {
                 }
             }
             "message_delta" => {
-                self.finish = Some(stop(&v["delta"]["stop_reason"])?);
-                if v["usage"].is_object() {
-                    let mut next = v["usage"].clone();
-                    gateway::fill_usage(&mut next, &self.usage);
-                    self.usage = next;
+                match &v["delta"]["stop_reason"] {
+                    Value::Null if v["usage"].is_object() => (),
+                    reason => self.finish = Some(stop(reason)?),
                 }
-                return Ok(None);
+                if !v["usage"].is_object() {
+                    return Ok(None);
+                }
+                let mut next = v["usage"].clone();
+                gateway::fill_usage(&mut next, &self.usage);
+                self.usage = next;
+                // The connection may close before message_stop. Expose a
+                // complete measurement now without delivering a choice or
+                // committing the pending finish reason.
+                let measured = usage(&self.usage);
+                if measured.is_null() {
+                    return Ok(None);
+                }
+                let frame = json!({"id":self.id,"model":model,"created":now(),
+                    "object":"chat.completion.chunk","choices":[],"usage":measured});
+                return Ok(Some(format!("data: {frame}\n\n")));
             }
             "message_stop" if self.finish.is_some() && self.tools.is_empty() => done = true,
             _ => return Err(invalid()),
@@ -445,6 +458,96 @@ mod tests {
         assert_eq!(
             event["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
             r#"{"x":1}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_usage_reaches_the_gateway_before_stop_without_completing_a_cut_stream() {
+        let mut source = String::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m",
+                "usage":{"input_tokens":100,"cache_read_input_tokens":30,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":"a","name":"lookup","input":{}}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}),
+        ] {
+            source.push_str(&format!("data: {event}\n\n"));
+        }
+        for complete in [false, true] {
+            if complete {
+                source.push_str("data: {\"type\":\"message_stop\"}\n\n");
+            }
+            let response = axum::http::Response::builder()
+                .body(reqwest::Body::from(source.clone()))
+                .unwrap();
+            let mut stream = convert(response.into(), "local", true)
+                .await
+                .unwrap()
+                .bytes_stream();
+            let mut parser = gateway::Events::default();
+            let mut events = vec![];
+            let mut done = 0;
+            let mut interrupted = false;
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else {
+                    interrupted = true;
+                    break;
+                };
+                for &byte in chunk.iter() {
+                    if let Some(data) = parser.push(byte).unwrap() {
+                        if data == "[DONE]" {
+                            done += 1;
+                        } else {
+                            events.push(serde_json::from_str::<Value>(&data).unwrap());
+                        }
+                    }
+                }
+            }
+            assert_eq!(interrupted, !complete);
+            assert_eq!(done, usize::from(complete));
+            assert_eq!(events.len(), 4 + usize::from(complete));
+            assert_eq!(events[1]["choices"][0]["delta"]["tool_calls"][0]["id"], "a");
+            assert_eq!(events[3]["choices"], json!([]));
+            let meter = pricing::Usage::upstream(&events[3]["usage"], 1);
+            assert_eq!((meter.input, meter.read, meter.output), (100, 30, 7));
+            assert!(
+                events[..4]
+                    .iter()
+                    .all(|e| e["choices"][0]["finish_reason"].is_null())
+            );
+            if complete {
+                assert_eq!(events[4]["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(events[4]["usage"], events[3]["usage"]);
+            }
+        }
+    }
+
+    #[test]
+    fn usage_progress_cannot_replace_a_stop_reason() {
+        let mut decoder = Decoder::default();
+        decoder
+            .feed(
+                &json!({"type":"message_start","message":{"id":"m"}}),
+                "test",
+            )
+            .unwrap();
+        let delta = |usage: Value| json!({"type":"message_delta","delta":{},"usage":usage});
+        assert!(
+            decoder
+                .feed(&delta(json!({"input_tokens":10})), "test")
+                .unwrap()
+                .is_none()
+        );
+        let progress = decoder
+            .feed(&delta(json!({"output_tokens":2})), "test")
+            .unwrap()
+            .unwrap();
+        assert!(progress.contains("\"total_tokens\":12"));
+        assert!(
+            decoder
+                .feed(&json!({"type":"message_stop"}), "test")
+                .is_err()
         );
     }
 

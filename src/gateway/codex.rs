@@ -191,12 +191,15 @@ pub(super) fn responses_request(body: &Value) -> Result<Value> {
     }
     Ok(payload)
 }
-fn usage(u: &Value) -> Value {
+pub(super) fn usage(u: &Value) -> Value {
     if !u.is_object() {
         return Value::Null;
     }
-    let mut chat = json!({"prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],"total_tokens":u["total_tokens"],
-        "prompt_tokens_details":u["input_tokens_details"],"completion_tokens_details":u["output_tokens_details"]});
+    let counter = |key: &str, alias: &str| u[key].as_u64().or_else(|| u[alias].as_u64());
+    let details =
+        |key: &str, alias: &str| u.get(key).filter(|v| v.is_object()).unwrap_or(&u[alias]);
+    let mut chat = json!({"prompt_tokens":counter("input_tokens","prompt_tokens"),"completion_tokens":counter("output_tokens","completion_tokens"),"total_tokens":u["total_tokens"],
+        "prompt_tokens_details":details("input_tokens_details","prompt_tokens_details"),"completion_tokens_details":details("output_tokens_details","completion_tokens_details")});
     for field in [
         "prompt_cache_hit_tokens",
         "prompt_cache_miss_tokens",
@@ -220,21 +223,19 @@ pub(super) struct StreamUsage(Value);
 
 impl StreamUsage {
     pub(super) fn observe(&mut self, event: &mut Value) {
-        let mut explicit_output = false;
         for current in [&event["usage"], &event["response"]["usage"]] {
             if current.is_object() {
-                explicit_output |= current["output_tokens"].is_u64();
                 let mut next = current.clone();
                 super::usage::fill_missing(&mut next, &self.0);
                 self.0 = next;
             }
         }
-        // Input-only progress must not replace output estimation. A final
-        // explicit zero, however, is a correction to a previous observation.
+        // Incomplete counters stay incomplete. Only the settlement and
+        // protocol conversion paths estimate the missing dimension.
         if matches!(
             text(&event["type"]),
             "response.completed" | "response.incomplete" | "response.done"
-        ) && (explicit_output || int(&self.0["output_tokens"]) > 0)
+        ) && self.0.is_object()
             && event["response"].is_object()
         {
             let target = &mut event["response"]["usage"];
@@ -244,9 +245,171 @@ impl StreamUsage {
         }
     }
 
-    pub(super) fn interrupted(&self, disconnected: bool) -> Option<Value> {
-        (self.0.is_object() && (!disconnected || int(&self.0["output_tokens"]) > 0))
-            .then(|| usage(&self.0))
+    pub(super) fn interrupted(&self) -> Option<Value> {
+        self.0.is_object().then(|| usage(&self.0))
+    }
+}
+
+// A native stream may present the same text as deltas, a completed part,
+// then a completed item. Track prefixes separately even when items interleave.
+#[derive(Default)]
+pub(super) struct DeliveredOutput {
+    indices: HashMap<u64, usize>,
+    ids: HashMap<String, usize>,
+    fields: HashMap<(usize, &'static str, u64), String>,
+}
+
+impl DeliveredOutput {
+    fn item_slot(&mut self, index: Option<u64>, id: Option<&str>) -> usize {
+        let id = id.filter(|s| !s.is_empty());
+        if index.is_none() && id.is_none() {
+            // Single-item compatible streams may omit both identifiers.
+            return 0;
+        }
+        let slot = index
+            .and_then(|i| self.indices.get(&i))
+            .or_else(|| id.and_then(|id| self.ids.get(id)))
+            .copied()
+            .unwrap_or(self.indices.len() + self.ids.len());
+        if let Some(i) = index {
+            self.indices.insert(i, slot);
+        }
+        if let Some(id) = id
+            && !self.ids.contains_key(id)
+        {
+            self.ids.insert(id.to_owned(), slot);
+        }
+        slot
+    }
+
+    pub(super) fn observe(&mut self, event: &Value, output: &mut String) -> bool {
+        self.observe_part(
+            event,
+            &event["item"],
+            text(&event["type"]),
+            event["output_index"].as_u64(),
+            output,
+        )
+    }
+
+    pub(super) fn complete(&mut self, result: &Value, output: &mut String) -> Result<()> {
+        for (index, item) in result["output"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .enumerate()
+        {
+            self.observe_part(
+                &Value::Null,
+                item,
+                "response.output_item.done",
+                Some(index as u64),
+                output,
+            );
+        }
+        Ok(())
+    }
+
+    fn observe_part(
+        &mut self,
+        event: &Value,
+        item: &Value,
+        kind: &str,
+        index: Option<u64>,
+        output: &mut String,
+    ) -> bool {
+        if kind == "response.image_generation_call.partial_image" {
+            return !text(&event["partial_image_b64"]).trim().is_empty();
+        }
+        let Some((field, phase @ ("added" | "delta" | "done"))) = kind.rsplit_once('.') else {
+            return false;
+        };
+        if !item["error"].is_null()
+            || matches!(text(&item["status"]), "failed" | "cancelled" | "canceled")
+        {
+            return false;
+        }
+        let slot = self.item_slot(
+            index,
+            event["item_id"].as_str().or_else(|| item["id"].as_str()),
+        );
+        let start = output.len();
+        let mut append = |name: &'static str, index: u64, value: &str| {
+            if value.is_empty() {
+                return;
+            }
+            let sent = self.fields.entry((slot, name, index)).or_default();
+            let extra = if phase == "delta" {
+                value
+            } else {
+                value.strip_prefix(sent.as_str()).unwrap_or_default()
+            };
+            sent.push_str(extra);
+            output.push_str(extra);
+        };
+        let part = event["content_index"].as_u64().unwrap_or(0);
+        let summary = event["summary_index"].as_u64().unwrap_or(0);
+        let data = |key: &str| text(&event[if phase == "delta" { "delta" } else { key }]);
+        let mut native = false;
+        match field {
+            "response.output_text" => append("text", part, data("text")),
+            "response.refusal" => append("refusal", part, data("refusal")),
+            "response.reasoning_text" => append("reasoning", part, data("text")),
+            "response.reasoning_summary_text" => append("summary", summary, data("text")),
+            "response.reasoning_summary_part" => {
+                append("summary", summary, text(&event["part"]["text"]))
+            }
+            "response.function_call_arguments" | "response.mcp_call_arguments" => {
+                if phase == "done" {
+                    append("name", 0, text(&event["name"]));
+                }
+                append("arguments", 0, data("arguments"));
+            }
+            "response.custom_tool_call_input" => append("input", 0, data("input")),
+            "response.output_audio_transcript" | "response.audio_transcript" => {
+                append("transcript", part, data("transcript"));
+            }
+            "response.output_audio" | "response.audio" => native = !data("audio").trim().is_empty(),
+            "response.content_part" | "response.output_item" => {
+                let mut content = |index, part: &Value| match text(&part["type"]) {
+                    "text" | "" if item["type"] == "reasoning" => {
+                        append("reasoning", index, text(&part["text"]));
+                    }
+                    "output_text" | "text" | "" => append("text", index, text(&part["text"])),
+                    "refusal" => append("refusal", index, text(&part["refusal"])),
+                    "reasoning_text" => append("reasoning", index, text(&part["text"])),
+                    "output_audio" => {
+                        append("transcript", index, text(&part["transcript"]));
+                        native |= !text(&part["data"]).trim().is_empty();
+                    }
+                    _ => (),
+                };
+                if field == "response.content_part" {
+                    content(part, &event["part"]);
+                } else {
+                    for (i, p) in item["content"].as_array().into_iter().flatten().enumerate() {
+                        content(i as u64, p);
+                    }
+                    for (i, p) in item["summary"].as_array().into_iter().flatten().enumerate() {
+                        append("summary", i as u64, text(&p["text"]));
+                    }
+                    match text(&item["type"]) {
+                        "function_call" | "mcp_call" => {
+                            append("name", 0, text(&item["name"]));
+                            append("arguments", 0, text(&item["arguments"]));
+                        }
+                        "custom_tool_call" => {
+                            append("name", 0, text(&item["name"]));
+                            append("input", 0, text(&item["input"]));
+                        }
+                        _ if phase == "done" => native |= native_only_output(item),
+                        _ => (),
+                    }
+                }
+            }
+            _ => return false,
+        }
+        native || !output[start..].trim().is_empty()
     }
 }
 
@@ -851,7 +1014,7 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
     collect_measured(res, limit, &mut observed)
         .await
         .map_err(|mut error| {
-            if let Some(measured) = observed.interrupted(false) {
+            if let Some(measured) = observed.interrupted() {
                 error.2.get_or_insert_with(Default::default).upstream_usage = Some(measured);
             }
             error
@@ -879,10 +1042,15 @@ async fn collect_measured(
         if total > limit {
             return Err(invalid());
         }
-        for &byte in chunk.iter() {
+        for (offset, &byte) in chunk.iter().enumerate() {
             if let Some(data) = parser.push(byte)? {
                 let mut event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
                 usage.observe(&mut event);
+                if event["type"] == "error" && event["response"].is_null() {
+                    let _ = super::usage::Tail::Responses(usage)
+                        .read(&mut parser, chunk.slice(offset + 1..), &mut src)
+                        .await;
+                }
                 if terminal(&event)? {
                     return Ok(event["response"].take());
                 }
@@ -895,6 +1063,64 @@ async fn collect_measured(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivered_output_deduplicates_snapshots_per_item_and_part() {
+        let mut seen = DeliveredOutput::default();
+        let mut out = String::new();
+        for frame in [
+            json!({"type":"response.output_text.delta","item_id":"a","output_index":0,"delta":"你"}),
+            json!({"type":"response.output_text.done","item_id":"a","text":"你好"}),
+            json!({"type":"response.content_part.done","output_index":0,"content_index":1,
+                "part":{"type":"refusal","refusal":"no"}}),
+            json!({"type":"response.output_item.done","item":{"id":"a","type":"message","content":[
+                {"type":"output_text","text":"你好"},{"type":"refusal","refusal":"no"},
+                {"type":"output_text","text":"!"}]}}),
+            json!({"type":"response.output_text.done","item_id":"b","text":"你好"}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":2,"delta":"why"}),
+            json!({"type":"response.reasoning_summary_part.done","output_index":2,
+                "part":{"type":"summary_text","text":"why?"}}),
+        ] {
+            assert!(seen.observe(&frame, &mut out), "{frame}");
+        }
+        assert!(!seen.observe(
+            &json!({"type":"response.output_text.done","item_id":"b","text":"你好"}),
+            &mut out
+        ));
+        assert_eq!(out, "你好no!你好why?");
+    }
+
+    #[test]
+    fn delivered_output_counts_tool_fields_but_not_progress_or_usage() {
+        let mut seen = DeliveredOutput::default();
+        let mut out = String::new();
+        for frame in [
+            json!({"type":"response.in_progress","usage":{"output_tokens":5}}),
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"id":"m","role":"assistant","type":"message","content":[]}}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","status":"failed","name":"ignored"}}),
+        ] {
+            assert!(!seen.observe(&frame, &mut out), "{frame}");
+        }
+        for frame in [
+            json!({"type":"response.output_item.added","output_index":1,
+                "item":{"id":"f","type":"function_call","name":"lookup","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"f","delta":"{"}),
+            json!({"type":"response.function_call_arguments.done","output_index":1,"name":"lookup","arguments":"{}"}),
+            json!({"type":"response.output_item.done","output_index":2,"usage":{"output_tokens":8},
+                "item":{"type":"function_call","name":"next","arguments":"[]"}}),
+            json!({"type":"response.output_item.done","output_index":3,
+                "item":{"type":"reasoning","encrypted_content":"opaque"}}),
+        ] {
+            assert!(seen.observe(&frame, &mut out), "{frame}");
+        }
+        assert!(!seen.observe(
+            &json!({"type":"response.output_item.done","item":{"id":"f","type":"function_call",
+                "name":"lookup","arguments":"{}"}}),
+            &mut out
+        ));
+        assert_eq!(out, "lookup{}next[]");
+    }
 
     #[test]
     fn legacy_functions_cannot_be_dropped_by_channel_overrides_or_retries() {

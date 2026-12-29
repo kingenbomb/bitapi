@@ -1335,10 +1335,15 @@ async fn pending_meter_protects_balance_and_key_until_settlement() {
 #[tokio::test]
 async fn failed_settlement_cannot_partially_debit() {
     let s = failed_settlement_fixture().await;
-    let retry = s.post("ops/funds/retry/1", json!({})).await;
+    let (retry, concurrent) = tokio::join!(
+        s.post("ops/funds/retry/1", json!({})),
+        s.post("ops/funds/retry/1", json!({}))
+    );
+    assert_eq!(retry, concurrent);
     assert_eq!(retry, s.post("ops/funds/retry/1", json!({})).await);
     close(&s.get("billing").await["balance"], 0.7);
     close(&s.get("keys").await["keys"][0]["used_quota"], 0.3);
+    assert_eq!(s.get("ledger").await["total"], 2);
     assert_eq!(s.get("usage").await["total"], 1);
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
 }
@@ -5375,6 +5380,120 @@ async fn shared_endpoint_probes_keep_public_address_and_endpoint_checks() {
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
 }
 
+// Wait for the last visible usage frame before cancelling the HTTP response.
+// The mock must not release its final upstream event until the client closes.
+async fn cancel_chat_before_tail(
+    s: &TestSite,
+    id: &'static str,
+    path: &'static str,
+    events: &[Value],
+    tail: &'static str,
+) -> Value {
+    use futures_util::{StreamExt, stream};
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let release = Arc::new(Notify::new());
+    let wait = release.clone();
+    let prefix: String = events.iter().map(|v| format!("data: {v}\n\n")).collect();
+    let address = spawn(Router::new().route(
+        path,
+        post(move || async move {
+            let chunks =
+                stream::iter([Ok::<_, std::io::Error>(prefix)]).chain(stream::once(async move {
+                    wait.notified().await;
+                    Ok(format!("data: {tail}\n\n"))
+                }));
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(chunks),
+            )
+        }),
+    ))
+    .await;
+    s.app
+        .db
+        .run(move |c| {
+            let provider = if path == "/messages" {
+                "anthropic-messages"
+            } else {
+                "openai"
+            };
+            c.execute(
+                "UPDATE channels SET type=?,base_url=?,chat_path=? WHERE name='demo'",
+                [provider, address.as_str(), path],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut response = s
+        .call(id, "hello", true, 20)
+        .header("Connection", "close")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = String::new();
+    while !body.contains("\"prompt_tokens\":100") {
+        let chunk = response
+            .chunk()
+            .await
+            .unwrap()
+            .expect("missing usage frame");
+        body.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(body.contains("\"content\":\"ok\""), "{body}");
+    assert!(
+        !body.contains("hidden") && !body.contains("[DONE]"),
+        "{body}"
+    );
+    drop(response);
+    sleep(Duration::from_millis(60)).await;
+    release.notify_one();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let page = s.get(&format!("usage?request_id={id}")).await;
+            if page["total"] != 0 {
+                assert_eq!(page["total"], 1);
+                return page["recent"][0].clone();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn messages_adapter_error_after_disconnect_is_not_billable() {
+    let s = TestSite::new().await;
+    let plugin = "admin/plugins/providers/anthropic-messages";
+    s.post(plugin, json!({"action":"install"})).await;
+    s.post(plugin, json!({"action":"enable"})).await;
+    let log = cancel_chat_before_tail(
+        &s,
+        "messages-late-failure",
+        "/messages",
+        &[
+            json!({"type":"message_start","message":{"id":"m","usage":{"input_tokens":100}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{},"usage":{"output_tokens":7}}),
+        ],
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"fixture"}}"#,
+    )
+    .await;
+    assert_eq!(log["pricing_snapshot"]["end_reason"], "error", "{log}");
+    assert_eq!(log["token_source"], "upstream");
+    assert_eq!(log["input_tokens"], 100);
+    assert_eq!(log["output_tokens"], 7);
+    close(&log["actual_cost"], 0.);
+    close(&s.get("billing").await["balance"], 1.);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.);
+}
+
 #[tokio::test]
 async fn messages_adapter_reserves_its_required_output_limit_instead_of_the_site_estimate() {
     let s = TestSite::new().await;
@@ -5630,6 +5749,12 @@ async fn native_authorization_single_use_and_streaming() {
                         assert_eq!(payload["type"],"response.create");
                         if id>=3 { assert_eq!(payload["prompt_cache_key"], session); }
                         assert_eq!(payload["model"],"local");
+                        if id==4 && turn==1 {
+                            let error=json!({"type":"error","status":429,
+                                "error":{"code":"rate_limit_exceeded","resets_in_seconds":60}});
+                            stream.send(Message::Text(error.to_string().into())).await.unwrap();
+                            break;
+                        }
                         assert_eq!(payload["tools"][0]["name"],"store__lookup");
                         assert!(payload.get("metadata").is_none());
                         assert!(payload.get("max_output_tokens").is_none());
@@ -6229,6 +6354,40 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
         assert_eq!(h["output_limit"], Value::Null);
         assert_eq!(h["ignored_output_limit"], 12);
     }
+
+    // A later turn on the same upgraded connection can be rate-limited
+    // independently of the handshake and previous successful response.
+    let started = bit_api::now();
+    let turn = json!({"type":"response.create","model":"local","input":"limited",
+        "max_output_tokens":12,"prompt_cache_key":"second"});
+    socket
+        .send(Message::Text(turn.to_string().into()))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(6), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(reply["type"], "error", "{reply}");
+    let row = s.get(&format!("admin/pool/accounts/{aid}")).await;
+    let until = row["account"]["upstream_until"].as_i64().unwrap();
+    assert!((started + 60..=bit_api::now() + 60).contains(&until));
+    assert_eq!(row["account"]["schedulable"], false);
+    close(&s.get("me").await["balance"], before - 0.12);
+
+    // Expire only this fixture's cooldown before the separate RPM probe.
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE accounts SET upstream_until=0,upstream_reason='' WHERE id=? AND upstream_until=?",
+                rusqlite::params![aid, until],
+            )
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -6305,6 +6464,281 @@ async fn staff_cases_unmatched_statements_and_two_party_chargebacks() {
             .unwrap(),
         1
     );
+}
+
+type ResponseSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn response_socket(s: &TestSite) -> ResponseSocket {
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+    let url = format!("{}/v1/responses", s.root.replace("http://", "ws://"));
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", s.key).parse().unwrap(),
+    );
+    connect_async(req).await.unwrap().0
+}
+
+fn response_turn(input: &str) -> tokio_tungstenite::tungstenite::Message {
+    tokio_tungstenite::tungstenite::Message::Text(
+        json!({"type":"response.create","model":"local","input":input,"max_output_tokens":10})
+            .to_string()
+            .into(),
+    )
+}
+
+async fn expect_response_overload(socket: &mut ResponseSocket) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let frame = socket.next().await.unwrap().unwrap();
+    let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["error"]["code"], 429);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("待处理")
+    );
+    assert!(matches!(
+        socket.next().await,
+        Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1013
+    ));
+}
+
+async fn check_full_response_queue(s: &TestSite, overflow: bool) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    use tokio_tungstenite::tungstenite::Message;
+    // The audit writes to the independent vault before booking. Keep the
+    // wallet locked until the server has ended the connection.
+    s.app
+        .db
+        .run(|c| {
+            db::put_setting(
+                c,
+                "inspection",
+                &json!({"enabled":true,"groups":[1],"hours":1,"until":bit_api::now()+3600}),
+            )
+        })
+        .await
+        .unwrap();
+    let vault = s.vault();
+    let mut socket = response_socket(s).await;
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = s.app.db.run(move |c| {
+        db::write(c, |_| {
+            locked.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        })
+    });
+    let (result, ()) = tokio::join!(writer, async {
+        ready.await.unwrap();
+        socket.send(response_turn("queued")).await.unwrap();
+        timeout(Duration::from_secs(4), async {
+            while db::scalar(&vault, "SELECT count(*) FROM inspection", []).unwrap() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            for _ in 0..32 {
+                socket.feed(response_turn("never admitted")).await.unwrap();
+            }
+            // A full queue must still process control frames.
+            socket
+                .send(Message::Ping(Default::default()))
+                .await
+                .unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Pong(_)))));
+            if overflow {
+                socket.send(response_turn("one too many")).await.unwrap();
+                expect_response_overload(&mut socket).await;
+            } else {
+                socket.close(None).await.unwrap();
+                assert!(matches!(
+                    socket.next().await,
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+                ));
+            }
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+    });
+    result.unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let page = s.get("usage").await;
+            if page["total"] != 0 {
+                assert_eq!(page["total"], 1);
+                let snap = &page["recent"][0]["pricing_snapshot"];
+                assert_eq!(snap["end_reason"], "rejected");
+                assert_eq!(snap["failure_reason"], "客户端已断开");
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(c, "SELECT count(*) FROM wallet_holds", []))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn response_websocket_overload_explicitly_closes_and_cancels_booking() {
+    let s = TestSite::new().await;
+    check_full_response_queue(&s, true).await;
+    close(&s.get("billing").await["balance"], 1.);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.);
+}
+
+#[tokio::test]
+async fn response_websocket_close_cancels_booking_and_pipelined_turns_stay_ordered() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::Message;
+    let s = TestSite::new().await;
+    check_full_response_queue(&s, false).await;
+    let mut socket = response_socket(&s).await;
+    timeout(Duration::from_secs(10), async {
+        socket.send(response_turn("wait")).await.unwrap();
+        s.mock.inside.notified().await;
+        socket.send(Message::Text("{}".into())).await.unwrap();
+        socket.send(response_turn("next")).await.unwrap();
+        // Pong proves both texts were read before the first response arrived.
+        socket
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Pong(_)))));
+        assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+        s.mock.go.notify_one();
+        for expected in ["response.completed", "error", "response.completed"] {
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if matches!(event["type"].as_str(), Some("response.completed" | "error")) {
+                    assert_eq!(event["type"], expected, "{event}");
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    socket.close(None).await.unwrap();
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    close(&s.get("billing").await["balance"], 0.40);
+}
+
+#[tokio::test]
+async fn response_websocket_close_during_output_settles_late_usage() {
+    check_interrupted_response_usage(false).await;
+}
+
+#[tokio::test]
+async fn response_websocket_overload_by_bytes_settles_late_usage() {
+    check_interrupted_response_usage(true).await;
+}
+
+async fn check_interrupted_response_usage(overflow: bool) {
+    use futures_util::{SinkExt, StreamExt, stream};
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let s = TestSite::new().await;
+    let release = Arc::new(Notify::new());
+    let wait = release.clone();
+    let address = spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            let first = json!({"choices":[{"delta":{"content":"partial"}}]});
+            let chunks = stream::iter([Ok::<_, std::io::Error>(format!("data: {first}\n\n"))])
+                .chain(stream::once(async move {
+                    wait.notified().await;
+                    let tail = json!({
+                        "choices":[], "usage":{"prompt_tokens":100,"completion_tokens":7}
+                    });
+                    Ok(format!("data: {tail}\n\ndata: [DONE]\n\n"))
+                }));
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(chunks),
+            )
+        }),
+    ))
+    .await;
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE channels SET base_url=? WHERE name='demo'",
+                [format!("{address}/v1")],
+            )
+        })
+        .await
+        .unwrap();
+
+    let mut socket = response_socket(&s).await;
+    timeout(Duration::from_secs(10), async {
+        socket.send(response_turn("hello")).await.unwrap();
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_ne!(event["type"], "error", "{event}");
+            if event["type"] == "response.output_text.delta" {
+                assert_eq!(event["delta"], "partial");
+                break;
+            }
+        }
+        // Only release upstream usage after the gateway ends the session.
+        // Waiting on upstream alone would deadlock here until its idle timeout.
+        if overflow {
+            // Each turn fits in a single frame. Together they exceed 8 MiB.
+            let large = response_turn(&"x".repeat(4 << 20));
+            socket.send(large.clone()).await.unwrap();
+            socket.send(large).await.unwrap();
+            expect_response_overload(&mut socket).await;
+        } else {
+            socket.close(None).await.unwrap();
+            assert!(matches!(
+                socket.next().await,
+                None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+            ));
+        }
+        release.notify_one();
+        loop {
+            let page = s.get("usage").await;
+            if page["total"] != 0 {
+                assert_eq!(page["total"], 1);
+                let log = &page["recent"][0];
+                assert_eq!(log["pricing_snapshot"]["end_reason"], "client_gone");
+                assert_eq!(log["token_source"], "upstream");
+                assert_eq!(log["input_tokens"], 100);
+                assert_eq!(log["output_tokens"], 7);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let billing = s.get("billing").await;
+    close(&billing["balance"], 0.886);
+    close(&billing["reserved"], 0.);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.114);
 }
 
 #[tokio::test]
@@ -7053,6 +7487,43 @@ async fn marketplace_page_agent_middleware() {
     s.operate(mw, "enable", json!({})).await;
     let reply = value(s.call("mw-test", "hello", false, 2).send().await.unwrap()).await;
     assert_eq!(reply["tag"], "test", "{reply}");
+}
+
+#[tokio::test]
+async fn middleware_hidden_text_is_not_estimated_after_disconnect() {
+    let s = TestSite::new().await;
+    let script = r#"
+        export function onRequest(body) { return body }
+        export function onEvent(body) {
+            if (body.choices?.[0]?.delta?.content?.startsWith('hidden')) return null
+            return body
+        }
+    "#;
+    let mw = &s.install_local("middleware", "1.0.0", script, false).await["extension"];
+    s.operate(mw, "options", json!({})).await;
+    s.operate(mw, "enable", json!({})).await;
+    let log = cancel_chat_before_tail(
+        &s,
+        "middleware-cancel",
+        "/v1/chat/completions",
+        &[
+            json!({"choices":[{"index":0,"delta":{"content":"ok"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"hidden ".repeat(100)}}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":100}}),
+        ],
+        "[DONE]",
+    )
+    .await;
+    assert_eq!(
+        log["pricing_snapshot"]["end_reason"], "client_gone",
+        "{log}"
+    );
+    assert_eq!(log["token_source"], "estimate");
+    assert_eq!(log["input_tokens"], 100);
+    assert_eq!(log["output_tokens"], 1);
+    close(&log["actual_cost"], 0.102);
+    close(&s.get("billing").await["balance"], 0.898);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.102);
 }
 
 #[tokio::test]

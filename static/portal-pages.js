@@ -1355,7 +1355,8 @@
       });
       const views = computed(()=>choiceList(walletViews).filter(v=>v.value!=="pending" || staff || summary.value?.pending)
         .map(v=>v.value==="pending" && summary.value?.pending ? {...v,label:v.label+" ("+summary.value.pending+")"}:v));
-      let version = 0, query = input.value;
+      let version = 0, query = input.value, closed = false;
+      onUnmounted(()=>{ closed=true; version++; });
       const loading = ref(true), error = ref("");
       const reload = async (refreshBalance = false) => {
         const id = ++version;
@@ -1384,15 +1385,34 @@
       const show = (key, term="") => {
         view.value=key; page.value=1; query=input.value=term.trim(); return reload();
       };
+      // 预占单与资金申请各自编号。切换账页或刷新后，旧行不能成为另一种操作的目标。
+      const canAct = (kind,row) => {
+        if (closed || loading.value || error.value) return false;
+        if (kind==="apply") return canApply;
+        if (!canReview || row?.state!=="pending" || !response.value.items.includes(row)) return false;
+        if (kind==="retry") return ["holds","pending"].includes(view.value);
+        return ["approve","reject"].includes(kind) && view.value==="changes"
+          && props.actor!==row.actor && props.actor!==props.uid;
+      };
       const open = (kind, row, intent) => {
+        if (busy.value || modal.value || !canAct(kind,row)) return;
         Object.assign(form,{action:intent==="grant"?"grant":"adjust",amount:null,reason:"",model:"",expires:null,product:null,start:null});
         modal.value = {kind,row,intent,version:response.value.version};
       };
       const submit = async() => {
-        if (busy.value) return;
+        if (closed || busy.value || !modal.value) return;
         const {kind,row,version} = modal.value;
+        if (!canAct(kind,row) || version!==response.value.version) {
+          modal.value=null;
+          return msg.warning("账户记录已变化，请重新核对后操作");
+        }
         const reason = form.reason.trim();
         if (!reason && kind!=="retry") return msg.warning("请填写处理依据");
+        const target = kind==="retry" ? row.request_id : kind==="apply" ? "" : String(row.id);
+        const inspect = (term=target) => {
+          modal.value=null;
+          return show(kind==="retry"?"holds":"changes",term);
+        };
         busy.value=true;
         try {
           if (kind==="apply"){
@@ -1409,18 +1429,37 @@
               if(!form.expires || form.expires<=Date.now()) return msg.warning("请设置未来的到期时间");
               payload.expires_at=Math.floor(form.expires/1000); payload.model=form.model.trim() || null;
             }
-            await api("POST","/ops/funds/changes",payload);
+            const result = await api("POST","/ops/funds/changes",payload);
+            if (closed) return;
+            P.restoreRecordIds(result,["id"]);
+            if (result.state!=="pending" || !P.userIdValue(result.id)) throw Error("未收到有效的申请编号");
             msg.success("申请已提交，等待其他管理员复核");
+            await inspect(String(result.id));
           } else if(kind==="retry"){
             const result = await api("POST","/ops/funds/retry/"+row.id);
+            if (closed) return;
+            P.restoreRecordIds(result,["usage_id"]);
+            if (!P.userIdValue(result.usage_id)) throw Error("未收到有效的用量编号");
             msg.success("已结算至用量记录 #"+result.usage_id);
+            await inspect();
           } else {
-            await api("POST","/ops/funds/changes/"+row.id+"/decision",{approve:kind==="approve",note:reason});
+            const result = await api("POST","/ops/funds/changes/"+row.id+"/decision",{approve:kind==="approve",note:reason});
+            if (closed) return;
+            if (result.state!==(kind==="approve"?"approved":"rejected")) throw Error("未收到有效的复核结果");
             msg.success(kind==="approve"?"申请已生效":"已驳回");
+            await inspect();
           }
-          modal.value=null;
-          await show(kind==="retry"?"holds":"changes",kind==="retry"?row.request_id:"");
-        } catch(e) { msg.error(e.message); } finally { busy.value=false; }
+        } catch(e) {
+          if (closed) return;
+          // 并发复核或写入回执丢失时只查结果，不重发申请或沿用旧确认框。
+          if (e.status===409 && kind!=="apply") {
+            msg.error(e.message);
+            await inspect();
+          } else if (!e.status || e.status>=500) {
+            msg.warning("提交结果未确认，请先核对"+(kind==="retry"?"调用结算":"资金变动")+"，避免重复操作");
+            await inspect();
+          } else msg.error(e.message);
+        } finally { busy.value=false; }
       };
       const saveWarning = async() => {
         if (warning.value == null || warning.value < 0) return msg.warning("请输入非负金额");
@@ -1444,7 +1483,7 @@
   <checkout v-if="!staff" ref="cashier" @changed="reload(true)"/>
   <div v-if="staff" class="heading-line">
   <h2 class="console-section-title">账户 #{{uid}}</h2>
-  <n-button v-if="canApply" type="primary" @click="open('apply')">新建资金申请</n-button>
+  <n-button v-if="canApply" type="primary" :disabled="loading || busy" @click="open('apply')">新建资金申请</n-button>
 </div>
 <MetricSection label="账户余额" :items="[
   {label:'可用余额',icon:'wallet',value:usd(bal.available)},
@@ -1532,7 +1571,8 @@
     <div v-if="['changes','grants'].includes(view) && input" class="ops-line">
       筛选编号 #{{input}} <n-button size="small" @click="show(view)">查看全部</n-button>
     </div>
-    <template v-if="view==='trend'">
+    <p v-if="loading" role="status">正在查询账户记录…</p>
+    <template v-else-if="view==='trend'">
       <p class="console-section-note">北京时间，按实际发生日汇总。预占和释放不会改变账面余额。</p>
       <div class="wallet-scroll"><table class="wallet-trend"><thead><tr><th>日期</th><th>预占</th><th>释放</th><th>调用实扣</th><th>账本净变动</th></tr></thead>
         <tbody><tr v-for="t in bal.trend" :key="t.day"><td>{{day(t.day)}}</td><td>{{usd(t.reserved)}}</td>
@@ -1659,7 +1699,7 @@
         </div>
       </div>
     </template>
-    <div v-if="view!=='trend' && data.total" class="ops-line ops-footer">
+    <div v-if="!loading && view!=='trend' && data.total" class="ops-line ops-footer">
       <span>共 {{data.total}} 条 · 第 {{page}} 页</span>
       <n-button size="small" :disabled="page===1" @click="pageTo(page-1)">上一页</n-button>
       <n-button size="small" :disabled="page*20>=data.total" @click="pageTo(page+1)">下一页</n-button>
@@ -1727,7 +1767,9 @@
         filter={q:q.value.trim(),request_id:rid.value.trim(),queue:queue.value};
         selected.value=null; page.value=1; f.reload();
       };
-      const open = uid => {selected.value=uid;};
+      const open = uid => {
+        if (!f.loading.value && !f.error.value && d.value.items.some(r=>r.id===uid)) selected.value=uid;
+      };
       const back = ()=>{ selected.value=null; invalidTarget.value=false; direct.value=false; initialAction.value=null; f.reload(); };
       return {...f,d,selected,invalidTarget,q,rid,queue,queues,search,open,back,page,initialAction,usd:usdDetail,
         initial:()=>direct.value?initialView:filter.queue==="changes"?"changes":filter.queue==="pending"?"pending":"holds",
@@ -1750,12 +1792,12 @@
           <strong v-if="r.debt>1e-12">当前欠费 {{usd(r.debt)}}</strong>
         </div>
         <div>待复核 {{r.changes}} 笔</div><div>待补结算 {{r.pending}} 笔</div>
-        <n-button size="small" @click="open(r.id)">查看钱包</n-button>
+        <n-button size="small" :disabled="loading" @click="open(r.id)">查看钱包</n-button>
       </div>
       <div v-if="d.total" class="ops-line ops-footer">
         共 {{d.total}} 个账户 · 第 {{page}} 页
-        <n-button size="small" :disabled="page===1" @click="pageTo(page-1)">上一页</n-button>
-        <n-button size="small" :disabled="page*20>=d.total" @click="pageTo(page+1)">下一页</n-button>
+        <n-button size="small" :disabled="loading || page===1" @click="pageTo(page-1)">上一页</n-button>
+        <n-button size="small" :disabled="loading || page*20>=d.total" @click="pageTo(page+1)">下一页</n-button>
       </div>
     </section>
     <template v-else-if="d.actor">

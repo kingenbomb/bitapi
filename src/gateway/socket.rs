@@ -136,6 +136,7 @@ impl Session {
             .map_err(|_| failed())?;
         let session = self.clone();
         let idle = Duration::from_secs(route.timeout);
+        let (app, route) = (app.clone(), route.clone());
         let stream = async_stream::stream! {
             let mut deadline=Clock::now()+idle;
             while let Ok(Some(Ok(msg)))=timeout_at(deadline,socket.next()).await {
@@ -151,6 +152,9 @@ impl Session {
                 let done=codex::terminal(&value);
                 let frame=Bytes::from(codex::frame(&value));
                 let Ok(done)=done else {
+                    if let Some(until) = cooldown::websocket_error(&value, now()) {
+                        diagnostics::rejected(&app, &route, 429, Some(until)).await;
+                    }
                     yield Ok::<_,std::io::Error>(frame);
                     break
                 };

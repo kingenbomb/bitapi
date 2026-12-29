@@ -181,13 +181,21 @@ pub(super) async fn ping(
     app: &App,
     r: &mut Route,
     before: &mut Value,
+    model: &str,
     prompt: &str,
     max: i64,
 ) -> Result<Value> {
     let renewal = prepare_renewal(r, None);
     // A transport can refresh its credential before the model request fails.
     // Still verify that transition before the monitor records the failure.
-    let report = probe(app, r, prompt, max, "auto", false, renewal.clone()).await;
+    let options = ProbeOptions {
+        model,
+        before: Some(before),
+        target: None,
+        endpoint: "auto",
+        stream: false,
+    };
+    let report = probe(app, r, prompt, max, options, renewal.clone()).await;
     let success = report.as_ref().is_ok_and(|v| v["ok"] == true);
     accept_renewal(r, before, renewal, success)?;
     match report {
@@ -208,15 +216,49 @@ pub(super) async fn ping(
     }
 }
 
+struct ProbeOptions<'a> {
+    model: &'a str,
+    before: Option<&'a Value>,
+    target: Option<&'a ProbeTarget>,
+    endpoint: &'a str,
+    stream: bool,
+}
+
+impl ProbeOptions<'_> {
+    async fn can_retry(&self, app: &App, r: &Route) -> bool {
+        let worker = app.clone();
+        let route = r.clone();
+        let model = self.model.to_owned();
+        let before = self.before.cloned();
+        let online_only = self.target.is_none_or(|t| t.online_only);
+        let aid = self.target.map(|t| t.aid);
+        let deadline = self.target.and_then(|t| t.deadline);
+        let allowed = app
+            .db
+            .run(move |c| {
+                read_snapshot(c, |tx| {
+                    check_query_budget(tx, deadline)?;
+                    let audience = || aid.map_or(RouteFor::Monitor, RouteFor::AdminTest);
+                    check_probe(tx, &route, &model, audience(), online_only, before.as_ref())?;
+                    retry_route_available(tx, &worker, &route, &model, audience(), online_only)
+                })
+            })
+            .await;
+        matches!(allowed, Ok(true)) && check_deadline(deadline).is_ok()
+    }
+}
+
 async fn probe(
     app: &App,
     r: &Route,
     prompt: &str,
     max: i64,
-    endpoint: &str,
-    stream: bool,
+    options: ProbeOptions<'_>,
     renewal: Option<market::Renewal>,
 ) -> Result<Value> {
+    let ProbeOptions {
+        endpoint, stream, ..
+    } = options;
     let responses = endpoint == "responses" || endpoint == "auto" && r.responses_upstream;
     let mut input = json!({"model":r.mapped,"messages":[{"role":"user","content":prompt}],"max_tokens":max,"stream":stream});
     channels::apply_param_override(&mut input, &r.param_override);
@@ -252,7 +294,16 @@ async fn probe(
             _ if responses => (r.url.clone(), super::codex::responses_request(&input)?),
             _ => (r.url.clone(), input),
         };
-        compatible_request(app, r, &url, payload, None, !responses, PROBE_LIMIT).await?
+        compatible_request(
+            app,
+            r,
+            &url,
+            payload,
+            None,
+            || (!responses).then(|| options.can_retry(app, r)),
+            PROBE_LIMIT,
+        )
+        .await?
     };
     if !response.status().is_success() {
         let code = response.status().as_u16();
@@ -1299,9 +1350,16 @@ async fn run_probe(
     let end = start + Duration::from_secs(30);
     let renewal = prepare_renewal(&mut r, Some(target.deadline.map_or(end, |d| d.min(end))));
     let max = if target.aid.is_some() { 256 } else { 32 };
+    let options = ProbeOptions {
+        model: &model,
+        before: before.as_ref(),
+        target: Some(&target),
+        endpoint,
+        stream,
+    };
     let mut report = match tokio::time::timeout_at(
         end.into(),
-        probe(app, &r, prompt, max, endpoint, stream, renewal.clone()),
+        probe(app, &r, prompt, max, options, renewal.clone()),
     )
     .await
     {

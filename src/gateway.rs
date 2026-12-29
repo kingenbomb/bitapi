@@ -1336,14 +1336,15 @@ impl RequestState {
         self.count_choices(v);
         Ok(true)
     }
-    fn record_response(&mut self, result: &Value) -> Result<()> {
-        let deltas = std::mem::take(&mut self.out.output);
-        let mut chat = codex::completion(result)?;
-        self.record(&mut chat)?;
-        self.count_choices(&chat);
-        if self.out.output.is_empty() {
-            self.out.output = deltas;
-        }
+    fn record_response(
+        &mut self,
+        result: &Value,
+        delivered: &mut codex::DeliveredOutput,
+    ) -> Result<()> {
+        // A native item may have no Chat equivalent. Reconcile the final
+        // items with the same per-part prefixes used for streaming deltas.
+        delivered.complete(result, &mut self.out.output)?;
+        self.record(&mut json!({"usage":codex::usage(&result["usage"])}))?;
         // Native clients can receive tools and encrypted reasoning that have
         // no Chat representation. Never count these on a translated route.
         if self.delivered_choices.is_empty()
@@ -1357,7 +1358,7 @@ impl RequestState {
         Ok(())
     }
     fn complete_chat(&self, bridge: &mut Bridge) -> Result<(String, Value)> {
-        let estimate = if self.out.usage.is_null() {
+        let estimate = if pricing::Usage::output_count(&self.out.usage).is_none() {
             wallet::tokens(&self.out.output)
         } else {
             0
@@ -1478,13 +1479,19 @@ impl RequestState {
         let mut parser = Events::default();
         let mut decoder = codex::Decoder::default();
         let mut response_usage = codex::StreamUsage::default();
+        let mut delivered = codex::DeliveredOutput::default();
+        let mut accepted_len = 0;
+        let mut accepted_chat = (!hooks.is_empty()).then(String::new);
+        let mut remaining = Bytes::new();
+        let mut bare_error = false;
         let mut terminal = None;
-        let reason = 'read: loop {
+        let mut reason = 'read: loop {
             let chunk = tokio::select! {
+                biased;
                 _=tx.closed()=>break "client_gone",
                 item=stream.next()=>match item{Some(Ok(bytes))=>bytes,Some(Err(e))=>break if e.is_timeout(){"idle_timeout"}else{"scanner_error"},None=>break "eof"}
             };
-            for &byte in chunk.iter() {
+            for (offset, &byte) in chunk.iter().enumerate() {
                 let event = match parser.push(byte) {
                     Ok(Some(data)) => data,
                     Ok(None) => continue,
@@ -1512,7 +1519,11 @@ impl RequestState {
                     }
                     let done = match codex::terminal(&value) {
                         Ok(v) => v,
-                        Err(e) => break 'read self.stream_error(e),
+                        Err(e) => {
+                            bare_error = value["type"] == "error" && value["response"].is_null();
+                            remaining = chunk.slice(offset + 1..);
+                            break 'read self.stream_error(e);
+                        }
                     };
                     if wire == Wire::Responses {
                         if let Some(names) = &names {
@@ -1522,7 +1533,8 @@ impl RequestState {
                             value["response"]["model"] = json!(self.ticket.model)
                         }
                         if done {
-                            if let Err(e) = self.record_response(&value["response"]) {
+                            if let Err(e) = self.record_response(&value["response"], &mut delivered)
+                            {
                                 break 'read self.stream_error(e);
                             }
                             if self.delivered_choices.is_empty() {
@@ -1532,29 +1544,9 @@ impl RequestState {
                             terminal = Some((codex::frame(&value), value["response"].take()));
                             break 'read "done";
                         }
-                        // Some compatible servers send a final text part
-                        // without preceding deltas. Do not count it twice.
-                        let part = match text(&value["type"]) {
-                            "response.output_text.done"
-                            | "response.reasoning_summary_text.done"
-                            | "response.reasoning_text.done"
-                                if self.out.output.is_empty() =>
-                            {
-                                text(&value["text"])
-                            }
-                            "response.refusal.done" if self.out.output.is_empty() => {
-                                text(&value["refusal"])
-                            }
-                            _ => text(&value["delta"]),
-                        };
-                        if !part.is_empty() {
-                            self.out
-                                .first
-                                .get_or_insert_with(|| self.started.elapsed().as_millis() as i64);
-                            self.out.output.push_str(part);
-                            if self.out.output.len() > 16 * 1024 * 1024 {
-                                break 'read self.stream_error(Error::upstream("上游内容过长"));
-                            }
+                        let has_output = delivered.observe(&value, &mut self.out.output);
+                        if self.out.output.len() > 16 * 1024 * 1024 {
+                            break 'read self.stream_error(Error::upstream("上游内容过长"));
                         }
                         match tokio::time::timeout(
                             Duration::from_secs(30),
@@ -1563,12 +1555,19 @@ impl RequestState {
                         .await
                         {
                             Ok(Ok(())) => {
-                                if self.out.partial_units == 0 && !part.trim().is_empty() {
+                                accepted_len = self.out.output.len();
+                                if has_output {
+                                    self.out.first.get_or_insert_with(|| {
+                                        self.started.elapsed().as_millis() as i64
+                                    });
                                     self.out.partial_units = 1;
                                 }
                                 continue;
                             }
-                            _ => break 'read "client_gone",
+                            _ => {
+                                remaining = chunk.slice(offset + 1..);
+                                break 'read "client_gone";
+                            }
                         }
                     }
                     value = match decoder.chat(&value, &self.ticket.model, done) {
@@ -1580,6 +1579,7 @@ impl RequestState {
                 } else {
                     false
                 };
+                let start = self.out.output.len();
                 if let Err(e) = self.record(&mut value) {
                     break 'read self.stream_error(e);
                 }
@@ -1613,18 +1613,46 @@ impl RequestState {
                 match tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(item))).await {
                     Ok(Ok(())) => {
                         if bridge.has_output() {
+                            accepted_len = self.out.output.len();
+                            if let Some(accepted) = &mut accepted_chat {
+                                accepted.push_str(&self.out.output[start..]);
+                            }
                             self.out.partial_units = self.delivered_choices.len() as i64;
                         }
                     }
-                    _ => break 'read "client_gone",
+                    _ => {
+                        remaining = chunk.slice(offset + 1..);
+                        break 'read "client_gone";
+                    }
                 }
                 if done {
                     break 'read "done";
                 }
             }
         };
+        if reason == "client_gone" {
+            if let Some(accepted) = accepted_chat
+                && native != Some(Wire::Responses)
+            {
+                self.out.output = accepted;
+            } else {
+                self.out.output.truncate(accepted_len);
+            }
+        }
+        if !self.shared && (bare_error || reason == "client_gone" && self.out.partial_units > 0) {
+            let tail = if native.is_some() {
+                usage::Tail::Responses(&mut response_usage)
+            } else {
+                usage::Tail::Chat(&mut self.out.usage)
+            };
+            if let Err(error) = tail.read(&mut parser, remaining, &mut stream).await
+                && !bare_error
+            {
+                reason = self.stream_error(error);
+            }
+        }
         if reason != "done"
-            && let Some(usage) = response_usage.interrupted(reason == "client_gone")
+            && let Some(usage) = response_usage.interrupted()
         {
             self.out.usage = usage;
         }
@@ -1853,16 +1881,17 @@ async fn choose_probe(
     app: &App,
     pending: &mut std::collections::HashSet<scheduler::Target>,
     previous: &Route,
-    request: &Arc<Call>,
+    request: &Invocation,
     ticket: &Ticket,
     requirements: &RouteRequirements,
 ) -> Result<(Route, Permit, Option<String>)> {
-    if pending.is_empty() {
+    if pending.is_empty() || request.client.is_closed() {
         return Err(no_route());
     }
     let mut remaining = std::mem::take(pending);
     let worker = app.clone();
-    let q = request.clone();
+    let q = request.call.clone();
+    let client = request.client.clone();
     let owner = (ticket.uid, ticket.kid, int(&ticket.group["id"]));
     let check_ttl = ticket.price["price_rules"]["cache_write_1h_price"].is_number();
     let overrides = previous.param_override.clone();
@@ -1903,6 +1932,11 @@ async fn choose_probe(
                     };
                     let (allowed, token) = channels::claim_probe(tx, &route.name)?;
                     if allowed {
+                        // A disconnect while waiting for the database must
+                        // roll back the lease and provisional account RPM.
+                        if client.is_closed() {
+                            return Err(Error::bad("客户端已断开"));
+                        }
                         remaining.remove(&scheduler::Target::from(&route));
                         return Ok((route, slot, token, remaining));
                     }
@@ -1912,6 +1946,12 @@ async fn choose_probe(
             })
         })
         .await?;
+    // The blocking transaction may have committed just before disconnect.
+    // Release its lease without starting or counting a second attempt.
+    if request.client.is_closed() {
+        channels::release_probe(app, route.name, token).await;
+        return Err(Error::bad("客户端已断开"));
+    }
     *pending = rest;
     route.mark_probe_dispatched();
     Ok((route, slot, token))
@@ -2046,15 +2086,114 @@ enum Upload<'a> {
     ImageEdit(&'a image_edit::Upload),
 }
 
+// A stream-required retry reuses the dispatched account's permit, RPM and
+// hold. Look up its current eligibility without claiming another candidate.
+fn retry_route_available(
+    tx: &Connection,
+    app: &App,
+    route: &Route,
+    model: &str,
+    audience: RouteFor<'_>,
+    online_only: bool,
+) -> Result<bool> {
+    let mut target = channels::load_for_probe(tx, &route.name)?;
+    if target.channel["plugin_blocked"] == true {
+        return Ok(false);
+    }
+    if !online_only {
+        // Explicit admin tests can include an offline channel.
+        target.channel["disabled"] = json!(false);
+    }
+    let mut found = false;
+    visit_routes(tx, audience, model, "chat", [target.channel], |current| {
+        found = current.aid == route.aid
+            && current.injected == route.injected
+            && current.identity == route.identity
+            && current.secret == route.secret
+            && current.provider == route.provider
+            && current.mapped == route.mapped
+            && current.url == route.url
+            && current.proxy == route.proxy
+            && current.headers == route.headers
+            && current.param_override == route.param_override
+            && current.responses_upstream == route.responses_upstream
+            && current.timeout == route.timeout
+            && current.shared == route.shared
+            && current.multiplier == route.multiplier
+            && app.scheduler.injected_ready(&current);
+        !found
+    })?;
+    Ok(found)
+}
+
+struct LiveAttempt<'a> {
+    request: &'a Invocation,
+    ticket: &'a Ticket,
+    probe_token: Option<&'a str>,
+}
+
+impl LiveAttempt<'_> {
+    async fn can_retry(&self, app: &App, route: &Route) -> bool {
+        if self.request.client.is_closed() {
+            return false;
+        }
+        let route = route.clone();
+        let worker = app.clone();
+        let call = self.request.call.clone();
+        let owner = (
+            self.ticket.uid,
+            self.ticket.kid,
+            int(&self.ticket.group["id"]),
+        );
+        let token = self.probe_token.map(str::to_owned);
+        let allowed = app
+            .db
+            .run(move |c| {
+                read_snapshot(c, |tx| {
+                    let who = Identity::load(tx, &call, &worker)?;
+                    if owner != (who.uid, who.kid, int(&who.group["id"])) {
+                        return Ok(false);
+                    }
+                    let model = required(&call.body, "model")?;
+                    check_model(tx, &who, model)?;
+                    if channels::circuit_enabled(tx)? {
+                        let state = &channels::circuits(tx)?[&route.name];
+                        let at = now();
+                        // A half-open lease belongs to one in-flight attempt.
+                        let owns_lease = token.is_some()
+                            && token.as_deref() == state["probe_token"].as_str()
+                            && at >= int(&state["open_until"])
+                            && at - int(&state["probe_claimed_at"]) < channels::CIRCUIT_PROBE_LEASE;
+                        if !owns_lease
+                            && channels::circuit_gate(state, at) != channels::CircuitGate::Allow
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    retry_route_available(
+                        tx,
+                        &worker,
+                        &route,
+                        model,
+                        RouteFor::User(&who.group, None),
+                        true,
+                    )
+                })
+            })
+            .await;
+        matches!(allowed, Ok(true)) && !self.request.client.is_closed()
+    }
+}
+
 // Share the exact transport and bounded stream-required retry with admin
 // probes. A different HTTP status is handled by the ordinary routing path.
-async fn compatible_request(
+async fn compatible_request<F: Future<Output = bool>>(
     app: &App,
     route: &Route,
     url: &str,
     mut payload: Value,
     upload: Option<Upload<'_>>,
-    allow_stream_retry: bool,
+    stream_retry: impl FnOnce() -> Option<F>,
     limit: usize,
 ) -> Result<reqwest::Response> {
     let client = route_client(app, route).await?;
@@ -2082,14 +2221,17 @@ async fn compatible_request(
         .await
         .map_err(failure)?;
     let status = res.status();
-    if !allow_stream_retry || payload["stream"] == true || !matches!(status.as_u16(), 400 | 422) {
+    if payload["stream"] == true || !matches!(status.as_u16(), 400 | 422) {
         return Ok(res);
     }
+    let Some(recheck) = stream_retry() else {
+        return Ok(res);
+    };
     let trace = UpstreamTrace::from_response(&res);
     let raw = read_response_limit(res, 64 * 1024)
         .await
         .unwrap_or_default();
-    if !stream_required(status.as_u16(), &raw) {
+    if !stream_required(status.as_u16(), &raw) || !recheck.await {
         // The error body has been consumed. Preserve the upstream status
         // without retaining or reflecting any provider credentials.
         return Ok(axum::http::Response::builder()
@@ -2245,12 +2387,13 @@ impl UpstreamTrace {
 async fn send_attempt(
     app: &App,
     route: &mut Route,
-    cx: &Call,
+    live: LiveAttempt<'_>,
     image_edit: Option<&image_edit::Upload>,
     wire: Wire,
     kind: &str,
     mut attempt: Value,
 ) -> Result<reqwest::Response> {
+    let cx = &live.request.call;
     if route.provider.starts_with("site-") {
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
@@ -2315,7 +2458,10 @@ async fn send_attempt(
         &url,
         attempt,
         upload,
-        kind == "chat" && !route.responses_upstream,
+        || {
+            (kind == "chat" && !route.responses_upstream && !live.request.client.is_closed())
+                .then(|| live.can_retry(app, route))
+        },
         64 * 1024 * 1024,
     )
     .await
@@ -2756,7 +2902,11 @@ async fn forward(
         let result = send_attempt(
             &app,
             &mut route,
-            &cx,
+            LiveAttempt {
+                request,
+                ticket: &ticket,
+                probe_token: probe_token.as_deref(),
+            },
             image_edit.as_ref(),
             wire,
             kind,
@@ -2803,7 +2953,7 @@ async fn forward(
         }
         if retryable
             && let Ok((other, acquired, token)) =
-                choose_probe(&app, &mut pending, &route, &cx, &ticket, &requirements).await
+                choose_probe(&app, &mut pending, &route, request, &ticket, &requirements).await
         {
             // Only a transient failure of the original binding preserves it.
             // A later 503 cannot undo an earlier credential rejection.
@@ -2976,7 +3126,7 @@ async fn forward(
         };
     }
     let recorded = if direct {
-        ctx.record_response(&v)
+        ctx.record_response(&v, &mut codex::DeliveredOutput::default())
     } else {
         ctx.record(&mut v)
     };
@@ -3625,6 +3775,7 @@ pub(crate) async fn probe(
                 app,
                 &mut route,
                 &mut before,
+                &model,
                 text(&options["prompt"]),
                 int(&options["max_tokens"]),
             )
