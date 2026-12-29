@@ -8,6 +8,11 @@ fn invalid() -> Error {
     Error::upstream("原生响应缺少完整结果")
 }
 fn input(body: &Value) -> Result<Value> {
+    // Channel overrides run after route selection. A legacy call has no
+    // call_id to carry into Responses, so it cannot be silently translated.
+    if super::legacy_functions(body) {
+        return Err(Error::bad("旧版函数调用请使用 Chat Completions 上游"));
+    }
     let mut items = vec![];
     let mut instructions = vec![];
     for m in body["messages"]
@@ -611,6 +616,17 @@ impl ChatChoice {
                 append(&mut self.message[key], &delta[key])?;
             }
         }
+        if !delta["function_call"].is_null() {
+            let call = &delta["function_call"];
+            if !call.is_object() {
+                return Err(invalid());
+            }
+            for key in ["name", "arguments"] {
+                if !call[key].is_null() {
+                    append(&mut self.message["function_call"][key], &call[key])?;
+                }
+            }
+        }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let index = call["index"].as_u64().ok_or_else(invalid)?;
             let tool = self
@@ -809,6 +825,65 @@ pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_functions_cannot_be_dropped_by_channel_overrides_or_retries() {
+        assert!(!same_budget(&json!({}), &json!({"functions":null}), None));
+        for overrides in [
+            json!({"functions":[{"name":"lookup"}]}),
+            json!({"function_call":{"name":"lookup"}}),
+            json!({"messages":[{"role":"assistant","content":"hi",
+                "function_call":{"name":"lookup","arguments":"{}"}}]}),
+        ] {
+            let mut request = json!({"messages":[{"role":"user","content":"hello"}]});
+            channels::apply_param_override(&mut request, &overrides);
+            assert!(!same_budget(&json!({}), &overrides, None));
+            assert!(same_budget(&overrides, &overrides, None));
+            assert!(responses_request(&request).is_err());
+            assert!(anthropic::payload(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_function_fragments_survive_collection_and_translation() -> Result<()> {
+        let frames = [
+            json!({"delta":{"function_call":{"name":"look","arguments":""}}}),
+            json!({"delta":{"function_call":{"name":"up","arguments":"{\"n\":"}}}),
+            json!({"delta":{"function_call":{"arguments":"1}"}},"finish_reason":"function_call"}),
+        ];
+        let mut choice = ChatChoice::default();
+        for frame in &frames {
+            choice.feed(frame)?;
+        }
+        let collected = choice.complete(0)?;
+        let call = json!({"name":"lookup","arguments":"{\"n\":1}"});
+        assert_eq!(collected["message"]["function_call"], call);
+        assert_eq!(collected["finish_reason"], "function_call");
+        let both = json!({"function_call":call,"tool_calls":[{"id":"modern","function":call}]});
+        let mut calls = protocol::reply_functions(&both);
+        assert_eq!(calls.next(), Some((Some(&both["tool_calls"][0]), &call)));
+        assert!(calls.next().is_none());
+        for wire in [Wire::Messages, Wire::Responses] {
+            for source in [frames.as_slice(), std::slice::from_ref(&collected)] {
+                let mut bridge = Bridge::new(wire, &Value::Null, "m");
+                for frame in source {
+                    bridge.feed(&json!({"choices":[frame]}))?;
+                }
+                let (_, reply) = bridge.complete(&Value::Null, 0, 0)?;
+                if wire == Wire::Messages {
+                    assert_eq!(reply["stop_reason"], "tool_use");
+                    assert_eq!(reply["content"][0]["name"], "lookup");
+                    assert_eq!(reply["content"][0]["input"], json!({"n":1}));
+                } else {
+                    assert_eq!(reply["output"][0]["type"], "function_call");
+                    assert_eq!(reply["output"][0]["name"], "lookup");
+                    assert_eq!(reply["output"][0]["arguments"], call["arguments"]);
+                    assert!(!text(&reply["output"][0]["call_id"]).is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn chat_parts_and_reasoning_alias_survive_collection_and_translation() {

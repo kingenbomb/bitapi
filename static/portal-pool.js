@@ -92,7 +92,7 @@
       const page = ref(1), pageSize = ref(20), sort = reactive({ key: "id", order: "desc" });
       const selected = ref([]), allResults = ref(false), loading = ref(true), error = ref(""), updatedAt = ref(0);
       const busy = reactive(new Set()), autoSecs = ref(readPreference("auto", 0)), countdown = ref(autoSecs.value);
-      const defaultHidden = kind => ["id","week","groups","proxy","rate","created","note","last_used_at","priority","concurrency",
+      const defaultHidden = kind => ["id","week","groups","proxy","rate","created","note","last_used_at","priority",
         ...(kind==="key"?["account_expires_at","usage"]:[])];
       const layout = ref(readPreference("layout",window.innerWidth <= 760 ? "cards" : "list"));
       watch(layout,v=>writePreference("layout",v));
@@ -201,10 +201,10 @@
       };
       const affectsPage = (old, next, overlapping = false) => {
         const order = sort.key === "token_exp" ? "expires_at" : sort.key;
-        // The server already accounts for upstream limits in schedulable
-        // and status_label. Clearing a past timestamp changes neither.
+        // An overlapping pause can mask a limit in both label and readiness.
+        // Compare the snapshot flag so clearing an expired limit stays local.
         if ([order, "channel", "account_type", "status", "paused", "expired", "expiry_warning",
-              "schedulable", "temp_until", "status_label"].some(k => old[k] !== next[k])) return true;
+              "schedulable", "temp_until", "status_label", "upstream_limited"].some(k => old[k] !== next[k])) return true;
         if (filters.q && (old.name !== next.name || old.note !== next.note || old.identity !== next.identity)) return true;
         if (filters.privacy_mode && old.privacy_mode !== next.privacy_mode) return true;
         if (filters.group_id && !sameIds(old.group_ids, next.group_ids)) return true;
@@ -660,27 +660,24 @@
         if (!seconds) return "到期";
         return seconds >= 86400 ? Math.ceil(seconds / 86400) + "d" : seconds >= 3600 ? Math.ceil(seconds / 3600) + "h" : Math.ceil(seconds / 60) + "m";
       };
-      // 累计四指标。口径说明(2026-11-05 校准):
-      //   Token    = input + output + cache_read + cache_write,分母含缓存;
-      //              缓存单价通常只有输入价的 1/10,所以 Token 数会明显大于"按全价计费的输入"
-      //   账号计费 = 官方原价 × 账号倍率
-      //   用户计费 = 官方原价 × 分组倍率
-      // 两者乘的是**不同倍率**,不能相减当毛利。百分比一律对官方原价,那才是同一把尺子。
-      // 有上游账号归属才谈得上成本。后端 costed = 记了 account_cost 的行数。
-      const usedAccountCost = (r) => (r.total_usage || {}).costed > 0;
+      // costed counts recorded account_cost values, including an explicit zero.
+      const accountCost = u => !(u.costed > 0) ? "—" :
+        (u.costed < u.requests ? "部分 " : "") + usd(u.cost);
+      const costCoverage = u => !u.requests ? "暂无请求" : "已记录 " + nf(u.costed) + " / " + nf(u.requests) + " 次";
       const gptTotal = (r) => {
         const u = r.total_usage || {};
         const std = u.standard_cost || 0;
         const pct = (v) => std > 0 ? " (" + (v / std * 100).toFixed(1) + "%)" : "";
+        const cost = accountCost(u) + (u.costed > 0 && u.costed === u.requests ? pct(u.cost) : "");
         return h("div", { class: "pool-gpt-metrics", role: "group", "aria-label": "GPT 累计用量" }, [
           ["response", "请求", nf(u.requests), "requests",
            "累计请求 " + nf(u.requests)],
           ["database", "Token（含缓存读写）", compact(u.tokens), "tokens",
            "累计Token " + nf(u.tokens) + " · 含缓存读写,缓存单价通常仅为输入价的 1/10"],
-          ["wallet", "账号计费", usd(u.cost) + pct(u.cost), "account",
-           "累计账号计费 " + usd(u.cost) + pct(u.cost) + " · 官方原价 " + usd(std) + " × 账号倍率"],
+          ["wallet", "账号计费", cost, "account",
+           "累计账号计费 " + cost + " · " + costCoverage(u) + " · 官方原价 " + usd(std)],
           ["user", "用户计费", usd(u.user_cost) + pct(u.user_cost), "user",
-           "累计用户计费 " + usd(u.user_cost) + pct(u.user_cost) + " · 官方原价 " + usd(std) + " × 分组倍率"],
+           "累计用户计费 " + usd(u.user_cost) + pct(u.user_cost) + " · 官方原价 " + usd(std)],
         ].map(([icon, label, value, tone, tip]) => usageHint(tip,
           [ic(icon, 16), h("b", value)], { class: "pool-gpt-metric pool-gpt-metric-" + tone })));
       };
@@ -701,7 +698,7 @@
           h("span", { class: "pool-window-reset" }, [ic("clock", 12), resetText(window && window.reset_at)]),
         ], { class: "pool-gpt-window-hint", tip: [h("div", description), stats && (stats.requests || stats.tokens || stats.cost || stats.user_cost) ? h("div", { class: "pool-window-tip-stats" }, [
           h("span", "本站已记录请求 " + nf(stats.requests) + " · Token " + nf(stats.tokens)),
-          h("span", "账号计费 " + (stats.costed > 0 ? usd(stats.cost) : "—") +
+          h("span", "账号计费 " + accountCost(stats) + " · " + costCoverage(stats) +
             " · 用户计费 " + usd(stats.user_cost) + " · 官方原价 " + usd(stats.standard_cost)),
         ]) : null] });
       };
@@ -1080,6 +1077,23 @@
         { type: "divider", key: "divider" }, { key: "delete", label: "删除账号" },
       ];
       const stateLabel = P.poolStateLabel;
+      const capacity = (used, limit) => (used ?? 0) + " / " + (limit || "不限");
+      const atLimit = (used, limit) => limit > 0 && used >= limit;
+      const limitReason = r => r.upstream_reason || "上游限流";
+      const renderStatus = r => {
+        const tone = r.channel_loaded === false ? "warning" : r.paused ? "info" :
+          r.expired || r.status === "dead" ? "error" : r.upstream_limited || r.status_label === "临时暂停" ? "warning" :
+          (POOL_STATUS[r.status] || {}).type || "default";
+        const hint = r.upstream_limited ? limitReason(r) + " · 限流至 " + clock(r.upstream_until) :
+          r.last_error || r.temp_reason || stateLabel(r);
+        return h("div", { title: hint }, [
+          tag(tone, stateLabel(r)),
+          r.upstream_limited ? h("div", { class:"admin-warning" }, [
+            h("small", limitReason(r)), h("br"), h("small", "至 " + P.dayTime(r.upstream_until))
+          ]) : r.last_error ? h("div", { class: ["pool-error-snippet", { "is-capacity": r.last_error_kind === "capacity" }] },
+            r.last_error_kind === "capacity" ? "上游繁忙" : r.last_error) : null
+        ]);
+      };
       const allColumns = computed(() => [
         { type: "selection", key: "select", width: 38, fixed: "left" },
         { title: filters.pool_kind==="key"?"Key 名称":"账号名称", key: "name", width: 220, fixed: P.narrow.value ? undefined : "left", sorter: true, render: (r) =>
@@ -1092,21 +1106,19 @@
             h("span", { class: "pool-auth-badge" }, r.parent_account_id ? "Spark" : r.auth_mode==='personal_access_token'?'PAT':r.auth_mode==='agentIdentity'?'Agent':TYPE[r.account_type] || r.account_type)]),
           r.channel_type === "gpt" ? h("span", { class: "pool-plan-badge", title: "订阅到期：" + clock(r.subscription_expires_at) }, planLabel(r.plan_type)) : null,
           r.privacy_mode === "training_off" ? h("span", { class: "pool-privacy-badge" }, "Privacy") : null]) },
-        { title: "容量", key: "concurrency", width: 115, sorter: true, render: (r) => stack(h("span", { style: MONO }, "并发 " + r.inflight + " / " + (r.concurrency || "∞")), "RPM " + (r.current_rpm || 0) + " / " + (r.base_rpm || "∞")) },
-        { title: "状态", key: "status", width: 114, sorter: true, render: (r) => h("div", { title: r.last_error || r.temp_reason || stateLabel(r) }, [
-          tag(r.channel_loaded === false ? "warning" : r.paused ? "info" : r.expired || r.status === "dead" ? "error" : r.upstream_until > Date.now()/1000 || r.temp_until > Date.now() / 1000 ? "warning" : (POOL_STATUS[r.status] || {}).type || "default", stateLabel(r)),
-          r.last_error ? h("div", { class: ["pool-error-snippet", { "is-capacity": r.last_error_kind === "capacity" }] }, r.last_error_kind === "capacity" ? "上游繁忙" : r.last_error) : null]) },
+        { title: "状态", key: "status", width: 146, sorter: true, render: renderStatus },
+        { title: "并发 / 上限", key: "concurrency", width: 140, sorter: true, render: r => stack(
+          h("span", { style: MONO, class: { "admin-warning": atLimit(r.inflight,r.concurrency) } }, capacity(r.inflight,r.concurrency)),
+          h("small", { class: { "admin-warning": atLimit(r.current_rpm,r.base_rpm) } }, "RPM " + capacity(r.current_rpm,r.base_rpm))) },
         { title: "调度开关", key: "schedulable", width: 92, render: (r) => h(naive.NSwitch, { size: "small", value: !r.paused,
           loading: busy.has(r.id), onUpdateValue: (v) => setPaused(r, !v), "aria-label": r.name + "的调度开关" }) },
         { title: "累计用量", key: "total_usage", width: 190, render: (r) => r.channel_type === "gpt" ? gptTotal(r) : h("div", { class: "pool-usage-cell" }, [
           h("span", [h("small", "请求"), h("b", nf(r.total_usage.requests))]), h("span", [h("small", "Token"), h("b", compact(r.total_usage.tokens))]),
-          // 账号计费只在拿得到上游账号归属时才有值,否则后端写 NULL → 这里显示 "—" 而不是 $0.0000,
-          // 否则会让人以为"这条路真的零成本",而实际是全站 95% 的请求都没记成本。
-          usedAccountCost(r) ? h("span", [h("small", "账号计费"), h("b", usd(r.total_usage.cost))])
-            : h("span", { title: "本渠道记录里没有上游账号归属,成本无从计算;官方原价为 " + usd(r.total_usage.standard_cost) },
-                [h("small", "账号计费"), h("b", "—")]),
+          h("span", { title: costCoverage(r.total_usage) + " · 官方原价 " + usd(r.total_usage.standard_cost) },
+            [h("small", "账号计费"), h("b", accountCost(r.total_usage))]),
           h("span", [h("small", "用户计费"), h("b", usd(r.total_usage.user_cost))])]) },
-        { title: "近 7 天", key: "week", width: 130, render: (r) => stack(nf(r.week.requests) + " 次 · " + compact(r.week.tokens), usd(r.week.cost)) },
+        { title: "近 7 天", key: "week", width: 130, render: (r) => stack(nf(r.week.requests) + " 次 · " + compact(r.week.tokens),
+          h("small", { title: costCoverage(r.week) }, accountCost(r.week))) },
         { title: "用量窗口", key: "usage", width: 250, render: (r) => {
           if (!r.can_usage) return h("span", { class: "pool-stat-note" }, "上游未提供");
           return gptQuota(r);
@@ -1140,8 +1152,9 @@
           ["账号标识", r.identity, true], ["认证方式", TYPE[r.account_type]],
           [r.channel_type === "gpt" ? "工作区" : "上游余额", r.channel_type === "gpt" ? r.workspace_name || "—" : r.balance == null ? "上游未提供" : String(r.balance)], ["备注", r.note || "未填写", true]] },
         { title: "调度设置", icon: "sliders", fields: [
-          ["优先级", r.priority + " · 数值越小越优先"], ["当前并发 / 上限", r.inflight + " / " + (r.concurrency || "不限")],
-          ["当前 RPM / 上限", (r.current_rpm || 0) + " / " + (r.base_rpm || "不限")], ["计费倍率", r.cost_rate_confirmed===false && r.rate_multiplier!==0 ? "未确认" : r.rate_multiplier + "×"],
+          ...(r.upstream_limited ? [["上游限流", limitReason(r) + " · 限流至 " + clock(r.upstream_until), true]] : []),
+          ["当前并发 / 上限", capacity(r.inflight,r.concurrency)], ["当前 RPM / 上限", capacity(r.current_rpm,r.base_rpm)],
+          ["优先级", r.priority + " · 数值越小越优先"], ["计费倍率", r.cost_rate_confirmed===false && r.rate_multiplier!==0 ? "未确认" : r.rate_multiplier + "×"],
           ["用户分组", groupNames(r.group_ids || [])], ["账号代理", (options.value.proxies.find((p) => p.id === r.proxy_id) || {}).name || "直连"]] },
         { title: "有效期与活动", icon: "clock", fields: [
           ["账号到期", r.account_expires_at ? clock(r.account_expires_at) : "未设置"], ["凭据到期", clock(r.expires_at)],
@@ -1171,6 +1184,7 @@
         channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, editingGpt, counts, columns, columnOptions, scrollWidth, chartItems,
         failedResults, batchPageSize, targetPage, failurePage, visibleTargets, visibleFailures,
         expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
+        capacity, atLimit, limitReason, accountCost, costCoverage,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
         reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
@@ -1204,6 +1218,10 @@
       selected:filters.status===s,select:()=>setFilterStatus(s)
     }))
   ]">
+    <n-button size="small" :secondary="filters.status!=='upstream'" :aria-pressed="filters.status==='upstream'"
+      :type="filters.status==='upstream'?'primary':counts.upstream?'warning':'default'" @click="setFilterStatus('upstream')">
+      上游限流 {{ nf(counts.upstream) }}
+    </n-button>
     <span class="pool-sync"><span class="pool-live-dot"></span>可调度 {{nf(counts.schedulable)}} · {{updatedAt?'更新于 '+clock(updatedAt):'正在读取'}}</span>
   </MetricSection>
   <n-alert v-if="error" type="error" :show-icon="false" style="margin-bottom:12px">{{ error }} <n-button text @click="reload">重试</n-button></n-alert>
@@ -1265,7 +1283,13 @@
         </div>
         <p>#{{r.id}} · {{r.channel}} · {{TYPE[r.account_type] || r.account_type}}</p>
         <div class="admin-split"><span>{{stateLabel(r)}}</span><b :class="r.schedulable?'':'admin-warning'">{{r.schedulable?'可调度':'不可调度'}}</b></div>
+        <div v-if="r.upstream_limited" class="admin-split admin-warning"><span>{{limitReason(r)}}</span><span>限流至 {{clock(r.upstream_until)}}</span></div>
+        <div class="admin-split">
+          <span :class="{'admin-warning':atLimit(r.inflight,r.concurrency)}">并发 {{capacity(r.inflight,r.concurrency)}}</span>
+          <span :class="{'admin-warning':atLimit(r.current_rpm,r.base_rpm)}">RPM {{capacity(r.current_rpm,r.base_rpm)}}</span>
+        </div>
         <div class="admin-split"><span>近 7 天</span><b>{{nf(r.week.requests)}} 次 · {{compact(r.week.tokens)}} Token</b></div>
+        <div class="admin-split"><span>账号计费 · {{costCoverage(r.week)}}</span><b>{{accountCost(r.week)}}</b></div>
         <div class="admin-split"><span>最后使用</span><span>{{r.last_used_at?relTime(r.last_used_at):'暂无记录'}}</span></div>
         <div class="admin-split"><n-button text type="primary" @click="openDetails(r)">详情</n-button>
           <n-space><n-button text type="primary" v-if="r.can_map_models" @click="setupIds=[r.id]">模型与分组 · {{r.models.length}}</n-button><n-button text @click="openEditor(r)">编辑</n-button><n-button v-if="canTest(r)" text @click="openTest(r)">测试</n-button></n-space></div>
@@ -1392,14 +1416,14 @@
         <div class="pool-detail-metrics">
           <div><span><Ic name="response" :size="15"/>请求</span><strong>{{ nf(detail.stats.summary.requests) }}</strong></div>
           <div><span><Ic name="database" :size="15"/>Token</span><strong :title="nf(detail.stats.summary.tokens)">{{ compact(detail.stats.summary.tokens) }}</strong><small>含已记录缓存读写</small></div>
-          <div><span><Ic name="wallet" :size="15"/>账号计费</span><strong :title="'官方原价 ' + usd(detail.stats.summary.standard_cost)">{{ usd(detail.stats.summary.cost) }}</strong><small>原价 {{ usd(detail.stats.summary.standard_cost) }} × 账号倍率</small></div>
-          <div><span><Ic name="user" :size="15"/>用户计费</span><strong :title="'官方原价 ' + usd(detail.stats.summary.standard_cost)">{{ usd(detail.stats.summary.user_cost) }}</strong><small>原价 {{ usd(detail.stats.summary.standard_cost) }} × 分组倍率</small></div>
+          <div><span><Ic name="wallet" :size="15"/>账号计费</span><strong :title="'官方原价 ' + usd(detail.stats.summary.standard_cost)">{{ accountCost(detail.stats.summary) }}</strong><small>{{ costCoverage(detail.stats.summary) }}</small></div>
+          <div><span><Ic name="user" :size="15"/>用户计费</span><strong>{{ usd(detail.stats.summary.user_cost) }}</strong><small>官方原价 {{ usd(detail.stats.summary.standard_cost) }}</small></div>
         </div>
         <div v-if="!hasStats" class="pool-detail-empty"><span class="pool-empty-mark"><Ic name="bars" :size="28"/></span><h3>还没有本站调用记录</h3><p>通过网关调用后，趋势、模型分布与请求明细会显示在这里。<br>账号测试单独保存在“测试与计划”，不计入调用统计。</p><n-button v-if="canTest(detail.row)" secondary @click="openTest(detail.row)">发送 hi 测试账号</n-button></div>
         <template v-else>
           <section class="pool-detail-section"><div class="pool-section-heading"><h3>每日请求</h3><span>近 30 天</span></div><BarChart :items="chartItems" color="var(--console-accent)" :height="130"/></section>
-          <div class="pool-window-totals"><div v-for="key in ['5h','7d']" :key="key"><span><Ic name="clock" :size="14"/>近 {{ key }}</span><b>{{ nf(detail.stats.windows[key].requests) }} 次</b><small>{{ compact(detail.stats.windows[key].tokens) }} Token · {{ usd(detail.stats.windows[key].cost) }}</small></div></div>
-          <section v-if="detail.stats.models.length" class="pool-detail-section"><div class="pool-section-heading"><h3>模型分布</h3><span>{{ detail.stats.models.length }} 个模型</span></div><n-table size="small" :bordered="false"><thead><tr><th>模型</th><th>请求</th><th>Token</th><th>账号计费</th></tr></thead><tbody><tr v-for="r in detail.stats.models" :key="r.model"><td>{{ r.model }}</td><td>{{ nf(r.requests) }}</td><td>{{ compact(r.tokens) }}</td><td>{{ usd(r.cost) }}</td></tr></tbody></n-table></section>
+          <div class="pool-window-totals"><div v-for="key in ['5h','7d']" :key="key"><span><Ic name="clock" :size="14"/>近 {{ key }}</span><b>{{ nf(detail.stats.windows[key].requests) }} 次</b><small>{{ compact(detail.stats.windows[key].tokens) }} Token · 账号计费 {{ accountCost(detail.stats.windows[key]) }} · {{costCoverage(detail.stats.windows[key])}}</small></div></div>
+          <section v-if="detail.stats.models.length" class="pool-detail-section"><div class="pool-section-heading"><h3>模型分布</h3><span>{{ detail.stats.models.length }} 个模型</span></div><n-table size="small" :bordered="false"><thead><tr><th>模型</th><th>请求</th><th>Token</th><th>账号计费</th></tr></thead><tbody><tr v-for="r in detail.stats.models" :key="r.model"><td>{{ r.model }}</td><td>{{ nf(r.requests) }}</td><td>{{ compact(r.tokens) }}</td><td :title="costCoverage(r)">{{ accountCost(r) }}</td></tr></tbody></n-table></section>
           <section v-if="detail.stats.recent.length" class="pool-detail-section"><div class="pool-section-heading"><h3>最近请求</h3><span>最近 {{ detail.stats.recent.length }} 条</span></div><n-table size="small" :bordered="false"><thead><tr><th>时间</th><th>模型</th><th>输入 / 输出</th><th>耗时</th></tr></thead><tbody><tr v-for="r in detail.stats.recent" :key="r.id"><td>{{ clock(r.created_at) }}</td><td>{{ r.model }}</td><td>{{ nf(r.input_tokens) }} / {{ nf(r.output_tokens) }}</td><td>{{ (r.duration_ms/1000).toFixed(2) }} s</td></tr></tbody></n-table></section>
           <p class="pool-field-hint">仅统计已归属此账号的本站请求；上游用量与订阅额度见“基本信息”。</p>
         </template>

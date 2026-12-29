@@ -1844,6 +1844,8 @@ fn status_scope(cx: &Call, field: Option<i64>) -> (String, Vec<Value>, bool) {
         "" | "all" => (),
         "paused" => w.push_str(" AND paused<>0"),
         "temporary" => w.push_str(" AND temp_until>?1"),
+        // A provider limit can overlap any health or administrative state.
+        "upstream" => w.push_str(" AND upstream_until>?1"),
         "expired" => w.push_str(" AND expired"),
         "expiring" => w.push_str(" AND token_exp>?1 AND token_exp<=?1+3600"),
         s => {
@@ -1895,17 +1897,20 @@ fn summary(c: &Connection, cx: &Call, channels: &[Value], view: &Readiness) -> R
     let data = rows(
         c,
         &format!(
-            "SELECT channel,status,count(*) total,sum(paused) paused,sum(token_exp>?1 AND token_exp<=?1+3600) expiring,sum(ready) schedulable FROM ({sql}) GROUP BY channel,status"
+            "SELECT channel,status,count(*) total,sum(paused) paused,
+             count(CASE WHEN upstream_until>?1 THEN 1 END) upstream,
+             sum(token_exp>?1 AND token_exp<=?1+3600) expiring,sum(ready) schedulable
+             FROM ({sql}) GROUP BY channel,status"
         ),
         params_from_iter(p.iter().map(bind)),
     )?;
     let mut grouped = BTreeMap::new();
-    let mut total = json!({"total":0,"active":0,"dead":0,"cooldown":0,"exhausted":0,"unchecked":0,"paused":0,"expiring":0,"schedulable":0});
+    let mut total = json!({"total":0,"active":0,"dead":0,"cooldown":0,"exhausted":0,"unchecked":0,"paused":0,"upstream":0,"expiring":0,"schedulable":0});
     for v in data {
         let ch = text(&v["channel"]);
         let s = text(&v["status"]);
         let r=grouped.entry(ch.to_string()).or_insert_with(||json!({"channel":ch,"by_status":{"active":0,"dead":0,"cooldown":0,"exhausted":0,"unchecked":0}}));
-        for k in ["total", "paused", "expiring", "schedulable"] {
+        for k in ["total", "paused", "upstream", "expiring", "schedulable"] {
             r[k] = json!(int(&r[k]) + int(&v[k]));
             total[k] = json!(int(&total[k]) + int(&v[k]));
         }
@@ -1963,7 +1968,7 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
     p.extend([json!(limit), json!(offset)]);
     let field = match cx.query("sort") {
         s @ ("priority" | "last_used_at" | "created_at" | "updated_at" | "last_check" | "name"
-        | "balance" | "account_expires_at" | "token_exp") => s,
+        | "balance" | "account_expires_at" | "token_exp" | "concurrency" | "status") => s,
         _ => "id",
     };
     let order = if cx.query("order") == "asc" {
@@ -2038,13 +2043,15 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
             json!(sec["refreshable"] == true || !text(&sec["refresh_token"]).is_empty());
         item["paused"] = json!(row["paused"] == 1);
         item["expired"] = json!(row["expired"] == 1);
+        let limited = int(&row["upstream_until"]) > at;
+        item["upstream_limited"] = json!(limited);
         let label = if item["paused"] == true {
             "已停用"
         } else if int(&row["temp_until"]) > at {
             "临时暂停"
         } else if item["expired"] == true {
             "已到期"
-        } else if int(&row["upstream_until"]) > at {
+        } else if limited {
             "上游限流"
         } else {
             match text(&row["status"]) {

@@ -493,7 +493,7 @@ pub fn manage(c: &Connection, cx: &Call, uid: i64, tail: &[&str]) -> Result<Valu
     let b = &cx.body;
     match (cx.method.as_str(), tail) {
         ("PUT", ["rules"]) => write(c, |tx| {
-            if b["revision"] != checkout::rules(tx)?["revision"] {
+            if portal::record_id(&b["revision"]) != checkout::rules(tx)?["revision"].as_i64() {
                 return Err(Error::conflict("收银设置已变化"));
             }
             let title = required(b, "title")?;

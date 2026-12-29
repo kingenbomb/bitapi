@@ -98,8 +98,11 @@
   const destinations = new Map(NAV.filter(n => n.fields).map(n => [n.key, n.fields]));
   destinations.set("ops", ["tab", "model", "channel", "user_id", "request_id"]);
   destinations.set("admin", ["tab", "section", "user_id", "uid", "connect", "bind", "channel", "provider", "model", "group_id", "account_id"]);
-  const logDestination = ["tab", "user_id", "request_id", "api_key_id", "model", "channel", "end_reason", "hours", "latency",
-    "account_id", "injected_account_id", "account_source", "group_id", "failover", "switched_from"];
+  const logFilters = ["user_id", "request_id", "api_key_id", "model", "model_match", "channel", "hours", "latency",
+    "account_id", "injected_account_id", "account_source", "group_id", "failover", "switched_from", "since", "until",
+    "mode", "policy", "stream", "effort", "resolution", "min_cost", "max_cost", "min_tokens", "max_tokens",
+    "slow_ms", "max_ms", "first_ms", "max_first_ms"];
+  const logDestination = ["tab", "section", ...logFilters, "end_reason", "analysis_sort"];
 
   function adminSection(query) {
     const key = query.get("tab");
@@ -112,6 +115,31 @@
     const section = adminSection(query);
     return ["settings", "plugins"].includes(section)
       ? section : section + "?" + query;
+  }
+
+  function managementKey(path, tab, query) {
+    const section = query.get("section");
+    if (path === "ops") return "ops?tab=" + tab +
+      (tab === "desk" && query.get("kind") === "sources" ? "&kind=sources" : "");
+    if (tab === "settings" || tab === "governance") {
+      return (P.SETTINGS_NAV.find(n => n.tab === tab && n.key === section) ||
+        P.SETTINGS_NAV.find(n => n.tab === tab)).target;
+    }
+    const source = query.get("source");
+    const legacy = tab === "trade" && !section &&
+      (source === "receipt" ? "unmatched" : source === "renewal" ? "subscriptions" : null);
+    return P.adminPath(tab, section || legacy ? {section:section || legacy} : {});
+  }
+
+  function sectionTarget(target, filters) {
+    const from = parseHash(location.hash), to = parseHash(target);
+    const tab = to.query.get("tab");
+    if (from.path !== "admin" || to.path !== "admin" || from.query.get("tab") !== tab) return target;
+    // 同一查询对象随分区切换。状态、排序和分页由新视图决定。
+    const fields = tab === "logs" ? logFilters : tab === "trade" ? ["uid","org_id"] : [];
+    const source = filters || from.query;
+    for (const name of fields) if (source.has(name)) to.query.set(name, source.get(name));
+    return "admin?" + to.query;
   }
 
   /* 登录页那几张:未登录才给看,已登录访问会被弹回概览。 */
@@ -128,17 +156,26 @@
   }
   function authDestination(next, query) {
     const route = query ? { path: next, query } : parseHash(next);
-    const logs = route.path === "admin" && route.query.get("tab") === "logs";
-    const fields = logs ? logDestination : destinations.get(route.path);
+    const tab = route.query.get("tab");
+    const logs = route.path === "admin" && tab === "logs";
+    let fields = logs ? logDestination : destinations.get(route.path);
     if (!fields) return "dashboard";
+    if (route.path === "admin" && tab === "trade") fields = [...fields,"org_id","number","kind","subscription_id","source","status","trade_no","provider","since","until"];
+    if (route.path === "admin" && tab === "catalog") fields = [...fields,"create","version"];
+    if (route.path === "admin" && tab === "groups") fields = [...fields,"account","user","edit"];
+    if (route.path === "admin" && tab === "users") fields = [...fields,"view"];
+    if (route.path === "ops" && tab === "desk") fields = [...fields,"kind","uid","org_id","id"];
     const params = new URLSearchParams();
     for (const name of fields) {
       const value = route.query.get(name);
+      if (route.path === "admin" && name === "version" && !P.userLookup("#" + value,{allowLarge:true})) continue;
+      if (route.path === "admin" && ["account","user","edit"].includes(name)
+          && !P.userLookup("#" + value)) continue;
       if (!logs && name === "account_id" && (route.query.get("tab") !== "pool" ||
           !route.query.get("channel") || P.userIdValue(value) == null)) continue;
       if (logs && name === "user_id") {
         if (!P.isRecordId(value)) continue;
-      } else if (route.path === "admin" && (name === "user_id" || name === "uid")) {
+      } else if (route.path === "admin" && !(tab === "trade" && name === "uid") && (name === "user_id" || name === "uid")) {
         const tab = route.query.get("tab");
         if (!userDestinations.some(([page,, field, options]) =>
           page === tab && field === name && P.userLookup("#" + value, options))) continue;
@@ -845,12 +882,10 @@ ${Ext.callbackView || ''}
   };
 
   // 只展示已授权的页面。无 tab 的旧链接按侧栏顺序进入首个可用工具。
-  const teamPriority = ["staff","desk","customers","requests","finance","funds"];
-  const teamShortcuts = tools => teamPriority.map(tab => tools.find(t => t.tab === tab)).filter(Boolean);
   function sidebarOptions(pages) {
     const groups = new Map();
-    for (const {key, label, group, icon} of pages) {
-      if (!groups.has(group)) groups.set(group, {type:"group", key:group, label:group, children:[]});
+    for (const {key, label, group, groupIcon, icon} of pages) {
+      if (!groups.has(group)) groups.set(group, {type:"group", key:group, label:group, groupIcon, children:[]});
       groups.get(group).children.push({key, label, icon:() => ic(icon, 18, undefined, 1.85)});
     }
     return [...groups.values()];
@@ -864,6 +899,12 @@ ${Ext.callbackView || ''}
       const navRoot = ref(null), copied = ref(false), copying = ref(false);
       let resetCopy = 0, disposed = false;
       const entries = computed(() => props.options.flatMap(group => group.children));
+      const expanded = Vue.reactive({});
+      const currentGroup = computed(() => props.options.find(g => g.children.some(i => i.key === props.active))?.key);
+      const isOpen = key => expanded[key] ?? key === currentGroup.value;
+      watch(() => props.active, () => {
+        if (currentGroup.value) delete expanded[currentGroup.value];
+      });
       const reveal = () => {
         const nav = navRoot.value, selected = nav?.querySelector(".console-nav-marker");
         if (!selected) return;
@@ -902,21 +943,35 @@ ${Ext.callbackView || ''}
         resetCopy = setTimeout(() => { copied.value = false; }, 1800);
       };
       onUnmounted(() => { disposed = true; clearTimeout(resetCopy); });
-      return { navRoot, entries, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
+      return { navRoot, entries, expanded, isOpen, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
     },
     template: `
-<div class="console-sidebar" :class="{'is-collapsed': collapsed}">
+<div class="console-sidebar" :class="{'is-collapsed': collapsed, 'management-sidebar':admin}">
   <a class="brand" :href="$site.features.home===false ? '#/dashboard' : '/'" :aria-label="$site.name+' 首页'">
     <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
-    <span v-if="!collapsed" :title="$site.name">{{ $site.name }}</span>
+    <span v-if="!collapsed" :title="$site.name">{{ $site.name }}<small v-if="admin">{{canManage?'管理后台':'团队协作'}}</small></span>
   </a>
-  <div v-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
+  <span v-if="admin && !collapsed" class="management-caption">模型服务运营</span>
+  <div v-else-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
+    <small>单选</small>
     <button type="button" :aria-pressed="!admin" :class="{active:!admin}" @click="$emit('nav','dashboard')">控制台</button>
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
   <nav ref="navRoot" class="console-navigation" aria-label="主导航">
     <n-menu v-if="collapsed" :value="active" :options="entries" collapsed
       :node-props="nodeProps" :collapsed-width="72" :collapsed-icon-size="18" @update:value="$emit('nav', $event)"/>
+    <template v-else-if="admin">
+      <section v-for="group in options" :key="group.key" class="management-group">
+        <button type="button" class="management-toggle" :aria-expanded="isOpen(group.key)"
+          @click="expanded[group.key] = !isOpen(group.key)">
+          <Ic :name="group.groupIcon" :size="16"/>{{group.label}}<Ic name="chevronDown" :size="14"/>
+        </button>
+        <div v-if="isOpen(group.key)" class="management-items">
+          <a v-for="item in group.children" :key="item.key" class="console-nav-row"
+            :href="'#/'+item.key" v-bind="nodeProps(item)" @click.exact.prevent="$emit('nav',item.key)">{{item.label}}</a>
+        </div>
+      </section>
+    </template>
     <template v-else>
       <section v-for="group in options" :key="group.key" class="console-nav-group">
         <h2 v-if="group.label">{{ group.label }}</h2>
@@ -928,11 +983,14 @@ ${Ext.callbackView || ''}
     </template>
   </nav>
   <div class="console-sidebar-foot">
+    <a v-if="admin && !collapsed" class="management-return" href="#/dashboard" @click.exact.prevent="$emit('nav','dashboard')">
+      <Ic name="grid" :size="16"/>返回控制台
+    </a>
     <button v-if="collapsed && (canManage || staff)" type="button" class="console-rail-link"
       :aria-label="admin?'控制台':canManage?'管理后台':'团队协作'" @click="$emit('nav',admin?'dashboard':canManage?'admin':'ops')">
       <Ic :name="admin?'grid':canManage?'gear':'users'" :size="18"/>
     </button>
-    <button type="button" class="console-endpoint-copy" :class="{'is-copied': copied}" @click="copyEndpoint"
+    <button v-if="!admin" type="button" class="console-endpoint-copy" :class="{'is-copied': copied}" @click="copyEndpoint"
       :disabled="copying" :aria-label="copied ? 'API 端点已复制' : '复制 API 端点 ' + host">
       <span v-if="!collapsed" class="console-endpoint-host">API 端点<small>{{ host }}</small></span>
       <span class="console-copy-symbol" :key="copied"><Ic :name="copied ? 'check' : 'copy'" :size="16"/></span>
@@ -944,7 +1002,7 @@ ${Ext.callbackView || ''}
   /* 只有菜单授权过的页面进入搜索。#编号 快捷入口只构造站内链接，不预取账户资料。 */
   const userDestinations = [
     ["users", "用户资料", "user_id", { allowLarge:true }], ["logs", "调用记录", "user_id", { allowLarge:true }],
-    ["trade", "订单", "uid"], ["ledger", "余额流水", "user_id", { allowLarge:true }], ["codes", "兑换记录", "user_id"],
+    ["trade", "订单", "uid", { allowLarge:true }], ["ledger", "余额流水", "user_id", { allowLarge:true }], ["codes", "兑换记录", "user_id"],
   ];
   const QuickFinder = {
     components: { Ic: P.Ic },
@@ -1041,6 +1099,15 @@ ${Ext.callbackView || ''}
       };
       const authed = ref(!!token());
       const sessionVersion = ref(0);
+      const logQuery = Vue.shallowRef(null);
+      const privateFilters = new Map(), filtersExpired = ref(false);
+      const privateLogFilters = () => privateFilters.get(history.state?.logFilterId);
+      const missingFilters = r => r.path === "admin" && r.query.get("tab") === "logs" &&
+        !!history.state?.logFilterId && !privateLogFilters();
+      watch(sessionVersion, () => {
+        privateFilters.clear(); logQuery.value = null;
+        filtersExpired.value = missingFilters(route.value);
+      }, {flush:"sync"});
       let ownsIdentity = P.captureSession();
 
       /* 守卫写成纯函数:hash 变化与首屏都走它,不留两条判定路径。
@@ -1057,6 +1124,7 @@ ${Ext.callbackView || ''}
       const guard = () => {
         syncIdentity();
         const r = parseHash(location.hash);
+        filtersExpired.value = missingFilters(r);
         if (r.path==="admin" && ["channels","pricing"].includes(r.query.get("tab"))) {
           const channels=r.query.get("tab")==="channels";
           r.query.set("tab",channels?"pool":"models");
@@ -1126,20 +1194,60 @@ ${Ext.callbackView || ''}
         && (!["finance","funds"].includes(n.tab) || permissions.value.includes("amounts"))
         && (n.tab !== "funds" || permissions.value.includes("finance"))));
       const opsTab = computed(() => route.value.query.get("tab") || "");
-      const primaryTools = computed(() => teamShortcuts(staffPages.value));
+      const management = computed(() => P.managementWorkspaces(canManage.value, staffPages.value));
       const opsPage = computed(() => staffPages.value.find(n => n.tab === opsTab.value));
-      watch(() => isOps.value && !opsTab.value && (primaryTools.value[0] || staffPages.value[0]), first => {
+      watch(() => isOps.value && !opsTab.value && management.value.flatMap(p => p.sections)
+        .find(s => s.key.startsWith("ops?")), first => {
         if (!first) return;
         const query = new URLSearchParams(route.value.query);
-        query.set("tab", first.tab);
+        for (const [key,value] of parseHash(first.key).query) if (!query.get(key)) query.set(key,value);
         history.replaceState(history.state, "", "#/ops?" + query);
         route.value = {path:"ops", query};
       }, {immediate:true});
-      const activeNav = computed(() => isOps.value ? opsPage.value?.key
-        : isAdmin.value && ["settings","governance"].includes(adminTab.value)
-          ? P.SETTINGS_NAV.find(n=>n.tab===adminTab.value && n.key===route.value.query.get("section"))?.target ||
-            P.SETTINGS_NAV.find(n=>n.tab===adminTab.value)?.target
-          : isAdmin.value ? "admin?tab=" + adminTab.value : path.value);
+      const activeSection = computed(() => {
+        if (!isAdmin.value && !isOps.value) return;
+        const tab = isOps.value ? opsTab.value : adminTab.value;
+        const key = managementKey(path.value, tab, route.value.query);
+        return management.value.some(page => page.sections.some(s => s.key === key))
+          ? key : path.value + "?tab=" + tab;
+      });
+      const workspace = computed(() => management.value.find(page =>
+        page.sections.some(s => s.key === activeSection.value)));
+      const activeNav = computed(() => workspace.value?.key || path.value);
+      const sectionsOpen = ref(false);
+      watch([activeSection, narrow], () => { sectionsOpen.value = false; });
+      function openLogSection(target, filters, drill = true) {
+        if (!checkSession() || !isAdmin.value || adminTab.value !== "logs") return;
+        const query = filters || route.value.query;
+        const dest = parseHash(sectionTarget(target, query));
+        if (drill && query.has("end_reason")) dest.query.set("end_reason", query.get("end_reason"));
+        const url = "#/admin?" + dest.query;
+        // 邮箱、IP 和检索文本只在本次会话中保留，不进入链接或浏览器历史正文。
+        const local = new URLSearchParams();
+        for (const key of ["email","client_ip","keyword"]) if (query.get(key)) local.set(key, query.get(key));
+        if (local.size) {
+          const logFilterId = crypto.getRandomValues(new Uint32Array(4)).join("-");
+          privateFilters.set(logFilterId,local);
+          history.pushState({logFilterId},"",url);
+          guard();
+        } else location.hash = url;
+      }
+      function switchSection(key) {
+        sectionsOpen.value = false;
+        if (key === activeSection.value) return;
+        if (isAdmin.value && adminTab.value === "logs") openLogSection(key,logQuery.value,false);
+        else nav(sectionTarget(key));
+      }
+      function resetLogScope() {
+        // A keyword-only query can already have the unfiltered URL. In that
+        // case assigning the hash again would never wake the route guard.
+        history.replaceState(null, "", "#/admin?tab=logs");
+        guard();
+      }
+      Vue.provide("logQuery",logQuery);
+      Vue.provide("openLogSection",openLogSection);
+      Vue.provide("privateLogFilters",privateLogFilters);
+      Vue.provide("managementHeader", true);
       const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(opsTab.value==="desk"?{manage:canManage.value}:{}) }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
@@ -1153,12 +1261,9 @@ ${Ext.callbackView || ''}
       // 同一会话内沿用各路由的草稿复用规则。换号后销毁所有旧页面，包括已展开密钥的页面。
       const pageKey = computed(() => sessionVersion.value + "|" + routeKey.value);
       const meta = computed(() => {
-        if (isOps.value) return {title: opsPage.value?.label || "团队协作",
-          sub: opsPage.value?.description,
-          group: opsPage.value?.group || "团队协作"};
-        if (isAdmin.value) {
-          const n = P.ADMIN_NAV.find((item) => item.key === adminTab.value);
-          return { title: n.label, sub: n.description, group: n.group };
+        if (workspace.value) {
+          const section = workspace.value.sections.find(n => n.key === activeSection.value);
+          return {title:section.label, sub:section.description, group:workspace.value.group};
         }
         const entry = pagesByKey.get(path.value);
         return { title: entry?.label || "", sub: entry?.description || "" };
@@ -1320,28 +1425,7 @@ ${Ext.callbackView || ''}
       const consolePages = computed(() => NAV.filter(({key}) =>
         (authed.value || OPEN[key]) && allowed(key, authed.value)
         && (key !== "share" || me.value?.share_enabled)));
-      const workspacePages = computed(() => {
-        if (!isAdmin.value && !isOps.value) return consolePages.value;
-        const pages = [], tools = staffPages.value;
-        if (canManage.value) pages.push({...P.ADMIN_NAV.find(n=>n.key==="stats"),key:"admin?tab=stats"});
-        if (tools.length) {
-          const primary = primaryTools.value;
-          for (const tool of primary) pages.push({...tool, group:"团队协作"});
-          for (const tool of tools) {
-            if (primary.includes(tool) || tool.tab === "terms") continue;
-            pages.push(tool);
-          }
-        }
-        if (canManage.value) {
-          for (const page of P.ADMIN_NAV) {
-            if(!["stats","settings","governance"].includes(page.key)) pages.push({...page, key:"admin?tab="+page.key});
-          }
-          for (const item of P.SETTINGS_NAV) pages.push({...item,group:"后台设置",key:item.target});
-        }
-        const terms = tools.find(tool => tool.tab==="terms");
-        if (terms) pages.push({...terms, group:"站点运营"});
-        return pages;
-      });
+      const workspacePages = computed(() => isAdmin.value || isOps.value ? management.value : consolePages.value);
       const topOptions = computed(() => {
         if (!authed.value) return [];
         const order = isAdmin.value || isOps.value ? adminTop : personalTop;
@@ -1373,19 +1457,20 @@ ${Ext.callbackView || ''}
       const finderPages = computed(() => {
         if (!finder.value) return [];
         const personal = consolePages.value.map(n => ({ ...n, group: "控制台 · " + n.group }));
-        const management = canManage.value ? [
-          ...P.ADMIN_NAV.map(n => ({ ...n, key: "admin?tab=" + n.key, group: "管理后台 · " + n.group })),
-          ...P.SETTINGS_NAV.map(n => ({ ...n, key: n.target, group: "后台设置 · " + n.group })),
-        ] : [];
-        const team = staffPages.value;
-        // 同名页面优先当前工作区，例如个人邀请链接与全站返利设置。
-        const pages = isOps.value ? [...team, ...management, ...personal]
-          : isAdmin.value ? [...management, ...team, ...personal] : [...personal, ...management, ...team];
+        const tools = management.value.flatMap(page => page.sections.map((item, i) => ({
+          ...item, group:page.group + (page.label !== item.label ? " / " + page.label : ""),
+          description:[item.alias,item.description,i === 0 ? page.label : ""].join(" "),
+        })));
+        const pages = isAdmin.value || isOps.value ? [...tools, ...personal] : [...personal, ...tools];
         return pages.map(({key, label, icon, group, description}) => ({
           key, label, icon, group, search: [label, group, description, key].join(" ").toLowerCase(),
         }));
       });
-      const nav = v => { drawer.value = false; finder.value = false; location.hash = "#/" + v; };
+      const nav = v => {
+        drawer.value = false; finder.value = false;
+        const trade = v === "admin?tab=trade" || v === "admin?tab=trade&section=subscriptions";
+        location.hash = "#/" + (trade ? sectionTarget(v) : v);
+      };
       const openFinder = () => { finder.value = true; };
       const onShortcut = (e) => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !isAuth.value) {
@@ -1515,8 +1600,8 @@ ${Ext.callbackView || ''}
       return { route, path, isAuth, page, pageKey, meta, me, bill, anns, annUnread,
         popup, collapsed, dark, authed, narrow, drawer, setSider, viewport, staffPages,
         theme, themeOverrides, navOptions, topOptions, compactTop, topBar, logout, POLICY, denied, loadAnn,
-        markRead, closePopup, canManage, checkingIdentity, loadingSite, isOps, isAdmin, adminTab, activeNav, pageProps, authDestination,
-        finder, finderPages, openFinder,
+        markRead, closePopup, canManage, checkingIdentity, loadingSite, isOps, isAdmin, adminTab, activeNav, workspace, activeSection, switchSection, pageProps, authDestination,
+        finder, finderPages, openFinder, filtersExpired, resetLogScope, sectionsOpen,
         shortName, initial, avatar, roleText, showBalance, userMenu, onUserMenu,
         fmt: P.fmt, ic: ic,
         zhCN: naive.zhCN, dateZhCN: naive.dateZhCN,
@@ -1534,10 +1619,12 @@ ${Ext.callbackView || ''}
     :token="route.query.get('token') || ''"/>
   <Auth v-else :key="path" :mode="path" :ref0="route.query.get('ref') || ''" :next="authDestination(route.query.get('next'), route.query)"/>
 </AuthFrame>
-<n-layout v-else class="console-shell" has-sider position="absolute">
+<n-layout v-else class="console-shell" :class="{'management-shell':isAdmin || isOps}" has-sider position="absolute">
+  <a v-if="workspace" href="#management-main" class="management-skip"
+    @click.prevent="$refs.managementMain.focus()">跳到页面内容</a>
   <!-- 桌面保留折叠图标栏；手机以独立抽屉呈现同一套导航。 -->
   <n-layout-sider v-if="!narrow" id="console-desktop-nav" class="console-sider" bordered collapse-mode="width"
-    :collapsed-width="72" :width="248" :collapsed="collapsed"
+    :collapsed-width="72" :width="isAdmin || isOps ? 240 : 248" :collapsed="collapsed"
     :native-scrollbar="false"
     @collapse="setSider(true)" @expand="setSider(false)">
     <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed"
@@ -1566,8 +1653,9 @@ ${Ext.callbackView || ''}
           <Ic name="menu" :size="19"/>
         </n-button>
         <div class="console-breadcrumb" aria-label="当前位置">
-          <span>{{ isAdmin || (isOps && canManage) ? '管理后台' : isOps ? '团队协作' : '控制台' }}</span><Ic name="chevronRight" :size="13"/>
-          <strong>{{ meta.title }}</strong>
+          <span>{{ workspace?.group || (isOps ? '团队协作' : '控制台') }}</span>
+          <i v-if="workspace" aria-hidden="true">/</i><Ic v-else name="chevronRight" :size="13"/>
+          <strong aria-current="page">{{ meta.title }}</strong>
         </div>
       </div>
       <nav v-if="topOptions.length" class="console-primary-nav" :aria-label="isAdmin || isOps ? '后台常用功能' : '控制台常用功能'">
@@ -1577,8 +1665,8 @@ ${Ext.callbackView || ''}
         </a>
       </nav>
       <n-space class="headright" align="center" :size="10">
-        <button class="console-search-trigger" type="button" aria-label="搜索页面" @click="openFinder">
-          <Ic name="search" :size="17"/><span>搜索功能</span><kbd>Ctrl K</kbd>
+        <button class="console-search-trigger" type="button" :aria-label="workspace?'查找管理功能':'搜索页面'" @click="openFinder">
+          <Ic name="search" :size="17"/><span>{{workspace?'查找功能':'搜索功能'}}</span><kbd>Ctrl K</kbd>
         </button>
         <!-- 公共页未登录时提供登录和注册入口。 -->
         <Bell v-if="authed && $site.features.announcements!==false" :items="anns" :unread="annUnread"
@@ -1592,8 +1680,8 @@ ${Ext.callbackView || ''}
           </template>
           {{ dark ? '切到亮色主题' : '切到暗色主题' }}
         </n-tooltip>
-        <QuotaMini v-if="bill" :bill="bill" @nav="nav"/>
-        <Balance v-if="showBalance" :bill="bill" @nav="nav"/>
+        <QuotaMini v-if="bill && !workspace" :bill="bill" @nav="nav"/>
+        <Balance v-if="showBalance && !workspace" :bill="bill" @nav="nav"/>
         <n-dropdown v-if="authed" trigger="click" :options="userMenu"
           placement="bottom-end" @select="onUserMenu">
           <button type="button" class="usertrig" aria-label="账户菜单">
@@ -1612,8 +1700,26 @@ ${Ext.callbackView || ''}
         </n-space>
       </n-space>
     </header>
-    <main class="console-content" :data-page="isAdmin ? adminTab : path">
-      <div v-if="!isAdmin && !['dashboard','playground','plaza','leaderboard','media','orgs'].includes(path)" class="console-page-heading">
+    <main class="console-content" :data-page="isAdmin ? adminTab : path" ref="managementMain" :id="workspace?'management-main':null" tabindex="-1">
+      <template v-if="workspace && !denied">
+        <header class="management-heading">
+          <h1>{{workspace.label}}</h1>
+          <div id="management-actions"></div>
+        </header>
+        <div v-if="workspace.sections.length>1" class="management-sections">
+          <button v-if="narrow && workspace.sections.length>6" type="button" class="management-current"
+            :aria-expanded="sectionsOpen" aria-controls="management-tabs" @click="sectionsOpen=!sectionsOpen">
+            {{meta.title}}<small>切换分区（单选）</small><Ic name="chevronDown" :size="16"/>
+          </button>
+          <small v-else>单选</small>
+          <div id="management-tabs" v-show="!narrow || workspace.sections.length<=6 || sectionsOpen"
+            class="rubber-segment" role="group" :aria-label="workspace.label+'分区，单选'">
+            <button v-for="section in workspace.sections" :key="section.key" type="button"
+              :aria-pressed="section.key===activeSection" @click="switchSection(section.key)">{{section.label}}</button>
+          </div>
+        </div>
+      </template>
+      <div v-else-if="!isAdmin && !isOps && !['dashboard','playground','plaza','leaderboard','media','orgs'].includes(path)" class="console-page-heading">
         <h1><PageTitle :text="meta.title" :key="path + (pageProps.tab || '')"/></h1>
       </div>
     <n-spin v-if="loadingSite || ((isOps || path === 'admin' || path === 'share') && !me && authed && checkingIdentity)"/>
@@ -1621,6 +1727,9 @@ ${Ext.callbackView || ''}
       description="当前账号没有此页面的权限。">
       <template #footer><n-button @click="nav('dashboard')">返回概览
       </n-button></template>
+    </n-result>
+    <n-result v-else-if="filtersExpired" title="上次的私有筛选条件已失效" description="请重新输入筛选条件。">
+      <template #footer><n-button @click="resetLogScope">打开全部调用日志</n-button></template>
     </n-result>
     <div v-else class="console-route-frame" :key="path">
       <component :is="page" v-bind="pageProps" :key="pageKey"/>

@@ -465,18 +465,30 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
     let unmatched = cx.query("view") == "unmatched";
     query = format!(" FROM ({query}) x WHERE 1=1");
     let mut args = Vec::new();
-    let uid = cx.n("uid", 0);
-    let oid = cx.n("org_id", 0);
-    if uid < 0 || oid < 0 || uid > 0 && oid > 0 {
+    // 编号溢出或格式错误不能退回到不限定主体的查询。
+    let filter_id = |field| match cx.query(field) {
+        "" => Ok(0),
+        raw => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id >= 0)
+            .ok_or_else(|| Error::bad("筛选编号无效")),
+    };
+    let uid = filter_id("uid")?;
+    let oid = filter_id("org_id")?;
+    if uid > 0 && oid > 0 {
         return Err(Error::bad("主体编号无效"));
     }
     if uid + oid > 0 {
         query.push_str(" AND x.user_id=?");
         args.push(bind(&json!(uid - oid)));
     }
-    if subs && cx.n("subscription_id", 0) > 0 {
-        query.push_str(" AND x.id=?");
-        args.push(bind(&json!(cx.n("subscription_id", 0))));
+    if subs {
+        let subscription_id = filter_id("subscription_id")?;
+        if subscription_id > 0 {
+            query.push_str(" AND x.id=?");
+            args.push(bind(&json!(subscription_id)));
+        }
     }
     let stamp = if subs { "starts_at" } else { "created_at" };
     for (k, op) in [("since", ">="), ("until", "<")] {
@@ -534,12 +546,109 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
         &format!("SELECT x.*{query} ORDER BY x.id DESC LIMIT 20 OFFSET ?"),
         crate::storage::params_from_iter(args.iter()),
     )?;
-    if subs {
-        for v in &mut items {
+    for v in &mut items {
+        if subs {
             *v = subscriptions::describe(&tx, v.take(), now)?;
+            portal::preserve_large_ids(&mut v["spec"], &["service_id"]);
+            if let Some(periods) = v["periods"].as_array_mut() {
+                for period in periods {
+                    portal::preserve_large_ids(
+                        period,
+                        &["id", "subscription_id", "ledger_id", "version_id"],
+                    );
+                }
+            }
+            if let Some(records) = v["records"].as_array_mut() {
+                for record in records {
+                    portal::preserve_large_ids(record, &["period_id"]);
+                }
+            }
         }
+        portal::preserve_large_ids(
+            v,
+            &[
+                "id",
+                "user_id",
+                "seat_user_id",
+                "subscription_id",
+                "current_period",
+                "ledger_id",
+                "version_id",
+                "code_id",
+                "reviewer",
+            ],
+        );
     }
     tx.commit()?;
     out["items"] = json!(items);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commerce_keeps_large_subjects_and_linked_records_distinct() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            r#"INSERT INTO orders(id,user_id,out_trade_no,amount,provider) VALUES
+                 (1,9007199254740992,'adjacent',8,'mock'),
+                 (2,-9007199254740993,'historical',3,'mock'),
+                 (9007199254740993,9007199254740993,'seat',12,'mock');
+               INSERT INTO checkout_quotes(token,user_id,kind,version_id,terms,created_at,expires_at,order_id)
+                 VALUES ('sample',9007199254740993,'purchase',9007199254740995,'{"seat_user_id":9007199254740997}',1,2,9007199254740993);
+               INSERT INTO sales_versions(id,kind,code,name,spec,author,created_at)
+                 VALUES (9007199254740995,'product','sample','demo','{"rates":{},"service_id":9007199254740999}',1,1);
+               INSERT INTO customer_subscriptions(id,user_id,family,current_period)
+                 VALUES (9007199254741001,9007199254740997,'demo',9007199254741003);
+               INSERT INTO subscription_periods(id,subscription_id,version_id,anchor,starts_at,ends_at,origin,business_key,paid,created_at)
+                 VALUES (9007199254741003,9007199254741001,9007199254740995,1700000000,1700000000,1700003600,'purchase','seat',12,1700000000);
+               INSERT INTO payment_checks(id,provider,out_trade_no,reason,origin,created_at,reviewer)
+                 VALUES (9007199254741005,'mock','seat','mismatch','mock',1,9007199254741007);"#,
+        )?;
+        let query = |view: &str, field: &str, value: &str| {
+            commerce(
+                &c,
+                &Call {
+                    method: "GET".into(),
+                    path: "/api/ops/commerce".into(),
+                    q: [("view".into(), view.into()), (field.into(), value.into())].into(),
+                    headers: Default::default(),
+                    ip: [127, 0, 0, 1].into(),
+                    body: Value::Null,
+                    models: vec![],
+                    session_uid: None,
+                    audio: None,
+                    image_edit: None,
+                    upstream_ws: None,
+                },
+            )
+        };
+        let orders = query("orders", "uid", "9007199254740993")?;
+        assert_eq!(orders["total"], 1);
+        assert_eq!(orders["order_amount"], 12.0);
+        let order = &orders["items"][0];
+        assert_eq!(order["id_str"], "9007199254740993");
+        assert_eq!(order["user_id_str"], "9007199254740993");
+        assert_eq!(order["seat_user_id_str"], "9007199254740997");
+        assert_eq!(order["subscription_id_str"], "9007199254741001");
+        let previous = query("orders", "org_id", "9007199254740993")?;
+        assert_eq!(previous["items"][0]["user_id_str"], "-9007199254740993");
+        assert!(previous["items"][0].get("id_str").is_none());
+        let checks = query("unmatched", "uid", "9007199254740993")?;
+        assert_eq!(checks["items"][0]["reviewer_str"], "9007199254741007");
+        let subs = query("subscriptions", "subscription_id", "9007199254741001")?;
+        let sub = &subs["items"][0];
+        assert_eq!(sub["id_str"], order["subscription_id_str"]);
+        assert_eq!(sub["user_id_str"], order["seat_user_id_str"]);
+        assert_eq!(sub["version_id_str"], "9007199254740995");
+        assert_eq!(sub["periods"][0]["id_str"], "9007199254741003");
+        assert_eq!(sub["spec"]["service_id_str"], "9007199254740999");
+        for key in ["uid", "org_id", "subscription_id"] {
+            assert!(query("subscriptions", key, "9223372036854775808").is_err());
+        }
+        Ok(())
+    }
 }

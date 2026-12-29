@@ -1019,6 +1019,21 @@ async fn login_channel_accounting_and_streams() {
             .is_none()
     );
     assert_eq!(s.get("admin/usage?end_reason=failed").await["total"], 2);
+    let analysis = s
+        .get("admin/usage?analysis=model&model=local&model_match=exact&limit=1")
+        .await;
+    assert_eq!(analysis["by_model"][0]["model"], "local");
+    assert_eq!(analysis["by_model"][0]["requests"], 4);
+    assert_eq!(analysis["by_model"][0]["failed"], 2);
+    assert_eq!(
+        analysis["by_model"][0]["tokens"],
+        analysis["totals"]["tokens"]
+    );
+    let errors = s
+        .get("admin/usage?analysis=model&analysis_sort=failed&request_id=d&end_reason=failed")
+        .await;
+    assert_eq!(errors["by_model"][0]["requests"], 1);
+    assert_eq!(errors["by_model"][0]["failed"], 1);
     for (filter, total) in [
         ("stream=true", 2),
         ("request_id=a&stream=false&max_ms=60000&min_tokens=1", 1),
@@ -1049,6 +1064,144 @@ async fn login_channel_accounting_and_streams() {
         StatusCode::UNAUTHORIZED
     );
 }
+#[tokio::test]
+async fn cancellation_while_booking_stops_dispatch_but_admitted_calls_settle() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    use tower::ServiceExt;
+
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE accounts SET base_rpm=1,concurrency=1 WHERE id=1",
+                [],
+            )?;
+            c.execute("INSERT INTO signup_limits VALUES(1,1,1)", [])?;
+            // The local detector writes to the independent vault before booking.
+            db::put_setting(
+                c,
+                "inspection",
+                &json!({"enabled":true,"groups":[1],"hours":1,"until":bit_api::now()+3600}),
+            )
+        })
+        .await
+        .unwrap();
+    let call = |rid: &str, prompt: &str| {
+        let req = axum::http::Request::post("/v1/chat/completions")
+            .header("authorization", format!("Bearer {}", s.key))
+            .header("x-request-id", rid)
+            .body(Body::from(
+                json!({"model":"local","max_tokens":10,
+                    "messages":[{"role":"user","content":prompt}]})
+                .to_string(),
+            ))
+            .unwrap();
+        tokio::spawn(router(s.app.clone()).oneshot(req))
+    };
+    let usage = async |rid: &str| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let page = s.get(&format!("usage?request_id={rid}")).await;
+                if page["total"] != 0 {
+                    assert_eq!(page["total"], 1);
+                    break page["recent"][0]["pricing_snapshot"].clone();
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+
+    // Synchronize on the pre-booking audit, not on a guess at HTTP timing.
+    let vault = s.vault();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = s.app.db.run(move |c| {
+        db::write(c, |_| {
+            locked.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        })
+    });
+    let (result, ()) = tokio::join!(writer, async {
+        ready.await.unwrap();
+        let queued = call("queued", "hello");
+        timeout(Duration::from_secs(4), async {
+            let sql = "SELECT count(*) FROM inspection WHERE rid='queued'";
+            while db::scalar(&vault, sql, []).unwrap() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+    });
+    result.unwrap();
+    let rejection = usage("queued").await;
+    assert_eq!(rejection["end_reason"], "rejected");
+    assert_eq!(rejection["failure_reason"], "客户端已断开");
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        s.app
+            .db
+            .run(|c| db::scalar(c, "SELECT count(*) FROM wallet_holds", []))
+            .await
+            .unwrap(),
+        0
+    );
+
+    let admitted = call("admitted", "wait");
+    timeout(Duration::from_secs(10), s.mock.inside.notified())
+        .await
+        .unwrap();
+    admitted.abort();
+    assert!(admitted.await.unwrap_err().is_cancelled());
+    s.mock.go.notify_one();
+    assert_eq!(usage("admitted").await["end_reason"], "done");
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    close(&s.get("billing").await["balance"], 0.70);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.30);
+}
+
+#[tokio::test]
+async fn failed_booking_refunds_only_account_rpm_and_dispatch_consumes_it() {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE accounts SET base_rpm=1 WHERE id=1", [])?;
+            c.execute("INSERT INTO signup_limits VALUES(1,1,2)", [])
+        })
+        .await
+        .unwrap();
+    let over = s.call("over", "hello", false, 1000).send().await.unwrap();
+    assert_eq!(over.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    value(s.call("accepted", "hello", false, 10).send().await.unwrap()).await;
+    let capped = s.call("capped", "hello", false, 10).send().await.unwrap();
+    assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+    let log = s.get("usage?request_id=capped").await;
+    assert_eq!(
+        log["recent"][0]["pricing_snapshot"]["failure_reason"],
+        "已达到用户每分钟请求上限"
+    );
+    let probe = s
+        .client
+        .post(format!("{}/api/admin/pool/accounts/1/test", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"model":"local","prompt":"fixture"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn reservations_exclude_concurrent_spend_and_freeze_the_quote() {
     let s = TestSite::new().await;

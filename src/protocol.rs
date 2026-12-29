@@ -6,13 +6,12 @@ pub(crate) fn text_parts(value: &Value) -> impl Iterator<Item = &str> {
     value
         .as_str()
         .into_iter()
-        .chain(
-            value
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|part| part["text"].as_str()),
-        )
+        .chain(value.as_array().into_iter().flatten().filter_map(
+            |part| match part["text"].as_str() {
+                Some(s) if !s.trim().is_empty() => Some(s),
+                other => part["refusal"].as_str().or(other),
+            },
+        ))
         .filter(|s| !s.is_empty())
 }
 
@@ -29,6 +28,18 @@ pub(crate) fn reply_reasoning(message: &Value) -> &str {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| text(&message["reasoning"]))
+}
+
+// Some compatible providers emit both representations of the same call.
+// Use one representation for translation and output estimation.
+pub(crate) fn reply_functions(message: &Value) -> impl Iterator<Item = (Option<&Value>, &Value)> {
+    let tools = message["tool_calls"].as_array();
+    let legacy = &message["function_call"];
+    tools
+        .into_iter()
+        .flatten()
+        .map(|t| (Some(t), &t["function"]))
+        .chain((tools.is_none_or(Vec::is_empty) && legacy.is_object()).then_some((None, legacy)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,10 +311,12 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
 pub struct Bridge {
     wire: Wire,
     started: bool,
+    has_output: bool,
     seq: usize,
     base: Value,
     parts: Vec<Value>,
     numbers: BTreeMap<String, usize>,
+    legacy_name: String,
     finish: String,
 }
 impl Bridge {
@@ -335,9 +348,11 @@ impl Bridge {
             wire,
             base,
             started: false,
+            has_output: false,
             seq: 0,
             parts: vec![],
             numbers: BTreeMap::new(),
+            legacy_name: String::new(),
             finish: String::new(),
         }
     }
@@ -375,16 +390,26 @@ impl Bridge {
         for part in reply_text(m) {
             events += &self.delta("text", "text", part, None)?;
         }
-        for (i, tool) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
-            let key = format!("tool:{}", tool["index"].as_u64().unwrap_or(i as u64));
-            events += &self.delta(
-                &key,
-                "tool",
-                text(&tool["function"]["arguments"]),
-                Some(tool),
-            )?;
+        for (i, (tool, function)) in reply_functions(m).enumerate() {
+            let args = text(&function["arguments"]);
+            if let Some(tool) = tool {
+                let key = format!("tool:{}", tool["index"].as_u64().unwrap_or(i as u64));
+                events += &self.delta(&key, "tool", args, Some(tool))?;
+            } else {
+                // A legacy name may span chunks. Commit its generated call ID
+                // once, when arguments start or the response finishes.
+                self.legacy_name.push_str(text(&function["name"]));
+                if !args.is_empty() {
+                    events += &self.legacy_delta(args)?;
+                }
+            }
         }
         Ok(events)
+    }
+    fn legacy_delta(&mut self, args: &str) -> Result<String> {
+        let name = std::mem::take(&mut self.legacy_name);
+        let call = json!({"function":{"name":name}});
+        self.delta("legacy", "tool", args, Some(&call))
     }
     fn delta(&mut self, key: &str, kind: &str, s: &str, call: Option<&Value>) -> Result<String> {
         let mut events = String::new();
@@ -475,11 +500,18 @@ impl Bridge {
                 events += &self.frame(event, data);
             }
         }
+        self.has_output |= kind == "tool" || !s.trim().is_empty();
         Ok(events)
     }
 }
 
 impl Bridge {
+    // Chat is passed through. For translated replies, only material that
+    // actually survives conversion can count as a delivered answer.
+    pub(crate) fn has_output(&self) -> bool {
+        self.wire == Wire::Chat || self.has_output
+    }
+
     pub fn complete(&mut self, raw: &Value, input: i64, output: i64) -> Result<(String, Value)> {
         if self.wire == Wire::Chat {
             return Ok(("data: [DONE]\n\n".into(), Value::Null));
@@ -488,6 +520,9 @@ impl Bridge {
             return Err(Error::upstream("没有收到有效事件"));
         }
         let mut events = String::new();
+        if !self.legacy_name.is_empty() {
+            events += &self.legacy_delta("")?;
+        }
         let mut done = vec![];
         let mut tools = false;
         for (i, mut part) in std::mem::take(&mut self.parts).into_iter().enumerate() {

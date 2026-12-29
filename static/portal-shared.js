@@ -1478,6 +1478,76 @@
     { key: "settings", label: "系统设置", icon: "gear", group: "站点运营", description: "查看配置状态，管理注册、奖励、支付、发信与备份" },
   ];
 
+  // 一个日常任务只有一个侧栏入口。先筛权限，再选第一个可访问分区作为落点。
+  // 分区保留原始地址，便于直接打开、刷新和从个人控制台跨页查询。
+  function managementWorkspaces(manager, tools) {
+    const admin = (tab, label, section) => {
+      if (!manager) return;
+      const item = ADMIN_NAV.find(n => n.key === tab);
+      return {...item, label:label || item.label, alias:item.label,
+        key:adminPath(tab, section ? {section} : {})};
+    };
+    const setting = key => {
+      if (!manager) return;
+      const item = SETTINGS_NAV.find(n => n.key === key);
+      return {...item, key:item.target};
+    };
+    const ops = (tab, label, params) => {
+      const item = tools.find(n => n.tab === tab);
+      if (!item) return;
+      return {...item, label:label || item.label, alias:item.label,
+        key:params ? item.key + "&" + new URLSearchParams(params) : item.key};
+    };
+    const pages = [];
+    function group(group, groupIcon, rows) {
+      for (const [title, ...entries] of rows) {
+        const sections = entries.filter(Boolean);
+        if (!sections.length) continue;
+        const first = sections[0];
+        pages.push({group, groupIcon, label:title || first.label, key:first.key, icon:first.icon, sections});
+      }
+    }
+    group("工作空间", "grid", [
+      ["工作台", admin("stats","运营概览"), ops("desk","待办事项",{kind:"sources"})],
+    ]);
+    group("模型与商品", "tag", [
+      ["", admin("models","模型与价格")],
+      ["", admin("official-pricing")],
+      ["套餐与权益", admin("catalog","订阅套餐"), admin("catalog","服务权益","entitlements"), admin("catalog","收银设置","rules")],
+    ]);
+    group("客户中心", "users", [
+      ["", ops("customers","客户与密钥")],
+      ["用户中心", admin("users","用户列表"), admin("invites"), admin("referrals")],
+    ]);
+    group("调用与用量", "bars", [
+      ["调用记录", admin("logs","调用日志"), admin("logs","异常调用","errors"), admin("logs","模型调用分析","analysis")],
+      ["", setting("inspect")],
+    ]);
+    group("交易与财务", "wallet", [
+      ["充值与收款", admin("trade","收款订单"), admin("trade","异常回款","unmatched"), ops("finance")],
+      ["订阅管理", admin("trade","客户订阅","subscriptions")],
+      ["钱包与额度", admin("ledger","钱包与流水"), admin("codes"), ops("funds")],
+    ]);
+    group("客户服务", "chat", [
+      ["客户支持", ops("desk","工单与售后")],
+    ]);
+    group("模型部署", "server", [
+      ["", admin("pool")],
+      ["", admin("groups","分组管理")],
+      ["", ops("proxies","IP 与代理管理")],
+      ["运维监控", admin("monitor"), admin("resources")],
+      ["", admin("plugins")],
+    ]);
+    group("后台设置", "gear", [
+      ["系统设置", setting("publish"), ops("terms","登录条款"), setting("registration"), setting("verification"),
+        setting("mail"), setting("sms"), setting("endpoints"), setting("channels"), admin("announcements","平台公告"),
+        setting("features"), setting("defaults"), setting("payment"), setting("rewards"), setting("system"), setting("overview")],
+      ["后台权限", ops("staff","管理员管理"), ops("requests","操作复核")],
+      ["", ops("audit")],
+    ]);
+    return pages;
+  }
+
   /* 首屏显示占位，后续请求保留原布局。 */
   const Load = {
     props: ["loading", "error", "onRetry"],
@@ -2045,7 +2115,7 @@
   window.BitPortal = {
     Load, useFetch, when, options, rangeOptions, since, listStart,
     LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
-    selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, useAdminDraftGuard, userLookup, adminPath,
+    selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, managementWorkspaces, useAdminDraftGuard, userLookup, adminPath,
     isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreIdList, restoreMemberIds, keyRecords, loadKeys, poolStateLabel,
     BASE: BASE, api: api, qs: qs, download: download, isTransportError: error => transportErrors.has(error),
     token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders, captureSession,

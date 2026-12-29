@@ -1144,6 +1144,48 @@ fn failed_choice(choice: &Value) -> bool {
     matches!(text(&choice["finish_reason"]), "error" | "failed")
 }
 
+fn other_chat_output(msg: &Value) -> bool {
+    let present = |v: &Value| !text(v).trim().is_empty();
+    present(&msg["audio"]["data"])
+        || present(&msg["audio"]["transcript"])
+        || msg["tool_calls"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| present(&tool["custom"]["name"]) || present(&tool["custom"]["input"]))
+        })
+        || msg["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                present(&part["image_url"]["url"])
+                    || present(&part["audio"]["data"])
+                    || part["type"] == "output_audio" && present(&part["data"])
+            })
+        })
+}
+
+fn native_only_output(item: &Value) -> bool {
+    if !item["error"].is_null() || matches!(text(&item["status"]), "failed" | "cancelled") {
+        return false;
+    }
+    match text(&item["type"]) {
+        "message" => other_chat_output(item),
+        "reasoning" => !text(&item["encrypted_content"]).trim().is_empty(),
+        // A regular function_call was already counted by the Chat decoder.
+        "" | "function_call" => false,
+        kind if kind.ends_with("_call") && item["status"] == "completed" => true,
+        _ => item.as_object().is_some_and(|fields| {
+            fields.iter().any(|(key, value)| {
+                !matches!(key.as_str(), "id" | "type" | "status" | "role")
+                    && match value {
+                        Value::String(s) => !s.trim().is_empty(),
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Object(o) => !o.is_empty(),
+                        _ => false,
+                    }
+            })
+        }),
+    }
+}
+
 struct RequestState {
     delivered_choices: std::collections::HashSet<u64>,
     usage_trace: Option<usage::Trace>,
@@ -1193,18 +1235,14 @@ impl RequestState {
             }
             self.out.output.push_str(protocol::reply_reasoning(msg));
             self.out.output.push_str(text(&choice["text"]));
-            for t in msg["tool_calls"].as_array().into_iter().flatten() {
-                self.out.output.push_str(text(&t["function"]["name"]));
-                self.out.output.push_str(text(&t["function"]["arguments"]));
+            for (_, function) in protocol::reply_functions(msg) {
+                self.out.output.push_str(text(&function["name"]));
+                self.out.output.push_str(text(&function["arguments"]));
             }
-            // Role and usage frames alone do not deliver a choice. Across
+            // Role, usage and finish frames alone do not deliver a choice. Across
             // cumulative SSE frames an index is billable at most once.
             if self.delivered_choices.len() < self.ticket.units as usize
-                && (self.out.output.len() > before
-                    || self.ticket.units == 1 && !text(&choice["finish_reason"]).is_empty()
-                    || msg["function_call"].is_object()
-                    || msg["audio"].is_object()
-                    || msg["content"].as_array().is_some_and(|a| !a.is_empty()))
+                && (!self.out.output[before..].trim().is_empty() || other_chat_output(msg))
             {
                 let index = choice["index"].as_u64().unwrap_or(position as u64);
                 self.delivered_choices.insert(index);
@@ -1217,6 +1255,36 @@ impl RequestState {
             return Err(Error::upstream("上游内容过长"));
         }
         Ok(())
+    }
+    fn record_response(&mut self, result: &Value) -> Result<()> {
+        let deltas = std::mem::take(&mut self.out.output);
+        self.record(&mut codex::completion(result)?)?;
+        if self.out.output.is_empty() {
+            self.out.output = deltas;
+        }
+        // Native clients can receive tools and encrypted reasoning that have
+        // no Chat representation. Never count these on a translated route.
+        if self.delivered_choices.is_empty()
+            && (!self.out.output.trim().is_empty()
+                || result["output"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(native_only_output)))
+        {
+            self.delivered_choices.insert(0);
+        }
+        Ok(())
+    }
+    fn complete_chat(&self, bridge: &mut Bridge) -> Result<(String, Value)> {
+        let estimate = if self.out.usage.is_null() {
+            wallet::tokens(&self.out.output)
+        } else {
+            0
+        };
+        let result = bridge.complete(&self.out.usage, self.ticket.input, estimate)?;
+        if !bridge.has_output() {
+            return Err(Error::upstream("上游未返回可转换的回答"));
+        }
+        Ok(result)
     }
     async fn fail(mut self, error: Error) -> Result<Response> {
         self.out.http_status = Some(error.0.as_u16());
@@ -1232,7 +1300,9 @@ impl RequestState {
     }
     async fn finish(mut self, reason: &'static str) -> Result<()> {
         // Only the settlement copy changes. The hold keeps the requested n.
-        if !self.delivered_choices.is_empty() {
+        if reason == "client_gone" && self.out.partial_units > 0 {
+            self.ticket.units = self.out.partial_units;
+        } else if !self.delivered_choices.is_empty() {
             self.ticket.units = self.delivered_choices.len() as i64;
         }
         let name = self.out.channel.clone();
@@ -1360,14 +1430,12 @@ impl RequestState {
                             value["response"]["model"] = json!(self.ticket.model)
                         }
                         if done {
-                            let result = &value["response"];
-                            let mut chat = match codex::completion(result) {
-                                Ok(v) => v,
-                                Err(e) => break 'read self.stream_error(e),
-                            };
-                            self.out.output.clear();
-                            if let Err(e) = self.record(&mut chat) {
+                            if let Err(e) = self.record_response(&value["response"]) {
                                 break 'read self.stream_error(e);
+                            }
+                            if self.delivered_choices.is_empty() {
+                                break 'read self
+                                    .stream_error(Error::upstream("上游未返回有效的回答"));
                             }
                             terminal = Some((codex::frame(&value), value["response"].take()));
                             break 'read "done";
@@ -1387,7 +1455,14 @@ impl RequestState {
                         )
                         .await
                         {
-                            Ok(Ok(())) => continue,
+                            Ok(Ok(())) => {
+                                if self.out.partial_units == 0
+                                    && !text(&value["delta"]).trim().is_empty()
+                                {
+                                    self.out.partial_units = 1;
+                                }
+                                continue;
+                            }
                             _ => break 'read "client_gone",
                         }
                     }
@@ -1402,6 +1477,13 @@ impl RequestState {
                 };
                 if let Err(e) = self.record(&mut value) {
                     break 'read self.stream_error(e);
+                }
+                if self.delivered_choices.is_empty()
+                    && (done
+                        || self.ticket.units == 1
+                            && !text(&value["choices"][0]["finish_reason"]).is_empty())
+                {
+                    break 'read self.stream_error(Error::upstream("上游未返回有效的回答"));
                 }
                 if value.get("model").is_some() {
                     value["model"] = json!(self.ticket.model);
@@ -1419,7 +1501,11 @@ impl RequestState {
                     Err(e) => break 'read self.stream_error(e),
                 };
                 match tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(item))).await {
-                    Ok(Ok(())) => (),
+                    Ok(Ok(())) => {
+                        if bridge.has_output() {
+                            self.out.partial_units = self.delivered_choices.len() as i64;
+                        }
+                    }
                     _ => break 'read "client_gone",
                 }
                 if done {
@@ -1430,13 +1516,7 @@ impl RequestState {
         let completed = if native == Some(Wire::Responses) {
             terminal
         } else if reason == "done" {
-            let estimate = if self.out.usage.is_null() {
-                wallet::tokens(&self.out.output)
-            } else {
-                0
-            };
-            bridge
-                .complete(&self.out.usage, self.ticket.input, estimate)
+            self.complete_chat(&mut bridge)
                 .inspect_err(|e| self.out.failure_reason = Some(e.log_reason()))
                 .ok()
         } else {
@@ -1511,28 +1591,26 @@ enum AccountLimit {
     Rpm(String),
 }
 type Reservation = std::result::Result<Permit, (Error, AccountLimit)>;
-fn reserve_account(app: &App, route: &Route, probe: bool) -> Reservation {
+fn reserve_account(app: &App, route: &Route) -> Reservation {
     let bucket = route.account_bucket();
     let mut slot = Permit::acquire(app, bucket.active_key(), route.concurrency)
         .map_err(|err| (err, AccountLimit::Concurrency(bucket.active_key())))?;
     if route.rpm > 0 {
         let key = bucket.rpm_key();
-        record_hit(app, key.clone(), route.rpm, now(), probe)
+        record_hit(app, key.clone(), route.rpm, now(), true)
             .map_err(|err| (err, AccountLimit::Rpm(key.clone())))?;
-        if probe {
-            slot.pending_probe = Some(Arc::new(ProbeRpm {
-                limits: app.throttle.clone(),
-                key,
-                settled: Once::new(),
-            }));
-        }
+        slot.pending_probe = Some(Arc::new(ProbeRpm {
+            limits: app.throttle.clone(),
+            key,
+            settled: Once::new(),
+        }));
     }
     Ok(slot)
 }
 fn choose(app: &App, routes: impl Iterator<Item = Route>) -> Result<(Route, Permit)> {
     for route in routes {
-        if let Ok(slot) = reserve_account(app, &route, false) {
-            return Ok((route, slot));
+        if let Ok(ready) = ProbeCandidate::reserve(app, route).permitted() {
+            return Ok(ready);
         }
     }
     Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
@@ -2137,12 +2215,15 @@ fn same_budget(a: &Value, b: &Value, cache_request: Option<&Call>) -> bool {
     a == b
         || cache_request
             .is_none_or(|cx| cache_ttl(cx, a).unwrap_or("5m") == cache_ttl(cx, b).unwrap_or("5m"))
+            // Explicit null clears a client's declaration, omission preserves it.
             && [
                 "messages",
                 "input",
                 "instructions",
                 "system",
                 "tools",
+                "functions",
+                "function_call",
                 "prompt",
                 "max_tokens",
                 "max_completion_tokens",
@@ -2152,18 +2233,18 @@ fn same_budget(a: &Value, b: &Value, cache_request: Option<&Call>) -> bool {
                 "size",
             ]
             .iter()
-            .all(|&k| a[k] == b[k])
+            .all(|&k| a.get(k) == b.get(k))
 }
 
 struct Invocation {
     call: Arc<Call>,
     reserved: bool,
-    disconnected: tokio::sync::oneshot::Receiver<()>,
+    client: tokio::sync::watch::Sender<()>,
 }
 
 // Check the translated history as well as the current tool declarations.
 // Responses and Messages can continue a tool turn without declaring it again.
-fn legacy_functions(body: &Value) -> bool {
+pub(crate) fn legacy_functions(body: &Value) -> bool {
     !body["functions"].is_null()
         || !body["function_call"].is_null()
         || body["messages"].as_array().is_some_and(|messages| {
@@ -2256,11 +2337,21 @@ async fn forward(
     let cx = request.call.clone();
     let q = cx.clone();
     let worker = app.clone();
+    // The caller owns the sole receiver. A blocking reservation cannot be
+    // aborted from outside: its transaction may already have committed.
+    let client = request.client.clone();
+    let connected = move || {
+        if client.is_closed() {
+            return Err(Error::bad("客户端已断开"));
+        }
+        Ok(())
+    };
     // Ordinary calls still use one blocking task. A remote audit or a busy
     // conversation yields the connection before waiting and rechecks admission.
     let (check, mut next, mut reserve) = app
         .db
         .reserve(move |c| {
+            connected()?;
             let who = Identity::load(c, &q, &worker)?;
             if let Some((expected, _)) = &scope {
                 responses::check(&q, &who, expected)?;
@@ -2270,12 +2361,14 @@ async fn forward(
             let payer = if who.team.is_null() { who.uid } else { 0 };
             let mut first = true;
             let mut reserve = move |c: &Connection, may_wait: bool| {
+                connected()?;
                 if first {
                     who.renew_bound(c)?;
                     first = false;
                 }
                 let mut empty = false;
                 let result = db::wallet_write(c, payer, |tx| {
+                    connected()?;
                     let who = Identity::load(tx, &q, &worker)?;
                     if tx.is_postgres() && payer > 0 && (payer != who.uid || !who.team.is_null()) {
                         return Err(Error::conflict("密钥所属账户已改变"));
@@ -2330,6 +2423,7 @@ async fn forward(
                     }
                     let primary = pinned.then(|| scheduler::Target::from(&choices[0]));
                     let mut options = choices.into_iter();
+                    connected()?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)
                         .map_err(|e| e.with_log_reason("已达到用户每分钟请求上限"))?;
                     let mut blocked = std::collections::HashSet::<String>::new();
@@ -2357,6 +2451,7 @@ async fn forward(
                     } else {
                         &q.body
                     };
+                    connected()?;
                     let t = Ticket::reserve(tx, &q, &who, final_body, rid.clone())?;
                     if let Some(s) = &mut session {
                         // A temporary spill still has a measurable cache loss.
@@ -2399,7 +2494,11 @@ async fn forward(
         })
         .await?;
     if let Some(job) = check {
-        guard::inspect(&app, job).await?;
+        tokio::select! {
+            biased;
+            _ = request.client.closed() => return Err(Error::bad("客户端已断开")),
+            result = guard::inspect(&app, job) => result?,
+        }
     }
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + scheduler::WAIT;
@@ -2421,13 +2520,16 @@ async fn forward(
             Either::Left(ready) => break ready,
             Either::Right(mut waiter) => tokio::select! {
                 biased;
-                _ = &mut request.disconnected => return Err(Error::bad("客户端已断开")),
+                _ = request.client.closed() => return Err(Error::bad("客户端已断开")),
                 _ = tokio::time::timeout_at(deadline, &mut waiter.rx) => {}
             },
         }
     };
     // From here on only the ticket can publish usage, including on settlement retry.
     request.reserved = true;
+    // As on failover, count the selected account only after the transaction
+    // commits. Rejected claims and failed bookings drop their provisional hit.
+    route.mark_probe_dispatched();
     const MAX_ATTEMPTS: usize = 5;
     let mut attempts = Vec::new();
     let mut upstream_failure = false;
@@ -2493,6 +2595,11 @@ async fn forward(
             && route.provider == "openai"
             && !route.responses_upstream
             && continuation.as_ref().is_none_or(|h| h.preferred.is_none());
+        // Record this attempt before rebuilding the candidates so a newly
+        // opened channel cannot be retried via another account.
+        if unavailable {
+            channels::record_circuit(&app, route.name.clone(), probe_token.take(), false).await;
+        }
         if attempts.len() + 1 < MAX_ATTEMPTS
             && (matches!(status, 401..=403 | 429) || unavailable)
             && kind == "chat"
@@ -2522,7 +2629,7 @@ async fn forward(
             probe_token = token;
             continue;
         }
-        upstream_failure = status >= 500;
+        upstream_failure = status >= 500 && !unavailable;
         break Err(match failed_response {
             Some(res) => http_failure(res, error).await,
             None => error,
@@ -2556,6 +2663,7 @@ async fn forward(
         slot,
         out: Outcome {
             attempts,
+            partial_units: 0,
             reason: "error",
             failure_reason: None,
             http_status: None,
@@ -2673,7 +2781,7 @@ async fn forward(
         };
     }
     let recorded = if direct {
-        codex::completion(&v).and_then(|mut chat| ctx.record(&mut chat))
+        ctx.record_response(&v)
     } else {
         ctx.record(&mut v)
     };
@@ -2711,7 +2819,7 @@ async fn forward(
         }
         ctx.ticket.units = ctx.ticket.units.min(delivered);
     }
-    if kind == "chat" && ctx.ticket.units > 1 && ctx.delivered_choices.is_empty() {
+    if kind == "chat" && ctx.delivered_choices.is_empty() {
         return ctx.fail(Error::upstream("上游未返回有效的回答")).await;
     }
     if ctx.ticket.price["price_rules"]["image_tokens"].is_object()
@@ -2728,15 +2836,7 @@ async fn forward(
     }
     if wire != Wire::Chat && !direct {
         let mut bridge = Bridge::new(wire, &cx.body, &ctx.ticket.model);
-        let estimate = if ctx.out.usage.is_null() {
-            wallet::tokens(&ctx.out.output)
-        } else {
-            0
-        };
-        match bridge
-            .feed(&v)
-            .and_then(|_| bridge.complete(&ctx.out.usage, ctx.ticket.input, estimate))
-        {
+        match bridge.feed(&v).and_then(|_| ctx.complete_chat(&mut bridge)) {
             Ok((_, result)) => v = result,
             Err(e) => return ctx.fail(e).await,
         }
@@ -2874,13 +2974,13 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
     let id = rid.clone();
     // Dropping the caller cancels queued work. Once admitted, the owned worker
     // still runs to settlement even when the downstream has gone away.
-    let (_client, disconnected) = tokio::sync::oneshot::channel();
+    let (client, _receiver) = tokio::sync::watch::channel(());
     let result = tokio::spawn(async move {
         let started = Instant::now();
         let mut request = Invocation {
             call: Arc::new(cx),
             reserved: false,
-            disconnected,
+            client,
         };
         let result = match kind {
             Ok(kind) => forward(worker.clone(), &mut request, kind, id.clone()).await,
@@ -3035,7 +3135,7 @@ struct ProbeCandidate {
 }
 impl ProbeCandidate {
     fn reserve(app: &App, mut route: Route) -> Self {
-        let permit = reserve_account(app, &route, true);
+        let permit = reserve_account(app, &route);
         route.probe_rpm = permit
             .as_ref()
             .ok()
@@ -3377,6 +3477,21 @@ pub(crate) async fn probe(
 mod tests {
     use super::*;
 
+    #[test]
+    fn retry_budget_distinguishes_cleared_and_inherited_fields() {
+        let inherited = json!({});
+        for key in ["messages", "tools", "reasoning_effort", "reasoning", "size"] {
+            let cleared = json!({(key):null});
+            assert!(!same_budget(&cleared, &inherited, None), "{key}");
+            assert!(!same_budget(&inherited, &cleared, None), "{key}");
+        }
+        assert!(same_budget(
+            &json!({"tools":null}),
+            &json!({"tools":null,"temperature":0.5}),
+            None
+        ));
+    }
+
     fn still_unavailable(
         app: &App,
         tx: &Connection,
@@ -3586,6 +3701,10 @@ mod tests {
         drop(permit);
         assert!(reserve().busy());
         drop(choose(&app, [limited_route(8)].into_iter())?);
+        assert!(!app.throttle.lock().unwrap().contains_key("pool:8"));
+        let (route, permit) = choose(&app, [limited_route(8)].into_iter())?;
+        route.mark_probe_dispatched();
+        drop(permit);
         assert!(ProbeCandidate::reserve(&app, limited_route(8)).busy());
         Ok(())
     }
@@ -3969,7 +4088,6 @@ mod tests {
                     injected: true,
                     ..Default::default()
                 },
-                true,
             )
             .map_err(|(e, _)| e)
         };

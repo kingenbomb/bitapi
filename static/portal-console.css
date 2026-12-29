@@ -2996,8 +2996,8 @@ button.admin-user-title:hover b { color:var(--console-accent); }
   .route-entry>div {grid-column:1}
   .route-entry>.n-button {grid-column:2;grid-row:1}
   .route-head,.route-arrow {display:none}
-  .route-entry>div:before {display:block;color:var(--console-muted);font-size:12px;margin-bottom:4px;content:"对外模型"}
-  .route-entry>div:first-child:before {content:"实际上游模型"}
+  .route-entry>div:before {display:block;color:var(--console-muted);font-size:12px;margin-bottom:4px;content:"实际模型"}
+  .route-entry>div:first-child:before {content:"请求模型"}
   .route-entry>div:nth-of-type(3):before {content:"定价"}
   .route-fetch .n-button {padding-inline:10px}
 }

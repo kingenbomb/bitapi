@@ -302,26 +302,36 @@ impl Identity {
         }
         Ok(())
     }
-    fn check_quota(&self, c: &Connection) -> Result<()> {
+    fn check_quota(&self, c: &Connection, usage: &Usage) -> Result<()> {
         let g = &self.group;
         if !self.plan.is_null() || g["billing_policy"] != "quota" {
             return Ok(());
         }
+        let unit = text(&g["limit_unit"]);
+        let requested = if unit == "tokens" {
+            i128::from(usage.input) + i128::from(usage.output)
+        } else {
+            1
+        };
         for (k, start) in reports::periods() {
             let limit = int(&g[k]);
             if limit <= 0 {
                 continue;
             }
-            let used = quota_usage(c, self.uid, start, text(&g["limit_unit"]))?;
+            let used = quota_usage(c, self.uid, start, unit)?;
             let held = scalar(
                 c,
                 "SELECT coalesce(sum(CASE WHEN ?='tokens' THEN coalesce(input_estimate,0)+coalesce(output_limit,0) ELSE 1 END),0)
                  FROM wallet_holds h WHERE user_id=? AND created_at>=? AND state IN ('held','pending') AND released_at IS NULL
                  AND NOT EXISTS(SELECT 1 FROM subscription_usage s WHERE s.hold_id=h.id)",
-                params![text(&g["limit_unit"]), self.uid, start],
+                params![unit, self.uid, start],
             )?;
-            if used.saturating_add(held) >= limit {
+            let remaining = i128::from(limit) - i128::from(used) - i128::from(held);
+            if remaining <= 0 {
                 return Err(Error::limited().with_log_reason("分组周期额度已用尽"));
+            }
+            if requested > remaining {
+                return Err(Error::limited().with_log_reason("分组周期剩余额度不足以预占本次用量"));
             }
         }
         Ok(())
@@ -485,7 +495,6 @@ impl Ticket {
         if request_exists(c, uid, &rid)? {
             return Err(Error::conflict("该请求已处理"));
         }
-        owner.check_quota(c)?;
         let mut frozen_group = g.clone();
         let mut subscription = Value::Null;
 
@@ -517,6 +526,7 @@ impl Ticket {
             units,
             ..Default::default()
         };
+        owner.check_quota(c, &usage)?;
         let mut rate = num(&g["rate_multiplier"]);
         let mut price = Value::Null;
         if !owner.plan.is_null() {
@@ -670,6 +680,8 @@ impl Ticket {
 
 pub struct Outcome {
     pub attempts: Vec<Value>,
+    // Stream choices accepted by the response channel before disconnect.
+    pub partial_units: i64,
     pub reason: &'static str,
     pub failure_reason: Option<String>,
     pub http_status: Option<u16>,
@@ -760,7 +772,9 @@ impl Ticket {
         };
         let (mut base, mut actual, mut snap) =
             pricing::cost(&self.price, meter, num(&self.group["rate_multiplier"]))?;
-        if out.reason != "done" && !(out.reason == "client_gone" && meter.output > 0) {
+        if out.reason != "done"
+            && !(out.reason == "client_gone" && out.partial_units > 0 && meter.output > 0)
+        {
             base = 0.;
             actual = 0.;
         }
@@ -966,6 +980,8 @@ pub fn estimate_input(body: &Value) -> i64 {
         "instructions",
         "system",
         "tools",
+        "functions",
+        "function_call",
         "prompt",
     ] {
         let v = &body[k];
@@ -990,6 +1006,9 @@ pub fn estimate_input(body: &Value) -> i64 {
                 }
                 if m["tool_calls"].is_array() {
                     calls.push(m["tool_calls"].to_string());
+                }
+                if m["function_call"].is_object() {
+                    calls.push(m["function_call"].to_string());
                 }
             }
             parts.push(messages.join("\n"));
@@ -1188,10 +1207,23 @@ mod tests {
                 team: Value::Null,
                 plan: Value::Null,
             };
-            owner.check_quota(&c)?;
+            let usage = Usage {
+                input: 1,
+                output: 4,
+                units: 2,
+                ..Default::default()
+            };
+            if unit == "tokens" {
+                assert_eq!(
+                    owner.check_quota(&c, &usage).unwrap_err().0,
+                    StatusCode::TOO_MANY_REQUESTS
+                );
+                owner.group["daily_limit"] = json!(used + held + 5);
+            }
+            owner.check_quota(&c, &usage)?;
             owner.group["daily_limit"] = json!(used + held);
             assert_eq!(
-                owner.check_quota(&c).unwrap_err().0,
+                owner.check_quota(&c, &Usage::default()).unwrap_err().0,
                 StatusCode::TOO_MANY_REQUESTS
             );
         }
@@ -1246,6 +1278,7 @@ mod tests {
         };
         let log = ticket.meter(Outcome {
             attempts: Vec::new(),
+            partial_units: 0,
             reason: "done",
             failure_reason: None,
             http_status: None,
@@ -1388,6 +1421,26 @@ mod tests {
         );
         assert_eq!(scalar(&c, "SELECT count(*) FROM credit_ledger", [])?, 0);
         Ok(())
+    }
+
+    #[test]
+    fn legacy_function_schema_choice_and_history_are_estimated_once() {
+        let functions = json!([{"name":"lookup","parameters":{"type":"object"}}]);
+        let choice = json!({"name":"lookup"});
+        let history = json!({"name":"lookup","arguments":r#"{"id":42}"#});
+        let body = json!({
+            "messages":[
+                {"role":"user","content":"ask"},
+                {"role":"assistant","content":null,"function_call":history},
+                {"role":"function","name":"lookup","content":"ok"}
+            ],
+            "functions":functions,
+            "function_call":choice
+        });
+        assert_eq!(
+            estimate_input(&body),
+            tokens(&format!("ask\nok\n{history}\n{functions}\n{choice}"))
+        );
     }
 
     #[test]

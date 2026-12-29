@@ -20,6 +20,10 @@ pub(super) fn catalog(c: &Connection, admin: bool) -> Result<Vec<Value>> {
     )?;
     for item in &mut versions {
         item["spec"] = decode(&item["spec"], Value::Null);
+        if admin {
+            portal::preserve_large_ids(item, &["id", "revision"]);
+            portal::preserve_large_ids(&mut item["spec"], &["service_id"]);
+        }
     }
     Ok(versions)
 }
@@ -66,15 +70,14 @@ pub(crate) fn rules(c: &Connection) -> Result<Value> {
 fn release(c: &Connection, b: &Value, kind: &str, actor: i64) -> Result<Value> {
     let code = required(b, "code")?;
     let name = required(b, "name")?;
-    let rev = int(&b["revision"]);
+    let rev = portal::record_id(&b["revision"]).ok_or_else(|| Error::bad("版本或商品信息无效"))?;
     let pos = int(&b["position"]);
     if code.len() > 48
         || !code
             .bytes()
             .all(|x| x.is_ascii_alphanumeric() || b"-_".contains(&x))
         || name.chars().count() > 96
-        || !b["revision"].is_i64()
-        || rev < 0
+        || !(0..i64::MAX).contains(&rev)
         || !b["position"].is_i64()
         || !(0..=100000).contains(&pos)
     {
@@ -110,7 +113,9 @@ fn release(c: &Connection, b: &Value, kind: &str, actor: i64) -> Result<Value> {
         );
     } else {
         let family = required(b, "family")?;
-        let service = version(c, int(&b["service_id"]), "service")?;
+        let service_id =
+            portal::record_id(&b["service_id"]).ok_or_else(|| Error::bad("服务版本无效"))?;
+        let service = version(c, service_id, "service")?;
         if !prev.is_null() && decode(&prev["spec"], Value::Null)["family"] != family {
             return Err(Error::conflict("原商品系列不可变更"));
         }
@@ -181,10 +186,14 @@ fn release(c: &Connection, b: &Value, kind: &str, actor: i64) -> Result<Value> {
 pub fn manage(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     let b = &cx.body;
     match (cx.method.as_str(), path) {
-        ("GET", []) => Ok(
-            json!({"versions":catalog(c,true)?,"models":models(c)?,"rules":rules(c)?,
-            "referrals":rows(c,"SELECT * FROM referral_rules ORDER BY id DESC",[])?}),
-        ),
+        ("GET", []) => {
+            let mut policy = rules(c)?;
+            portal::preserve_large_ids(&mut policy, &["revision"]);
+            Ok(
+                json!({"versions":catalog(c,true)?,"models":models(c)?,"rules":policy,
+                "referrals":rows(c,"SELECT * FROM referral_rules ORDER BY id DESC",[])?}),
+            )
+        }
         ("POST", ["services"]) => write(c, |tx| release(tx, b, "service", uid)),
         ("POST", ["products"]) => write(c, |tx| release(tx, b, "product", uid)),
         ("PUT", ["listings", id]) => {
@@ -195,8 +204,11 @@ pub fn manage(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Valu
                 .as_i64()
                 .filter(|n| (0..=100000).contains(n))
                 .ok_or_else(|| Error::bad("排序不正确"))?;
+            let rev = portal::record_id(&b["revision"])
+                .filter(|n| (0..i64::MAX).contains(n))
+                .ok_or_else(|| Error::bad("商品版本无效"))?;
             if c.execute("UPDATE sales_listings SET enabled=?,position=?,revision=revision+1 WHERE version_id=? AND revision=?",
-                params![enabled,pos,id,int(&b["revision"])])?!=1{return Err(Error::conflict("已发布其他版本，请刷新"))}
+                params![enabled,pos,id,rev])?!=1{return Err(Error::conflict("已发布其他版本，请刷新"))}
             Ok(json!({"ok":true}))
         }
         _ => Err(Error::missing()),

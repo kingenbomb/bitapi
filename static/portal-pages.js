@@ -4654,6 +4654,10 @@
       });
       const search=(n=0)=>{offset.value=n;query={...filter};permalink();fetch.reload();};
       const switchTab=k=>{
+        if(staff && (k==="sources")!==isSource.value){
+          location.hash="#/ops?tab=desk&kind="+encodeURIComponent(k);
+          return;
+        }
         kind.value=k;Object.assign(filter,{q:"",uid:"",org_id:null,state:"",owner:"",category:"",batch:"",pending:false});search();
       };
       const getFile=(path,name)=>download("/service/cases/"+item.value.id+"/"+path+qs({staff}),name).catch(e=>msg.error(e.message));

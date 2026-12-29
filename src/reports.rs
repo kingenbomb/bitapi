@@ -232,7 +232,14 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         p.push(json!(cx.query("email")));
     }
     let model = cx.query("model");
-    if let Some(prefix) = model.strip_suffix('*') {
+    // Model analysis links identify one literal value. A name ending in '*'
+    // or containing a comma must not widen a drill-down to other models.
+    if admin && cx.query("model_match") == "missing" {
+        w.push_str(" AND nullif(l.model,'') IS NULL");
+    } else if admin && cx.query("model_match") == "exact" {
+        w.push_str(" AND l.model=?");
+        p.push(json!(model));
+    } else if let Some(prefix) = model.strip_suffix('*') {
         w.push_str(" AND instr(lower(l.model),lower(?))=1");
         p.push(json!(prefix));
     } else if model.contains(',') {
@@ -393,27 +400,53 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         return Ok(json!({"items":items, "since":since, "until":until}));
     }
     let tx = c.unchecked_transaction()?;
-    let mut totals = if exporting {
-        Value::Null
-    } else if since <= 0 && until <= 0 && w.len() == scope_len {
-        aggregate(&tx, &format!("usage_totals l WHERE {w}"), &p)?
+    let analysis = admin && !exporting && cx.query("analysis") == "model";
+    let analysis_sort = if analysis {
+        Some(match cx.query("analysis_sort") {
+            "" | "tokens" => "tokens",
+            "requests" => "requests",
+            "failed" => "failed",
+            "actual_cost" => "actual_cost",
+            _ => return Err(Error::bad("模型分析排序无效")),
+        })
+    } else {
+        None
+    };
+    // Keep the model ranking and the headline totals on the same projection,
+    // including filters that need the raw snapshot instead of daily counters.
+    let (source, filters) = if !analysis && since <= 0 && until <= 0 && w.len() == scope_len {
+        (format!("usage_totals l WHERE {w}"), &p[..])
     } else if by_day {
         let source = daily::window(uid, since, (until > 0).then_some(until));
         let filter = w[scope_len..].replace(&reason, "l.reason");
-        aggregate(
-            &tx,
-            &format!("{source} l WHERE 1=1{filter}"),
-            &p[scope_params..],
-        )?
+        (format!("{source} l WHERE 1=1{filter}"), &p[scope_params..])
     } else if tx.is_postgres() {
         let filter = w.replace("l.created_at", "l.first_at");
-        aggregate(&tx, &format!("usage_samples l WHERE {filter}"), &p)?
+        (format!("usage_samples l WHERE {filter}"), &p[..])
     } else {
-        aggregate(
-            &tx,
-            &format!("usage_samples WHERE id IN (SELECT l.id FROM usage_logs l WHERE {w})"),
-            &p,
-        )?
+        (
+            format!("usage_samples WHERE id IN (SELECT l.id FROM usage_logs l WHERE {w})"),
+            &p[..],
+        )
+    };
+    let mut totals = if exporting {
+        Value::Null
+    } else {
+        aggregate(&tx, &source, filters)?
+    };
+    let models = if let Some(sort) = analysis_sort {
+        let sql = format!(
+            "SELECT nullif(model,'') model,count(*) OVER() model_count,sum(requests) requests,
+            coalesce(sum(requests) FILTER(WHERE reason<>'done'),0) failed,
+            coalesce(sum(tokens),0) tokens,coalesce(sum(actual_cost),0) actual_cost,
+            1.0*sum(duration_ms)/nullif(sum(duration_samples),0) avg_ms,
+            1.0*sum(frt)/nullif(sum(frt_samples),0) frt_ms
+            FROM {source} GROUP BY nullif(model,'')
+            ORDER BY {sort} DESC,model ASC NULLS LAST LIMIT {limit} OFFSET {offset}"
+        );
+        Some(rows(&tx, &sql, params_from_iter(filters.iter().map(bind)))?)
+    } else {
+        None
     };
     p.push(json!(limit));
     p.push(json!(offset));
@@ -490,6 +523,9 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         json!({"total":totals["requests"],"limit":limit,"offset":offset,"totals":totals});
     if admin {
         data["logs"] = Value::Array(logs);
+        if let Some(models) = models {
+            data["by_model"] = Value::Array(models);
+        }
     } else {
         // Offer all models used in the selected time window, even when the
         // current page is narrowed to a specific model, key or request.
@@ -1072,6 +1108,62 @@ mod tests {
         let comparison = cache(&c, &call, Some(1))?;
         assert_eq!(comparison["model_series"][0]["series"], trend["series"]);
         assert_eq!(comparison["model_series"][1]["summary"]["requests"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn admin_model_breakdown_counts_the_whole_filtered_scope_and_preserves_drilldown() -> Result<()>
+    {
+        let c = database()?;
+        c.execute_batch(
+            r#"INSERT INTO usage_logs(user_id,model,input_tokens,actual_cost,created_at,pricing_snapshot)
+            VALUES(1,'a*',1,0.5,57599,'{"total_ctx":18,"frt_ms":24}'),
+                  (1,'a*',0,0,57600,'{"end_reason":"rejected"}'),
+                  (1,'abc',10,1,57601,NULL),(1,'abc',6,1,57602,NULL),
+                  (1,NULL,0,0,57601,NULL),(1,'',0,0,57601,NULL),
+                  (2,'abc',50,1,57600,NULL),(1,'after',30,1,57603,NULL)"#,
+        )?;
+        let mut call = request(
+            "/api/admin/usage",
+            &[
+                ("analysis", "model"),
+                ("user_id", "1"),
+                ("since", "57599"),
+                ("until", "57603"),
+                ("limit", "1"),
+            ],
+        );
+        let view = usage(&c, &call, None)?;
+        assert_eq!(view["total"], 6);
+        assert_eq!(view["logs"].as_array().unwrap().len(), 1);
+        let first = &view["by_model"][0];
+        assert_eq!(first["model_count"], 3);
+        assert_eq!(first["model"], "a*");
+        assert_eq!(first["requests"], 2);
+        assert_eq!(first["failed"], 1);
+        assert_eq!(first["tokens"], 18);
+        assert_eq!(first["actual_cost"], 0.5);
+        assert_eq!(first["frt_ms"], 24.);
+        assert!(first["avg_ms"].is_null());
+        call.q.insert("offset".into(), "1".into());
+        assert_eq!(usage(&c, &call, None)?["by_model"][0]["model"], "abc");
+        call.q.remove("offset");
+        call.q.insert("model_match".into(), "missing".into());
+        let missing = usage(&c, &call, None)?;
+        assert_eq!(missing["total"], 2);
+        assert_eq!(missing["by_model"][0]["requests"], 2);
+        call.q.insert("model".into(), "a*".into());
+        call.q.insert("model_match".into(), "exact".into());
+        assert_eq!(usage(&c, &call, None)?["total"], 2);
+        call.q.insert("end_reason".into(), "failed".into());
+        call.q.insert("max_cost".into(), "0".into());
+        let errors = usage(&c, &call, None)?;
+        assert_eq!(errors["total"], 1);
+        assert_eq!(errors["by_model"][0]["failed"], 1);
+        call.q.insert("analysis_sort".into(), "invalid".into());
+        assert!(usage(&c, &call, None).is_err());
+        call.q.remove("analysis");
+        assert!(usage(&c, &call, None)?.get("by_model").is_none());
         Ok(())
     }
 

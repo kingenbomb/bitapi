@@ -200,7 +200,6 @@
 <div class="console-page-stack resource-view">
   <header class="dash-heading">
     <div>
-      <h1>服务器资源</h1>
       <p>当前网关<span v-if="latest?.logical_cpus"> · {{latest.logical_cpus}} 个逻辑处理器</span><span v-if="valid(latest?.uptime_secs)" class="rs-uptime">系统已运行 {{uptime(latest.uptime_secs)}}</span></p>
     </div>
     <div class="dash-actions">

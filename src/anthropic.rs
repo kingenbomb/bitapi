@@ -41,8 +41,7 @@ fn blocks(v: &Value) -> Result<Vec<Value>> {
 }
 pub fn payload(b: &Value) -> Result<Value> {
     if b["n"].as_i64().unwrap_or(1) != 1
-        || !b["functions"].is_null()
-        || !b["function_call"].is_null()
+        || gateway::legacy_functions(b)
         || b["response_format"]["type"]
             .as_str()
             .is_some_and(|x| x != "text")
