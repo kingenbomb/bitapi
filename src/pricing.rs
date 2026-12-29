@@ -986,6 +986,9 @@ fn removal(c: &Connection, book: &PriceBook, b: &Value) -> Result<(BTreeSet<i64>
 
 pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     let b = &cx.body;
+    if path == ["cache-switch-subsidy"] {
+        return crate::wallet::subsidy::admin(c, cx, uid);
+    }
     if let ["official", tail @ ..] = path {
         if cx.method == "GET" {
             return read_snapshot(c, |tx| official::handle(tx, cx, uid, tail));

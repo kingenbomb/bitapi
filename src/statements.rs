@@ -46,6 +46,8 @@ const HOLD_COLUMNS:&str="h.id,h.request_id,h.model,h.policy,h.created_at,h.input
     json_extract(h.quote,'$.subscription.source') subscription_source,json_extract(h.quote,'$.price.billing_mode') mode,
     json_extract(h.quote,'$.price.per_request_price') unit_price,json_extract(h.quote,'$.price.input_price') input_price,
     json_extract(h.quote,'$.price.cache_read_price') cache_read_price,
+    json_extract(u.pricing_snapshot,'$.before_subsidy_cost') before_subsidy_cost,
+    json_extract(u.pricing_snapshot,'$.cache_switch_subsidy') cache_switch_subsidy,
     json_extract(h.quote,'$.price.price_rules.image_tokens.input_price') image_input_price,
     json_extract(h.quote,'$.price.price_rules.image_tokens.cache_read_price') image_cache_read_price,
     json_extract(h.quote,'$.price.output_price') output_price,coalesce(u.cost,json_extract(h.payload,'$.cost')) original,

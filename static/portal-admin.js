@@ -1955,6 +1955,31 @@
         {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读",cache_write:"缓存写",units:"按次数量"});
       let first = true;
       const busy = reactive({ save: false, seed: false, imp: false, sync:false, schedule:false });
+      const subsidy=ref(null), subsidyOpen=ref(false), limits=reactive({per_request_usd:0,daily_budget_usd:0});
+      const subsidyPath="/admin/pricing/cache-switch-subsidy";
+      const canSaveSubsidy=computed(()=>Object.values(limits).every(v=>Number.isFinite(v)&&v>=0) &&
+        Object.keys(limits).some(k=>limits[k]!==subsidy.value?.[k]));
+      const openSubsidy=async()=>{
+        if(busy.subsidy)return;
+        busy.subsidy=true;
+        try {
+          const data=await api("GET",subsidyPath);
+          subsidy.value=data;
+          for(const k of Object.keys(limits))limits[k]=data[k];
+          subsidyOpen.value=true;
+        } catch(e){msg.error(e.message);}
+        finally {busy.subsidy=false;}
+      };
+      const saveSubsidy=async()=>{
+        if(busy.subsidy||!canSaveSubsidy.value)return;
+        busy.subsidy=true;
+        try {
+          subsidy.value=await api("PUT",subsidyPath,{revision:subsidy.value.revision,...limits});
+          subsidyOpen.value=false;
+          msg.success(subsidy.value.enabled?"已保存切号补贴额度":"已暂停切号补贴");
+        } catch(e){msg.error(e.message);}
+        finally {busy.subsidy=false;}
+      };
       const syncState=ref({}), syncDetails=ref(false);
       const intervals=[{value:0,label:"关闭自动更新"},...[1,6,12,24].map(value=>({value,label:"每 "+value+" 小时"}))];
       const syncLabel=r=>r.manual?"手动维护":({litellm:"LiteLLM",pending:"等待同步"}[r.sync_source]||"厂商核价");
@@ -2272,6 +2297,7 @@
         ])};
       const groupRate=computed(()=>groups.value.find(g=>g.id===p.group_id)?.rate_multiplier);
       return Object.assign({ levels, resolutions, selectOpts, addTier, rows, filters, searchText, initialQuery,
+        subsidy,subsidyOpen,limits,canSaveSubsidy,openSubsidy,saveSubsidy,
         syncState,syncDetails,intervals,syncNow,setSchedule,absTime,fillMissing,priceText,
         officialName,applyOfficial,manual,groupRate,compareId,compareGroup,compareOptions,imageRates,toggleImage,
         cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
@@ -2340,9 +2366,30 @@
 <template v-else-if="!target">
 <n-space class="price-rule-tools" align="center" justify="end">
   <a class="admin-link-btn" href="#/admin?tab=settings&section=features">广场价格展示</a>
+  <n-button secondary :loading="busy.subsidy && !subsidyOpen" @click="openSubsidy">切号缓存补贴</n-button>
   <n-button secondary @click="history=true"><template #icon><Ic name="clock" :size="16"/></template>价格记录</n-button>
   <n-button type="primary" @click="openNew">＋ 新增定价</n-button>
 </n-space>
+<AdminEditor v-if="subsidy" v-model:show="subsidyOpen" title="切号缓存补贴" :busy="busy.subsidy"
+  :disabled="!canSaveSubsidy" :action="limits.per_request_usd && limits.daily_budget_usd ? '保存额度' : '暂停补贴'" @submit="saveSubsidy">
+  <section class="ae-block">
+    <h3>全站今日预算 <n-tag :type="!subsidy.enabled?'default':subsidy.remaining_usd?'success':'warning'" size="small" :bordered="false">
+      {{!subsidy.enabled?'已暂停':subsidy.remaining_usd?'已启用':'今日已用完'}}</n-tag></h3>
+    <p>已用 {{priceText(subsidy.spent_usd)}} · 剩余 {{priceText(subsidy.remaining_usd)}} · 北京时间每日零点重置</p>
+    <n-progress v-if="subsidy.daily_budget_usd" type="line" :show-indicator="false"
+      :percentage="Math.min(100,100*subsidy.spent_usd/subsidy.daily_budget_usd)"/>
+    <div class="ae-grid">
+      <label>单次补贴上限（USD）<n-input-number v-model:value="limits.per_request_usd" :min="0" :show-button="false" placeholder="例如 0.01"/></label>
+      <label>每日预算（USD）<n-input-number v-model:value="limits.daily_budget_usd" :min="0" :show-button="false" placeholder="例如 10"/></label>
+    </div>
+    <small>最多 8 位小数。任一项设为 0 即暂停，修改额度保留今日已用金额。</small>
+    <p class="ae-warn" v-if="limits.daily_budget_usd>0 && limits.daily_budget_usd<=subsidy.spent_usd">新预算已用完，今天将停止补贴。</p>
+  </section>
+  <section class="ae-block">
+    <h3>补贴范围</h3>
+    <p>仅限按 Token 扣余额的对话。系统切换账号后，首次成功回答若保留上轮输入且两轮均有缓存读取记录，平台补贴少命中部分的输入差价。补贴不超过单次上限和全站剩余预算。</p>
+  </section>
+</AdminEditor>
 <AdminList title="当前价格" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
   :initial-query="initialQuery" placeholder="搜索模型或备注" empty="暂无自定义价格">
   <template #summary>
@@ -5764,6 +5811,9 @@
           合计 {{ nf(detail.cache) }} token，未保存读写明细</n-descriptions-item>
         <n-descriptions-item label="费用">计量 {{ usd(detail.cost) }} · 原价 {{ usd(detail.list) }}
           <template v-if="detail.ratio != null && detail.ratio !== 1"> · 倍率 {{ detail.ratio }}x</template>
+        </n-descriptions-item>
+        <n-descriptions-item v-if="detail.switchSubsidy>0" label="切号缓存补贴">
+          补贴前 {{usd(detail.beforeSubsidy)}} · 抵扣 {{usd(detail.switchSubsidy)}} · 差额涉及 {{nf(detail.switchTokens)}} Token
         </n-descriptions-item>
         <n-descriptions-item label="总耗时">{{duration(detail.ms || null)}}</n-descriptions-item>
         <n-descriptions-item :label="detail.fallbackFirst?'完整响应':'首字延迟'">{{duration(detail.frt)}}

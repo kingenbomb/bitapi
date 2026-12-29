@@ -1278,6 +1278,11 @@
           <n-descriptions-item label="原价">
             <span :style="MONO">{{ usd(detail.list) }}</span>
           </n-descriptions-item>
+          <template v-if="detail.switchSubsidy>0">
+            <n-descriptions-item label="补贴前费用"><span :style="MONO">{{usd(detail.beforeSubsidy)}}</span></n-descriptions-item>
+            <n-descriptions-item label="切号缓存补贴"><span :style="MONO">{{usd(-detail.switchSubsidy)}}</span>
+              <br>可补贴差额涉及 {{nf(detail.switchTokens)}} Token</n-descriptions-item>
+          </template>
           <n-descriptions-item label="计量费用">
             <span :style="MONO" style="color:#a8613c;font-weight:700">
               {{ detail.free ? '免费' : usd(detail.cost) }}</span>
@@ -1535,7 +1540,8 @@
           <p v-else-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，声明输出上限 {{r.output_limit??'未声明，仅估输入'}}。
             基础输入 / 输出单价 {{usd(r.input_price)}} / {{usd(r.output_price)}} 每百万 Token。</p>
           <p v-else-if="r.mode==='per_request' && r.state!=='legacy'">预占 {{r.units}} 份 × {{usd(r.unit_price)}}<span v-if="r.actual_units!=null"> · 实际 {{r.actual_units}} 份</span></p>
-          <p>原价 {{usd(r.original)}} · 折算 {{usd(r.rated)}} · 赠款抵扣 {{usd(r.gift_used)}}
+          <p v-if="r.cache_switch_subsidy>0">补贴前费用 {{usd(r.before_subsidy_cost)}} · 切号缓存补贴 {{usd(-r.cache_switch_subsidy)}}</p>
+          <p>原价 {{usd(r.original)}} · {{r.cache_switch_subsidy>0?'补贴后':'折算'}} {{usd(r.rated)}} · 赠款抵扣 {{usd(r.gift_used)}}
             <span v-for="a in r.batches" :key="a.id"> · 批次 #{{a.id}} {{usd(a.spent)}}</span></p>
           <p v-if="r.state==='pending'">已保存计量 · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} · 待扣 {{usd(r.policy==='balance'?r.rated:0)}}</p>
           <p v-if="r.usage_id">用量 #{{r.usage_id}} · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} ·

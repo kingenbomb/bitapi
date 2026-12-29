@@ -897,6 +897,9 @@
       units: snap.units || null,
       list: row.cost || 0,
       cost: row.actual_cost || 0,
+      beforeSubsidy: snap.before_subsidy_cost,
+      switchSubsidy: snap.cache_switch_subsidy,
+      switchTokens: snap.cache_switch_tokens,
       ms: ms,
       frt: frt, fallbackFirst,
       stream: !!row.stream,
@@ -1043,7 +1046,10 @@
       rows.push(tipRow("按次单价", price(r.perPrice)), tipRow("次数", nf(r.units || 1)));
     } else rows.push(tipRow("定价快照", "未记录"));
     if (r.ratio != null) rows.push(tipRow("分组倍率", r.ratio + "x"));
-    rows.push(tipRow("原价", usageAmount(r.list)), tipRow("计量费用", usageAmount(r.cost), CT.cost, true));
+    rows.push(tipRow("原价", usageAmount(r.list)));
+    if (r.switchSubsidy>0) rows.push(tipRow("补贴前费用", usageAmount(r.beforeSubsidy)),
+      tipRow("切号缓存补贴", usageAmount(-r.switchSubsidy)));
+    rows.push(tipRow("计量费用", usageAmount(r.cost), CT.cost, true));
     return usageHint("计量费用 " + usageAmount(r.cost) + "，查看定价明细",
       h("span", { class: "usage-cost" }, usageAmount(r.cost)), { tip: rows });
   };

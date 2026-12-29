@@ -68,8 +68,17 @@ pub(crate) fn statement(sql: &str) -> String {
             | "auto_reset"
             | "automatic"
             | "shared_key" => "::bigint",
-            "units" | "rate" | "amount" | "cost" | "actual_cost" | "multiplier" | "input_price"
-            | "output_price" | "per_request_price" => "::double precision",
+            "units"
+            | "rate"
+            | "amount"
+            | "cost"
+            | "actual_cost"
+            | "multiplier"
+            | "input_price"
+            | "output_price"
+            | "per_request_price"
+            | "cache_switch_subsidy"
+            | "before_subsidy_cost" => "::double precision",
             _ => "",
         };
         format!("{}{cast}", &c[0])

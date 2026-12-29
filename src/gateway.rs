@@ -1229,7 +1229,16 @@ impl RequestState {
         }
         let alerts = &self.app.alerts;
         let channel = alerts.target.is_some().then(|| self.out.channel.clone());
-        let result = self.ticket.settle(&self.app.db, self.out).await;
+        let switched = if reason == "done"
+            && let Some((session, target)) = &mut self.binding
+        {
+            self.app
+                .scheduler
+                .measured(session, target, &self.out.usage)
+        } else {
+            None
+        };
+        let result = self.ticket.settle(&self.app.db, self.out, switched).await;
         if reason == "done"
             && result.is_ok()
             && let Some((session, target)) = self.binding
@@ -2202,11 +2211,17 @@ async fn forward(
                     } else {
                         &q.body
                     };
-                    if primary.is_some_and(|target| !target.matches(&route)) {
-                        // Capacity spillover belongs to this request only.
-                        session = None;
-                    }
                     let t = Ticket::reserve(tx, &q, &who, final_body, rid.clone())?;
+                    if let Some(s) = &mut session {
+                        // A temporary spill still has a measurable cache loss.
+                        s.temporary = primary.is_some_and(|target| !target.matches(&route));
+                        if t.uid > 0
+                            && t.group["billing_policy"] == "balance"
+                            && t.price["billing_mode"] == "token"
+                        {
+                            s.cap = wallet::subsidy::cap(tx)?;
+                        }
+                    }
                     Ok(Either::Left((
                         t,
                         permit,
@@ -2337,8 +2352,11 @@ async fn forward(
                 choose_probe(&app, &mut pending, &route.param_override).await
         {
             channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
-            if unavailable && session.as_ref().is_some_and(|s| s.pinned) {
-                session = None;
+            if unavailable
+                && let Some(s) = &mut session
+                && s.pinned
+            {
+                s.temporary = true;
             }
             route = other;
             slot = acquired;
@@ -2352,6 +2370,11 @@ async fn forward(
         });
     };
     drop(image_edit);
+    if response.is_ok()
+        && let Some(s) = &mut session
+    {
+        s.prepare(&cx, &route);
+    }
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {

@@ -858,6 +858,9 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
         "price_source",
         "ledger_id",
         "ledger_amount",
+        "before_subsidy_cost",
+        "cache_switch_subsidy",
+        "cache_switch_tokens",
     ];
     if admin {
         fields.splice(2..2, ["email", "key"]);

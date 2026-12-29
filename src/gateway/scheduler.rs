@@ -1,5 +1,8 @@
-//! Per-instance conversation affinity. Only retain a scoped digest and route IDs.
+//! Per-instance conversation affinity. Only digests, measurements and route IDs are retained.
 use super::*;
+use crate::wallet::subsidy::Switch;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::collections::{BTreeSet, VecDeque};
 use tokio::sync::oneshot;
 
@@ -49,8 +52,78 @@ impl From<&Route> for Target {
 
 #[derive(Default)]
 struct Sessions {
-    targets: HashMap<String, (Instant, Target)>,
+    targets: HashMap<String, Entry>,
     ages: BTreeSet<(Instant, String)>,
+}
+
+struct Entry {
+    stamp: Instant,
+    target: Target,
+    sample: Option<Arc<Sample>>,
+}
+
+struct Sample {
+    digest: [u8; 32],
+    count: usize,
+    read: i64,
+}
+
+// The previous complete input must still be a prefix. A client-provided cache
+// key alone is never evidence. Normalize a Responses string like responses::prepare.
+fn fingerprint(cx: &Call, overrides: &Value, previous: Option<&Sample>) -> Option<(Sample, bool)> {
+    static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+    let body = cx.body.as_object()?;
+    let field = if body.contains_key("messages") {
+        "messages"
+    } else {
+        "input"
+    };
+    let single;
+    let items = match &cx.body[field] {
+        Value::Array(items) if !items.is_empty() => items.as_slice(),
+        Value::String(s) if field == "input" && !s.is_empty() => {
+            single = [json!({"role":"user","content":s})];
+            &single
+        }
+        _ => return None,
+    };
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY.as_slice()).ok()?;
+    let context: std::collections::BTreeMap<_, _> = body
+        .iter()
+        .filter(|(k, _)| {
+            k.as_str() != field
+                && !matches!(
+                    k.as_str(),
+                    "stream"
+                        | "stream_options"
+                        | "store"
+                        | "max_tokens"
+                        | "max_output_tokens"
+                        | "max_completion_tokens"
+                        | "request_id"
+                        | "metadata"
+                )
+        })
+        .collect();
+    mac.update(&serde_json::to_vec(&(&cx.path, field, overrides, context)).ok()?);
+    let mut verified = false;
+    for (i, item) in items.iter().enumerate() {
+        mac.update(&[0]);
+        mac.update(&serde_json::to_vec(item).ok()?);
+        if let Some(previous) = previous
+            && previous.count == i + 1
+        {
+            verified = mac.clone().verify_slice(&previous.digest).is_ok();
+        }
+    }
+    Some((
+        Sample {
+            digest: mac.finalize().into_bytes().into(),
+            count: items.len(),
+            read: 0,
+        },
+        verified,
+    ))
 }
 
 impl Sessions {
@@ -75,6 +148,23 @@ pub(super) struct Session {
     key: String,
     observed: Option<Target>,
     pub pinned: bool,
+    pub temporary: bool,
+    pub cap: i64,
+    previous: Option<Arc<Sample>>,
+    sample: Option<Sample>,
+    verified: bool,
+}
+
+impl Session {
+    pub(super) fn prepare(&mut self, cx: &Call, route: &Route) {
+        if self.cap > 0
+            && let Some((sample, verified)) =
+                fingerprint(cx, &route.param_override, self.previous.as_deref())
+        {
+            self.sample = Some(sample);
+            self.verified = verified;
+        }
+    }
 }
 
 impl Scheduler {
@@ -85,10 +175,14 @@ impl Scheduler {
         key: String,
         preferred: Option<i64>,
     ) -> Result<Session> {
-        let observed = {
+        let (observed, mut previous) = {
             let mut sessions = self.sessions.lock().map_err(|_| Error::internal())?;
             sessions.expire(Instant::now());
-            sessions.targets.get(&key).map(|(_, target)| target.clone())
+            sessions
+                .targets
+                .get(&key)
+                .map(|e| (Some(e.target.clone()), e.sample.clone()))
+                .unwrap_or_default()
         };
         // A stored Responses continuation has already been placed first.
         let mut pinned = preferred == Some(choices[0].aid);
@@ -132,33 +226,87 @@ impl Scheduler {
                 }
             }
         }
+        // A forced continuation to a different account or an intentional
+        // priority change is not a capacity or upstream failover.
+        if let Some(old) = &observed
+            && (preferred.is_some_and(|aid| aid != old.aid)
+                || !pinned && choices.iter().any(|r| old.matches(r)))
+        {
+            previous = None;
+        }
         Ok(Session {
             key,
             observed,
             pinned,
+            previous,
+            sample: None,
+            verified: false,
+            cap: 0,
+            temporary: false,
+        })
+    }
+
+    // The winning complete response consumes the original measurement even
+    // for a temporary spill. Pending settlement saves the quote, not this digest.
+    pub(super) fn measured(
+        &self,
+        s: &mut Session,
+        target: &Target,
+        usage: &Value,
+    ) -> Option<Switch> {
+        if let Some(sample) = &mut s.sample {
+            sample.read = pricing::Usage::upstream(usage, 1)
+                .reported_read
+                .unwrap_or(0);
+        }
+        if s.observed.as_ref() == Some(target) {
+            return None;
+        }
+        let previous = s.previous.as_ref()?;
+        let mut sessions = self.sessions.lock().ok()?;
+        sessions.expire(Instant::now());
+        let entry = sessions.targets.get_mut(&s.key)?;
+        if !Arc::ptr_eq(entry.sample.as_ref()?, previous) {
+            return None;
+        }
+        entry.sample = None;
+        s.verified.then_some(Switch {
+            previous_read: previous.read,
+            cap: s.cap,
         })
     }
 
     // Only a complete, settled response can create or move a binding. A late
     // response from the old account must not undo a concurrent failover.
     pub(super) fn complete(&self, session: Session, target: Target) {
+        if session.temporary {
+            return;
+        }
         let Ok(mut sessions) = self.sessions.lock() else {
             return;
         };
         let at = Instant::now();
         sessions.expire(at);
         let key = session.key;
-        if let Some((stamp, current)) = sessions.targets.get(&key) {
-            if Some(current) != session.observed.as_ref() && current != &target {
+        if let Some(current) = sessions.targets.get(&key) {
+            if Some(&current.target) != session.observed.as_ref() && current.target != target {
                 return;
             }
-            let entry = (*stamp, key.clone());
+            let entry = (current.stamp, key.clone());
             sessions.ages.remove(&entry);
         } else if sessions.targets.len() >= MAX_BINDINGS {
             sessions.evict();
         }
         sessions.ages.insert((at, key.clone()));
-        sessions.targets.insert(key, (at, target));
+        let sample = session.sample.filter(|s| s.read > 0).map(Arc::new);
+        sessions.targets.insert(
+            key,
+            Entry {
+                stamp: at,
+                target,
+                sample,
+            },
+        );
     }
 
     pub(super) fn injected_ready(&self, route: &Route) -> bool {

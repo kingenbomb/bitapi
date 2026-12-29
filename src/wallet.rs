@@ -3,6 +3,7 @@ use crate::storage::Connection;
 use crate::{db::*, pricing::Usage, *};
 use rusqlite::params;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
+pub(crate) mod subsidy;
 
 // Keep the existing floating-point representation, but add ledger deltas as decimal values.
 // Binary tails such as 0.7 + 0.2 must not lose a unit when refunds round down.
@@ -680,21 +681,28 @@ impl Ticket {
         )
     }
 
-    pub async fn settle(&self, db: &Db, out: Outcome) -> Result<f64> {
+    pub(crate) async fn settle(
+        &self,
+        db: &Db,
+        out: Outcome,
+        switched: Option<subsidy::Switch>,
+    ) -> Result<f64> {
         if self.uid == 0 {
             return Ok(0.);
         }
         let t = self.clone();
         db.settle(move|c|{
             let mut usage=t.meter(out)?;
+            if let Some(switch) = switched {
+                subsidy::quote(&mut usage, switch)?;
+            }
             // A streaming request can already be minutes old when metering finishes.
             usage["pending_at"] = json!(now());
             // Persist a retryable metering event before changing any financial projection.
             if c.prepare_cached("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held' AND released_at IS NULL")?.execute(params![usage.to_string(),t.id])?!=1{
                 return Err(Error::conflict("预占状态已改变"))
             }
-            wallet_write(c,if t.team.is_null(){t.uid}else{0},|tx|t.finish(tx,&usage))?;
-            Ok(if usage["pricing_snapshot"]["policy"]=="balance" {num(&usage["actual_cost"])} else {0.})
+            wallet_write(c,if t.team.is_null(){t.uid}else{0},|tx|t.finish(tx,usage))
         }).await
     }
     fn meter(&self, out: Outcome) -> Result<Value> {
@@ -802,7 +810,9 @@ impl Ticket {
             "token_source":source,"stream":self.stream,"duration_ms":out.elapsed,"upstream_account_id":account,"account_cost":base*out.multiplier}),
         )
     }
-    fn finish(&self, c: &Connection, log: &Value) -> Result<()> {
+    fn finish(&self, c: &Connection, mut log: Value) -> Result<f64> {
+        let at = now();
+        subsidy::apply(c, &mut log, at)?;
         let actual = num(&log["actual_cost"]);
         let snap = &log["pricing_snapshot"];
         let amount = if snap["policy"] == "balance" {
@@ -811,7 +821,6 @@ impl Ticket {
             0.
         };
         let mut gift = 0.;
-        let at = now();
         if amount > 0. {
             // Once the upstream has performed the work, settle actual usage even
             // when it exceeds the hold. Existing debt blocks the next admission.
@@ -909,7 +918,7 @@ impl Ticket {
         };
         if c.prepare_cached("UPDATE wallet_holds SET state='settled',usage_id=?,paid=?,gift_used=?,debt=?,settled_at=?,released=max(0,reserved-?),released_at=?,
             release_reason=?,payload=NULL WHERE id=? AND state='pending'")?.execute(params![log_id,amount,gift,debt,at,amount,at,if amount>0.{"settlement"}else{"no_charge"},self.id])?!=1{return Err(Error::conflict("结算状态已改变"))}
-        Ok(())
+        Ok(amount)
     }
 }
 pub fn tokens(s: &str) -> i64 {
@@ -1018,7 +1027,7 @@ pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
                 .parse()
                 .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
         };
-        t.finish(tx, &log)?;
+        t.finish(tx, log)?;
         tx.execute(
             "UPDATE wallet_holds SET recovered_by=? WHERE id=?",
             params![actor, id],

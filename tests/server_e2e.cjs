@@ -380,6 +380,160 @@ test('upstream cache affinity binds both levels, queues before billing and obser
   assert.deepEqual(calls('settled'),[calls('stale')[1]]);
 });
 
+test('cache switch subsidy preserves real usage, caps the net debit and survives concurrent settlement', async t => {
+  const {start,listen,dir}=fixture(t);
+  const attempts=new Map(), replies=new Map();
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const body=JSON.parse(raw),id=body.messages.at(-1).content;
+    const {reject,read}=replies.get(id);
+    const calls=attempts.get(id)||[];
+    attempts.set(id,calls);
+    calls.push(req.headers.authorization);
+    if(reject&&calls.length===1){
+      res.writeHead(reject,{'content-type':'application/json'});
+      return res.end('{}');
+    }
+    const usage={prompt_tokens:12000,completion_tokens:100};
+    if(read!==null)usage.prompt_tokens_details={cached_tokens:read};
+    if(body.stream){
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      const event=x=>'data: '+JSON.stringify(x)+'\n\n';
+      return res.end(event({choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}]})+
+        event({choices:[],usage})+'data: [DONE]\n\n');
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage}));
+  }));
+  const login={email:'switch@example.org',password:'local-subsidy-fixture'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const model='subsidy-demo',config='/api/admin/pricing/cache-switch-subsidy';
+  const get=()=>api(config,null,token);
+  const save=(revision,per_request_usd,daily_budget_usd,status=200)=>api(config,
+    {revision,per_request_usd,daily_budget_usd},token,status,'PUT');
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:0.5,concurrency_limit:12},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
+  const account={group_ids:[group.id],concurrency:8};
+  await api('/api/admin/channels',{name:'subsidy',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture-first',account},token);
+  const {account_ids}=await api('/api/admin/channels/subsidy/keys',{keys:['fixture-second']},token);
+  await api('/api/admin/pool/accounts/'+account_ids[0],account,token,200,'PATCH');
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:3,
+    output_price:2,cache_read_price:1},token);
+  const {key}=await api('/api/keys',{name:'subsidy',quota:4},token);
+  const log=async id=>(await api('/api/admin/usage?request_id='+id,null,token)).logs[0];
+  const send=async(thread,id,read,reject=0,{prefix=thread,stream=false,status=200}={})=>{
+    const messages=[{role:'user',content:'private-'+prefix}];
+    if(reject)messages.push({role:'assistant',content:'ok'},{role:'user',content:id});
+    replies.set(messages.at(-1).content,{reject,read});
+    await api('/v1/chat/completions',{model,messages,stream},key,status,'POST',{'x-request-id':id,'x-session-id':thread});
+    if(status!==200)return;
+    if(reject){
+      const calls=attempts.get(id);
+      assert.equal(calls.length,2);
+      assert.notEqual(calls[0],calls[1]);
+    }
+    return log(id);
+  };
+  const warm=thread=>send(thread,'warm-'+thread,8000);
+  const subsidy=row=>row.pricing_snapshot.cache_switch_subsidy??0;
+  const close=(a,b)=>assert.ok(Math.abs(a-b)<1e-10,a+' vs '+b);
+  const balance=async()=>(await api('/api/billing',null,token)).balance;
+  const withDb=fn=>{
+    const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+    try{return fn(db);}finally{db.close();}
+  };
+  const quota=()=>withDb(db=>db.prepare("SELECT used_quota FROM api_keys WHERE name='subsidy'").get().used_quota);
+  await api(config,null,null,401);
+  assert.equal((await get()).enabled,false);
+  await warm('off');
+  assert.equal(subsidy(await send('off','disabled',2000,503)),0);
+  for(const invalid of [-1,null,'1',1e-9])await save(0,invalid,1,400);
+  const enabled=await save(0,0.01,0.015);
+  assert.equal(enabled.enabled,true);
+  await save(0,1,1,409);
+  await warm('matched');
+  const previous=await balance(),used=quota();
+  const paid=await send('matched','paid',2000,503,{stream:true});
+  const snap=paid.pricing_snapshot;
+  assert.deepEqual([paid.input_tokens,snap.cache_read_tokens,snap.total_ctx,snap.cache_switch_tokens],[10000,2000,12000,6000]);
+  close(paid.cost,0.0322);
+  close(snap.before_subsidy_cost,0.0161);
+  close(subsidy(paid),0.006);
+  close(paid.actual_cost,0.0101);
+  close(previous-await balance(),paid.actual_cost);
+  close(quota()-used,paid.actual_cost);
+  close(-paid.ledger_amount,paid.actual_cost);
+  const bill=(await api('/api/wallet?query=paid',null,token)).items[0];
+  close(bill.paid,paid.actual_cost);
+  close(bill.cache_switch_subsidy,0.006);
+  const mine=(await api('/api/usage?request_id=paid',null,token)).recent[0];
+  assert.equal(subsidy(mine),0.006);
+  assert.doesNotMatch(JSON.stringify(mine),/private-matched|switch_quote|upstream_account_id/);
+  for(const path of ['/api/usage','/api/admin/usage']){
+    const [fields,line]=(await api(path+'/export.csv?request_id=paid',null,token)).trim().split(/\r?\n/);
+    assert.equal(Number(line.split(',')[fields.split(',').indexOf('cache_switch_subsidy')]),0.006);
+  }
+  assert.equal(subsidy(await send('matched','repeated',0,503)),0);
+  await warm('missing');
+  assert.equal(subsidy(await send('missing','no-read',null,503)),0);
+  await warm('different');
+  assert.equal(subsidy(await send('different','changed',0,503,{prefix:'edited'})),0);
+  await warm('same');
+  assert.equal(subsidy(await send('same','same-account',0)),0);
+  assert.equal((await get()).spent_usd,0.006);
+  const reduced=await save(enabled.revision,0.004,0.015);
+  await warm('concurrent');
+  const pair=await Promise.all(['fork-a','fork-b'].map(id=>send('concurrent',id,2000,503)));
+  assert.deepEqual(pair.map(subsidy).sort(),[0,0.004]);
+  for(const id of ['budget-a','budget-b','budget-c'])await warm(id);
+  const charged=await Promise.all(['budget-a','budget-b','budget-c'].map(id=>send(id,id,2000,503)));
+  assert.deepEqual(charged.map(subsidy).sort(),[0,0.001,0.004]);
+  assert.equal((await get()).remaining_usd,0);
+  const paused=await save(reduced.revision,0,0.001);
+  assert.equal(paused.spent_usd,0.015);
+  assert.equal(paused.remaining_usd,0);
+  const restored=await save(paused.revision,0.01,0.02);
+  assert.equal(restored.remaining_usd,0.005);
+  // Fail the final insert after the subsidy and ledger writes. The frozen
+  // metering event must survive and be safe to retry without a second debit.
+  await warm('recover');
+  const beforeRetry=await balance(),quotaBefore=quota();
+  withDb(db=>db.exec(`CREATE TRIGGER fail_subsidy BEFORE INSERT ON usage_logs
+    WHEN json_extract(NEW.pricing_snapshot,'$.request_id')='recover-once'
+    BEGIN SELECT RAISE(ABORT,'fixture'); END`));
+  await send('recover','recover-once',2000,503,{status:409});
+  const pending=withDb(db=>db.prepare("SELECT id,state,payload FROM wallet_holds WHERE request_id='recover-once'").get());
+  assert.equal(pending.state,'pending');
+  assert.doesNotMatch(pending.payload,/private-recover/);
+  assert.equal((await get()).spent_usd,0.015);
+  close(await balance(),beforeRetry);
+  close(quota(),quotaBefore);
+  withDb(db=>db.exec('DROP TRIGGER fail_subsidy'));
+  const retry=()=>api('/api/ops/funds/retry/'+pending.id,{},token);
+  assert.deepEqual(await retry(),await retry());
+  const recovered=await log('recover-once');
+  assert.equal(subsidy(recovered),0.005);
+  close(beforeRetry-await balance(),recovered.actual_cost);
+  close(quota()-quotaBefore,recovered.actual_cost);
+  assert.equal((await get()).spent_usd,0.02);
+  // Move the fixture's last spend to the preceding budget day.
+  withDb(db=>db.exec("UPDATE settings SET value=json_set(value,'$.day',json_extract(value,'$.day')-86400) WHERE key='cache_switch_subsidy'"));
+  assert.equal((await get()).spent_usd,0);
+  assert.equal((await get()).remaining_usd,0.02);
+  await save(restored.revision,0.01,0.005);
+  await warm('last');
+  const last=await send('last','rate-limit',0,429);
+  assert.equal(subsidy(last),0.005);
+  assert.equal((await get()).spent_usd,0.005);
+  assert.equal(subsidy(await send('last','follow',0)),0);
+  await send('last','rate-limit',0,0,{status:409});
+  assert.equal((await get()).spent_usd,0.005);
+});
+
 test('admin upstream cache, usage and CSV distinguish inventory, injected and unknown accounts', async t => {
   const {start,dir}=fixture(t);
   const login={email:'reports@example.org',password:'local-fixture-test'};
