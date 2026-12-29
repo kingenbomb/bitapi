@@ -440,9 +440,11 @@ pub struct Ticket {
     pub(crate) team: Value,
     subscription: Value,
 }
+pub(crate) const DEFAULT_OUTPUT_TOKENS: i64 = 8192;
+
 fn output_limit(body: &Value) -> Result<Option<i64>> {
     let mut max: Option<i64> = None;
-    for k in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+    for k in crate::channels::TOKEN_CAPS {
         if !body[k].is_null() {
             let n = body[k]
                 .as_i64()
@@ -459,6 +461,7 @@ impl Ticket {
         cx: &Call,
         owner: &Identity,
         final_body: &Value,
+        kind: &str,
         rid: String,
     ) -> Result<Self> {
         if c.is_autocommit() {
@@ -507,17 +510,28 @@ impl Ticket {
                 .filter(|n| (1..=1_000_000).contains(n))
                 .ok_or_else(|| Error::bad("份数必须为正整数"))?,
         };
-        // Chat's output cap applies to each choice. The prompt is shared.
-        let max = output_limit(final_body)?
-            .map(|limit| {
-                let copies = if cx.path == "/v1/chat/completions" {
-                    units
-                } else {
-                    1
-                };
-                limit
+        // The estimate is per choice, after channel overrides. Keep it out of
+        // the request and of the actual meter. Existing holds keep their value
+        // even if the operator changes the default while a call is in flight.
+        let limit = output_limit(final_body)?;
+        let default_output = if matches!(kind, "chat" | "compact") && limit.unwrap_or(0) == 0 {
+            Some(
+                setting(c, "default_output_tokens", json!(DEFAULT_OUTPUT_TOKENS))?
+                    .as_i64()
+                    .filter(|n| (1..=128_000).contains(n))
+                    .ok_or_else(|| Error::bad("网关默认输出预估配置无效"))?,
+            )
+        } else {
+            None
+        };
+        let copies = if kind == "chat" { units } else { 1 };
+        let max = default_output
+            .or(limit)
+            .map(|tokens| {
+                tokens
                     .checked_mul(copies)
-                    .ok_or_else(|| Error::bad("多份回答的输出总上限过大"))
+                    .filter(|total| total.checked_add(input).is_some())
+                    .ok_or_else(|| Error::bad("请求预估 Token 总量过大"))
             })
             .transpose()?;
         let usage = Usage {
@@ -614,7 +628,10 @@ impl Ticket {
                 ));
             }
         }
-        let quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team});
+        let mut quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team});
+        if let Some(tokens) = default_output {
+            quote["default_output_tokens"] = json!(tokens);
+        }
         c.prepare_cached("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,input_estimate,output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'held')")?.execute(params![uid,rid,(kid>0).then_some(kid),name,policy,quote.to_string(),at,input,max,units,estimate,reserved,reserved-left,if kid>0{estimate}else{0.}])?;
         let id = c.last_insert_rowid();
@@ -685,6 +702,7 @@ pub struct Outcome {
     pub reason: &'static str,
     pub failure_reason: Option<String>,
     pub http_status: Option<u16>,
+    pub upstream_http_status: Option<u16>,
     pub user_agent: String,
     pub upstream_endpoint: Option<String>,
     pub upstream_request_id: Option<String>,
@@ -748,6 +766,20 @@ impl Ticket {
             units: self.units,
             ..Default::default()
         };
+        // An accepted text reply still consumes the group's token allowance
+        // when its price is per request. Leave failed/partial pricing unchanged.
+        let quota_text = out.reason == "done"
+            && self.group["billing_policy"] == "quota"
+            && self.group["limit_unit"] == "tokens"
+            && matches!(
+                text(&self.price["_dimensions"]["endpoint"]),
+                "/v1/chat/completions"
+                    | "/v1/messages"
+                    | "/v1/responses"
+                    | "/v1/responses/compact"
+                    | "/backend-api/codex/responses"
+                    | "/backend-api/codex/responses/compact"
+            );
         let source = if self.price["price_rules"]["image_tokens"].is_object() {
             if let Some(measured) = self.image_usage(usage) {
                 meter = measured;
@@ -763,7 +795,7 @@ impl Ticket {
                 meter.output = int(&usage["total_tokens"]).max(0);
             }
             "upstream"
-        } else if self.price["billing_mode"] == "per_request" {
+        } else if self.price["billing_mode"] == "per_request" && !quota_text {
             "per_request"
         } else {
             meter.input = self.input;
@@ -785,10 +817,14 @@ impl Ticket {
         snap["end_reason"] = json!(out.reason);
         if !out.attempts.is_empty() {
             let mut attempts = out.attempts;
-            attempts.push(json!({
+            let mut last = json!({
                 "channel":out.channel, "result":out.reason,
                 "id":out.account.to_string(), "injected":out.injected
-            }));
+            });
+            if let Some(status) = out.upstream_http_status {
+                last["status"] = json!(status);
+            }
+            attempts.push(last);
             snap["attempts"] = Value::Array(attempts);
         }
         if let Some(reason) = out.failure_reason {
@@ -796,6 +832,9 @@ impl Ticket {
         }
         if let Some(status) = out.http_status {
             snap["http_status"] = json!(status);
+        }
+        if let Some(status) = out.upstream_http_status {
+            snap["upstream_http_status"] = json!(status);
         }
         snap["client_ip"] = json!(self.ip.to_string());
         if !out.user_agent.is_empty() {
@@ -1282,6 +1321,7 @@ mod tests {
             reason: "done",
             failure_reason: None,
             http_status: None,
+            upstream_http_status: None,
             user_agent: String::new(),
             upstream_endpoint: None,
             upstream_request_id: None,

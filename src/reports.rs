@@ -966,6 +966,18 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
     if admin {
         fields.push("injected_account_id");
     }
+    // 只追加快照原值，既有列位置不变。旧账单未记录的分档和单价留空。
+    fields.extend([
+        "upstream_http_status",
+        "cache_read_price",
+        "cache_write_price",
+        "cache_write_30m_tokens",
+        "cache_write_12h_tokens",
+        "cache_write_30m_price",
+        "cache_write_12h_price",
+        "cache_write_unclassified_tokens",
+        "cache_write_ttl_valid",
+    ]);
     let mut data = fields.join(",");
     data.push_str("\r\n");
     let logs = usage(c, cx, uid)?;
@@ -1055,6 +1067,49 @@ mod tests {
             image_edit: None,
             upstream_ws: None,
         }
+    }
+
+    #[tokio::test]
+    async fn usage_csv_preserves_split_cache_prices_and_unrecorded_values() -> Result<()> {
+        let c = database()?;
+        let price =
+            json!({"billing_mode":"token","cache_read_price":0.125,"cache_write_price":0.25});
+        let usage = pricing::Usage {
+            write: 50,
+            ttls: Some((20, 25)),
+            ..Default::default()
+        };
+        let (_, _, split) = pricing::cost(&price, usage, 1.)?;
+        let (_, _, invalid) = pricing::cost(&price, pricing::Usage { write: 40, ..usage }, 1.)?;
+        for snapshot in [json!({"cache_write_tokens":12}), invalid, split] {
+            c.execute(
+                "INSERT INTO usage_logs(user_id,created_at,pricing_snapshot) VALUES(1,100,?)",
+                [snapshot.to_string()],
+            )?;
+        }
+        for (path, owner) in [
+            ("/api/usage/export.csv", Some(1)),
+            ("/api/admin/usage/export.csv", None),
+        ] {
+            let response = export(&c, &request(path, &[("range", "all")]), owner)?;
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let mut lines = std::str::from_utf8(&bytes).unwrap().lines();
+            let header = lines.next().unwrap();
+            assert!(header.ends_with(
+                ",upstream_http_status,cache_read_price,cache_write_price,cache_write_30m_tokens,cache_write_12h_tokens,cache_write_30m_price,cache_write_12h_price,cache_write_unclassified_tokens,cache_write_ttl_valid"
+            ));
+            assert_eq!(header.contains("injected_account_id"), owner.is_none());
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .ends_with(",0.125,0.25,20,25,0.25,0.5,5,true")
+            );
+            assert!(lines.next().unwrap().ends_with(",0.125,0.25,,,,,,false"));
+            assert!(lines.next().unwrap().ends_with(",,,,,,,,"));
+            assert!(lines.next().is_none());
+        }
+        Ok(())
     }
 
     #[tokio::test]

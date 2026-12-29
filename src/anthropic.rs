@@ -1,6 +1,9 @@
 //! Native Messages provider. Return canonical chat events to the shared gateway and billing path.
 use crate::*;
 use futures_util::StreamExt;
+
+pub(crate) const DEFAULT_MAX_TOKENS: i64 = 4096;
+
 fn bad() -> Error {
     Error::bad("此上游无法保留请求中的内容或工具语义")
 }
@@ -92,7 +95,9 @@ pub fn payload(b: &Value) -> Result<Value> {
             messages.push(json!({"role":role,"content":content}))
         }
     }
-    let mut result = json!({"model":b["model"],"stream":b["stream"]==true,"max_tokens":b["max_completion_tokens"].as_i64().or_else(||b["max_tokens"].as_i64()).unwrap_or(4096),"messages":messages});
+    let max = crate::channels::output_cap(b).unwrap_or(DEFAULT_MAX_TOKENS);
+    let mut result =
+        json!({"model":b["model"],"stream":b["stream"]==true,"max_tokens":max,"messages":messages});
     if !system.is_empty() {
         result["system"] = json!(system)
     }

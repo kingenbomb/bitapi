@@ -112,13 +112,14 @@ async fn chat_events(res: reqwest::Response) -> Result<Value> {
                 break;
             }
             let mut frame: Value = serde_json::from_str(&event).map_err(|_| invalid())?;
-            if !frame["error"].is_null() || !frame["choices"].is_array() {
+            check_provider_error(&frame)?;
+            if !frame["choices"].is_array() {
                 return Err(invalid());
+            }
+            for choice in frame["choices"].as_array().into_iter().flatten() {
+                check_choice(choice)?;
             }
             let choice = &frame["choices"][0];
-            if failed_choice(choice) {
-                return Err(invalid());
-            }
             let delta = &choice["delta"];
             content.extend(protocol::text_parts(&delta["content"]));
             reasoning.push_str(protocol::reply_reasoning(delta));
@@ -285,7 +286,12 @@ async fn probe(
             reply = text(&msg["reasoning"]).to_owned();
         }
     }
-    if reply.trim().is_empty() || !data["error"].is_null() || failed_choice(&data["choices"][0]) {
+    if reply.trim().is_empty()
+        || check_provider_error(&data).is_err()
+        || data["choices"]
+            .as_array()
+            .is_some_and(|choices| choices.iter().any(|choice| check_choice(choice).is_err()))
+    {
         return Ok(json!({"ok":false,"error":"上游响应无有效内容"}));
     }
     if !r.secret.is_empty() {

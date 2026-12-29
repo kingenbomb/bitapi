@@ -113,7 +113,18 @@ pub(crate) fn headers(v: &Value) -> Result<Value> {
 // (chat-shaped) upstream body right before forwarding, for both the chat and
 // the responses entry paths (responses are translated to chat shape first).
 // `model`/`stream` can never be overridden; token caps take the minimum.
-const TOKEN_CAPS: [&str; 3] = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+pub(crate) const TOKEN_CAPS: [&str; 3] =
+    ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+
+// When translating to a single wire field, preserve the tightest positive
+// ceiling. Admission separately validates and covers every declared alias.
+pub(crate) fn output_cap(body: &Value) -> Option<i64> {
+    TOKEN_CAPS
+        .iter()
+        .filter_map(|&k| body[k].as_i64().filter(|n| *n > 0))
+        .min()
+}
+
 pub fn param_override(v: &Value) -> Result<Value> {
     let out = match v {
         Value::Null => json!({}),
@@ -152,11 +163,7 @@ pub fn apply_param_override(body: &mut Value, over: &Value) {
         return;
     };
     // Effective token cap from the override (minimum across cap spellings).
-    let cap = TOKEN_CAPS
-        .iter()
-        .filter_map(|k| src.get(*k).and_then(Value::as_i64))
-        .filter(|n| *n > 0)
-        .min();
+    let cap = output_cap(over);
     for (k, v) in src {
         if k == "model"
             || k == "stream"
@@ -171,7 +178,9 @@ pub fn apply_param_override(body: &mut Value, over: &Value) {
         let mut capped = false;
         for k in TOKEN_CAPS {
             if let Some(n) = dst.get(k).and_then(Value::as_i64) {
-                dst.insert(k.to_string(), json!(n.min(cap)));
+                // A zero hint is not a lower ceiling. Do not let it bypass a
+                // configured channel cap (or its reservation).
+                dst.insert(k.to_string(), json!(if n == 0 { cap } else { n.min(cap) }));
                 capped = true;
             }
         }
@@ -845,10 +854,29 @@ fn configured(c: &Connection, routing_only: bool) -> Result<Vec<Value>> {
     Ok(list)
 }
 
+fn route_values(route: &Value) -> (i64, i64) {
+    (
+        int(&route["priority"]),
+        route["weight"].as_i64().unwrap_or(1),
+    )
+}
+
 fn apply_routing(item: &mut Value, routing: &Value) {
-    let route = &routing[text(&item["name"])];
-    item["priority"] = json!(int(&route["priority"]));
-    item["weight"] = json!(route["weight"].as_i64().unwrap_or(1));
+    let (priority, weight) = route_values(&routing[text(&item["name"])]);
+    item["priority"] = json!(priority);
+    item["weight"] = json!(weight);
+}
+
+fn route_input(body: &Value, priority: &str, weight: &str) -> Result<(i64, i64)> {
+    let (Some(p), Some(w)) = (body[priority].as_i64(), body[weight].as_i64()) else {
+        return Err(Error::bad(format!(
+            "{priority} 和 {weight} 必须同时提供整数"
+        )));
+    };
+    if !(-1000..=1000).contains(&p) || !(0..=1000).contains(&w) {
+        return Err(Error::bad("路由参数超出范围"));
+    }
+    Ok((p, w))
 }
 
 fn decode_config(item: &mut Value) {
@@ -1779,10 +1807,15 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 )
             }
             ("PATCH", [name, "routing"]) => {
+                let (p, w) = route_input(b, "priority", "weight")?;
                 let mut r = setting(tx, "channel_routing", json!({}))?;
-                let (p, w) = (int(&b["priority"]), int(&b["weight"]));
-                if !(-1000..=1000).contains(&p) || !(0..=1000).contains(&w) {
-                    return Err(Error::bad("路由参数超出范围"));
+                // Compare the displayed pair inside the same write transaction.
+                // Older clients submit just the two new values.
+                if b.get("expected_priority").is_some() || b.get("expected_weight").is_some() {
+                    let expected = route_input(b, "expected_priority", "expected_weight")?;
+                    if expected != route_values(&r[*name]) {
+                        return Err(Error::conflict("渠道路由已变化，请重新载入后再调整"));
+                    }
                 }
                 r[*name] = json!({"priority":p,"weight":w});
                 put_setting(tx, "channel_routing", &r)?;

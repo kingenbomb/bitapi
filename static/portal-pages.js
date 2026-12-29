@@ -1169,6 +1169,7 @@
           </n-descriptions-item>
           <n-descriptions-item label="入站端点">{{detail.endpoint||'—'}} · {{detail.stream?'流式':'非流式'}}</n-descriptions-item>
           <n-descriptions-item label="上游端点">{{detail.upstreamEndpoint||'—'}}</n-descriptions-item>
+          <n-descriptions-item v-if="detail.upstreamStatus" label="上游状态">HTTP {{detail.upstreamStatus}}</n-descriptions-item>
           <n-descriptions-item label="User-Agent"><span class="log-agent-full">{{detail.agent||'—'}}</span></n-descriptions-item>
           <n-descriptions-item label="计量来源">
             <n-text :style="MONO" style="font-size:12.5px">
@@ -1533,7 +1534,10 @@
           <p v-else>预占 {{usd(r.reserved)}} · 释放 {{usd(r.released)}}</p>
           <b v-if="r.state!=='legacy'">{{MODE[r.mode]}} · 预估 {{usd(r.estimate)}} · 倍率 {{r.multiplier}}</b>
           <p v-if="r.image_input_price!=null">每百万 Token 文字输入 {{usd(r.input_price)}} · 图片输入 {{usd(r.image_input_price)}} · 图片输出 {{usd(r.output_price)}} · 文字缓存读 {{usd(r.cache_read_price)}} · 图片缓存读 {{usd(r.image_cache_read_price)}}</p>
-          <p v-else-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，声明输出上限 {{r.output_limit??'未声明，仅估输入'}}。
+          <p v-else-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，
+            <template v-if="r.default_output_tokens!=null">默认输出预估 {{r.output_estimate}} Token<span v-if="r.units>1">（每份 {{r.default_output_tokens}} × {{r.units}} 份）</span></template>
+            <template v-else-if="r.output_limit!=null">预占采用的输出上限 {{r.output_limit}} Token</template>
+            <template v-else>本次仅预估输入</template>。
             基础输入 / 输出单价 {{usd(r.input_price)}} / {{usd(r.output_price)}} 每百万 Token。</p>
           <p v-else-if="r.mode==='per_request' && r.state!=='legacy'">预占 {{r.units}} 份 × {{usd(r.unit_price)}}<span v-if="r.actual_units!=null"> · 实际 {{r.actual_units}} 份</span></p>
           <p v-if="r.cache_write_1h_tokens>0">1 小时缓存写入 {{r.cache_write_1h_tokens}} Token · {{usd(r.cache_write_1h_price)}} / 百万 Token</p>
@@ -3924,6 +3928,7 @@
       <n-form label-placement="top" :disabled="busy">
         <n-form-item label="温度（0–2）"><n-input-number v-model:value="temperature" :min="0" :max="2" :step="0.1" clearable placeholder="模型默认"/></n-form-item>
         <n-form-item label="最大输出 Token"><n-input-number v-model:value="maxTokens" :min="1" :precision="0" clearable placeholder="模型默认"/></n-form-item>
+        <p class="config-note">留空时，网关按渠道上限或站点默认预估量预占额度。额度较少时可填写较小的上限。</p>
       </n-form>
       <n-button secondary :disabled="busy" @click="temperature=maxTokens=null">恢复默认</n-button>
       <n-divider/>
@@ -4460,7 +4465,7 @@
         <div class="ops-stack"><b>{{modal.name}} · 订阅 #{{modal.id}}</b>
           <n-checkbox v-model:checked="modal.auto_renew" :disabled="!modal.auto_renew && $site.features.purchases===false">到期从钱包余额自动续费，每 {{modal.spec.months}} 个月扣 {{money(modal.spec.price)}}</n-checkbox>
           <p class="console-section-note">按已购版本延续。可用余额不足时停止续费，关闭授权不影响本期权益。</p>
-          <n-checkbox v-model:checked="modal.overage">套餐额度不足时允许整次调用按量扣余额</n-checkbox>
+          <n-checkbox v-model:checked="modal.overage">套餐剩余额度不足以覆盖预估费用时，允许整次调用按量扣余额</n-checkbox>
           <p class="console-section-note">超额调用使用届时的分组价格。单次调用不拆分，未授权时将拒绝超额请求。</p>
           <n-button type="primary" :loading="busy" @click="change">确认保存</n-button>
         </div>

@@ -240,6 +240,93 @@ test('admin catalog opens the exact subscribed version and checks the original l
   assert.equal(after.rules.revision_str,'9007199254740994');
 });
 
+test('in-band provider errors override partial Chat, translation, stream-required retry and Responses completion', async t => {
+  const {start,listen}=fixture(t), calls=[];
+  const detail={code:'rate_limit_exceeded',message:'private-provider-detail'};
+  let failure, forceStream;
+  const port=await listen(http.createServer(async (req,res)=>{
+    let raw='';
+    for await (const chunk of req) raw+=chunk;
+    const b=JSON.parse(raw);
+    calls.push(b.stream===true);
+    const event=data=>'data: '+JSON.stringify(data)+'\n\n';
+    if (req.url==='/v1/responses') {
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      return res.end(event({type:'response.output_text.delta',delta:'partial'})+event(failure)+
+        event({type:'response.completed',response:{id:'resp_invalid',status:'completed',
+          output:[{type:'message',content:[{type:'output_text',text:'partial'}]}]}}));
+    }
+    if (forceStream && !b.stream) {
+      res.writeHead(400,{'content-type':'application/json'});
+      return res.end(JSON.stringify({error:{code:'stream_required'}}));
+    }
+    if (!b.stream) {
+      res.writeHead(200,{'content-type':'application/json'});
+      return res.end(JSON.stringify({choices:[{message:{content:'partial'},finish_reason:'stop',...failure}]}));
+    }
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    const partial={id:'chat_fixture',choices:[{index:0,delta:{content:'partial'}}]};
+    const stop={choices:[{index:0,delta:{},finish_reason:'stop'}]};
+    const failed=typeof failure==='string'?failure:event(failure);
+    res.end(event(partial)+failed+event(stop)+'data: [DONE]\n\n');
+  }));
+  const login={email:'inband@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
+  for (const [model,chat_path] of [['chat','/chat/completions'],['native','/responses']]) {
+    await api('/api/admin/channels',{name:model+'-provider',models:[model],chat_path,
+      base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-'+model,account:{group_ids:[group.id]}},token);
+    await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  }
+  const {key}=await api('/api/keys',{name:'inband',quota:10},token);
+  const send=async (id,endpoint,stream,error,model='chat',retry=false)=>{
+    failure=error;
+    forceStream=retry;
+    calls.length=0;
+    const input=endpoint==='responses'?{input:id}:{messages:[{role:'user',content:id}],max_tokens:32};
+    const reply=await api('/v1/'+endpoint,{model,...input,stream},key,stream?200:502,'POST',{'X-Request-ID':id});
+    assert.deepEqual(calls,retry?[false,true]:[model==='native'||stream]);
+    assert.doesNotMatch(JSON.stringify(reply),/private-provider-detail/);
+    if (stream) {
+      assert.match(reply,/partial/);
+      assert.match(reply,/"error"/);
+      assert.doesNotMatch(reply,/\[DONE\]|response\.completed|message_stop|"finish_reason":"stop"/);
+    }
+    const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
+    assert.deepEqual(logs.map(r=>[r.pricing_snapshot.end_reason,r.actual_cost]),[['error',0]]);
+    assert.doesNotMatch(JSON.stringify(logs),/private-provider-detail/);
+    return logs[0].pricing_snapshot.failure_reason;
+  };
+  const chat='chat/completions', bare={type:'error',...detail};
+  assert.equal(await send('choice-error',chat,false,{error:detail}),'上游请求频率超限');
+  await send('message-error',chat,false,{message:{content:'partial',error:detail}});
+  await send('choice-cancel',chat,false,{finish_reason:'cancelled'});
+  assert.equal(await send('bare-error',chat,true,bare),'上游请求频率超限');
+  await send('bare-messages','messages',true,bare);
+  await send('delta-error','responses',true,{choices:[{delta:{error:detail}}]});
+  await send('event-only',chat,true,'event: error\ndata: '+JSON.stringify(detail)+'\n\n');
+  await send('retry-error',chat,false,bare,'chat',true);
+  await send('retry-choice',chat,false,{choices:[{index:0,delta:{},error:detail}]},'chat',true);
+  assert.equal(await send('retry-array',chat,false,[],'chat',true),'上游事件不是有效的 JSON 对象');
+  const cancelled={type:'response.canceled',message:detail.message};
+  await send('cancel-native','responses',true,cancelled,'native');
+  await send('cancel-translated',chat,true,cancelled,'native');
+  await send('cancel-collected','responses',false,cancelled,'native');
+  await send('failed-native','responses',true,{type:'response.failed',response:{error:detail}},'native');
+  assert.equal((await api('/api/billing',null,token)).balance,10);
+  assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,0);
+  failure={error:detail};
+  for (const stream of [false,true]) {
+    if (stream) failure={choices:[{delta:{},error:detail}]};
+    const report=await api('/api/admin/channels/chat-provider/test',{model:'chat',stream},token);
+    assert.equal(report.ok,false);
+    assert.doesNotMatch(JSON.stringify(report),/private-provider-detail/);
+  }
+});
+
 test('503 failover counts each rejected attempt once and backs off a failed half-open probe', async t => {
   const {start,listen,dir}=fixture(t), seen=[];
   const port=await listen(http.createServer((req,res)=>{
@@ -265,6 +352,16 @@ test('503 failover counts each rejected attempt once and backs off a failed half
       status,'POST',{'X-Request-ID':id});
     const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
     assert.deepEqual(logs.map(r=>[r.channel,r.actual_cost]),[status===200?['backup',1]:['primary',0]]);
+    const snap=logs[0].pricing_snapshot;
+    assert.equal(snap.upstream_http_status,status===200?undefined:503);
+    if(status!==200) {
+      assert.equal(snap.http_status,502);
+      for (const view of ['usage','admin/usage']) {
+        const csv=await api('/api/'+view+'/export.csv?request_id='+id,null,token);
+        const [fields,line]=csv.trimEnd().split('\r\n').map(s=>s.split(','));
+        assert.equal(line[fields.indexOf('upstream_http_status')],'503');
+      }
+    }
   };
   const circuit=async ()=>(await api(channels,null,token)).channels.find(row=>row.name==='primary').circuit;
   for (let i=0;i<6;i++) await send('fallback-'+i);
@@ -283,6 +380,146 @@ test('503 failover counts each rejected attempt once and backs off a failed half
   await api(channels+'/backup/switch',{disabled:true},token,200,'PATCH');
   await send('no-backup',502);
   assert.equal((await circuit()).failures,1);
+});
+
+test('half-open failover can reuse the channel and only a primary 503 preserves affinity', async t => {
+  const {start,listen,dir}=fixture(t);
+  const seen=[], failures=[];
+  const port=await listen(http.createServer((req,res)=>{
+    const id=Number(req.headers.authorization.at(-1));
+    seen.push(id);
+    const status=failures.shift() ?? 200;
+    res.writeHead(status,{'content-type':'application/json'});
+    res.end(JSON.stringify(status===200
+      ? {choices:[{message:{content:'ok'},finish_reason:'stop'}]}
+      : {error:{resets_in_seconds:3600}}));
+  }));
+  const login={email:'chain@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels', model='chain-model', account={group_ids:[1]};
+  await api(channels,{name:'chain',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture-1',account},token);
+  const {account_ids}=await api(channels+'/chain/keys',{keys:['fixture-2','fixture-3']},token);
+  assert.deepEqual(account_ids,[2,3]);
+  for(const id of account_ids) await api('/api/admin/pool/accounts/'+id,account,token,200,'PATCH');
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  const {key}=await api('/api/keys',{name:'chain'},token);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try {
+    const send=async (id,...statuses)=>{
+      seen.length=0;
+      failures.push(...statuses);
+      await api('/v1/chat/completions',{model,messages:[{role:'user',content:id}]},key,
+        200,'POST',{'X-Request-ID':id,'X-Session-ID':'chain'});
+      assert.equal(seen.length,statuses.length+1);
+      assert.equal(new Set(seen).size,seen.length);
+      const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
+      assert.deepEqual(logs.map(r=>[r.upstream_account_id,r.actual_cost]),[[seen.at(-1),1]]);
+      assert.equal(db.prepare('SELECT count(*) n FROM wallet_holds WHERE request_id=?').get(id).n,1);
+      if(statuses.length) {
+        assert.deepEqual(logs[0].pricing_snapshot.attempts.map(r=>[Number(r.id),r.status ?? r.result]),
+          seen.map((n,i)=>[n,statuses[i] ?? 'done']));
+      }
+      return seen.slice();
+    };
+    const recover=id=>{
+      assert.equal(db.prepare('UPDATE accounts SET upstream_until=0 WHERE id=? AND upstream_until>unixepoch()')
+        .run(id).changes,1);
+    };
+    db.prepare(`INSERT INTO settings(key,value) VALUES('channel_circuits',?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(JSON.stringify({
+        chain:{state:'open',failures:5,open_until:0,cooldown:60}
+      }));
+    const [limited,primary]=await send('probe-limited',429);
+    const {circuit}=(await api(channels,null,token)).channels.find(r=>r.name==='chain');
+    assert.deepEqual([circuit.state,circuit.failures,circuit.probe_claimed_at],['closed',0,0]);
+    recover(limited);
+    const [old,,winner]=await send('permanent-switch',429,503);
+    assert.equal(old,primary);
+    recover(old);
+    assert.deepEqual(await send('after-recovery'),[winner]);
+    const [bound,temporary]=await send('temporary-switch',503,429);
+    assert.equal(bound,winner);
+    recover(temporary);
+    assert.deepEqual(await send('after-transient'),[winner]);
+  } finally {db.close();}
+});
+
+test('missing output caps reserve each choice across keys and freeze the estimate without imposing a cap', async t => {
+  const {start,listen}=fixture(t);
+  const seen=[],started=Promise.withResolvers(),release=Promise.withResolvers();
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await (const chunk of req) raw+=chunk;
+    const body=JSON.parse(raw);
+    seen.push(body);
+    if(body.n===2 && seen.length===1) {started.resolve(); await release.promise;}
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({model:body.model,choices:Array.from({length:body.n||1},(_,index)=>({
+      index,message:{role:'assistant',content:'ok'},finish_reason:'stop'
+    })),usage:{prompt_tokens:1,completion_tokens:2,total_tokens:3}}));
+  }));
+  const login={email:'reserve@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,concurrency_limit:4},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
+  const model='reserve-chat',messages=[{role:'user',content:'x'}];
+  await api('/api/admin/channels',{name:'reserve',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture',account:{group_ids:[group.id],concurrency:4}},token);
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:100},token);
+  const {key:first}=await api('/api/keys',{name:'first',quota:1.7},token);
+  const {key:second}=await api('/api/keys',{name:'second'},token);
+  const chat=(id,key,options={},code=200)=>api('/v1/chat/completions',{model,messages,...options},key,code,'POST',{'X-Request-ID':id});
+  const bill=async id=>(await api('/api/wallet?query='+id,null,token)).items[0];
+  const {key:small}=await api('/api/keys',{name:'small',quota:0.01},token);
+  await chat('first-short',second,{n:3},402);
+  await chat('small-short',small,{},402);
+  assert.equal(seen.length,0);
+  assert.equal(await bill('first-short'),undefined);
+  assert.equal((await api('/api/billing',null,token)).balance,2);
+  const pending=chat('uncapped',first,{n:2});
+  try {
+    await Promise.race([started.promise,pending.then(()=>assert.fail('expected in-flight hold'))]);
+    const h=await bill('uncapped');
+    assert.deepEqual([h.state,h.output_limit,h.output_estimate,h.default_output_tokens,h.reserved],['held',null,16384,8192,1.6384]);
+    for (const name of ['max_tokens','max_completion_tokens','max_output_tokens']) assert.ok(!(name in seen[0]));
+    await chat('cash-short',second,{},402);
+    await chat('key-short',first,{max_completion_tokens:1000},402);
+    for(const value of [0,1.5,128001]) await api('/api/admin/settings',{default_output_tokens:value},token,400,'PATCH');
+    const setting='/api/admin/settings',reset=setting+'/default_output_tokens';
+    const patch=(value,expected,status)=>api(setting,{default_output_tokens:value,expected_default_output_tokens:expected},token,status,'PATCH');
+    await patch(1000,0,400);
+    await api(setting,{expected_default_output_tokens:null},token,400,'PATCH');
+    assert.deepEqual((await patch(8192,null,200)).updated,['default_output_tokens']);
+    await patch(1000,null,409);
+    await patch(1000,8192,200);
+    await api(reset,{expected_default_output_tokens:8192},token,409,'DELETE');
+    await chat('zero-cap',second,{max_tokens:0});
+    assert.ok(!('max_tokens' in seen[1]));
+    assert.equal((await bill('zero-cap')).reserved,0.1);
+    assert.equal((await bill('uncapped')).reserved,1.6384);
+  } finally {release.resolve();await pending;}
+  const h=await bill('uncapped');
+  assert.deepEqual([h.state,h.paid,h.output_limit,h.output_estimate],['settled',0.0002,null,16384]);
+  assert.ok(Math.abs(h.released-1.6382)<1e-9);
+  await chat('explicit',first,{max_completion_tokens:500});
+  assert.equal((await bill('explicit')).output_limit,500);
+  for(const [route,body] of [['responses',{input:'x'}],['messages',{messages}]]) {
+    await api('/v1/'+route,{model,...body},second,200,'POST',{'X-Request-ID':route});
+    assert.equal((await bill(route)).output_estimate,1000);
+  }
+  assert.equal(seen.length,5);
+  assert.ok(Math.abs((await api('/api/billing',null,token)).balance-1.999)<1e-9);
+  await api('/api/admin/settings/default_output_tokens',{expected_default_output_tokens:1000},token,200,'DELETE');
+  const settings=await api('/api/admin/settings',null,token);
+  assert.deepEqual([settings.default_output_tokens,settings.from_db.default_output_tokens],[8192,false]);
+  await chat('small-explicit',small,{max_tokens:50});
+  const explicit=await bill('small-explicit');
+  assert.deepEqual([explicit.output_limit,explicit.reserved,explicit.paid],[50,0.005,0.0002]);
+  assert.equal(seen.at(-1).max_tokens,50);
 });
 
 test('multi-output billing reserves the full limit and settles only delivered units', async t => {
@@ -408,6 +645,73 @@ test('failover rechecks disabled channels before dispatch and uses one hold', as
   try {
     assert.equal(db.prepare('SELECT count(*) n FROM wallet_holds WHERE request_id=?').get('switch-route').n,1);
     assert.ok(db.prepare('SELECT upstream_until FROM accounts WHERE channel=?').get('first').upstream_until>Date.now()/1000+3500);
+  } finally {db.close();}
+});
+
+test('failover rechecks busy original accounts across retries without replaying dispatched ones', async t => {
+  const {start,listen,dir}=fixture(t);
+  const seen=[],occupied=Promise.withResolvers(),release=Promise.withResolvers();
+  const retrying=Promise.withResolvers(),reject=Promise.withResolvers();
+  const port=await listen(http.createServer(async (req,res)=>{
+    let raw='';
+    for await (const chunk of req) raw+=chunk;
+    const id=JSON.parse(raw).messages[0].content;
+    const account=req.headers.authorization.split(' ').at(-1);
+    seen.push([id,account]);
+    if (id==='hold') {
+      occupied.resolve();
+      await release.promise;
+    } else if (account==='limited') {
+      retrying.resolve();
+      await reject.promise;
+    }
+    const status=account==='offline'?503:account==='limited'?429:200;
+    res.writeHead(status,{'content-type':'application/json'});
+    res.end(JSON.stringify(status===200?{choices:[{message:{content:account},finish_reason:'stop'}]}:
+      {error:{message:'unavailable'}}));
+  }));
+  const login={email:'busy-retry@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const channels='/api/admin/channels',model='busy-retry';
+  const rank=(name,priority)=>api(channels+'/'+name+'/routing',{priority,weight:1},token,200,'PATCH');
+  const add=async (name,priority)=>{
+    await api(channels,{name,models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+      api_key:name,account:{group_ids:[1],concurrency:1}},token);
+    await rank(name,priority);
+  };
+  await add('busy',3);
+  await add('offline',2);
+  await add('limited',1);
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  const {key}=await api('/api/keys',{name:'retry'},token);
+  const send=id=>api('/v1/chat/completions',{model,messages:[{role:'user',content:id}]},key,
+    200,'POST',{'X-Request-ID':id,'X-Session-ID':id});
+  const hold=send('hold');
+  let request;
+  try {
+    await Promise.race([occupied.promise,hold.then(()=>assert.fail('primary not held'))]);
+    request=send('retry');
+    await Promise.race([retrying.promise,request.then(()=>assert.fail('second attempt not reached'))]);
+    release.resolve();
+    await hold;
+    // Neither a newly added account nor an already dispatched one can take
+    // precedence over the original candidate which now has a free slot.
+    await rank('offline',4);
+    await add('newcomer',5);
+  } finally {
+    release.resolve();
+    reject.resolve();
+  }
+  assert.equal((await request).choices[0].message.content,'busy');
+  assert.deepEqual(seen,[['hold','busy'],['retry','offline'],['retry','limited'],['retry','busy']]);
+  const {logs}=await api('/api/admin/usage?request_id=retry',null,token);
+  assert.deepEqual(logs.map(r=>[r.channel,r.actual_cost]),[['busy',1]]);
+  assert.deepEqual(logs[0].pricing_snapshot.attempts.map(a=>[a.channel,a.status??a.result]),
+    [['offline',503],['limited',429],['busy','done']]);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
+  try {
+    assert.equal(db.prepare('SELECT count(*) n FROM wallet_holds WHERE request_id=?').get('retry').n,1);
   } finally {db.close();}
 });
 
@@ -1011,18 +1315,22 @@ test('admin upstream cache, usage and CSV distinguish inventory, injected and un
     }
     const [header,...rows]=(await get(usage+'/export.csv'+query)).trimEnd().split('\r\n');
     const fields=header.split(',');
-    assert.equal(fields.at(-1),'injected_account_id');
+    // Keep the original injected-account column in place when appending cache detail.
+    assert.deepEqual(fields.slice(61),['injected_account_id','upstream_http_status','cache_read_price','cache_write_price',
+      'cache_write_30m_tokens','cache_write_12h_tokens','cache_write_30m_price','cache_write_12h_price',
+      'cache_write_unclassified_tokens','cache_write_ttl_valid']);
     assert.ok(fields.includes('upstream_account_id'));
     assert.equal(rows.length,count,filter);
     for (const line of rows) {
       const cells=line.split(',').map(cell=>cell.replace(/^"|"$/g,''));
       assert.equal(cells[fields.indexOf('upstream_account_id')],String(stock??''));
-      assert.equal(cells.at(-1),injected??'');
-      if (injected!==null) assert.ok(line.endsWith(','+injected));
+      assert.equal(cells[61],injected??'');
+      assert.deepEqual(cells.slice(62),Array(9).fill(''));
+      if (injected!==null) assert.ok(line.endsWith(','+injected+','.repeat(9)));
     }
   }
   const legacyCsv=await get(usage+'/export.csv?channel=legacy-csv');
-  for (const raw of guarded) assert.ok(legacyCsv.includes(`,"'${raw}"\r\n`),raw);
+  for (const raw of guarded) assert.ok(legacyCsv.includes(`,"'${raw}"${','.repeat(9)}\r\n`),raw);
   const legacyGroups=(await get(cache+'?channel=legacy-csv')).items;
   assert.deepEqual(legacyGroups.map(r=>r.injected_account_id).sort(),[...historical].sort());
   for (const raw of historical) {
@@ -1408,6 +1716,23 @@ test('empty channel group changes invalidate only its own editor version', async
   let before=await read();
   const routing=await api(channels+'?view=routing',null,token);
   assert.deepEqual(routing.channels,Object.values(before).map(({name,priority,weight})=>({name,priority,weight})));
+  // Two editors read west before either writes. A change on east is independent.
+  const updateRoute=(name,body,status=200)=>api(channels+'/'+name+'/routing',body,token,status,'PATCH');
+  const opening={expected_priority:0,expected_weight:1};
+  await updateRoute('east',{priority:8,weight:2,expected_priority:7,expected_weight:2});
+  await updateRoute('west',{priority:0,weight:0,...opening});
+  await updateRoute('west',{priority:3,weight:1,...opening},409);
+  await updateRoute('west',{priority:3,weight:0,expected_priority:1,expected_weight:0},409);
+  const change={priority:4,weight:3};
+  for(const body of [
+    {},{weight:1},{priority:1},{priority:1,weight:null},{priority:'1',weight:2},
+    {priority:1.5,weight:1},{priority:1,weight:false},{priority:1,weight:-1},{priority:1001,weight:0},
+    {...change,expected_priority:0},{...change,expected_weight:0},
+    {...change,expected_priority:0,expected_weight:'0'},
+  ]) await updateRoute('west',body,400);
+  const current=(await updateRoute('west',{priority:-1,weight:1,expected_priority:0,expected_weight:0})).routing;
+  assert.deepEqual(current.west,{priority:-1,weight:1});
+  assert.deepEqual(current.east,{priority:8,weight:2});
   assert.equal(before.west.group_ids,null);
   for(const groups of [[],[1]]) {
     await edit(groups,before.west.key_version);
@@ -4634,6 +4959,46 @@ test('donated Keys stop serving after an ordinary channel changes protocol',asyn
   }finally{db.close()}
 });
 
+test('group edits reject stale billing, deletion and competing default changes', async t => {
+  const {start}=fixture(t);
+  const login={email:'group-edit@example.org',password:'local-group-edit'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const path='/api/admin/groups';
+  const read=async()=>new Map((await api(path,null,token)).groups.map(row=>[row.id,row]));
+  const create=async(name,fields={})=>(await api(path,{name,...fields},token)).id;
+  const patch=(id,fields,status=200)=>api(path+'/'+id,fields,token,status,'PATCH');
+  const a=await create('group-a',{is_default:1,billing_policy:'balance',rate_multiplier:1});
+  const b=await create('group-b'), c=await create('group-c');
+  const before=await read(), version=id=>before.get(id).config_version;
+  assert.ok(version(a));
+  const updated=await patch(a,{expected_config_version:version(a),rate_multiplier:2});
+  await patch(a,{expected_config_version:version(a),rate_multiplier:1,notes:'stale'},409);
+  const changed=await read();
+  assert.notEqual(changed.get(a).config_version,version(a));
+  assert.equal(updated.config_version,changed.get(a).config_version);
+  assert.equal(changed.get(a).rate_multiplier,2);
+  assert.notEqual(changed.get(a).notes,'stale');
+  await patch(b,{expected_config_version:version(b),is_default:1,expected_default_group_id:a});
+  await patch(a,{expected_config_version:changed.get(a).config_version,is_default:1},409);
+  await patch(c,{expected_config_version:version(c),is_default:1,expected_default_group_id:a},409);
+  await api(path,{name:'stale-default',is_default:1,expected_default_group_id:a},token,409);
+  // A write by a legacy client must also invalidate any open delete confirmation.
+  await patch(c,{user_rates:{1:0.4},expected_user_rates:{}});
+  await api(path+'/'+c,{expected_config_version:version(c)},token,409,'DELETE');
+  const latest=await read();
+  assert.deepEqual([...latest.values()].filter(g=>g.is_default).map(g=>g.id),[b]);
+  assert.equal([...latest.values()].some(g=>g.name==='stale-default'),false);
+  assert.equal(latest.get(c).user_rates[1],0.4);
+  await patch(c,{expected_config_version:latest.get(c).config_version,is_default:1,expected_default_group_id:b});
+  assert.equal((await read()).get(c).is_default,1);
+  const d=await create('group-d',{key_access:'exclusive'});
+  const exclusive=(await read()).get(d);
+  await patch(d,{key_access:'public'});
+  await patch(d,{expected_config_version:exclusive.config_version,expected_key_user_ids:[],key_user_ids:[1]},409);
+  assert.deepEqual((await read()).get(d).key_user_ids,[]);
+});
+
 test('group quota admits only fitting token reservations across keys and counts each request once', async t => {
   const {start,listen,dir}=fixture(t);
   const seen=[],started=Promise.withResolvers(),release=Promise.withResolvers();
@@ -4740,4 +5105,53 @@ test('translated Chat bills only delivered output and preserves refusal parts ac
       assert.deepEqual(logs.map(r=>[r.pricing_snapshot.end_reason,r.actual_cost]),[valid?['done',1]:['error',0]]);
     }
   }
+});
+
+test('token quota settles unreported text usage independently of free and per-request prices', async t => {
+  const {start,listen}=fixture(t);
+  const seen=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await (const chunk of req) raw+=chunk;
+    const {model,n=1}=JSON.parse(raw);
+    seen.push(model);
+    res.writeHead(200,{'content-type':'application/json'});
+    if(model==='gpt-image-2') return res.end(JSON.stringify({data:[{b64_json:'YQ=='}]}));
+    const choices=Array.from({length:n},(_,index)=>({
+      index,message:{role:'assistant',content:index?' y':'x'},finish_reason:'stop'
+    }));
+    res.end(JSON.stringify({model,choices}));
+  }));
+  const login={email:'estimate-quota@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'estimated',billing_policy:'quota',limit_unit:'tokens',
+    daily_limit:8193},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  const models=['fixed-chat','free-chat','gpt-image-2'];
+  await api('/api/admin/channels',{name:'estimated',models,base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture',account:{group_ids:[group.id]}},token);
+  for(const model_pattern of models){
+    const price=model_pattern==='free-chat'?{billing_mode:'free'}:{billing_mode:'per_request',per_request_price:0.5};
+    await api('/api/admin/pricing',{model_pattern,...price},token);
+  }
+  const {key}=await api('/api/keys',{name:'client'},token);
+  const used=async()=>(await api('/api/billing',null,token)).daily_used;
+  const messages=[{role:'user',content:'A'}];
+  const send=async(id,route,body,expected)=>{
+    await api('/v1/'+route,body,key,200,'POST',{'X-Request-ID':id});
+    const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
+    assert.deepEqual(logs.map(r=>[r.token_source,r.input_tokens,r.output_tokens,r.actual_cost]),[expected]);
+  };
+  // One input token plus the default 8192 fits only while the window is empty.
+  const chat={model:'fixed-chat',messages};
+  await send('fixed','chat/completions',chat,['estimate',1,1,0.5]);
+  assert.equal(await used(),2);
+  await api('/v1/chat/completions',chat,key,429,'POST',{'X-Request-ID':'too-large'});
+  await send('multi','chat/completions',{...chat,max_tokens:3,n:2},['estimate',1,2,1]);
+  await send('free','messages',{model:'free-chat',messages,max_tokens:3},['estimate',1,1,0]);
+  await send('translated','responses',{model:'fixed-chat',input:'A',max_output_tokens:3},['estimate',1,1,0.5]);
+  await send('media','images/generations',{model:'gpt-image-2',prompt:'A'},['per_request',0,0,0.5]);
+  assert.equal(await used(),9);
+  assert.deepEqual(seen,['fixed-chat','fixed-chat','free-chat','fixed-chat','gpt-image-2']);
 });

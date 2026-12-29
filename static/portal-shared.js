@@ -1311,6 +1311,7 @@
     ["publish", "通用设置", "gear", "站点运营", "品牌、首页、联系信息与发布", "governance"],
     ["features", "功能开关", "grid", "当前配置", "在线体验、生图、团队、签到、官网、模型广场、用量排行、充值、兑换、发票与套餐"],
     ["registration", "注册登录设置", "user", "账号安全", "注册开关、邮箱注册、邀请码、登录与验证"],
+    ["gateway", "网关服务", "server", "业务配置", "未指定输出上限时，每份回答在途预占的默认输出 Token 数"],
     ["endpoints", "API 端点", "network", "业务配置", "接入地址、默认端点与备用端点"],
     ["defaults", "默认配置", "grid", "用户与权益", "新用户初始余额、默认分组、并发、RPM"],
     ["verification", "验证码与人机验证", "shield", "账号安全", "Cloudflare CF Turnstile 登录、注册、发送验证码、找回密码、有效期、冷却和错误次数"],
@@ -1540,7 +1541,7 @@
     ]);
     group("后台设置", "gear", [
       ["系统设置", setting("publish"), ops("terms","登录条款"), setting("registration"), setting("verification"),
-        setting("mail"), setting("sms"), setting("endpoints"), setting("channels"), admin("announcements","平台公告"),
+        setting("mail"), setting("sms"), setting("gateway"), setting("endpoints"), setting("channels"), admin("announcements","平台公告"),
         setting("features"), setting("defaults"), setting("payment"), setting("rewards"), setting("system"), setting("overview")],
       ["后台权限", ops("staff","管理员管理"), ops("requests","操作复核")],
       ["", ops("audit")],

@@ -14,6 +14,16 @@ fn absolute(until: i64, at: i64) -> Option<i64> {
     (until > at).then(|| until.min(at + MAX_DELAY))
 }
 
+// Only Unix timestamps may be in milliseconds. Round fractional seconds up
+// so a worker does not dispatch again before the advertised reset.
+fn unix_seconds(timestamp: i64) -> i64 {
+    if timestamp > 100_000_000_000 {
+        timestamp / 1000 + i64::from(timestamp % 1000 != 0)
+    } else {
+        timestamp
+    }
+}
+
 fn delay(seconds: f64, at: i64) -> Option<i64> {
     (seconds.is_finite() && seconds > 0.).then(|| at + (seconds.ceil() as i64).min(MAX_DELAY))
 }
@@ -34,10 +44,11 @@ fn duration(mut raw: &str) -> Option<f64> {
 }
 
 pub(crate) fn from_headers(headers: &HeaderMap, at: i64) -> Option<i64> {
-    from_hints(|name| headers.get(name)?.to_str().ok().map(str::trim), at)
+    from_hints(|name| headers.get(name)?.to_str().ok(), at)
 }
 
 pub(crate) fn from_hints<'a>(get: impl Fn(&str) -> Option<&'a str>, at: i64) -> Option<i64> {
+    let get = |name: &str| get(name).map(str::trim);
     if let Some(raw) = get("retry-after")
         && let Some(t) = raw.parse().ok().and_then(|s| delay(s, at)).or_else(|| {
             absolute(
@@ -57,14 +68,16 @@ pub(crate) fn from_hints<'a>(get: impl Fn(&str) -> Option<&'a str>, at: i64) -> 
             return None;
         }
         let reset = get(&format!("{prefix}-reset-at")).and_then(|v| v.parse().ok());
-        reset.and_then(|t| absolute(t, at)).or_else(|| {
-            delay(
-                get(&format!("{prefix}-reset-after-seconds"))?
-                    .parse()
-                    .ok()?,
-                at,
-            )
-        })
+        reset
+            .and_then(|t| absolute(unix_seconds(t), at))
+            .or_else(|| {
+                delay(
+                    get(&format!("{prefix}-reset-after-seconds"))?
+                        .parse()
+                        .ok()?,
+                    at,
+                )
+            })
     });
     let limits = ["requests", "tokens"].into_iter().filter_map(|unit| {
         if get(&format!("x-ratelimit-remaining-{unit}")).is_some_and(|v| v != "0") {
@@ -80,22 +93,30 @@ pub(crate) fn from_hints<'a>(get: impl Fn(&str) -> Option<&'a str>, at: i64) -> 
                 return None;
             }
             let raw = get(&format!("anthropic-ratelimit-{unit}-reset"))?;
+            let reset = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
             absolute(
-                OffsetDateTime::parse(raw, &Rfc3339).ok()?.unix_timestamp(),
+                reset.unix_timestamp() + i64::from(reset.nanosecond() > 0),
                 at,
             )
         });
     let unified = ["5h", "7d"].into_iter().filter_map(|window| {
         let prefix = format!("anthropic-ratelimit-unified-{window}");
-        let exhausted = get(&format!("{prefix}-surpassed-threshold"))
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+        let exhausted = get(&format!("{prefix}-status"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("rejected"))
+            || get(&format!("{prefix}-surpassed-threshold"))
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
             || get(&format!("{prefix}-utilization"))
                 .and_then(|s| s.parse::<f64>().ok())
                 .is_some_and(|n| n.is_finite() && n >= 1.);
         if !exhausted {
             return None;
         }
-        absolute(get(&format!("{prefix}-reset"))?.parse().ok()?, at)
+        let reset = unix_seconds(get(&format!("{prefix}-reset"))?.parse().ok()?);
+        let max_age = if window == "5h" { 6 * 3600 } else { 8 * 86400 };
+        if reset > at + max_age {
+            return None;
+        }
+        absolute(reset, at)
     });
     codex.chain(limits).chain(anthropic).chain(unified).max()
 }
@@ -105,7 +126,7 @@ pub(super) fn from_body(body: &Value, at: i64) -> Option<i64> {
     e["resets_at"]
         .as_i64()
         .or_else(|| e["resets_at"].as_str()?.trim().parse().ok())
-        .and_then(|t| absolute(t, at))
+        .and_then(|t| absolute(unix_seconds(t), at))
         .or_else(|| {
             ["resets_in_seconds", "retry_after", "retry_after_seconds"]
                 .into_iter()
@@ -197,6 +218,70 @@ mod tests {
         assert_eq!(
             from_body(&json!({"error":{"resets_in_seconds":"NaN"}}), 100),
             None
+        );
+    }
+
+    #[test]
+    fn rejected_windows_accept_milliseconds_and_ignore_stale_or_implausible_resets() {
+        let at = 1_700_000_000;
+        let mut h = HeaderMap::new();
+        let short = "anthropic-ratelimit-unified-5h-reset";
+        let long = "anthropic-ratelimit-unified-7d-reset";
+        h.insert(short, "1700000010250".parse().unwrap());
+        h.insert(long, "1700000123".parse().unwrap());
+        h.insert(
+            "anthropic-ratelimit-unified-7d-status",
+            "allowed".parse().unwrap(),
+        );
+        assert_eq!(from_headers(&h, at), None);
+        h.insert(
+            "anthropic-ratelimit-unified-5h-status",
+            " ReJeCtEd ".parse().unwrap(),
+        );
+        assert_eq!(from_headers(&h, at), Some(at + 11));
+        h.insert(
+            "anthropic-ratelimit-unified-7d-status",
+            "rejected".parse().unwrap(),
+        );
+        assert_eq!(from_headers(&h, at), Some(at + 123));
+        h.insert(long, "1699999999999".parse().unwrap());
+        assert_eq!(from_headers(&h, at), Some(at + 11));
+        h.insert(short, (at + 6 * 3600 + 1).to_string().parse().unwrap());
+        h.insert(long, (at + 8 * 86400 + 1).to_string().parse().unwrap());
+        assert_eq!(from_headers(&h, at), None);
+        h.insert(long, ((at + 8 * 86400) * 1000).to_string().parse().unwrap());
+        assert_eq!(from_headers(&h, at), Some(at + MAX_DELAY));
+    }
+
+    #[test]
+    fn absolute_resets_round_up_but_relative_delays_stay_in_seconds() {
+        let at = 1_700_000_000;
+        let mut h = HeaderMap::new();
+        h.insert(
+            "anthropic-ratelimit-requests-remaining",
+            "0".parse().unwrap(),
+        );
+        h.insert(
+            "anthropic-ratelimit-requests-reset",
+            "2023-11-14T22:13:20.200Z".parse().unwrap(),
+        );
+        assert_eq!(from_headers(&h, at), Some(at + 1));
+        h.insert("x-codex-primary-used-percent", "100".parse().unwrap());
+        h.insert("x-codex-primary-reset-at", "1700000012000".parse().unwrap());
+        h.insert("x-codex-primary-reset-after-seconds", "55".parse().unwrap());
+        assert_eq!(from_headers(&h, at), Some(at + 12));
+        h.insert("x-codex-primary-reset-at", "1699999999500".parse().unwrap());
+        assert_eq!(from_headers(&h, at), Some(at + 55));
+        assert_eq!(
+            from_body(&json!({"error":{"resets_at":"1700000001200"}}), at),
+            Some(at + 2)
+        );
+        assert_eq!(
+            from_body(
+                &json!({"error":{"resets_at":1700000000000_i64,"resets_in_seconds":30}}),
+                at
+            ),
+            Some(at + 30)
         );
     }
 

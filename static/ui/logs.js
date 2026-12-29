@@ -64,9 +64,9 @@
   };
 
   // 输入可能还在防抖，重查期间也会保留旧行。只有 useFetch 接受的最新结果可操作。
-  P.UI.useUsageQuery = ({ site = false, params, rows, total, validate, apply }) => {
+  P.UI.useUsageQuery = ({ site = false, params, rows, total, validate, apply, position }) => {
     const endpoint = site ? "/admin/usage" : "/usage";
-    const page = ref(1), pageSize = ref(site ? 50 : 20), detail = ref(null);
+    const page = ref(position?.page ?? 1), pageSize = ref(position?.size ?? (site ? 50 : 20)), detail = ref(null);
     const submitted = Vue.shallowRef(null), completed = Vue.shallowRef(null);
     let active, keyRequest;
     const { currentSession } = P.usePageSession(() => {
@@ -87,7 +87,6 @@
       const problem = validate?.(values);
       if (problem) return problem;
       submitted.value = values;
-      page.value = 1;
     }
 
     // 防抖和回车可能落在同一次查询内。只合并当前在途的同一页，不缓存已完成的请求。
@@ -148,7 +147,7 @@
     }, result => {
       if (!result || !currentSession()) return;
       const { filters, usage, keys } = result;
-      apply(usage, keys);
+      apply(usage, keys, filters);
       total.value = usage.total;
       completed.value = filters;
     });
@@ -156,6 +155,7 @@
       if (!currentSession()) return;
       const problem = acceptFilters();
       if (problem) return P.msg.warning(problem);
+      page.value = 1;
       return state.reload();
     };
     // 个人页自动提交筛选。刷新、重试或翻页先于防抖触发时，直接查新条件的第一页。
@@ -206,7 +206,7 @@
   P.normUsage = (row, names) => {
     const s = row.pricing_snapshot || {};
     return {...originalRow(row,names), effort:s.reasoning_effort, endpoint:s.endpoint,
-      upstreamEndpoint:s.upstream_endpoint, upstreamRid:s.upstream_request_id, agent:s.user_agent,
+      upstreamEndpoint:s.upstream_endpoint, upstreamRid:s.upstream_request_id, upstreamStatus:s.upstream_http_status, agent:s.user_agent,
       resolution:s.resolution, group:s.group_name || (s.group_id != null ? "#"+s.group_id : null)};
   };
   const badge = (text,tone) => h("span",{class:["usage-badge",tone]},text);

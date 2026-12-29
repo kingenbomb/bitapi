@@ -135,6 +135,16 @@ fn same_members(expected: &Value, stored: &Value) -> bool {
         })
 }
 
+// The list decodes supported_models, whereas the write snapshot reads the
+// stored JSON. Hash the same configuration on both paths before adding any
+// presentation fields or live inventory counts.
+fn group_version(group: &Value, rates: &Value) -> String {
+    let mut config = group.clone();
+    config["supported_models"] = decode(&group["supported_models"], json!([]));
+    config["user_rates"] = rates.clone();
+    privacy::digest(&config.to_string())
+}
+
 fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
     if path.is_empty() {
         let mut groups = catalog::groups(c)?;
@@ -171,8 +181,10 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
         }
         for g in &mut groups {
             let gid = int(&g["id"]);
+            let overrides = rates.remove(&gid).unwrap_or_else(|| json!({}));
+            g["config_version"] = json!(group_version(g, &overrides));
             g["account_channels"] = json!(counts.remove(&gid).unwrap_or_default());
-            g["user_rates"] = rates.remove(&gid).unwrap_or_else(|| json!({}));
+            g["user_rates"] = overrides;
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
             portal::preserve_large_ids(g, &["id", "key_user_ids"]);
             g["excluded_models"] = json!(catalog::admin::exceptions(&rules, g));
@@ -252,6 +264,11 @@ pub(crate) fn groups(
                 let g = one(tx, "SELECT * FROM groups WHERE id=?", [*id])?;
                 if g.is_null() {
                     return Err(Error::missing());
+                }
+                if let Some(expected) = cx.body.get("expected_config_version")
+                    && expected != &group_version(&g, &user_rates(tx, int(&g["id"]))?)
+                {
+                    return Err(Error::conflict("分组配置已变化，请刷新后再试"));
                 }
                 if cx.method == "DELETE" {
                     if yes(&g["is_default"]) {
@@ -405,6 +422,21 @@ pub(crate) fn groups(
             catalog::admin::sync_group(tx, &g, actor)?;
         }
         if g["is_default"] == 1 {
+            if let Some(expected) = cx.body.get("expected_default_group_id") {
+                let current = one(
+                    tx,
+                    "SELECT id FROM groups WHERE is_default=1 ORDER BY id LIMIT 1",
+                    [],
+                )?;
+                let matches = if current.is_null() {
+                    expected.is_null()
+                } else {
+                    portal::record_id(expected) == current["id"].as_i64()
+                };
+                if !matches {
+                    return Err(Error::conflict("默认分组已变化，请刷新后再试"));
+                }
+            }
             tx.execute("UPDATE groups SET is_default=0 WHERE is_default=1", [])?;
         }
         let mut args: Vec<_> = fields.iter().map(|k| bind(&g[*k])).collect();
@@ -431,7 +463,13 @@ pub(crate) fn groups(
         };
         bind_accounts(tx, id, &cx.body)?;
         set_rates(tx, id, &cx.body)?;
-        Ok(json!({"ok":true,"id":id}))
+        let mut result = json!({"ok":true,"id":id});
+        if cx.body.get("expected_config_version").is_some() {
+            // The user drawer may make another change without reopening.
+            let stored = one(tx, "SELECT * FROM groups WHERE id=?", [id])?;
+            result["config_version"] = json!(group_version(&stored, &user_rates(tx, id)?));
+        }
+        Ok(result)
     })
 }
 

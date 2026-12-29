@@ -1394,7 +1394,7 @@ async fn translations_keep_tools_cache_counters_and_stream_terminators() {
         .client
         .post(format!("{}/v1/responses", s.root))
         .bearer_auth(&s.key)
-        .json(&json!({"input":"question","model":"local","stream":true}))
+        .json(&json!({"input":"question","model":"local","stream":true,"max_output_tokens":30}))
         .send()
         .await
         .unwrap()
@@ -2025,6 +2025,7 @@ async fn provider_failure_retains_safe_reason_without_provider_text() {
     assert_eq!(usage["total"], 1);
     let snap = &usage["logs"][0]["pricing_snapshot"];
     assert_eq!(snap["http_status"], 502);
+    assert_eq!(snap["upstream_http_status"], 400);
     assert_eq!(
         snap["failure_reason"],
         "上游返回 HTTP 400，输入超出模型上下文长度限制"
@@ -4991,6 +4992,51 @@ async fn shared_endpoint_probes_keep_public_address_and_endpoint_checks() {
 }
 
 #[tokio::test]
+async fn messages_adapter_reserves_its_required_output_limit_instead_of_the_site_estimate() {
+    let s = TestSite::new().await;
+    let plugin = "admin/plugins/providers/anthropic-messages";
+    s.post(plugin, json!({"action":"install"})).await;
+    s.post(plugin, json!({"action":"enable"})).await;
+    let address = spawn(Router::new().route(
+        "/messages",
+        post(|Json(b): Json<Value>| async move {
+            assert_eq!(b["max_tokens"], 4096);
+            Json(
+                json!({"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],
+                "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),
+            )
+        }),
+    ))
+    .await;
+    s.app.db.run(move |c| {
+        c.execute("UPDATE channels SET type='anthropic-messages',base_url=?,chat_path='/messages' WHERE name='demo'", [address])?;
+        Ok(())
+    }).await.unwrap();
+    // $1 covers the adapter's 4096 tokens, but not a default estimate of 8192.
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","billing_mode":"token","input_price":0,"output_price":200}),
+    )
+    .await;
+    let reply = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.root))
+        .bearer_auth(&s.key)
+        .header("X-Request-Id", "messages-fallback")
+        .json(&json!({"model":"local","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(value(reply).await["choices"][0]["message"]["content"], "ok");
+    let holds = s.get("wallet?query=messages-fallback").await;
+    let h = &holds["items"][0];
+    assert_eq!(h["output_limit"], 4096);
+    assert!(h["default_output_tokens"].is_null());
+    close(&h["reserved"], 0.8192);
+    close(&h["paid"], 0.0002);
+}
+
+#[tokio::test]
 async fn installed_chat_provider_pool_probes_use_its_protocol_and_enabled_state() {
     let s = TestSite::new().await;
     let plugin = "admin/plugins/providers/anthropic-messages";
@@ -6575,6 +6621,113 @@ async fn marketplace_page_agent_middleware() {
     let reply = value(s.call("mw-test", "hello", false, 2).send().await.unwrap()).await;
     assert_eq!(reply["tag"], "test", "{reply}");
 }
+
+#[tokio::test]
+async fn middleware_bills_only_visible_choices_and_keeps_provider_usage() {
+    let s = TestSite::new().await;
+    let address = spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let stream = body["stream"] == true;
+            let field = if stream { "delta" } else { "message" };
+            let choices = json!([
+                {"index":0,(field):{"content":"hidden"}},
+                {"index":1,(field):{"content":"shown"}}
+            ]);
+            let usage = json!({"prompt_tokens":7,"completion_tokens":3});
+            if stream {
+                let frame = json!({"choices":choices});
+                let tail = json!({"choices":[],"usage":usage});
+                return (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {frame}\n\ndata: {tail}\n\ndata: [DONE]\n\n"),
+                )
+                    .into_response();
+            }
+            Json(json!({"choices":choices,"usage":usage})).into_response()
+        }),
+    ))
+    .await;
+    s.app
+        .db
+        .run(move |c| {
+            c.execute(
+                "UPDATE channels SET base_url=? WHERE name='demo'",
+                [format!("{address}/v1")],
+            )
+        })
+        .await
+        .unwrap();
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","billing_mode":"per_request","per_request_price":0.2}),
+    )
+    .await;
+    let script = r#"
+        export function onRequest(body,ctx){ctx.state.mode=body.messages[0].content}
+        export function onResponse(body,ctx) {
+            if(ctx.state.mode==='drop') return {choices:[]}
+            body.choices=body.choices.filter(c=>c.index===1)
+            body.usage={prompt_tokens:999,completion_tokens:999}
+        }
+        export function onEvent(body,ctx) {
+            if(ctx.state.mode==='drop'||(ctx.state.mode==='hide-tail'&&body.usage)) return null
+            return onResponse(body,ctx)
+        }
+    "#;
+    let mw = &s.install_local("middleware", "1.0.0", script, false).await["extension"];
+    s.operate(mw, "options", json!({})).await;
+    s.operate(mw, "enable", json!({})).await;
+    for (stream, mode) in [
+        (false, "drop"),
+        (true, "drop"),
+        (false, "keep"),
+        (true, "keep"),
+        (true, "hide-tail"),
+    ] {
+        let id = format!("mw-{stream}-{mode}");
+        let dropped = mode == "drop";
+        let reply = s
+            .client
+            .post(format!("{}/v1/chat/completions", s.root))
+            .bearer_auth(&s.key)
+            .header("X-Request-ID", &id)
+            .json(
+                &json!({"model":"local","stream":stream,"n":2,"max_tokens":5,
+                "messages":[{"role":"user","content":mode}]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        let expected = if dropped && !stream { 502 } else { 200 };
+        assert_eq!(reply.status(), expected);
+        let raw = reply.text().await.unwrap();
+        assert!(!raw.contains("hidden") && !raw.contains("999"), "{raw}");
+        assert_eq!(raw.contains("shown"), !dropped, "{raw}");
+        if stream {
+            assert_eq!(raw.contains("[DONE]"), !dropped, "{raw}");
+            assert_eq!(raw.contains("\"error\""), dropped, "{raw}");
+        }
+        if mode == "keep" {
+            assert!(raw.contains("\"completion_tokens\":3"), "{raw}");
+        }
+        let logs = s.get(&format!("usage?request_id={id}")).await;
+        assert_eq!(logs["total"], 1);
+        assert_eq!(logs["totals"]["tokens"], 10);
+        let snap = &logs["recent"][0]["pricing_snapshot"];
+        if dropped {
+            assert_eq!(snap["end_reason"], "error");
+            close(&logs["totals"]["actual_cost"], 0.);
+        } else {
+            assert_eq!(snap["end_reason"], "done");
+            assert_eq!(snap["units"], 1);
+            close(&logs["totals"]["actual_cost"], 0.2);
+        }
+    }
+    close(&s.get("billing").await["balance"], 0.4);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.6);
+}
+
 #[tokio::test]
 async fn local_provider_upgrade_is_atomic_and_preserves_distinct_switches() {
     let s = TestSite::new().await;
@@ -6768,6 +6921,17 @@ async fn marketplace_rejection_fixture(
                                 return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", "91")])
                                     .into_response();
                             }
+                            Some("rejected-window") => {
+                                let reset = ((bit_api::now() + 123) * 1000).to_string();
+                                return (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    [
+                                        ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                                        ("anthropic-ratelimit-unified-5h-reset", reset.as_str()),
+                                    ],
+                                )
+                                    .into_response();
+                            }
                             Some("exhaust") => StatusCode::PAYMENT_REQUIRED,
                             Some("forbidden") => StatusCode::FORBIDDEN,
                             _ => StatusCode::UNAUTHORIZED,
@@ -6830,7 +6994,6 @@ async fn marketplace_rejection_fixture(
 
 #[tokio::test]
 async fn marketplace_retry_after_reaches_the_dispatched_account() {
-    let s = TestSite::new().await;
     let script = r#"export default async () => ({
       config(cfg) {
         cfg.provider.example = {api:"https://mock.invalid/v1",models:{local:{}}};
@@ -6839,20 +7002,19 @@ async fn marketplace_retry_after_reaches_the_dispatched_account() {
         return {baseURL:LOCAL_MOCK,apiKey:(await getAuth()).key};
       }}
     });"#;
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (_, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
-    let before = bit_api::now();
-    let res = s
-        .call("limited", "rate-limit", false, 12)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
-    let row = s.get(&format!("admin/pool/accounts/{aid}")).await;
-    let until = row["account"]["upstream_until"].as_i64().unwrap();
-    assert!((before + 91..=bit_api::now() + 91).contains(&until));
-    assert_eq!(row["account"]["schedulable"], false);
-    assert_eq!(seen.lock().unwrap().as_slice(), ["Bearer initial"]);
+    for (hint, seconds) in [("rate-limit", 91), ("rejected-window", 123)] {
+        let s = TestSite::new().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
+        let before = bit_api::now();
+        let res = s.call("limited", hint, false, 12).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let row = s.get(&format!("admin/pool/accounts/{aid}")).await;
+        let until = row["account"]["upstream_until"].as_i64().unwrap();
+        assert!((before + seconds..=bit_api::now() + seconds).contains(&until));
+        assert_eq!(row["account"]["schedulable"], false);
+        assert_eq!(seen.lock().unwrap().as_slice(), ["Bearer initial"]);
+    }
 }
 
 #[tokio::test]

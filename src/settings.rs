@@ -114,6 +114,7 @@ fn defaults(app: &App) -> Value {
     let mut defaults = json!({"invite_rewards":referrals::fixed_defaults(),"share_rewards":sharing::defaults(),
         "site_url":opt("SITE_URL","http://127.0.0.1:8181"),"mail_enabled":!matches!(opt("MAIL_ENABLED","true").to_lowercase().as_str(),"0"|"false"|"off"),
         "signup_bonus":0,"signup_concurrency":0,"signup_rpm":0,"email_domains":["qq.com","gmail.com"],"registration_closed":false,
+        "default_output_tokens":crate::wallet::DEFAULT_OUTPUT_TOKENS,
         "default_group":app.cfg.group,"require_invite":true,"disabled_channels":[],"checkin_min":0.01,"checkin_max":0.1,
         "channel_routing":{},"site_name":"bit-api","backup_interval":86400,"backup_keep":7});
     if let Some(login) = edition::current().login {
@@ -164,6 +165,32 @@ fn get(app: &App, c: &Connection) -> Result<Value> {
     v["registration_policy"] = registration::policy(c)?;
     Ok(v)
 }
+const EXPECTED_OUTPUT_TOKENS: &str = "expected_default_output_tokens";
+
+fn validate_output_tokens(value: &Value) -> Result<()> {
+    if !value.as_i64().is_some_and(|v| (1..=128_000).contains(&v)) {
+        return Err(Error::bad("每份回答的预估输出量须为 1 到 128000 的整数"));
+    }
+    Ok(())
+}
+
+// Compare the stored override inside the caller's write transaction. An
+// explicit override equal to the default is distinct from no override.
+fn check_output_tokens(tx: &Connection, body: &Value) -> Result<()> {
+    let Some(expected) = body.get(EXPECTED_OUTPUT_TOKENS) else {
+        return Ok(());
+    };
+    if !expected.is_null() {
+        validate_output_tokens(expected)?;
+    }
+    if setting(tx, "default_output_tokens", Value::Null)? != *expected {
+        return Err(Error::conflict(
+            "每份回答的预估输出量已在其他位置修改。请重新载入本分区后再编辑。",
+        ));
+    }
+    Ok(())
+}
+
 fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
     let fields = b.as_object().ok_or_else(|| Error::bad("需要设置对象"))?;
     let mut site = current(c)?;
@@ -208,6 +235,11 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
                         [text(val)],
                     )? == 1 => {}
             "signup_rpm" | "signup_concurrency" if val.is_u64() && val.is_i64() => {}
+            "default_output_tokens" => {
+                validate_output_tokens(val)?;
+                check_output_tokens(c, b)?;
+            }
+            EXPECTED_OUTPUT_TOKENS if fields.contains_key("default_output_tokens") => continue,
             "signup_bonus" if val.is_number() && (0.0..=10000.0).contains(&num(val)) => {}
             "backup_interval"
                 if val
@@ -251,8 +283,12 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
     if changed {
         publish(c, &site, uid)?;
     }
+    let updated = fields
+        .keys()
+        .filter(|k| k.as_str() != EXPECTED_OUTPUT_TOKENS)
+        .collect::<Vec<_>>();
     Ok(
-        json!({"ok":true,"updated":fields.keys().collect::<Vec<_>>(),"active_providers":[],"disabled_channels":setting(c,"disabled_channels",json!([]))?}),
+        json!({"ok":true,"updated":updated,"active_providers":[],"disabled_channels":setting(c,"disabled_channels",json!([]))?}),
     )
 }
 pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
@@ -276,6 +312,7 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
                     | "checkin_max"
                     | "disabled_channels"
                     | "default_group"
+                    | "default_output_tokens"
                     | "signup_rpm"
                     | "signup_concurrency"
                     | "signup_bonus"
@@ -285,6 +322,9 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
             ) || edition::current().login.is_some_and(|l| l.accepts(k, None)) =>
         {
             write(c, |tx| {
+                if *k == "default_output_tokens" {
+                    check_output_tokens(tx, &cx.body)?;
+                }
                 tx.execute("DELETE FROM settings WHERE key=?", [*k])?;
                 rewards::range(tx)?;
                 Ok(json!({"ok":true,"reset":k}))

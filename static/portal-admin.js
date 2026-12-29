@@ -198,7 +198,7 @@
       const cfg = ref({}), groups = ref([]), chans = ref([]), backup = ref({});
       const form = reactive({}), pay = reactive({}), checkinForm = reactive({}), mail = reactive({});
       const defaults = reactive({});
-      const endpoints=reactive({});
+      const endpoints=reactive({}), gateway=reactive({});
       const setPrimary=i=>endpoints.api_endpoints.unshift(...endpoints.api_endpoints.splice(i,1));
       const mailTab=ref("send"), backingUp = ref(false);
       const busy = ref(false), busyCh = ref(""), errors = reactive({}), pending = reactive({});
@@ -220,10 +220,10 @@
         ["code_cooldown","重发间隔（秒）",30,600],
         ["code_attempts","单个验证码尝试次数",1,10],
       ];
-      const drafts = { endpoints, features, verification:verify, sms, system, registration: form, defaults, payment: pay,
+      const drafts = { endpoints, gateway, features, verification:verify, sms, system, registration: form, defaults, payment: pay,
         rewards: checkinForm, mail };
       const baseline = reactive({}), signatures = reactive({});
-      const labels = { api_endpoints:"API 端点",
+      const labels = { api_endpoints:"API 端点", default_output_tokens:"每份回答的预估输出量",
         ...Object.fromEntries(Object.entries(flags).map(([key,[label]]) => [key,label])),
         ...Object.fromEntries([...scenes,...codeRules].map(([key,label])=>[key,label])),
         turnstile_site_key:"站点密钥", turnstile_secret:"Turnstile 私密密钥",
@@ -253,6 +253,7 @@
           sms_access_id:c.sms_access_id, sms_secret:"", sms_app_id:c.sms_app_id, sms_sign:c.sms_sign,
           sms_template:c.sms_template, sms_url:c.sms_url, sms_text:c.sms_text, sms_include_minutes:c.sms_include_minutes },
         system: { backup_interval:c.backup_interval, backup_keep:c.backup_keep },
+        gateway: { default_output_tokens:c.default_output_tokens },
         registration: {...Ext.registrationFields?.(c), require_invite: !!c.require_invite, registration_closed: !!c.registration_closed,
           email_domains: c.email_domains||["qq.com","gmail.com"]},
         defaults: {signup_bonus:c.signup_bonus??0, default_group:c.default_group,signup_rpm:c.signup_rpm??0,signup_concurrency:c.signup_concurrency??0},
@@ -353,6 +354,9 @@
         if(a==="endpoints" && endpoints.api_endpoints?.some(e=>!e.name.trim()||!/^https?:\/\//i.test(e.url.trim()))) return "请填写端点名称与完整的 HTTP(S) 地址";
         const empty = Object.keys(drafts[a]).filter(k => drafts[a][k] == null);
         if (empty.length) return empty.map(k => labels[k]).join("、") + "不能为空";
+        if (a === "gateway" && (!Number.isInteger(gateway.default_output_tokens) ||
+            gateway.default_output_tokens < 1 || gateway.default_output_tokens > 128000))
+          return "每份回答的预估输出量须为 1 到 128000 的整数";
         if (a === "features" && features.company && !cfg.value.site?.company && !cfg.value.site?.contact)
           return "请先在站点资料填写登记主体或联系方式";
         if (a === "verification" && scenes.some(([key])=>verify[key]) &&
@@ -375,6 +379,7 @@
         if (typeof v === "boolean") return v ? "开启" : "关闭";
         if (k === "backup_interval") return periodText(v);
         if (k === "backup_keep") return v ? v+" 份" : "不清理";
+        if (k === "default_output_tokens") return nf(v)+" Token";
         if (k === "sms_provider") return cfg.value.sms_providers[v];
         if (k === "signup_bonus") return "$"+v;
         if (k === "max_invitees" && !v) return "不限";
@@ -382,6 +387,7 @@
         return String(v ?? "") || "空";
       };
       const effect = a => {
+        if (a==="gateway") return "仅影响后续对话请求的在途预占。预估值不限制实际输出，完成后按实际用量结算。";
         if (a==="endpoints") return "新的接入地址将公开显示在控制台。服务监听与上游渠道保持不变。";
         if (a === "features") return "保存后立即发布并记录版本。关闭团队也会暂停团队密钥调用，历史记录保留。";
         if (a === "sms") return (sms.sms_enabled ? "所有新账号须验证短信。发送验证码会使用服务商额度。" :
@@ -423,7 +429,12 @@
               signatures[dbKey(a,k)+"/"+k] !== signature(latest,a,k,current[k]));
             if (conflict.length) throw Error(conflict.map(k => labels[k]).join("、") + "已在其他位置修改。请重新载入本分区后再编辑。");
           }
-          if (reset) await request("DELETE", "/admin/settings/" + reset);
+          if (a==="gateway") {
+            const expected_default_output_tokens = latest.from_db.default_output_tokens ? latest.default_output_tokens : null;
+            if (reset) await request("DELETE", "/admin/settings/" + reset, {expected_default_output_tokens});
+            else await request("PATCH", "/admin/settings", {...body,expected_default_output_tokens});
+          }
+          else if (reset) await request("DELETE", "/admin/settings/" + reset);
           else if (a==="endpoints"){
             await request("PUT","/admin/settings/endpoints",body);
             window.dispatchEvent(new Event("bitapi:site-changed"));
@@ -441,7 +452,7 @@
           if (a === "channels") await loadExtra("channels");
           if (a === "system") await loadExtra("backup");
           sync(await getSettings(), reset ? [reset] : Object.keys(body));
-          msg.success(reset ? "已恢复环境默认值" : "设置已保存");
+          msg.success(reset ? (a==="gateway"?"已恢复系统默认值":"已恢复环境默认值") : "设置已保存");
         } catch(e) {
           if (!currentSession()) return;
           errors[a] = (written ? "设置已写入，但未能读取最新值。请重新载入本分区。" : "") + e.message;
@@ -464,7 +475,7 @@
       const resetKey = (k,label) => {
         if (busy.value) return;
         const a = section.value, value = cfg.value.defaults?.[k];
-        dlg.warning({ title:"恢复环境默认值", positiveText:"确认恢复", negativeText:"取消",
+        dlg.warning({ title:a==="gateway"?"恢复系统默认值":"恢复环境默认值", positiveText:"确认恢复", negativeText:"取消",
           content:label + " 将恢复为" + (value !== undefined && !secret(k) && k !== "disabled_channels" ? "「" +
             describe(k,value,false) + "」" : "部署时的配置") + "，立即生效。此项未保存的输入会被替换，其他修改保留。",
           onPositiveClick: () => persist(a,{},k) });
@@ -493,6 +504,7 @@
         const missing = providers.some(n => !c.site_url || (n === "epay" && (!c.epay_pid || !c.epay_key_set || !c.epay_api_url))
           || paymentChannels.some(p=>p.id===n && p.fields.some(k=>!c[k]&&!c[k+"_set"])));
         const details = {
+          gateway: [c.default_output_tokens==null?"等待服务更新":nf(c.default_output_tokens)+" Token", "每份回答的预估输出量"],
           endpoints: [c.api_endpoints?.[0]?.name || "当前站点", c.api_endpoints?.length ? c.api_endpoints.length+" 个接入端点" : "使用控制台所在地址"],
           features: [Object.values(c.site?.features || {}).filter(Boolean).length+" / "+Object.keys(c.site?.features||{}).length+" 已开启",
             "控制台、钱包与交易、官网与模型"],
@@ -521,7 +533,7 @@
         features, featureGroups, flags, scenes, codeRules, verify, sms, system, periodText,
         providerOptions, templateSms, hasSmsKey, hasCfKey, testDraft, testing,
         paymentChannels,inviteEnabled,merchant,labels,secret,toggleProvider,
-        endpoints, setPrimary, locationOrigin:location.origin, defaults, busy, changed, edits, activeKeys, issues, errors, pending, dependency,
+        endpoints, gateway, setPrimary, locationOrigin:location.origin, defaults, busy, changed, edits, activeKeys, issues, errors, pending, dependency,
         review, resetKey, src, isDb, discard, status, loadExtra, adminLink, drafts,
         channels, busyCh, setChannel, backup, backingUp, backupNow, backupStale,
         mail, mailDirty, mailTab, nf, kf, absTime, relTime, MONO, ...s };
@@ -655,6 +667,28 @@
         <a class="console-text-link" href="#/admin?tab=settings&section=sms">{{cfg.sms_enabled?'已开启':'设置短信'}}</a></div>
       <div class="config-toggle"><div class="heading-line"><strong>人机验证</strong><InfoTip label="人机验证说明">分别控制登录、注册、发送验证码和找回密码。</InfoTip></div>
         <a class="console-text-link" href="#/admin?tab=settings&section=verification">设置验证</a></div>
+    </n-card>
+  </section>
+  <section v-if="section === 'gateway'" class="console-page-stack">
+    <n-alert v-if="cfg.default_output_tokens==null" type="info">当前服务尚未提供网关设置，请更新后端后刷新。</n-alert>
+    <n-card v-else size="small" title="对话请求预占">
+      <div class="config-toggle">
+        <div>
+          <strong>当前生效 · {{nf(cfg.default_output_tokens)}} Token / 份</strong>
+          <p class="config-note">{{isDb('default_output_tokens')?'站点自定义':'系统默认'}} · 默认值 {{nf(cfg.defaults.default_output_tokens)}} Token</p>
+        </div>
+        <n-button v-if="isDb('default_output_tokens')" :disabled="busy" secondary size="small"
+          @click="resetKey('default_output_tokens',labels.default_output_tokens)">恢复默认</n-button>
+      </div>
+      <div class="config-fields">
+        <label>{{labels.default_output_tokens}}（Token）
+          <n-input-number v-model:value="gateway.default_output_tokens" :disabled="busy" :show-button="false"
+            :input-props="{'aria-label':labels.default_output_tokens,inputmode:'numeric'}" placeholder="1 到 128000 的整数"/>
+        </label>
+      </div>
+      <p class="config-note">请求未指定正数输出上限时，优先使用渠道或协议的上限。没有上限时，按此值为每份回答预占额度。</p>
+      <p class="config-note">提高预估量可能拦截小余额请求。已授权超额扣费的订阅若无法覆盖预估费用，整次调用将改用余额结算。</p>
+      <p class="config-note">预估值不限制实际输出，完成后按实际用量结算。</p>
     </n-card>
   </section>
   <section v-if="section === 'endpoints' && endpoints.api_endpoints" class="console-panel ops-panel">
@@ -959,7 +993,7 @@
     </n-grid>
   </n-card></MailCenter>
     </div>
-    <div v-if="drafts[section] && (section!=='mail'||mailTab==='send') && (cfg.sms_providers || !['sms','verification','system'].includes(section))" class="admin-savebar">
+    <div v-if="drafts[section] && (section!=='mail'||mailTab==='send') && (section!=='gateway'||cfg.default_output_tokens!=null) && (cfg.sms_providers || !['sms','verification','system'].includes(section))" class="admin-savebar">
       <div role="status"><span v-if="issues" class="admin-error">{{issues}}</span>
         <span v-else-if="activeKeys.length">{{activeKeys.length}} 项修改未保存</span><span v-else>与当前配置一致</span></div>
       <n-button secondary :disabled="busy" @click="discard">{{activeKeys.length?'放弃修改':'重新载入'}}</n-button>
@@ -1003,6 +1037,9 @@
       let initial=true, revision=0;
       const bound=ref([]), linking=ref(false), readError=ref("");
       const original=ref(null), copiedFrom=ref("");
+      const currentDefault=()=>rows.value.find(r=>r.is_default)?.id ?? null;
+      const conflict=ref("");
+      let defaultAtOpen;
       const dirty=computed(()=>show.value && JSON.stringify(g)!==JSON.stringify(original.value));
       P.useAdminDraftGuard(dirty);
       const close=()=>{
@@ -1109,13 +1146,19 @@
         }
       }));
 
+      const expected=(row,fields,priorDefault)=>({
+        expected_config_version:row?.config_version,
+        ...(fields.is_default && !row?.is_default ? {expected_default_group_id:priorDefault} : {}),
+      });
       const patch = (row, fields, okText) =>
-        api("PATCH", "/admin/groups/" + row.id, fields)
+        api("PATCH", "/admin/groups/" + row.id, {...fields,...expected(row,fields,currentDefault())})
           .then(() => { msg.success(okText || "已更新"); return s.reload(); })
           .catch((e) => { msg.error(e.message); return s.reload(); });
 
       const openNew = (source=null) => {
         Object.assign(g, NEW_GROUP());
+        conflict.value="";
+        defaultAtOpen=currentDefault();
         copiedFrom.value=source?.name || "";
         if(source) {
           // Copy service settings only. Permissions, memberships and publication require explicit choices.
@@ -1129,6 +1172,8 @@
         void readBindings(null);
       };
       const openEdit = (row) => {
+        conflict.value="";
+        defaultAtOpen=currentDefault();
         Object.assign(g, NEW_GROUP(), {
           name: row.name,
           key_access:row.key_access, key_user_ids:[...row.key_user_ids],
@@ -1153,6 +1198,17 @@
         void readBindings(row);
       };
 
+      const reloadEditor=async()=>{
+        const id=editing.value?.id;
+        close();
+        if(show.value)return;
+        await s.reload();
+        if(s.error.value || show.value)return;
+        if(id==null)return openNew();
+        const latest=rows.value.find(r=>r.id===id);
+        if(latest)openEdit(latest);
+        else msg.warning("分组已不存在");
+      };
       const submit = () => {
         if(linking.value || selecting.value || readError.value || busy.value)return;
         const body = {
@@ -1179,6 +1235,7 @@
            为了让提示落在填价那个框边上,而不是提交后弹一句英文 detail。 */
         if (body.listed && !(body.price > 0))
           return msg.warning("上架的套餐必须填售价");
+        Object.assign(body,expected(editing.value,body,defaultAtOpen));
         busy.value = true;
         const done = editing.value
           ? api("PATCH", "/admin/groups/" + editing.value.id, body)
@@ -1190,7 +1247,10 @@
           editing.value = null;
           Object.assign(g, NEW_GROUP());
           return s.reload();
-        }).catch((e) => msg.error(e.message))
+        }).catch((e) => {
+          if(e.status===409)conflict.value=e.message;
+          else msg.error(e.message);
+        })
           .then(() => { busy.value = false; });
       };
 
@@ -1199,9 +1259,9 @@
         content: "不可逆,而且会连带删掉这个分组的专属定价。"
           + "只是想停止售卖就下架,想让它对现有用户失效就停用 —— 那两条都能撤回。",
         positiveText: "删除", negativeText: "取消",
-        onPositiveClick: () => api("DELETE", "/admin/groups/" + row.id)
+        onPositiveClick: () => api("DELETE", "/admin/groups/" + row.id, {expected_config_version:row.config_version})
           .then(() => { msg.success("分组已删除"); return s.reload(); })
-          .catch((e) => msg.error(e.message)),
+          .catch((e) => { msg.error(e.message); if(e.status===409)return s.reload(); }),
       });
 
       const filters = [
@@ -1251,7 +1311,7 @@
         ])),
       ];
       return Object.assign({ rows, cols, filters, searchText, show, busy, g, editing, submit,
-        openNew, close, copiedFrom, channel, channelOptions, selecting, pickChannel, unbinding, rateOptions, rateRows, addRate, removeRate,
+        openNew, close, copiedFrom, conflict, reloadEditor, channel, channelOptions, selecting, pickChannel, unbinding, rateOptions, rateRows, addRate, removeRate,
         DUR_PRESETS, POLICY_OPTS, planDur, planKind,modes,accounts,users,linking,readError,readBindings,bound,focus }, s);
     },
     template: `
@@ -1270,6 +1330,9 @@
 </AdminList>
 <AdminEditor :show="show" @update:show="v=>{if(!v)close()}" :wide="true" :title="editing ? '编辑分组 · '+editing.name : focus && !copiedFrom?'新建分组并绑定账号 #'+focus:'新建分组'"
   :busy="busy" :disabled="selecting || linking || !!readError" :action="editing ? '保存修改' : '创建分组'" @submit="submit">
+  <n-alert v-if="conflict" type="warning" :show-icon="false" role="alert">
+    {{conflict}} <n-button text type="primary" :disabled="busy" @click="reloadEditor">放弃修改并重新读取</n-button>
+  </n-alert>
   <n-alert v-if="copiedFrom" type="info" :show-icon="false">已复制「{{copiedFrom}}」的计费、限额和售卖参数。请填写新名称并重新选择账号与访问范围。专属价格、授权、默认与上架状态不会复制。</n-alert>
   <section class="ae-block">
     <h3>基本信息</h3>
@@ -3083,8 +3146,10 @@
         else user_rates[user.id]=personalRate.value;
         busy.rate=true;
         try{
-          await api("PATCH","/admin/groups/"+group.id,{user_rates,expected_user_rates:group.user_rates||{}});
+          const saved=await api("PATCH","/admin/groups/"+group.id,{user_rates,expected_user_rates:group.user_rates||{},
+            expected_config_version:group.config_version});
           if(token!==grantSeq)return;
+          if(saved.config_version)group.config_version=saved.config_version;
           group.user_rates=user_rates;
           msg.success("已更新 "+user.email+" 在 "+group.name+" 的倍率");
         }catch(e){
@@ -3098,6 +3163,7 @@
         const user=cur.value, granting=ids.length>grants.value.length;
         const group=exclusive.value.find(g=>ids.includes(g.id)!==grants.value.includes(g.id));
         if(!group || busy.grant)return;
+        const version=group.config_version;
         const key_user_ids=granting?[...group.key_user_ids,user.id]:group.key_user_ids.filter(id=>id!==user.id);
         dlg.warning({
           title:(granting?"授权":"撤销")+"专属分组 · "+group.name,
@@ -3106,7 +3172,9 @@
           onPositiveClick:async()=>{
             busy.grant=true;
             try{
-              await api("PATCH","/admin/groups/"+group.id,{key_user_ids,expected_key_user_ids:group.key_user_ids});
+              const saved=await api("PATCH","/admin/groups/"+group.id,{key_user_ids,expected_key_user_ids:group.key_user_ids,
+                expected_config_version:version});
+              if(saved.config_version)group.config_version=saved.config_version;
               group.key_user_ids=key_user_ids;
               msg.success(granting?"已授权":"已撤销");
             }catch(e){msg.error(e.message);await readGrants();}
@@ -5398,35 +5466,52 @@
           .then(() => { gptBusy.value = false; });
       };
 
-      const openRoute = r => { routing.value = {row:r,priority:r.priority,weight:r.weight,model:r.shared_models?.[0] || r.models[0]}; };
+      const openRoute = r => {
+        routing.value = {row:{...r},priority:r.priority,weight:r.weight,model:r.shared_models?.[0] || r.models[0],conflict:""};
+      };
       const routeChanged = computed(() => {
         const v = routing.value;
-        return v && v.priority != null && v.weight != null &&
+        return v && !v.conflict && Number.isInteger(v.priority) && v.priority >= -1000 && v.priority <= 1000 &&
+          Number.isInteger(v.weight) && v.weight >= 0 && v.weight <= 1000 &&
           (v.priority !== v.row.priority || v.weight !== v.row.weight);
       });
       const candidates = computed(() => {
         const v = routing.value;
         if (!v?.model) return [];
         return rows.value.filter(r => r.models.includes(v.model)).map(r => ({
-          name:r.name, priority:r === v.row ? v.priority : r.priority, weight:r === v.row ? v.weight : r.weight,
+          name:r.name, priority:r.name === v.row.name ? v.priority : r.priority, weight:r.name === v.row.name ? v.weight : r.weight,
           state:r.disabled ? "已下线" : r.paused_models.includes(v.model) ? "已暂停" : "",
         })).sort((a,b) => !!a.state - !!b.state || b.priority - a.priority || b.weight - a.weight);
       });
+      const reloadRouting = async () => {
+        const draft = routing.value;
+        if (!draft?.conflict || savingRoute.value) return;
+        savingRoute.value = true;
+        try {
+          await s.reload();
+          if (draft !== routing.value || s.loading.value) return;
+          const current = rows.value.find(r => r.name === draft.row.name);
+          if (s.error.value || !current) {
+            draft.conflict = s.error.value || "此渠道已不存在，请关闭窗口并检查渠道列表";
+            return;
+          }
+          openRoute(current);
+        } finally { savingRoute.value = false; }
+      };
       const saveRouting = async () => {
         if (!routeChanged.value || savingRoute.value) return;
         const {row,priority,weight} = routing.value;
         savingRoute.value = true;
         try {
-          const current = (await api("GET","/admin/channels?view=routing")).channels.find(x=>x.name === row.name);
-          if (!current || current.priority !== row.priority || current.weight !== row.weight) {
-            msg.warning("渠道路由已变更，请取消并刷新列表后再调整");
-            return;
-          }
-          await api("PATCH", "/admin/channels/" + encodeURIComponent(row.name) + "/routing", {priority,weight});
+          await api("PATCH", "/admin/channels/" + encodeURIComponent(row.name) + "/routing",
+            {priority,weight,expected_priority:row.priority,expected_weight:row.weight});
           routing.value = null;
           msg.success(row.name + " 路由已更新");
           await s.reload();
-        } catch(e) { msg.error(e.message); }
+        } catch(e) {
+          if ((e.status === 409 || e.status === 404) && routing.value?.row === row) routing.value.conflict = e.message;
+          else msg.error(e.message);
+        }
         finally { savingRoute.value = false; }
       };
       const poolText = (p) => {
@@ -5510,7 +5595,7 @@
         ...tableView("channels",cols,["name","act","disabled"]),source,kind,sources,kinds,typeLabels,reset,adminLink,
         RowActions,upstreams,tools,folded,busy,changed,loadDashboard,openEdit,openKeys,
         closeEditor,changeDestination,pending,canSave,offerTest,
-        setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,
+        setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,reloadRouting,
         keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, availableCount, startHealth, lastHealth, closeTest,
         provider,providerFor,typeOptions,selectType,...picker,
         singleKey,closeKeys,nf, MONO,groups,groupOpts,refreshGroups,account,setupIds,routeProblem,
@@ -5592,7 +5677,8 @@
 <n-modal :show="!!routing" preset="card" title="调整渠道路由" style="width:min(540px,calc(100vw - 28px))"
   :closable="!savingRoute" :mask-closable="false" :close-on-esc="!savingRoute" @update:show="v=>{if(!v)routing=null}">
   <div v-if="routing" class="admin-routing">
-    <div class="admin-split"><b>{{routing.row.name}}</b><span>当前优先级 {{routing.row.priority}} · 权重 {{routing.row.weight}}</span></div>
+    <div class="admin-split"><b>{{routing.row.name}}</b><span>打开时优先级 {{routing.row.priority}} · 权重 {{routing.row.weight}}</span></div>
+    <n-alert v-if="routing.conflict" type="warning">{{routing.conflict}}。尚未保存，重新载入会替换当前输入。</n-alert>
     <div class="admin-routing-inputs">
       <label>优先级<n-input-number v-model:value="routing.priority" :min="-1000" :max="1000" :precision="0" :disabled="savingRoute"/></label>
       <label>权重<n-input-number v-model:value="routing.weight" :min="0" :max="1000" :precision="0" :disabled="savingRoute"/></label>
@@ -5610,7 +5696,8 @@
     <p>按已绑定的同名模型展示配置。实际调用还取决于请求能力和可用账号。</p>
   </div>
   <template #footer><n-space justify="end"><n-button :disabled="savingRoute" @click="routing=null">取消</n-button>
-    <n-button type="primary" :disabled="!routeChanged" :loading="savingRoute" @click="saveRouting">保存路由</n-button></n-space></template>
+    <n-button v-if="routing?.conflict" type="primary" :loading="savingRoute" @click="reloadRouting">重新载入路由</n-button>
+    <n-button v-else type="primary" :disabled="!routeChanged" :loading="savingRoute" @click="saveRouting">保存路由</n-button></n-space></template>
 </n-modal>
 
 <n-modal :show="!!editing" preset="card" :title="isNew ? provider ? '新建反代渠道' : '接入上游渠道' : '编辑渠道 · '+form.name"
@@ -5904,7 +5991,9 @@
       const rows = ref([]);
       const total = ref(0);
       const chans = ref([]);
-      const route = adminParams(), totals = ref({});
+      const hash = location.hash, saved = window.history?.state?.logPosition;
+      const route = saved ? new URLSearchParams(saved.query) : adminParams(), totals = ref({});
+      const saveLogPosition = Vue.inject("saveLogPosition",null);
       const logQuery = Vue.inject("logQuery",null), openLogSection = Vue.inject("openLogSection",null);
       Vue.inject("privateLogFilters",null)?.()?.forEach((v,k)=>route.set(k,v));
       Vue.onUnmounted(()=>{ if (logQuery) logQuery.value = null; });
@@ -5985,10 +6074,10 @@
       });
       if (route.has("since") && route.has("until")) {
         f.span = [Number(route.get("since"))*1000, Number(route.get("until"))*1000];
-        preset.value = null;
+        preset.value = preset.value || null;
       } else if (preset.value) f.span = [Date.now()-preset.value*3600000,Date.now()];
       const s = P.UI.useUsageQuery({
-        site: true, params, rows, total,
+        site: true, params, rows, total, position:saved,
         validate: values => {
           if (f.span && (!f.span.every(t=>Number.isFinite(new Date(t).getTime()) && t>=0) || f.span[0]>=f.span[1])) return "请选择有效的时间范围";
           if (Object.values(values).some(v=>typeof v==="number" && (!Number.isFinite(v) || v<0))) return "请输入有效的筛选数值";
@@ -6013,7 +6102,7 @@
             if (values[high] != null && values[low] != null && values[high] < values[low]) return "筛选上限不能小于下限";
           }
         },
-        apply: result => {
+        apply: (result, _keys, submitted) => {
           if (analysis) {
             const models = result.by_model;
             if (!Array.isArray(models) || (result.total > 0 && !result.offset && !models.length) ||
@@ -6029,6 +6118,11 @@
             display:x.display_name,accountCost:x.account_cost,
           }));
           totals.value = result.totals || {};
+          // 仅记住已成功读取的查询。请求期间输入的草稿不能改变后退和下钻范围。
+          if (location.hash === hash && logQuery) {
+            logQuery.value = logFilters(null,submitted);
+            saveLogPosition?.(logQuery.value,result,submitted.analysis_sort);
+          }
         },
       });
       const { query } = s;
@@ -6047,10 +6141,7 @@
       const chanOpts = computed(() => chans.value.map(c => ({ label:c.name,value:c.name })));
       const focusUser = r => { f.uid = String(r.userId); f.email = ""; query(); };
       const cacheFilters = ref(null);
-      watch(s.ready, ready => {
-        if (!ready) cacheFilters.value = null;
-        else if (logQuery) logQuery.value = logFilters();
-      });
+      watch(s.ready, ready => { if (!ready) cacheFilters.value = null; });
       const inspectCache = (row, range) => {
         cacheFilters.value = null;
         f.channel = row.channel;
@@ -6072,8 +6163,18 @@
         ? adminLink("pool",{channel,account_id:id}) : null;
       const modelLink = row => adminLink("models",{model:row.model,
         ...(P.userIdValue(row.snapshot.group_id)!=null ? {group_id:row.snapshot.group_id} : {})});
-      const logFilters = row => {
-        const { analysis, analysis_sort, ...filters } = params();
+      const logFilters = (row, values=params()) => {
+        const { analysis, analysis_sort, ...filters } = values;
+        // 保留快捷标签与当次查询的实际时间边界。耗时预设不能再填入高级筛选，
+        // 否则切回“全部耗时”后仍会按隐藏的阈值过滤。
+        if (preset.value && f.span && filters.since===Math.floor(f.span[0]/1000) &&
+            filters.until===Math.ceil(f.span[1]/1000)) filters.hours=preset.value;
+        const selected = latency.find(t=>t.value===threshold.value);
+        const field = ["slow_ms","very_slow"].includes(threshold.value) ? "slow_ms" : "first_ms";
+        if (selected?.ms && filters[field]===selected.ms) {
+          filters.latency = selected.value;
+          delete filters[field];
+        }
         if (row) Object.assign(filters,{model:row.model,model_match:row.model==null?"missing":"exact"});
         return new URLSearchParams(qs(filters,{keepAll:true}));
       };
@@ -6084,6 +6185,7 @@
       const copyDiagnostic = r => copy(JSON.stringify({
         request_id:r.rid, upstream_request_id:r.upstreamRid, model:r.model, channel:r.channel,
         end_reason:r.snapshot.end_reason, http_status:r.snapshot.http_status, duration_ms:r.ms,
+        upstream_http_status:r.snapshot.upstream_http_status,
       }, null, 2), "已复制诊断摘要", () => s.ready.value && s.detail.value === r);
       return Object.assign({title,analysis,errorsOnly,reasons,sort,sortChoices,modelRows,modelCount,modelLogs,
         copyDiagnostic,advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,poolLink,modelLink,
@@ -6236,6 +6338,7 @@
         <n-descriptions-item label="分组">{{detail.snapshot.group_name||'—'}} {{detail.snapshot.group_id?'#'+detail.snapshot.group_id:''}}</n-descriptions-item>
         <n-descriptions-item label="入站端点">{{detail.endpoint||'—'}} · {{detail.stream?'流式':'非流式'}}</n-descriptions-item>
         <n-descriptions-item label="上游端点">{{detail.upstreamEndpoint||'—'}}</n-descriptions-item>
+        <n-descriptions-item v-if="detail.upstreamStatus" label="上游状态">HTTP {{detail.upstreamStatus}}</n-descriptions-item>
         <n-descriptions-item label="上游 ID"><button v-if="detail.upstreamRid" class="log-id" type="button" @click="copyUpstream" title="复制上游 ID">{{detail.upstreamRid}}<Ic name="copy" :size="14"/></button><span v-else>—</span></n-descriptions-item>
         <n-descriptions-item label="User-Agent"><span class="log-agent-full">{{detail.agent||'—'}}</span></n-descriptions-item>
         <n-descriptions-item label="上游账号">{{detail.accountName}} {{detail.accountCost!=null?' · '+usd(detail.accountCost):''}}</n-descriptions-item>
@@ -8619,6 +8722,7 @@
   const { api, msg, nf, usd, copy, restoreRecordIds } = window.BitPortal;
   const { Load, useFetch, when, options, rangeOptions, since, listStart } = window.BitPortal;
   const names = { consumption_enabled:"消费分成",consumption_percent:"分成比例",registration_closed:"关闭注册",default_group:"默认分组",
+    default_output_tokens:"每份回答的预估输出量",
     require_invite:"邮箱邀请码", false:"关闭",true:"开启",support:"客服", operations:"运营", finance:"财务", engineer:"运维", customers:"查看客户", traces:"历史调用查询",
     aftercare:"售后经办",examiner:"售后复核",settler:"售后执行",desk:"查看待办",tickets:"客服工单",care:"售后财务",
     prepare_case:"登记与经办",review_case:"审核与裁决",execute_case:"执行退款与开票",
@@ -8796,7 +8900,8 @@
         trigger:"触发条件",rate:"返利比例",percent:"分成比例",revision:"版本",owner:"邀请人",action:"操作",notes:"备注",amount:"金额",
         count:"数量",value:"面额",type:"类型",expires_at:"失效时间",policy:"策略",profiles:"团队岗位",
         denied:"限制权限",enabled:"启用状态",note:"说明"})[k] || label(k);
-      const policyValue=(field,value)=>value==null?"环境默认":field==="consumption_percent"?value+"%":label(String(value));
+      const policyValue=(field,value)=>field==="default_output_tokens"?(value==null?"系统默认":nf(value)+" Token"):
+        value==null?"环境默认":field==="consumption_percent"?value+"%":label(String(value));
       const auditValue=(field,value)=>value==null?"—":field.endsWith("_at")?when(value):
         field==="balance"?window.BitCommerce.money(value):({admin:"管理员",user:"普通用户"})[value]||label(String(value));
       const auditTitle=r=>{

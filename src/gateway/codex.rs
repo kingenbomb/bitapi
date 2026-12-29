@@ -102,11 +102,8 @@ fn input(body: &Value) -> Result<Value> {
     if let Some(e) = body.get("reasoning_effort") {
         result["reasoning"] = json!({"effort":e})
     }
-    if let Some(n) = body
-        .get("max_completion_tokens")
-        .or_else(|| body.get("max_tokens"))
-    {
-        result["max_output_tokens"] = n.clone()
+    if let Some(n) = crate::channels::output_cap(body) {
+        result["max_output_tokens"] = json!(n)
     }
     if let Some(f) = body.get("response_format") {
         let mut fmt = f.get("json_schema").unwrap_or(f).clone();
@@ -121,12 +118,10 @@ fn input(body: &Value) -> Result<Value> {
 // Keep native Responses input items and tools intact when both ends use
 // Responses. Only normalize the output cap and transport flags.
 pub(super) fn raw_responses_request(mut body: Value) -> Value {
+    let cap = crate::channels::output_cap(&body);
     let fields = body.as_object_mut().expect("validated Responses request");
-    let mut cap = fields.get("max_output_tokens").and_then(Value::as_u64);
-    for alias in ["max_tokens", "max_completion_tokens"] {
-        if let Some(n) = fields.remove(alias).and_then(|v| v.as_u64()) {
-            cap = Some(cap.map_or(n, |m| m.min(n)));
-        }
+    for alias in crate::channels::TOKEN_CAPS {
+        fields.remove(alias);
     }
     if let Some(n) = cap {
         body["max_output_tokens"] = json!(n);
@@ -190,14 +185,6 @@ pub(super) fn responses_request(body: &Value) -> Result<Value> {
         if let Some(v) = body.get(k).filter(|v| !v.is_null()) {
             payload[k] = v.clone();
         }
-    }
-    if let Some(cap) = body
-        .get("max_output_tokens")
-        .and_then(Value::as_i64)
-        .filter(|n| *n > 0)
-    {
-        let cur = payload["max_output_tokens"].as_i64();
-        payload["max_output_tokens"] = json!(cur.map_or(cap, |n| n.min(cap)));
     }
     if !payload["instructions"].is_string() || payload["instructions"] == "" {
         payload["instructions"] = json!("You are a helpful assistant.");
@@ -325,23 +312,18 @@ pub(super) fn completion(r: &Value) -> Result<Value> {
 fn validate_result(r: &Value) -> Result<()> {
     // Compatible providers may omit status. An explicit nonterminal state
     // must never become a successful reply just because output exists.
+    check_provider_error(r)?;
     if !r["output"].is_array()
-        || !r["error"].is_null()
         || !r["status"].is_null()
             && !matches!(r["status"].as_str(), Some("completed" | "incomplete"))
     {
-        return Err(super::provider_error(invalid(), &r["error"]));
+        return Err(invalid());
     }
     Ok(())
 }
 pub(super) fn terminal(e: &Value) -> Result<bool> {
+    check_provider_error(e)?;
     match text(&e["type"]) {
-        "error" => Err(super::provider_error(
-            invalid(),
-            e.get("error").unwrap_or(e),
-        )),
-        "response.failed" => Err(super::provider_error(invalid(), &e["response"]["error"])),
-        "response.cancelled" => Err(invalid().with_log_reason("上游取消了响应")),
         "response.completed" | "response.incomplete" => {
             let r = &e["response"];
             validate_result(r)?;
@@ -604,7 +586,8 @@ fn append_content(field: &mut Value, part: &Value) -> Result<()> {
 
 impl ChatChoice {
     fn feed(&mut self, choice: &Value) -> Result<()> {
-        if !self.finish.is_null() || failed_choice(choice) {
+        check_choice(choice)?;
+        if !self.finish.is_null() {
             return Err(invalid());
         }
         let delta = &choice["delta"];
@@ -756,9 +739,10 @@ pub(super) async fn collect_chat(
                 return Ok(output);
             }
             let mut v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
-            if !v["error"].is_null() {
-                return Err(super::provider_error(invalid(), &v["error"]));
+            if !v.is_object() {
+                return Err(invalid().with_log_reason("上游事件不是有效的 JSON 对象"));
             }
+            check_provider_error(&v)?;
             if v["usage"].is_object() {
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.observe(&v["usage"]);
@@ -1032,6 +1016,9 @@ mod tests {
 
     #[test]
     fn responses_request_override_fields_and_cap_min() {
+        let raw = raw_responses_request(json!({"max_output_tokens":0,"max_completion_tokens":32}));
+        assert_eq!(raw["max_output_tokens"], 32);
+        assert!(raw.get("max_completion_tokens").is_none());
         // param_override merged before translation: temperature + a tighter
         // max_output_tokens cap + Responses-native reasoning object.
         let body = json!({"model":"m","temperature":0.2,"max_tokens":1024,

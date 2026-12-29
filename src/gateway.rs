@@ -1140,8 +1140,74 @@ async fn route_client(app: &App, route: &Route) -> Result<reqwest::Client> {
     }
 }
 type Sender = mpsc::Sender<std::io::Result<Bytes>>;
-fn failed_choice(choice: &Value) -> bool {
-    matches!(text(&choice["finish_reason"]), "error" | "failed")
+
+fn failure_event(kind: &str) -> Option<&'static str> {
+    match kind {
+        "error" | "response.failed" | "response.error" => Some("error"),
+        "response.cancelled" | "response.canceled" | "cancelled" | "canceled" => {
+            Some("response.cancelled")
+        }
+        _ => None,
+    }
+}
+
+// An in-band failure can follow valid output. Check it before converting
+// frames or trusting any later completion marker.
+fn check_provider_error(v: &Value) -> Result<()> {
+    let failure = failure_event(text(&v["type"]));
+    let status = text(&v["status"]);
+    let response_status = text(&v["response"]["status"]);
+    if failure == Some("response.cancelled")
+        || matches!(status, "cancelled" | "canceled")
+        || matches!(response_status, "cancelled" | "canceled")
+    {
+        return Err(Error::upstream("上游取消了响应"));
+    }
+    let detail = [&v["error"], &v["response"]["error"]]
+        .into_iter()
+        .find(|e| !e.is_null());
+    if detail.is_some()
+        || failure.is_some()
+        || matches!(status, "error" | "failed")
+        || matches!(response_status, "error" | "failed")
+    {
+        return Err(provider_error(
+            Error::upstream("上游返回错误"),
+            detail.unwrap_or(v),
+        ));
+    }
+    Ok(())
+}
+
+fn check_choice(choice: &Value) -> Result<()> {
+    let detail = [
+        &choice["error"],
+        &choice["message"]["error"],
+        &choice["delta"]["error"],
+    ]
+    .into_iter()
+    .find(|e| !e.is_null());
+    if detail.is_some()
+        || matches!(
+            text(&choice["finish_reason"]),
+            "error" | "failed" | "cancelled" | "canceled"
+        )
+    {
+        return Err(provider_error(
+            Error::upstream("上游生成失败"),
+            detail.unwrap_or(choice),
+        ));
+    }
+    Ok(())
+}
+
+fn choice_parts<'a>(choice: &'a Value, msg: &'a Value) -> impl Iterator<Item = &'a str> {
+    protocol::reply_text(msg)
+        .chain([protocol::reply_reasoning(msg), text(&choice["text"])])
+        .chain(
+            protocol::reply_functions(msg)
+                .flat_map(|(_, function)| [text(&function["name"]), text(&function["arguments"])]),
+        )
 }
 
 fn other_chat_output(msg: &Value) -> bool {
@@ -1218,35 +1284,11 @@ impl RequestState {
             usage::fill_missing(&mut v["usage"], &self.out.usage);
             self.out.usage = v["usage"].clone();
         }
-        if !v["error"].is_null() {
-            return Err(provider_error(Error::upstream("上游返回错误"), &v["error"]));
-        }
-        for (position, choice) in v["choices"].as_array().into_iter().flatten().enumerate() {
-            if failed_choice(choice) {
-                return Err(provider_error(
-                    Error::upstream("上游生成失败"),
-                    &choice["error"],
-                ));
-            }
+        check_provider_error(v)?;
+        for choice in v["choices"].as_array().into_iter().flatten() {
+            check_choice(choice)?;
             let msg = choice.get("delta").unwrap_or(&choice["message"]);
-            let before = self.out.output.len();
-            for part in protocol::reply_text(msg) {
-                self.out.output.push_str(part);
-            }
-            self.out.output.push_str(protocol::reply_reasoning(msg));
-            self.out.output.push_str(text(&choice["text"]));
-            for (_, function) in protocol::reply_functions(msg) {
-                self.out.output.push_str(text(&function["name"]));
-                self.out.output.push_str(text(&function["arguments"]));
-            }
-            // Role, usage and finish frames alone do not deliver a choice. Across
-            // cumulative SSE frames an index is billable at most once.
-            if self.delivered_choices.len() < self.ticket.units as usize
-                && (!self.out.output[before..].trim().is_empty() || other_chat_output(msg))
-            {
-                let index = choice["index"].as_u64().unwrap_or(position as u64);
-                self.delivered_choices.insert(index);
-            }
+            self.out.output.extend(choice_parts(choice, msg));
         }
         if !self.out.output.is_empty() && self.out.first.is_none() {
             self.out.first = Some(self.started.elapsed().as_millis() as i64);
@@ -1256,9 +1298,49 @@ impl RequestState {
         }
         Ok(())
     }
+    // Meter the original upstream reply, but count only choices that survive
+    // the response middleware. A repeated SSE index is delivered at most once.
+    fn count_choices(&mut self, v: &Value) {
+        for (position, choice) in v["choices"].as_array().into_iter().flatten().enumerate() {
+            if self.delivered_choices.len() >= self.ticket.units as usize {
+                break;
+            }
+            let msg = choice.get("delta").unwrap_or(&choice["message"]);
+            if choice_parts(choice, msg).any(|s| !s.trim().is_empty()) || other_chat_output(msg) {
+                let index = choice["index"].as_u64().unwrap_or(position as u64);
+                self.delivered_choices.insert(index);
+            }
+        }
+    }
+    async fn filter_chat(
+        &mut self,
+        hooks: &mut market::hooks::Chain,
+        v: &mut Value,
+        hook: &str,
+    ) -> Result<bool> {
+        if !hooks.is_empty() {
+            let usage = v.get("usage").cloned();
+            if !market::hooks::after(&self.app, hooks, v, hook).await {
+                return Ok(false);
+            }
+            if let Some(usage) = usage {
+                v["usage"] = usage;
+            } else if let Some(fields) = v.as_object_mut() {
+                fields.remove("usage");
+            }
+            check_provider_error(v)?;
+            for choice in v["choices"].as_array().into_iter().flatten() {
+                check_choice(choice)?;
+            }
+        }
+        self.count_choices(v);
+        Ok(true)
+    }
     fn record_response(&mut self, result: &Value) -> Result<()> {
         let deltas = std::mem::take(&mut self.out.output);
-        self.record(&mut codex::completion(result)?)?;
+        let mut chat = codex::completion(result)?;
+        self.record(&mut chat)?;
+        self.count_choices(&chat);
         if self.out.output.is_empty() {
             self.out.output = deltas;
         }
@@ -1288,6 +1370,7 @@ impl RequestState {
     }
     async fn fail(mut self, error: Error) -> Result<Response> {
         self.out.http_status = Some(error.0.as_u16());
+        self.out.upstream_http_status = error.upstream_http_status().map(|s| s.as_u16());
         self.out
             .failure_reason
             .get_or_insert_with(|| error.log_reason());
@@ -1478,17 +1561,22 @@ impl RequestState {
                 if let Err(e) = self.record(&mut value) {
                     break 'read self.stream_error(e);
                 }
+                if value.get("model").is_some() {
+                    value["model"] = json!(self.ticket.model);
+                }
+                let forward = match self.filter_chat(&mut hooks, &mut value, "onEvent").await {
+                    Ok(forward) => forward,
+                    Err(e) => break 'read self.stream_error(e),
+                };
                 if self.delivered_choices.is_empty()
                     && (done
-                        || self.ticket.units == 1
+                        || forward
+                            && self.ticket.units == 1
                             && !text(&value["choices"][0]["finish_reason"]).is_empty())
                 {
                     break 'read self.stream_error(Error::upstream("上游未返回有效的回答"));
                 }
-                if value.get("model").is_some() {
-                    value["model"] = json!(self.ticket.model);
-                }
-                if !market::hooks::after(&self.app, &mut hooks, &mut value, "onEvent").await {
+                if !forward {
                     if done {
                         break 'read "done";
                     }
@@ -1547,6 +1635,7 @@ impl RequestState {
 pub(crate) struct Events {
     line: Vec<u8>,
     data: String,
+    failure: Option<&'static str>,
     after_cr: bool,
     seen_line: bool,
 }
@@ -1572,8 +1661,25 @@ impl Events {
             line.strip_prefix('\u{feff}').unwrap_or(line)
         };
         let mut event = None;
-        if line.is_empty() && !self.data.is_empty() {
-            event = Some(std::mem::take(&mut self.data));
+        if line.is_empty() {
+            let failure = self.failure.take();
+            if !self.data.is_empty() {
+                let data = std::mem::take(&mut self.data);
+                // Some providers put the only error discriminator in event:.
+                // Normalize just these frames so all JSON consumers reject them.
+                event = Some(if let Some(kind) = failure {
+                    let mut v = serde_json::from_str::<Value>(&data)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    v["type"] = json!(kind);
+                    v.to_string()
+                } else {
+                    data
+                });
+            }
+        } else if let Some(name) = line.strip_prefix("event:") {
+            self.failure = failure_event(name.trim());
         }
         if let Some(data) = line.strip_prefix("data:") {
             if !self.data.is_empty() {
@@ -1698,6 +1804,17 @@ impl RouteRequirements {
             }
         }
 
+        // Messages requires a real output limit. Include the adapter's
+        // fallback in the quote and in the retry budget comparison.
+        if kind == "chat" && channels::output_cap(&q.body).is_none() {
+            for route in &mut choices {
+                if route.provider == "anthropic-messages"
+                    && channels::output_cap(&route.param_override).is_none()
+                {
+                    route.param_override["max_tokens"] = json!(anthropic::DEFAULT_MAX_TOKENS);
+                }
+            }
+        }
         Ok(choices)
     }
 }
@@ -1707,19 +1824,16 @@ impl RouteRequirements {
 // and permissions without acquiring a second user permit or wallet hold.
 async fn choose_probe(
     app: &App,
-    pending: &mut std::vec::IntoIter<Route>,
+    pending: &mut std::collections::HashSet<scheduler::Target>,
     overrides: &Value,
     request: &Arc<Call>,
     ticket: &Ticket,
     requirements: &RouteRequirements,
 ) -> Result<(Route, Permit, Option<String>)> {
-    if pending.len() == 0 {
+    if pending.is_empty() {
         return Err(no_route());
     }
-    let remaining: std::collections::HashSet<_> = pending
-        .by_ref()
-        .map(|r| scheduler::Target::from(&r))
-        .collect();
+    let mut remaining = std::mem::take(pending);
     let worker = app.clone();
     let q = request.clone();
     let owner = (ticket.uid, ticket.kid, int(&ticket.group["id"]));
@@ -1749,9 +1863,8 @@ async fn choose_probe(
                 }
                 prefer_cache_session(&mut choices, &hint, None, Some(model));
                 worker.scheduler.order(&worker, &mut choices, key, None)?;
-                let mut routes = choices.into_iter();
                 let mut blocked = std::collections::HashSet::new();
-                while let Some(route) = routes.next() {
+                for route in choices {
                     if blocked.contains(&route.name) {
                         continue;
                     }
@@ -1761,7 +1874,8 @@ async fn choose_probe(
                     };
                     let (allowed, token) = channels::claim_probe(tx, &route.name)?;
                     if allowed {
-                        return Ok((route, slot, token, routes));
+                        remaining.remove(&scheduler::Target::from(&route));
+                        return Ok((route, slot, token, remaining));
                     }
                     blocked.insert(route.name);
                 }
@@ -2307,6 +2421,20 @@ async fn forward(
     } else {
         vec![]
     };
+    // Zero means no requested ceiling. Drop it before translation so it
+    // cannot replace a positive alias or become a literal upstream limit.
+    if matches!(kind, "chat" | "compact")
+        && let Some(fields) = cx.body.as_object_mut()
+    {
+        for key in channels::TOKEN_CAPS {
+            if fields
+                .get(key)
+                .is_some_and(|v| v.is_null() || v.as_i64() == Some(0))
+            {
+                fields.remove(key);
+            }
+        }
+    }
     let (body, translation_error) = match wire.request(&cx.body) {
         Ok(v) => (v, None),
         Err(e)
@@ -2422,10 +2550,17 @@ async fn forward(
                         return Ok(Either::Right(waiter));
                     }
                     let primary = pinned.then(|| scheduler::Target::from(&choices[0]));
-                    let mut options = choices.into_iter();
                     connected()?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)
                         .map_err(|e| e.with_log_reason("已达到用户每分钟请求上限"))?;
+                    // A busy candidate can become available during another
+                    // attempt. Keep only original identities, never stale routes.
+                    let mut pending = if kind == "chat" && choices.len() > 1 {
+                        choices.iter().map(scheduler::Target::from).collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    let mut options = choices.into_iter();
                     let mut blocked = std::collections::HashSet::<String>::new();
                     let (route, slot, probe_token) = loop {
                         let (candidate, slot) = choose(
@@ -2434,6 +2569,9 @@ async fn forward(
                         )?;
                         let (allowed, token) = channels::claim_probe(tx, &candidate.name)?;
                         if allowed {
+                            if !pending.is_empty() {
+                                pending.remove(&scheduler::Target::from(&candidate));
+                            }
                             break (candidate, slot, token);
                         }
                         blocked.insert(candidate.name);
@@ -2452,7 +2590,7 @@ async fn forward(
                         &q.body
                     };
                     connected()?;
-                    let t = Ticket::reserve(tx, &q, &who, final_body, rid.clone())?;
+                    let t = Ticket::reserve(tx, &q, &who, final_body, kind, rid.clone())?;
                     if let Some(s) = &mut session {
                         // A temporary spill still has a measurable cache loss.
                         s.temporary = primary.is_some_and(|target| !target.matches(&route));
@@ -2466,7 +2604,7 @@ async fn forward(
                     Ok(Either::Left((
                         t,
                         permit,
-                        options,
+                        pending,
                         route,
                         slot,
                         probe_token,
@@ -2595,14 +2733,19 @@ async fn forward(
             && route.provider == "openai"
             && !route.responses_upstream
             && continuation.as_ref().is_none_or(|h| h.preferred.is_none());
+        let retryable = attempts.len() + 1 < MAX_ATTEMPTS
+            && (matches!(status, 401..=403 | 429) || unavailable)
+            && kind == "chat";
         // Record this attempt before rebuilding the candidates so a newly
         // opened channel cannot be retried via another account.
         if unavailable {
             channels::record_circuit(&app, route.name.clone(), probe_token.take(), false).await;
+        } else if retryable && probe_token.is_some() {
+            // A credential rejection says nothing about channel health.
+            // Let another Key compete for the half-open probe on this channel.
+            channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
         }
-        if attempts.len() + 1 < MAX_ATTEMPTS
-            && (matches!(status, 401..=403 | 429) || unavailable)
-            && kind == "chat"
+        if retryable
             && let Ok((other, acquired, token)) = choose_probe(
                 &app,
                 &mut pending,
@@ -2613,17 +2756,19 @@ async fn forward(
             )
             .await
         {
-            attempts.push(json!({
-                "channel":route.name, "status":status,
-                "id":route.aid.to_string(), "injected":route.injected
-            }));
-            channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
+            // Only a transient failure of the original binding preserves it.
+            // A later 503 cannot undo an earlier credential rejection.
             if unavailable
+                && attempts.is_empty()
                 && let Some(s) = &mut session
                 && s.pinned
             {
                 s.temporary = true;
             }
+            attempts.push(json!({
+                "channel":route.name, "status":status,
+                "id":route.aid.to_string(), "injected":route.injected
+            }));
             route = other;
             slot = acquired;
             probe_token = token;
@@ -2667,6 +2812,7 @@ async fn forward(
             reason: "error",
             failure_reason: None,
             http_status: None,
+            upstream_http_status: None,
             user_agent: audit::agent(cx.header("user-agent")),
             upstream_endpoint: trace.endpoint,
             upstream_request_id: trace.id,
@@ -2819,9 +2965,6 @@ async fn forward(
         }
         ctx.ticket.units = ctx.ticket.units.min(delivered);
     }
-    if kind == "chat" && ctx.delivered_choices.is_empty() {
-        return ctx.fail(Error::upstream("上游未返回有效的回答")).await;
-    }
     if ctx.ticket.price["price_rules"]["image_tokens"].is_object()
         && ctx.ticket.image_usage(&ctx.out.usage).is_none()
     {
@@ -2834,15 +2977,20 @@ async fn forward(
     if v.get("model").is_some() {
         v["model"] = json!(ctx.ticket.model);
     }
+    if kind == "chat" {
+        if !direct && let Err(e) = ctx.filter_chat(&mut hooks, &mut v, "onResponse").await {
+            return ctx.fail(e).await;
+        }
+        if ctx.delivered_choices.is_empty() {
+            return ctx.fail(Error::upstream("上游未返回有效的回答")).await;
+        }
+    }
     if wire != Wire::Chat && !direct {
         let mut bridge = Bridge::new(wire, &cx.body, &ctx.ticket.model);
         match bridge.feed(&v).and_then(|_| ctx.complete_chat(&mut bridge)) {
             Ok((_, result)) => v = result,
             Err(e) => return ctx.fail(e).await,
         }
-    }
-    if !hooks.is_empty() {
-        market::hooks::after(&ctx.app, &mut hooks, &mut v, "onResponse").await;
     }
     let media =
         (matches!(kind, "image" | "video") && ctx.ticket.team.is_null() && ctx.ticket.uid > 0)

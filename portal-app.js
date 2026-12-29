@@ -1216,19 +1216,39 @@ ${Ext.callbackView || ''}
       const activeNav = computed(() => workspace.value?.key || path.value);
       const sectionsOpen = ref(false);
       watch([activeSection, narrow], () => { sectionsOpen.value = false; });
+      // 历史条目只持有本页的索引。翻页、重查原地更新，离开后仍可回查。
+      function privateLogState(query, id) {
+        const local = new URLSearchParams();
+        for (const key of ["email","client_ip","keyword"]) if (query.get(key)) local.set(key, query.get(key));
+        if (!local.size) {
+          if (id) privateFilters.delete(id);
+          return {};
+        }
+        const logFilterId = id || crypto.getRandomValues(new Uint32Array(4)).join("-");
+        privateFilters.set(logFilterId,local);
+        return {logFilterId};
+      }
+      function saveLogPosition(filters, {limit,offset}, sort) {
+        const query = new URLSearchParams();
+        const section = route.value.query.get("section");
+        if (section) query.set("section",section);
+        for (const key of logDestination) if (filters.has(key)) query.set(key,filters.get(key));
+        if (sort) query.set("analysis_sort",sort);
+        const logPosition = {query:query.toString(), page:1+offset/limit, size:limit};
+        const {logFilterId,...state} = history.state || {};
+        history.replaceState({...state, ...privateLogState(filters,logFilterId), logPosition},"",location.hash);
+      }
       function openLogSection(target, filters, drill = true) {
-        if (!checkSession() || !isAdmin.value || adminTab.value !== "logs") return;
-        const query = filters || route.value.query;
+        if (!checkSession() || !isAdmin.value || adminTab.value !== "logs" || filtersExpired.value) return;
+        // 后退后首个请求尚未返回，也要沿用历史条目的完整条件。
+        const query = filters || new URLSearchParams(history.state?.logPosition?.query ?? route.value.query);
+        if (!filters) privateLogFilters()?.forEach((v,k)=>query.set(k,v));
         const dest = parseHash(sectionTarget(target, query));
         if (drill && query.has("end_reason")) dest.query.set("end_reason", query.get("end_reason"));
         const url = "#/admin?" + dest.query;
-        // 邮箱、IP 和检索文本只在本次会话中保留，不进入链接或浏览器历史正文。
-        const local = new URLSearchParams();
-        for (const key of ["email","client_ip","keyword"]) if (query.get(key)) local.set(key, query.get(key));
-        if (local.size) {
-          const logFilterId = crypto.getRandomValues(new Uint32Array(4)).join("-");
-          privateFilters.set(logFilterId,local);
-          history.pushState({logFilterId},"",url);
+        const state = privateLogState(query);
+        if (state.logFilterId) {
+          history.pushState(state,"",url);
           guard();
         } else location.hash = url;
       }
@@ -1245,6 +1265,7 @@ ${Ext.callbackView || ''}
         guard();
       }
       Vue.provide("logQuery",logQuery);
+      Vue.provide("saveLogPosition",saveLogPosition);
       Vue.provide("openLogSection",openLogSection);
       Vue.provide("privateLogFilters",privateLogFilters);
       Vue.provide("managementHeader", true);

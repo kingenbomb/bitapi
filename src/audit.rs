@@ -19,9 +19,9 @@ const POLICY: &[&str] = &[
     "signup_rpm",
     "require_invite",
     "default_group",
-    "consumption_enabled",
-    "consumption_percent",
+    "default_output_tokens",
 ];
+const CONSUMPTION_POLICY: &[&str] = &["consumption_enabled", "consumption_percent"];
 
 fn safe(action: &str) -> String {
     if let Some((p, _)) = action.split_once("/api/admin/codes/") {
@@ -75,7 +75,7 @@ fn snapshot(c: &Connection, path: &str) -> Result<Value> {
         }
         ["api", "admin", "settings", ..] => {
             let mut v = json!({});
-            for key in &POLICY[..7] {
+            for key in POLICY {
                 v[*key] = setting(c, key, Value::Null)?;
             }
             v["checkin_enabled"] = portal::site(c)?["features"]["checkin"].clone();
@@ -167,10 +167,10 @@ fn view(r: &mut Value, summary: bool) {
     }
     let (key, fields) = if path.contains("/api/admin/users/") {
         ("account", ACCOUNT)
-    } else if path.contains("/api/admin/settings")
-        || path.contains("/api/admin/checkout/referrals/consumption")
-    {
+    } else if path.contains("/api/admin/settings") {
         ("policy", POLICY)
+    } else if path.contains("/api/admin/checkout/referrals/consumption") {
+        ("policy", CONSUMPTION_POLICY)
     } else {
         return;
     };

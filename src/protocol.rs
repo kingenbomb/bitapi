@@ -126,6 +126,7 @@ impl Wire {
                 "temperature",
                 "top_p",
                 "max_tokens",
+                "max_completion_tokens",
                 "parallel_tool_calls",
                 "prompt_cache_options",
                 "prompt_cache_key",
