@@ -1488,16 +1488,21 @@
       });
       const states = { listed: "已展示", hidden: "已下架", unbound: "待接入", denied: "未授权", offline: "无可用路由", unpriced: "待定价" };
       const colors = { listed: "success", offline: "error", unbound: "warning", unpriced: "warning" };
-      const counts = computed(() => {
-        const result = {};
-        for (const r of data.value.models) result[r.state] = (result[r.state] || 0) + 1;
-        return result;
-      });
-      const stateOpts = computed(() => Object.entries(states).map(([value, label]) =>
-        ({ value, label: label + " · " + (counts.value[value] || 0) })));
+      // A model can lack a price and a route at the same time.
+      const tasks = { missingPrice:"缺少价格", missingRoute:"缺少路由" };
+      const matches = (r, key) => !key || (key==="missingPrice" ? !r.price :
+        key==="missingRoute" ? ["offline","unbound"].includes(r.state) : r.state===key);
+      const counts = computed(() => Object.fromEntries(Object.keys({...tasks,...states})
+        .map(k=>[k,data.value.models.filter(r=>matches(r,k)).length])));
+      const stateOpts = computed(() => Object.entries({...tasks,...states}).map(([value, label]) =>
+        ({ value, label: label + " · " + counts.value[value] })));
+      const showTask = key => {
+        if (busy.value) return;
+        q.value=""; state.value=key; page.value=1; clear();
+      };
       const filtered = computed(() => {
         const kw = (q.value || "").trim().toLowerCase();
-        return data.value.models.filter(r => (!state.value || state.value === r.state) &&
+        return data.value.models.filter(r => matches(r,state.value) &&
           [r.model, r.title, r.provider, ...r.routes.map(a => a.name)].some(t => t.toLowerCase().includes(kw)));
       });
       watch([gid, q, state], () => { clear(); page.value = 1; }, { flush: "sync" });
@@ -1668,7 +1673,7 @@
         p.price_rules?.official_model ? "官方定价 · "+p.price_rules.official_model :
         ({ group: group.value.name+" 分组规则", global: "全局规则", builtin: "内置价目", litellm: "参考价目" }[p.source] || "参考价目") +
         (p.model_pattern ? " · " + p.model_pattern : "");
-      return { data, group, q, gid, rulesOpen, closeRules, state, page, states, colors, counts, stateOpts, filtered, rows,
+      return { data, group, q, gid, rulesOpen, closeRules, state, page, states, colors, counts, stateOpts, showTask, filtered, rows,
         draft,saving,edit,save,toggle,remaining,adminLink,rateText,source,select,POLICY,officialBinding,applyOfficial,
         id,original,tab,bindings,locked,renamed,shownGroups,groupFilter,countGroups,allowed,routes,choices,attach,attached,add,selected,
         close,renaming,price,target,refresh,keys,readKeys,accountTarget,expand,setupIds,dirty,changeKey,saveKey,keyEdit,pending,poolStateLabel:P.poolStateLabel,
@@ -1684,10 +1689,10 @@
 </AdminIntro>
 
 <MetricSection v-if="data.models.length" label="模型管理统计" :items="[
-  {label:'全部型号',icon:'cube',value:data.models.length},
-  {label:'分组可见',icon:'eye',value:counts.listed || 0},
-  {label:'待定价',icon:'tag',value:counts.unpriced || 0},
-  {label:'缺少路由',icon:'network',value:(counts.offline||0)+(counts.unbound||0)}
+  {label:'全部型号',icon:'cube',value:data.models.length,selected:!state&&!q,select:()=>showTask(null)},
+  {label:'缺少路由',icon:'network',value:counts.missingRoute,selected:state==='missingRoute',select:()=>showTask('missingRoute')},
+  {label:'缺少价格',icon:'tag',value:counts.missingPrice,selected:state==='missingPrice',select:()=>showTask('missingPrice')},
+  {label:'分组可见',icon:'eye',value:counts.listed,selected:state==='listed',select:()=>showTask('listed')}
 ]"/>
 <n-card v-if="data.models.length" class="console-table-card" size="small">
   <div class="catalog-toolbar">
@@ -1717,7 +1722,8 @@
       @update:checked="v=>choose([r],v)"/><div><strong>{{ r.title || r.model }}</strong><span v-if="r.featured" class="catalog-pin">推荐</span>
       <div v-if="r.replacement" class="catalog-meta">替代型号 → {{ r.replacement }}</div>
       <div v-if="r.title || r.provider" class="catalog-meta">{{ [r.title && r.model,r.provider].filter(Boolean).join(' · ') }}</div></div></div>
-    <div><n-tag size="small" :bordered="false" :type="colors[r.state] || 'default'">{{ states[r.state] }}</n-tag></div>
+    <div><n-tag size="small" :bordered="false" :type="colors[r.state] || 'default'">{{ states[r.state] }}</n-tag>
+      <div><a class="console-text-link" :href="adminLink('logs',{model:r.model,group_id:gid,hours:168})">近 7 天调用</a></div></div>
     <div><button type="button" class="channel-action" :aria-label="'渠道与 Key '+r.model" @click="edit(r,'routes')">{{r.routes.length?r.routes.filter(a=>a.active).length+' / '+r.routes.length+' 条启用':'绑定渠道'}}</button>
       <div class="catalog-meta">{{ r.routes.slice(0,3).map(a=>a.name).join(' · ') }}</div>
       <a v-if="r.account_issue" class="catalog-meta" :href="r.account_issue==='pending'?adminLink('pool',{channel:r.routes.length===1?r.routes[0].name:null}):adminLink('groups',{edit:gid})">{{ r.account_issue==='pending'?'账号已停用或待检':'检查绑定账号与映射' }}</a>
@@ -5603,10 +5609,11 @@
       const duration = ms => ms == null ? "—" : ms<1000 ? Math.round(ms)+" ms" : (ms/1000).toFixed(2)+" s";
       const threshold = ref(latency.find(t=>t.value===route.get("latency"))?.value || "all");
       const empty = () => ({ ...Object.fromEntries(Object.keys(searchFields).map(k=>[k,null])),selectedInjection:null,
-        keyword:"",client_ip:"",reason:null,email:"",model:"",channel:null,span:null,failed:false,uid:"",rid:"",keyId:"" });
+        keyword:"",client_ip:"",reason:null,email:"",model:"",channel:null,span:null,failed:false,failover:false,switched_from:null,uid:"",rid:"",keyId:"" });
       const accountFields = ["account_id","injected_account_id","account_source"];
       const linkedAccount = Object.fromEntries(accountFields.map(k=>[k,route.get(k)]));
       const f = reactive({...empty(),model:route.get("model") || "",channel:route.get("channel") || null,
+        group_id:route.get("group_id"),failover:route.get("failover")==="1",switched_from:route.get("switched_from"),
         failed:route.get("end_reason") === "failed", uid:route.get("user_id") || "",
         ...linkedAccount, selectedInjection:linkedAccount.injected_account_id,
         rid:route.get("request_id") || "",keyId:route.get("api_key_id") || ""});
@@ -5626,6 +5633,7 @@
         since:f.span ? Math.floor(f.span[0] / 1000) : null,
         until:f.span ? Math.ceil(f.span[1] / 1000) : null,
         end_reason:f.failed ? "failed" : f.reason,
+        failover:f.failover ? 1 : null,switched_from:f.switched_from,
         slow_ms:["slow_ms","very_slow"].includes(threshold.value) ? latency.find(t=>t.value===threshold.value).ms : f.min_ms,
         first_ms:["first_ms","late"].includes(threshold.value) ? latency.find(t=>t.value===threshold.value).ms : f.min_first_ms,
       });
@@ -5635,6 +5643,7 @@
         validate: values => {
           if (values.user_id && !P.isRecordId(values.user_id)) return "请输入有效的用户 ID";
           if (values.api_key_id && !P.isRecordId(values.api_key_id)) return "请输入有效的密钥 ID";
+          if (values.switched_from && P.userIdValue(values.switched_from)==null) return "切出账号编号无效";
           if (accountFields.filter(k=>values[k]).length > 1 || (values.account_source && values.account_source !== "unknown")) {
             return "上游账号筛选条件无效或冲突";
           }
@@ -5697,7 +5706,11 @@
       const rowClass = r => !r.ok ? "row-err" : "";
       const moreCount = computed(() => ["uid","email","keyId","client_ip","reason",...Object.keys(searchFields)]
         .filter(key => f[key] != null && f[key] !== "").length);
-      return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,
+      const poolLink = (channel,id) => channel && P.userIdValue(id) != null
+        ? adminLink("pool",{channel,account_id:id}) : null;
+      const modelLink = row => adminLink("models",{model:row.model,
+        ...(P.userIdValue(row.snapshot.group_id)!=null ? {group_id:row.snapshot.group_id} : {})});
+      return Object.assign({advanced,moreCount,searchFields,choices,live,auto,refreshMetrics,rows,total,totals,f,chanOpts,channelError,rowClass,adminLink,poolLink,modelLink,
         ...P.UI.usageLayout(cols,true), cacheFilters, params, inspectCache, setAccount, accountFilter,
         ranges,preset,selectRange,latency,threshold,duration,compact:useCompactList(),
         reset, nf, fmt, usd: P.usageAmount, MONO,
@@ -5725,12 +5738,15 @@
     </template>
     <template #filters>
       <div class="admin-split">
-        <div class="admin-segments rubber-segment" aria-label="快捷时间范围">
+        <div class="record-actions"><span class="catalog-meta">时间范围（单选）</span>
+        <div class="admin-segments rubber-segment" role="group" aria-label="快捷时间范围">
           <button v-for="r in ranges" :key="r.h" :aria-pressed="preset===r.h" @click="selectRange(r.h)">{{r.label}}</button>
-        </div>
+        </div></div>
         <div class="record-actions">
           <n-select aria-label="耗时筛选" class="latency-filter" :value="threshold" :options="latency" @update:value="v=>{threshold=v;query()}"/>
-          <n-checkbox :checked="f.failed" @update:checked="v=>{f.failed=v;query()}">只看未正常结束</n-checkbox>
+          <span class="catalog-meta">调用筛选（可多选）</span>
+          <n-checkbox :checked="f.failed" @update:checked="v=>{f.failed=v;query()}">异常调用</n-checkbox>
+          <n-checkbox :checked="f.failover || !!f.switched_from" @update:checked="v=>{f.failover=v;f.switched_from=null;query()}">发生切换</n-checkbox>
         </div>
       </div>
       <div class="admin-query" @keyup.enter="query">
@@ -5769,6 +5785,10 @@
           @close="f.uid=f.email=f.keyId='';query()">{{[f.uid?'用户 #'+f.uid:f.email,f.keyId?'密钥 #'+f.keyId:''].filter(Boolean).join(' · ')}}</n-tag>
         <n-tag v-if="!advanced && accountFilter" size="small" closable
           @close="setAccount();query()">上游账号 · {{accountFilter}}</n-tag>
+        <n-tag v-if="!advanced && f.group_id" size="small" closable
+          @close="f.group_id=null;query()">分组 #{{f.group_id}}</n-tag>
+        <n-tag v-if="f.switched_from" size="small" closable
+          @close="f.switched_from=null;query()">从库存 #{{f.switched_from}} 切出</n-tag>
         <span v-if="!error" :class="{'admin-error':totals.failed}">异常 {{nf(totals.failed)}} 次</span>
         <span v-if="!error" :title="'有效样本 '+nf(totals.frt_samples)+' 条'">平均首字 {{duration(totals.frt_ms)}}</span>
         <span v-if="pending" class="admin-warning" role="status">条件已修改，待查询</span>
@@ -5789,9 +5809,10 @@
   <n-drawer-content v-if="detail" title="请求详情" closable>
     <n-space vertical :size="12">
       <div class="admin-related">
+        <a v-if="poolLink(detail.channel,detail.accountId)" :href="poolLink(detail.channel,detail.accountId)">上游账号 #{{detail.accountId}}</a>
         <a v-if="detail.userId>0" :href="adminLink('users',{user_id:detail.userId})">用户 #{{detail.userId}}</a>
         <a v-if="detail.channel" :href="adminLink('pool',{section:'channels',channel:detail.channel})">渠道配置</a>
-        <a v-if="detail.model && detail.model!=='—'" :href="adminLink('models',{model:detail.model})">模型资料</a>
+        <a v-if="detail.model && detail.model!=='—'" :href="modelLink(detail)">模型与定价</a>
         <a v-if="detail.keyId" :href="adminLink('logs',{api_key_id:detail.keyId,user_id:detail.userId})">同一密钥</a>
       </div>
       <n-alert v-if="!detail.ok" type="error" :bordered="false" :show-icon="false"
@@ -5813,7 +5834,15 @@
         <n-descriptions-item v-if="detail.snapshot.context_min!=null" label="上下文">{{detail.snapshot.context_min}} – {{detail.snapshot.context_max??'不限'}} Token</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.reasoning_effort" label="思考等级">{{detail.snapshot.reasoning_effort}} × {{detail.snapshot.effort_multiplier??1}}</n-descriptions-item>
         <n-descriptions-item v-if="detail.snapshot.time_window" label="时段">{{detail.snapshot.time_window}} × {{detail.snapshot.time_multiplier}}</n-descriptions-item>
-        <n-descriptions-item v-if="detail.snapshot.attempts?.length" label="调度记录"><div v-for="(a,i) in detail.snapshot.attempts" :key="i">{{a.channel||'—'}} · {{a.reason||a.status||a.result||'—'}}</div></n-descriptions-item>
+        <n-descriptions-item v-if="detail.snapshot.attempts?.length" label="调度记录">
+          <div v-for="(a,i) in detail.snapshot.attempts" :key="i">
+            {{i+1}}. {{a.channel||'—'}}
+            <a v-if="a.injected===false && poolLink(a.channel,a.id)" class="console-text-link" :href="poolLink(a.channel,a.id)">库存 #{{a.id}}</a>
+            <span v-else-if="a.injected">注入 #{{a.id}}</span>
+            · {{a.reason || (a.status?'HTTP '+a.status:END_TEXT[a.result]||a.result||'—')}}
+          </div>
+        </n-descriptions-item>
+        <n-descriptions-item v-if="detail.perReq && detail.units!=null" label="按次计量">{{detail.units}} 份<template v-if="detail.perPrice!=null"> × {{usd(detail.perPrice)}}</template></n-descriptions-item>
         <n-descriptions-item label="余额流水">
           <a v-if="detail.ledgerId" :href="adminLink('ledger',{user_id:detail.userId,entry_id:detail.ledgerId})" class="console-text-link">{{detail.ledger}}</a>
           <span v-else>{{detail.ledger}}</span>

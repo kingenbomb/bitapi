@@ -543,6 +543,7 @@
       onMounted(async () => {
         await reload();
         if (destroyed) return;
+        if (!connect && query.has("account_id") && !detailRequestSeq) openLinkedAccount();
         autoTimer = setInterval(() => {
           const currentTime = Math.floor(Date.now() / 1000);
           if (currentTime - now.value >= 60) now.value = currentTime;
@@ -877,14 +878,33 @@
           batch.running = false;
         }
       };
-      const openDetails = async (row, tab = "info") => {
+      const accountLogs = (row, scope) => "#/"+P.adminPath("logs",scope==="switch"
+        ? {switched_from:row.id,hours:720}
+        : {channel:row.channel,account_id:row.id,hours:720,...(scope==="failed"?{end_reason:"failed"}:{})});
+      const openLinkedAccount = async () => {
+        const id = P.userIdValue(query.get("account_id")), channel = query.get("channel");
+        const current = () => !destroyed && !detailRequestSeq && !modalOpen.value && filters.channel===channel;
+        if (id==null || !channel || filters.channel!==channel) {
+          msg.warning("无法定位原账号，请核对渠道和账号编号");
+          return;
+        }
+        const visible = rows.value.find(r=>r.id===id && r.channel===channel);
+        if (visible) return openDetails(visible);
+        try {
+          const {account} = await api("GET",root+"/accounts/"+id);
+          if (!current()) return;
+          if (account?.id!==id || account.channel!==channel) throw new Error("原账号已不在此渠道");
+          await openDetails(account,"info",true);
+        } catch(e) { if (current()) msg.warning(e.message); }
+      };
+      const openDetails = async (row, tab = "info", loaded = false) => {
         const seq = ++detailRequestSeq, historySeq = ++historyRequestSeq;
         detail.row = row; detail.tab = tab; detail.show = true; detail.stats = null; detail.history = []; detail.plan = null; detail.error = ""; detail.loading = true;
         Object.assign(planForm, { model: "", interval_seconds: 3600, enabled: false });
         const aid = row.id;
         const catalog = tab === "tests" && !modelPending.has(aid) ? loadTestModels(row, false, "plan") : null;
         try {
-          const [, s, t] = await Promise.all([readDetailAccount(aid), api("GET", root + "/accounts/" + aid + "/stats"), api("GET", root + "/accounts/" + aid + "/tests"), catalog]);
+          const [, s, t] = await Promise.all([loaded ? row : readDetailAccount(aid), api("GET", root + "/accounts/" + aid + "/stats"), api("GET", root + "/accounts/" + aid + "/tests"), catalog]);
           if (!detail.show || detail.row.id !== aid || seq !== detailRequestSeq) return;
           detail.stats = s; detail.plan = t.plan;
           if (historySeq === historyRequestSeq) detail.history = t.history;
@@ -1154,7 +1174,7 @@
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
         reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, saveEditor,
-        openBatch, runBatch, openDetails, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
+        openBatch, runBatch, openDetails, accountLogs, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
         saveProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
     template: `
@@ -1339,6 +1359,11 @@
       <div class="pool-identity-copy"><h2>{{ detail.row.name }}</h2><div><span>#{{ detail.row.id }}</span><span>{{ detail.row.channel_type==='gpt' ? 'OpenAI' : detail.row.channel }} · {{ TYPE[detail.row.account_type] }}</span><n-tag size="small" :type="detail.row.schedulable ? 'success' : 'warning'" :bordered="false">{{ stateLabel(detail.row) }}</n-tag></div></div>
       <n-button v-if="detail.row?.can_map_models" secondary type="primary" size="small" @click="setupIds=[detail.row.id]">模型与分组</n-button>
       <n-button secondary size="small" @click="openEditor(detail.row)"><template #icon><Ic name="pencil" :size="14"/></template>编辑</n-button>
+    </div>
+    <div v-if="detail.row" class="admin-related">
+      <a :href="accountLogs(detail.row)">近 30 天调用</a>
+      <a :href="accountLogs(detail.row,'failed')">近 30 天异常</a>
+      <a :href="accountLogs(detail.row,'switch')">近 30 天切出记录</a>
     </div>
     <n-spin :show="detail.loading"><n-tabs v-model:value="detail.tab" type="line" animated>
       <n-tab-pane v-if="detail.row?.channel_type==='gpt'" name="gpt" tab="上游操作"><GPTOperations v-if="detail.show && detail.tab==='gpt'" :key="detail.row.id" :row="detail.row" @saved="reload();openDetails(detail.row,'gpt')"/></n-tab-pane>

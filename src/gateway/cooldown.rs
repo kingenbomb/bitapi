@@ -85,18 +85,37 @@ pub(crate) fn from_hints<'a>(get: impl Fn(&str) -> Option<&'a str>, at: i64) -> 
                 at,
             )
         });
-    codex.chain(limits).chain(anthropic).max()
+    let unified = ["5h", "7d"].into_iter().filter_map(|window| {
+        let prefix = format!("anthropic-ratelimit-unified-{window}");
+        let exhausted = get(&format!("{prefix}-surpassed-threshold"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            || get(&format!("{prefix}-utilization"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_some_and(|n| n.is_finite() && n >= 1.);
+        if !exhausted {
+            return None;
+        }
+        absolute(get(&format!("{prefix}-reset"))?.parse().ok()?, at)
+    });
+    codex.chain(limits).chain(anthropic).chain(unified).max()
 }
 
 pub(super) fn from_body(body: &Value, at: i64) -> Option<i64> {
     let e = &body["error"];
     e["resets_at"]
         .as_i64()
+        .or_else(|| e["resets_at"].as_str()?.trim().parse().ok())
         .and_then(|t| absolute(t, at))
         .or_else(|| {
             ["resets_in_seconds", "retry_after", "retry_after_seconds"]
                 .into_iter()
-                .find_map(|k| delay(e[k].as_f64()?, at))
+                .find_map(|k| {
+                    delay(
+                        e[k].as_f64()
+                            .or_else(|| e[k].as_str()?.trim().parse().ok())?,
+                        at,
+                    )
+                })
         })
 }
 
@@ -134,6 +153,51 @@ mod tests {
         assert_eq!(from_headers(&headers, at), None);
         assert_eq!(deadline(&Error::limited()), None);
         assert!(deadline(&Error::limited().with_upstream_http()).unwrap() >= now() + FALLBACK - 1);
+    }
+
+    #[test]
+    fn unified_limits_only_use_exhausted_windows() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            "300".parse().unwrap(),
+        );
+        h.insert(
+            "anthropic-ratelimit-unified-7d-reset",
+            "500".parse().unwrap(),
+        );
+        h.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            "0.9".parse().unwrap(),
+        );
+        assert_eq!(from_headers(&h, 100), None);
+        h.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            "1.0".parse().unwrap(),
+        );
+        assert_eq!(from_headers(&h, 100), Some(300));
+        h.insert(
+            "anthropic-ratelimit-unified-7d-surpassed-threshold",
+            "true".parse().unwrap(),
+        );
+        assert_eq!(from_headers(&h, 100), Some(500));
+        h.insert("retry-after", "3".parse().unwrap());
+        assert_eq!(from_headers(&h, 100), Some(103));
+        assert_eq!(
+            from_body(&json!({"error":{"resets_at":"300"}}), 100),
+            Some(300)
+        );
+        assert_eq!(
+            from_body(
+                &json!({"error":{"resets_at":"99","resets_in_seconds":"1.1"}}),
+                100
+            ),
+            Some(102)
+        );
+        assert_eq!(
+            from_body(&json!({"error":{"resets_in_seconds":"NaN"}}), 100),
+            None
+        );
     }
 
     #[test]

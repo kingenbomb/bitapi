@@ -1003,7 +1003,9 @@ html.dark .model-cache-trend-rate-axis { fill:#b798ff; }
 .pool-operation-results { max-height:240px; overflow:auto; font-size:12px; line-height:1.8; overflow-wrap:anywhere; margin:12px 0; }
 .pool-test-output { white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.8 Consolas,monospace; }
 .pool-detail-drawer .n-drawer-header__main { font-size:16px; }
-.pool-detail-identity { display:flex; align-items:center; gap:12px; padding:6px 0 24px; }
+.pool-detail-identity { display:flex; align-items:center; flex-wrap:wrap; gap:12px; padding:6px 0 12px; }
+.pool-detail-drawer .admin-related { padding-inline:0; }
+.pool-detail-drawer .pool-identity-copy { min-width:140px; }
 .pool-identity-mark { display:grid; place-items:center; width:48px; height:48px; flex:none; border-radius:14px; color:var(--console-accent); background:var(--console-accent-soft); }
 .pool-identity-copy { flex:1; min-width:0; }
 .pool-identity-copy h2 { margin:0 0 6px; font-size:18px; line-height:1.45; font-weight:600; color:var(--console-ink); overflow-wrap:anywhere; }

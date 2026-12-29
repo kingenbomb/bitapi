@@ -104,6 +104,10 @@
 
 ### 失败调用
 
+后台「调用记录」可勾选「发生切换」。`GET /api/admin/usage`、`/api/admin/usage/export.csv` 和 `/api/admin/usage/cache/upstreams` 使用相同的筛选参数。`failover=1` 查询有多次派发记录的调用，`switched_from=<库存账号正整数编号>` 查询从指定账号切出的调用。缓存统计仍只纳入成功调用。
+
+详情中的 `pricing_snapshot.attempts` 按顺序列出每次派发的渠道、账号编号、来源和拒绝状态，最后一项记录最终结果。个人日志不返回该字段。账号筛选、账单和成本仍归属最后一次派发。切换成功的请求不计入失败次数。历史缺少调度记录的请求不补录。
+
 个人「调用日志」和后台「调用记录」可按密钥或 `X-Request-Id` 查询，点击「结果」显示完整原因。`GET /api/usage` 与 `GET /api/admin/usage` 支持 `end_reason=failed` 查询所有未正常结束的调用，`end_reason=rejected` 只查预占前的失败。模型列表、Token 预估和健康检查不属于模型调用。网关无法确认归属的请求和仅在反代处断开的请求不会写入个人日志。
 
 - 参数校验、模型权限、额度、限流或无可用上游等导致的预占前失败，按已验证的密钥或登录账号记录。此时 `billing_mode=unmetered`、`token_source=none`，计入请求总数和失败数，不占用分组额度、密钥用量或余额。已经预占的请求仍由原结算流程记录。流式中断时如已有输出，以该次结算和余额流水为准。

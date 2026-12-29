@@ -4378,6 +4378,24 @@ async fn channel_responses_path_translates_chat_and_preserves_native_input() {
         )
         .await;
     assert_eq!(probe["reply"], "pong", "{probe}");
+    for legacy in [
+        json!({"functions":[{"name":"run"}],"function_call":{"name":"run"}}),
+        json!({"messages":[{"role":"function","name":"run","content":"ok"}]}),
+    ] {
+        let mut body = json!({"model":"local","messages":[{"role":"user","content":"test"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(legacy.as_object().unwrap().clone());
+        let response = s
+            .client
+            .post(format!("{}/v1/chat/completions", s.root))
+            .bearer_auth(&s.key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
     let chat = value(
         s.call("responses-chat", "test", false, 8)
             .send()

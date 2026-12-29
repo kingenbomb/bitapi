@@ -93,6 +93,132 @@ function fixture(t) {
 
 module.exports = { fixture };
 
+test('multi-output billing reserves the full limit and settles only delivered units', async t => {
+  const {start,listen,dir}=fixture(t);
+  const seen=[];
+  const port=await listen(http.createServer(async (req,res)=>{
+    let raw='';
+    for await (const chunk of req) raw+=chunk;
+    const b=JSON.parse(raw);
+    seen.push(b.model);
+    if (b.stream) {
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      for (const [index,delta] of [[0,{role:'assistant'}],[1,{content:'A'}],[1,{content:'B'}],[2,{content:'C'}]]) {
+        res.write('data: '+JSON.stringify({choices:[{index,delta}]})+'\n\n');
+      }
+      res.write('data: '+JSON.stringify({choices:[{index:0,delta:{},finish_reason:'stop'}]})+'\n\n');
+      return res.end('data: [DONE]\n\n');
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    if (b.prompt==='empty') return res.end(JSON.stringify({data:[{url:' '},{b64_json:''}]}));
+    res.end(JSON.stringify(b.model==='gpt-image-2' || b.model==='video-test'
+      ? {data:[{b64_json:'YQ=='},{b64_json:'Yg=='},{url:''}]} :
+      {choices:[{index:0,message:{content:'one'}},{index:2,message:{content:'two'}}]}));
+  }));
+  const login={email:'multi@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:24,notes:'fixture'},token);
+  await api('/api/admin/channels',{name:'multi',models:['gpt-image-2','chat','tokens'],
+    base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture',account:{group_ids:[group.id]}},token);
+  await api('/api/admin/channels',{name:'video',type:'video',models:['video-test'],
+    base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-video',account:{group_ids:[group.id]}},token);
+  for (const model_pattern of ['gpt-image-2','chat','video-test']) {
+    await api('/api/admin/pricing',{model_pattern,billing_mode:'per_request',per_request_price:2},token);
+  }
+  await api('/api/admin/pricing',{model_pattern:'tokens',billing_mode:'token',input_price:0,output_price:100},token);
+  const {key}=await api('/api/keys',{name:'user',quota:23},token);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
+  const messages=[{role:'user',content:'hello'}];
+  const costs=[];
+  try {
+    for (const id of ['gpt-image-2','video-test','chat','stream']) {
+      const endpoint={'gpt-image-2':'images','video-test':'videos'}[id];
+      await api(endpoint?'/v1/'+endpoint+'/generations':'/v1/chat/completions',
+        endpoint?{model:id,prompt:'fixture',n:3}:{model:'chat',messages,n:3,stream:id==='stream'},
+        key,200,'POST',{'X-Request-ID':id});
+      const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
+      const hold=db.prepare('SELECT units,estimate FROM wallet_holds WHERE request_id=?').get(id);
+      costs.push([hold.units,hold.estimate,logs.length,logs[0].pricing_snapshot.units,logs[0].actual_cost]);
+    }
+    await api('/v1/chat/completions',{model:'chat',messages,n:3},key,409,'POST',{'X-Request-ID':'chat'});
+    for (const n of [1,3]) {
+      await api('/v1/images/generations',{model:'gpt-image-2',n,prompt:'empty'},key,502,'POST',{'X-Request-ID':'empty-'+n});
+      const {logs}=await api('/api/admin/usage?request_id=empty-'+n,null,token);
+      assert.deepEqual(logs.map(r=>[r.pricing_snapshot.end_reason,r.actual_cost]),[['error',0]]);
+    }
+    assert.equal(db.prepare("SELECT used_quota FROM api_keys WHERE name='user'").get().used_quota,16);
+    assert.deepEqual(db.prepare("SELECT amount FROM credit_ledger WHERE reason='usage'").all().map(r=>r.amount),[-4,-4,-4,-4]);
+  } finally {db.close();}
+  assert.deepEqual(costs,Array(4).fill([3,6,1,2,4]));
+  assert.equal((await api('/api/billing',null,token)).balance,8);
+  await api('/v1/chat/completions',{model:'tokens',messages,n:3,max_tokens:25000},key,402);
+  assert.deepEqual(seen,['gpt-image-2','video-test','chat','chat','gpt-image-2','gpt-image-2']);
+});
+
+test('failover rechecks disabled channels before dispatch and uses one hold', async t => {
+  const {start,listen,dir}=fixture(t);
+  const seen=[],started=Promise.withResolvers(),release=Promise.withResolvers();
+  const port=await listen(http.createServer(async (req,res)=>{
+    const name=req.headers.authorization.split(' ').at(-1);
+    seen.push(name);
+    if (name==='first') {
+      started.resolve();
+      await release.promise;
+      res.writeHead(429,{'content-type':'application/json'});
+      return res.end(JSON.stringify({error:{resets_in_seconds:'3600'}}));
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{content:name},finish_reason:'stop'}]}));
+  }));
+  const login={email:'retry@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const model='retry-model';
+  for (const [name,priority] of [['first',3],['paused',2],['last',1]]) {
+    await api('/api/admin/channels',{name,models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+      api_key:name,account:{group_ids:[1]}},token);
+    await api('/api/admin/channels/'+name+'/routing',{priority,weight:1},token,200,'PATCH');
+  }
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  const {key}=await api('/api/keys',{name:'retry'},token);
+  const request=api('/v1/chat/completions',{model,messages:[{role:'user',content:'hello'}]},key,
+    200,'POST',{'X-Request-ID':'switch-route'});
+  try {
+    await Promise.race([started.promise,request.then(()=>assert.fail('primary not selected'))]);
+    await api('/api/admin/channels/paused/switch',{disabled:true},token,200,'PATCH');
+  } finally {release.resolve();}
+  const answer=await request;
+  assert.deepEqual(seen,['first','last']);
+  assert.equal(answer.choices[0].message.content,'last');
+  const {logs}=await api('/api/admin/usage?request_id=switch-route',null,token);
+  assert.deepEqual(logs.map(r=>[r.channel,r.actual_cost]),[['last',1]]);
+  assert.deepEqual(logs[0].pricing_snapshot.attempts,[
+    {channel:'first',id:'1',injected:false,status:429},
+    {channel:'last',id:'3',injected:false,result:'done'},
+  ]);
+  const personal=await api('/api/usage?request_id=switch-route',null,token);
+  assert.equal(personal.recent[0].pricing_snapshot.attempts,undefined);
+  await api('/v1/chat/completions',{model,messages:[{role:'user',content:'again'}]},key,
+    200,'POST',{'X-Request-ID':'no-switch'});
+  const switched=await api('/api/admin/usage?failover=1',null,token);
+  assert.deepEqual([switched.total,switched.totals.requests,switched.logs[0].request_id],[1,1,'switch-route']);
+  const source=await api('/api/admin/usage?switched_from=1',null,token);
+  assert.deepEqual([source.total,source.totals.requests,source.logs[0].upstream_account_id],[1,1,3]);
+  assert.equal((await api('/api/admin/usage?switched_from=3',null,token)).total,0);
+  await api('/api/admin/usage?switched_from=1.5',null,token,400);
+  const csv=await api('/api/admin/usage/export.csv?failover=1',null,token);
+  assert.match(csv,/switch-route/);
+  assert.doesNotMatch(csv,/no-switch/);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
+  try {
+    assert.equal(db.prepare('SELECT count(*) n FROM wallet_holds WHERE request_id=?').get('switch-route').n,1);
+    assert.ok(db.prepare('SELECT upstream_until FROM accounts WHERE channel=?').get('first').upstream_until>Date.now()/1000+3500);
+  } finally {db.close();}
+});
+
 test('storage admission blocks new usage without dropping billing data or writing rejection logs', async t => {
   const { start, listen } = fixture(t);
   const login = {email:'storage@example.org', password:'storage-fixture-only'};

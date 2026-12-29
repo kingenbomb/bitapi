@@ -116,6 +116,8 @@ actual_cost = cost × group.rate_multiplier × effort_multiplier × time_multipl
 `cache_read_input_tokens/cache_creation_input_tokens`。OpenAI 总输入包含缓存，
 结算先扣除缓存部分再分别计价；转为 Anthropic 响应时同样只把普通输入放进 `input_tokens`。
 [DeepSeek 缓存用量](https://api-docs.deepseek.com/zh-cn/guides/kv_cache/)中的 `prompt_cache_hit_tokens` 计入缓存读取。若同时提供 `prompt_cache_miss_tokens`，两项之和须与总输入一致。未命中量不推算为写入量。相同命中量只计一次，兼容字段为零且有有效的正数命中时采用正数。
+Responses 顶层的 `cache_read_input_tokens` 和 `cache_creation_input_tokens` 随协议转换保留。若只有时长分档，没有写入总数，分档合计与总输入或有效命中量冲突时，不据此推算写入或收取长时写入加价。
+
 有效读取量的来源字段记入 `pricing_snapshot.cache_read_field`。未上报的缓存量记为 `null`，日志显示 `—`。明确上报的 `0` 保留为 `0`。
 旧记录中无法区分来源的写入 `0` 显示为未知，不再从首次缓存命中推算写入，也不据此补扣历史费用。
 
@@ -222,7 +224,7 @@ BITAPI_PRICING_REFRESH=86400                      # 刷新间隔（秒），0=�
 
 网关在 [SQLite 连接池](../src/db.rs) 上执行短写事务。[钱包](../src/wallet.rs) 将预占、用量保存和最终结算分开提交，上游等待不占用写事务。日志、余额、密钥额度和返利共享结算事务，任一步失败将回滚本次结算。
 
-网关和在线体验在调用上游之前生成请求号，冻结模型、分组、费率、长上下文价格与倍率。按次用单价乘申报份数。Token 模型估计输入及工具定义，输出取 `max_tokens`、`max_completion_tokens`、`max_output_tokens` 中已声明的最大值，未声明时只估输入。预占额保留在钱包内，账本在实际结算时记账。可用现金等于账面余额扣除剩余批次赠款、冻结和在途现金，最低显示为零。适用赠款按到期时间从早到晚优先抵扣。
+网关和在线体验在调用上游之前生成请求号，冻结模型、分组、费率、长上下文价格与倍率。按次计费时，按申报份数预占。多份 Chat 回答按实际输出的序号去重，图片和视频按含非空 `url` 或 `b64_json` 的结果项计数，结算不超过申报份数。Token 模型估计输入及工具定义，单份输出取 `max_tokens`、`max_completion_tokens`、`max_output_tokens` 中已声明的最大值，未声明时只估输入。多份 Chat 回答的输出预占上限乘以 `n`，输入只计算一次。预占额保留在钱包内，账本在实际结算时记账。可用现金等于账面余额扣除剩余批次赠款、冻结和在途现金，最低显示为零。适用赠款按到期时间从早到晚优先抵扣。
 
 例如，按次单价 2 USD，倍率 1，申请三份，先预占 6 USD。实际上游只交付两份时，扣 4 USD，释放 2 USD。若 Token 实耗超过预估，超出部分继续按冻结单价结算。实耗超过未冻结的非赠款余额时显示欠费，补足后才能继续按余额调用。以上三种策略都校验密钥剩余额度，密钥按折算费用计用量，预占时同时计入同一密钥的其他在途请求。
 

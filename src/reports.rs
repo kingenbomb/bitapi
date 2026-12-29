@@ -255,6 +255,32 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     // New filters default to examining individual logs.
     let mut by_day = true;
     if admin {
+        let from = cx.query("switched_from");
+        if cx.query("failover") == "1" || !from.is_empty() {
+            by_day = false;
+            let attempts = format!(
+                "CASE WHEN json_type({SNAP},'$.attempts')='array'
+                THEN json_extract({SNAP},'$.attempts') ELSE '[]' END"
+            );
+            w.push_str(&format!(" AND json_array_length({attempts})>1"));
+            if !from.is_empty() {
+                let id = from
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0 && n.to_string() == from)
+                    .ok_or_else(|| Error::bad("切出账号编号无效"))?;
+                // A switch can visit several accounts. Match only rejected
+                // inventory attempts, without changing final cost ownership.
+                w.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM json_each({attempts}) a
+                    WHERE CASE WHEN json_valid(a.value) THEN
+                      CAST(json_extract(a.value,'$.injected') AS TEXT)='0'
+                      AND json_extract(a.value,'$.status') IS NOT NULL
+                      AND json_extract(a.value,'$.id')=? ELSE FALSE END)"
+                ));
+                p.push(json!(id.to_string()));
+            }
+        }
         match (
             cx.query("account_id"),
             cx.q.get("injected_account_id").map(String::as_str),

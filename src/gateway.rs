@@ -1145,6 +1145,7 @@ fn failed_choice(choice: &Value) -> bool {
 }
 
 struct RequestState {
+    delivered_choices: std::collections::HashSet<u64>,
     usage_trace: Option<usage::Trace>,
     cache_writes: usage::CacheWrites,
     binding: Option<(scheduler::Session, scheduler::Target)>,
@@ -1178,7 +1179,7 @@ impl RequestState {
         if !v["error"].is_null() {
             return Err(provider_error(Error::upstream("上游返回错误"), &v["error"]));
         }
-        for choice in v["choices"].as_array().into_iter().flatten() {
+        for (position, choice) in v["choices"].as_array().into_iter().flatten().enumerate() {
             if failed_choice(choice) {
                 return Err(provider_error(
                     Error::upstream("上游生成失败"),
@@ -1186,6 +1187,7 @@ impl RequestState {
                 ));
             }
             let msg = choice.get("delta").unwrap_or(&choice["message"]);
+            let before = self.out.output.len();
             for part in protocol::reply_text(msg) {
                 self.out.output.push_str(part);
             }
@@ -1194,6 +1196,18 @@ impl RequestState {
             for t in msg["tool_calls"].as_array().into_iter().flatten() {
                 self.out.output.push_str(text(&t["function"]["name"]));
                 self.out.output.push_str(text(&t["function"]["arguments"]));
+            }
+            // Role and usage frames alone do not deliver a choice. Across
+            // cumulative SSE frames an index is billable at most once.
+            if self.delivered_choices.len() < self.ticket.units as usize
+                && (self.out.output.len() > before
+                    || self.ticket.units == 1 && !text(&choice["finish_reason"]).is_empty()
+                    || msg["function_call"].is_object()
+                    || msg["audio"].is_object()
+                    || msg["content"].as_array().is_some_and(|a| !a.is_empty()))
+            {
+                let index = choice["index"].as_u64().unwrap_or(position as u64);
+                self.delivered_choices.insert(index);
             }
         }
         if !self.out.output.is_empty() && self.out.first.is_none() {
@@ -1217,6 +1231,10 @@ impl RequestState {
         "error"
     }
     async fn finish(mut self, reason: &'static str) -> Result<()> {
+        // Only the settlement copy changes. The hold keeps the requested n.
+        if !self.delivered_choices.is_empty() {
+            self.ticket.units = self.delivered_choices.len() as i64;
+        }
         let name = self.out.channel.clone();
         if reason == "done"
             || self.upstream_failure
@@ -1302,7 +1320,6 @@ impl RequestState {
         let mut parser = Events::default();
         let mut decoder = codex::Decoder::default();
         let mut terminal = None;
-        let mut received_choice = false;
         let reason = 'read: loop {
             let chunk = tokio::select! {
                 _=tx.closed()=>break "client_gone",
@@ -1318,7 +1335,7 @@ impl RequestState {
                     }
                 };
                 if event.trim() == "[DONE]" {
-                    if native.is_some() || !received_choice {
+                    if native.is_some() || self.delivered_choices.is_empty() {
                         break 'read self.stream_error(Error::upstream("上游未返回完整的流式结果"));
                     }
                     break 'read "done";
@@ -1385,19 +1402,6 @@ impl RequestState {
                 };
                 if let Err(e) = self.record(&mut value) {
                     break 'read self.stream_error(e);
-                }
-                // A role announcement or a usage frame alone is not a reply.
-                if !received_choice {
-                    received_choice = !self.out.output.is_empty()
-                        || value["choices"].as_array().is_some_and(|items| {
-                            items.iter().any(|choice| {
-                                let msg = choice.get("delta").unwrap_or(&choice["message"]);
-                                !text(&choice["finish_reason"]).is_empty()
-                                    || msg["function_call"].is_object()
-                                    || msg["audio"].is_object()
-                                    || msg["content"].as_array().is_some_and(|a| !a.is_empty())
-                            })
-                        });
                 }
                 if value.get("model").is_some() {
                     value["model"] = json!(self.ticket.model);
@@ -1533,56 +1537,163 @@ fn choose(app: &App, routes: impl Iterator<Item = Route>) -> Result<(Route, Perm
     }
     Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
 }
+#[derive(Clone)]
+struct RouteRequirements {
+    is_image_edit: bool,
+    needs_tools: bool,
+    legacy_functions: bool,
+    translation_error: Option<Error>,
+}
+impl RouteRequirements {
+    fn candidates(
+        &self,
+        tx: &Connection,
+        worker: &App,
+        q: &Call,
+        who: &Identity,
+        kind: &str,
+        session_key: Option<&str>,
+    ) -> Result<Vec<Route>> {
+        let model = required(&q.body, "model")?;
+        let mut choices = routes(
+            tx,
+            RouteFor::User(&who.group, session_key),
+            model,
+            kind,
+            channels::load(tx)?,
+        )?;
+        choices.retain(|r| worker.scheduler.injected_ready(r));
+        if choices.is_empty() {
+            return Err(no_route());
+        }
+        if self.is_image_edit {
+            choices.retain(|r| matches!(r.provider.as_str(), "openai" | "image"));
+            if choices.is_empty() {
+                return Err(Error::bad("该模型暂无支持图生图的渠道"));
+            }
+        }
+        let image_tool = q.body["tools"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|t| t["type"] == "image_generation"));
+        if self.needs_tools {
+            choices.retain(|r| {
+                edition::current()
+                    .channels
+                    .is_none_or(|e| e.tools(&r.provider))
+            });
+            if choices.is_empty() {
+                return Err(Error::bad("该模型没有支持原生工具的渠道"));
+            }
+        }
+        choices.retain(|r| {
+            r.provider != "gpt"
+                || ((r.policy["cli_only"] != true || q.path.starts_with("/backend-api/codex/"))
+                    && (q.upstream_ws.is_none()
+                        || matches!(text(&r.policy["ws_mode"]), "ctx_pool" | "passthrough"))
+                    && (!image_tool || r.policy["image_tool"] != "disabled"))
+        });
+        if let Some(e) = &self.translation_error {
+            choices.retain(|r| r.provider == "gpt" || r.responses_upstream);
+            if choices.is_empty() {
+                return Err(e.clone());
+            }
+        }
+        if self.legacy_functions {
+            choices.retain(|r| {
+                !r.responses_upstream
+                    && !matches!(r.provider.as_str(), "gpt" | "anthropic-messages")
+            });
+            if choices.is_empty() {
+                return Err(Error::bad("该模型没有支持旧版函数调用的渠道"));
+            }
+        }
+        if kind == "chat" && int(&q.body["n"]) > 1 {
+            choices.retain(|r| {
+                !r.responses_upstream
+                    && !matches!(r.provider.as_str(), "gpt" | "anthropic-messages")
+                    && edition::current()
+                        .channels
+                        .is_none_or(|e| e.multiple_choices(&r.provider))
+            });
+            if choices.is_empty() {
+                return Err(Error::bad("该模型没有支持多份回答的渠道"));
+            }
+        }
+
+        Ok(choices)
+    }
+}
+
+// A rejection can arrive long after admission. Rebuild the remaining routes
+// under the same transaction as the circuit claim, using the current inventory
+// and permissions without acquiring a second user permit or wallet hold.
 async fn choose_probe(
     app: &App,
-    routes: &mut std::vec::IntoIter<Route>,
+    pending: &mut std::vec::IntoIter<Route>,
     overrides: &Value,
-    cache_request: Option<&Call>,
+    request: &Arc<Call>,
+    ticket: &Ticket,
+    requirements: &RouteRequirements,
 ) -> Result<(Route, Permit, Option<String>)> {
-    let mut blocked = std::collections::HashSet::<String>::new();
-    for route in routes.by_ref() {
-        if blocked.contains(&route.name)
-            || !same_budget(overrides, &route.param_override, cache_request)
-            || !app.scheduler.injected_ready(&route)
-        {
-            continue;
-        }
-        // Hold RPM provisionally until the candidate has passed both checks.
-        let Ok((route, slot)) = ProbeCandidate::reserve(app, route).permitted() else {
-            continue;
-        };
-        let name = route.name.clone();
-        let aid = (!route.injected).then_some(route.aid);
-        // Another request may have received a 429 while our first attempt
-        // was on the wire. Do not reuse that stale inventory snapshot.
-        let claim = app
-            .db
-            .run(move |c| {
-                write(c, |tx| {
-                    if let Some(id) = aid {
-                        let ready = format!(
-                            "SELECT count(*) FROM accounts base WHERE id=?1 AND channel=?3
-                             AND status='active' AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
-                             AND {READY_ACCOUNT}"
-                        );
-                        if scalar(tx, &ready, params![id, now(), name])? == 0 {
-                            return Ok(None);
-                        }
-                    }
-                    channels::claim_probe(tx, &name).map(Some)
-                })
-            })
-            .await?;
-        let Some((allowed, token)) = claim else {
-            continue;
-        };
-        if allowed {
-            route.mark_probe_dispatched();
-            return Ok((route, slot, token));
-        }
-        blocked.insert(route.name);
+    if pending.len() == 0 {
+        return Err(no_route());
     }
-    Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
+    let remaining: std::collections::HashSet<_> = pending
+        .by_ref()
+        .map(|r| scheduler::Target::from(&r))
+        .collect();
+    let worker = app.clone();
+    let q = request.clone();
+    let owner = (ticket.uid, ticket.kid, int(&ticket.group["id"]));
+    let check_ttl = ticket.price["price_rules"]["cache_write_1h_price"].is_number();
+    let overrides = overrides.clone();
+    let requirements = requirements.clone();
+    let (route, slot, token, rest) = app
+        .db
+        .run(move |c| {
+            write(c, |tx| {
+                let who = Identity::load(tx, &q, &worker)?;
+                if owner != (who.uid, who.kid, int(&who.group["id"])) {
+                    return Err(Error::conflict("请求身份或分组已改变"));
+                }
+                let model = required(&q.body, "model")?;
+                check_model(tx, &who, model)?;
+                let hint = cache_session_key(&q, &who);
+                let key = privacy::digest(&format!("{hint}:{model}"));
+                let mut choices =
+                    requirements.candidates(tx, &worker, &q, &who, "chat", Some(&key))?;
+                choices.retain(|r| {
+                    remaining.contains(&scheduler::Target::from(r))
+                        && same_budget(&overrides, &r.param_override, check_ttl.then_some(&*q))
+                });
+                if choices.is_empty() {
+                    return Err(no_route());
+                }
+                prefer_cache_session(&mut choices, &hint, None, Some(model));
+                worker.scheduler.order(&worker, &mut choices, key, None)?;
+                let mut routes = choices.into_iter();
+                let mut blocked = std::collections::HashSet::new();
+                while let Some(route) = routes.next() {
+                    if blocked.contains(&route.name) {
+                        continue;
+                    }
+                    let Ok((route, slot)) = ProbeCandidate::reserve(&worker, route).permitted()
+                    else {
+                        continue;
+                    };
+                    let (allowed, token) = channels::claim_probe(tx, &route.name)?;
+                    if allowed {
+                        return Ok((route, slot, token, routes));
+                    }
+                    blocked.insert(route.name);
+                }
+                Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
+            })
+        })
+        .await?;
+    *pending = rest;
+    route.mark_probe_dispatched();
+    Ok((route, slot, token))
 }
 pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -2052,14 +2163,21 @@ struct Invocation {
 
 // Check the translated history as well as the current tool declarations.
 // Responses and Messages can continue a tool turn without declaring it again.
+fn legacy_functions(body: &Value) -> bool {
+    !body["functions"].is_null()
+        || !body["function_call"].is_null()
+        || body["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|m| m["role"] == "function" || m["function_call"].is_object())
+        })
+}
 fn needs_tool_history(body: &Value) -> bool {
-    body["functions"].as_array().is_some_and(|v| !v.is_empty())
-        || body["function_call"].is_object()
+    legacy_functions(body)
         || body["tool_choice"] == "required"
         || body["messages"].as_array().is_some_and(|messages| {
             messages.iter().any(|m| {
-                matches!(text(&m["role"]), "tool" | "function")
-                    || m["function_call"].is_object()
+                m["role"] == "tool"
                     || m["tool_calls"]
                         .as_array()
                         .is_some_and(|calls| !calls.is_empty())
@@ -2128,7 +2246,13 @@ async fn forward(
         || cx.body["tool_choice"].is_object()
         || kind == "chat" && needs_tool_history(&body);
     let image_edit = cx.image_edit.take();
-    let is_image_edit = image_edit.is_some();
+    let requirements = RouteRequirements {
+        is_image_edit: image_edit.is_some(),
+        needs_tools,
+        translation_error,
+        legacy_functions: kind == "chat" && wire == Wire::Chat && legacy_functions(&body),
+    };
+    let admission = requirements.clone();
     let cx = request.call.clone();
     let q = cx.clone();
     let worker = app.clone();
@@ -2163,66 +2287,16 @@ async fn forward(
                         let key = privacy::digest(&format!("{hint}:{model}"));
                         (hint, key)
                     });
-                    let mut choices = routes(
-                        tx,
-                        RouteFor::User(&who.group, conversation.as_ref().map(|(_, k)| k.as_str())),
-                        model,
-                        kind,
-                        channels::load(tx)?,
-                    )
-                    .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
-                    choices.retain(|r| worker.scheduler.injected_ready(r));
-                    if choices.is_empty() {
-                        return Err(no_route());
-                    }
-                    if is_image_edit {
-                        choices.retain(|r| matches!(r.provider.as_str(), "openai" | "image"));
-                        if choices.is_empty() {
-                            return Err(Error::bad("该模型暂无支持图生图的渠道"));
-                        }
-                    }
-                    let image_tool = q.body["tools"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|t| t["type"] == "image_generation"));
-                    if needs_tools {
-                        choices.retain(|r| {
-                            edition::current()
-                                .channels
-                                .is_none_or(|e| e.tools(&r.provider))
-                        });
-                        if choices.is_empty() {
-                            return Err(Error::bad("该模型没有支持原生工具的渠道"));
-                        }
-                    }
-                    choices.retain(|r| {
-                        r.provider != "gpt"
-                            || ((r.policy["cli_only"] != true
-                                || q.path.starts_with("/backend-api/codex/"))
-                                && (q.upstream_ws.is_none()
-                                    || matches!(
-                                        text(&r.policy["ws_mode"]),
-                                        "ctx_pool" | "passthrough"
-                                    ))
-                                && (!image_tool || r.policy["image_tool"] != "disabled"))
-                    });
-                    if let Some(e) = &translation_error {
-                        choices.retain(|r| r.provider == "gpt" || r.responses_upstream);
-                        if choices.is_empty() {
-                            return Err(e.clone());
-                        }
-                    }
-                    if kind == "chat" && int(&q.body["n"]) > 1 {
-                        choices.retain(|r| {
-                            !r.responses_upstream
-                                && !matches!(r.provider.as_str(), "gpt" | "anthropic-messages")
-                                && edition::current()
-                                    .channels
-                                    .is_none_or(|e| e.multiple_choices(&r.provider))
-                        });
-                        if choices.is_empty() {
-                            return Err(Error::bad("该模型没有支持多份回答的渠道"));
-                        }
-                    }
+                    let mut choices = admission
+                        .candidates(
+                            tx,
+                            &worker,
+                            &q,
+                            &who,
+                            kind,
+                            conversation.as_ref().map(|(_, k)| k.as_str()),
+                        )
+                        .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
                     let preferred = if let Some((expected, preferred)) = &scope {
                         responses::check(&q, &who, expected)?;
                         *preferred
@@ -2355,14 +2429,10 @@ async fn forward(
     // From here on only the ticket can publish usage, including on settlement retry.
     request.reserved = true;
     const MAX_ATTEMPTS: usize = 5;
-    let mut attempts = 0usize;
+    let mut attempts = Vec::new();
     let mut upstream_failure = false;
     let mut trace;
-    let cache_request = ticket.price["price_rules"]["cache_write_1h_price"]
-        .is_number()
-        .then_some(&*cx);
     let response = loop {
-        attempts += 1;
         let mut attempt = if route.responses_upstream && wire == Wire::Responses {
             cx.body.clone()
         } else {
@@ -2423,12 +2493,23 @@ async fn forward(
             && route.provider == "openai"
             && !route.responses_upstream
             && continuation.as_ref().is_none_or(|h| h.preferred.is_none());
-        if attempts < MAX_ATTEMPTS
+        if attempts.len() + 1 < MAX_ATTEMPTS
             && (matches!(status, 401..=403 | 429) || unavailable)
             && kind == "chat"
-            && let Ok((other, acquired, token)) =
-                choose_probe(&app, &mut pending, &route.param_override, cache_request).await
+            && let Ok((other, acquired, token)) = choose_probe(
+                &app,
+                &mut pending,
+                &route.param_override,
+                &cx,
+                &ticket,
+                &requirements,
+            )
+            .await
         {
+            attempts.push(json!({
+                "channel":route.name, "status":status,
+                "id":route.aid.to_string(), "injected":route.injected
+            }));
             channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
             if unavailable
                 && let Some(s) = &mut session
@@ -2456,6 +2537,7 @@ async fn forward(
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {
+        delivered_choices: Default::default(),
         cache_writes: trace.cache_writes,
         usage_trace: if kind == "chat" {
             trace
@@ -2473,6 +2555,7 @@ async fn forward(
         permit,
         slot,
         out: Outcome {
+            attempts,
             reason: "error",
             failure_reason: None,
             http_status: None,
@@ -2611,6 +2694,25 @@ async fn forward(
             error = error.with_log_reason("上游返回空结果或缺少必要字段");
         }
         return ctx.fail(error).await;
+    }
+    if matches!(kind, "image" | "video") {
+        let delivered = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                ["url", "b64_json"]
+                    .iter()
+                    .any(|field| !text(&item[*field]).trim().is_empty())
+            })
+            .count() as i64;
+        if delivered == 0 {
+            return ctx.fail(Error::upstream("上游未返回有效的媒体结果")).await;
+        }
+        ctx.ticket.units = ctx.ticket.units.min(delivered);
+    }
+    if kind == "chat" && ctx.ticket.units > 1 && ctx.delivered_choices.is_empty() {
+        return ctx.fail(Error::upstream("上游未返回有效的回答")).await;
     }
     if ctx.ticket.price["price_rules"]["image_tokens"].is_object()
         && ctx.ticket.image_usage(&ctx.out.usage).is_none()

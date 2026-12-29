@@ -17,7 +17,7 @@ class UpstreamHttpFailure extends Failure {
     // Only forward scheduling metadata, never credentials or the response body.
     if (status === 429 && headers instanceof Headers) {
       this.limits=Object.fromEntries([...headers].filter(([name,value]) =>
-        value.length <= 128 && /^(retry-after|x-ratelimit-(reset|remaining)-(requests|tokens)|x-codex-(primary|secondary)-(used-percent|reset-at|reset-after-seconds)|anthropic-ratelimit-(requests|tokens|input-tokens|output-tokens)-(remaining|reset))$/.test(name)));
+        value.length <= 128 && /^(retry-after|x-ratelimit-(reset|remaining)-(requests|tokens)|x-codex-(primary|secondary)-(used-percent|reset-at|reset-after-seconds)|anthropic-ratelimit-(requests|tokens|input-tokens|output-tokens)-(remaining|reset)|anthropic-ratelimit-unified-(5h|7d)-(utilization|surpassed-threshold|reset))$/.test(name)));
     }
   }
 }

@@ -97,9 +97,9 @@
   const personalTop = [], adminTop = [], compactTop = {};
   const destinations = new Map(NAV.filter(n => n.fields).map(n => [n.key, n.fields]));
   destinations.set("ops", ["tab", "model", "channel", "user_id", "request_id"]);
-  destinations.set("admin", ["tab", "section", "user_id", "uid", "connect", "bind", "channel", "provider", "model", "group_id"]);
+  destinations.set("admin", ["tab", "section", "user_id", "uid", "connect", "bind", "channel", "provider", "model", "group_id", "account_id"]);
   const logDestination = ["tab", "user_id", "request_id", "api_key_id", "model", "channel", "end_reason", "hours", "latency",
-    "account_id", "injected_account_id", "account_source"];
+    "account_id", "injected_account_id", "account_source", "group_id", "failover", "switched_from"];
 
   function adminSection(query) {
     const key = query.get("tab");
@@ -134,6 +134,8 @@
     const params = new URLSearchParams();
     for (const name of fields) {
       const value = route.query.get(name);
+      if (!logs && name === "account_id" && (route.query.get("tab") !== "pool" ||
+          !route.query.get("channel") || P.userIdValue(value) == null)) continue;
       if (logs && name === "user_id") {
         if (!P.isRecordId(value)) continue;
       } else if (route.path === "admin" && (name === "user_id" || name === "uid")) {

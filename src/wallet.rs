@@ -491,7 +491,6 @@ impl Ticket {
 
         let at = now();
 
-        let max = output_limit(final_body)?;
         let units = match b.get("n") {
             None => 1,
             Some(n) => n
@@ -499,6 +498,19 @@ impl Ticket {
                 .filter(|n| (1..=1_000_000).contains(n))
                 .ok_or_else(|| Error::bad("份数必须为正整数"))?,
         };
+        // Chat's output cap applies to each choice. The prompt is shared.
+        let max = output_limit(final_body)?
+            .map(|limit| {
+                let copies = if cx.path == "/v1/chat/completions" {
+                    units
+                } else {
+                    1
+                };
+                limit
+                    .checked_mul(copies)
+                    .ok_or_else(|| Error::bad("多份回答的输出总上限过大"))
+            })
+            .transpose()?;
         let usage = Usage {
             input,
             output: max.unwrap_or(0),
@@ -657,6 +669,7 @@ impl Ticket {
 }
 
 pub struct Outcome {
+    pub attempts: Vec<Value>,
     pub reason: &'static str,
     pub failure_reason: Option<String>,
     pub http_status: Option<u16>,
@@ -756,6 +769,14 @@ impl Ticket {
         snap["group_id"] = self.group["id"].clone();
         snap["group_name"] = self.group["name"].clone();
         snap["end_reason"] = json!(out.reason);
+        if !out.attempts.is_empty() {
+            let mut attempts = out.attempts;
+            attempts.push(json!({
+                "channel":out.channel, "result":out.reason,
+                "id":out.account.to_string(), "injected":out.injected
+            }));
+            snap["attempts"] = Value::Array(attempts);
+        }
         if let Some(reason) = out.failure_reason {
             snap["failure_reason"] = json!(reason);
         }
@@ -1224,6 +1245,7 @@ mod tests {
             subscription: Value::Null,
         };
         let log = ticket.meter(Outcome {
+            attempts: Vec::new(),
             reason: "done",
             failure_reason: None,
             http_status: None,

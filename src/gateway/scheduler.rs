@@ -27,7 +27,7 @@ pub(crate) struct Scheduler {
     injected: Mutex<HashMap<String, i64>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Target {
     channel: String,
     aid: i64,

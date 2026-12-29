@@ -208,6 +208,8 @@ fn usage(u: &Value) -> Value {
     for field in [
         "prompt_cache_hit_tokens",
         "prompt_cache_miss_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
         "cache_write_tokens",
         "cache_write_tokens_details",
         "cache_creation",
@@ -973,6 +975,13 @@ mod tests {
         assert_eq!(p["tool_choice"], json!({"type":"function","name":"f"}));
     }
 
+    #[test]
+    fn responses_preserve_top_level_cache_measurements() {
+        let chat = usage(&json!({"input_tokens":100, "output_tokens":2,
+            "cache_read_input_tokens":70,"cache_creation_input_tokens":10}));
+        let u = crate::pricing::Usage::upstream(&chat, 1);
+        assert_eq!((u.input, u.read, u.write, u.output), (20, 70, 10, 2));
+    }
     #[test]
     fn completion_and_decoder_map_usage_and_tools() {
         let r = json!({"id":"resp_1","model":"m","created_at":1,"status":"completed",

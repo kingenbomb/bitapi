@@ -532,7 +532,7 @@ impl Usage {
             .or_else(|| details["cache_write_tokens"].as_i64())
             .or_else(|| v["cache_write_tokens"].as_i64());
         let mut short_ttls = short_write_split(v, details, explicit_write);
-        let ttls = (split.is_object()
+        let mut ttls = (split.is_object()
             && (short_ttls.is_none()
                 || split.get("ttl_30m_tokens").is_some()
                 || split.get("ttl_12h_tokens").is_some()))
@@ -543,28 +543,35 @@ impl Usage {
             )
         });
         let inclusive = v.get("prompt_tokens").is_some() || details.is_object();
+        let hits = v["prompt_cache_hit_tokens"].as_i64().filter(|&n| {
+            (0..=input).contains(&n)
+                && v.get("prompt_cache_miss_tokens")
+                    .is_none_or(|m| m.as_i64() == Some(input - n))
+        });
         // Conflicting inputs cannot establish a premium. In particular,
         // deriving writes from a breakdown must not displace known hits.
         let inconsistent = |write: i64| {
-            inclusive
-                && (write > input
-                    || [&details["cached_tokens"], &v["cache_read_input_tokens"]]
-                        .into_iter()
-                        .any(|count| {
-                            count.as_i64().is_some_and(|read| {
-                                (0..=input).contains(&read) && read > input - write
-                            })
-                        }))
+            hits.is_some_and(|n| n > input - write)
+                || inclusive
+                    && (write > input
+                        || [&details["cached_tokens"], &v["cache_read_input_tokens"]]
+                            .into_iter()
+                            .any(|count| {
+                                count.as_i64().is_some_and(|read| {
+                                    (0..=input).contains(&read) && read > input - write
+                                })
+                            }))
         };
-        if explicit_write.is_some_and(|w| w >= 0 && inconsistent(w))
-            || short_ttls.is_some_and(|pair| {
-                ttls.is_some()
-                    || split_total(pair).is_none_or(|n| {
-                        explicit_write.is_some_and(|total| n > total) || inconsistent(n)
-                    })
-            })
-        {
-            short_ttls = Some((-1, -1));
+        let conflict = explicit_write.is_some_and(|w| w >= 0 && inconsistent(w))
+            || (short_ttls.is_some() && ttls.is_some());
+        for pair in [&mut short_ttls, &mut ttls].into_iter().flatten() {
+            if conflict
+                || split_total(*pair).is_none_or(|n| {
+                    explicit_write.is_some_and(|total| n > total) || inconsistent(n)
+                })
+            {
+                *pair = (-1, -1);
+            }
         }
         let reported_write = explicit_write
             .or_else(|| ttls.and_then(split_total))
@@ -581,14 +588,8 @@ impl Usage {
         ]
         .into_iter()
         .filter_map(|(field, value)| value.as_i64().filter(valid_read).map(|n| (field, n)));
-        let flat = v["prompt_cache_hit_tokens"]
-            .as_i64()
-            .filter(|&n| {
-                n >= 0
-                    && n <= input - write
-                    && v.get("prompt_cache_miss_tokens")
-                        .is_none_or(|m| m.as_i64() == Some(input - n))
-            })
+        let flat = hits
+            .filter(|&n| n <= input - write)
             .map(|n| ("prompt_cache_hit_tokens", n));
         // Prefer the first positive measurement, retaining explicit zero when
         // nothing hit. The same hit may appear in multiple equivalent fields.
@@ -1659,5 +1660,18 @@ mod tests {
         let (_, amount, snap) = cost(&tariff, Usage::upstream(&usage, 1), 1.).unwrap();
         assert_eq!(snap["cache_write_ttl_valid"], false);
         assert!((amount - 0.000025).abs() < 1e-10);
+        for mut report in [
+            json!({"prompt_tokens":60,"prompt_tokens_details":{"cached_tokens":50}}),
+            json!({"prompt_tokens":60,"prompt_cache_hit_tokens":50,"prompt_cache_miss_tokens":10}),
+        ] {
+            for split in [
+                json!({"ttl_30m_tokens":0,"ttl_12h_tokens":30}),
+                json!({"ttl_5m_tokens":0,"ttl_1h_tokens":30}),
+            ] {
+                report["cache_write_tokens_details"] = split;
+                let u = Usage::upstream(&report, 1);
+                assert_eq!((u.input, u.read, u.reported_write), (10, 50, None));
+            }
+        }
     }
 }
