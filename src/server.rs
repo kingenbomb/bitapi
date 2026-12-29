@@ -34,12 +34,15 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
         );
     }
     let config = Config::from_env()?;
+    let meter_dir = std::env::var_os("BITAPI_METER_DIR").map(std::path::PathBuf::from);
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     let app = match (std::env::var_os("BITAPI_DB_DRIVER"), postgres.as_deref()) {
         (driver, Some(url)) if driver.as_deref().is_none_or(|d| d == "postgres") => {
-            App::open_postgres(config, url)?
+            App::open_target(config, Some(url), meter_dir)?
         }
-        (driver, None) if driver.as_deref().is_none_or(|d| d == "sqlite") => App::open(config)?,
+        (driver, None) if driver.as_deref().is_none_or(|d| d == "sqlite") => {
+            App::open_target(config, None, meter_dir)?
+        }
         _ => anyhow::bail!("BITAPI_DB_DRIVER 必须与 BITAPI_POSTGRES_URL 一致"),
     };
     app.release_interrupted().await?;
@@ -59,6 +62,17 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
     tokio::spawn(app.clone().pricing_worker());
     tokio::spawn(crate::pricing::official::sync::worker(app.clone()));
     tokio::spawn(app.clone().account_worker());
+    // Recover disconnected primary writes independently of slow external
+    // payment and account maintenance.
+    let metering = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if let Err(e) = metering.recover_meters().await {
+                eprintln!("Meter recovery failed: {e}");
+            }
+        }
+    });
     let jobs = app.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -71,12 +85,30 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
         }
     });
     println!("[bitapi] Rust listening on {}", listener.local_addr()?);
+    serve_until(listener, app, shutdown()).await?;
+    Ok(())
+}
+
+pub(crate) async fn serve_until(
+    listener: tokio::net::TcpListener,
+    app: App,
+    stopping: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let tasks = app.gateway_shutdown.clone();
+    let gate = tasks.clone();
     axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown())
+    .with_graceful_shutdown(async move {
+        stopping.await;
+        gate.send_replace(true);
+    })
     .await?;
+    // Axum no longer owns upgraded sockets or workers whose clients left.
+    // Keep each request's existing upstream deadline and let it finish the
+    // durable meter handoff. A second, shorter timer could lose that meter.
+    tasks.closed().await;
     Ok(())
 }
 

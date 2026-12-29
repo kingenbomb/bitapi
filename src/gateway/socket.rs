@@ -139,6 +139,7 @@ impl Session {
         let (app, route) = (app.clone(), route.clone());
         let stream = async_stream::stream! {
             let mut deadline=Clock::now()+idle;
+            let mut reusable = keep;
             while let Ok(Some(Ok(msg)))=timeout_at(deadline,socket.next()).await {
                 let parsed=match msg {
                     Message::Text(s)=>serde_json::from_str::<Value>(&s),
@@ -152,14 +153,20 @@ impl Session {
                 let done=codex::terminal(&value);
                 let frame=Bytes::from(codex::frame(&value));
                 let Ok(done)=done else {
+                    reusable = false;
                     if let Some(until) = cooldown::websocket_error(&value, now()) {
                         diagnostics::rejected(&app, &route, 429, Some(until)).await;
                     }
                     yield Ok::<_,std::io::Error>(frame);
+                    // Only the bounded usage tail reader polls after a bare
+                    // error. A following response.failed may carry the 429.
+                    if value["type"] == "error" && value["response"].is_null() {
+                        continue;
+                    }
                     break
                 };
                 if done {
-                    if keep {
+                    if reusable {
                         *session.0.lock().await=Some(Idle{key,socket});
                     }
                     yield Ok::<_,std::io::Error>(frame);

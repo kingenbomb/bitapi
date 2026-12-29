@@ -1397,6 +1397,233 @@ async fn maintenance_replays_only_mature_events_once_at_the_frozen_price() {
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
 }
 
+// The SQLite cases always stay local. Only the explicitly ignored PG test
+// passes a disposable database created by test_database.
+async fn exercise_local_meter_recovery(restart: bool, postgres: Option<url::Url>) {
+    fn open(dir: &Path, postgres: Option<&url::Url>) -> App {
+        match postgres {
+            Some(url) => App::open_postgres(config(dir), url.as_str()).unwrap(),
+            None => App::open(config(dir)).unwrap(),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), postgres.as_ref());
+    let mock = Mock::default();
+    let m = mock.clone();
+    let upstream = spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(move |h, Json(b): Json<Value>| async move { m.respond(h, b).await }),
+    ))
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let service = router(app.clone());
+    let worker = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            service.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let session = value(
+        client
+            .post(format!("{root}/api/login"))
+            .json(&json!({"email":"admin@example.org","password":"only-test-pass"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mut s = TestSite {
+        root,
+        app,
+        admin: session["token"].as_str().unwrap().to_owned(),
+        key: "sk-fixture-primary".into(),
+        client,
+        mock,
+        _dir: dir,
+        postgres,
+    };
+    s.post(
+        "admin/channels",
+        json!({"name":"demo","type":"openai","base_url":format!("{upstream}/v1"),
+            "api_key":"fake-upstream","account":{"group_ids":[1]},"models":["local"],
+            "model_map":{"local":"upstream"}}),
+    )
+    .await;
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","billing_mode":"token","input_price":1000,
+            "output_price":2000,"cache_read_price":500}),
+    )
+    .await;
+    s.app
+        .db
+        .run(|c| {
+            db::write(c, |tx| {
+                tx.execute_batch(
+                    "UPDATE groups SET billing_policy='balance';
+                     INSERT INTO users(id,email,password_hash,group_id,aff_code,created_at)
+                     VALUES(2,'other@example.org','-',1,'OTHER',unixepoch());
+                     INSERT INTO api_keys(user_id,key,name,created_at)
+                     VALUES(1,'sk-fixture-primary','primary',unixepoch()),
+                           (2,'sk-fixture-other','other',unixepoch());",
+                )?;
+                tx.execute_batch(if tx.is_postgres() {
+                    // Fail at commit, after the UPDATE has found its hold.
+                    // Other users and all unrelated writes stay available.
+                    "CREATE FUNCTION fail_meter_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'simulated meter outage'; END $$;
+                     CREATE CONSTRAINT TRIGGER block_meter AFTER UPDATE ON wallet_holds
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                     WHEN (NEW.user_id=1 AND NEW.state='pending')
+                     EXECUTE FUNCTION fail_meter_handoff();"
+                } else {
+                    "CREATE TRIGGER block_meter BEFORE UPDATE OF state ON wallet_holds
+                     WHEN NEW.user_id=1 AND NEW.state='pending'
+                     BEGIN SELECT RAISE(ABORT,'simulated meter outage'); END;"
+                })
+            })
+        })
+        .await
+        .unwrap();
+    for uid in [1, 2] {
+        s.post(
+            &format!("admin/users/{uid}/balance"),
+            json!({"amount":1,"notes":"fixture"}),
+        )
+        .await;
+    }
+
+    let response = s.call("offline", "hi", false, 50).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    if s.postgres.is_some() {
+        // An unsuccessful replay must neither release the hold as interrupted
+        // nor acknowledge the delivery while the primary still rejects it.
+        assert!(s.app.release_interrupted().await.is_err());
+    }
+    let hold = s.get("wallet?query=offline").await;
+    assert_eq!(hold["items"][0]["state"], "held");
+    close(&hold["items"][0]["reserved"], 0.101);
+    let stalled = s.get("billing").await;
+    assert_eq!(stalled["meter_pending"], true);
+    close(&stalled["available"], 0.);
+    close(&stalled["gift_available"], 0.);
+    let adjustment = s
+        .client
+        .post(format!("{}/api/admin/users/1/balance", s.root))
+        .bearer_auth(&s.admin)
+        .json(&json!({"amount":-0.85,"notes":"test"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adjustment.status(), StatusCode::BAD_REQUEST);
+    close(&s.get("billing").await["balance"], 1.);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.);
+    assert_eq!(s.get("ledger?reason=usage").await["total"], 0);
+    let blocked = s.call("blocked", "hi", false, 1).send().await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(blocked.text().await.unwrap().contains("等待安全入账"));
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(s.get("wallet?query=blocked").await["total"], 0);
+    // Request IDs are scoped to the payer, including during a local backlog.
+    s.key = "sk-fixture-other".into();
+    value(s.call("offline", "hi", false, 50).send().await.unwrap()).await;
+    s.key = "sk-fixture-primary".into();
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","billing_mode":"per_request","per_request_price":0.09}),
+    )
+    .await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute_batch(if c.is_postgres() {
+                "DROP TRIGGER block_meter ON wallet_holds; DROP FUNCTION fail_meter_handoff()"
+            } else {
+                "DROP TRIGGER block_meter"
+            })
+        })
+        .await
+        .unwrap();
+    if restart {
+        // Stop the first HTTP worker before reopening the same on-disk data.
+        stop.send(()).unwrap();
+        worker.await.unwrap();
+        drop(s.app);
+        s.app = open(s._dir.path(), s.postgres.as_ref());
+        s.app.release_interrupted().await.unwrap();
+        s.root = spawn(router(s.app.clone())).await;
+    } else {
+        s.app.maintain().await.unwrap();
+    }
+    let receipt = s.get("ops/funds/1?view=holds&query=offline").await;
+    let row = &receipt["items"][0];
+    assert_eq!(row["state"], "settled");
+    assert_eq!(row["recovered_by"], 0);
+    assert_eq!(row["id"], hold["items"][0]["id"]);
+    close(&row["paid"], 0.30);
+    assert_eq!(row["token_source"], "upstream");
+    assert_eq!(row["output_tokens"], 50);
+    let recovered = s.get("billing").await;
+    assert_eq!(recovered["meter_pending"], false);
+    close(&recovered["available"], 0.70);
+    s.app.maintain().await.unwrap();
+    let duplicate = s.call("offline", "hi", false, 50).send().await.unwrap();
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    close(&s.get("billing").await["balance"], 0.70);
+    close(&s.get("billing").await["reserved"], 0.);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 0.30);
+    assert_eq!(s.get("ledger?reason=usage").await["total"], 1);
+    s.app
+        .db
+        .run(|c| {
+            for uid in [1, 2] {
+                assert_eq!(
+                    db::scalar(c, "SELECT count(*) FROM usage_logs WHERE user_id=? AND billing_mode<>'unmetered'", [uid])?,
+                    1
+                );
+                let account = db::one(c, "SELECT balance FROM users WHERE id=?", [uid])?;
+                close(&account["balance"], 0.70);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    value(s.call("restored", "hi", false, 50).send().await.unwrap()).await;
+    close(&s.get("billing").await["balance"], 0.61);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn local_meter_recovery_by_maintenance_isolated_by_payer() {
+    exercise_local_meter_recovery(false, None).await;
+}
+
+#[tokio::test]
+async fn local_meter_recovery_precedes_restart_release() {
+    exercise_local_meter_recovery(true, None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires BITAPI_PG_TEST_URL on a disposable PostgreSQL 16+ server"]
+async fn postgres_local_meter_recovery_after_primary_commit_failure() {
+    let target = test_database(&std::env::var("BITAPI_PG_TEST_URL").unwrap()).await;
+    exercise_local_meter_recovery(true, Some(target)).await;
+}
+
 #[tokio::test]
 async fn translations_keep_tools_cache_counters_and_stream_terminators() {
     let s = TestSite::new().await;
@@ -5755,6 +5982,16 @@ async fn native_authorization_single_use_and_streaming() {
                             stream.send(Message::Text(error.to_string().into())).await.unwrap();
                             break;
                         }
+                        if id==5 && turn==0 {
+                            let bare=json!({"type":"error","error":{"message":"upstream failed"}});
+                            let failed=json!({"type":"response.failed","response":{"status":"failed",
+                                "error":{"code":"rate_limit_exceeded","resets_in_seconds":90},
+                                "usage":{"input_tokens":23,"output_tokens":7,"total_tokens":30}}});
+                            for event in [bare,failed] {
+                                stream.send(Message::Text(event.to_string().into())).await.unwrap();
+                            }
+                            break;
+                        }
                         assert_eq!(payload["tools"][0]["name"],"store__lookup");
                         assert!(payload.get("metadata").is_none());
                         assert!(payload.get("max_output_tokens").is_none());
@@ -5879,7 +6116,8 @@ async fn native_authorization_single_use_and_streaming() {
         );
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
         assert_eq!(posts.load(Ordering::SeqCst), 2);
-        assert_eq!(sessions.load(Ordering::SeqCst), 5);
+        // The turn following a failed passthrough socket must use a new connection.
+        assert_eq!(sessions.load(Ordering::SeqCst), 6);
         assert_eq!(spark_requests.load(Ordering::SeqCst), 1);
         let keys = cache_keys.lock().unwrap();
         assert_eq!(keys.len(), 3);
@@ -6355,39 +6593,49 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
         assert_eq!(h["ignored_output_limit"], 12);
     }
 
-    // A later turn on the same upgraded connection can be rate-limited
-    // independently of the handshake and previous successful response.
-    let started = bit_api::now();
-    let turn = json!({"type":"response.create","model":"local","input":"limited",
-        "max_output_tokens":12,"prompt_cache_key":"second"});
-    socket
-        .send(Message::Text(turn.to_string().into()))
-        .await
-        .unwrap();
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(6), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-    assert_eq!(reply["type"], "error", "{reply}");
-    let row = s.get(&format!("admin/pool/accounts/{aid}")).await;
-    let until = row["account"]["upstream_until"].as_i64().unwrap();
-    assert!((started + 60..=bit_api::now() + 60).contains(&until));
-    assert_eq!(row["account"]["schedulable"], false);
-    close(&s.get("me").await["balance"], before - 0.12);
+    // First the reused connection reports 429 directly. On the next
+    // connection only response.failed carries the cooldown and usage.
+    for delay in [60, 90] {
+        let started = bit_api::now();
+        let turn = json!({"type":"response.create","model":"local","input":"limited",
+            "max_output_tokens":12,"prompt_cache_key":"second"});
+        socket
+            .send(Message::Text(turn.to_string().into()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(6), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "error", "{reply}");
+        let row = s.get(&format!("admin/pool/accounts/{aid}")).await;
+        let until = row["account"]["upstream_until"].as_i64().unwrap();
+        assert!((started + delay..=bit_api::now() + delay).contains(&until));
+        assert_eq!(row["account"]["schedulable"], false);
+        close(&s.get("me").await["balance"], before - 0.12);
+        if delay == 90 {
+            let page = s.get("usage").await;
+            let log = &page["recent"][0];
+            assert_eq!(log["pricing_snapshot"]["end_reason"], "error", "{log}");
+            assert_eq!(log["token_source"], "upstream");
+            assert_eq!(log["input_tokens"], 23);
+            assert_eq!(log["output_tokens"], 7);
+        }
 
-    // Expire only this fixture's cooldown before the separate RPM probe.
-    s.app
-        .db
-        .run(move |c| {
-            c.execute(
-                "UPDATE accounts SET upstream_until=0,upstream_reason='' WHERE id=? AND upstream_until=?",
-                rusqlite::params![aid, until],
-            )
-        })
-        .await
-        .unwrap();
+        // Expire only this fixture's cooldown before the next scenario.
+        s.app
+            .db
+            .run(move |c| {
+                c.execute(
+                    "UPDATE accounts SET upstream_until=0,upstream_reason='' WHERE id=? AND upstream_until=?",
+                    rusqlite::params![aid, until],
+                )
+            })
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

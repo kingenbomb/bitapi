@@ -122,6 +122,9 @@ struct ErrorInfo {
     // Internal meter for an unsuccessful collected Responses stream.
     // Never included in the public error response.
     upstream_usage: Option<Value>,
+    // In-band errors have an HTTP 200 envelope. Only explicit server
+    // failures should increment the channel's circuit breaker.
+    in_band_channel_fault: Option<bool>,
     duplicate_request: bool,
     retry_until: Option<i64>,
 }
@@ -326,11 +329,14 @@ pub struct App {
     setup: Arc<Mutex<Option<String>>>,
     throttle: Arc<Mutex<HashMap<String, Vec<i64>>>>,
     recovery: Arc<Mutex<wallet::PendingRecovery>>,
+    meters: Arc<wallet::Journal>,
+    meter_recovery: Arc<tokio::sync::Mutex<()>>,
     order_cursor: Arc<tokio::sync::Mutex<payment::ReconcileRange>>,
     client: reqwest::Client,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     active: Arc<Mutex<HashMap<String, i64>>>,
     scheduler: Arc<gateway::scheduler::Scheduler>,
+    gateway_shutdown: tokio::sync::watch::Sender<bool>,
     backup_lock: Arc<Mutex<()>>,
     official_sync: Arc<tokio::sync::Mutex<()>>,
     alerts: Arc<alerts::Alerts>,
@@ -354,6 +360,9 @@ impl App {
         guard::serve(self).await
     }
     pub async fn maintain(&self) -> Result<()> {
+        if let Err(e) = self.recover_meters().await {
+            eprintln!("Meter recovery failed: {e}");
+        }
         if let Ok(mut limits) = self.throttle.lock() {
             gateway::prune_throttles(&mut limits, now());
         }
@@ -392,19 +401,37 @@ impl App {
             })
             .await
     }
+    async fn recover_meters(&self) -> Result<()> {
+        if !self.meters.needs_recovery() {
+            return Ok(());
+        }
+        let _guard = self.meter_recovery.lock().await;
+        let local = self.meters.clone();
+        let disk = tokio::task::spawn_blocking(move || local.repair())
+            .await
+            .map_err(|_| Error::internal())?;
+        let journal = self.meters.clone();
+        // Even if the local volume is still unavailable the primary may
+        // have recovered. Do not postpone protecting the outstanding cost.
+        self.db.run(move |c| journal.recover(c)).await?;
+        disk
+    }
     pub async fn release_interrupted(&self) -> Result<()> {
-        self.db.run(|c|{
-            c.execute("UPDATE wallet_holds SET state='released',released=reserved,released_at=?,release_reason='restart' WHERE state='held' AND released_at IS NULL",[now()])?;
-            Ok(())
-        }).await
+        let _guard = self.meter_recovery.lock().await;
+        let journal = self.meters.clone();
+        self.db.run(move |c| journal.release_interrupted(c)).await
     }
     pub fn open(cfg: Config) -> anyhow::Result<Self> {
-        Self::open_target(cfg, None)
+        Self::open_target(cfg, None, None)
     }
     pub fn open_postgres(cfg: Config, url: &str) -> anyhow::Result<Self> {
-        Self::open_target(cfg, Some(url))
+        Self::open_target(cfg, Some(url), None)
     }
-    fn open_target(mut cfg: Config, postgres: Option<&str>) -> anyhow::Result<Self> {
+    fn open_target(
+        mut cfg: Config,
+        postgres: Option<&str>,
+        meter_dir: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let reuse = opt("REQUIRE_EXISTING_DB", "") == "1";
         if reuse && postgres.is_none() {
             anyhow::ensure!(
@@ -417,7 +444,7 @@ impl App {
         if let Some(p) = cfg.path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let db = match postgres {
+        let mut db = match postgres {
             Some(url) => db::Db::postgres(
                 url,
                 &cfg.group,
@@ -450,8 +477,25 @@ impl App {
         );
         let vault = Arc::new(privacy::Vault::open(&cfg.path, postgres, reuse)?);
         let capacity = db.startup(|c| disk::Capacity::read(c, &vault))?;
+        let base = if let Some(dir) = meter_dir {
+            anyhow::ensure!(
+                dir.is_absolute() && dir.is_dir(),
+                "BITAPI_METER_DIR 必须是已挂载的绝对目录"
+            );
+            dir.join(
+                cfg.path
+                    .file_name()
+                    .ok_or_else(|| anyhow::anyhow!("BITAPI_DB 缺少文件名"))?,
+            )
+        } else {
+            cfg.path.clone()
+        };
+        let meters = wallet::Journal::open(&base)?;
+        db.meters = Some(meters.clone());
         Ok(Self {
             vault,
+            meters,
+            meter_recovery: Default::default(),
             capacity: Arc::new(Mutex::new(capacity)),
             guard: Default::default(),
             db,
@@ -472,6 +516,7 @@ impl App {
             order_cursor: Default::default(),
             active: Default::default(),
             scheduler: Default::default(),
+            gateway_shutdown: tokio::sync::watch::Sender::new(false),
             backup_lock: Default::default(),
             official_sync: Default::default(),
             alerts: Arc::new(alerts::Alerts::configured()),

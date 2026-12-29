@@ -376,7 +376,8 @@
         if (!count && catalog.allow_custom === false) return "此账号当前没有可测试的对话模型。";
         return count ? "可选 " + count + " 个型号 · " + verified + " 个已验证。" + (catalog.allow_custom ? "可选择或输入模型 ID 测试。" : "") : "暂无模型目录，点击“检测可用模型”同步上游。";
       };
-      const batch = reactive({ show: false, action: "", pool_kind: null, targets: [], running: false, error: "", done: 0, singleDelete: false, edit: false });
+      const batch = reactive({ show: false, action: "", pool_kind: null, targets: [], ready: false, submitted: false, running: false, error: "", done: 0, singleDelete: false, edit: false });
+      const canRunBatch = computed(() => batch.show && batch.ready && !batch.submitted);
       const failedResults = ref([]);
       const batchPageSize = 100, targetPage = ref(1), failurePage = ref(1);
       const batchPage = (items, page) => items.slice((page - 1) * batchPageSize, page * batchPageSize);
@@ -782,8 +783,16 @@
       let selectionSeq = 0;
       // Clear, manual checks and failed-only retries all replace the selection.
       // Invalidate synchronously, even if a preview has already resolved.
-      watch(selected, () => { selectionSeq++; selectingAll.value = false; }, { flush: "sync" });
+      watch(selected, () => {
+        selectionSeq++;
+        selectingAll.value = false;
+        if (batch.show && !batch.singleDelete && !batch.submitted) {
+          batch.ready = false;
+          batch.error = "已选账号发生变化，请关闭预览并重新选择。";
+        }
+      }, { flush: "sync" });
       const selectAllResults = async () => {
+        if (batch.show || selectingAll.value) return;
         const seq = ++selectionSeq, snapshot = JSON.stringify(filters);
         const current = () => !destroyed && seq === selectionSeq && snapshot === JSON.stringify(filters);
         selectingAll.value = true;
@@ -885,9 +894,13 @@
         catch (e) { msg.error(e.message); } finally { busy.delete(row.id); await reload(); }
       };
       const openBatch = async (action, ids = null) => {
+        if (batch.running || selectingAll.value) return;
+        const chosen = (ids || selected.value).slice();
+        if (!chosen.length) return;
         const seq = ++batchRequestSeq;
         const current = () => !destroyed && seq === batchRequestSeq && batch.show;
         batch.action = action; batch.targets = []; failedResults.value = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
+        batch.ready = false; batch.submitted = false;
         batch.pool_kind = filters.pool_kind;
         batch.singleDelete = action === "delete" && ids?.length === 1;
         targetPage.value = failurePage.value = 1;
@@ -897,7 +910,7 @@
         }
         batch.show = true; busy.add("preview");
         try {
-          const chosen = ids || selected.value.slice(), targets = [];
+          const targets = [];
           for (let start = 0; start < chosen.length; start += 500) {
             const page = await api("POST", root + "/preview", {
               ids: chosen.slice(start, start + 500), filters: { pool_kind: batch.pool_kind },
@@ -906,10 +919,20 @@
             targets.push(...page.targets);
           }
           batch.targets = targets;
+          // Preview joins against live accounts. A deletion while choosing
+          // across pages must not silently shrink the confirmed operation.
+          const remaining = new Set(chosen.map(String));
+          if (remaining.size !== chosen.length || targets.length !== chosen.length ||
+              !targets.every(row => remaining.delete(String(row.id)))) {
+            batch.error = "已选择 " + nf(chosen.length) + " 个账号，预览返回 " + nf(targets.length) +
+              " 个，账号范围不一致。请关闭预览并重新选择。";
+          }
+          batch.ready = !batch.error;
         } catch (e) { if (current()) batch.error = e.message; }
         finally { if (seq === batchRequestSeq) busy.delete("preview"); }
       };
       const runBatch = async () => {
+        if (!canRunBatch.value) return;
         const changes = {};
         if (batch.edit) {
           for (const key of Object.keys(batchFields)) if (batchFields[key]) changes[key] = batchForm[key];
@@ -919,8 +942,8 @@
             return;
           }
         }
-        const succeeded = new Set();
-        batch.running = true; batch.error = "";
+        const succeeded = new Set(), selection = selected.value;
+        batch.submitted = true; batch.running = true; batch.error = "";
         try {
           const chunkSize = ["sync", "usage", "refresh", "test", "privacy", "balance"].includes(batch.action) ? 1 : 100;
           for (let start = 0; start < batch.targets.length; start += chunkSize) {
@@ -936,9 +959,11 @@
         } catch (e) {
           batch.error = e.message;
         } finally {
-          const ids = batch.singleDelete ? selected.value : batch.targets.map(row => row.id);
-          selected.value = ids.filter(id => !succeeded.has(id));
-          allResults.value = false;
+          if (selection === selected.value) {
+            const ids = batch.singleDelete ? selection : batch.targets.map(row => row.id);
+            selected.value = ids.filter(id => !succeeded.has(id));
+            allResults.value = false;
+          }
           await reload();
           batch.running = false;
         }
@@ -1081,7 +1106,7 @@
         catch (e) { msg.error(e.message); } finally { pausing.saving = false; }
       };
       const exportAccounts = async () => {
-        if (busy.has("export")) return;
+        if (busy.has("export") || selectingAll.value) return;
         busy.add("export");
         try {
           const body = selected.value.length ? { ids: selected.value.slice(), filters: { pool_kind: filters.pool_kind } } : { filters: { ...filters } };
@@ -1141,7 +1166,7 @@
         { key: "usage", label: "刷新上游用量窗口", disabled: !r.can_usage },
         { key: "privacy", label: "关闭上游模型训练", disabled: !r.can_privacy },
         { key: "pause_temp", label: "临时暂停调度" }, { key: "reset_quota", label: "重置本站额度" },
-        { type: "divider", key: "divider" }, { key: "delete", label: "删除账号" },
+        { type: "divider", key: "divider" }, { key: "delete", label: "删除账号", disabled: selectingAll.value },
       ];
       const stateLabel = P.poolStateLabel;
       const capacity = (used, limit) => (used ?? 0) + " / " + (limit || "不限");
@@ -1255,7 +1280,7 @@
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
         reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, closeEditor, editorDirty, saveEditor,
-        openBatch, runBatch, openDetails, accountLogs, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
+        openBatch, runBatch, canRunBatch, openDetails, accountLogs, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
         saveProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
     template: `
@@ -1263,7 +1288,7 @@
   <AdminIntro title="号池管理" :note="filters.pool_kind==='account' ? '管理账号、调度与上游用量。点击名称可查看账号资料。' : '管理 API Key 的库存与调度。点击名称可查看用量和调用详情。'">
     <n-button secondary :loading="loading" @click="reload(true)">刷新</n-button>
     <n-button v-if="showGpt" secondary @click="queueVisibleSync(rows,true)">同步当前页 GPT 账号</n-button>
-    <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :loading="busy.has('export')">导出</n-button></template>
+    <n-popconfirm @positive-click="exportAccounts"><template #trigger><n-button secondary :disabled="selectingAll" :loading="busy.has('export')">导出</n-button></template>
       导出{{ selected.length ? '选中的 '+selected.length+' 个账号' : '当前筛选的全部账号' }}，文件包含访问凭据，请妥善保管。
     </n-popconfirm>
     <n-button v-if="showGpt" secondary @click="openOAuth()">GPT OAuth 授权</n-button>
@@ -1325,11 +1350,11 @@
       <div><strong>{{ allResults ? '已选择全部筛选结果' : '已选择' }} {{ nf(selected.length) }} 个账号</strong>
         <n-button v-if="!allResults && total>selected.length" text size="small" :loading="selectingAll" @click="selectAllResults">选择全部 {{ nf(total) }} 个结果</n-button>
         <n-button text size="small" @click="clearSelection">清空</n-button></div>
-      <n-space :size="6"><n-button size="small" @click="openBatch('resume')">启用</n-button><n-button size="small" @click="openBatch('pause')">停用</n-button>
-        <n-button size="small" @click="openBatch('refresh')">刷新凭据</n-button><n-button size="small" @click="openBatch('recover')">恢复状态</n-button>
-        <n-button size="small" @click="openBatch('test')">测试</n-button><n-button size="small" type="primary" secondary @click="openBatch('edit')">批量编辑</n-button>
-        <n-button v-if="showGpt" size="small" @click="openBatch('sync')">同步 GPT 账号</n-button>
-        <n-button size="small" type="error" secondary @click="openBatch('delete')">删除</n-button></n-space>
+      <n-space :size="6"><n-button size="small" :disabled="selectingAll" @click="openBatch('resume')">启用</n-button><n-button size="small" :disabled="selectingAll" @click="openBatch('pause')">停用</n-button>
+        <n-button size="small" :disabled="selectingAll" @click="openBatch('refresh')">刷新凭据</n-button><n-button size="small" :disabled="selectingAll" @click="openBatch('recover')">恢复状态</n-button>
+        <n-button size="small" :disabled="selectingAll" @click="openBatch('test')">测试</n-button><n-button size="small" type="primary" secondary :disabled="selectingAll" @click="openBatch('edit')">批量编辑</n-button>
+        <n-button v-if="showGpt" size="small" :disabled="selectingAll" @click="openBatch('sync')">同步 GPT 账号</n-button>
+        <n-button size="small" type="error" secondary :disabled="selectingAll" @click="openBatch('delete')">删除</n-button></n-space>
     </div>
     <n-empty v-if="!rows.length && !loading && !error" style="padding:44px 0"
       :description="hasFilters?'没有匹配的记录':filters.pool_kind==='key'?'还没有添加 Key':'还没有添加账号'">
@@ -1399,9 +1424,9 @@
   </n-modal>
 
   <n-modal v-model:show="batch.show" preset="card" :title="ACTION[batch.action]+' · 操作预览'" class="pool-editor-modal" :mask-closable="!batch.running" :close-on-esc="!batch.running" :closable="!batch.running">
-    <n-alert :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span><span v-if="batch.action==='test'">逐个测试所选账号，含共享 Key。测试会消耗上游额度。</span></n-alert>
+    <n-alert v-if="canRunBatch" :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span><span v-if="batch.action==='test'">逐个测试所选账号，含共享 Key。测试会消耗上游额度。</span></n-alert>
     <n-alert v-if="batch.error" type="error" :show-icon="false" style="margin-top:12px">{{ batch.error }}</n-alert>
-    <div v-if="batch.edit && !batch.done" class="pool-batch-fields">
+    <div v-if="batch.edit && canRunBatch" class="pool-batch-fields">
       <p>只修改勾选的字段，其他设置保持原值。</p>
       <div v-for="key in ['priority','concurrency','rate_multiplier','quota_daily_limit']" :key="key"><n-checkbox v-model:checked="batchFields[key]">{{ {priority:'优先级',concurrency:'最大并发',rate_multiplier:'账号倍率',quota_daily_limit:'每日成本额度'}[key] }}</n-checkbox><n-input-number v-model:value="batchForm[key]" :disabled="!batchFields[key]" :min="0"/></div>
       <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple filterable clearable :disabled="!batchFields.group_ids" :options="batchGroups" placeholder="仅可选各渠道共有分组，留空清除绑定"/></div>
@@ -1412,9 +1437,10 @@
     <n-pagination v-if="batch.targets.length>batchPageSize" v-model:page="targetPage" :page-size="batchPageSize" :item-count="batch.targets.length" :page-slot="5" aria-label="操作预览分页"/>
     <n-progress v-if="batch.running || batch.done" type="line" :percentage="batch.targets.length ? Math.round(batch.done/batch.targets.length*100) : 0"/>
     <p v-if="batch.done">已完成 {{ nf(batch.done) }} / {{ nf(batch.targets.length) }} · 成功 {{ nf(batch.done-failedResults.length) }} · 失败 {{ nf(failedResults.length) }}</p>
+    <p v-if="batch.submitted && !batch.running && batch.done<batch.targets.length">还有 {{ nf(batch.targets.length-batch.done) }} 个账号未确认执行结果，请先核对账号状态再重新预览。</p>
     <div v-if="failedResults.length" class="pool-operation-results"><div v-for="r in visibleFailures" :key="r.id">#{{ r.id }} · {{ r.message }}</div></div>
     <n-pagination v-if="failedResults.length>batchPageSize" v-model:page="failurePage" :page-size="batchPageSize" :item-count="failedResults.length" :page-slot="5" aria-label="失败结果分页"/>
-    <template #footer><n-space justify="end"><n-button :disabled="batch.running" @click="batch.show=false">{{ batch.done ? '关闭' : '取消' }}</n-button><n-button v-if="!batch.done" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!batch.targets.length || busy.has('preview')" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button></n-space></template>
+    <template #footer><n-space justify="end"><n-button :disabled="batch.running" @click="batch.show=false">{{ batch.submitted ? '关闭' : '取消' }}</n-button><n-button v-if="!batch.submitted || batch.running" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!canRunBatch" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button></n-space></template>
   </n-modal>
 
   <n-modal v-model:show="test.show" preset="card" title="账号测试" class="pool-editor-modal" :mask-closable="!test.running" :close-on-esc="false" @esc="closeTestOnEsc" :closable="!test.running">

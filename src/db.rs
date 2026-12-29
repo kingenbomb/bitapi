@@ -26,6 +26,7 @@ const BOOKING_CAPACITY: usize = 128;
 
 #[derive(Clone)]
 pub struct Db {
+    pub(crate) meters: Option<Arc<crate::wallet::Journal>>,
     target: Arc<Target>,
     pool: Arc<Mutex<Vec<Connection>>>,
     slots: Arc<Semaphore>,
@@ -47,7 +48,9 @@ fn connect(target: &Target) -> Result<Connection> {
     };
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(10))?;
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+    // A committed primary receipt permits deletion from the local journal.
+    // Do not acknowledge a less durable write than the journal itself.
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     Ok(conn)
 }
 impl Db {
@@ -161,6 +164,7 @@ impl Db {
             1
         };
         Ok(Self {
+            meters: None,
             target: Arc::new(target),
             pool: Arc::new(Mutex::new(vec![c])),
             slots: Arc::new(Semaphore::new(DB_SLOTS)),
@@ -305,10 +309,11 @@ impl Db {
                 let mut pool = db.pool.lock().map_err(|_| Error::internal())?;
                 std::iter::from_fn(|| pool.pop()).find(Connection::is_autocommit)
             };
-            let c = match conn {
+            let mut c = match conn {
                 Some(c) => c,
                 None => connect(&db.target)?,
             };
+            c.bind_meters(db.meters.clone());
             let before = c.total_changes();
             let result = f(&c);
             // After an acknowledged write a new reader must not join an

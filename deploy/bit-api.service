@@ -18,6 +18,8 @@ EnvironmentFile=-/opt/bit-api/.env
 ExecStart=/opt/bit-api/target/release/bit-api
 Restart=always
 RestartSec=3
+# 允许已断开客户端的流收尾并完成计量交接。
+TimeoutStopSec=300s
 # 2026-09-05 的事故:fd 撞 1024 把站点打死。每条流式请求两个 fd 起步,别用默认值。
 LimitNOFILE=65536
 # 与 deploy/journald@bit-api.conf 配套，单独轮转本项目的日志。

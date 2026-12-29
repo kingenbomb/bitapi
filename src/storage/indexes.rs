@@ -1,9 +1,17 @@
 //! Non-unique query indexes only. Constraints, triggers and derived tables
 //! remain part of the schema transaction.
-use super::Pg;
+use super::{
+    Pg,
+    postgres::{CONNECT_LIMIT, connect_session},
+};
 use crate::pool;
 use anyhow::{Context, ensure};
-use tokio_postgres::{Client, NoTls, error::SqlState};
+use std::time::Duration;
+use tokio::time::timeout;
+use tokio_postgres::{Client, error::SqlState};
+
+// Keep the server's full 30-minute budget for each individual operation.
+const INDEX_LIMIT: Duration = Duration::from_secs(30 * 60 + 5);
 
 pub(crate) fn definitions(postgres: bool) -> String {
     format!(
@@ -68,22 +76,16 @@ async fn pending<'a>(client: &Client, sql: &'a str) -> anyhow::Result<Vec<(&'a s
 pub(crate) async fn prepare(url: &str) -> anyhow::Result<()> {
     // A session outside the pool and outside the business transaction. A
     // session-level lock serializes the CLI and server without blocking writers.
-    let (client, conn) = Pg::config(url)?
-        .application_name("bit-api-indexes")
-        .connect(NoTls)
-        .await?;
-    tokio::spawn(conn);
-    client
-        .batch_execute(
-            "SET search_path TO bitapi; SET jit=off; SET lock_timeout='30s';
-         SET statement_timeout='30min'; SET max_parallel_maintenance_workers=0",
-        )
-        .await?;
-    let check = client.query_one(
+    let mut config = Pg::config(url)?;
+    config.application_name("bit-api-indexes");
+    let setup = "SET search_path TO bitapi; SET jit=off; SET lock_timeout='30s';
+         SET statement_timeout='30min'; SET max_parallel_maintenance_workers=0";
+    let (client, _driver) = connect_session(config, setup, CONNECT_LIMIT).await?;
+    let check = timeout(INDEX_LIMIT, client.query_one(
         "SELECT current_setting('server_version_num')::integer >= 160000,
                 to_regclass('bitapi.usage_daily') IS NOT NULL AND to_regclass('bitapi.usage_totals') IS NOT NULL,
                 pg_try_advisory_lock(186699102,3)", &[]
-    ).await?;
+    )).await??;
     ensure!(check.get::<_, bool>(0), "需要 PostgreSQL 16 或更高版本");
     ensure!(
         check.get::<_, bool>(1),
@@ -92,14 +94,16 @@ pub(crate) async fn prepare(url: &str) -> anyhow::Result<()> {
     ensure!(check.get::<_, bool>(2), "已有建索引任务在运行");
 
     let sql = definitions(true);
-    let plan = pending(&client, &sql).await?;
+    let plan = timeout(INDEX_LIMIT, pending(&client, &sql)).await??;
     let built = plan.len();
     // Let PostgreSQL notice a dead installer during a long scan, not just
     // when returning the result. Some server kernels do not support polling.
     if built > 0
-        && let Err(err) = client
-            .batch_execute("SET client_connection_check_interval='5s'")
-            .await
+        && let Err(err) = timeout(
+            INDEX_LIMIT,
+            client.batch_execute("SET client_connection_check_interval='5s'"),
+        )
+        .await?
     {
         if !matches!(
             err.code(),
@@ -112,13 +116,13 @@ pub(crate) async fn prepare(url: &str) -> anyhow::Result<()> {
     for (name, ddl) in plan {
         eprintln!("正在准备查询索引 {name}");
         // Each concurrent DDL must be sent on its own, without BEGIN.
-        client
-            .batch_execute(&ddl)
+        timeout(INDEX_LIMIT, client.batch_execute(&ddl))
             .await
+            .with_context(|| format!("准备索引 {name} 时等待数据库响应超时"))?
             .with_context(|| format!("准备索引 {name} 失败"))?;
     }
     if built > 0
-        && let Some((name, _)) = pending(&client, &sql).await?.first()
+        && let Some((name, _)) = timeout(INDEX_LIMIT, pending(&client, &sql)).await??.first()
     {
         anyhow::bail!("查询索引 {name} 不可用");
     }

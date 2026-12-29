@@ -126,7 +126,7 @@ test('empty replies never settle as delivered, including finish-only SSE and nat
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:20,notes:'fixture'},token);
   for (const [model,chat_path] of [['chat','/chat/completions'],['native','/responses']]) {
-    await api('/api/admin/channels',{name:model+'-provider',models:[model],chat_path,
+    await api('/api/admin/channels',{name:model+'-provider',models:[model],chat_path,timeout:2,
       base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-'+model,account:{group_ids:[group.id]}},token);
     await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
   }
@@ -186,6 +186,7 @@ test('empty replies never settle as delivered, including finish-only SSE and nat
   for (const delivered of [false,true]) {
     const id='cancel-before-finish-'+delivered;
     message=delivered?{content:'partial'}:{role:'assistant'};
+    const started=performance.now();
     const res=await fetch(root+'/v1/chat/completions',{
       method:'POST',signal:AbortSignal.timeout(5000),
       headers:{Authorization:'Bearer '+key,'Content-Type':'application/json','X-Request-ID':id},
@@ -196,11 +197,17 @@ test('empty replies never settle as delivered, including finish-only SSE and nat
     assert.equal((await reader.read()).done,false);
     await reader.cancel();
     let rows=[];
-    for (let i=0;i<80 && !rows.length;i++) {
-      await new Promise(r=>setTimeout(r,25));
+    for (let i=0;i<100 && !rows.length;i++) {
+      await new Promise(r=>setTimeout(r,50));
       rows=(await api('/api/admin/usage?request_id='+id,null,token)).logs;
     }
     assert.deepEqual(rows.map(r=>[r.pricing_snapshot.end_reason,r.actual_cost]),[['client_gone',delivered?1:0]]);
+    // The mock never sends EOF. A delivered response waits for the 2s provider
+    // timeout before settling the last measured usage, even after cancellation.
+    if (delivered) {
+      assert.ok(performance.now()-started>=1800);
+      assert.deepEqual([rows[0].token_source,rows[0].output_tokens],['upstream',2]);
+    }
   }
   assert.equal((await api('/api/billing',null,token)).balance,11);
 });
@@ -219,8 +226,12 @@ test('Chat meters missing dimensions independently and settles late usage once a
     res.writeHead(200,{'content-type':'text/event-stream'});
     res.write(event({choices:[{index:0,delta:{content:'ok'}}],usage:input}));
     const last=tail;
-    finish.promise.then(()=>res.end(event({choices:[{index:0,delta:{content:'never forwarded'}}]})+
-      event(last)+'data: [DONE]\n\n'));
+    finish.promise.then(({large})=>{
+      // Each frame is legal. Only the cumulative size before usage exceeds 4 MiB.
+      const content=large?'x'.repeat(128*1024):'never forwarded';
+      const hidden=event({choices:[{index:0,delta:{content}}]}).repeat(large?33:1);
+      res.end(hidden+event(last)+'data: [DONE]\n\n');
+    });
   }));
   const login={email:'chat-meter@example.org',password:'local-fixture-password'};
   const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
@@ -274,9 +285,9 @@ test('Chat meters missing dimensions independently and settles late usage once a
     assert.match(Buffer.from((await reader.read()).value).toString(),/"content":"ok"/);
     await reader.cancel();
     await new Promise(r=>setTimeout(r,60));
-    finish.resolve();
+    finish.resolve({large:id==='chat-late'});
     let rows=[];
-    for(let i=0;i<80 && !rows.length;i++){
+    for(let i=0;i<200 && !rows.length;i++){
       await new Promise(r=>setTimeout(r,25));
       rows=await logs(id);
     }
@@ -399,7 +410,7 @@ test('native Responses retain measured usage across cumulative events, errors an
   const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
-  await api('/api/admin/channels',{name:'responses-provider',models:['tokens','once'],chat_path:'/responses',
+  await api('/api/admin/channels',{name:'responses-provider',models:['tokens','once'],chat_path:'/responses',timeout:3,
     base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture',account:{group_ids:[group.id]}},token);
   await api('/api/admin/pricing',{model_pattern:'tokens',billing_mode:'token',
     input_price:3,output_price:10,cache_read_price:1},token);
@@ -463,8 +474,8 @@ test('native Responses retain measured usage across cumulative events, errors an
     assert.equal((await reader.read()).done,false);
     await reader.cancel();
     let rows=[];
-    for (let i=0;i<80 && !rows.length;i++) {
-      await new Promise(r=>setTimeout(r,25));
+    for (let i=0;i<120 && !rows.length;i++) {
+      await new Promise(r=>setTimeout(r,50));
       rows=await logs(id);
     }
     assert.deepEqual(rows.map(r=>[r.pricing_snapshot.end_reason,r.token_source,r.output_tokens,r.actual_cost]),
@@ -492,8 +503,11 @@ test('native Responses retain measured usage across cumulative events, errors an
       assert.match(event,/response\.output_item\.done/);
       assert.match(event,/"name":"lookup"/);
       await reader.cancel();
-      // Keep the upstream open until a duplicate races the outstanding meter.
-      await Promise.all([api('/v1/responses',body,key,409,'POST',headers),new Promise(r=>setTimeout(r,40))]);
+      // A late count, correction or failure must supersede the 5-token observation.
+      const delay=id==='late-alias-zero'?40:1250;
+      await new Promise(r=>setTimeout(r,delay));
+      assert.deepEqual(await logs(id),[]);
+      await api('/v1/responses',body,key,409,'POST',headers);
     } finally {finish.resolve();}
     let rows=[];
     for(let i=0;i<80 && !rows.length;i++){
@@ -504,6 +518,8 @@ test('native Responses retain measured usage across cumulative events, errors an
     assert.deepEqual(rows.map(r=>[r.pricing_snapshot.end_reason,r.token_source,r.input_tokens,r.output_tokens,
       r.pricing_snapshot.cache_read_tokens]),[[id==='late-error'?'error':'client_gone','upstream',700,corrected?0:7,300]]);
     assert.ok(Math.abs(rows[0].actual_cost-(id==='late-tool'?0.00247:0))<1e-10);
+    await api('/v1/responses',body,key,409,'POST',headers);
+    assert.equal((await logs(id)).length,1);
     assert.equal(calls.filter(v=>v===id).length,1);
   }
   for(const stream of [true,false]){
@@ -608,6 +624,13 @@ test('in-band provider errors override partial Chat, translation, stream-require
   await send('cancel-translated',chat,true,cancelled,'native');
   await send('cancel-collected','responses',false,cancelled,'native');
   await send('failed-native','responses',true,{type:'response.failed',response:{error:detail}},'native');
+  await send('limited-collected','responses',false,{type:'response.failed',response:{error:detail}},'native');
+  const faults=async ()=>(await api('/api/admin/channels',null,token)).channels.find(c=>c.name==='native-provider').circuit.failures;
+  assert.equal(await faults(),0);
+  for (const stream of [true,false]) {
+    await send('fault-'+stream,'responses',stream,{type:'response.failed',response:{error:{code:'server_error'}}},'native');
+    assert.equal(await faults(),stream?1:2);
+  }
   assert.equal((await api('/api/billing',null,token)).balance,10);
   assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,0);
   failure={error:detail};
@@ -736,6 +759,65 @@ test('disconnect before upstream rejection settles the original attempt without 
     const {circuit}=(await api(channels,null,token)).channels.find(row=>row.name==='primary');
     assert.equal(circuit.failures,1);
     assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,0);
+  } finally {db.close();}
+});
+
+test('disconnect during a stalled 400 or 422 body frees the pinned account for its waiter', async t => {
+  const {start,listen,dir}=fixture(t),seen=[],closed=[];
+  let started;
+  const port=await listen(http.createServer(async (req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const body=JSON.parse(raw),id=body.messages[0].content;
+    seen.push([id,!!body.stream]);
+    if(id.startsWith('reject-')) {
+      res.once('close',()=>closed.push(id));
+      res.writeHead(Number(id.slice(7)),{'content-type':'application/json','x-request-id':'vendor-'+id});
+      res.write('{"error":');
+      started.resolve();
+      return; // Never finish the body. The gateway must close the connection.
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{content:'ok'}}]}));
+  }));
+  const login={email:'stalled-rejection@example.org',password:'local-fixture-token'};
+  const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const model='stalled-rejection',chat='/v1/chat/completions';
+  await api('/api/admin/channels',{name:'only',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture',account:{group_ids:[1]}},token);
+  await api('/api/admin/pool/accounts/1',{concurrency:1,base_rpm:5},token,200,'PATCH');
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  const {key}=await api('/api/keys',{name:'waiter',quota:10},token);
+  const body=id=>({model,messages:[{role:'user',content:id}]});
+  const headers=id=>({'x-session-id':'pinned','x-request-id':id});
+  const send=id=>api(chat,body(id),key,200,'POST',headers(id));
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
+  try {
+    await send('pin');
+    assert.deepEqual(seen.splice(0),[['pin',false]]);
+    for(const status of [400,422]) {
+      const id='reject-'+status,waiter='waiting-'+status,controller=new AbortController();
+      started=Promise.withResolvers();
+      const response=fetch(root+chat,{method:'POST',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]),
+        headers:{Authorization:'Bearer '+key,'content-type':'application/json',...headers(id)},
+        body:JSON.stringify(body(id))});
+      await Promise.race([started.promise,response.then(()=>assert.fail('upstream did not stall'))]);
+      const pending=send(waiter);
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(db.prepare('SELECT count(*) n FROM wallet_holds WHERE request_id=?').get(waiter).n,0);
+      controller.abort();
+      await assert.rejects(response,{name:'AbortError'});
+      await pending;
+      assert.deepEqual(seen.splice(0),[[id,false],[waiter,false]]);
+      const {logs}=await api('/api/admin/usage?request_id='+id,null,token);
+      assert.deepEqual(logs.map(r=>[r.pricing_snapshot.upstream_http_status,r.pricing_snapshot.upstream_request_id,r.actual_cost]),
+        [[status,'vendor-'+id,0]]);
+      assert.deepEqual(db.prepare('SELECT state,paid FROM wallet_holds WHERE request_id=?').all(id)
+        .map(r=>[r.state,r.paid]),[['settled',0]]);
+      assert.deepEqual(closed.splice(0),[id]);
+    }
+    assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,3);
   } finally {db.close();}
 });
 

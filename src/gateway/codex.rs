@@ -1047,8 +1047,11 @@ async fn collect_measured(
                 let mut event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
                 usage.observe(&mut event);
                 if event["type"] == "error" && event["response"].is_null() {
+                    let remaining = chunk.slice(offset + 1..);
+                    // total already includes this chunk's unread suffix.
+                    let budget = super::usage::TailLimit::Failed(limit - total + remaining.len());
                     let _ = super::usage::Tail::Responses(usage)
-                        .read(&mut parser, chunk.slice(offset + 1..), &mut src)
+                        .read(&mut parser, remaining, &mut src, budget)
                         .await;
                 }
                 if terminal(&event)? {

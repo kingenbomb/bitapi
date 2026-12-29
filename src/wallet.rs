@@ -3,7 +3,9 @@ use crate::storage::Connection;
 use crate::{db::*, pricing::Usage, *};
 use rusqlite::params;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
+mod journal;
 pub(crate) mod subsidy;
+pub(crate) use journal::Journal;
 
 // Keep the existing floating-point representation, but add ledger deltas as decimal values.
 // Binary tails such as 0.7 + 0.2 must not lose a unit when refunds round down.
@@ -89,11 +91,12 @@ pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
     let available = cash - frozen - held_cash;
     let shortfall = real((held_cash - (cash - frozen).max(Decimal::ZERO)).max(Decimal::ZERO))?;
     let debt = real((frozen - cash).max(Decimal::ZERO))?;
-    let blocked = unbounded || shortfall > 1e-12 || debt > 1e-12;
+    let meter_pending = c.meters().is_some_and(|journal| journal.waiting_for(uid));
+    let blocked = meter_pending || unbounded || shortfall > 1e-12 || debt > 1e-12;
     Ok(
         json!({"balance":f["balance"],"total_spent":f["total_spent"],"frozen":real(frozen)?,"manual_frozen":manual,
         "after_sales":f["after_sales"],"gifts":gifts,"debt":debt,"cash":real(cash)?,"reserved":reserved,
-        "unbounded_active":unbounded,"reservation_shortfall":shortfall,"gift_reserved":gift_reserved,
+        "unbounded_active":unbounded,"meter_pending":meter_pending,"reservation_shortfall":shortfall,"gift_reserved":gift_reserved,
         "available":if blocked {0.} else {real(available.max(Decimal::ZERO))?},
         "gift_available":if blocked {0.} else {real((money(gifts)?-money(gift_reserved)?).max(Decimal::ZERO))?}}),
     )
@@ -501,6 +504,7 @@ pub(crate) fn record_rejection(
 #[derive(Clone)]
 pub struct Ticket {
     pub id: i64,
+    meter_id: String,
     pub uid: i64,
     pub kid: i64,
     pub rid: String,
@@ -603,6 +607,7 @@ impl Ticket {
         if uid == 0 {
             return Ok(Self {
                 id: 0,
+                meter_id: String::new(),
                 uid,
                 kid,
                 rid,
@@ -617,6 +622,8 @@ impl Ticket {
                 subscription: Value::Null,
             });
         }
+        let journal = c.meters().ok_or_else(Error::internal)?;
+        journal.ensure_ready(uid)?;
         let mut policy = text(&g["billing_policy"]);
         if !matches!(policy, "quota" | "free" | "balance") {
             return Err(Error::forbidden("未识别的计费策略"));
@@ -819,7 +826,9 @@ impl Ticket {
                 ));
             }
         }
-        let mut quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team});
+        let meter_id = auth::random_hex::<16>();
+        let mut quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team,
+            "meter_id":meter_id,"journal_id":journal.id});
         if group_token_limit {
             quote["group_token_limit"] = json!(1);
         }
@@ -856,6 +865,7 @@ impl Ticket {
         }
         Ok(Self {
             id,
+            meter_id,
             uid,
             kid,
             rid,
@@ -930,58 +940,73 @@ impl Ticket {
     pub(crate) async fn settle(
         &self,
         db: &Db,
+        journal: &Arc<Journal>,
         out: Outcome,
         switched: Option<subsidy::Switch>,
     ) -> Result<f64> {
         if self.uid == 0 {
             return Ok(0.);
         }
-        enum Attempt {
-            Paid(f64),
-            RetryPending(Value, String),
-        }
+        // Freeze and durably stage before even requesting a primary
+        // connection. A failed checkout must not discard the only meter.
+        let t = self.clone();
+        let journal = journal.clone();
+        let (usage, delivery) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let known = out.multiplier.is_some_and(|m| m > 0. && m <= 10000.);
+            let mut usage = t.meter(out)?;
+            if known && let Some(switch) = switched {
+                subsidy::quote(&mut usage, switch)?;
+            }
+            // A stream can already be minutes old when metering finishes.
+            usage["pending_at"] = json!(now());
+            let delivery = journal.stage(&t, usage.to_string());
+            Ok((usage, delivery))
+        })
+        .await
+        .map_err(|_| Error::internal())??;
         let t = self.clone();
         let first = db
-            .settle(move |c| {
-                let known = out.multiplier.is_some_and(|m| m > 0. && m <= 10000.);
-                let mut usage = t.meter(out)?;
-                if known && let Some(switch) = switched {
-                    subsidy::quote(&mut usage, switch)?;
+            .settle(move |c| match t.persist_pending(c, delivery.payload()) {
+                Ok(1) => {
+                    let paid = t.finish_pending(c, usage);
+                    delivery.confirm();
+                    paid.map(Ok)
                 }
-                // A stream can already be minutes old when metering finishes.
-                usage["pending_at"] = json!(now());
-                let payload = usage.to_string();
-                match t.persist_pending(c, &payload) {
-                    Ok(1) => t.finish_pending(c, usage).map(Attempt::Paid),
-                    Ok(_) => Err(Error::conflict("预占状态已改变")),
-                    Err(_) => Ok(Attempt::RetryPending(usage, payload)),
+                Ok(_) => Err(Error::conflict("预占状态已改变")),
+                Err(_) => {
+                    delivery.retrying();
+                    Ok(Err((usage, delivery)))
                 }
             })
             .await?;
-        let (usage, payload) = match first {
-            Attempt::Paid(amount) => return Ok(amount),
-            Attempt::RetryPending(usage, payload) => (usage, payload),
+        let (usage, delivery) = match first {
+            Ok(amount) => return Ok(amount),
+            Err(retry) => retry,
         };
         // Retry only the durable handoff, once. Release the booking slot
         // during backoff and let the pool replace a disconnected session.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let t = self.clone();
         db.settle(move |c| {
-            if t.persist_pending(c, &payload)? != 1 {
+            let payload = delivery.payload();
+            if t.persist_pending(c, payload).map_err(|_| Error::internal())? != 1 {
                 // The first write may have committed before its reply was lost.
                 // Never replace a different meter or resurrect a released hold.
                 if scalar(
                     c,
                     "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE id=? AND user_id=? AND request_id=?
-                     AND key_id IS ? AND ((state='pending' AND released_at IS NULL AND payload=?)
+                     AND key_id IS ? AND json_extract(quote,'$.meter_id')=?
+                     AND ((state='pending' AND released_at IS NULL AND payload=?)
                          OR (state='settled' AND usage_id IS NOT NULL)))",
-                    params![t.id, t.uid, t.rid, (t.kid > 0).then_some(t.kid), payload],
+                    params![t.id, t.uid, t.rid, (t.kid > 0).then_some(t.kid), t.meter_id, payload],
                 )? == 0
                 {
                     return Err(Error::conflict("预占状态已改变"));
                 }
             }
-            t.finish_pending(c, usage)
+            let paid = t.finish_pending(c, usage);
+            delivery.confirm();
+            paid
         })
         .await
     }
@@ -989,14 +1014,15 @@ impl Ticket {
         c.prepare_cached(
             "UPDATE wallet_holds SET state='pending',payload=?
              WHERE id=? AND user_id=? AND request_id=? AND key_id IS ?
-             AND state='held' AND released_at IS NULL",
+             AND state='held' AND released_at IS NULL AND payload IS NULL AND json_extract(quote,'$.meter_id')=?",
         )?
         .execute(params![
             payload,
             self.id,
             self.uid,
             self.rid,
-            (self.kid > 0).then_some(self.kid)
+            (self.kid > 0).then_some(self.kid),
+            self.meter_id
         ])
     }
     fn finish_pending(&self, c: &Connection, usage: Value) -> Result<f64> {
@@ -1369,6 +1395,31 @@ pub fn estimate_input(body: &Value) -> i64 {
     ids + tokens(&parts.join("\n"))
 }
 
+fn validate_meter(h: &Value, quote: &Value, log: &Value) -> Result<()> {
+    let snap = &log["pricing_snapshot"];
+    let tagged = quote["meter_id"].is_string();
+    let wrong_assignment = ["team_id", "member_id", "holder_id", "seat_id"]
+        .iter()
+        .any(|k| snap[*k] != quote["team"][*k]);
+    let wrong_ledger_key = h["policy"] == "balance"
+        && num(&log["actual_cost"]) > 0.
+        && snap["ledger_key"]
+            != format!("usage-v2:{}:{}", int(&h["user_id"]), text(&h["request_id"]));
+    if !log["actual_cost"].is_number()
+        || tagged && (wrong_assignment || wrong_ledger_key)
+        || num(&log["actual_cost"]) < 0.
+        || log["model"] != h["model"]
+        || log["user_id"] != h["user_id"]
+        || snap["request_id"] != h["request_id"]
+        || snap["policy"] != h["policy"]
+        || snap["subscription"] != quote["subscription"]
+        || log["api_key_id"].as_i64() != h["key_id"].as_i64()
+    {
+        return Err(Error::conflict("计量事件与原预占不匹配，请人工核对"));
+    }
+    Ok(())
+}
+
 pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
     write(c, |tx| {
         let h = one(tx, "SELECT * FROM wallet_holds WHERE id=?", [id])?;
@@ -1379,21 +1430,14 @@ pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
             return Err(Error::conflict("没有可恢复的结算记录"));
         }
         let quote = decode(&h["quote"], Value::Null);
-        let log = decode(&h["payload"], Value::Null);
-        let snap = &log["pricing_snapshot"];
-        if !log["actual_cost"].is_number()
-            || num(&log["actual_cost"]) < 0.
-            || log["model"] != h["model"]
-            || log["user_id"] != h["user_id"]
-            || snap["request_id"] != h["request_id"]
-            || snap["policy"] != h["policy"]
-            || snap["subscription"] != quote["subscription"]
-            || log["api_key_id"].as_i64() != h["key_id"].as_i64()
-        {
-            return Err(Error::conflict("计量事件与原预占不匹配，请人工核对"));
+        if let Some(journal) = c.meters() {
+            journal.check_pending(&h, &quote)?;
         }
+        let log = decode(&h["payload"], Value::Null);
+        validate_meter(&h, &quote, &log)?;
         let t = Ticket {
             id,
+            meter_id: text(&quote["meter_id"]).to_owned(),
             uid: int(&h["user_id"]),
             kid: int(&h["key_id"]),
             rid: text(&h["request_id"]).to_owned(),
@@ -1405,7 +1449,7 @@ pub fn retry(c: &Connection, id: i64, actor: i64) -> Result<Value> {
             subscription: quote["subscription"].clone(),
             price: quote["price"].clone(),
             group: Value::Null,
-            ip: text(&snap["client_ip"])
+            ip: text(&log["pricing_snapshot"]["client_ip"])
                 .parse()
                 .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
         };
@@ -1670,6 +1714,7 @@ mod tests {
     fn injected_fixture(account: i64) -> (Ticket, Outcome) {
         let ticket = Ticket {
             id: 1,
+            meter_id: "fixture".into(),
             uid: 1,
             kid: 1,
             rid: "injected".into(),
@@ -1706,9 +1751,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn meter_journal_reopens_before_release_and_deduplicates_a_lost_ack() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.db");
+        let db = Db::open(&path, "free")?;
+        let (ticket, out) = injected_fixture(1);
+        let journal = Journal::open(&path)?;
+        let quote = json!({"meter_id":ticket.meter_id,"journal_id":journal.id}).to_string();
+        db.run(move |c| {
+            c.execute_batch("INSERT INTO users(email,password_hash,aff_code) VALUES('a@example.org','mock','test');
+                INSERT INTO api_keys(user_id,key) VALUES(1,'mock-key');")?;
+            c.execute("INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
+                units,estimate,reserved,gift_reserved,key_reserved,state)
+                VALUES(1,1,'injected','model','balance',?,1,1,1,1,0,1,'held')",[quote])?;
+            write(c,|tx|credit(tx,1,1.,"admin","fixture",json!({})))
+        }).await?;
+        let usage = ticket.meter(out)?;
+        let delivery = journal.stage(&ticket, usage.to_string());
+        delivery.retrying();
+        let retrying = journal.clone();
+        db.run(move |c| {
+            assert!(retrying.ensure_ready(1).is_err());
+            retrying.ensure_ready(2)?;
+            retrying.recover(c)?;
+            assert_eq!(
+                scalar(
+                    c,
+                    "SELECT count(*) FROM wallet_holds WHERE state='held'",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await?;
+        // Simulate a process exiting before the primary callback could run.
+        drop(delivery);
+        drop(journal);
+        let wrong = Journal::open(&dir.path().join("other.db"))?;
+        db.run(move |c| {
+            assert!(wrong.release_interrupted(c).is_err());
+            assert_eq!(
+                scalar(
+                    c,
+                    "SELECT count(*) FROM wallet_holds WHERE state='held'",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await?;
+        let first = Journal::open(&path)?;
+        let original = ticket.clone();
+        db.run(move |c| {
+            assert!(first.waiting_for(1));
+            // The primary committed, but the process died before local ACK.
+            assert_eq!(original.persist_pending(c, &usage.to_string())?, 1);
+            assert_eq!(original.finish_pending(c, usage)?, 3.);
+            Ok(())
+        })
+        .await?;
+        let reopened = Journal::open(&path)?;
+        db.run(move |c| {
+            reopened.release_interrupted(c)?;
+            assert!(!reopened.needs_recovery());
+            assert_eq!(scalar(c, "SELECT count(*) FROM usage_logs", [])?, 1);
+            assert_eq!(
+                scalar(
+                    c,
+                    "SELECT count(*) FROM credit_ledger WHERE reason='usage'",
+                    []
+                )?,
+                1
+            );
+            assert_eq!(num(&funds(c, 1)?["debt"]), 2.);
+            assert_eq!(
+                scalar(
+                    c,
+                    "SELECT count(*) FROM api_keys WHERE id=1 AND used_quota=3",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await?;
+        assert!(!Journal::open(&path)?.needs_recovery());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn meter_journal_repairs_an_unsaved_delivery_before_primary_returns() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.db");
+        let journal = Journal::open(&path)?;
+        let fault = rusqlite::Connection::open(dir.path().join("site.db.meter.sqlite3"))?;
+        fault.execute_batch(
+            "CREATE TRIGGER unavailable BEFORE INSERT ON deliveries
+            BEGIN SELECT RAISE(ABORT,'simulated local outage'); END;",
+        )?;
+        let (ticket, out) = injected_fixture(1);
+        let usage = ticket.meter(out)?.to_string();
+        // An immediate primary success must not mask a persistent loss
+        // of local durability.
+        journal.stage(&ticket, usage.clone()).confirm();
+        assert!(journal.repair().is_err());
+        assert!(journal.ensure_ready(2).is_err());
+        let delivery = journal.stage(&ticket, usage.clone());
+        assert!(journal.ensure_ready(2).is_err());
+        assert!(journal.repair().is_err());
+        fault.execute_batch("DROP TRIGGER unavailable")?;
+        journal.repair()?;
+        assert_eq!(
+            fault.query_row("SELECT payload FROM deliveries WHERE hold=1", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            usage
+        );
+        drop(delivery);
+        drop(journal);
+        let recovered = Journal::open(&path)?;
+        assert!(recovered.ensure_ready(1).is_err());
+        recovered.ensure_ready(2)
+    }
+
+    #[tokio::test]
     async fn pending_write_retries_once_with_the_same_meter() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("pending.db"), "free")?;
+        let mut db = Db::open(&dir.path().join("pending.db"), "free")?;
+        let journal = Journal::open(&dir.path().join("pending.db"))?;
+        db.meters = Some(journal.clone());
         db.run(|c| {
             // SQLite FAIL retains preceding trigger statements. Record each
             // attempt, fail the first write for hold 1 and every write for 2.
@@ -1723,6 +1896,7 @@ mod tests {
                        (1,1,'unavailable','model','balance','{}',1,1,3,3,0,3,'held'),
                        (1,1,'ack-lost','model','balance','{}',1,1,3,3,0,3,'held'),
                        (1,1,'conflict','model','balance','{}',1,1,3,3,0,3,'held');
+                 UPDATE wallet_holds SET quote=json_object('meter_id','fixture-' || id);
                  CREATE TABLE attempted_meters(hold_id INTEGER, payload TEXT);
                  CREATE TRIGGER fail_meter BEFORE UPDATE OF state ON wallet_holds
                  WHEN NEW.state='pending' BEGIN
@@ -1736,6 +1910,8 @@ mod tests {
                      SELECT RAISE(FAIL,'simulated lost acknowledgement');
                  END;",
             )?;
+            c.execute("UPDATE wallet_holds SET quote=json_set(quote,'$.journal_id',?)",
+                [&c.meters().unwrap().id])?;
             write(c, |tx| credit(tx, 1, 20., "admin", "fixture", json!({})))
         })
         .await?;
@@ -1747,8 +1923,12 @@ mod tests {
         ] {
             let (mut ticket, out) = injected_fixture(11);
             ticket.id = id;
+            ticket.meter_id = format!("fixture-{id}");
             ticket.rid = rid.into();
-            let result = ticket.settle(&db, out, None).await;
+            let result = ticket.settle(&db, &journal, out, None).await;
+            if id == 1 {
+                journal.ensure_ready(1)?;
+            }
             if id == 1 || id == 3 {
                 assert_eq!(result?, 3.);
             } else {
@@ -1779,6 +1959,17 @@ mod tests {
             let conflict = one(c, "SELECT state,payload FROM wallet_holds WHERE id=4", [])?;
             assert_eq!(conflict["state"], "pending");
             assert_eq!(conflict["payload"], "{}");
+            // A plausible but conflicting amount must not bypass the
+            // journal check via manual or scheduled primary recovery.
+            c.execute("UPDATE wallet_holds SET payload=(
+                SELECT json_set(payload,'$.actual_cost',0.03) FROM attempted_meters WHERE hold_id=4
+            ) WHERE id=4", [])?;
+            let h = one(c, "SELECT * FROM wallet_holds WHERE id=4", [])?;
+            validate_meter(&h, &decode(&h["quote"], Value::Null), &decode(&h["payload"], Value::Null))?;
+            for actor in [0,1] {
+                assert_eq!(retry(c,4,actor).unwrap_err().0, StatusCode::CONFLICT);
+            }
+            assert_eq!(scalar(c, "SELECT count(*) FROM usage_logs", [])?, 2);
             Ok(())
         })
         .await
@@ -1821,7 +2012,7 @@ mod tests {
         c.execute(
             "INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
                 units,estimate,reserved,gift_reserved,key_reserved,state)
-             VALUES(1,1,'injected','model','balance','{}',1,1,3,3,0,3,'held')",
+             VALUES(1,1,'injected','model','balance','{\"meter_id\":\"fixture\"}',1,1,3,3,0,3,'held')",
             [],
         )?;
         assert_eq!(ticket.persist_pending(&c, &log.to_string())?, 1);

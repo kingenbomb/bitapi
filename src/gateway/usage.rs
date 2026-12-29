@@ -4,6 +4,14 @@ use crate::{edition, pricing::Usage, privacy};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use tokio::time::{Duration, Instant, timeout_at};
+
+pub(super) enum TailLimit {
+    // The current attempt's deadline, including time already spent streaming.
+    Delivered(Instant),
+    // Only diagnostics remain. Respect the enclosing collector's byte limit.
+    Failed(usize),
+}
 
 // A trailing usage event can arrive after the consumer closes, or just
 // after a bare Responses error. Keep the original decoder and unread bytes.
@@ -19,12 +27,41 @@ impl Tail<'_> {
         parser: &mut super::Events,
         mut bytes: Bytes,
         stream: &mut (impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
+        limit: TailLimit,
     ) -> crate::Result<()> {
+        const ERROR_GRACE: Duration = Duration::from_secs(1);
+        const ERROR_BYTES: usize = 4 * 1024 * 1024;
+        let (mut deadline, mut left) = match limit {
+            TailLimit::Delivered(until) => (until, usize::MAX),
+            TailLimit::Failed(left) => (Instant::now() + ERROR_GRACE, left.min(ERROR_BYTES)),
+        };
         let mut provider_failure = None;
-        let read = async {
-            let mut left = 4 * 1024 * 1024usize;
-            loop {
-                for &byte in bytes.iter().take(left) {
+        let result = async {
+            while left > 0 {
+                tokio::task::consume_budget().await;
+                if bytes.is_empty() {
+                    // Downstream backpressure may have spent the remaining
+                    // time after we received a failure or a correction. Finish
+                    // parsing buffered bytes, but never poll again on expiry,
+                    // even if the wrapped stream is continuously ready.
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let Ok(Some(next)) = timeout_at(deadline, stream.next()).await else {
+                        break;
+                    };
+                    bytes = match next {
+                        Ok(bytes) => bytes,
+                        // The request timer can expire before the outer timer.
+                        // Retain the last measurement and delivery status.
+                        Err(e) if e.is_timeout() => break,
+                        // Native adapters signal explicit errors via the body.
+                        Err(_) => return Err(crate::Error::upstream("上游响应流读取失败")),
+                    };
+                }
+                let take = bytes.len().min(left).min(64 * 1024);
+                for &byte in bytes.split_to(take).iter() {
+                    left -= 1;
                     let Some(event) = parser.push(byte)? else {
                         continue;
                     };
@@ -46,7 +83,9 @@ impl Tail<'_> {
                                 Err(error)
                                     if value["type"] == "error" && value["response"].is_null() =>
                                 {
-                                    provider_failure = Some(error);
+                                    provider_failure.get_or_insert(error);
+                                    deadline = deadline.min(Instant::now() + ERROR_GRACE);
+                                    left = left.min(ERROR_BYTES);
                                 }
                                 Err(error) => return Err(error),
                             }
@@ -63,21 +102,10 @@ impl Tail<'_> {
                         }
                     }
                 }
-                left = left.saturating_sub(bytes.len());
-                if left == 0 {
-                    return Ok(());
-                }
-                let Some(next) = stream.next().await else {
-                    return Ok(());
-                };
-                // Native adapters also signal explicit provider errors via
-                // the body stream. Never bill these as a client cancellation.
-                bytes = next.map_err(|_| crate::Error::upstream("上游响应流读取失败"))?;
             }
-        };
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), read)
-            .await
-            .unwrap_or(Ok(()));
+            Ok(())
+        }
+        .await;
         provider_failure.map_or(result, Err)
     }
 }
@@ -394,6 +422,42 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expired_tail_parses_buffered_corrections_and_failures_without_polling() {
+        let deadline = Instant::now();
+        let mut stream = futures_util::stream::poll_fn(|_| panic!("polled an expired stream"));
+        let mut chat = json!({"prompt_tokens":10,"completion_tokens":5});
+        // The correction lies beyond the first parser batch. No [DONE] follows.
+        let correction = json!({"choices":[],"usage":{"completion_tokens":0}});
+        let bytes = format!(":{}\n\ndata: {correction}\n\n", "x".repeat(64 * 1024));
+        Tail::Chat(&mut chat)
+            .read(
+                &mut super::super::Events::default(),
+                Bytes::from(bytes),
+                &mut stream,
+                TailLimit::Delivered(deadline),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chat, json!({"prompt_tokens":10,"completion_tokens":0}));
+
+        let mut observed = super::super::codex::StreamUsage::default();
+        let failure = json!({"type":"response.failed","response":{"status":"failed",
+            "usage":{"input_tokens":10,"output_tokens":7}}});
+        let result = Tail::Responses(&mut observed)
+            .read(
+                &mut super::super::Events::default(),
+                Bytes::from(format!("data: {failure}\n\n")),
+                &mut stream,
+                TailLimit::Delivered(deadline),
+            )
+            .await;
+        assert!(result.is_err());
+        let usage = observed.interrupted().unwrap();
+        assert_eq!(usage["prompt_tokens"], 10);
+        assert_eq!(usage["completion_tokens"], 7);
+    }
 
     #[test]
     fn measured_kimi_headers_reconcile_with_the_final_write_total() {

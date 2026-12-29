@@ -1328,7 +1328,20 @@
     failed:"失败",expired:"已过期"};
   const walletViews = {holds:"调用结算", ledger:"余额流水", orders:"全部订单", grants:"赠款批次",
     changes:"资金变动", pending:"待补结算", trend:"近七天"};
+  const walletSearch = {holds:"按完整请求编号查询",pending:"按完整请求编号查询",orders:"按完整订单号查询",
+    changes:"按资金申请编号查询",grants:"按赠款批次编号查询"};
+  // 复核或恢复结算可能移除当前末页最后一条记录，返回时按最新总数定位。
+  const adjustWalletPage = (page,result) => {
+    if (page.value<=1 || result.total==null || result.total>(page.value-1)*20) return false;
+    page.value=Math.max(1,Math.ceil(result.total/20));
+    return result.total>0;
+  };
   const choiceList = labels => Object.entries(labels).map(([value,label]) => ({value,label}));
+  const meterNotice = `
+<n-alert v-if="bal.meter_pending" type="warning">
+  有调用的用量待系统自动核对。核对期间钱包暂停消费，可用余额和可用赠款暂时显示为零。请勿重复发起原请求。
+  <n-button size="small" secondary :loading="loading" @click="reload(true)">刷新核对状态</n-button>
+</n-alert>`;
   const Statement = {
     components:{ Load },
     props:{ uid:[Number,String], actor:[Number,String], permissions:{type:Array,default:()=>[]}, manage:Boolean, initial:String, requestId:String, initialAction:String },
@@ -1338,7 +1351,8 @@
       const form = reactive({}), summary = computed(()=>response.value.summary);
       const canApply = staff && props.permissions.includes("fund_request") && props.actor !== props.uid;
       const canReview = staff && props.permissions.includes("review");
-      const matchedRequest = ref("");
+      const matchedRequest = ref(""), query = ref(input.value);
+      const trail = ref([]), previous = computed(()=>trail.value.at(-1));
       const callLink = row => {
         const rid=typeof row.request_id==="string"?row.request_id.trim():"";
         if(!rid || (view.value!=="ledger" && row.usage_id==null)) return null;
@@ -1355,7 +1369,7 @@
       });
       const views = computed(()=>choiceList(walletViews).filter(v=>v.value!=="pending" || staff || summary.value?.pending)
         .map(v=>v.value==="pending" && summary.value?.pending ? {...v,label:v.label+" ("+summary.value.pending+")"}:v));
-      let version = 0, query = input.value, closed = false;
+      let version = 0, expanded = "", closed = false;
       onUnmounted(()=>{ closed=true; version++; });
       const loading = ref(true), error = ref("");
       const reload = async (refreshBalance = false) => {
@@ -1363,15 +1377,16 @@
         loading.value = true; error.value = "";
         try {
           const r = await api("GET", (staff?"/ops/funds/"+props.uid:"/wallet") +
-            qs({view:view.value==="trend"?"holds":view.value,offset:(page.value-1)*20,query}));
+            qs({view:view.value==="trend"?"holds":view.value,offset:(page.value-1)*20,query:query.value}));
           if (id !== version) return;
+          if (adjustWalletPage(page,r)) return reload(refreshBalance);
           for (const row of r.items) {
             P.restoreRecordIds(row, ["id", "actor", "ledger_id", "change_id", "grant_id", "usage_id", "seat_user_id"]
               .filter(field => typeof row[field] === "number"));
             for (const batch of row.batches || []) P.restoreRecordIds(batch, ["id"]);
           }
           response.value = r; warning.value = r.summary.warning;
-          matchedRequest.value=query;
+          matchedRequest.value=query.value || expanded;
           if (!staff && refreshBalance === true) window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
         } catch(e) { if (id === version) error.value = e.message; }
         finally { if (id === version) loading.value = false; }
@@ -1382,8 +1397,30 @@
           open("apply", null, props.initialAction);
         }
       });
+      const visit = ({key,term="",number=1,draft=term,request=""}) => {
+        view.value=key; page.value=number; query.value=term; input.value=draft; expanded=request;
+        return reload();
+      };
       const show = (key, term="") => {
-        view.value=key; page.value=1; query=input.value=term.trim(); return reload();
+        trail.value=[];
+        return visit({key,term:term.trim()});
+      };
+      const search = value => {
+        const key=view.value;
+        const term=["changes","grants"].includes(key) ? value.replace(/^#(?=\d+$)/,"") : value;
+        return visit({key,term});
+      };
+      const backToRecords = () => {
+        if (!loading.value && previous.value) return visit(trail.value.pop());
+      };
+      const related = (key,term="",request="") => {
+        if (loading.value) return;
+        if (previous.value?.key===key && previous.value.term===term) return backToRecords();
+        if (view.value!==key || query.value!==term || page.value!==1) {
+          // 保存查询位置和输入草稿，返回时重读账户，不复用旧状态或金额。
+          trail.value.push({key:view.value,term:query.value,number:page.value,draft:input.value,request});
+        }
+        return visit({key,term});
       };
       // 预占单与资金申请各自编号。切换账页或刷新后，旧行不能成为另一种操作的目标。
       const canAct = (kind,row) => {
@@ -1411,7 +1448,7 @@
         const target = kind==="retry" ? row.request_id : kind==="apply" ? "" : String(row.id);
         const inspect = (term=target) => {
           modal.value=null;
-          return show(kind==="retry"?"holds":"changes",term);
+          return related(kind==="retry"?"holds":"changes",term,row?.request_id);
         };
         busy.value=true;
         try {
@@ -1470,12 +1507,13 @@
         } catch(e) { msg.error(e.message); } finally { busy.value=false; }
       };
       return {fundsOpen:ref(false),products,cashier,staff,channels:window.BitCommerce.channels,canApply,canReview,view,views,input,show,page,loading,error,reload,
+        walletViews,walletSearch,query,search,related,previous,backToRecords,
         data:response,bal:summary,actions,busy,modal,form,open,submit,warning,saveWarning,
         actionNames,stateNames,MODE,reasonOf,fmt,usd:usdDetail,absTime,callLink,matchedRequest,copy,
         dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算"},
         orderUnit:r=>r.pay_amount_mao!=null?"毛":r.pay_amount_cny!=null?"CNY":(["balance","mock"].includes(r.provider)?"USD":null),
         day:t=>new Date((t+28800)*1000).toISOString().slice(5,10),
-        pageTo:n=>{page.value=n;reload();}};
+        pageTo:n=>{page.value=n;expanded="";return reload();}};
     },
     template:`
 <Load :loading="loading" :error="error" :on-retry="reload">
@@ -1491,8 +1529,9 @@
   {label:'可用赠款',icon:'gift',value:usd(bal.gift_available)},
   {label:'已冻结',icon:'shield',value:usd(bal.frozen),sub:bal.after_sales?'含售后冻结 '+usd(bal.after_sales):''}
 ]"/>
-<n-alert type="error" v-if="bal.debt>1e-12">当前欠费 {{usd(bal.debt)}}。余额计费的调用按实际费用全额结算，可能超过预占金额。补足欠费并留有可用余额后可继续按余额调用。</n-alert>
-<n-alert type="warning" v-else-if="!staff && bal.warning && bal.available<=bal.warning">
+${meterNotice}
+<n-alert type="error" v-if="bal.debt>1e-12">当前欠费 {{usd(bal.debt)}}。余额计费的调用按实际费用全额结算，可能超过预占金额。<template v-if="!bal.meter_pending">补足欠费并留有可用余额后可继续按余额调用。</template></n-alert>
+<n-alert type="warning" v-else-if="!bal.meter_pending && !staff && bal.warning && bal.available<=bal.warning">
   可用余额已达到预警线 {{usd(bal.warning)}}。<n-button text @click="fundsOpen=true">调整预警</n-button>
 </n-alert>
 <n-alert type="warning" v-if="Math.abs(bal.difference)>1e-8">账面余额与累计流水相差 {{usd(bal.difference)}}，请核对历史入账。</n-alert>
@@ -1503,6 +1542,7 @@
 <n-drawer v-model:show="fundsOpen" placement="right" width="min(480px,100vw)">
   <n-drawer-content class="wallet-funds" :title="staff?'资金明细':'资金明细与预警'" closable>
     <div class="ops-stack">
+      ${meterNotice}
       <form v-if="!staff" class="wallet-warning" @submit.prevent="saveWarning">
         <label for="wallet-warning">余额预警</label>
         <n-input-number v-model:value="warning" :input-props="{id:'wallet-warning'}" :min="0" :show-button="false" placeholder="0 关闭">
@@ -1544,8 +1584,8 @@
     </div>
   </n-drawer-content>
 </n-drawer>
-<n-alert v-if="bal.unbounded_active" type="info">原生请求正在生成，未设置可执行的输出上限。此钱包暂不可用于其他扣款，结算后按实耗更新可用余额。</n-alert>
-<n-alert v-else-if="bal.reservation_shortfall>1e-12" type="warning">在途费用超出可用现金 {{usd(bal.reservation_shortfall)}}，暂缓使用余额和赠款。请在调用结算中核对待结算记录。</n-alert>
+<n-alert v-if="!bal.meter_pending && bal.unbounded_active" type="info">原生请求正在生成，未设置可执行的输出上限。此钱包暂不可用于其他扣款，结算后按实耗更新可用余额。</n-alert>
+<n-alert v-else-if="!bal.meter_pending && bal.reservation_shortfall>1e-12" type="warning">在途费用超出可用现金 {{usd(bal.reservation_shortfall)}}，暂缓使用余额和赠款。请在调用结算中核对待结算记录。</n-alert>
 <RecordPanel title="账户记录">
   <template #tools>
     <div class="record-actions">
@@ -1564,12 +1604,12 @@
       <button type="button" v-for="v in views" :key="v.value" :aria-pressed="view===v.value" @click="show(v.value)">{{v.label}}</button>
     </div>
 
-    <div v-if="['holds','orders','pending'].includes(view)" class="wallet-search">
-      <LookupInput :key="view" v-model:value="input" :placeholder="view==='orders'?'按完整订单号查询':'按完整请求编号查询'"
-        @search="v=>show(view,v)"/>
+    <div v-if="previous" class="ops-line">
+      <n-button size="small" secondary :disabled="loading" @click="backToRecords">← 返回{{walletViews[previous.key]}} · 第 {{previous.number}} 页</n-button>
     </div>
-    <div v-if="['changes','grants'].includes(view) && input" class="ops-line">
-      筛选编号 #{{input}} <n-button size="small" @click="show(view)">查看全部</n-button>
+    <div v-if="walletSearch[view]" class="wallet-search">
+      <LookupInput :key="view" v-model:value="input" :submitted-value="query" :placeholder="walletSearch[view]" @search="search"/>
+      <n-button v-if="query" size="small" @click="search('')">查看全部</n-button>
     </div>
     <p v-if="loading" role="status">正在查询账户记录…</p>
     <template v-else-if="view==='trend'">
@@ -1578,7 +1618,7 @@
         <tbody><tr v-for="t in bal.trend" :key="t.day"><td>{{day(t.day)}}</td><td>{{usd(t.reserved)}}</td>
         <td>{{usd(t.released)}}</td><td>{{usd(t.paid)}}</td><td>{{usd(t.net)}}</td></tr></tbody></table></div>
     </template>
-    <n-empty v-else-if="!data.total" class="wallet-empty" :description="input?'未找到匹配的记录':'暂无记录'"/>
+    <n-empty v-else-if="!data.total" class="wallet-empty" :description="query?'未找到匹配的记录':'暂无记录'"/>
     <template v-else-if="view==='holds'||view==='pending'">
       <details class="ops-detail" v-for="r in data.items" :key="r.id" :open="!!matchedRequest && r.request_id===matchedRequest">
         <summary><div class="ops-row">
@@ -1602,7 +1642,7 @@
             <p>本次按实际费用全额结算。<span v-if="r.debt_increase!=null">本次新增欠费 {{usd(r.debt_increase)}}。</span><span v-if="r.debt!=null">结算后账户欠费 {{usd(r.debt)}}。</span></p>
             <div class="ops-line">
               <b v-if="bal.debt!=null">{{bal.debt>1e-12?'当前欠费 '+usd(bal.debt):'当前无欠费'}}</b>
-              <n-button size="tiny" secondary @click="show('ledger')">核对余额流水</n-button>
+              <n-button size="tiny" secondary @click="related('ledger','',r.request_id)">核对余额流水</n-button>
             </div>
           </div>
           <b v-if="r.state!=='legacy'">{{MODE[r.mode]}} · 预估 {{usd(r.estimate)}} · 倍率 {{r.multiplier}}</b>
@@ -1617,7 +1657,8 @@
           <p v-if="r.cache_write_1h_tokens>0">1 小时缓存写入 {{r.cache_write_1h_tokens}} Token · {{usd(r.cache_write_1h_price)}} / 百万 Token</p>
           <p v-if="r.cache_switch_subsidy>0">补贴前费用 {{usd(r.before_subsidy_cost)}} · 切号缓存补贴 {{usd(-r.cache_switch_subsidy)}}</p>
           <p>原价 {{usd(r.original)}} · {{r.cache_switch_subsidy>0?'补贴后':'折算'}} {{usd(r.rated)}} · 赠款抵扣 {{usd(r.gift_used)}}
-            <span v-for="a in r.batches" :key="a.id"> · 批次 #{{a.id}} {{usd(a.spent)}}</span></p>
+            <span v-for="a in r.batches" :key="a.id"> · <n-button text type="primary" size="tiny"
+              @click="related('grants',String(a.id),r.request_id)">批次 #{{a.id}}</n-button> {{usd(a.spent)}}</span></p>
           <p v-if="r.state==='pending'">已保存计量 · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} · 待扣 {{usd(r.policy==='balance'?r.rated:0)}}</p>
           <p v-if="r.usage_id">用量 #{{r.usage_id}} · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} ·
             {{({upstream:'上游计量',estimate:'本站估算',per_request:'按次',none:'未计量'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
@@ -1641,12 +1682,12 @@
         <div><b>{{r.amount>0?'+':''}}{{usd(r.amount)}}</b><p>变动后 {{usd(r.balance_after)}}</p></div>
         <div class="ops-line">
           <a v-if="callLink(r)" class="console-text-link" :href="callLink(r)">查看调用日志</a>
-          <n-button v-if="r.request_id" size="small" @click="show('holds',r.request_id)">结算详情</n-button>
+          <n-button v-if="r.request_id" size="small" @click="related('holds',r.request_id)">结算详情</n-button>
           <a class="console-text-link" v-if="r.case_id && !staff && ['refund','usage_correction'].includes(r.reason)" :href="'#/support?id='+r.case_id">售后 #{{r.case_id}}</a>
           <a class="console-text-link" v-if="r.request_id && !staff && r.reason==='usage'" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(r.request_id)">咨询账单</a>
-          <n-button v-if="r.out_trade_no" size="small" @click="show('orders',r.out_trade_no)">查看订单</n-button>
-          <n-button v-if="r.change_id" size="small" @click="show('changes',String(r.change_id))">申请 #{{r.change_id}}</n-button>
-          <n-button v-if="r.grant_id" size="small" @click="show('grants',String(r.grant_id))">赠款 #{{r.grant_id}}</n-button>
+          <n-button v-if="r.out_trade_no" size="small" @click="related('orders',r.out_trade_no)">查看订单</n-button>
+          <n-button v-if="r.change_id" size="small" @click="related('changes',String(r.change_id))">申请 #{{r.change_id}}</n-button>
+          <n-button v-if="r.grant_id" size="small" @click="related('grants',String(r.grant_id))">赠款 #{{r.grant_id}}</n-button>
         </div>
       </div>
     </template>
@@ -1752,26 +1793,29 @@
       const initialView=byId||view==="pending"?view:"holds";
       const reference=byId?target.get("id")||"":rid.value;
       const queues = choiceList({all:"全部账户",debt:"有欠费",changes:"有待复核申请",pending:"有待补结算"});
-      let filter = {request_id:rid.value,queue:queue.value};
+      const filter = reactive({q:"",request_id:rid.value,queue:queue.value});
       const direct=ref(!!selected.value);
       const initialAction=ref(selected.value ? target.get("action") : null);
       const f = useFetch(
         () => api("GET","/ops/funds"+qs({...filter,...(direct.value?{q:"#"+selected.value}:{}),offset:(page.value-1)*20})),
         result => {
+          if (adjustWalletPage(page,result)) return f.reload();
           P.restoreRecordIds(result, ["actor"]);
           for (const row of result.items) P.restoreRecordIds(row, ["id"]);
           d.value = result;
         }, !invalidTarget.value
       );
       const search = () => {
-        filter={q:q.value.trim(),request_id:rid.value.trim(),queue:queue.value};
-        selected.value=null; page.value=1; f.reload();
+        const next={q:q.value.trim(),request_id:rid.value.trim(),queue:queue.value};
+        if (next.q!==filter.q || next.request_id!==filter.request_id || next.queue!==filter.queue) page.value=1;
+        Object.assign(filter,next);
+        selected.value=null; return f.reload();
       };
       const open = uid => {
         if (!f.loading.value && !f.error.value && d.value.items.some(r=>r.id===uid)) selected.value=uid;
       };
       const back = ()=>{ selected.value=null; invalidTarget.value=false; direct.value=false; initialAction.value=null; f.reload(); };
-      return {...f,d,selected,invalidTarget,q,rid,queue,queues,search,open,back,page,initialAction,usd:usdDetail,
+      return {...f,d,selected,invalidTarget,q,rid,queue,queues,filter,search,open,back,page,initialAction,usd:usdDetail,
         initial:()=>direct.value?initialView:filter.queue==="changes"?"changes":filter.queue==="pending"?"pending":"holds",
         request:()=>direct.value?reference:filter.queue==="changes"?"":filter.request_id||"", pageTo:n=>{page.value=n;f.reload();}};
     },
@@ -1781,8 +1825,8 @@
   <div class="ops-stack">
     <section v-if="!selected" class="console-panel ops-panel">
       <form class="ops-line wallet-search" @submit.prevent="search">
-        <LookupInput v-model:value="q" placeholder="账户 ID、邮箱或昵称" @search="search"/>
-        <LookupInput v-model:value="rid" placeholder="完整请求编号" @search="search"/>
+        <LookupInput v-model:value="q" :submitted-value="filter.q" placeholder="账户 ID、邮箱或昵称" @search="search"/>
+        <LookupInput v-model:value="rid" :submitted-value="filter.request_id" placeholder="完整请求编号" @search="search"/>
         <n-select :value="queue" :options="queues" @update:value="v=>{queue=v;search()}"/>
         <RefreshButton :loading="loading" @refresh="search"/>
       </form>

@@ -27,7 +27,8 @@
     props: ["title", "note", "eyebrow"],
     setup(props, { slots }) {
       if (Vue.inject("managementHeader", false)) {
-        return () => h(Vue.Teleport, {to:"#management-actions"}, [
+        // 从个人页返回已加载的后台模块时，页头和操作区会在同一次渲染中创建。
+        return () => h(Vue.Teleport, {to:"#management-actions", defer:true}, [
           props.note ? h(P.UI.components.InfoTip, { label:props.title+"说明", text:props.note }) : null,
           ...(slots.default?.() || []),
         ]);

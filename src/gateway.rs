@@ -1161,7 +1161,10 @@ fn check_provider_error(v: &Value) -> Result<()> {
         || matches!(status, "cancelled" | "canceled")
         || matches!(response_status, "cancelled" | "canceled")
     {
-        return Err(Error::upstream("上游取消了响应"));
+        return Err(in_band_error(
+            Error::upstream("上游取消了响应"),
+            &Value::Null,
+        ));
     }
     let detail = [&v["error"], &v["response"]["error"]]
         .into_iter()
@@ -1171,7 +1174,7 @@ fn check_provider_error(v: &Value) -> Result<()> {
         || matches!(status, "error" | "failed")
         || matches!(response_status, "error" | "failed")
     {
-        return Err(provider_error(
+        return Err(in_band_error(
             Error::upstream("上游返回错误"),
             detail.unwrap_or(v),
         ));
@@ -1193,7 +1196,7 @@ fn check_choice(choice: &Value) -> Result<()> {
             "error" | "failed" | "cancelled" | "canceled"
         )
     {
-        return Err(provider_error(
+        return Err(in_band_error(
             Error::upstream("上游生成失败"),
             detail.unwrap_or(choice),
         ));
@@ -1262,6 +1265,7 @@ struct RequestState {
     app: App,
     ticket: Ticket,
     started: Instant,
+    upstream_deadline: tokio::time::Instant,
     permit: Permit,
     slot: Permit,
     out: Outcome,
@@ -1370,6 +1374,9 @@ impl RequestState {
         Ok(result)
     }
     async fn fail(mut self, mut error: Error) -> Result<Response> {
+        if let Some(fault) = error.2.as_ref().and_then(|info| info.in_band_channel_fault) {
+            self.upstream_failure = fault;
+        }
         if !self.shared
             && let Some(usage) = error.2.as_mut().and_then(|info| info.upstream_usage.take())
         {
@@ -1384,6 +1391,9 @@ impl RequestState {
         Err(error)
     }
     fn stream_error(&mut self, error: Error) -> &'static str {
+        if let Some(fault) = error.2.as_ref().and_then(|info| info.in_band_channel_fault) {
+            self.upstream_failure = fault;
+        }
         self.out.failure_reason = Some(error.log_reason());
         "error"
     }
@@ -1393,16 +1403,6 @@ impl RequestState {
             self.ticket.units = self.out.partial_units;
         } else if !self.delivered_choices.is_empty() {
             self.ticket.units = self.delivered_choices.len() as i64;
-        }
-        let name = self.out.channel.clone();
-        if reason == "done"
-            || self.upstream_failure
-            || matches!(reason, "eof" | "idle_timeout" | "scanner_error")
-        {
-            channels::record_circuit(&self.app, name, self.circuit_token.take(), reason == "done")
-                .await;
-        } else {
-            channels::release_probe(&self.app, name, self.circuit_token.take()).await;
         }
         self.out.elapsed = self.started.elapsed().as_millis() as i64;
         self.out.reason = reason;
@@ -1436,7 +1436,20 @@ impl RequestState {
         if !self.shared && self.ticket.price["price_rules"]["cache_write_1h_price"].is_number() {
             self.cache_writes.apply(&mut self.out.usage);
         }
-        let result = self.ticket.settle(&self.app.db, self.out, switched).await;
+        let name = self.out.channel.clone();
+        let result = self
+            .ticket
+            .settle(&self.app.db, &self.app.meters, self.out, switched)
+            .await;
+        if reason == "done"
+            || self.upstream_failure
+            || matches!(reason, "eof" | "idle_timeout" | "scanner_error")
+        {
+            channels::record_circuit(&self.app, name, self.circuit_token.take(), reason == "done")
+                .await;
+        } else {
+            channels::release_probe(&self.app, name, self.circuit_token.take()).await;
+        }
         if reason == "done"
             && result.is_ok()
             && let Some((session, target)) = self.binding
@@ -1474,6 +1487,7 @@ impl RequestState {
         mut hooks: market::hooks::Chain,
         native: Option<Wire>,
     ) {
+        const SEND_TIMEOUT: Duration = Duration::from_secs(30);
         let names = res.extensions_mut().remove::<codex::Namespaces>();
         let mut stream = res.bytes_stream();
         let mut parser = Events::default();
@@ -1482,7 +1496,7 @@ impl RequestState {
         let mut delivered = codex::DeliveredOutput::default();
         let mut accepted_len = 0;
         let mut accepted_chat = (!hooks.is_empty()).then(String::new);
-        let mut remaining = Bytes::new();
+        let mut remaining = Some(Bytes::new());
         let mut bare_error = false;
         let mut terminal = None;
         let mut reason = 'read: loop {
@@ -1521,7 +1535,7 @@ impl RequestState {
                         Ok(v) => v,
                         Err(e) => {
                             bare_error = value["type"] == "error" && value["response"].is_null();
-                            remaining = chunk.slice(offset + 1..);
+                            remaining = Some(chunk.slice(offset + 1..));
                             break 'read self.stream_error(e);
                         }
                     };
@@ -1549,7 +1563,7 @@ impl RequestState {
                             break 'read self.stream_error(Error::upstream("上游内容过长"));
                         }
                         match tokio::time::timeout(
-                            Duration::from_secs(30),
+                            SEND_TIMEOUT,
                             tx.send(Ok(Bytes::from(codex::frame(&value)))),
                         )
                         .await
@@ -1565,7 +1579,7 @@ impl RequestState {
                                 continue;
                             }
                             _ => {
-                                remaining = chunk.slice(offset + 1..);
+                                remaining = Some(chunk.slice(offset + 1..));
                                 break 'read "client_gone";
                             }
                         }
@@ -1610,7 +1624,7 @@ impl RequestState {
                     Ok(s) => Bytes::from(s),
                     Err(e) => break 'read self.stream_error(e),
                 };
-                match tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(item))).await {
+                match tokio::time::timeout(SEND_TIMEOUT, tx.send(Ok(item))).await {
                     Ok(Ok(())) => {
                         if bridge.has_output() {
                             accepted_len = self.out.output.len();
@@ -1621,7 +1635,9 @@ impl RequestState {
                         }
                     }
                     _ => {
-                        remaining = chunk.slice(offset + 1..);
+                        // A translated Responses terminal may itself produce
+                        // a Chat chunk. Its usage has already been observed.
+                        remaining = (!done).then(|| chunk.slice(offset + 1..));
                         break 'read "client_gone";
                     }
                 }
@@ -1630,6 +1646,9 @@ impl RequestState {
                 }
             }
         };
+        // A full downstream queue can outlive its send timeout. Close it now
+        // and never enqueue a final error, even if the tail changes the reason.
+        let tx = (reason != "client_gone").then_some(tx);
         if reason == "client_gone" {
             if let Some(accepted) = accepted_chat
                 && native != Some(Wire::Responses)
@@ -1639,18 +1658,27 @@ impl RequestState {
                 self.out.output.truncate(accepted_len);
             }
         }
-        if !self.shared && (bare_error || reason == "client_gone" && self.out.partial_units > 0) {
+        if !self.shared
+            && (bare_error || reason == "client_gone" && self.out.partial_units > 0)
+            && let Some(remaining) = remaining
+        {
             let tail = if native.is_some() {
                 usage::Tail::Responses(&mut response_usage)
             } else {
                 usage::Tail::Chat(&mut self.out.usage)
             };
-            if let Err(error) = tail.read(&mut parser, remaining, &mut stream).await
+            let limit = if bare_error {
+                usage::TailLimit::Failed(usize::MAX)
+            } else {
+                usage::TailLimit::Delivered(self.upstream_deadline)
+            };
+            if let Err(error) = tail.read(&mut parser, remaining, &mut stream, limit).await
                 && !bare_error
             {
                 reason = self.stream_error(error);
             }
         }
+        drop(stream);
         if reason != "done"
             && let Some(usage) = response_usage.interrupted()
         {
@@ -1673,6 +1701,7 @@ impl RequestState {
         let history = self.continuation.take();
         let aid = self.out.account;
         let settled = self.finish(reason).await.is_ok();
+        let Some(tx) = tx else { return };
         let final_event = if !settled {
             "data: {\"error\":{\"message\":\"计费结算未完成\"}}\n\n".to_owned()
         } else if let Some((events, result)) = completed {
@@ -1683,7 +1712,7 @@ impl RequestState {
         } else {
             "data: {\"error\":{\"message\":\"上游响应中断\"}}\n\n".to_owned()
         };
-        let _ = tx.send(Ok(Bytes::from(final_event))).await;
+        let _ = tokio::time::timeout(SEND_TIMEOUT, tx.send(Ok(Bytes::from(final_event)))).await;
     }
 }
 #[derive(Default)]
@@ -1996,6 +2025,22 @@ fn provider_error(error: Error, detail: &Value) -> Error {
         None => error,
     }
 }
+fn in_band_error(error: Error, detail: &Value) -> Error {
+    let mut error = provider_error(error, detail);
+    let fault = [&detail["code"], &detail["type"], &detail["status"]]
+        .into_iter()
+        .any(|v| {
+            matches!(
+                text(v),
+                "server_error" | "internal_server_error" | "overloaded_error"
+            ) || (500..600).contains(&int(v))
+        });
+    error
+        .2
+        .get_or_insert_with(Default::default)
+        .in_band_channel_fault = Some(fault);
+    error
+}
 pub async fn http_failure(res: reqwest::Response, error: Error) -> Error {
     let mut error = error.with_upstream_http_status(res.status());
     let status = res.status().as_u16();
@@ -2187,13 +2232,13 @@ impl LiveAttempt<'_> {
 
 // Share the exact transport and bounded stream-required retry with admin
 // probes. A different HTTP status is handled by the ordinary routing path.
-async fn compatible_request<F: Future<Output = bool>>(
+async fn compatible_request<F: Future<Output = bool>, C: Future<Output = ()>>(
     app: &App,
     route: &Route,
     url: &str,
     mut payload: Value,
     upload: Option<Upload<'_>>,
-    stream_retry: impl FnOnce() -> Option<F>,
+    stream_retry: Option<(F, C)>,
     limit: usize,
 ) -> Result<reqwest::Response> {
     let client = route_client(app, route).await?;
@@ -2224,15 +2269,19 @@ async fn compatible_request<F: Future<Output = bool>>(
     if payload["stream"] == true || !matches!(status.as_u16(), 400 | 422) {
         return Ok(res);
     }
-    let Some(recheck) = stream_retry() else {
+    let Some((recheck, disconnected)) = stream_retry else {
         return Ok(res);
     };
     let trace = UpstreamTrace::from_response(&res);
-    let raw = read_response_limit(res, 64 * 1024)
-        .await
-        .unwrap_or_default();
+    // The upstream has already rejected this attempt. Its error body is
+    // needed only to decide whether an attached client can retry.
+    let raw = tokio::select! {
+        biased;
+        _ = disconnected => Vec::new(),
+        body = read_response_limit(res, 64 * 1024) => body.unwrap_or_default(),
+    };
     if !stream_required(status.as_u16(), &raw) || !recheck.await {
-        // The error body has been consumed. Preserve the upstream status
+        // The original response is gone. Preserve the upstream status
         // without retaining or reflecting any provider credentials.
         return Ok(axum::http::Response::builder()
             .status(status)
@@ -2458,10 +2507,8 @@ async fn send_attempt(
         &url,
         attempt,
         upload,
-        || {
-            (kind == "chat" && !route.responses_upstream && !live.request.client.is_closed())
-                .then(|| live.can_retry(app, route))
-        },
+        (kind == "chat" && !route.responses_upstream)
+            .then(|| (live.can_retry(app, route), live.request.client.closed())),
         64 * 1024 * 1024,
     )
     .await
@@ -2540,6 +2587,7 @@ struct Invocation {
     call: Arc<Call>,
     reserved: bool,
     client: tokio::sync::watch::Sender<()>,
+    task: tokio::sync::watch::Receiver<bool>,
 }
 
 // Check the translated history as well as the current tool declarations.
@@ -2872,6 +2920,7 @@ async fn forward(
     let mut attempts = Vec::new();
     let mut upstream_failure = false;
     let mut trace;
+    let mut upstream_deadline;
     let response = loop {
         let mut attempt =
             if (route.responses_upstream || route.provider == "gpt") && wire == Wire::Responses {
@@ -2899,6 +2948,9 @@ async fn forward(
         if let Some(ttl) = ticket.price["_dimensions"]["cache_write_requested_ttl"].as_str() {
             forward_cache_ttl(&mut attempt, route.provider == "anthropic-messages", ttl);
         }
+        // Queueing and prior rejected attempts do not consume this route's
+        // timeout. Disconnecting must not grant it a fresh timeout either.
+        upstream_deadline = tokio::time::Instant::now() + Duration::from_secs(route.timeout);
         let result = send_attempt(
             &app,
             &mut route,
@@ -3003,6 +3055,7 @@ async fn forward(
         app,
         ticket,
         started,
+        upstream_deadline,
         permit,
         slot,
         out: Outcome {
@@ -3070,7 +3123,13 @@ async fn forward(
         }
         let (tx, rx) = mpsc::channel(12);
         let bridge = Bridge::new(wire, &cx.body, &ctx.ticket.model);
-        tokio::spawn(ctx.stream(res, tx, bridge, hooks, native));
+        // Register the stream before its parent returns, even if the runtime
+        // does not poll the child until after Axum has drained its connections.
+        let task = request.task.clone();
+        tokio::spawn(async move {
+            ctx.stream(res, tx, bridge, hooks, native).await;
+            drop(task);
+        });
         return Ok((
             [
                 (header::CONTENT_TYPE, "text/event-stream"),
@@ -3142,6 +3201,9 @@ async fn forward(
     {
         let mut error = Error::upstream("上游返回空结果或错误");
         if let Err(cause) = recorded {
+            if let Some(fault) = cause.2.as_ref().and_then(|info| info.in_band_channel_fault) {
+                ctx.upstream_failure = fault;
+            }
             ctx.out.failure_reason = Some(cause.log_reason());
         } else {
             error = error.with_log_reason("上游返回空结果或缺少必要字段");
@@ -3313,6 +3375,14 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
             auth::random_hex::<16>()
         }
     };
+    // Subscribe before checking the gate. A racing shutdown must either see
+    // this worker or reject it before booking, including on an upgraded socket.
+    let task = app.gateway_shutdown.subscribe();
+    if *task.borrow() {
+        return Err(
+            Error::new(StatusCode::SERVICE_UNAVAILABLE, "网关正在停服".into()).with_request_id(rid),
+        );
+    }
     // Do not generate another rejection log when storage itself is exhausted.
     // Already admitted calls still finish and settle, even after a disconnect.
     app.admit_growth()
@@ -3328,6 +3398,7 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
             call: Arc::new(cx),
             reserved: false,
             client,
+            task,
         };
         let result = match kind {
             Ok(kind) => forward(worker.clone(), &mut request, kind, id.clone()).await,
@@ -3887,6 +3958,159 @@ mod tests {
 
     pub(super) fn gateway_test_app(path: &std::path::Path) -> App {
         App::open(gateway_test_config(path)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_waits_for_detached_requests_and_late_stream_usage() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for stream in [false, true] {
+                check_shutdown_drain(stream).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn check_shutdown_drain(stream: bool) -> Result<()> {
+        use tokio::{net::TcpListener, sync::Notify, time::timeout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_test_app(&dir.path().join("drain.db"));
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", mock.local_addr().unwrap());
+        app.db
+            .run(move |c| {
+                c.execute_batch(
+                    r#"INSERT INTO groups(id,name,billing_policy) VALUES(57,'drain','free');
+                       INSERT INTO users(id,email,password_hash,aff_code,group_id)
+                       VALUES(57,'drain@example.org','mock','drain',57);
+                       INSERT INTO api_keys(user_id,key) VALUES(57,'sk-mock-drain');
+                       INSERT INTO model_pricing(model_pattern,group_id,billing_mode)
+                       VALUES('alpha',57,'free');
+                       INSERT INTO accounts(channel,identity,secret,status,group_ids)
+                       VALUES('west','test','{"api_key":"mock"}','active','[57]');"#,
+                )?;
+                c.execute(
+                    r#"INSERT INTO channels(name,type,base_url,models)
+                       VALUES('west','openai',?,'["alpha"]')"#,
+                    [url],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let entered = Arc::new(Notify::new());
+        let headers = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let (start, ready, tail) = (entered.clone(), headers.clone(), finish.clone());
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || async move {
+                start.notify_one();
+                ready.notified().await;
+                let usage = json!({"prompt_tokens":10,"completion_tokens":7});
+                if !stream {
+                    return Json(json!({"choices":[{"message":{"content":"ok"}}],"usage":usage}))
+                        .into_response();
+                }
+                let chunks = async_stream::stream! {
+                    let delta = json!({"choices":[{"delta":{"content":"ok"}}]});
+                    yield Ok::<_, std::io::Error>(format!("data: {delta}\n\n"));
+                    tail.notified().await;
+                    let meter = json!({"choices":[],"usage":usage});
+                    yield Ok(format!("data: {meter}\n\ndata: [DONE]\n\n"));
+                };
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(chunks),
+                )
+                    .into_response()
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(mock, upstream).await.unwrap() });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        let mut gate = app.gateway_shutdown.subscribe();
+        let mut server = tokio::spawn(crate::server::serve_until(
+            listener,
+            app.clone(),
+            async move { signal.await.unwrap() },
+        ));
+        // Like an upgraded socket, this caller is outside Axum's HTTP drain.
+        let mut call = Call {
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            q: Default::default(),
+            headers: Default::default(),
+            ip: "127.0.0.1".parse().unwrap(),
+            body: json!({"model":"alpha","input":"hi","stream":stream}),
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: stream.then(socket::Session::default),
+        };
+        call.headers.insert(
+            header::AUTHORIZATION,
+            "Bearer sk-mock-drain".parse().unwrap(),
+        );
+        let (worker, first) = (app.clone(), call.clone());
+        let mut client = tokio::spawn(async move { handle(&worker, first).await });
+        tokio::select! {
+            _ = entered.notified() => (),
+            result = &mut client => panic!("request ended before dispatch: {result:?}"),
+        }
+        stop.send(()).unwrap();
+        gate.changed().await.unwrap();
+        drop(gate);
+        assert_eq!(
+            handle(&app, call).await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        if stream {
+            // The child starts after shutdown. Disconnect only after delivery.
+            headers.notify_one();
+            let mut body = client.await.unwrap()?.into_body().into_data_stream();
+            let first = body.next().await.unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&first)
+                    .unwrap()
+                    .contains("response.output_text.delta")
+            );
+            drop(body);
+        } else {
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+        }
+        assert!(
+            timeout(Duration::from_millis(50), &mut server)
+                .await
+                .is_err()
+        );
+        if stream {
+            finish.notify_one();
+        } else {
+            headers.notify_one();
+        }
+        server.await.unwrap().unwrap();
+        mock.abort();
+        let _ = mock.await;
+        let row = app
+            .db
+            .run(|c| {
+                one(
+                    c,
+                    "SELECT count(*) n,h.state,u.output_tokens,
+                        json_extract(u.pricing_snapshot,'$.end_reason') reason
+                     FROM wallet_holds h JOIN usage_logs u ON u.id=h.usage_id",
+                    [],
+                )
+            })
+            .await?;
+        assert_eq!(row["n"], 1);
+        assert_eq!(row["state"], "settled");
+        assert_eq!(row["output_tokens"], 7);
+        assert_eq!(row["reason"], if stream { "client_gone" } else { "done" });
+        Ok(())
     }
 
     fn gateway_test_config(path: &std::path::Path) -> Config {

@@ -64,9 +64,15 @@ enum TransactionMode {
     ExclusiveWrite,
     AccountUpdate,
 }
-pub struct Connection(Driver);
+pub struct Connection(Driver, Option<std::sync::Arc<crate::wallet::Journal>>);
 
 impl Connection {
+    pub(crate) fn bind_meters(&mut self, meters: Option<std::sync::Arc<crate::wallet::Journal>>) {
+        self.1 = meters;
+    }
+    pub(crate) fn meters(&self) -> Option<&crate::wallet::Journal> {
+        self.1.as_deref()
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let c = rusqlite::Connection::open(path)?;
         c.set_prepared_statement_cache_capacity(72);
@@ -76,20 +82,20 @@ impl Connection {
         if c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))? == 0 {
             c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         }
-        Ok(Self(Driver::Local(c)))
+        Ok(Self(Driver::Local(c), None))
     }
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         Self::open(":memory:")
     }
     pub(crate) fn postgres(url: &str) -> Result<Self> {
-        Ok(Self(Driver::Postgres(Box::new(Pg::connect(url)?))))
+        Ok(Self(Driver::Postgres(Box::new(Pg::connect(url)?)), None))
     }
     pub fn postgres_privacy(url: &str) -> Result<Self> {
         let mut pg = Pg::connect(url)?;
         pg.batch("SET search_path TO bitapi_privacy, bitapi")?;
         pg.privacy = true;
-        Ok(Self(Driver::Postgres(Box::new(pg))))
+        Ok(Self(Driver::Postgres(Box::new(pg)), None))
     }
     pub fn is_postgres(&self) -> bool {
         matches!(self.0, Driver::Postgres(_))
@@ -106,7 +112,7 @@ impl Connection {
     pub fn is_autocommit(&self) -> bool {
         match &self.0 {
             Driver::Local(c) => c.is_autocommit(),
-            Driver::Postgres(p) => !p.in_transaction.get() && !p.client.is_closed(),
+            Driver::Postgres(p) => p.reusable(),
         }
     }
     pub fn total_changes(&self) -> u64 {
@@ -283,7 +289,7 @@ impl Statement<'_> {
         let values = args.values()?;
         match self {
             Self::Local(s) => Ok(Rows::Local(s.query(rusqlite::params_from_iter(values))?)),
-            Self::Postgres(p, s) => Ok(Rows::Postgres(Box::pin(p.stream(s, &values)?))),
+            Self::Postgres(p, s) => Ok(Rows::Postgres(p, Box::pin(p.stream(s, &values)?))),
         }
     }
     pub fn query_row<T>(
@@ -299,15 +305,13 @@ impl Statement<'_> {
 
 pub enum Rows<'a> {
     Local(rusqlite::Rows<'a>),
-    Postgres(std::pin::Pin<Box<tokio_postgres::RowStream>>),
+    Postgres(&'a Pg, std::pin::Pin<Box<tokio_postgres::RowStream>>),
 }
 impl Rows<'_> {
     pub fn next_row(&mut self) -> Result<Option<Row<'_>>> {
         match self {
             Self::Local(r) => Ok(r.next()?.map(Row::Local)),
-            Self::Postgres(r) => futures_executor::block_on(r.try_next())?
-                .map(postgres::row)
-                .transpose(),
+            Self::Postgres(p, r) => p.wait(r.try_next())?.map(postgres::row).transpose(),
         }
     }
 }

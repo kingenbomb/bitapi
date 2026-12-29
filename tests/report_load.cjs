@@ -198,7 +198,11 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
   } finally {check.close();}
 });
 
-test('concurrent late usage after disconnect', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
+const loadOnly={skip: !process.env.BITAPI_LOAD_ROWS};
+test('concurrent late usage after disconnect', loadOnly, t=>lateUsage(t,false));
+test('concurrent late usage through a sustained write outage', loadOnly, t=>lateUsage(t,true));
+
+async function lateUsage(t,outage) {
   const {start,listen,dir}=fixture(t), release=Promise.withResolvers();
   t.after(() => release.resolve());
   const n=32, seen=new Map();
@@ -241,8 +245,35 @@ test('concurrent late usage after disconnect', {skip: !process.env.BITAPI_LOAD_R
   await Promise.all(readers.map(r=>r.cancel()));
   const duplicates=await Promise.all(ids.map(async id=>{const res=await call(id);await res.body.cancel();return res.status;}));
   assert.ok(duplicates.every(code=>code===409),JSON.stringify(duplicates));
-  await new Promise(r=>setTimeout(r,50));
-  release.resolve();
+  if(outage) {
+    const fault=new DatabaseSync(path.join(dir,'fixture.db'));
+    const journal=new DatabaseSync(path.join(dir,'fixture.db.meter.sqlite3'),{readOnly:true});
+    const waiting=()=>journal.prepare("SELECT count(*) n FROM deliveries").get().n;
+    const pause=ms=>new Promise(r=>setTimeout(r,ms));
+    try {
+      fault.exec(`PRAGMA busy_timeout=3000;
+        CREATE TRIGGER block_meter BEFORE UPDATE OF state ON wallet_holds
+        WHEN NEW.state='pending' BEGIN SELECT RAISE(ABORT,'simulated reject'); END;`);
+      await pause(1300);
+      release.resolve();
+      for(let i=0;waiting()!==n&&i<100;i++) await pause(50);
+      assert.equal(waiting(),n);
+      // Keep rejecting through a recovery cycle, then let the independent
+      // worker complete all handoffs without restarting or manual retries.
+      await pause(5200);
+      assert.equal(waiting(),n);
+      const bill=await api('/api/billing',null,token);
+      assert.deepEqual([bill.meter_pending,bill.balance,bill.available],[true,50,0]);
+      assert.equal(fault.prepare("SELECT count(*) n FROM credit_ledger WHERE reason='usage'").get().n,0);
+      fault.exec("DROP TRIGGER block_meter");
+      for(let i=0;waiting()&&i<200;i++) await pause(50);
+      assert.equal(waiting(),0);
+      assert.equal((await api('/api/billing',null,token)).meter_pending,false);
+    } finally {fault.close();journal.close()}
+  } else {
+    await new Promise(r=>setTimeout(r,50));
+    release.resolve();
+  }
   const db=new DatabaseSync(path.join(dir,'fixture.db'),{readOnly:true});
   try {
     const pending=()=>db.prepare("SELECT count(*) n FROM wallet_holds WHERE state<>'settled'").get().n;
@@ -269,4 +300,4 @@ test('concurrent late usage after disconnect', {skip: !process.env.BITAPI_LOAD_R
     assert.ok(Math.abs((await api('/api/keys',null,token)).keys[0].used_quota-expected)<1e-9);
     console.log({unique:seen.size,duplicates409:duplicates.length,zeroFee:8,settled:rows.length,ledger,pending:pending()});
   } finally {db.close()}
-});
+}

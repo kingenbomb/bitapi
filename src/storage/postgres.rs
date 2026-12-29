@@ -27,12 +27,48 @@ static IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("postgres runtime")
 });
 
+pub(super) const CONNECT_LIMIT: Duration = Duration::from_secs(5);
+// Leave time for the server to return its own 30s statement timeout.
+const RESPONSE_LIMIT: Duration = Duration::from_secs(35);
+
+pub(super) struct SessionDriver(
+    tokio::task::JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
+);
+
+impl Drop for SessionDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+// The driver's connect_timeout ends at socket acceptance. A proxy may
+// stop responding during authentication or while setting up the session.
+pub(super) async fn connect_session(
+    config: Config,
+    setup: &str,
+    limit: Duration,
+) -> Result<(Client, SessionDriver)> {
+    tokio::time::timeout(limit, async move {
+        let (client, connection) = config.connect(NoTls).await?;
+        let driver = SessionDriver(tokio::spawn(connection));
+        client.batch_execute(setup).await?;
+        Ok((client, driver))
+    })
+    .await
+    .map_err(|_| {
+        eprintln!("PostgreSQL connection or initialization timed out");
+        Error::internal()
+    })?
+}
+
 pub struct Pg {
     pub(super) client: Client,
     pub(super) privacy: bool,
     pub(super) changes: Cell<u64>,
     pub(super) last_id: Cell<i64>,
-    pub(super) in_transaction: Cell<bool>,
+    driver: RefCell<Option<SessionDriver>>,
+    in_transaction: Cell<bool>,
+    bulk: Cell<bool>,
     cache: RefCell<HashMap<String, Statement>>,
 }
 
@@ -72,33 +108,61 @@ impl Pg {
             return Err(Error::bad("需要明确的 PostgreSQL 数据库名与本地回环地址或 Unix 套接字"));
         }
         config
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(CONNECT_LIMIT)
             .application_name("bit-api");
         Ok(config)
     }
     pub(super) fn connect(url: &str) -> Result<Self> {
         let config = Self::config(url)?;
-        let client = block_on(IO.spawn(async move {
-            let (client, conn) = config.connect(NoTls).await?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            Ok::<_, tokio_postgres::Error>(client)
-        }))
-        .map_err(|_| Error::internal())??;
-        block_on(client.batch_execute("SET search_path TO bitapi; SET TIME ZONE 'UTC'; SET jit=off;
-            SET lock_timeout='5s'; SET statement_timeout='30s'; SET idle_in_transaction_session_timeout='60s'"))?;
+        let setup = "SET search_path TO bitapi; SET TIME ZONE 'UTC'; SET jit=off; SET synchronous_commit=on;
+            SET lock_timeout='5s'; SET statement_timeout='30s'; SET idle_in_transaction_session_timeout='60s'";
+        let (client, driver) = block_on(IO.spawn(connect_session(config, setup, CONNECT_LIMIT)))
+            .map_err(|_| Error::internal())??;
         Ok(Self {
             client,
+            driver: RefCell::new(Some(driver)),
             privacy: false,
             changes: Cell::new(0),
             last_id: Cell::new(0),
             in_transaction: Cell::new(false),
+            bulk: Cell::new(false),
             cache: Default::default(),
         })
     }
+    pub(super) fn reusable(&self) -> bool {
+        !self.in_transaction.get() && self.driver.borrow().is_some() && !self.client.is_closed()
+    }
+    pub(super) fn wait<T>(
+        &self,
+        operation: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
+    ) -> Result<T> {
+        if self.driver.borrow().is_none() {
+            return Err(Error::internal());
+        }
+        if self.bulk.get() {
+            return Ok(block_on(operation)?);
+        }
+        // The synchronous caller may have no Tokio runtime, or may be
+        // blocking its current-thread runtime. Use the socket runtime's clock.
+        let _scope = IO.enter();
+        match block_on(tokio::time::timeout(RESPONSE_LIMIT, operation)) {
+            Ok(result) => Ok(result?),
+            Err(_) => {
+                // A timed-out write may already have committed. Discard this
+                // session immediately, even before is_closed() catches up.
+                self.driver.borrow_mut().take();
+                eprintln!("PostgreSQL response timed out, discarding session");
+                Err(Error::internal())
+            }
+        }
+    }
     pub(super) fn batch(&self, sql: &str) -> Result<()> {
-        block_on(self.client.batch_execute(sql))?;
+        self.wait(self.client.batch_execute(sql))?;
+        // Offline COPY and the legacy reports backfill explicitly opt out
+        // of the normal statement limit for their schema transaction only.
+        if self.in_transaction.get() && sql == "SET LOCAL statement_timeout=0" {
+            self.bulk.set(true);
+        }
         Ok(())
     }
     // No Transaction guard exists yet when a statement after BEGIN fails.
@@ -161,6 +225,7 @@ impl Pg {
             "ROLLBACK"
         })?;
         self.in_transaction.set(false);
+        self.bulk.set(false);
         Ok(())
     }
     pub(super) fn prepare(&self, sql: &str) -> Result<Statement> {
@@ -168,7 +233,7 @@ impl Pg {
             return Ok(s.clone());
         }
         let translated = dialect::statement(sql);
-        let stmt = block_on(self.client.prepare(&translated))?;
+        let stmt = self.wait(self.client.prepare(&translated))?;
         let mut cache = self.cache.borrow_mut();
         if cache.len() >= 96 {
             cache.clear()
@@ -181,17 +246,15 @@ impl Pg {
         s: &Statement,
         values: &[Value],
     ) -> Result<tokio_postgres::RowStream> {
-        Ok(block_on(
-            self.client.query_raw(s, values.iter().map(Param)),
-        )?)
+        self.wait(self.client.query_raw(s, values.iter().map(Param)))
     }
     pub(super) fn execute(&self, s: &Statement, values: &[Value]) -> Result<usize> {
         let n = if s.columns().is_empty() {
-            block_on(self.client.execute_raw(s, values.iter().map(Param)))? as usize
+            self.wait(self.client.execute_raw(s, values.iter().map(Param)))? as usize
         } else {
             let mut rows = Box::pin(self.stream(s, values)?);
             let mut n = 0;
-            while let Some(r) = block_on(rows.try_next())? {
+            while let Some(r) = self.wait(rows.try_next())? {
                 self.last_id.set(r.try_get(0)?);
                 n += 1;
             }
@@ -200,6 +263,30 @@ impl Pg {
         self.changes.set(self.changes.get() + n as u64);
         Ok(n)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_postgres_handshake_times_out_and_closes_socket() {
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = Pg::config(&format!("postgresql://fixture@{addr}/test?sslmode=disable")).unwrap();
+    // Accept the socket and read the startup message, but never respond.
+    // Reading to EOF also checks that timing out actually closes the socket.
+    let peer = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut startup = Vec::new();
+        socket.read_to_end(&mut startup).await.unwrap();
+        assert!(!startup.is_empty());
+    };
+    let connect = connect_session(config, "SET jit=off", Duration::from_millis(300));
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(connect, peer)
+    })
+    .await
+    .expect("client kept the stalled connection open");
+    assert!(result.is_err());
 }
 
 #[cfg(test)]
