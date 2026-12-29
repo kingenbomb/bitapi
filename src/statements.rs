@@ -40,11 +40,13 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
     s["trend"] = json!(trend);
     Ok(s)
 }
-const HOLD_COLUMNS:&str="h.id,h.request_id,h.model,h.policy,h.created_at,h.input_estimate,
+const HOLD_COLUMNS:&str=concat!("h.id,h.request_id,h.model,h.policy,h.created_at,h.input_estimate,
+    CASE WHEN ",wallet::missing_meter_sql!()," THEN 1 ELSE 0 END meter_missing,
     CASE WHEN json_extract(h.quote,'$.default_output_tokens') IS NULL THEN h.output_limit END output_limit,
     h.output_limit output_estimate,json_extract(h.quote,'$.default_output_tokens') default_output_tokens,h.units,h.estimate,
     json_extract(h.quote,'$.unbounded_native') unbounded_native,json_extract(h.quote,'$.ignored_output_limit') ignored_output_limit,
     h.reserved,h.gift_reserved,h.state,h.released,h.release_reason,h.released_at,h.settled_at,h.usage_id,h.paid,h.gift_used,h.debt,
+    json_extract(h.quote,'$.reconciliation.outcome') reconciliation_outcome,
     json_extract(h.quote,'$.multiplier') multiplier,json_extract(h.quote,'$.subscription.subscription_id') subscription_id,
     json_extract(h.quote,'$.subscription.source') subscription_source,json_extract(h.quote,'$.price.billing_mode') mode,
     json_extract(h.quote,'$.price.per_request_price') unit_price,json_extract(h.quote,'$.price.input_price') input_price,
@@ -59,7 +61,7 @@ const HOLD_COLUMNS:&str="h.id,h.request_id,h.model,h.policy,h.created_at,h.input
     json_extract(h.quote,'$.price.output_price') output_price,coalesce(u.cost,json_extract(h.payload,'$.cost')) original,
     coalesce(u.actual_cost,json_extract(h.payload,'$.actual_cost')) rated,coalesce(u.token_source,json_extract(h.payload,'$.token_source')) token_source,
     coalesce(u.input_tokens,json_extract(h.payload,'$.input_tokens')) input_tokens,coalesce(u.output_tokens,json_extract(h.payload,'$.output_tokens')) output_tokens,
-    coalesce(json_extract(u.pricing_snapshot,'$.units'),json_extract(h.payload,'$.pricing_snapshot.units')) actual_units";
+    coalesce(json_extract(u.pricing_snapshot,'$.units'),json_extract(h.payload,'$.pricing_snapshot.units')) actual_units");
 pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<Value> {
     let staff = actor.is_some();
     let view = match cx.query("view") {
@@ -79,7 +81,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         "wallet_holds h LEFT JOIN usage_logs u ON h.usage_id=u.id AND u.user_id=h.user_id WHERE {hold_filter}"
     );
     let (mut cols,extra,mut from)=match view{
-        "holds"|"pending"=>(HOLD_COLUMNS,",h.recovered_by",holds.as_str()),
+        "holds"|"pending"|"missing"=>(HOLD_COLUMNS,",h.recovered_by",holds.as_str()),
         "changes"=>("id,action,amount,model,expires_at,reason,state,created_at,reviewed_at,ledger_id,
             CASE WHEN action='gift_plan' THEN (
                 SELECT json_object('version_id',g.version_id,'name',v.name,'starts_at',g.starts_at)
@@ -99,6 +101,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
     let mut extra = if staff { extra } else { "" };
     let mut condition = match view {
         "pending" => " AND h.state='pending'",
+        "missing" => concat!(" AND ", wallet::missing_meter_sql!()),
         "changes" if !staff => " AND state='approved'",
         _ => "",
     };
@@ -109,7 +112,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
             params![uid, query],
         )
     };
-    let mut total = if matches!(view, "holds" | "pending") {
+    let mut total = if matches!(view, "holds" | "pending" | "missing") {
         count(&format!("wallet_holds h WHERE {hold_filter}"), condition)?
     } else {
         count(from, condition)?
@@ -207,6 +210,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
                 "change_id",
                 "grant_id",
                 "usage_id",
+                "recovered_by",
                 "seat_user_id",
             ],
         );
@@ -255,7 +259,10 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     let q = cx.query("q").trim();
     let rid = cx.query("request_id").trim();
     let queue = cx.query("queue");
-    if !matches!(queue, "" | "all" | "pending" | "changes" | "debt") {
+    if !matches!(
+        queue,
+        "" | "all" | "pending" | "missing" | "changes" | "debt"
+    ) {
         return Err(Error::bad("无效的队列"));
     }
     // Opening a pending wallet applies the request ID and state to the same
@@ -264,9 +271,12 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         "SELECT user_id FROM usage_logs WHERE coalesce(billing_mode,'')<>'unmetered' AND (",
         ")=?2"
     );
+    let missing = wallet::missing_meter_sql!();
     let filter=format!("WHERE (?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.display_name),lower(?1))>0 OR CAST(u.id AS TEXT)=ltrim(?1,'#'))
         AND CASE WHEN ?3='pending' THEN EXISTS(
             SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.state='pending' AND (?2='' OR h.request_id=?2))
+        WHEN ?3='missing' THEN EXISTS(
+            SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND {missing} AND (?2='' OR h.request_id=?2))
         ELSE ?2='' OR EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=u.id AND h.request_id=?2)
             OR u.id IN ({legacy}) END
         AND (?3<>'changes' OR EXISTS(SELECT 1 FROM wallet_changes x WHERE x.user_id=u.id AND x.state='pending'))");
@@ -277,6 +287,7 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         ("users u", "")
     };
     let sql=format!("SELECT id,substr(email,1,2)||'***'||substr(email,instr(email,'@')) email,status,u.debt,
+        (SELECT count(*) FROM wallet_holds h WHERE h.user_id=u.id AND {missing}) missing,
         (SELECT count(*) FROM wallet_holds WHERE user_id=u.id AND state='pending') pending,(SELECT count(*) FROM wallet_changes WHERE user_id=u.id AND state='pending') changes
         FROM {accounts} {filter}{condition} ORDER BY u.id DESC LIMIT 20 OFFSET ?4");
     let (total, mut items) = read_snapshot(c, |tx| {

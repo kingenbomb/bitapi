@@ -147,8 +147,7 @@ impl Sessions {
 pub(super) struct Session {
     key: String,
     observed: Option<Target>,
-    pub pinned: bool,
-    pub temporary: bool,
+    primary: Option<Target>,
     pub subsidy: Option<Policy>,
     previous: Option<Arc<Sample>>,
     sample: Option<Sample>,
@@ -156,6 +155,18 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn pinned(&self) -> bool {
+        self.primary.is_some()
+    }
+
+    // A busy primary may only become dispatchable after a fallback fails.
+    // Only a rejection of that credential can end a temporary spill.
+    pub(super) fn credential_rejected(&mut self, route: &Route) {
+        if self.primary.as_ref().is_some_and(|p| p.matches(route)) {
+            self.primary = None;
+        }
+    }
+
     pub(super) fn prepare(&mut self, cx: &Call, route: &Route) {
         if self.subsidy.is_some()
             && let Some((sample, verified)) =
@@ -237,12 +248,11 @@ impl Scheduler {
         Ok(Session {
             key,
             observed,
-            pinned,
+            primary: pinned.then(|| Target::from(&choices[0])),
             previous,
             sample: None,
             verified: false,
             subsidy: None,
-            temporary: false,
         })
     }
 
@@ -279,7 +289,7 @@ impl Scheduler {
     // Only a complete, settled response can create or move a binding. A late
     // response from the old account must not undo a concurrent failover.
     pub(super) fn complete(&self, session: Session, target: Target) {
-        if session.temporary {
+        if session.primary.as_ref().is_some_and(|p| *p != target) {
             return;
         }
         let Ok(mut sessions) = self.sessions.lock() else {
@@ -505,18 +515,20 @@ mod tests {
         let order = |routes: &mut [Route]| s.order(&app, routes, "key".into(), None);
         s.complete(order(&mut choices)?, Target::from(&a));
         let late = order(&mut choices)?;
-        s.complete(order(&mut choices)?, Target::from(&b));
+        let mut switched = order(&mut choices)?;
+        switched.credential_rejected(&a);
+        s.complete(switched, Target::from(&b));
         s.complete(late, Target::from(&a));
-        assert!(order(&mut choices)?.pinned);
+        assert!(order(&mut choices)?.pinned());
         assert_eq!(choices[0].aid, 2);
         assert_eq!(choices[1].aid, 3);
         let mut higher = a.clone();
         higher.channel_tier = (1, false);
-        assert!(!order(&mut [higher, b.clone()])?.pinned);
+        assert!(!order(&mut [higher, b.clone()])?.pinned());
         let mut priority = route("west", 3);
         priority.account_priority = -1;
-        assert!(!order(&mut [priority, b.clone()])?.pinned);
-        assert!(s.order(&app, &mut [a, b], "key".into(), Some(1))?.pinned);
+        assert!(!order(&mut [priority, b.clone()])?.pinned());
+        assert!(s.order(&app, &mut [a, b], "key".into(), Some(1))?.pinned());
         let mut state = s.sessions.lock().unwrap();
         assert_eq!(state.ages.len(), 1);
         state.expire(Instant::now() + BINDING_TTL);

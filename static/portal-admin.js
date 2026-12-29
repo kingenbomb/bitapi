@@ -3098,7 +3098,7 @@
       const q = ref(saved.q ?? (params.get("user_id") ? "#" + params.get("user_id") : params.get("q") || ""));
       const draft = ref(q.value);
       const lookup = term => P.userLookup(term, { allowLarge: true });
-      let openId = saved.page ? saved.selected : params.has("user_id") ? lookup(q.value) : null;
+      const selectedId=ref(saved.page?saved.selected:params.has("user_id")?lookup(q.value):null);
       const overview=ref({}),days=ref(saved.days||30),advanced=ref(!!saved.advanced);
       const defaults=()=>({role:null,status:null,group_id:null,verified:null,totp:null,sort:null,scope:null});
       const filters=reactive({...defaults(),...saved.filters});
@@ -3110,16 +3110,20 @@
       const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"}];
       const pageSize = ref(saved.pageSize||PAGE), admins = ref(0), actor = ref(null), cur = ref(null);
       const userTasks={profile:"基本资料",groups:"专属分组",usage:"余额与用量",referrals:"邀请与奖励",balance:"调整余额",security:"账号安全"};
-      const userTask = ref("profile");
-      const remember=()=>save({q:q.value,days:days.value,filters:{...filters},advanced:advanced.value,page:page.value,
-        pageSize:pageSize.value,selected:cur.value?String(cur.value.id):null,view:userTask.value});
-      watch([userTask,advanced],remember);
+      const taskOf=key=>Object.hasOwn(userTasks,key)?key:"profile";
+      const userTask = ref(taskOf(saved.view||params.get("view")));
       const pw = ref(""), busy = reactive({pw:false,grant:false,rate:false});
       const policies=ref([]),reading=ref(false),grantError=ref("");
       const exclusive=computed(()=>policies.value.filter(g=>g.key_access==="exclusive"));
       const publicGroups=computed(()=>policies.value.filter(g=>g.key_access==="public"&&g.status==="active"));
-      const rateGroup=ref(null),personalRate=ref(null),rateInput=ref(null);
-      const grantSearch=ref(""),grantPage=ref(1),grantSize=10;
+      const rateGroup=ref(saved.grantFilters?.rateGroup??null),personalRate=ref(null),rateInput=ref(null);
+      const grantSearch=ref(saved.grantFilters?.search||""),grantPage=ref(saved.grantFilters?.page||1),grantSize=10;
+      const remember=()=>save({q:q.value,days:days.value,filters:{...filters},advanced:advanced.value,page:page.value,
+        pageSize:pageSize.value,selected:selectedId.value,view:userTask.value,
+        grantFilters:selectedId.value&&userTask.value==="groups"
+          ?{search:grantSearch.value,page:grantPage.value,rateGroup:rateGroup.value}:null});
+      watch([userTask,advanced,grantSearch,grantPage,rateGroup],remember);
+      watch(selectedId,()=>{grantSearch.value="";grantPage.value=1;rateGroup.value=null;},{flush:"sync"});
       const matching=computed(()=>{
         const term=grantSearch.value?.trim().toLowerCase();
         return !term?exclusive.value:exclusive.value.filter(g=>term.startsWith("#")
@@ -3144,7 +3148,7 @@
       let grantSeq=0;
       const readGrants=async(preferred=null)=>{
         const token=++grantSeq;
-        policies.value=[];grantError.value="";rateGroup.value=null;
+        policies.value=[];grantError.value="";
         if(!cur.value){reading.value=false;return;}
         reading.value=true;
         try{
@@ -3157,7 +3161,7 @@
         }catch(e){if(token===grantSeq)grantError.value=e.message;}
         finally{if(token===grantSeq)reading.value=false;}
       };
-      watch(()=>cur.value?.id,()=>{grantSearch.value="";grantPage.value=1;readGrants();});
+      watch(()=>cur.value?.id,()=>readGrants(rateGroup.value));
       Vue.onUnmounted(()=>{grantSeq++;});
       const saveRate=async()=>{
         const user=cur.value,group=rateScope.value,token=grantSeq;
@@ -3212,23 +3216,37 @@
       const toggleGrant=id=>changeGrant(grants.value.includes(id)
         ?grants.value.filter(key=>key!==id):[...grants.value,id]);
       const filtered = computed(() => !!(q.value || Object.values(filters).some(v=>v!=null)));
+      const {signal}=P.usePageSession();
+      const readUsers=async fields=>{
+        const result=await api("GET","/admin/users"+qs({...fields,days:days.value,include_activity:true}),undefined,{signal});
+        for(const user of result.users){
+          P.restoreRecordIds(user, ["id", "inviter_id", "group_id", "plan_group_id"]);
+          if(user.activity)P.restoreRecordIds(user.activity, ["effective_group_id"]);
+        }
+        return result;
+      };
+      // 从关联记录返回时，原用户可能因排序、筛选或新注册用户移到其他页。
+      // 只补读选中账户，不能将其混入当前名单或沿用变更前的额度与分组。
+      const detail=useFetch(async()=>{
+        const id=selectedId.value;
+        const result=await readUsers({user_id:id,limit:1});
+        const user=result.users.find(row=>String(row.id)===id);
+        if(!user)throw new Error("未找到用户 #"+id+"，请返回列表重新查询。");
+        return user;
+      },user=>{if(String(user.id)===selectedId.value)cur.value=user;},false);
       const s = useFetch(() => {
         const term = (q.value || "").trim();
         const target = lookup(term);
-        return api("GET", "/admin/users" + qs({
-          ...filters, days:days.value, include_activity:true, include_context:true,
+        return readUsers({
+          ...filters,include_context:true,
           verified:filters.verified ? filters.verified === "yes" : null,
           totp:filters.totp ? filters.totp === "yes" : null,
           q:target ? null : term, user_id:target,
           limit:pageSize.value, offset:(page.value - 1) * pageSize.value,
-        }));
+        });
       }, list => {
         const max = Math.max(1,Math.ceil(list.total / pageSize.value));
         if (page.value > max) { page.value = max; s.reload(); return; }
-        for (const user of list.users) {
-          P.restoreRecordIds(user, ["id", "inviter_id", "group_id", "plan_group_id"]);
-          if (user.activity) P.restoreRecordIds(user.activity, ["effective_group_id"]);
-        }
         P.restoreRecordIds(list.context, ["actor_id"]);
         for (const group of list.context.groups) P.restoreRecordIds(group, ["id"]);
         rows.value = list.users;
@@ -3237,10 +3255,10 @@
         groups.value = list.context.groups;
         admins.value = list.context.active_admins;
         actor.value = list.context.actor_id;
-        if (cur.value) cur.value = rows.value.find(r=>r.id===cur.value.id) || cur.value;
-        const selected = openId && rows.value.find(row=>String(row.id)===openId);
-        if(selected) openUser(selected,saved.view||params.get("view"));
-        openId = null;
+        if(selectedId.value){
+          cur.value=rows.value.find(row=>String(row.id)===selectedId.value)||null;
+          if(!cur.value)detail.reload();
+        }
         remember();
       });
       const refresh = () => { page.value = 1; return s.reload(); };
@@ -3301,6 +3319,7 @@
       };
       const operations = r => [
         operation("usage","wallet","用量"),
+        operation("groups","users","专属分组"),
         operation("grant","gift","赠额",false,actor.value===r.id),
         operation("referrals","link","邀请码与返利"),
         {key:"divider",type:"divider"},
@@ -3309,7 +3328,7 @@
         operation("deduct","minusCircle","扣款",true,actor.value===r.id),
       ];
       const operate = (u,key) => {
-        if (key === "usage" || key === "referrals") openUser(u,key);
+        if (key === "usage" || key === "groups" || key === "referrals") openUser(u,key);
         if (["grant","deduct"].includes(key) && actor.value!==u.id)
           location.hash="#/ops"+qs({tab:"funds",uid:u.id,action:key});
         if (key === "status" && !protectedAdmin(u))
@@ -3330,13 +3349,15 @@
         },
       };
       const openUser = (u,task = "profile") => {
+        selectedId.value = String(u.id);
         cur.value = u;
-        userTask.value = Object.hasOwn(userTasks,task)?task:"profile";
+        userTask.value = taskOf(task);
         pw.value = "";
         remember();
       };
       const closeDetails = show => {
         if (show) return;
+        selectedId.value = null;
         cur.value = null;
         pw.value = "";
         remember();
@@ -3427,7 +3448,7 @@
       const jump = n => { page.value = n; s.reload(); };
       const resize = n => { pageSize.value = n; refresh(); };
       return {overview,segments,segment,days,userSort,scopes,advanced,moreCount,rows,total,page,q,draft,search,cur,userTask,userTasks,openUser,closeDetails,protectedAdmin,
-        callsLink,referralLink,recordMoney,
+        selectedId,detail:reactive(detail),callsLink,referralLink,recordMoney,
         pw,busy,actor,grants,grantRows,grantPage,grantSize,grantSearch,grantTotal:computed(()=>matching.value.length),publicGroups,
         grantError,reading,changeGrant,toggleGrant,readGrants,rateGroup,rateGroups,personalRate,rateScope,currentRate,rateInput,editRate,saveRate,
         UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,disableTotp,jump,gname,adminLink,filters,roles,states,gopts,filtered,reset,
@@ -3506,10 +3527,15 @@
   </Load>
 </div>
 
-<n-drawer :show="!!cur" width="min(820px, 100vw)" placement="right"
+<n-drawer :show="!!selectedId && (!!cur || (!loading && !error))" width="min(820px, 100vw)" placement="right"
   @update:show="closeDetails">
-  <n-drawer-content v-if="cur" title="用户详情" closable>
-    <n-space vertical :size="16">
+  <n-drawer-content title="用户详情" closable>
+    <div v-if="!cur">
+      <p v-if="detail.loading" role="status">正在读取用户 #{{selectedId}} 的最新资料…</p>
+      <n-alert v-else type="error">{{detail.error}} <n-button text @click="detail.reload">重试</n-button></n-alert>
+      <n-button secondary @click="closeDetails(false)">返回列表</n-button>
+    </div>
+    <n-space v-else vertical :size="16">
       <div class="admin-split">
         <div class="admin-user-title"><i>{{nameOf(cur).slice(0,1).toUpperCase()}}</i>
           <span><b>{{nameOf(cur)}} <small>#{{cur.id}}</small></b><span>{{cur.email}}</span></span></div>

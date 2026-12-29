@@ -166,7 +166,7 @@
     if (route.path === "admin" && tab === "users") fields = [...fields,"view"];
     if (route.path === "ops" && tab === "desk") fields = [...fields,"kind","uid","org_id","id"];
     if (route.path === "ops" && tab === "funds") fields = [...fields,"uid","view","id","action"];
-    if (route.path === "ops" && tab === "funds" && route.query.get("queue") === "debt") fields = [...fields,"queue"];
+    if (route.path === "ops" && tab === "funds" && ["debt","missing"].includes(route.query.get("queue"))) fields = [...fields,"queue"];
     const params = new URLSearchParams();
     for (const name of fields) {
       const value = route.query.get(name);

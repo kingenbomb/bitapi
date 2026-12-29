@@ -379,6 +379,9 @@
       const batch = reactive({ show: false, action: "", pool_kind: null, targets: [], ready: false, submitted: false, running: false, error: "", done: 0, singleDelete: false, edit: false });
       const canRunBatch = computed(() => batch.show && batch.ready && !batch.submitted);
       const failedResults = ref([]);
+      const canReviewFailedEdits = computed(() => batch.show && batch.edit && batch.ready && batch.submitted &&
+        !batch.running && batch.done === batch.targets.length && failedResults.value.length > 0 &&
+        batch.pool_kind === filters.pool_kind && sameIds(selected.value, failedResults.value.map(row => row.id)));
       const batchPageSize = 100, targetPage = ref(1), failurePage = ref(1);
       const batchPage = (items, page) => items.slice((page - 1) * batchPageSize, page * batchPageSize);
       const visibleTargets = computed(() => batchPage(batch.targets, targetPage.value));
@@ -893,6 +896,23 @@
         try { await api("PATCH", root + "/accounts/" + row.id, body); }
         catch (e) { msg.error(e.message); } finally { busy.delete(row.id); await reload(); }
       };
+      const readBatchPreview = async (chosen, current) => {
+        const targets = [];
+        for (let start = 0; start < chosen.length; start += 500) {
+          const page = await api("POST", root + "/preview", {
+            ids: chosen.slice(start, start + 500), filters: { pool_kind: batch.pool_kind },
+          });
+          if (!current()) return;
+          targets.push(...page.targets);
+        }
+        // Preview joins against live accounts. A deletion while choosing
+        // across pages must not silently shrink the confirmed operation.
+        const remaining = new Set(chosen.map(String));
+        const complete = remaining.size === chosen.length && targets.length === chosen.length &&
+          targets.every(row => remaining.delete(String(row.id)));
+        return { targets, error: complete ? "" : "已选择 " + nf(chosen.length) + " 个账号，预览返回 " +
+          nf(targets.length) + " 个，账号范围不一致。请关闭预览并重新选择。" };
+      };
       const openBatch = async (action, ids = null) => {
         if (batch.running || selectingAll.value) return;
         const chosen = (ids || selected.value).slice();
@@ -910,24 +930,33 @@
         }
         batch.show = true; busy.add("preview");
         try {
-          const targets = [];
-          for (let start = 0; start < chosen.length; start += 500) {
-            const page = await api("POST", root + "/preview", {
-              ids: chosen.slice(start, start + 500), filters: { pool_kind: batch.pool_kind },
-            });
-            if (!current()) return;
-            targets.push(...page.targets);
-          }
-          batch.targets = targets;
-          // Preview joins against live accounts. A deletion while choosing
-          // across pages must not silently shrink the confirmed operation.
-          const remaining = new Set(chosen.map(String));
-          if (remaining.size !== chosen.length || targets.length !== chosen.length ||
-              !targets.every(row => remaining.delete(String(row.id)))) {
-            batch.error = "已选择 " + nf(chosen.length) + " 个账号，预览返回 " + nf(targets.length) +
-              " 个，账号范围不一致。请关闭预览并重新选择。";
-          }
+          const preview = await readBatchPreview(chosen, current);
+          if (!preview || !current()) return;
+          batch.targets = preview.targets;
+          if (preview.error) batch.error = preview.error;
           batch.ready = !batch.error;
+        } catch (e) { if (current()) batch.error = e.message; }
+        finally { if (seq === batchRequestSeq) busy.delete("preview"); }
+      };
+      const reviewFailedEdits = async () => {
+        if (!canReviewFailedEdits.value || busy.has("preview")) return;
+        const seq = ++batchRequestSeq;
+        const current = () => !destroyed && seq === batchRequestSeq && canReviewFailedEdits.value;
+        busy.add("preview");
+        try {
+          const preview = await readBatchPreview(selected.value.slice(), current);
+          if (!preview || !current()) return;
+          // The previous draft is only valid against the versions it reviewed.
+          const versions = new Map(batch.targets.map(row => [row.id, row.version]));
+          const changed = preview.targets.find(row => !row.version || versions.get(row.id) !== row.version);
+          if (preview.error || changed) {
+            batch.ready = false;
+            batch.error = preview.error || "账号 #" + changed.id + " 已变更，请关闭预览并核对最新设置后重新编辑。";
+            return;
+          }
+          batch.targets = preview.targets;
+          batch.done = 0; failedResults.value = []; batch.error = ""; batch.submitted = false;
+          targetPage.value = failurePage.value = 1;
         } catch (e) { if (current()) batch.error = e.message; }
         finally { if (seq === batchRequestSeq) busy.delete("preview"); }
       };
@@ -1274,7 +1303,7 @@
         showGpt: computed(() => filters.pool_kind === "account" && options.value.channels.some(c =>
           c.channel_type === "gpt" && (!filters.channel || filters.channel === c.name))),
         channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, editingGpt, counts, columns, columnOptions, scrollWidth, chartItems,
-        failedResults, batchPageSize, targetPage, failurePage, visibleTargets, visibleFailures,
+        failedResults, canReviewFailedEdits, reviewFailedEdits, batchPageSize, targetPage, failurePage, visibleTargets, visibleFailures,
         expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
         capacity, atLimit, limitReason, accountCost, costCoverage,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
@@ -1440,7 +1469,11 @@
     <p v-if="batch.submitted && !batch.running && batch.done<batch.targets.length">还有 {{ nf(batch.targets.length-batch.done) }} 个账号未确认执行结果，请先核对账号状态再重新预览。</p>
     <div v-if="failedResults.length" class="pool-operation-results"><div v-for="r in visibleFailures" :key="r.id">#{{ r.id }} · {{ r.message }}</div></div>
     <n-pagination v-if="failedResults.length>batchPageSize" v-model:page="failurePage" :page-size="batchPageSize" :item-count="failedResults.length" :page-slot="5" aria-label="失败结果分页"/>
-    <template #footer><n-space justify="end"><n-button :disabled="batch.running" @click="batch.show=false">{{ batch.submitted ? '关闭' : '取消' }}</n-button><n-button v-if="!batch.submitted || batch.running" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!canRunBatch" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button></n-space></template>
+    <template #footer><n-space justify="end">
+      <n-button :disabled="batch.running" @click="batch.show=false">{{ batch.submitted ? '关闭' : '取消' }}</n-button>
+      <n-button v-if="canReviewFailedEdits" type="primary" :loading="busy.has('preview')" @click="reviewFailedEdits">重新预览失败项</n-button>
+      <n-button v-if="!batch.submitted || batch.running" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!canRunBatch" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button>
+    </n-space></template>
   </n-modal>
 
   <n-modal v-model:show="test.show" preset="card" title="账号测试" class="pool-editor-modal" :mask-closable="!test.running" :close-on-esc="false" @esc="closeTestOnEsc" :closable="!test.running">

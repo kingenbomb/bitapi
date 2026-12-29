@@ -1234,6 +1234,163 @@ test('failover rechecks busy original accounts across retries without replaying 
   } finally {db.close();}
 });
 
+async function meterRestart(t, missing) {
+  const {start,listen,dir}=fixture(t);
+  const {DatabaseSync}=require('node:sqlite');
+  const options={BITAPI_METER_DIR:path.join(dir,'local'),BITAPI_METER_RESCUE_DIR:path.join(dir,'rescue')};
+  for (const folder of Object.values(options)) fs.mkdirSync(folder);
+  const primary=path.join(dir,'fixture.db');
+  const local=path.join(options.BITAPI_METER_DIR,'fixture.db.meter.sqlite3');
+  const rescue=path.join(options.BITAPI_METER_RESCUE_DIR,'fixture.db.meter-rescue.sqlite3');
+  function withDb(file,run) {
+    assert.ok(fs.statSync(file).isFile());
+    const db=new DatabaseSync(file,{timeout:2000});
+    try {return run(db);} finally {db.close();}
+  }
+  const receipts=file=>withDb(file,db=>db.prepare('SELECT hold,payer,nonce,payload FROM deliveries').all());
+  const id='meter-overrun', model='local-meter', calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const content=JSON.parse(raw).messages[0].content;
+    calls.push(content);
+    const event=v=>'data: '+JSON.stringify(v)+'\n\n';
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end(event({choices:[{index:0,delta:{content:'private-answer'}}]})+
+      event({choices:[{index:0,delta:{},finish_reason:'stop'}],
+        usage:{prompt_tokens:10,completion_tokens:content==='private-other'?125:1500}})+'data: [DONE]\n\n');
+  }));
+  const login={email:'meter@example.org',password:'local-meter-test'};
+  const original=await start({...options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await original.api('/api/login',login);
+  const group=await original.api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  await original.api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await original.api('/api/admin/users/1/balance',{amount:1,notes:'fixture'},token);
+  await original.api('/api/admin/channels',{name:'meter-provider',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture',account:{group_ids:[group.id]}},token);
+  await original.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
+  const {key}=await original.api('/api/keys',{name:'payer',quota:3},token);
+  const send=(api,credential,rid,status=200)=>api('/v1/chat/completions',{model,max_tokens:125,stream:true,
+    messages:[{role:'user',content:credential===key?'private-payer':'private-other'}]},
+    credential,status,'POST',{'X-Request-ID':rid});
+
+  // Only the handoff fails. Booking the original hold and reading the
+  // delivered response must still work. Keep the faults until the child dies.
+  const faults=[primary,local];
+  if(missing) faults.push(rescue);
+  for(const file of faults) {
+    const action=file===primary?"UPDATE OF state ON wallet_holds WHEN OLD.state='held' AND NEW.state='pending'":
+      'INSERT ON deliveries';
+    withDb(file,db=>db.exec("CREATE TRIGGER reject_meter BEFORE "+action+" BEGIN SELECT RAISE(ABORT,'fixture'); END"));
+  }
+  const reply=await send(original.api,key,id);
+  assert.match(reply,/private-answer/);
+  assert.match(reply,/"error"/);
+  assert.doesNotMatch(reply,/\[DONE\]/);
+  const checkHeld=()=>withDb(primary,db=>{
+    const hold=db.prepare("SELECT id,state,reserved,released_at,usage_id,payload,json_extract(quote,'$.meter_id') nonce "+
+      'FROM wallet_holds WHERE user_id=1 AND request_id=?').get(id);
+    assert.deepEqual([hold.state,hold.reserved,hold.released_at,hold.usage_id,hold.payload],['held',0.125,null,null,null]);
+    return hold;
+  });
+  const hold=checkHeld();
+  assert.equal(receipts(local).length,0);
+  if(!missing) {
+    for(let i=0;i<80 && !receipts(rescue).length;i++) await new Promise(r=>setTimeout(r,25));
+    const saved=receipts(rescue);
+    assert.deepEqual(saved.map(r=>[r.hold,r.payer,r.nonce]),[[hold.id,1,hold.nonce]]);
+    const log=JSON.parse(saved[0].payload);
+    assert.deepEqual([log.token_source,log.output_tokens,log.actual_cost],['upstream',1500,1.5]);
+    assert.doesNotMatch(saved[0].payload,/private-payer|private-answer/);
+  } else assert.equal(receipts(rescue).length,0);
+  await original.stop();
+  for(const file of faults) withDb(file,db=>db.exec('DROP TRIGGER reject_meter'));
+
+  let otherToken;
+  for(let boot=0;boot<2;boot++){
+    const {api,stop,root}=await start(options);
+    await send(api,key,id,409);
+    const queue=await api('/api/ops/funds?queue=missing&request_id='+id,null,token);
+    assert.equal(queue.total,missing?1:0);
+    if(missing) {
+      assert.deepEqual(queue.items.map(row=>row.missing),[1]);
+      for(const route of ['/api/ops/funds/1?view=missing','/api/wallet?view=missing']){
+        const {summary,total,items}=await api(route,null,token);
+        assert.deepEqual([summary.meter_pending,summary.meter_missing,summary.balance,summary.available,summary.reserved],
+          [true,1,1,0,0.125]);
+        assert.equal(total,1);
+        assert.deepEqual(items.map(h=>[h.id,h.request_id,h.state,h.meter_missing]),[[hold.id,id,'held',1]]);
+      }
+      await send(api,key,'blocked-'+boot,503);
+      if(!boot){
+        const email='other-meter@example.org';
+        const uid=withDb(primary,db=>db.prepare("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) "+
+          "SELECT ?,password_hash,group_id,'fixture-other',unixepoch() FROM users WHERE id=1").run(email).lastInsertRowid);
+        await api('/api/admin/users/'+uid+'/balance',{amount:1,notes:'fixture'},token);
+        otherToken=(await api('/api/login',{...login,email})).token;
+        const other=(await api('/api/keys',{name:'other'},otherToken)).key;
+        assert.match(await send(api,other,id),/\[DONE\]/);
+      }
+      const other=await api('/api/wallet?view=missing',null,otherToken);
+      assert.deepEqual([other.total,other.summary.meter_pending,other.summary.meter_missing,other.summary.available],
+        [0,false,0,0.875]);
+      assert.equal(checkHeld().id,hold.id);
+    } else {
+      const {summary,items}=await api('/api/wallet?query='+id,null,token);
+      assert.deepEqual([summary.balance,summary.debt,summary.available,summary.meter_pending,summary.meter_missing],
+        [-0.5,0.5,0,false,0]);
+      assert.deepEqual(items.map(h=>[h.id,h.state,h.reserved,h.paid,h.output_tokens,h.debt_increase,h.debt]),
+        [[hold.id,'settled',0.125,1.5,1500,0.5,0.5]]);
+      const blocked=await send(api,key,'overdue-'+boot,402);
+      assert.equal(blocked.detail.debt,0.5);
+    }
+    assert.deepEqual(calls,missing?['private-payer','private-other']:['private-payer']);
+    assert.deepEqual([receipts(local).length,receipts(rescue).length],[0,0]);
+    withDb(primary,db=>{
+      const logs=db.prepare("SELECT token_source,output_tokens,actual_cost FROM usage_logs WHERE user_id=1 "+
+        "AND json_extract(pricing_snapshot,'$.request_id')=?").all(id);
+      assert.deepEqual(logs.map(r=>[r.token_source,r.output_tokens,r.actual_cost]),missing?[]:[['upstream',1500,1.5]]);
+      const debits=db.prepare("SELECT amount FROM credit_ledger WHERE user_id=1 AND reason='usage'").all();
+      assert.deepEqual(debits.map(r=>r.amount),missing?[]:[-1.5]);
+      assert.equal(db.prepare("SELECT used_quota FROM api_keys WHERE name='payer'").get().used_quota,missing?0:1.5);
+    });
+    if(missing && boot===1) {
+      const route='/api/ops/funds/reconcile/'+hold.id;
+      const evidence={user_id:'1',request_id:id,outcome:'measured',units:1,confirm:false,
+        usage:{prompt_tokens:10,completion_tokens:1500},reference:'fixture-provider-receipt'};
+      await api(route,evidence,otherToken,403);
+      await api(route,{...evidence,user_id:2},token,409);
+      await api(route,{...evidence,usage:{completion_tokens:1500}},token,400);
+      await api(route,{...evidence,amount:0.1},token,400);
+      await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:2000},token);
+      const preview=await api(route,evidence,token);
+      assert.deepEqual([preview.paid,preview.actual_cost,preview.output_tokens,preview.confirmed],[1.5,1.5,1500,false]);
+      await api(route,{...evidence,confirm:true,expected_cost:0.125},token,409);
+      assert.equal(checkHeld().id,hold.id);
+      const confirm={...evidence,confirm:true,expected_cost:preview.actual_cost};
+      const attempts=await Promise.all(Array.from({length:8},()=>fetch(root+route,{
+        method:'POST',signal:AbortSignal.timeout(10000),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+        body:JSON.stringify(confirm)
+      }).then(async res=>{await res.text();return res.status})));
+      assert.deepEqual(attempts.sort(),[200,409,409,409,409,409,409,409]);
+      const result=await api('/api/wallet?query='+id,null,token);
+      assert.deepEqual([result.summary.meter_missing,result.summary.debt,result.items[0].paid,result.items[0].token_source],
+        [0,0.5,1.5,'manual']);
+      assert.doesNotMatch(JSON.stringify(result),/fixture-provider-receipt/);
+      assert.equal((await api('/api/ops/funds?queue=missing',null,token)).total,0);
+      assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,1.5);
+      withDb(primary,db=>{
+        assert.equal(db.prepare("SELECT count(*) n FROM credit_ledger WHERE user_id=1 AND reason='usage'").get().n,1);
+        assert.equal(db.prepare("SELECT count(*) n FROM usage_logs WHERE user_id=1 AND json_extract(pricing_snapshot,'$.request_id')=?").get(id).n,1);
+      });
+    }
+    await stop();
+  }
+}
+
+test('meter rescue replays an overrun once across restarts', t=>meterRestart(t,false));
+test('meter missing preserves the payer hold across restarts', t=>meterRestart(t,true));
+
 test('storage admission blocks new usage without dropping billing data or writing rejection logs', async t => {
   const { start, listen } = fixture(t);
   const login = {email:'storage@example.org', password:'storage-fixture-only'};

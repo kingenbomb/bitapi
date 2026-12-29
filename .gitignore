@@ -17,6 +17,8 @@ pool.db-*
 *.privacy.sqlite3-*
 *.meter.sqlite3
 *.meter.sqlite3-*
+*.meter-rescue.sqlite3
+*.meter-rescue.sqlite3-*
 *.resources
 
 # 凭据(样板 .env.example 例外,它不含真值)

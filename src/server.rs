@@ -35,13 +35,14 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
     }
     let config = Config::from_env()?;
     let meter_dir = std::env::var_os("BITAPI_METER_DIR").map(std::path::PathBuf::from);
+    let rescue_dir = std::env::var_os("BITAPI_METER_RESCUE_DIR").map(std::path::PathBuf::from);
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     let app = match (std::env::var_os("BITAPI_DB_DRIVER"), postgres.as_deref()) {
         (driver, Some(url)) if driver.as_deref().is_none_or(|d| d == "postgres") => {
-            App::open_target(config, Some(url), meter_dir)?
+            App::open_target(config, Some(url), meter_dir, rescue_dir)?
         }
         (driver, None) if driver.as_deref().is_none_or(|d| d == "sqlite") => {
-            App::open_target(config, None, meter_dir)?
+            App::open_target(config, None, meter_dir, rescue_dir)?
         }
         _ => anyhow::bail!("BITAPI_DB_DRIVER 必须与 BITAPI_POSTGRES_URL 一致"),
     };
@@ -98,7 +99,7 @@ pub(crate) async fn serve_until(
     let gate = tasks.clone();
     axum::serve(
         listener,
-        router(app).into_make_service_with_connect_info::<SocketAddr>(),
+        router(app.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         stopping.await;
@@ -109,6 +110,9 @@ pub(crate) async fn serve_until(
     // Keep each request's existing upstream deadline and let it finish the
     // durable meter handoff. A second, shorter timer could lose that meter.
     tasks.closed().await;
+    if let Err(e) = app.recover_meters().await {
+        eprintln!("bit-api: meter recovery on shutdown failed: {e}");
+    }
     Ok(())
 }
 

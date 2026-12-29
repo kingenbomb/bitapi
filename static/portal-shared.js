@@ -919,7 +919,7 @@
         : snap.policy === "balance" && row.actual_cost > 0 ? "未匹配到流水" : "未扣余额",
       policy: snap.policy || null,
       source: snap.source || null,
-      tokenSource: ({ estimate: "估算", upstream: "上游实测", per_request: "按次", none: "未计量" })[row.token_source] || row.token_source || null,
+      tokenSource: ({ estimate: "估算", upstream: "上游实测", manual: "人工核对上游用量", per_request: "按次", none: "未计量" })[row.token_source] || row.token_source || null,
     };
     result.writeTiers = cacheWriteTiers(result);
     return result;

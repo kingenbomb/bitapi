@@ -1240,6 +1240,70 @@ async fn reservations_exclude_concurrent_spend_and_freeze_the_quote() {
         StatusCode::PAYMENT_REQUIRED
     );
 }
+#[tokio::test]
+async fn missing_meter_review_survives_restart_and_uses_the_original_quote() {
+    let s = TestSite::new().await;
+    value(
+        s.call("quote-source", "hi", false, 20)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    // Interrupted before any usable meter was stored. The visible queue,
+    // source hold and admin preview must refer to the same user and request.
+    let id = s.app.db.run(|c| {
+        let row = db::one(c, "SELECT quote FROM wallet_holds WHERE request_id='quote-source'", [])?;
+        let mut quote:Value = serde_json::from_str(row["quote"].as_str().unwrap()).unwrap();
+        quote["meter_id"] = json!("interrupted-meter");
+        c.execute("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,
+            units,estimate,reserved,gift_reserved,key_reserved,state)
+            SELECT user_id,'missing-original',key_id,model,policy,?,created_at,units,estimate,
+                reserved,gift_reserved,key_reserved,'held' FROM wallet_holds WHERE request_id='quote-source'",
+            [quote.to_string()])?;
+        db::scalar(c,"SELECT id FROM wallet_holds WHERE request_id='missing-original'",[])
+    }).await.unwrap();
+    s.app.release_interrupted().await.unwrap();
+    s.app.release_interrupted().await.unwrap();
+    assert_eq!(
+        s.get("ops/funds?queue=missing&request_id=quote-source")
+            .await["total"],
+        0
+    );
+    let list = s
+        .get("ops/funds?queue=missing&request_id=missing-original")
+        .await;
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["missing"], 1);
+    let detail = s.get("ops/funds/1?view=missing").await;
+    assert_eq!(detail["items"][0]["id"], id);
+    assert_eq!(detail["summary"]["meter_missing"], 1);
+    close(&detail["summary"]["available"], 0.);
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","billing_mode":"per_request","per_request_price":0.02}),
+    )
+    .await;
+    let route = format!("ops/funds/reconcile/{id}");
+    let mut body = json!({"user_id":"1","request_id":"missing-original","confirm":false,
+        "outcome":"measured","reference":"mock provider receipt","units":1,
+        "usage":{"input_tokens":100,"output_tokens":400}});
+    let preview = s.post(&route, body.clone()).await;
+    close(&preview["actual_cost"], 0.9);
+    close(&s.get("billing").await["balance"], 0.7);
+    body["confirm"] = json!(true);
+    body["expected_cost"] = preview["actual_cost"].clone();
+    close(&s.post(&route, body).await["paid"], 0.9);
+    let wallet = s.get("wallet?query=missing-original").await;
+    assert_eq!(wallet["items"][0]["reconciliation_outcome"], "measured");
+    assert_eq!(wallet["items"][0]["token_source"], "manual");
+    assert_eq!(wallet["summary"]["meter_pending"], false);
+    close(&wallet["summary"]["debt"], 0.2);
+    close(&s.get("keys").await["keys"][0]["used_quota"], 1.2);
+    assert_eq!(s.get("ops/funds?queue=missing").await["total"], 0);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+}
+
 async fn failed_settlement_fixture() -> TestSite {
     let s = TestSite::new().await;
     s.app.db.run(|c|{

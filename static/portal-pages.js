@@ -1327,8 +1327,8 @@
     approved:"已通过", rejected:"已驳回", cancelled:"已取消", paid:"已支付", recharging:"到账中", completed:"已到账",
     failed:"失败",expired:"已过期"};
   const walletViews = {holds:"调用结算", ledger:"余额流水", orders:"全部订单", grants:"赠款批次",
-    changes:"资金变动", pending:"待补结算", trend:"近七天"};
-  const walletSearch = {holds:"按完整请求编号查询",pending:"按完整请求编号查询",orders:"按完整订单号查询",
+    changes:"资金变动", pending:"待补结算", missing:"计量缺失", trend:"近七天"};
+  const walletSearch = {holds:"按完整请求编号查询",pending:"按完整请求编号查询",missing:"按完整请求编号查询",orders:"按完整订单号查询",
     changes:"按资金申请编号查询",grants:"按赠款批次编号查询"};
   // 复核或恢复结算可能移除当前末页最后一条记录，返回时按最新总数定位。
   const adjustWalletPage = (page,result) => {
@@ -1337,9 +1337,14 @@
     return result.total>0;
   };
   const choiceList = labels => Object.entries(labels).map(([value,label]) => ({value,label}));
+  const missingMeter = row => row?.state==="held" && row.meter_missing===1;
   const meterNotice = `
-<n-alert v-if="bal.meter_pending" type="warning">
-  有调用的用量待系统自动核对。核对期间钱包暂停消费，可用余额和可用赠款暂时显示为零。请勿重复发起原请求。
+<n-alert v-if="bal.meter_pending || bal.meter_missing>0" type="warning">
+  <template v-if="bal.meter_missing>0">{{bal.meter_missing}} 笔调用缺少计量记录。{{canReview?'请核实上游记录后处理。':'请联系管理员核对用量。'}}</template>
+  <template v-else>有调用的用量待系统自动核对。</template>
+  核对期间钱包暂停消费，可用余额和可用赠款暂时显示为零。请勿重复发起原请求。
+  <n-button v-if="staff && bal.meter_missing>0 && view!=='missing'" size="small" secondary :disabled="loading"
+    @click="fundsOpen=false;related('missing')">查看缺失记录</n-button>
   <n-button size="small" secondary :loading="loading" @click="reload(true)">刷新核对状态</n-button>
 </n-alert>`;
   const Statement = {
@@ -1367,8 +1372,12 @@
           value:p.id,label:p.name+" · 版本 #"+p.id+" · "+p.spec.months+" 个月"}));}
         catch(e){msg.error(e.message);}
       });
-      const views = computed(()=>choiceList(walletViews).filter(v=>v.value!=="pending" || staff || summary.value?.pending)
-        .map(v=>v.value==="pending" && summary.value?.pending ? {...v,label:v.label+" ("+summary.value.pending+")"}:v));
+      const views = computed(()=>choiceList(walletViews)
+        .filter(v=>staff || (v.value!=="missing" && (v.value!=="pending" || summary.value?.pending)))
+        .map(v=>{
+          const count=v.value==="pending"?summary.value?.pending:v.value==="missing"?summary.value?.meter_missing:0;
+          return count ? {...v,label:v.label+" ("+count+")"} : v;
+        }));
       let version = 0, expanded = "", closed = false;
       onUnmounted(()=>{ closed=true; version++; });
       const loading = ref(true), error = ref("");
@@ -1381,7 +1390,7 @@
           if (id !== version) return;
           if (adjustWalletPage(page,r)) return reload(refreshBalance);
           for (const row of r.items) {
-            P.restoreRecordIds(row, ["id", "actor", "ledger_id", "change_id", "grant_id", "usage_id", "seat_user_id"]
+            P.restoreRecordIds(row, ["id", "actor", "ledger_id", "change_id", "grant_id", "usage_id", "seat_user_id", "recovered_by"]
               .filter(field => typeof row[field] === "number"));
             for (const batch of row.batches || []) P.restoreRecordIds(batch, ["id"]);
           }
@@ -1426,17 +1435,29 @@
       const canAct = (kind,row) => {
         if (closed || loading.value || error.value) return false;
         if (kind==="apply") return canApply;
-        if (!canReview || row?.state!=="pending" || !response.value.items.includes(row)) return false;
+        if (!canReview || !row || !response.value.items.includes(row)) return false;
+        if (kind==="reconcile") return ["holds","missing"].includes(view.value) && missingMeter(row)
+          && P.userIdValue(row.id)!=null && P.userIdValue(props.uid)!=null && !!row.request_id?.trim();
+        if (row.state!=="pending") return false;
         if (kind==="retry") return ["holds","pending"].includes(view.value);
         return ["approve","reject"].includes(kind) && view.value==="changes"
           && props.actor!==row.actor && props.actor!==props.uid;
       };
+      let meterRevision=0;
+      watch(()=>{
+        const m=modal.value;
+        return m?.kind==="reconcile" && [m.outcome,m.usage,m.units,m.reference];
+      },()=>{
+        meterRevision++;
+        if (modal.value?.kind==="reconcile") modal.value.preview=null;
+      },{flush:"sync"});
       const open = (kind, row, intent) => {
         if (busy.value || modal.value || !canAct(kind,row)) return;
         Object.assign(form,{action:intent==="grant"?"grant":"adjust",amount:null,reason:"",model:"",expires:null,product:null,start:null});
-        modal.value = {kind,row,intent,version:response.value.version};
+        modal.value = {kind,row,intent,version:response.value.version,...(kind==="reconcile"
+          ? {outcome:"measured",usage:"",units:null,reference:"",preview:null} : {})};
       };
-      const submit = async() => {
+      const submit = async(confirm=false) => {
         if (closed || busy.value || !modal.value) return;
         const {kind,row,version} = modal.value;
         if (!canAct(kind,row) || version!==response.value.version) {
@@ -1444,11 +1465,12 @@
           return msg.warning("账户记录已变化，请重新核对后操作");
         }
         const reason = form.reason.trim();
-        if (!reason && kind!=="retry") return msg.warning("请填写处理依据");
-        const target = kind==="retry" ? row.request_id : kind==="apply" ? "" : String(row.id);
+        const settlement = kind==="retry" || kind==="reconcile";
+        if (!reason && !settlement) return msg.warning("请填写处理依据");
+        const target = settlement ? row.request_id : kind==="apply" ? "" : String(row.id);
         const inspect = (term=target) => {
           modal.value=null;
-          return related(kind==="retry"?"holds":"changes",term,row?.request_id);
+          return related(settlement?"holds":"changes",term,row?.request_id);
         };
         busy.value=true;
         try {
@@ -1472,6 +1494,46 @@
             if (result.state!=="pending" || !P.userIdValue(result.id)) throw Error("未收到有效的申请编号");
             msg.success("申请已提交，等待其他管理员复核");
             await inspect(String(result.id));
+          } else if(kind==="reconcile"){
+            const m=modal.value, revision=meterRevision;
+            if (confirm!==!!m.preview) return;
+            const reference=m.reference.trim(), measured=m.outcome==="measured";
+            if (!reference) return msg.warning("请填写核对依据");
+            const payload={user_id:props.uid,request_id:row.request_id,outcome:m.outcome,reference,confirm};
+            if (measured) {
+              if (!Number.isSafeInteger(m.units) || m.units<1) return msg.warning("请填写实际成功份数，须为正整数");
+              if (m.units>row.units) return msg.warning("实际成功份数不能超过原请求份数");
+              let usage;
+              try {
+                usage=JSON.parse(m.usage,(_,v)=>{
+                  if (typeof v==="number" && Math.abs(v)>Number.MAX_SAFE_INTEGER) throw Error("用量超出精确范围");
+                  return v;
+                });
+              } catch { return msg.warning("请核对上游 usage 对象的 JSON 格式和数值范围"); }
+              if (!usage || typeof usage!=="object" || Array.isArray(usage) || (row.mode==="token" && !Object.keys(usage).length))
+                return msg.warning("请填写有效的上游原始 usage 对象");
+              Object.assign(payload,{usage,units:m.units});
+            } else if (m.outcome!=="no_charge") return msg.warning("请选择核对结果");
+            if (confirm) payload.expected_cost=m.preview.actual_cost;
+            const result=await api("POST","/ops/funds/reconcile/"+row.id,payload);
+            if (closed || modal.value!==m) return;
+            P.restoreRecordIds(result,["id","user_id","usage_id"]);
+            if (result.id!==row.id || result.user_id!==props.uid || result.request_id!==row.request_id
+                || result.outcome!==payload.outcome || result.confirmed!==confirm || result.units!==(payload.units??0))
+              throw Error("返回的核对记录与当前请求不符");
+            if (!confirm) {
+              if (revision!==meterRevision || !canAct(kind,row)) return;
+              if (!["actual_cost","paid","input_tokens","output_tokens","units"].every(k=>Number.isFinite(result?.[k]) && result[k]>=0)
+                  || (!measured && (result.actual_cost!==0 || result.paid!==0))) return msg.error("预览结果不完整，请重新核对");
+              m.preview=result;
+              return;
+            }
+            if (result?.actual_cost!==payload.expected_cost) throw Error("结算金额与预览不一致");
+            if (measured) {
+              if (!P.userIdValue(result.usage_id)) throw Error("未收到有效的用量编号");
+              msg.success("已按核对用量结算，记录 #"+result.usage_id);
+            } else msg.success("已确认不计费，预占已释放");
+            await inspect();
           } else if(kind==="retry"){
             const result = await api("POST","/ops/funds/retry/"+row.id);
             if (closed) return;
@@ -1488,12 +1550,16 @@
           }
         } catch(e) {
           if (closed) return;
+          if (kind==="reconcile" && modal.value) {
+            modal.value.preview=null;
+            if (!confirm && e.status!==409) return msg.error("预览未完成，尚未提交结算。"+e.message);
+          }
           // 并发复核或写入回执丢失时只查结果，不重发申请或沿用旧确认框。
           if (e.status===409 && kind!=="apply") {
             msg.error(e.message);
             await inspect();
           } else if (!e.status || e.status>=500) {
-            msg.warning("提交结果未确认，请先核对"+(kind==="retry"?"调用结算":"资金变动")+"，避免重复操作");
+            msg.warning("提交结果未确认，请先核对"+(settlement?"调用结算":"资金变动")+"，避免重复操作");
             await inspect();
           } else msg.error(e.message);
         } finally { busy.value=false; }
@@ -1507,10 +1573,10 @@
         } catch(e) { msg.error(e.message); } finally { busy.value=false; }
       };
       return {fundsOpen:ref(false),products,cashier,staff,channels:window.BitCommerce.channels,canApply,canReview,view,views,input,show,page,loading,error,reload,
-        walletViews,walletSearch,query,search,related,previous,backToRecords,
+        walletViews,walletSearch,query,search,related,previous,backToRecords,missingMeter,
         data:response,bal:summary,actions,busy,modal,form,open,submit,warning,saveWarning,
         actionNames,stateNames,MODE,reasonOf,fmt,usd:usdDetail,absTime,callLink,matchedRequest,copy,
-        dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算"},
+        dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算",reconcile:"核对用量"},
         orderUnit:r=>r.pay_amount_mao!=null?"毛":r.pay_amount_cny!=null?"CNY":(["balance","mock"].includes(r.provider)?"USD":null),
         day:t=>new Date((t+28800)*1000).toISOString().slice(5,10),
         pageTo:n=>{page.value=n;expanded="";return reload();}};
@@ -1619,17 +1685,19 @@ ${meterNotice}
         <td>{{usd(t.released)}}</td><td>{{usd(t.paid)}}</td><td>{{usd(t.net)}}</td></tr></tbody></table></div>
     </template>
     <n-empty v-else-if="!data.total" class="wallet-empty" :description="query?'未找到匹配的记录':'暂无记录'"/>
-    <template v-else-if="view==='holds'||view==='pending'">
+    <template v-else-if="view==='holds'||view==='pending'||view==='missing'">
       <details class="ops-detail" v-for="r in data.items" :key="r.id" :open="!!matchedRequest && r.request_id===matchedRequest">
         <summary><div class="ops-row">
 
           <div><strong>{{r.model}}</strong><p>{{absTime(r.created_at)}}</p></div>
-          <div v-if="r.subscription_source==='subscription'">套餐消耗 {{usd(r.state==='settled'?r.rated:0)}}</div>
+          <div v-if="missingMeter(r)">预占 {{usd(r.reserved)}}</div>
+          <div v-else-if="r.subscription_source==='subscription'">套餐消耗 {{usd(r.state==='settled'?r.rated:0)}}</div>
           <div v-else><b>余额实扣 {{usd(r.paid)}}</b>
             <p v-if="r.debt_increase>1e-12">本次新增欠费 {{usd(r.debt_increase)}}</p>
             <p v-else-if="r.debt>1e-12">当时欠费 {{usd(r.debt)}}</p>
           </div>
-          <n-tag size="small" :type="r.state==='pending'?'warning':r.state==='settled'?'success':'default'">
+          <n-tag v-if="missingMeter(r)" size="small" type="warning">计量缺失</n-tag>
+          <n-tag v-else size="small" :type="r.state==='pending'?'warning':r.state==='settled'?'success':'default'">
             {{r.state==='pending'?'待补结算':stateNames[r.state]}}</n-tag>
         </div></summary>
         <div class="ops-inset">
@@ -1661,15 +1729,17 @@ ${meterNotice}
               @click="related('grants',String(a.id),r.request_id)">批次 #{{a.id}}</n-button> {{usd(a.spent)}}</span></p>
           <p v-if="r.state==='pending'">已保存计量 · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} · 待扣 {{usd(r.policy==='balance'?r.rated:0)}}</p>
           <p v-if="r.usage_id">用量 #{{r.usage_id}} · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} ·
-            {{({upstream:'上游计量',estimate:'本站估算',per_request:'按次',none:'未计量'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
-          <p v-if="r.released_at">{{absTime(r.released_at)}} · {{({no_usage:'无用量释放',restart:'服务重启释放',settlement:'结算差额',no_charge:'无扣款'})[r.release_reason]}}
+            {{({upstream:'上游计量',manual:'人工核对上游用量',estimate:'本站估算',per_request:'按次',none:'未计量'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
+          <p v-if="r.released_at">{{absTime(r.released_at)}} · {{({no_usage:'无用量释放',restart:'服务重启释放',settlement:'结算差额',no_charge:'无扣款',manual_no_charge:'核实不计费，已释放预占'})[r.release_reason]}}
             {{r.settled_at && ['restart','no_usage'].includes(r.release_reason)?' · 迟到用量已结算':''}}</p>
-          <p v-if="r.recovered_by===0">系统已自动恢复结算</p>
+          <p v-if="['measured','no_charge'].includes(r.reconciliation_outcome)">管理员<span v-if="r.recovered_by"> #{{r.recovered_by}}</span>{{r.reconciliation_outcome==='measured'?' 已核对用量并结算':' 已核实不计费'}}</p>
+          <p v-else-if="r.recovered_by===0">系统已自动恢复结算</p>
           <p v-else-if="r.recovered_by">由管理员 #{{r.recovered_by}} 恢复</p>
           <div class="ops-line">
             <a class="console-text-link" v-if="callLink(r)" :href="callLink(r)">查看调用日志</a>
             <a class="console-text-link" v-if="r.usage_id && r.request_id && !staff" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(r.request_id)">提出计费争议</a>
             <n-button v-if="r.request_id" size="tiny" secondary @click="copy(r.request_id)">复制请求编号</n-button>
+            <n-button v-if="canReview && missingMeter(r)" size="small" type="primary" @click="open('reconcile',r)">核对用量</n-button>
             <n-button v-if="canReview && r.state==='pending'" size="small" type="primary" @click="open('retry',r)">恢复结算</n-button>
           </div>
         </div>
@@ -1749,7 +1819,7 @@ ${meterNotice}
   </RecordPanel>
   <n-modal v-if="modal" :show="true" preset="card" style="width:min(490px,94vw)"
     :title="modal.intent==='deduct'?'申请扣款':modal.intent==='grant'?'申请赠额':dialogTitles[modal.kind]" :mask-closable="false" @close="!busy && (modal=null)">
-    <form class="ops-stack" @submit.prevent="submit">
+    <form class="ops-stack" @submit.prevent="submit()">
       <div class="ops-inset">个人账户 #{{uid}} · USD<p>可用 {{usd(bal.available)}} · 已冻结 {{usd(bal.frozen)}}</p></div>
       <template v-if="modal.kind==='apply'">
         <label v-if="!modal.intent">变动类型<n-select v-model:value="form.action" :options="actions"/></label>
@@ -1765,15 +1835,49 @@ ${meterNotice}
         </template>
         <span>需其他管理员复核通过后生效。</span>
       </template>
+      <template v-else-if="modal.kind==='reconcile'">
+        <div class="ops-inset">
+          请求 {{modal.row.request_id}}
+          <p>{{modal.row.model}} · {{MODE[modal.row.mode]}} · 原请求 {{modal.row.units}} 份 · 原预占 {{usd(modal.row.reserved)}} · {{absTime(modal.row.created_at)}}</p>
+        </div>
+        <div>
+          <b>核对结果（单选）</b>
+          <n-radio-group aria-label="核对结果" v-model:value="modal.outcome" :disabled="busy" class="ops-line">
+            <n-radio value="measured">按实测用量结算</n-radio>
+            <n-radio value="no_charge">已核实不计费</n-radio>
+          </n-radio-group>
+        </div>
+        <template v-if="modal.outcome==='measured'">
+          <label>上游原始 usage 对象
+            <n-input type="textarea" v-model:value="modal.usage" :disabled="busy" :rows="3" placeholder="只粘贴 usage 对象，不含请求正文和密钥"/>
+            <small v-if="['per_request','free'].includes(modal.row.mode)">仅在没有 Token 配额且上游未返回用量时可填 {}。</small>
+          </label>
+          <label>实际成功份数
+            <n-input-number v-model:value="modal.units" :disabled="busy" :show-button="false" placeholder="根据上游记录填写正整数"/>
+          </label>
+        </template>
+        <n-alert v-else type="warning">仅在上游记录证实未产生费用时选择。确认后会释放本次预占。</n-alert>
+        <label>核对依据
+          <n-input type="textarea" v-model:value="modal.reference" :disabled="busy" :rows="2" :maxlength="500" placeholder="填写上游记录编号和核对结论，不含敏感信息"/>
+        </label>
+        <div v-if="modal.preview" class="ops-inset" role="status">
+          <b>结算预览 · 应计 {{usd(modal.preview.actual_cost)}} · 余额扣款 {{usd(modal.preview.paid)}}</b>
+          <p>输入 {{modal.preview.input_tokens}} · 输出 {{modal.preview.output_tokens}} Token · 成功 {{modal.preview.units}} 份</p>
+          <p>请核对账户、请求和费用。修改任一项后需重新预览。</p>
+        </div>
+      </template>
       <div v-else-if="modal.kind==='retry'" class="ops-inset">请求 {{modal.row.request_id}}
         <p>按已保存的用量与原报价恢复结算。原预占 {{usd(modal.row.reserved)}}，待扣 {{usd(modal.row.policy==='balance'?modal.row.rated:0)}}。</p></div>
       <div v-else class="ops-inset">申请 #{{modal.row.id}} · {{actionNames[modal.row.action]}} {{usd(modal.row.amount)}}
         <p>{{modal.row.reason}}</p>
         <p v-if="modal.row.gift">{{modal.row.gift.name}} · 版本 #{{modal.row.gift.version_id}} · {{modal.row.gift.starts_at?absTime(modal.row.gift.starts_at):'通过后生效'}}</p><p v-if="modal.row.expires_at">{{modal.row.model||'全部模型'}} · {{absTime(modal.row.expires_at)}} 到期</p></div>
-      <label v-if="modal.kind!=='retry'">处理依据<n-input type="textarea" v-model:value="form.reason" :maxlength="300"
+      <label v-if="!['retry','reconcile'].includes(modal.kind)">处理依据<n-input type="textarea" v-model:value="form.reason" :maxlength="300"
         :rows="2" :placeholder="modal.kind==='apply'?'通过后持有人可见，请勿填写敏感信息':'填写复核意见'"/></label>
       <div class="ops-line"><n-button :disabled="busy" @click="modal=null">取消</n-button>
-        <n-button attr-type="submit" type="primary" :loading="busy">{{modal.kind==='apply'?'提交申请':dialogTitles[modal.kind]}}</n-button></div>
+        <n-button v-if="modal.kind==='reconcile' && modal.preview" attr-type="button" type="primary" :loading="busy" @click="submit(true)">
+          {{modal.outcome==='measured'?'确认结算':'确认不计费'}}
+        </n-button>
+        <n-button v-else attr-type="submit" type="primary" :loading="busy">{{modal.kind==='reconcile'?'预览结算':modal.kind==='apply'?'提交申请':dialogTitles[modal.kind]}}</n-button></div>
     </form>
   </n-modal>
 </div>
@@ -1786,13 +1890,14 @@ ${meterNotice}
       const target=routeParams(), view=target.get("view");
       const selected = ref(P.userIdValue(target.get("uid")));
       const invalidTarget=ref(target.has("uid") && !selected.value);
-      const queue = ref(view==="pending"?"pending":target.get("queue")==="debt"?"debt":"all");
+      const requestedQueue=target.get("queue");
+      const queue = ref(["pending","missing"].includes(view)?view:["debt","missing"].includes(requestedQueue)?requestedQueue:"all");
       const q = ref(""), page = ref(1), d = ref({});
       const byId=["changes","grants"].includes(view);
       const rid=ref(byId?"":target.get("request_id")?.trim()||"");
-      const initialView=byId||view==="pending"?view:"holds";
+      const initialView=byId||["pending","missing"].includes(view)?view:!view && queue.value==="missing"?"missing":"holds";
       const reference=byId?target.get("id")||"":rid.value;
-      const queues = choiceList({all:"全部账户",debt:"有欠费",changes:"有待复核申请",pending:"有待补结算"});
+      const queues = choiceList({all:"全部账户",debt:"有欠费",changes:"有待复核申请",pending:"有待补结算",missing:"计量缺失"});
       const filter = reactive({q:"",request_id:rid.value,queue:queue.value});
       const direct=ref(!!selected.value);
       const initialAction=ref(selected.value ? target.get("action") : null);
@@ -1816,7 +1921,7 @@ ${meterNotice}
       };
       const back = ()=>{ selected.value=null; invalidTarget.value=false; direct.value=false; initialAction.value=null; f.reload(); };
       return {...f,d,selected,invalidTarget,q,rid,queue,queues,filter,search,open,back,page,initialAction,usd:usdDetail,
-        initial:()=>direct.value?initialView:filter.queue==="changes"?"changes":filter.queue==="pending"?"pending":"holds",
+        initial:()=>direct.value?initialView:["changes","pending","missing"].includes(filter.queue)?filter.queue:"holds",
         request:()=>direct.value?reference:filter.queue==="changes"?"":filter.request_id||"", pageTo:n=>{page.value=n;f.reload();}};
     },
     template:`
@@ -1835,7 +1940,7 @@ ${meterNotice}
         <div><b>#{{r.id}} · {{r.email}}</b><p>{{r.status==='active'?'启用':'停用'}}</p>
           <strong v-if="r.debt>1e-12">当前欠费 {{usd(r.debt)}}</strong>
         </div>
-        <div>待复核 {{r.changes}} 笔</div><div>待补结算 {{r.pending}} 笔</div>
+        <div>待复核 {{r.changes}} 笔</div><div>待补结算 {{r.pending}} 笔<p v-if="r.missing">计量缺失 {{r.missing}} 笔</p></div>
         <n-button size="small" :disabled="loading" @click="open(r.id)">查看钱包</n-button>
       </div>
       <div v-if="d.total" class="ops-line ops-footer">

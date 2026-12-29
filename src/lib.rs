@@ -422,15 +422,16 @@ impl App {
         self.db.run(move |c| journal.release_interrupted(c)).await
     }
     pub fn open(cfg: Config) -> anyhow::Result<Self> {
-        Self::open_target(cfg, None, None)
+        Self::open_target(cfg, None, None, None)
     }
     pub fn open_postgres(cfg: Config, url: &str) -> anyhow::Result<Self> {
-        Self::open_target(cfg, Some(url), None)
+        Self::open_target(cfg, Some(url), None, None)
     }
     fn open_target(
         mut cfg: Config,
         postgres: Option<&str>,
         meter_dir: Option<PathBuf>,
+        rescue_dir: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         let reuse = opt("REQUIRE_EXISTING_DB", "") == "1";
         if reuse && postgres.is_none() {
@@ -477,20 +478,24 @@ impl App {
         );
         let vault = Arc::new(privacy::Vault::open(&cfg.path, postgres, reuse)?);
         let capacity = db.startup(|c| disk::Capacity::read(c, &vault))?;
-        let base = if let Some(dir) = meter_dir {
+        let base = |dir: Option<PathBuf>, key: &str| -> anyhow::Result<PathBuf> {
+            let Some(dir) = dir else {
+                return Ok(cfg.path.clone());
+            };
             anyhow::ensure!(
                 dir.is_absolute() && dir.is_dir(),
-                "BITAPI_METER_DIR 必须是已挂载的绝对目录"
+                "{key} 必须是已挂载的绝对目录"
             );
-            dir.join(
+            Ok(dir.join(
                 cfg.path
                     .file_name()
                     .ok_or_else(|| anyhow::anyhow!("BITAPI_DB 缺少文件名"))?,
-            )
-        } else {
-            cfg.path.clone()
+            ))
         };
-        let meters = wallet::Journal::open(&base)?;
+        let meters = wallet::Journal::open_pair(
+            &base(meter_dir, "BITAPI_METER_DIR")?,
+            &base(rescue_dir, "BITAPI_METER_RESCUE_DIR")?,
+        )?;
         db.meters = Some(meters.clone());
         Ok(Self {
             vault,

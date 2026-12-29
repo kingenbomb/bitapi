@@ -478,6 +478,7 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
             ["staff", ..]
             | ["requests", _, "decision"]
             | ["funds", "retry", _]
+            | ["funds", "reconcile", _]
             | ["audit"]
             | ["terms"],
         ) if !admin => Err(Error::forbidden("仅限管理员")),

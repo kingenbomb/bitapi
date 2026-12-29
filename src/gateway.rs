@@ -2782,14 +2782,13 @@ async fn forward(
                         };
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)
                         .map_err(|e| e.with_log_reason("已达到用户并发上限"))?;
-                    let pinned = session.as_ref().is_some_and(|s| s.pinned);
+                    let pinned = session.as_ref().is_some_and(scheduler::Session::pinned);
                     if pinned
                         && may_wait
                         && let Some(waiter) = worker.scheduler.wait_if_busy(&worker, &choices[0])?
                     {
                         return Ok(Either::Right(waiter));
                     }
-                    let primary = pinned.then(|| scheduler::Target::from(&choices[0]));
                     connected()?;
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)
                         .map_err(|e| e.with_log_reason("已达到用户每分钟请求上限"))?;
@@ -2839,16 +2838,14 @@ async fn forward(
                         unbounded_native(&route, &q, kind),
                         rid.clone(),
                     )?;
-                    if let Some(s) = &mut session {
-                        // A temporary spill still has a measurable cache loss.
-                        s.temporary = primary.is_some_and(|target| !target.matches(&route));
-                        if t.uid > 0
-                            && t.group["billing_policy"] == "balance"
-                            && t.price["billing_mode"] == "token"
-                        {
-                            s.subsidy = wallet::subsidy::policy(tx)?;
-                        }
+                    if let Some(s) = &mut session
+                        && t.uid > 0
+                        && t.group["billing_policy"] == "balance"
+                        && t.price["billing_mode"] == "token"
+                    {
+                        s.subsidy = wallet::subsidy::policy(tx)?;
                     }
+                    connected()?;
                     Ok(Either::Left((
                         t,
                         permit,
@@ -2913,6 +2910,14 @@ async fn forward(
     };
     // From here on only the ticket can publish usage, including on settlement retry.
     request.reserved = true;
+    // A blocking commit can outlive the caller. Keep the request ID reserved
+    // but release the unused hold and probe before counting an account hit.
+    if request.client.is_closed() {
+        let released = ticket.release_before_dispatch(&app.db).await;
+        channels::release_probe(&app, route.name, probe_token).await;
+        released?;
+        return Err(Error::bad("客户端已断开"));
+    }
     // As on failover, count the selected account only after the transaction
     // commits. Rejected claims and failed bookings drop their provisional hit.
     route.mark_probe_dispatched();
@@ -3007,14 +3012,8 @@ async fn forward(
             && let Ok((other, acquired, token)) =
                 choose_probe(&app, &mut pending, &route, request, &ticket, &requirements).await
         {
-            // Only a transient failure of the original binding preserves it.
-            // A later 503 cannot undo an earlier credential rejection.
-            if unavailable
-                && attempts.is_empty()
-                && let Some(s) = &mut session
-                && s.pinned
-            {
-                s.temporary = true;
+            if !unavailable && let Some(s) = &mut session {
+                s.credential_rejected(&route);
             }
             attempts.push(json!({
                 "channel":route.name, "status":status,
@@ -3960,24 +3959,7 @@ mod tests {
         App::open(gateway_test_config(path)).unwrap()
     }
 
-    #[tokio::test]
-    async fn graceful_shutdown_waits_for_detached_requests_and_late_stream_usage() {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            for stream in [false, true] {
-                check_shutdown_drain(stream).await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    async fn check_shutdown_drain(stream: bool) -> Result<()> {
-        use tokio::{net::TcpListener, sync::Notify, time::timeout};
-
-        let dir = tempfile::tempdir().unwrap();
-        let app = gateway_test_app(&dir.path().join("drain.db"));
-        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", mock.local_addr().unwrap());
+    async fn seed_chat_gateway(app: &App, url: String) -> Result<()> {
         app.db
             .run(move |c| {
                 c.execute_batch(
@@ -3997,7 +3979,160 @@ mod tests {
                 )?;
                 Ok(())
             })
-            .await?;
+            .await
+    }
+
+    fn chat_call(id: &str) -> Call {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer sk-mock-drain".parse().unwrap(),
+        );
+        headers.insert("x-request-id", id.parse().unwrap());
+        Call {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            q: Default::default(),
+            headers,
+            ip: "127.0.0.1".parse().unwrap(),
+            body: json!({"model":"alpha","messages":[{"role":"user","content":id}]}),
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_commit_releases_the_hold_probe_and_account_rpm() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commit.db");
+        let app = gateway_test_app(&path);
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        seed_chat_gateway(&app, format!("http://{}/v1", mock.local_addr().unwrap())).await?;
+        let c = Connection::open(&path)?;
+        c.execute("UPDATE accounts SET concurrency=1,base_rpm=1", [])?;
+        put_setting(
+            &c,
+            "channel_circuits",
+            &json!({"west":{"state":"open","failures":5,"open_until":0}}),
+        )?;
+        let (client, downstream) = tokio::sync::watch::channel(());
+        let mut request = Invocation {
+            call: Arc::new(chat_call("cancel")),
+            client,
+            reserved: false,
+            task: app.gateway_shutdown.subscribe(),
+        };
+        // Poll through booking submission, then withhold the next poll until
+        // the database worker has committed and the client has disconnected.
+        let lock = c.write_transaction()?;
+        let mut job = Box::pin(forward(app.clone(), &mut request, "chat", "cancel".into()));
+        assert!(futures_util::poll!(&mut job).is_pending());
+        lock.rollback()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let query = "SELECT count(*) FROM wallet_holds WHERE state=?";
+        let count = |state: &str| scalar(&c, query, [state]);
+        while count("held")? == 0 {
+            assert!(Instant::now() < deadline, "booking not committed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(channels::circuits(&c)?["west"]["probe_token"].is_string());
+        drop(downstream);
+        let result = tokio::select! {
+            result = job => result,
+            _ = mock.accept() => panic!("dispatched after disconnect"),
+        };
+        assert_eq!(result.unwrap_err().1, "客户端已断开");
+        assert!(request.reserved);
+        assert!(app.active.lock().unwrap().is_empty());
+        assert!(!app.throttle.lock().unwrap().contains_key("pool:1"));
+        assert!(channels::circuits(&c)?["west"]["probe_token"].is_null());
+        assert_eq!(count("released")?, 1);
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 0);
+        let replay = handle(&app, chat_call("cancel")).await.unwrap_err();
+        assert!(replay.is_duplicate_request());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_primary_rejected_after_a_spill_rebinds_to_the_successful_account() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sticky.db");
+        let app = gateway_test_app(&path);
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        seed_chat_gateway(&app, format!("http://{}/v1", mock.local_addr().unwrap())).await?;
+        let c = Connection::open(&path)?;
+        c.execute_batch(
+            r#"INSERT INTO accounts(channel,identity,status,group_ids)
+                  VALUES('west','b','active','[57]'),('west','c','active','[57]');
+               UPDATE accounts SET secret=json_object('api_key',cast(id AS TEXT)),base_rpm=1;"#,
+        )?;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let limits = app.throttle.clone();
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |headers: HeaderMap| async move {
+                let key = headers[header::AUTHORIZATION].to_str().unwrap();
+                let id = key.strip_prefix("Bearer ").unwrap().parse::<i64>().unwrap();
+                let mut seen = seen.lock().unwrap();
+                seen.push(id);
+                match seen.len() {
+                    2 => {
+                        // The bound account's RPM window expires while its
+                        // temporary replacement is in flight.
+                        limits.lock().unwrap().remove(&format!("pool:{}", seen[0]));
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                    3 => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    _ => Json(json!({"choices":[{"message":{"content":"ok"}}]})).into_response(),
+                }
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(mock, upstream).await.unwrap() });
+        handle(&app, chat_call("bind")).await?;
+        handle(&app, chat_call("spill")).await?;
+        // Restore every candidate before testing the next turn. RPM and
+        // cooldown must not hide a stale binding.
+        let reset = "UPDATE accounts SET upstream_until=0 WHERE upstream_until>0";
+        assert_eq!(c.execute(reset, [])?, 1);
+        app.throttle.lock().unwrap().clear();
+        handle(&app, chat_call("again")).await?;
+        mock.abort();
+        let _ = mock.await;
+        let hits = calls.lock().unwrap();
+        assert_eq!(hits.len(), 5);
+        assert_ne!(hits[0], hits[1]);
+        assert_eq!(hits[0], hits[2]);
+        assert_ne!(hits[2], hits[3]);
+        assert_ne!(hits[1], hits[3]);
+        assert_eq!(hits[3], hits[4]);
+        let settled = "SELECT count(*) FROM wallet_holds WHERE state='settled'";
+        assert_eq!(scalar(&c, settled, [])?, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_waits_for_detached_requests_and_late_stream_usage() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for stream in [false, true] {
+                check_shutdown_drain(stream).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn check_shutdown_drain(stream: bool) -> Result<()> {
+        use tokio::{net::TcpListener, sync::Notify, time::timeout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_test_app(&dir.path().join("drain.db"));
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", mock.local_addr().unwrap());
+        seed_chat_gateway(&app, url).await?;
         let entered = Arc::new(Notify::new());
         let headers = Arc::new(Notify::new());
         let finish = Arc::new(Notify::new());

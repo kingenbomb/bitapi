@@ -4,6 +4,7 @@ use crate::{db::*, pricing::Usage, *};
 use rusqlite::params;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 mod journal;
+pub(crate) mod reconcile;
 pub(crate) mod subsidy;
 pub(crate) use journal::Journal;
 
@@ -48,6 +49,16 @@ macro_rules! held_amount_sql {
 }
 pub(crate) use held_amount_sql;
 
+// Interrupted requests stay held until the original usage is verified.
+// All views and admission use the same active-hold predicate.
+macro_rules! missing_meter_sql {
+    () => {
+        "h.state='held' AND h.released_at IS NULL AND h.payload IS NULL AND
+        CASE WHEN json_valid(h.quote) THEN CAST(json_extract(h.quote,'$.meter_missing') AS TEXT) END='1'"
+    };
+}
+pub(crate) use missing_meter_sql;
+
 // List and dashboard projections of funds(). A restricted grant or a
 // freeze can hide an outstanding cash debt behind a positive balance.
 // Group each source first: joining individual grants to changes would
@@ -67,8 +78,9 @@ pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
         (SELECT coalesce(sum(CASE action WHEN 'freeze' THEN amount ELSE -amount END),0) FROM wallet_changes
           WHERE user_id=?1 AND state='approved' AND action IN ('freeze','unfreeze')) manual,
         (SELECT coalesce(sum(locked),0) FROM service_locks WHERE user_id=?1 AND state='locked') after_sales
-        ,active.amount AS held,active.gift AS gift_reserved,active.unbounded_active FROM users
+        ,active.amount AS held,active.gift AS gift_reserved,active.unbounded_active,active.meter_missing FROM users
         CROSS JOIN (SELECT sum(",held_amount_sql!(balance),") amount,sum(gift_reserved) gift,
+            count(*) FILTER(WHERE ",missing_meter_sql!(),") meter_missing,
             max(CASE WHEN h.state='held' AND json_valid(h.quote) THEN
                 CASE WHEN CAST(json_extract(h.quote,'$.unbounded_balance') AS TEXT)='1' THEN 1 ELSE 0 END
                 ELSE 0 END) unbounded_active
@@ -91,12 +103,13 @@ pub fn funds(c: &Connection, uid: i64) -> Result<Value> {
     let available = cash - frozen - held_cash;
     let shortfall = real((held_cash - (cash - frozen).max(Decimal::ZERO)).max(Decimal::ZERO))?;
     let debt = real((frozen - cash).max(Decimal::ZERO))?;
-    let meter_pending = c.meters().is_some_and(|journal| journal.waiting_for(uid));
+    let meter_pending =
+        int(&f["meter_missing"]) > 0 || c.meters().is_some_and(|journal| journal.waiting_for(uid));
     let blocked = meter_pending || unbounded || shortfall > 1e-12 || debt > 1e-12;
     Ok(
         json!({"balance":f["balance"],"total_spent":f["total_spent"],"frozen":real(frozen)?,"manual_frozen":manual,
         "after_sales":f["after_sales"],"gifts":gifts,"debt":debt,"cash":real(cash)?,"reserved":reserved,
-        "unbounded_active":unbounded,"meter_pending":meter_pending,"reservation_shortfall":shortfall,"gift_reserved":gift_reserved,
+        "unbounded_active":unbounded,"meter_pending":meter_pending,"meter_missing":f["meter_missing"],"reservation_shortfall":shortfall,"gift_reserved":gift_reserved,
         "available":if blocked {0.} else {real(available.max(Decimal::ZERO))?},
         "gift_available":if blocked {0.} else {real((money(gifts)?-money(gift_reserved)?).max(Decimal::ZERO))?}}),
     )
@@ -624,6 +637,21 @@ impl Ticket {
         }
         let journal = c.meters().ok_or_else(Error::internal)?;
         journal.ensure_ready(uid)?;
+        if scalar(
+            c,
+            concat!(
+                "SELECT EXISTS(SELECT 1 FROM wallet_holds h WHERE h.user_id=? AND ",
+                missing_meter_sql!(),
+                ")"
+            ),
+            [uid],
+        )? != 0
+        {
+            return Err(Error::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "有中断的调用需要管理员核对用量".into(),
+            ));
+        }
         let mut policy = text(&g["billing_policy"]);
         if !matches!(policy, "quota" | "free" | "balance") {
             return Err(Error::forbidden("未识别的计费策略"));
@@ -828,7 +856,8 @@ impl Ticket {
         }
         let meter_id = auth::random_hex::<16>();
         let mut quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team,
-            "meter_id":meter_id,"journal_id":journal.id});
+            "meter_id":meter_id,"journal_id":journal.id,"rescue_id":journal.rescue_id,
+            "stream":b["stream"]==true,"group_name":frozen_group["name"],"limit_unit":frozen_group["limit_unit"]});
         if group_token_limit {
             quote["group_token_limit"] = json!(1);
         }
@@ -929,6 +958,56 @@ pub struct Outcome {
     pub output: String,
 }
 impl Ticket {
+    // A disconnect can race the booking commit. No upstream attempt means
+    // no meter, key usage or group quota entry. Keep the original request ID.
+    pub(crate) async fn release_before_dispatch(&self, db: &Db) -> Result<()> {
+        if self.uid == 0 {
+            return Ok(());
+        }
+        let t = self.clone();
+        db.settle(move |c| {
+            let payer = if t.team.is_null() { t.uid } else { 0 };
+            wallet_write(c, payer, |tx| {
+                let journal = tx.meters().ok_or_else(Error::internal)?;
+                let h = one(
+                    tx,
+                    "SELECT id,user_id,quote,state,reserved,released,released_at,release_reason,payload
+                     FROM wallet_holds WHERE id=? AND user_id=? AND request_id=? AND key_id IS ?
+                     AND model=? AND payload IS NULL AND usage_id IS NULL AND settled_at IS NULL
+                     AND paid IS NULL",
+                    params![t.id, t.uid, t.rid, (t.kid > 0).then_some(t.kid), t.model],
+                )?;
+                let quote = decode(&h["quote"], Value::Null);
+                if t.meter_id.is_empty()
+                    || quote["meter_id"] != t.meter_id
+                    || !journal.matches(&quote)
+                    || !quote["meter_missing"].is_null()
+                {
+                    return Err(Error::conflict("预占凭据不匹配"));
+                }
+                journal.check_pending(&h, &quote)?;
+                if h["state"] == "released"
+                    && h["release_reason"] == "no_usage"
+                    && h["released_at"].is_i64()
+                    && h["released"] == h["reserved"]
+                {
+                    return Ok(());
+                }
+                if tx.execute(
+                    "UPDATE wallet_holds SET state='released',released=reserved,released_at=?,release_reason='no_usage'
+                     WHERE id=? AND quote=? AND state='held' AND released_at IS NULL
+                     AND release_reason IS NULL AND released=0 AND payload IS NULL",
+                    params![now(), t.id, text(&h["quote"])],
+                )? != 1
+                {
+                    return Err(Error::conflict("预占状态已改变"));
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
     pub(crate) fn image_usage(&self, usage: &Value) -> Option<Usage> {
         Usage::image(
             usage,
@@ -1267,11 +1346,15 @@ impl Ticket {
             text(&log["billing_mode"]),
             snap.to_string(),
             text(&log["token_source"]),
-            self.stream,
-            int(&log["duration_ms"]),
+            if snap["manual_reconciliation"] == true {
+                log["stream"].as_bool()
+            } else {
+                Some(self.stream)
+            },
+            (snap["manual_reconciliation"] != true).then(|| int(&log["duration_ms"])),
             at,
             account,
-            num(&log["account_cost"])
+            log["account_cost"].as_f64()
         ];
         let request_id = (!self.rid.is_empty()).then_some(&self.rid);
         let (sql, extra) = if cfg!(feature = "indexed-usage") {
@@ -1751,6 +1834,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_before_dispatch_only_releases_the_unused_booking_once() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.db");
+        let mut db = Db::open(&path, "free")?;
+        let journal = Journal::open(&path)?;
+        let (ticket, _) = injected_fixture(1);
+        let quote = json!({"meter_id":ticket.meter_id,"journal_id":journal.id,
+            "rescue_id":journal.rescue_id})
+        .to_string();
+        db.run(move |c| {
+            c.execute_batch(
+                "INSERT INTO users(email,password_hash,aff_code) VALUES('a@example.org','mock','test');
+                 INSERT INTO api_keys(user_id,key) VALUES(1,'mock-key');",
+            )?;
+            c.execute(
+                "INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
+                 units,estimate,reserved,gift_reserved,key_reserved,state)
+                 VALUES(1,1,'injected','model','balance',?,1,1,3,3,0,3,'held')",
+                [quote],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let anonymous = Ticket {
+            uid: 0,
+            ..ticket.clone()
+        };
+        anonymous.release_before_dispatch(&db).await?;
+        let other = dir.path().join("other.db");
+        for (main, rescue) in [(&other, &path), (&path, &other)] {
+            db.meters = Some(Journal::open_pair(main, rescue)?);
+            assert_eq!(
+                ticket.release_before_dispatch(&db).await.unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+        }
+        db.meters = Some(journal.clone());
+        for stale in [
+            Ticket {
+                meter_id: "other".into(),
+                ..ticket.clone()
+            },
+            Ticket {
+                rid: "other".into(),
+                ..ticket.clone()
+            },
+            Ticket {
+                kid: 0,
+                ..ticket.clone()
+            },
+            Ticket {
+                uid: 2,
+                ..ticket.clone()
+            },
+        ] {
+            assert_eq!(
+                stale.release_before_dispatch(&db).await.unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+        }
+        let staged = journal.stage(&ticket, "{}".into());
+        staged.retrying();
+        assert_eq!(
+            ticket.release_before_dispatch(&db).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        staged.confirm();
+        for change in [
+            "UPDATE wallet_holds SET quote=json_set(quote,'$.meter_missing',1)",
+            "UPDATE wallet_holds SET quote=json_remove(quote,'$.meter_missing'),payload='{}'",
+            "UPDATE wallet_holds SET payload=NULL,released_at=1",
+            "UPDATE wallet_holds SET released_at=NULL,state='pending'",
+            "UPDATE wallet_holds SET state='released',released_at=1,released=reserved,release_reason='restart'",
+        ] {
+            db.run(move |c| Ok(c.execute(change, [])?)).await?;
+            assert_eq!(
+                ticket.release_before_dispatch(&db).await.unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+        }
+        db.run(|c| {
+            c.execute("UPDATE wallet_holds SET state='held',released_at=NULL,released=0,release_reason=NULL", [])?;
+            assert_eq!(num(&funds(c, 1)?["reserved"]), 3.);
+            Ok(())
+        }).await?;
+        let (a, b) = tokio::join!(
+            ticket.release_before_dispatch(&db),
+            ticket.release_before_dispatch(&db)
+        );
+        a?;
+        b?;
+        db.run(|c| {
+            assert!(request_exists(c, 1, "injected")?);
+            assert_eq!(num(&funds(c, 1)?["reserved"]), 0.);
+            let h = one(c, "SELECT * FROM wallet_holds WHERE id=1", [])?;
+            assert_eq!(h["state"], "released");
+            assert_eq!(h["release_reason"], "no_usage");
+            assert_eq!(h["released"], h["reserved"]);
+            assert!(h["released_at"].is_i64() && h["settled_at"].is_null());
+            assert_eq!(scalar(c, "SELECT count(*) FROM usage_logs", [])?, 0);
+            assert_eq!(scalar(c, "SELECT count(*) FROM credit_ledger", [])?, 0);
+            assert_eq!(
+                scalar(
+                    c,
+                    "SELECT count(*) FROM api_keys WHERE used_quota=0 AND last_used_at=0",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
     async fn meter_journal_reopens_before_release_and_deduplicates_a_lost_ack() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("site.db");
@@ -1847,6 +2045,11 @@ mod tests {
         let path = dir.path().join("site.db");
         let journal = Journal::open(&path)?;
         let fault = rusqlite::Connection::open(dir.path().join("site.db.meter.sqlite3"))?;
+        let rescue = rusqlite::Connection::open(dir.path().join("site.db.meter-rescue.sqlite3"))?;
+        rescue.execute_batch(
+            "CREATE TRIGGER unavailable BEFORE INSERT ON deliveries
+            BEGIN SELECT RAISE(ABORT,'simulated emergency outage'); END;",
+        )?;
         fault.execute_batch(
             "CREATE TRIGGER unavailable BEFORE INSERT ON deliveries
             BEGIN SELECT RAISE(ABORT,'simulated local outage'); END;",

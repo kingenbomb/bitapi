@@ -2,11 +2,12 @@
 //! prompts, completions or credentials, crosses this boundary.
 use super::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[derive(PartialEq)]
 struct Event {
     hold: i64,
     payer: i64,
@@ -16,6 +17,7 @@ struct Event {
 
 pub(crate) struct Journal {
     pub(super) id: String,
+    pub(super) rescue_id: String,
     disk: Mutex<Local>,
     waiting: Mutex<BTreeMap<(i64, i64), Pending>>,
     unavailable: AtomicBool,
@@ -30,6 +32,8 @@ struct Pending {
 
 struct Local {
     connection: rusqlite::Connection,
+    rescue: rusqlite::Connection,
+    rescued: BTreeSet<i64>,
     // A local write can fail while its primary handoff is still running.
     // Track it immediately so repair cannot miss the in-flight entry.
     unsaved: BTreeMap<(i64, i64), Arc<Event>>,
@@ -77,9 +81,54 @@ impl Drop for Delivery {
 }
 
 impl Journal {
+    #[cfg(test)]
     pub(crate) fn open(primary: &Path) -> Result<Arc<Self>> {
-        let mut name = primary.as_os_str().to_owned();
-        name.push(".meter.sqlite3");
+        Self::open_pair(primary, primary)
+    }
+
+    pub(crate) fn open_pair(primary: &Path, reserve: &Path) -> Result<Arc<Self>> {
+        // Read both sets before handing either off. A write error can leave
+        // identical copies on both volumes, never choose between conflicts.
+        let mut events = BTreeMap::new();
+        let (rescue_id, rescue) = Self::open_disk(reserve, ".meter-rescue.sqlite3", &mut events)?;
+        let rescued = events.keys().copied().collect();
+        let (id, connection) = Self::open_disk(primary, ".meter.sqlite3", &mut events)?;
+        if id == rescue_id {
+            return Err(Error::conflict("计量库与应急库不能使用同一份文件"));
+        }
+        let waiting = events
+            .into_values()
+            .map(|event| {
+                (
+                    (event.payer, event.hold),
+                    Pending {
+                        event: Arc::new(event),
+                        retrying: false,
+                    },
+                )
+            })
+            .collect();
+        Ok(Arc::new(Self {
+            id,
+            rescue_id,
+            disk: Mutex::new(Local {
+                connection,
+                rescue,
+                rescued,
+                unsaved: BTreeMap::new(),
+            }),
+            waiting: Mutex::new(waiting),
+            unavailable: AtomicBool::new(false),
+        }))
+    }
+
+    fn open_disk(
+        base: &Path,
+        suffix: &str,
+        events: &mut BTreeMap<i64, Event>,
+    ) -> Result<(String, rusqlite::Connection)> {
+        let mut name = base.as_os_str().to_owned();
+        name.push(suffix);
         let path = std::path::PathBuf::from(name);
         #[cfg(unix)]
         {
@@ -110,7 +159,6 @@ impl Journal {
             tx.execute("INSERT INTO journal VALUES(?)", [auth::random_hex::<16>()])?;
         }
         let id = tx.query_row("SELECT id FROM journal", [], |r| r.get::<_, String>(0))?;
-        let mut waiting = BTreeMap::new();
         {
             let mut stmt = tx.prepare("SELECT hold,payer,nonce,payload FROM deliveries")?;
             let mut rows = stmt.query([])?;
@@ -121,25 +169,22 @@ impl Journal {
                     nonce: r.get(2)?,
                     payload: r.get(3)?,
                 };
-                waiting.insert(
-                    (event.payer, event.hold),
-                    Pending {
-                        event: Arc::new(event),
-                        retrying: false,
-                    },
-                );
+                if let Some(original) = events.get(&event.hold) {
+                    if original != &event {
+                        return Err(Error::conflict("计量库与应急库的凭据冲突，请核对原数据卷"));
+                    }
+                } else {
+                    events.insert(event.hold, event);
+                }
             }
         }
         tx.commit()?;
-        Ok(Arc::new(Self {
-            id,
-            disk: Mutex::new(Local {
-                connection: disk,
-                unsaved: BTreeMap::new(),
-            }),
-            waiting: Mutex::new(waiting),
-            unavailable: AtomicBool::new(false),
-        }))
+        Ok((id, disk))
+    }
+
+    pub(super) fn matches(&self, quote: &Value) -> bool {
+        quote["journal_id"] == self.id
+            && (quote["rescue_id"].is_null() || quote["rescue_id"] == self.rescue_id)
     }
 
     fn retain(&self, event: Arc<Event>, retrying: bool) {
@@ -152,7 +197,7 @@ impl Journal {
     pub(super) fn check_pending(&self, h: &Value, quote: &Value) -> Result<()> {
         let waiting = self.waiting.lock().map_err(|_| Error::internal())?;
         if let Some(p) = waiting.get(&(int(&h["user_id"]), int(&h["id"])))
-            && (quote["journal_id"] != self.id
+            && (!self.matches(quote)
                 || quote["meter_id"] != p.event.nonce
                 || h["payload"] != p.event.payload)
         {
@@ -188,15 +233,23 @@ impl Journal {
             payload,
         });
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = disk.connection.execute(
-            "INSERT INTO deliveries(hold,payer,nonce,payload) VALUES(?,?,?,?)",
-            params![event.hold, event.payer, event.nonce, event.payload],
-        ) {
+        if let Err(e) = Self::store(&disk.connection, &event) {
             // Already dispatched. Still try the primary ledger, and stop
             // admitting new calls until local storage is writable again.
-            disk.unsaved
-                .insert((event.payer, event.hold), event.clone());
             self.unavailable.store(true, Ordering::Release);
+            match Self::store(&disk.rescue, &event) {
+                Ok(()) => {
+                    disk.rescued.insert(event.hold);
+                }
+                Err(err) => {
+                    disk.unsaved
+                        .insert((event.payer, event.hold), event.clone());
+                    eprintln!(
+                        "bit-api: emergency meter write failed for hold {}: {err}",
+                        event.hold
+                    );
+                }
+            }
             eprintln!(
                 "bit-api: local meter write failed for hold {}: {e}",
                 event.hold
@@ -208,12 +261,32 @@ impl Journal {
         }
     }
 
+    fn store(c: &rusqlite::Connection, event: &Event) -> Result<()> {
+        if c.execute(
+            "INSERT INTO deliveries(hold,payer,nonce,payload) VALUES(?,?,?,?)
+            ON CONFLICT(hold) DO UPDATE SET nonce=excluded.nonce
+            WHERE payer=excluded.payer AND nonce=excluded.nonce AND payload=excluded.payload",
+            params![event.hold, event.payer, event.nonce, event.payload],
+        )? != 1
+        {
+            return Err(Error::conflict("离线计量凭据不一致"));
+        }
+        Ok(())
+    }
+
     fn ack(&self, event: &Event) -> Result<()> {
         let mut disk = self.disk.lock().map_err(|_| Error::internal())?;
-        disk.connection.execute(
-            "DELETE FROM deliveries WHERE hold=? AND payer=? AND nonce=? AND payload=?",
-            params![event.hold, event.payer, event.nonce, event.payload],
-        )?;
+        let remove = |c: &rusqlite::Connection| {
+            c.execute(
+                "DELETE FROM deliveries WHERE hold=? AND payer=? AND nonce=? AND payload=?",
+                params![event.hold, event.payer, event.nonce, event.payload],
+            )
+        };
+        remove(&disk.connection)?;
+        if disk.rescued.contains(&event.hold) {
+            remove(&disk.rescue)?;
+            disk.rescued.remove(&event.hold);
+        }
         disk.unsaved.remove(&(event.payer, event.hold));
         drop(disk);
         self.waiting
@@ -234,27 +307,32 @@ impl Journal {
             let mut disk = self.disk.lock().map_err(|_| Error::internal())?;
             let Local {
                 connection,
+                rescue,
+                rescued,
                 unsaved,
             } = &mut *disk;
-            let tx = connection.transaction()?;
-            if tx.query_row("SELECT id FROM journal", [], |r| r.get::<_, String>(0))? != self.id {
-                return Err(Error::conflict("计量文件标识不一致"));
-            }
-            if unsaved.is_empty() {
-                // The primary can ACK before repair. Exercise the actual
-                // delivery table even when there is no longer a backlog.
-                tx.execute("INSERT INTO deliveries VALUES(0,0,'','')", [])?;
-                tx.execute("DELETE FROM deliveries WHERE hold=0", [])?;
-            }
-            for event in unsaved.values() {
-                if tx.execute("INSERT INTO deliveries(hold,payer,nonce,payload) VALUES(?,?,?,?)
-                    ON CONFLICT(hold) DO UPDATE SET nonce=excluded.nonce
-                    WHERE payer=excluded.payer AND nonce=excluded.nonce AND payload=excluded.payload",
-                    params![event.hold,event.payer,event.nonce,event.payload])? != 1 {
-                    return Err(Error::conflict("离线计量凭据不一致"));
+            let save = |db: &mut rusqlite::Connection, id: &str| -> Result<()> {
+                let tx = db.transaction()?;
+                if tx.query_row("SELECT id FROM journal", [], |r| r.get::<_, String>(0))? != id {
+                    return Err(Error::conflict("计量文件标识不一致"));
                 }
+                if unsaved.is_empty() {
+                    tx.execute("INSERT INTO deliveries VALUES(0,0,'','')", [])?;
+                    tx.execute("DELETE FROM deliveries WHERE hold=0", [])?;
+                }
+                for event in unsaved.values() {
+                    Self::store(&tx, event)?;
+                }
+                tx.commit()?;
+                Ok(())
+            };
+            if let Err(e) = save(connection, &self.id) {
+                if !unsaved.is_empty() && save(rescue, &self.rescue_id).is_ok() {
+                    rescued.extend(unsaved.values().map(|e| e.hold));
+                    unsaved.clear();
+                }
+                return Err(e);
             }
-            tx.commit()?;
             unsaved.clear();
             self.unavailable.store(false, Ordering::Release);
         }
@@ -290,7 +368,7 @@ impl Journal {
             let h = one(tx, "SELECT * FROM wallet_holds WHERE id=?", [event.hold])?;
             let quote = decode(&h["quote"], Value::Null);
             if h["user_id"] != event.payer
-                || quote["journal_id"] != self.id
+                || !self.matches(&quote)
                 || event.nonce.is_empty()
                 || quote["meter_id"] != event.nonce
             {
@@ -298,6 +376,38 @@ impl Journal {
             }
             validate_meter(&h, &quote, &log)?;
             if h["state"] == "settled" && !h["usage_id"].is_null() {
+                // Never acknowledge a restored receipt against an unrelated
+                // row, or silently discard evidence after manual review.
+                let row = one(
+                    tx,
+                    usage_id_sql!(
+                        "SELECT input_tokens,output_tokens,actual_cost,pricing_snapshot FROM usage_logs
+                     WHERE id=?1 AND user_id=?2 AND (",
+                        ")=?3"
+                    ),
+                    params![int(&h["usage_id"]), event.payer, text(&h["request_id"])],
+                )?;
+                let stored = decode(&row["pricing_snapshot"], Value::Null);
+                if row.is_null()
+                    || !quote["reconciliation"].is_null()
+                        && (["input_tokens", "output_tokens", "actual_cost"]
+                            .iter()
+                            .any(|k| row[*k] != log[*k])
+                            || [
+                                "units",
+                                "total_ctx",
+                                "cache_read_tokens",
+                                "cache_write_tokens",
+                                "cache_write_1h_tokens",
+                                "separate_reasoning_tokens",
+                            ]
+                            .iter()
+                            .any(|k| stored[*k] != log["pricing_snapshot"][*k]))
+                {
+                    return Err(Error::conflict(
+                        "已结算记录与恢复的计量凭据不一致，请人工核对",
+                    ));
+                }
                 return Ok(false);
             }
             if h["state"] == "pending"
@@ -328,19 +438,34 @@ impl Journal {
         write(c, |tx| {
             for h in rows(
                 tx,
-                "SELECT quote FROM wallet_holds WHERE state='held' AND released_at IS NULL",
+                "SELECT id,quote FROM wallet_holds WHERE state='held' AND released_at IS NULL",
                 [],
             )? {
-                let quote = decode(&h["quote"], Value::Null);
+                let mut quote = decode(&h["quote"], Value::Null);
+                let tagged = ["meter_id", "journal_id", "rescue_id", "meter_missing"]
+                    .iter()
+                    .any(|field| quote.get(*field).is_some());
                 if !quote.is_object()
-                    || !quote["meter_id"].is_null() && quote["journal_id"] != self.id
+                    || tagged && (text(&quote["meter_id"]).is_empty() || !self.matches(&quote))
                 {
                     return Err(Error::conflict(
                         "计量文件与在途预占不匹配，拒绝释放，请核对原数据卷",
                     ));
                 }
+                // An interrupted gateway call may have consumed resources.
+                // Never release or charge an estimate in place of a missing
+                // receipt. Legacy holds without a meter retain their contract.
+                if !tagged {
+                    tx.execute("UPDATE wallet_holds SET state='released',released=reserved,released_at=?,release_reason='restart' WHERE id=? AND state='held' AND released_at IS NULL",params![now(),int(&h["id"])])?;
+                } else if quote["meter_missing"] != 1 {
+                    quote["meter_missing"] = json!(1);
+                    tx.execute("UPDATE wallet_holds SET quote=? WHERE id=? AND state='held' AND released_at IS NULL",params![quote.to_string(),int(&h["id"])])?;
+                    eprintln!(
+                        "bit-api: interrupted hold {} requires usage reconciliation",
+                        int(&h["id"])
+                    );
+                }
             }
-            tx.execute("UPDATE wallet_holds SET state='released',released=reserved,released_at=?,release_reason='restart' WHERE state='held' AND released_at IS NULL",[now()])?;
             Ok(())
         })
     }
