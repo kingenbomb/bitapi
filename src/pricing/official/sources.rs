@@ -131,6 +131,12 @@ fn lite_row(name: &str, vendor: &str, v: &Value) -> Option<Value> {
     let mut row = json!({"model_pattern":name,"billing_mode":"token","provider":vendor,
         "notes":"标准 Token 价","source_url":url,"long_threshold":0,"sync_source":"litellm"});
     rates(&mut row, v, &COST, "", false)?;
+    if vendor == "Moonshot AI"
+        && name == "kimi-k3.2-flash"
+        && let Some(hour) = v.get("cache_creation_input_token_cost_above_1hr")
+    {
+        row["price_rules"]["cache_write_1h_price"] = json!(million(hour)?);
+    }
     let mut suffixes = BTreeSet::new();
     for key in v.as_object()?.keys() {
         for field in COST {

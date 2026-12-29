@@ -84,6 +84,7 @@ fn list_in(c: &Connection) -> Result<PriceBook> {
     let mut rules = rows(c, "SELECT * FROM model_pricing ORDER BY id", [])?;
     for r in &mut rules {
         r["price_rules"] = decode(&r["price_rules"], json!({}));
+        official::upgrade_flash_binding(&mut r["price_rules"]);
     }
     let mut links = BTreeMap::new();
     for row in rows(
@@ -256,7 +257,8 @@ fn targets_in(c: &Connection, b: &Value) -> Result<Value> {
         } else {
             json!({"source":p["source"],"pattern":p["model_pattern"],"billing_mode":p["billing_mode"],
                 "official_model":p["price_rules"]["official_model"],
-                "price_rules":{"image_tokens":p["price_rules"]["image_tokens"]},
+                "price_rules":{"image_tokens":p["price_rules"]["image_tokens"],
+                    "cache_write_1h_price":p["price_rules"]["cache_write_1h_price"]},
                "input_price":p["input_price"],"output_price":p["output_price"],"per_request_price":p["per_request_price"]})
         }
     };
@@ -419,7 +421,48 @@ pub struct Usage {
     pub read_field: Option<&'static str>,
     pub reported_write: Option<i64>,
     pub ttls: Option<(i64, i64)>,
+    pub short_ttls: Option<(i64, i64)>,
 }
+
+// A malformed breakdown is different from a missing one: it must never
+// trigger the more expensive request-TTL fallback.
+fn short_write_split(v: &Value, details: &Value, total: Option<i64>) -> Option<(i64, i64)> {
+    let pair = |obj: &Value, five: &str, hour: &str| {
+        if obj.get(five).is_none() && obj.get(hour).is_none() {
+            return None;
+        }
+        let count = |k: &str| match obj.get(k) {
+            Some(n) => n.as_i64().unwrap_or(-1),
+            None if total.is_some() => 0,
+            None => -1,
+        };
+        Some((count(five), count(hour)))
+    };
+    let native = pair(
+        &v["cache_creation"],
+        "ephemeral_5m_input_tokens",
+        "ephemeral_1h_input_tokens",
+    );
+    let chat = |obj: &Value| {
+        pair(
+            &obj["cache_write_tokens_details"],
+            "ttl_5m_tokens",
+            "ttl_1h_tokens",
+        )
+    };
+    [native, chat(details), chat(v)]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| if a == b { a } else { (-1, -1) })
+}
+
+fn split_total((a, b): (i64, i64)) -> Option<i64> {
+    if a < 0 || b < 0 {
+        return None;
+    }
+    a.checked_add(b)
+}
+
 impl Usage {
     pub(crate) fn image(v: &Value, units: i64, edit: bool) -> Option<Self> {
         let input = v["input_tokens"].as_i64().filter(|n| *n >= 0)?;
@@ -484,31 +527,53 @@ impl Usage {
             .get("cache_write_tokens_details")
             .filter(|v| !v.is_null())
             .unwrap_or(&v["cache_write_tokens_details"]);
-        let ttls = split.is_object().then(|| {
+        let explicit_write = v["cache_creation_input_tokens"]
+            .as_i64()
+            .or_else(|| details["cache_write_tokens"].as_i64())
+            .or_else(|| v["cache_write_tokens"].as_i64());
+        let mut short_ttls = short_write_split(v, details, explicit_write);
+        let ttls = (split.is_object()
+            && (short_ttls.is_none()
+                || split.get("ttl_30m_tokens").is_some()
+                || split.get("ttl_12h_tokens").is_some()))
+        .then(|| {
             (
                 split["ttl_30m_tokens"].as_i64().unwrap_or(-1),
                 split["ttl_12h_tokens"].as_i64().unwrap_or(-1),
             )
         });
-        let reported_write = v["cache_creation_input_tokens"]
-            .as_i64()
-            .or_else(|| details["cache_write_tokens"].as_i64())
-            .or_else(|| v["cache_write_tokens"].as_i64())
-            .or_else(|| {
-                ttls.and_then(|(a, b)| {
-                    if a >= 0 && b >= 0 {
-                        a.checked_add(b)
-                    } else {
-                        None
-                    }
-                })
+        let inclusive = v.get("prompt_tokens").is_some() || details.is_object();
+        // Conflicting inputs cannot establish a premium. In particular,
+        // deriving writes from a breakdown must not displace known hits.
+        let inconsistent = |write: i64| {
+            inclusive
+                && (write > input
+                    || [&details["cached_tokens"], &v["cache_read_input_tokens"]]
+                        .into_iter()
+                        .any(|count| {
+                            count.as_i64().is_some_and(|read| {
+                                (0..=input).contains(&read) && read > input - write
+                            })
+                        }))
+        };
+        if explicit_write.is_some_and(|w| w >= 0 && inconsistent(w))
+            || short_ttls.is_some_and(|pair| {
+                ttls.is_some()
+                    || split_total(pair).is_none_or(|n| {
+                        explicit_write.is_some_and(|total| n > total) || inconsistent(n)
+                    })
             })
+        {
+            short_ttls = Some((-1, -1));
+        }
+        let reported_write = explicit_write
+            .or_else(|| ttls.and_then(split_total))
+            .or_else(|| short_ttls.and_then(split_total))
             .map(|w| w.max(0));
         let write = reported_write.unwrap_or(0);
         // DeepSeek reports hits as a subset of total prompt tokens. Misses are
         // ordinary input, never evidence of a cache write. Some proxies also send
         // a zero placeholder in the OpenAI details alongside the actual hit count.
-        let inclusive = v.get("prompt_tokens").is_some() || details.is_object();
         let valid_read = |n: &i64| *n >= 0 && (!inclusive || *n <= input - write);
         let standard = [
             ("cache_read_input_tokens", &v["cache_read_input_tokens"]),
@@ -548,6 +613,7 @@ impl Usage {
             read_field,
             reported_write,
             ttls,
+            short_ttls,
             ..Self::default()
         }
     }
@@ -570,9 +636,31 @@ fn cn_weekday(date: Date) -> bool {
     }
 }
 
+pub(crate) fn cache_write_ttl(body: &Value, endpoint: &str) -> Option<&'static str> {
+    let (first, second) = if endpoint.ends_with("/messages") {
+        ("cache_control", "prompt_cache_options")
+    } else {
+        ("prompt_cache_options", "cache_control")
+    };
+    match body[first]
+        .get("ttl")
+        .unwrap_or(&body[second]["ttl"])
+        .as_str()?
+    {
+        "1h" => Some("1h"),
+        "5m" => Some("5m"),
+        _ => None,
+    }
+}
+
 pub fn freeze(mut p: Value, b: &Value, at: i64, endpoint: &str) -> Value {
     let mut dims = json!({"endpoint":endpoint});
     let rules = &p["price_rules"];
+    if rules["cache_write_1h_price"].is_number()
+        && let Some(ttl) = cache_write_ttl(b, endpoint)
+    {
+        dims["cache_write_requested_ttl"] = json!(ttl);
+    }
     let effort = text(
         b.get("reasoning_effort")
             .unwrap_or(&b["reasoning"]["effort"]),
@@ -627,6 +715,57 @@ pub fn freeze(mut p: Value, b: &Value, at: i64, endpoint: &str) -> Value {
     p["_dimensions"] = dims;
     p
 }
+
+// Reserve the more expensive of ordinary input and a requested one-hour
+// cache fill. Only actual upstream writes are priced this way at settlement.
+pub(crate) fn estimate(p: &Value, u: Usage, rate: f64) -> Result<f64> {
+    let (_, amount, _) = cost(p, u, rate)?;
+    if p["_dimensions"]["cache_write_requested_ttl"] != "1h" || u.input == 0 {
+        return Ok(amount);
+    }
+    let fill = Usage {
+        input: 0,
+        write: u.input,
+        short_ttls: Some((0, u.input)),
+        ..u
+    };
+    Ok(amount.max(cost(p, fill, rate)?.1))
+}
+
+fn short_write_cost(snap: &mut Value, u: Usage, five_price: f64, hour_price: f64) -> f64 {
+    snap["cache_write_5m_price"] = json!(five_price);
+    snap["cache_write_1h_price"] = json!(hour_price);
+    let base = five_price * u.write as f64;
+    if u.write == 0 && u.short_ttls.is_none() {
+        return base;
+    }
+    let (pair, source) = match u.short_ttls {
+        Some(pair) => (
+            pair,
+            if u.reported_write.is_some() {
+                "upstream"
+            } else {
+                "sample"
+            },
+        ),
+        None if u.ttls.is_some() => ((-1, -1), "invalid"),
+        None if snap["cache_write_requested_ttl"] == "1h" => ((0, u.write), "request"),
+        None if snap["cache_write_requested_ttl"] == "5m" => ((u.write, 0), "request"),
+        None => ((u.write, 0), "default"),
+    };
+    let Some(known) = split_total(pair).filter(|&n| n <= u.write) else {
+        snap["cache_write_ttl_valid"] = json!(false);
+        return base;
+    };
+    let (five, hour) = pair;
+    snap["cache_write_ttl_valid"] = json!(true);
+    snap["cache_write_ttl_source"] = json!(source);
+    snap["cache_write_5m_tokens"] = json!(five);
+    snap["cache_write_1h_tokens"] = json!(hour);
+    snap["cache_write_unclassified_tokens"] = json!(u.write - known);
+    five_price * (u.write - hour) as f64 + hour_price * hour as f64
+}
+
 pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
     let mut snap = p["_dimensions"].clone();
     if snap.is_null() {
@@ -645,8 +784,11 @@ pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
     let ctx = u.input.saturating_add(u.read).saturating_add(u.write);
     let mut tier = "official";
     let mut long_writes = 0;
-    if let Some((a, b)) = u.ttls {
-        let valid = a >= 0 && b >= 0 && a.checked_add(b).is_some_and(|sum| sum <= u.write);
+    let hour_price = p["price_rules"]["cache_write_1h_price"].as_f64();
+    if hour_price.is_none()
+        && let Some((a, b)) = u.ttls
+    {
+        let valid = split_total((a, b)).is_some_and(|sum| sum <= u.write);
         snap["cache_write_ttl_valid"] = json!(valid);
         if valid {
             long_writes = b;
@@ -706,6 +848,12 @@ pub fn cost(p: &Value, u: Usage, rate: f64) -> Result<(f64, f64, Value)> {
                 };
                 let price = special.unwrap_or_else(|| num(&p[*key]));
                 snap[*key] = json!(price);
+                if *key == "cache_write_price"
+                    && let Some(hour) = hour_price
+                {
+                    sum += short_write_cost(&mut snap, u, price, hour);
+                    continue;
+                }
                 sum += price * (n as f64);
                 if *key == "cache_write_price" && snap["cache_write_ttl_valid"] == true {
                     snap["cache_write_30m_price"] = json!(price);
@@ -815,6 +963,15 @@ fn validate_fields(c: &Connection, b: &Value) -> Result<Value> {
     let rules = &r["price_rules"];
     if !rules.is_object() {
         return Err(Error::bad("价格规则应为对象"));
+    }
+    if let Some(price) = rules.get("cache_write_1h_price")
+        && (r["billing_mode"] != "token"
+            || !rules["image_tokens"].is_null()
+            || price.as_f64().is_none_or(|n| n < 0.))
+    {
+        return Err(Error::bad(
+            "1 小时缓存写入价仅适用于文本 Token 定价，单价须为非负数",
+        ));
     }
     if let Some(image) = rules.get("image_tokens")
         && (r["billing_mode"] != "token"
@@ -1208,11 +1365,13 @@ pub fn sample(b: &Value) -> Result<Usage> {
         units: count("units", 1)?,
         ..Usage::default()
     };
+    let hourly = count("cache_write_1h", 0)?;
     if [
         u.input,
         u.output,
         u.read,
         u.write,
+        hourly,
         u.image_input,
         u.image_read,
     ]
@@ -1224,6 +1383,10 @@ pub fn sample(b: &Value) -> Result<Usage> {
     }
     u.input += u.image_input;
     u.read += u.image_read;
+    if hourly > 0 {
+        u.short_ttls = Some((u.write, hourly));
+        u.write += hourly;
+    }
     Ok(u)
 }
 
@@ -1433,6 +1596,54 @@ mod tests {
         assert!(
             best(&rows, "GLM-5.3-FLASH", None, true).is_some_and(|r| r["model_pattern"] == "GLM-*")
         );
+    }
+    #[test]
+    fn hourly_cache_writes_require_consistent_measurements_and_preserve_context() -> Result<()> {
+        let p = json!({"billing_mode":"token","input_price":0.3,"cache_write_price":0.3,
+            "price_rules":{"cache_write_1h_price":0.6}});
+        let frozen = freeze(
+            p.clone(),
+            &json!({"cache_control":{"type":"ephemeral","ttl":"1h"}}),
+            0,
+            "/v1/messages",
+        );
+        let prompt = Usage {
+            input: 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(estimate(&frozen, prompt, 0.5)?, 0.3);
+        assert_eq!(cost(&frozen, prompt, 0.5)?.1, 0.15);
+        assert_eq!(estimate(&p, prompt, 0.5)?, 0.15);
+        let mut raw = json!({"input_tokens":10,"cache_creation_input_tokens":50,
+            "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":30}});
+        let u = Usage::upstream(&raw, 1);
+        let (_, amount, snap) = cost(&frozen, u, 1.)?;
+        assert_eq!(snap["total_ctx"], 60);
+        assert_eq!(snap["cache_write_unclassified_tokens"], 10);
+        assert_eq!(snap["cache_write_ttl_source"], "upstream");
+        assert_eq!(amount, 27e-6);
+        for bad in [json!(-1), json!(41), json!("30"), json!(i64::MAX)] {
+            raw["cache_creation"]["ephemeral_1h_input_tokens"] = bad;
+            let (_, amount, snap) = cost(&frozen, Usage::upstream(&raw, 1), 1.)?;
+            assert_eq!(snap["cache_write_ttl_valid"], false);
+            assert!(snap["cache_write_1h_tokens"].is_null());
+            assert_eq!(amount, 18e-6);
+        }
+        let u = Usage::upstream(
+            &json!({"input_tokens":60,"input_tokens_details":{"cached_tokens":10,
+            "cache_write_tokens_details":{"ttl_5m_tokens":20,"ttl_1h_tokens":30}}}),
+            1,
+        );
+        assert_eq!((u.input, u.read, u.write), (0, 10, 50));
+        assert_eq!(cost(&frozen, u, 1.)?.1, 24e-6);
+        let bad = Usage::upstream(
+            &json!({"prompt_tokens":60,"prompt_tokens_details":{"cached_tokens":50,
+            "cache_write_tokens_details":{"ttl_5m_tokens":0,"ttl_1h_tokens":30}}}),
+            1,
+        );
+        assert_eq!((bad.input, bad.read, bad.reported_write), (10, 50, None));
+        assert!(sample(&json!({"cache_write_1h":-1})).is_err());
+        Ok(())
     }
     #[test]
     fn lifetime_prices_use_frozen_context_tier_and_valid_counts() {

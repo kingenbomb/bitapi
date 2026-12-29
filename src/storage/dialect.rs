@@ -52,6 +52,7 @@ pub(crate) fn statement(sql: &str) -> String {
             | "frt_ms"
             | "cache_read_tokens"
             | "cache_write_tokens"
+            | "cache_write_1h_tokens"
             | "cache_usage_version"
             | "input_tokens"
             | "output_tokens"
@@ -77,6 +78,7 @@ pub(crate) fn statement(sql: &str) -> String {
             | "multiplier"
             | "input_price"
             | "output_price"
+            | "cache_write_1h_price"
             | "per_request_price"
             | "cache_switch_subsidy"
             | "before_subsidy_cost" => "::double precision",

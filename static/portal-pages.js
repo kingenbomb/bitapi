@@ -1204,10 +1204,8 @@
             <n-text depth="3" v-if="detail.thr" style="font-size:11px">
               &nbsp;/ {{ nf(detail.thr) }}</n-text>
           </n-descriptions-item>
-          <n-descriptions-item v-if="detail.cacheWrite30m != null" label="写入 · 30 分钟 token">
-            {{ nf(detail.cacheWrite30m) }}</n-descriptions-item>
-          <n-descriptions-item v-if="detail.cacheWrite12h != null" label="写入 · 12 小时 token">
-            {{ nf(detail.cacheWrite12h) }}</n-descriptions-item>
+          <n-descriptions-item v-for="part in detail.writeTiers" :key="part.label" :label="part.label+' token'">
+            {{ nf(part.tokens) }}</n-descriptions-item>
           <n-descriptions-item v-if="detail.cacheWriteUnclassified" label="写入 · 未分档 token">
             {{ nf(detail.cacheWriteUnclassified) }}</n-descriptions-item>
           <n-descriptions-item v-if="detail.cacheWriteTTLValid === false" label="写入分档">
@@ -1260,10 +1258,8 @@
             <n-descriptions-item label="缓存写价" v-if="detail.px.cw != null">
               <span :style="MONO">{{ pxCell(detail.px.cw) }} /M</span>
             </n-descriptions-item>
-            <n-descriptions-item label="写入 · 30 分钟价" v-if="detail.px.cw30 != null">
-              <span :style="MONO">{{ pxCell(detail.px.cw30) }} /M</span></n-descriptions-item>
-            <n-descriptions-item label="写入 · 12 小时价" v-if="detail.px.cw12 != null">
-              <span :style="MONO">{{ pxCell(detail.px.cw12) }} /M</span></n-descriptions-item>
+            <n-descriptions-item v-for="part in detail.writeTiers.filter(p=>p.price!=null)" :key="part.label" :label="part.label+'价'">
+              <span :style="MONO">{{ pxCell(part.price) }} /M</span></n-descriptions-item>
           </template>
           <n-descriptions-item label="按次单价" v-else-if="detail.perReq">
             <span :style="MONO">{{ pxCell(detail.perPrice) }} × {{
@@ -1540,6 +1536,7 @@
           <p v-else-if="r.mode==='token' && r.state!=='legacy'">输入估算 {{r.input_estimate}}，声明输出上限 {{r.output_limit??'未声明，仅估输入'}}。
             基础输入 / 输出单价 {{usd(r.input_price)}} / {{usd(r.output_price)}} 每百万 Token。</p>
           <p v-else-if="r.mode==='per_request' && r.state!=='legacy'">预占 {{r.units}} 份 × {{usd(r.unit_price)}}<span v-if="r.actual_units!=null"> · 实际 {{r.actual_units}} 份</span></p>
+          <p v-if="r.cache_write_1h_tokens>0">1 小时缓存写入 {{r.cache_write_1h_tokens}} Token · {{usd(r.cache_write_1h_price)}} / 百万 Token</p>
           <p v-if="r.cache_switch_subsidy>0">补贴前费用 {{usd(r.before_subsidy_cost)}} · 切号缓存补贴 {{usd(-r.cache_switch_subsidy)}}</p>
           <p>原价 {{usd(r.original)}} · {{r.cache_switch_subsidy>0?'补贴后':'折算'}} {{usd(r.rated)}} · 赠款抵扣 {{usd(r.gift_used)}}
             <span v-for="a in r.batches" :key="a.id"> · 批次 #{{a.id}} {{usd(a.spent)}}</span></p>
@@ -2666,6 +2663,8 @@
             ? pxCell(r.long_cache_read_price) : null, "flex-end")) },
     { title: "缓存写", key: "cache_write_price", width: 118, align: "right",
       render: (r) => (r.billing_mode === "per_request" ? dash(null)
+        : r.price_rules?.cache_write_1h_price!=null
+          ? stack("5 分钟 "+pxCell(r.cache_write_price), "1 小时 "+pxCell(r.price_rules.cache_write_1h_price),"flex-end")
         : stack(h("span", { style: Object.assign({ color: C.cw }, MONO) },
             pxCell(r.cache_write_price)),
           r.long_threshold && r.long_cache_write_price != null
@@ -2953,7 +2952,7 @@
       </n-card>
       <n-card v-else size="small" title="扣费规则">
         <template #header-extra><InfoTip label="计价说明">
-          输入、输出、缓存读写分别计费。上游提供分档时，30 分钟缓存写入按基础价，12 小时按两倍基础价。
+          输入、输出、缓存读写分别计费。配置了 1 小时写入价的模型按 5 分钟和 1 小时分别计价。上游提供 30 分钟和 12 小时分档时，分别按基础价和两倍基础价计算。
           <template v-if="hasLong">输入与缓存读写之和超过长文本阈值时，整次请求按长档计价。</template>
         </InfoTip></template>
         <p>模型费用合计 × 生效倍率 {{b.rate_multiplier}}</p>
@@ -2975,6 +2974,7 @@
       <details v-for="r in prices.filter(p=>Object.keys(p.price_rules||{}).length)" :key="r.model_pattern" class="maas-inline-rule">
         <summary>{{r.model_pattern}} · {{r.price_rules.image_tokens?'图文单价':'分档与倍率'}}</summary>
         <p v-if="r.price_rules.image_tokens">每百万 Token 文字输入 {{pxCell(r.input_price)}} · 图片输入 {{pxCell(r.price_rules.image_tokens.input_price)}} · 图片输出 {{pxCell(r.output_price)}} · 文字缓存读 {{pxCell(r.cache_read_price)}} · 图片缓存读 {{pxCell(r.price_rules.image_tokens.cache_read_price)}}</p>
+        <p v-if="r.price_rules.cache_write_1h_price!=null">每百万 Token 缓存写入 · 5 分钟 {{pxCell(r.cache_write_price)}} · 1 小时 {{pxCell(r.price_rules.cache_write_1h_price)}}</p>
         <p v-for="(val,key) in r.price_rules.image">{{key}} · 每张 \${{val}}</p>
         <p v-for="t in r.price_rules.tiers">{{t.minimum}} – {{t.maximum??'不限'}} Token · 输入 \${{t.input_price}} / 输出 \${{t.output_price}}</p>
         <p v-for="(val,key) in r.price_rules.effort">{{key}} × {{val}}</p>
@@ -3002,18 +3002,23 @@
     { value: "price-asc", label: "价格从低到高" },
     { value: "price-desc", label: "价格从高到低" }];
 
-  const priceLines=r=>[["输入","input"],["输出","output"],["缓存读","cache_read"],["缓存写","cache_write"]].map(([label,key])=>{
-    const base=r[key+"_price"];
-    const long=r.long_threshold&&!r.price_rules?.tiers?.length?r["long_"+key+"_price"]??base:null;
-    return {label,base,long};
-  });
+  const priceLines=r=>{
+    const hourly=r.price_rules?.cache_write_1h_price;
+    const rows=[["输入","input"],["输出","output"],["缓存读","cache_read"],["缓存写","cache_write"]].map(([label,key])=>{
+      const base=r[key+"_price"];
+      const long=r.long_threshold&&!r.price_rules?.tiers?.length?r["long_"+key+"_price"]??base:null;
+      return {label,base,long,ttl:key==="cache_write" && hourly!=null?"5 分钟":null};
+    });
+    if(hourly!=null)rows.push({label:"缓存写",base:hourly,ttl:"1 小时"});
+    return rows;
+  };
   const unitPrice=v=>v==null?"—":"$"+Number(v).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:10});
   const TokenRates={
     props:["row"],
     render(){
       return h("div",{class:"maas-rates"},priceLines(this.row).map(p=>h("div",[
         h("span",p.label), h("b",unitPrice(p.base)), h("small","/ 1M"),
-        p.long!=null?h("em","长档 "+unitPrice(p.long)):null
+        p.ttl || p.long!=null?h("em",[p.ttl,p.long!=null?"长档 "+unitPrice(p.long):null].filter(Boolean).join(" · ")):null
       ])));
     }
   };
@@ -3192,11 +3197,15 @@
         if (i<0) list.push(v); else list.splice(i,1);
       };
       const compare = ref(false), selection = ref([]), estimates = ref([]), pending = ref(false);
-      const usage = reactive({ effort:null,size:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, units: 1, image_input:0, image_cache_read:0 });
+      const usage = reactive({ effort:null,size:null,in_tok: 1000, out_tok: 500, cache_read: 0, cache_write: 0, cache_write_1h:0, units: 1, image_input:0, image_cache_read:0 });
       const images=computed(()=>choices.value.some(v=>selection.value.includes(v.value)&&v.item.price_rules?.image_tokens));
-      const fields=computed(()=>images.value?
-        {in_tok:"文字输入",image_input:"图片输入",out_tok:"输出",cache_read:"文字缓存读",image_cache_read:"图片缓存读",cache_write:"缓存写",units:"按次数量"}:
-        {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读",cache_write:"缓存写",units:"按次数量"});
+      const hourlyWrite=computed(()=>choices.value.some(v=>selection.value.includes(v.value)&&v.item.price_rules?.cache_write_1h_price!=null));
+      const fields=computed(()=>({
+        ...(images.value?{in_tok:"文字输入",image_input:"图片输入",out_tok:"输出",cache_read:"文字缓存读",image_cache_read:"图片缓存读"}:
+          {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读"}),
+        ...(hourlyWrite.value?{cache_write:"5 分钟缓存写",cache_write_1h:"1 小时缓存写"}:{cache_write:"缓存写"}),
+        units:"按次数量"
+      }));
       const choices = computed(() => rows.value.flatMap(r => (r.variants.length ? r.variants : [r]).map(v =>
         ({ value: v.model, label: (v.title ? v.title + " · " : "") + v.model, item:v }))));
       let estimateRequest;
@@ -3218,6 +3227,7 @@
         estimates.value = [];
         try {
           const result = await api("POST", "/models/estimate", { models: selection.value, ...usage,
+            cache_write_1h:hourlyWrite.value?usage.cache_write_1h:0,
             ...(!images.value?{image_input:0,image_cache_read:0}:{}) },
             {signal,timeout:20000,timeoutMessage:"费用试算超时，请重试"});
           if (!signal.aborted) estimates.value = result.results;
@@ -3308,7 +3318,7 @@
       const tableWidth=computed(()=>visibleCols.value.reduce((sum,c)=>sum+(c.width||c.minWidth),0));
       return Object.assign({ d, q, view, sort, detail, list, reset, expanded, filters, facets, filterCount, toggle,
         healthText, timing, noticeText, kindNames, canShowHealth, absTime, visibleCols, tableWidth,
-        compare, compareWith, usage, fields, choices, images, selection, estimate, estimates, amount, pending,
+        compare, compareWith, usage, fields, choices, images, hourlyWrite, selection, estimate, estimates, amount, pending,
         showPrices,unitPrice,priceRows, callable, rowProps, tryModel, guideLink, channelFor, modelPath,
         mediaLink:(r,name) => "#/media"+qs({kind:r.media[name],model:name}, {keepAll:true}),
         MODE, MODE_TAG, SRC_TEXT, SORT_OPTS, MONO, fmt, copy, priceBrief, go,
@@ -3430,6 +3440,7 @@
     </div>
     <div v-if="images" class="catalog-meta">输入不含缓存。图片按实际 Token 总量计价，张数只影响按次收费项。</div>
     <div v-else class="catalog-meta">普通输入不含缓存。按输入与缓存合计选择档位，按当前北京时间匹配时段。</div>
+    <div v-if="hourlyWrite" class="catalog-meta">两档写入量分开填写。没有 1 小时单价的模型按基础写入价计算两档合计。</div>
     <n-button type="primary" :loading="pending" :disabled="!selection.length" @click="estimate">计算费用</n-button>
     <div class="catalog-estimate" v-for="e in estimates" :key="e.model">
       <div><strong>{{ e.model }}</strong><div class="catalog-meta">{{ MODE[e.mode] }} {{ e.mode==='token' ? (e.tier==='long'?'· 长档':e.tier==='context'?'· 区间价':'· 普通档') : '' }}</div></div>
@@ -4297,7 +4308,8 @@
           <template v-if="r.price_rules?.image_tokens">每百万 Token 文字输入 {{money(r.input_price)}} · 图片输入 {{money(r.price_rules.image_tokens.input_price)}} · 图片输出 {{money(r.output_price)}} · 文字缓存读 {{money(r.cache_read_price)}} · 图片缓存读 {{money(r.price_rules.image_tokens.cache_read_price)}}</template>
           <template v-else-if="r.billing_mode==='token'">每百万 Token 输入 {{money(r.input_price)}} / 输出 {{money(r.output_price)}}
             <span v-if="r.cache_read_price!=null"> · 缓存读取 {{money(r.cache_read_price)}}</span>
-            <span v-if="r.cache_write_price!=null"> · 缓存写入 {{money(r.cache_write_price)}}</span>
+            <span v-if="r.price_rules?.cache_write_1h_price!=null"> · 5 分钟缓存写 {{money(r.cache_write_price)}} · 1 小时缓存写 {{money(r.price_rules.cache_write_1h_price)}}</span>
+            <span v-else-if="r.cache_write_price!=null"> · 缓存写入 {{money(r.cache_write_price)}}</span>
             <span v-if="r.long_threshold"> · 长上下文阈值 {{r.long_threshold}}，输入 {{money(r.long_input_price??r.input_price)}} / 输出 {{money(r.long_output_price??r.output_price)}} · 缓存读写 {{money(r.long_cache_read_price??r.cache_read_price)}} / {{money(r.long_cache_write_price??r.cache_write_price)}}</span>
           </template>{{r.billing_mode==='free'?'免费':r.billing_mode==='per_request'?money(r.per_request_price)+' / 份':''}}</p>
       </div></details>`

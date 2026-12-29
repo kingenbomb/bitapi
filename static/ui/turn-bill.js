@@ -71,16 +71,30 @@
   };
   // Match Usage::upstream until the frozen bill arrives. OpenAI counts cache
   // tokens in the prompt. Native message usage reports them separately.
-  function previewUsage(u) {
+  function previewUsage(u, hourly) {
     const input = Number(u.prompt_tokens ?? u.input_tokens ?? 0);
     const details = u.prompt_tokens_details ?? u.input_tokens_details;
     const inclusive = u.prompt_tokens != null || details != null;
     const split = details?.cache_write_tokens_details ?? u.cache_write_tokens_details;
-    const a = split?.ttl_30m_tokens, b = split?.ttl_12h_tokens;
-    const validSplit = [a,b].every(n => Number.isSafeInteger(n) && n >= 0);
-    const write = Math.max(0, [u.cache_creation_input_tokens, details?.cache_write_tokens, u.cache_write_tokens]
-      .find(Number.isSafeInteger) ?? (validSplit ? a + b : 0));
-    const standard = [u.cache_read_input_tokens, details?.cached_tokens]
+    const reported = [u.cache_creation_input_tokens, details?.cache_write_tokens, u.cache_write_tokens]
+      .find(Number.isSafeInteger);
+    // Repeated reports must agree. A partial split is useful only when the
+    // total is measured, with any remainder still billed at the base rate.
+    const chat = d => [d?.ttl_5m_tokens, d?.ttl_1h_tokens];
+    const short = [
+      [u.cache_creation?.ephemeral_5m_input_tokens, u.cache_creation?.ephemeral_1h_input_tokens],
+      chat(details?.cache_write_tokens_details), chat(u.cache_write_tokens_details),
+    ].filter(pair => pair.some(n => n !== undefined))
+      .map(pair => pair.map(n => n === undefined && reported != null ? 0 : n));
+    const legacy = [split?.ttl_30m_tokens, split?.ttl_12h_tokens];
+    const [a,b] = short[0] ?? legacy;
+    const hits = [u.cache_read_input_tokens, details?.cached_tokens];
+    const available = input - Math.max(0, ...hits.filter(n => Number.isSafeInteger(n) && n <= input));
+    const validSplit = [a,b].every(n => Number.isSafeInteger(n) && n >= 0) && Number.isSafeInteger(a + b)
+      && (!short.length || (legacy.every(n => n === undefined) && short.every(([x,y]) => x === a && y === b)
+        && (!inclusive || (reported ?? a + b) <= available)));
+    const write = Math.max(0, reported ?? (validSplit ? a + b : 0));
+    const standard = hits
       .find(n => Number.isSafeInteger(n) && n > 0 && (!inclusive || n <= input - write));
     const hit = u.prompt_cache_hit_tokens;
     // A reported flat zero still identifies input_tokens as inclusive of cache writes.
@@ -91,8 +105,9 @@
     return {
       i: uncached, o: Number(u.completion_tokens ?? u.output_tokens ?? 0),
       ctx: uncached + read + write, cacheRead: read, cacheWrite: write,
-      cacheWriteTTLValid: validSplit && a + b <= write,
-      cacheWrite30m: a, cacheWrite12h: b, cacheWriteUnclassified: validSplit ? write - a - b : null,
+      cacheWriteTTLValid: validSplit && a + b <= write && hourly === !!short.length,
+      ...(hourly ? {cacheWrite5m: a, cacheWrite1h: b} : {cacheWrite30m: a, cacheWrite12h: b}),
+      cacheWriteUnclassified: validSplit ? write - a - b : null,
     };
   }
   function useTurnBills({ turns, models, multiplier, history }) {
@@ -202,7 +217,8 @@
         if (b.frt != null) frt = b.frt;
         if (b.ms != null) ms = b.ms;
       } else {
-        const u = previewUsage(t.usage || {});
+        const hourPrice = m?.price_rules?.cache_write_1h_price;
+        const u = previewUsage(t.usage || {}, hourPrice != null);
         crTok = u.cacheRead;
         cwTok = u.cacheWrite;
         iTok = u.i;
@@ -218,7 +234,9 @@
         } else if (hasTokens && !perReq && m && (m.input_price != null || m.output_price != null)) {
           px = { i: m.input_price, o: m.output_price, cr: m.cache_read_price, cw: m.cache_write_price };
           const baseWrite = px.cw ?? px.i;
-          writes = cacheWriteParts({...u, px:{...px, cw30:baseWrite, cw12:baseWrite == null ? null : baseWrite * 2}});
+          const rates = hourPrice != null ? {cw5m:baseWrite, cw1h:hourPrice}
+            : {cw30:baseWrite, cw12:baseWrite == null ? null : baseWrite * 2};
+          writes = cacheWriteParts({...u, px:{...px,...rates}});
           const raw = (iTok * (Number(px.i) || 0) + oTok * (Number(px.o) || 0)
             + crTok * (Number(px.cr ?? px.i) || 0)
             + writes.reduce((sum, part) => sum + part.tokens * (Number(part.price) || 0), 0)) / 1e6;

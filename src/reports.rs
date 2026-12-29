@@ -861,6 +861,11 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
         "before_subsidy_cost",
         "cache_switch_subsidy",
         "cache_switch_tokens",
+        "cache_write_5m_tokens",
+        "cache_write_1h_tokens",
+        "cache_write_5m_price",
+        "cache_write_1h_price",
+        "cache_write_ttl_source",
     ];
     if admin {
         fields.splice(2..2, ["email", "key"]);

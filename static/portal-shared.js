@@ -852,7 +852,7 @@
     const fallbackFirst = ok && !row.stream && snap.frt_ms == null;
     const frt = snap.frt_ms == null ? (fallbackFirst ? ms : null)
       : Number(snap.frt_ms);
-    return {
+    const result = {
       id: row.id,
       t: row.created_at,
       ip: snap.client_ip || null,
@@ -873,6 +873,9 @@
       cacheRead: cacheRead,
       cacheWrite: cacheWrite,
       cacheWriteTTLValid: snap.cache_write_ttl_valid,
+      cacheWriteTTLSource: snap.cache_write_ttl_source,
+      cacheWrite5m: snap.cache_write_ttl_valid ? snap.cache_write_5m_tokens : null,
+      cacheWrite1h: snap.cache_write_ttl_valid ? snap.cache_write_1h_tokens : null,
       cacheWrite30m: snap.cache_write_ttl_valid ? snap.cache_write_30m_tokens : null,
       cacheWrite12h: snap.cache_write_ttl_valid ? snap.cache_write_12h_tokens : null,
       cacheWriteUnclassified: snap.cache_write_ttl_valid ? snap.cache_write_unclassified_tokens : null,
@@ -892,6 +895,7 @@
       ],
       px: hasPx ? { i: snap.input_price, o: snap.output_price,
         cr: snap.cache_read_price, cw: snap.cache_write_price,
+        cw5m: snap.cache_write_5m_price, cw1h: snap.cache_write_1h_price,
         cw30: snap.cache_write_30m_price, cw12: snap.cache_write_12h_price } : null,
       perPrice: snap.per_request_price == null ? null : snap.per_request_price,
       units: snap.units || null,
@@ -917,21 +921,31 @@
       source: snap.source || null,
       tokenSource: ({ estimate: "估算", upstream: "上游实测", per_request: "按次", none: "未计量" })[row.token_source] || row.token_source || null,
     };
+    result.writeTiers = cacheWriteTiers(result);
+    return result;
   }
   // Use only the prices and TTL breakdown frozen at settlement.
+  function cacheWriteTiers(r) {
+    if (r.cacheWriteTTLValid !== true) return [];
+    const note = r.cacheWriteTTLSource==="request" ? "（按请求）" : r.cacheWriteTTLSource==="default" ? "（默认）" : "";
+    const tiers = r.cacheWrite5m != null || r.cacheWrite1h != null ? [
+      {label:"写入 · 5 分钟"+note, tokens:r.cacheWrite5m, price:r.px?.cw5m},
+      {label:"写入 · 1 小时"+note, tokens:r.cacheWrite1h, price:r.px?.cw1h},
+    ].filter(part=>part.tokens!=null && (!note || part.tokens!==0)) : [
+      {label:"写入 · 30 分钟", tokens:r.cacheWrite30m, price:r.px?.cw30},
+      {label:"写入 · 12 小时", tokens:r.cacheWrite12h, price:r.px?.cw12},
+    ];
+    const counts = [...tiers.map(part=>part.tokens), r.cacheWriteUnclassified];
+    return counts.every(n=>Number.isSafeInteger(n) && n>=0) &&
+      counts.reduce((sum,n)=>sum+n,0)===r.cacheWrite ? tiers : [];
+  }
   function cacheWriteParts(r) {
     const total = r.cacheWrite;
     if (!(total > 0)) return [];
     const base = r.px?.cw ?? r.px?.i;
-    const a = r.cacheWrite30m, b = r.cacheWrite12h, other = r.cacheWriteUnclassified;
-    if (r.cacheWriteTTLValid === true && [a,b,other].every(n => Number.isSafeInteger(n) && n >= 0)
-      && a + b + other === total) {
-      return [
-        {label:"写入 · 30 分钟", tokens:a, price:r.px?.cw30},
-        {label:"写入 · 12 小时", tokens:b, price:r.px?.cw12},
-        {label:"写入 · 未分档", tokens:other, price:base},
-      ].filter(part => part.tokens > 0);
-    }
+    const tiers = r.writeTiers ?? cacheWriteTiers(r);
+    if (tiers.length) return [...tiers, {label:"写入 · 未分档", tokens:r.cacheWriteUnclassified, price:base}]
+      .filter(part => part.tokens > 0);
     return [{label:"输入 · 缓存写", tokens:total, price:base}];
   }
   const tpsOf = (r) => (r.ms > 0 && r.o > 0 ? Math.round(r.o / (r.ms / 1000)) : 0);
@@ -1039,8 +1053,8 @@
         tipRow("输出价", price(r.px.o) + " /M", CT.out));
       if (r.px.cr != null) rows.push(tipRow("缓存读价", price(r.px.cr) + " /M", CT.cr));
       if (r.px.cw != null) rows.push(tipRow("缓存写价", price(r.px.cw) + " /M", CT.cw));
-      if (r.px.cw30 != null) rows.push(tipRow("写入 · 30 分钟价", price(r.px.cw30) + " /M", CT.cw));
-      if (r.px.cw12 != null) rows.push(tipRow("写入 · 12 小时价", price(r.px.cw12) + " /M", CT.cw));
+      for (const part of r.writeTiers) if (part.price != null)
+        rows.push(tipRow(part.label+"价", price(part.price) + " /M", CT.cw));
       rows.push(tipRow("档位", r.tier === "long" ? "长上下文" : "标准"));
     } else if (r.perReq) {
       rows.push(tipRow("按次单价", price(r.perPrice)), tipRow("次数", nf(r.units || 1)));

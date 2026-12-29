@@ -411,6 +411,53 @@ test('streaming estimates keep cache reads, writes and uncached input separate',
   assert.equal(split.costText,'$0.00028');
 });
 
+test('hourly cache estimates charge only measured writes and defer to the settled bill',async()=>{
+  const {view:p,context}=await page('Playground');
+  const model=p.models.value[0];
+  Object.assign(model,{input_price:0.3,cache_write_price:0.3,price_rules:{cache_write_1h_price:0.6}});
+  const estimate=usage=>{
+    p.turns.value=[{role:'assistant',ms:30,model:'fixture',usage}];
+    return p.turnBills.value[0];
+  };
+  const native={input_tokens:20,cache_creation_input_tokens:80,
+    cache_creation:{ephemeral_5m_input_tokens:30,ephemeral_1h_input_tokens:40}};
+  const split=estimate(native);
+  assert.deepEqual([split.iTok,split.cwTok,split.ctxTok],[20,80,100]);
+  assert.deepEqual(Array.from(split.rows,r=>r.sub),['$0.000006','$0.000009','$0.000024','$0.000003']);
+  assert.equal(split.costText,'$0.000042');
+  const details=(parts,total)=>({prompt_tokens:100,prompt_tokens_details:{
+    cache_write_tokens:total,cache_write_tokens_details:parts}});
+  assert.equal(estimate(details({ttl_5m_tokens:40,ttl_1h_tokens:40})).costText,'$0.000042');
+  assert.equal(estimate({...native,cache_write_tokens_details:{ttl_5m_tokens:30,ttl_1h_tokens:40}}).costText,'$0.000042');
+  assert.equal(estimate({...native,cache_write_tokens_details:{ttl_5m_tokens:40,ttl_1h_tokens:30}}).costText,'$0.00003');
+  const partial=estimate(details({ttl_1h_tokens:40},80));
+  assert.deepEqual(Array.from(partial.rows,r=>r.sub),['$0.000006','$0.000024','$0.000012']);
+  assert.equal(estimate(details({ttl_1h_tokens:40})).cwTok,0);
+  const conflicting=details({ttl_5m_tokens:40,ttl_1h_tokens:40});
+  conflicting.prompt_tokens_details.cached_tokens=30;
+  const retained=estimate(conflicting);
+  assert.deepEqual([retained.iTok,retained.crTok,retained.cwTok],[70,30,0]);
+  for(const parts of [undefined,{ttl_5m_tokens:41,ttl_1h_tokens:40},{ttl_1h_tokens:'40'},
+    {ttl_5m_tokens:-1,ttl_1h_tokens:40},{ttl_30m_tokens:20,ttl_12h_tokens:60},
+    {ttl_30m_tokens:20,ttl_12h_tokens:20,ttl_1h_tokens:40}]){
+    assert.equal(estimate(details(parts,80)).costText,'$0.00003');
+  }
+  model.price_rules.cache_write_1h_price=0.9;
+  assert.equal(estimate(native).costText,'$0.000054');
+  delete model.price_rules.cache_write_1h_price;
+  assert.equal(estimate(native).costText,'$0.00003');
+  context.row={billing_mode:'token',cost:.000042,actual_cost:.000042,input_tokens:20,output_tokens:0,
+    pricing_snapshot:{total_ctx:100,input_price:0.3,output_price:1.2,cache_write_ttl_valid:true,cache_write_tokens:80,
+      cache_write_price:0.3,cache_write_5m_tokens:30,cache_write_5m_price:0.3,cache_write_1h_tokens:40,
+      cache_write_1h_price:0.6,cache_write_unclassified_tokens:10,rate_multiplier:1}};
+  const turn={role:'assistant',rid:'hourly',ms:30,model:'fixture',usage:native};
+  await p.fetchTurnBill(turn);
+  p.turns.value=[turn];
+  assert.equal(p.turnBills.value[0].settled,true);
+  assert.equal(p.turnBills.value[0].costText,'$0.000042');
+  assert.deepEqual(Array.from(p.turnBills.value[0].rows,r=>r.sub),Array.from(split.rows,r=>r.sub));
+});
+
 test('bill rows use frozen 30m and 12h rates, with base-price fallback for invalid splits',async()=>{
   const {view:p,context}=await page('Playground');
   context.row={billing_mode:'token',cost:.00013,actual_cost:.00013,input_tokens:30,output_tokens:0,

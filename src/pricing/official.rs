@@ -11,15 +11,30 @@ fn digest(value: &impl serde::Serialize) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(value).expect("JSON")))
 }
 
+static DEFAULTS: LazyLock<Catalog> = LazyLock::new(|| {
+    let rows: Vec<Value> =
+        serde_json::from_str(include_str!("../../data/official_pricing.json")).expect("官方价格表");
+    rows.into_iter()
+        .map(|v| (text(&v["model_pattern"]).to_owned(), v))
+        .collect()
+});
+
+// Only upgrade bindings to the original, single-rate built-in Flash template.
+// Administrator versions, existing holds and settled snapshots stay untouched.
+pub(super) fn upgrade_flash_binding(rules: &mut Value) {
+    const FLASH: &str = "kimi-k3.2-flash";
+    const ORIGINAL: &str = "39ec858c91f4df9cdde6705113d1da017654a3f1a6cafdd6cb520372980b3490";
+    if rules["official_model"] == FLASH
+        && rules["official_revision"] == ORIGINAL
+        && rules["cache_write_1h_price"].is_null()
+        && let Some(template) = DEFAULTS.get(FLASH)
+    {
+        rules["cache_write_1h_price"] = template["price_rules"]["cache_write_1h_price"].clone();
+        rules["official_revision"] = json!(digest(template));
+    }
+}
+
 fn catalog_state(c: &Connection) -> Result<(Catalog, BTreeSet<String>)> {
-    static DEFAULTS: LazyLock<Catalog> = LazyLock::new(|| {
-        let rows: Vec<Value> =
-            serde_json::from_str(include_str!("../../data/official_pricing.json"))
-                .expect("官方价格表");
-        rows.into_iter()
-            .map(|v| (text(&v["model_pattern"]).to_owned(), v))
-            .collect()
-    });
     let mut result = DEFAULTS.clone();
     let mut protected = BTreeSet::new();
     for row in rows(
@@ -242,17 +257,23 @@ pub(super) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                 })
                 .collect::<Vec<_>>();
             let impacts = price_impacts(tx, b, &old, &book, None)?;
-            let image_sample = if let Some(t) = &next
-                && t["price_rules"]["image_tokens"].is_object()
+            let mut image_sample = None;
+            let mut cache_write_sample = None;
+            if let Some(t) = &next
+                && (t["price_rules"]["image_tokens"].is_object()
+                    || t["price_rules"]["cache_write_1h_price"].is_number())
             {
                 let frozen = freeze(t.clone(), b, preview_time(b)?, "");
-                Some(cost(&frozen, sample(b)?, 1.)?.1)
-            } else {
-                None
-            };
+                let amount = cost(&frozen, sample(b)?, 1.)?.1;
+                if t["price_rules"]["image_tokens"].is_object() {
+                    image_sample = Some(amount);
+                } else {
+                    cache_write_sample = Some(amount);
+                }
+            }
             return Ok(
                 json!({"version":version,"confirmation":confirmation,"previous":before,
-                "bound":linked,"impacts":impacts,"image_sample":image_sample}),
+                "bound":linked,"impacts":impacts,"image_sample":image_sample,"cache_write_sample":cache_write_sample}),
             );
         }
         if b["confirmation"] != confirmation {

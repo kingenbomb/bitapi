@@ -513,7 +513,7 @@ impl Ticket {
                 return Err(Error::conflict("当前订阅不包含此模型"));
             }
             let frozen = pricing::freeze(rate_card.clone(), final_body, at, &cx.path);
-            let (_, charge, _) = pricing::cost(&frozen, usage, 1.)?;
+            let charge = pricing::estimate(&frozen, usage, 1.)?;
             subscription = subscriptions::admit(
                 c,
                 &owner.plan,
@@ -542,7 +542,7 @@ impl Ticket {
         if price["price_rules"]["image_tokens"].is_object() && !cx.path.contains("/images/") {
             return Err(Error::bad("图片 Token 定价仅适用于图片生成和编辑接口"));
         }
-        let (_, estimate, _) = pricing::cost(&price, usage, rate)?;
+        let estimate = pricing::estimate(&price, usage, rate)?;
         let quota = num(&key["quota"]);
         if quota > 0. {
             let active = one(

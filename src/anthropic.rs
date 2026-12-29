@@ -148,14 +148,18 @@ fn usage(v: &Value) -> Value {
     };
     let mut input = i;
     let mut details = json!({});
-    let mut write = v["cache_creation_input_tokens"].as_u64();
     if v["cache_write_tokens_details"].is_object() {
         details["cache_write_tokens_details"] = v["cache_write_tokens_details"].clone();
-        // A complete split can be the only write count supplied. Chat's
-        // prompt_tokens must include writes before the meter subtracts them.
-        write = pricing::Usage::upstream(v, 1)
-            .reported_write
-            .map(|n| n as u64);
+    }
+    // A complete split can be the only write count supplied. Chat's
+    // prompt_tokens must include writes before the meter subtracts them.
+    let measured = pricing::Usage::upstream(v, 1);
+    let write = measured.reported_write.map(|n| n as u64);
+    if let Some((a, b)) = measured.short_ttls {
+        // Null is an invalid measurement, distinct from a missing breakdown.
+        details["cache_write_tokens_details"] = json!({
+            "ttl_5m_tokens":u64::try_from(a).ok(),"ttl_1h_tokens":u64::try_from(b).ok()
+        });
     }
     for (count, target) in [
         (v["cache_read_input_tokens"].as_u64(), "cached_tokens"),
@@ -276,11 +280,10 @@ impl Decoder {
             }
             "message_delta" => {
                 self.finish = Some(stop(&v["delta"]["stop_reason"])?);
-                if let Some(map) = v["usage"].as_object() {
-                    self.usage
-                        .as_object_mut()
-                        .ok_or_else(invalid)?
-                        .extend(map.clone())
+                if v["usage"].is_object() {
+                    let mut next = v["usage"].clone();
+                    gateway::fill_usage(&mut next, &self.usage);
+                    self.usage = next;
                 }
                 return Ok(None);
             }
@@ -438,6 +441,38 @@ mod tests {
         assert_eq!(
             event["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
             r#"{"x":1}"#
+        );
+    }
+
+    #[test]
+    fn split_messages_writes_survive_stream_deltas_and_chat_translation() {
+        let mut decoder = Decoder::default();
+        decoder
+            .feed(
+                &json!({"type":"message_start","message":{"id":"m",
+            "usage":{"input_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":30,
+            "cache_creation":{"ephemeral_5m_input_tokens":10}}}}),
+                "test",
+            )
+            .unwrap();
+        decoder
+            .feed(
+                &json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"output_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":20}}}),
+                "test",
+            )
+            .unwrap();
+        let chat = usage(&decoder.usage);
+        let meter = pricing::Usage::upstream(&chat, 1);
+        assert_eq!(
+            (
+                meter.input,
+                meter.read,
+                meter.write,
+                meter.output,
+                meter.short_ttls
+            ),
+            (7, 3, 30, 2, Some((10, 20)))
         );
     }
 

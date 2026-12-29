@@ -20,6 +20,7 @@ use futures_util::{StreamExt, future::Either};
 use rusqlite::params;
 use std::{cmp::Reverse, sync::Once, time::Instant};
 use tokio::sync::mpsc;
+pub(crate) use usage::fill_missing as fill_usage;
 
 // Count reservations for admission, but not in the pool's recent timestamps.
 // Each guard owns one interchangeable marker in its account's bucket.
@@ -1145,6 +1146,7 @@ fn failed_choice(choice: &Value) -> bool {
 
 struct RequestState {
     usage_trace: Option<usage::Trace>,
+    cache_writes: usage::CacheWrites,
     binding: Option<(scheduler::Session, scheduler::Target)>,
     continuation: Option<responses::History>,
     shared: bool,
@@ -1254,6 +1256,9 @@ impl RequestState {
             .usage_trace
             .filter(|_| reason == "done")
             .and_then(|trace| trace.report(&self.ticket, &self.out));
+        if !self.shared && self.ticket.price["price_rules"]["cache_write_1h_price"].is_number() {
+            self.cache_writes.apply(&mut self.out.usage);
+        }
         let result = self.ticket.settle(&self.app.db, self.out, switched).await;
         if reason == "done"
             && result.is_ok()
@@ -1532,11 +1537,12 @@ async fn choose_probe(
     app: &App,
     routes: &mut std::vec::IntoIter<Route>,
     overrides: &Value,
+    cache_request: Option<&Call>,
 ) -> Result<(Route, Permit, Option<String>)> {
     let mut blocked = std::collections::HashSet::<String>::new();
     for route in routes.by_ref() {
         if blocked.contains(&route.name)
-            || !same_budget(overrides, &route.param_override)
+            || !same_budget(overrides, &route.param_override, cache_request)
             || !app.scheduler.injected_ready(&route)
         {
             continue;
@@ -1849,6 +1855,7 @@ struct UpstreamTrace {
     endpoint: Option<String>,
     id: Option<String>,
     retry_usage: Option<usage::Trace>,
+    cache_writes: usage::CacheWrites,
 }
 impl UpstreamTrace {
     fn from_response(res: &reqwest::Response) -> Self {
@@ -1898,6 +1905,7 @@ impl UpstreamTrace {
             endpoint,
             id,
             retry_usage: None,
+            cache_writes: usage::CacheWrites::from_headers(res.headers()),
         }
     }
 }
@@ -1981,26 +1989,59 @@ async fn send_attempt(
     .await
 }
 
+// Select the same top-level options as Ticket::reserve, before translating
+// between the Messages and Chat/Responses spellings.
+fn cache_ttl(cx: &Call, overrides: &Value) -> Option<&'static str> {
+    let mut options = json!({});
+    for key in ["prompt_cache_options", "cache_control"] {
+        if let Some(value) = overrides.get(key).or_else(|| cx.body.get(key)) {
+            options[key] = value.clone();
+        }
+    }
+    pricing::cache_write_ttl(&options, &cx.path)
+}
+
+fn forward_cache_ttl(attempt: &mut Value, messages: bool, ttl: &str) {
+    let (key, other) = if messages {
+        ("cache_control", "prompt_cache_options")
+    } else {
+        ("prompt_cache_options", "cache_control")
+    };
+    if let Some(fields) = attempt.as_object_mut() {
+        fields.remove(other);
+    }
+    if !attempt[key].is_object() {
+        attempt[key] = if messages {
+            json!({"type":"ephemeral"})
+        } else {
+            json!({"mode":"implicit"})
+        };
+    }
+    attempt[key]["ttl"] = json!(ttl);
+}
+
 // A retry uses the same hold. Reuse it only when the override preserves
 // the inputs, output allowance and price dimensions reserved at admission.
-fn same_budget(a: &Value, b: &Value) -> bool {
+fn same_budget(a: &Value, b: &Value, cache_request: Option<&Call>) -> bool {
     a == b
-        || [
-            "messages",
-            "input",
-            "instructions",
-            "system",
-            "tools",
-            "prompt",
-            "max_tokens",
-            "max_completion_tokens",
-            "max_output_tokens",
-            "reasoning_effort",
-            "reasoning",
-            "size",
-        ]
-        .iter()
-        .all(|&k| a[k] == b[k])
+        || cache_request
+            .is_none_or(|cx| cache_ttl(cx, a).unwrap_or("5m") == cache_ttl(cx, b).unwrap_or("5m"))
+            && [
+                "messages",
+                "input",
+                "instructions",
+                "system",
+                "tools",
+                "prompt",
+                "max_tokens",
+                "max_completion_tokens",
+                "max_output_tokens",
+                "reasoning_effort",
+                "reasoning",
+                "size",
+            ]
+            .iter()
+            .all(|&k| a[k] == b[k])
 }
 
 struct Invocation {
@@ -2317,6 +2358,9 @@ async fn forward(
     let mut attempts = 0usize;
     let mut upstream_failure = false;
     let mut trace;
+    let cache_request = ticket.price["price_rules"]["cache_write_1h_price"]
+        .is_number()
+        .then_some(&*cx);
     let response = loop {
         attempts += 1;
         let mut attempt = if route.responses_upstream && wire == Wire::Responses {
@@ -2340,6 +2384,9 @@ async fn forward(
         }
         attempt["model"] = json!(route.mapped);
         channels::apply_param_override(&mut attempt, &route.param_override);
+        if let Some(ttl) = ticket.price["_dimensions"]["cache_write_requested_ttl"].as_str() {
+            forward_cache_ttl(&mut attempt, route.provider == "anthropic-messages", ttl);
+        }
         let result = send_attempt(
             &app,
             &mut route,
@@ -2380,7 +2427,7 @@ async fn forward(
             && (matches!(status, 401..=403 | 429) || unavailable)
             && kind == "chat"
             && let Ok((other, acquired, token)) =
-                choose_probe(&app, &mut pending, &route.param_override).await
+                choose_probe(&app, &mut pending, &route.param_override, cache_request).await
         {
             channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
             if unavailable
@@ -2409,6 +2456,7 @@ async fn forward(
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {
+        cache_writes: trace.cache_writes,
         usage_trace: if kind == "chat" {
             trace
                 .retry_usage

@@ -3190,6 +3190,76 @@ test('official pricing updates bound models only, preserves previous bills and r
   assert.ok((await next.api(path,null,again)).pricing.every(r=>r.input_price===1));
 });
 
+test('official pricing bills Kimi Flash 1h writes once, with measured TTLs overriding the requested duration', async t => {
+  const {start,listen}=fixture(t);
+  const model='flash-alias', source='kimi-k3.2-flash', plain='plain-model';
+  const seen=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const body=JSON.parse(raw), id=body.messages.at(-1).content;
+    seen.push([body.model,body.prompt_cache_options?.ttl]);
+    const usage={prompt_tokens:20000,completion_tokens:500,
+      prompt_tokens_details:{cached_tokens:2000,cache_write_tokens:id==='no-write'?0:6000}};
+    if(id==='mixed'||id==='locked'){
+      res.setHeader('Msh-Usage-Cache-Write-Tokens-5m',id==='mixed'?2000:6000);
+      res.setHeader('Msh-Usage-Cache-Write-Tokens-1h',id==='mixed'?4000:0);
+    }
+    if(body.stream){
+      res.setHeader('Content-Type','text/event-stream');
+      const event=v=>'data: '+JSON.stringify(v)+'\n\n';
+      return res.end(event({choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}]})+
+        event({choices:[],usage})+'data: [DONE]\n\n');
+    }
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage}));
+  }));
+  const login={email:'kimi-ttl@example.org',password:'local-kimi-ttl-fixture'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const path='/api/admin/pricing',official=path+'/official';
+  const {pricing,version}=await api(official,null,token);
+  const rule=pricing.find(r=>r.model_pattern===source);
+  assert.equal(rule.price_rules.cache_write_1h_price,0.6);
+  const preview=await api(official+'/preview',{version,rule,in_tok:12000,out_tok:500,cache_read:2000,
+    cache_write:2000,cache_write_1h:4000},token);
+  const close=(a,b)=>assert.ok(Math.abs(a-b)<1e-12,a+' vs '+b);
+  close(preview.cache_write_sample,0.007212);
+  const group=await api('/api/admin/groups',{name:'flash',billing_policy:'balance',rate_multiplier:0.5},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
+  await api('/api/admin/channels',{name:'kimi-local',base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture',
+    models:[model,plain],model_map:{[model]:source},account:{group_ids:[group.id]}},token);
+  await api(path,{model_pattern:model,price_rules:{official_model:source,official_revision:rule.revision}},token);
+  await api(path,{model_pattern:plain,billing_mode:'token',input_price:0.3,output_price:1.2,cache_read_price:0.006,cache_write_price:0.3},token);
+  const {key}=await api('/api/keys',{name:'flash-ttl',quota:1},token);
+  let balance=2;
+  // Prompt totals already include all reads and writes. The last three
+  // cases have no chargeable 1h writes despite an explicit 1h request.
+  for(const [id,cost] of [['default',0.006012],['hour',0.007812],['mixed',0.007212],
+    ['locked',0.006012],['no-write',0.006012],['plain',0.006012]]){
+    const options=id==='default'?undefined:{mode:'implicit',ttl:'1h'};
+    await api('/v1/chat/completions',{model:id==='plain'?plain:model,messages:[{role:'user',content:id}],
+      prompt_cache_options:options,stream:id==='mixed'},key,200,'POST',{'x-request-id':id});
+    assert.deepEqual(seen.shift(),[id==='plain'?plain:source,options?.ttl]);
+    const row=(await api('/api/admin/usage?request_id='+id,null,token)).logs[0];
+    close(row.cost,cost);
+    close(row.actual_cost,cost*0.5);
+    close(-row.ledger_amount,cost*0.5);
+    balance-=cost*0.5;
+    const s=row.pricing_snapshot;
+    assert.deepEqual([s.total_ctx,s.cache_write_tokens,s.cache_read_tokens],[20000,id==='no-write'?0:6000,2000]);
+    if(id==='hour')assert.equal(s.cache_write_1h_tokens,6000);
+    if(id==='mixed')assert.deepEqual([s.cache_write_5m_tokens,s.cache_write_1h_tokens,
+      s.cache_write_5m_price,s.cache_write_1h_price],[2000,4000,0.3,0.6]);
+  }
+  close((await api('/api/billing',null,token)).balance,balance);
+  const bill=(await api('/api/wallet?query=mixed',null,token)).items[0];
+  assert.deepEqual([bill.cache_write_1h_tokens,bill.cache_write_1h_price],[4000,0.6]);
+  const [fields,line]=(await api('/api/usage/export.csv?request_id=mixed',null,token)).trim().split(/\r?\n/);
+  assert.equal(Number(line.split(',')[fields.split(',').indexOf('cache_write_1h_tokens')]),4000);
+});
+
 test('official pricing sync imports vendor costs once, protects manual edits and refreshes bindings atomically', async t => {
   const { start, listen, dir } = fixture(t);
   const login = {email:'price-sync@example.org',password:'price-sync-fixture'};
@@ -3200,6 +3270,9 @@ test('official pricing sync imports vendor costs once, protects manual edits and
   const model = {litellm_provider:'openai',mode:'chat',source:'https://developers.openai.com/api/docs/pricing',
     input_cost_per_token:2e-6, output_cost_per_token:10e-6, cache_read_input_token_cost:1e-7,
     input_cost_per_token_above_272k_tokens:4e-6,output_cost_per_token_above_272k_tokens:15e-6};
+  const flash = {litellm_provider:'moonshot',mode:'chat',source:'https://platform.kimi.ai/docs/pricing/chat',
+    input_cost_per_token:3e-7,output_cost_per_token:1.2e-6,cache_read_input_token_cost:6e-9,
+    cache_creation_input_token_cost:3e-7};
   const long=quote('tiered-test',1);
   long.official_pricing.intervals=[{min_tokens:0,max_tokens:200000,input_price:1e-6,output_price:8e-6},
     {min_tokens:200000,max_tokens:null,input_price:3e-6,output_price:12e-6}];
@@ -3214,6 +3287,7 @@ test('official pricing sync imports vendor costs once, protects manual edits and
     res.setHeader('content-type','application/json');
     res.end(JSON.stringify(fail.includes(req.url) ? {} : req.url==='/lite' ?
       {[demo]:model,['openai/'+demo]:{...model,cache_creation_input_token_cost:0},
+        'moonshot/kimi-k3.2-flash':flash,
         duplicate:{...model,input_cost_per_token:3e-6},
         'tiered-test':{...model,input_cost_per_token_above_272k_tokens:3e-6},
         conflict:model,'openai/conflict':{...model,input_cost_per_token:9e-6},
@@ -3242,6 +3316,8 @@ test('official pricing sync imports vendor costs once, protects manual edits and
     first=await list();
   }
   assert.ok(first.pricing.length>300);
+  assert.equal(row(first,'kimi-k3.2-flash').price_rules.cache_write_1h_price,0.6);
+  flash.cache_creation_input_token_cost_above_1hr=6e-7;
   assert.equal(first.sync.automatic,true);
   assert.equal(first.sync.next_at-first.sync.last_at,86400);
   assert.equal(first.sync.added,3);

@@ -74,7 +74,7 @@ bit-api 用**结对单价制**：直接填真实美元单价，不用倍率制�
 ## 选型与改价预览
 
 - 「模型广场 → 对比费用」调用 `POST /api/models/estimate`。访客使用默认分组，已登录用户使用自己的有效分组。`models` 传 1 至 3 个实际调用名，折叠型号须选择具体规格。该接口无需 API Key，不发起推理，不记用量。
-- `in_tok` 为不含缓存的普通输入，`out_tok` 为输出，`cache_read` 和 `cache_write` 分别为缓存读写，`units` 为按次份数。缓存写按普通写入试算。`cost` 是原价，`amount` 是倍率后金额，`debit` 是预计扣余额。免费和额度策略下 `debit` 为零，密钥额度仍按实际计量规则统计。
+- `in_tok` 为不含缓存的普通输入，`out_tok` 为输出，`cache_read` 为缓存读取，`units` 为按次份数。试算时 `cache_write` 填基础档写入量，`cache_write_1h` 另填 1 小时写入量，两项互不包含。未配置 1 小时价的对比模型按基础写价计算两项之和。`cost` 是原价，`amount` 是倍率后金额，`debit` 是预计扣余额。免费和额度策略下 `debit` 为零，密钥额度仍按实际计量规则统计。
 - 管理员从「模型管理」进入分组价或全局价。`POST /api/admin/pricing/preview` 接受 `rule`、上述用量和 `removing`。它在当前规则快照上模拟新增、覆盖或删除，返回授权型号和分组的差异。预览按账号绑定与型号开关筛选，用分组默认倍率试算，不检查实时库存。已下架型号仍可预先配置价格。
 - 控制台提交时将预览的 `version` 作为查询参数传给 `POST /api/admin/pricing` 或 `DELETE /api/admin/pricing/{id}`。规则已变化时返回 409，请刷新并核对新价格。原有直接写入接口保留可选版本参数。`GET /api/admin/catalog/history?kind=price` 查看改动，可按 `target` 限定规则名，按 `before` 向前翻页。
 - 用户请求在通过计价预检时保留本次报价。后续改价不改写进行中的同型号请求和历史用量。价格与变更记录在同一事务提交，提交成功后清空解析缓存。
@@ -97,6 +97,16 @@ actual_cost = cost × group.rate_multiplier × effort_multiplier × time_multipl
 ```
 
 未命中的倍率按 1 计算。快照的 `rate_multiplier` 为本次实际使用的综合倍率。`usage_logs` 同时存 `cost`（原价）和 `actual_cost`（折后），所以调整倍率后历史账仍能解释。
+
+### Kimi K3.2 Flash 缓存写入
+
+「官方定价」中的 `kimi-k3.2-flash` 采用 [Kimi 美元报价](https://www.kimi.ai/resources/kimi-k3-2-flash-pricing)。每百万 Token 的 5 分钟缓存写价为 $0.30（`cache_write_price`），1 小时为 $0.60（`price_rules.cache_write_1h_price`）。后者是独立单价，未配置时沿用基础写价。官方价预览的 `cache_write_sample` 是完整试算原价，未乘分组倍率。
+
+按 [Kimi 缓存协议](https://platform.kimi.ai/docs/guide/context-caching)，Chat 和 Responses 请求用顶层 `prompt_cache_options.ttl`，Messages 用顶层 `cache_control.ttl`。值为 `5m` 或 `1h`。指定 1 小时时按普通输入与 1 小时写入中较高的费用预占。结算只对实际写入量计费，命中部分只收缓存读费。
+
+上游锁定的时长可能与本次请求不同。结算优先使用响应头 `Msh-Usage-Cache-Write-Tokens-5m`、`Msh-Usage-Cache-Write-Tokens-1h` 或用量中的时长分档。Messages 支持 `cache_creation.ephemeral_5m_input_tokens` 和 `ephemeral_1h_input_tokens`。只报写入合计时采用请求时长，省略时按 5 分钟。分档无效或相互矛盾时按基础写价，未分类的余量也按基础写价。缺少写入计量时不从普通输入推算写入量。
+
+用量快照及 CSV 中的 `cache_write_5m_tokens`、`cache_write_1h_tokens` 都包含在写入合计 `cache_write_tokens` 内。`cache_write_ttl_source` 用 `upstream`、`request`、`default` 区分上游实测、按请求计价和默认档。两档单价、金额和缓存读取计数随账单冻结。
 
 ## 长上下文阶梯价
 

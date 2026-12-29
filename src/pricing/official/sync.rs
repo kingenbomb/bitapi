@@ -154,6 +154,8 @@ fn apply(c: &Connection, uid: Option<i64>, feed: Feed, mut report: Value) -> Res
                         ]
                         .iter()
                         .any(|k| num(&old[*k]) > 0. && row[*k].is_null())
+                        || (old["price_rules"]["cache_write_1h_price"].is_number()
+                            && !next["price_rules"]["cache_write_1h_price"].is_number())
                         || (old["price_rules"]["windows"].is_array()
                             && !next["price_rules"]["windows"].is_array()))
                 {

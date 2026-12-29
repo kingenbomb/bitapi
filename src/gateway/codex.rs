@@ -81,6 +81,7 @@ fn input(body: &Value) -> Result<Value> {
         "tool_choice",
         "parallel_tool_calls",
         "prompt_cache_key",
+        "prompt_cache_options",
         "metadata",
         "temperature",
         "top_p",
@@ -209,6 +210,7 @@ fn usage(u: &Value) -> Value {
         "prompt_cache_miss_tokens",
         "cache_write_tokens",
         "cache_write_tokens_details",
+        "cache_creation",
     ] {
         if let Some(value) = u.get(field) {
             chat[field] = value.clone();
@@ -1015,6 +1017,41 @@ mod tests {
                 assert_eq!(reply["status"], "incomplete");
                 assert_eq!(reply["incomplete_details"], r["incomplete_details"]);
                 assert!(events.contains("response.incomplete"));
+            }
+        }
+    }
+
+    #[test]
+    fn short_cache_lifetimes_survive_request_and_reply_translation() {
+        let input = json!({"messages":[{"role":"user","content":"test"}],
+            "prompt_cache_options":{"mode":"implicit","ttl":"1h"}});
+        assert_eq!(
+            responses_request(&input).unwrap()["prompt_cache_options"],
+            input["prompt_cache_options"]
+        );
+        let split = json!({"ttl_5m_tokens":5,"ttl_1h_tokens":12});
+        let chat = completion(
+            &json!({"output":[],"usage":{"input_tokens":40,"output_tokens":2,
+            "input_tokens_details":{"cache_write_tokens":17,"cache_write_tokens_details":split}}}),
+        )
+        .unwrap();
+        for wire in [Wire::Messages, Wire::Responses] {
+            let mut bridge = Bridge::new(wire, &Value::Null, "m");
+            bridge.feed(&chat).unwrap();
+            let (_, reply) = bridge.complete(&chat["usage"], 0, 0).unwrap();
+            let u = &reply["usage"];
+            if wire == Wire::Messages {
+                assert_eq!(u["input_tokens"], 23);
+                assert_eq!(
+                    u["cache_creation"],
+                    json!({"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":12})
+                );
+            } else {
+                assert_eq!(u["input_tokens"], 40);
+                assert_eq!(
+                    u["input_tokens_details"]["cache_write_tokens_details"],
+                    split
+                );
             }
         }
     }

@@ -254,6 +254,7 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         .ttls
         .filter(|&(a, b)| a >= 0 && b >= 0)
         .map(|(a, b)| json!({"ttl_30m_tokens":a,"ttl_12h_tokens":b}));
+    let short = count.short_ttls.filter(|&(a, b)| a >= 0 && b >= 0);
     if wire == Wire::Messages {
         let mut v = json!({"input_tokens":i,"output_tokens":o});
         if count.reported_read.is_some() {
@@ -264,6 +265,10 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         }
         if let Some(split) = split {
             v["cache_write_tokens_details"] = split;
+        }
+        if let Some((a, b)) = short {
+            v["cache_creation"] =
+                json!({"ephemeral_5m_input_tokens":a,"ephemeral_1h_input_tokens":b});
         }
         v
     } else {
@@ -279,7 +284,8 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         if let Some(write) = count.reported_write {
             v["input_tokens_details"]["cache_write_tokens"] = json!(write);
         }
-        if let Some(split) = split
+        if let Some(split) =
+            split.or_else(|| short.map(|(a, b)| json!({"ttl_5m_tokens":a,"ttl_1h_tokens":b})))
             && v["input_tokens_details"]["cache_write_tokens_details"].is_null()
         {
             v["input_tokens_details"]["cache_write_tokens_details"] = split;

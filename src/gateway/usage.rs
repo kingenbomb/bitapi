@@ -7,7 +7,82 @@ const INPUT: [&str; 2] = ["prompt_tokens", "input_tokens"];
 const OUTPUT: [&str; 2] = ["completion_tokens", "output_tokens"];
 const DETAILS: [&str; 2] = ["prompt_tokens_details", "input_tokens_details"];
 const WRITE: [&str; 2] = ["cache_creation_input_tokens", "cache_write_tokens"];
-const TTL: [&str; 2] = ["ttl_30m_tokens", "ttl_12h_tokens"];
+const TTL: [&str; 4] = [
+    "ttl_30m_tokens",
+    "ttl_12h_tokens",
+    "ttl_5m_tokens",
+    "ttl_1h_tokens",
+];
+const CREATION: [&str; 2] = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
+
+// Kimi may keep the lifetime of the original prefix even if the client
+// requests another TTL. Capture only the counters from the successful reply.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CacheWrites {
+    five_minutes: Option<i64>,
+    one_hour: Option<i64>,
+}
+
+impl CacheWrites {
+    pub(super) fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        let read = |name: &str| {
+            let all = headers.get_all(name);
+            let mut values = all.iter();
+            let value = values.next()?;
+            let count = value.to_str().ok().and_then(|s| s.parse::<i64>().ok());
+            Some(count.filter(|_| values.next().is_none()).unwrap_or(-1))
+        };
+        Self {
+            five_minutes: read("msh-usage-cache-write-tokens-5m"),
+            one_hour: read("msh-usage-cache-write-tokens-1h"),
+        }
+    }
+
+    // Called on the private settlement copy after streaming/translation. An
+    // inconsistent measurement must never fall back to the requested 1h rate.
+    pub(super) fn apply(self, u: &mut Value) {
+        if !u.is_object() || self.five_minutes.is_none() && self.one_hour.is_none() {
+            return;
+        }
+        let body = Usage::upstream(u, 1);
+        if let Some((five, hour)) = body.short_ttls
+            && self.five_minutes.is_none_or(|n| n == five)
+            && self.one_hour.is_none_or(|n| n == hour)
+        {
+            return;
+        }
+        let (a, b) = (self.five_minutes.unwrap_or(0), self.one_hour.unwrap_or(0));
+        let complete = self.five_minutes.is_some() && self.one_hour.is_some();
+        let valid = body.short_ttls.is_none()
+            && body.ttls.is_none()
+            && a >= 0
+            && b >= 0
+            && a.checked_add(b).is_some_and(|sum| {
+                let matches = match write_total(u) {
+                    Some(n) if complete => n == sum,
+                    Some(n) => n >= sum,
+                    None => complete,
+                };
+                matches
+                    && counter(u, &INPUT)
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n.saturating_sub(body.read) >= sum)
+            });
+        // Conflicting breakdowns lose the premium, not the write total.
+        if !valid
+            && write_total(u).is_none()
+            && let Some(total) = body.reported_write
+        {
+            u["cache_write_tokens"] = json!(total);
+        }
+        let (a, b) = if valid { (a, b) } else { (-1, -1) };
+        let target = match DETAILS.into_iter().find(|k| u[k].is_object()) {
+            Some(key) => &mut u[key],
+            None => u,
+        };
+        target["cache_write_tokens_details"] = json!({"ttl_5m_tokens":a,"ttl_1h_tokens":b});
+    }
+}
 
 fn counter<'a>(v: &'a Value, aliases: &[&str]) -> Option<&'a Value> {
     aliases
@@ -46,7 +121,7 @@ fn write_total(v: &Value) -> Option<i64> {
         .or_else(|| v["cache_write_tokens"].as_i64())
 }
 
-pub(super) fn fill_missing(next: &mut Value, prev: &Value) {
+pub(crate) fn fill_missing(next: &mut Value, prev: &Value) {
     if !prev.is_object() {
         return;
     }
@@ -94,6 +169,13 @@ pub(super) fn fill_missing(next: &mut Value, prev: &Value) {
     }
     if keep_ttl {
         inherit_ttl(next, prev);
+        if CREATION.iter().any(|k| prev["cache_creation"][k].is_i64()) {
+            inherit(
+                &mut next["cache_creation"],
+                &prev["cache_creation"],
+                &CREATION,
+            );
+        }
     }
     let Some(previous_key) = DETAILS.into_iter().find(|k| prev[k].is_object()) else {
         return;
@@ -217,6 +299,57 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_kimi_headers_reconcile_with_the_final_write_total() {
+        let measured = |five: Option<&str>, hour: &str, mut raw: Value| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Some(n) = five {
+                headers.insert("msh-usage-cache-write-tokens-5m", n.parse().unwrap());
+            }
+            headers.insert("msh-usage-cache-write-tokens-1h", hour.parse().unwrap());
+            CacheWrites::from_headers(&headers).apply(&mut raw);
+            Usage::upstream(&raw, 1)
+        };
+        let raw = json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":50,"cache_write_tokens":30}});
+        let complete = measured(Some("10"), "20", raw.clone());
+        assert_eq!(
+            (
+                complete.input,
+                complete.read,
+                complete.write,
+                complete.short_ttls
+            ),
+            (20, 50, 30, Some((10, 20)))
+        );
+        let partial = measured(None, "20", raw.clone());
+        assert_eq!((partial.write, partial.short_ttls), (30, Some((0, 20))));
+        for bad in ["-1", "unknown", "40", "12"] {
+            let invalid = measured(Some("10"), bad, raw.clone());
+            assert_eq!((invalid.write, invalid.short_ttls), (30, Some((-1, -1))));
+        }
+        let without_total = measured(Some("0"), "30", json!({"prompt_tokens":100}));
+        assert_eq!(
+            (without_total.input, without_total.reported_write),
+            (70, Some(30))
+        );
+        let conflict = measured(
+            Some("0"),
+            "60",
+            json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":50}}),
+        );
+        assert_eq!((conflict.read, conflict.reported_write), (50, None));
+        let conflicting_split = measured(
+            Some("0"),
+            "30",
+            json!({"prompt_tokens":100,
+            "prompt_tokens_details":{"cache_write_tokens_details":{"ttl_5m_tokens":30,"ttl_1h_tokens":0}}}),
+        );
+        assert_eq!(
+            (conflicting_split.write, conflicting_split.short_ttls),
+            (30, Some((-1, -1)))
+        );
+    }
 
     #[test]
     fn split_counters_preserve_only_measurements_and_use_the_final_output() {

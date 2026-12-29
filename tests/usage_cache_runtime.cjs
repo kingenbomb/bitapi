@@ -37,6 +37,16 @@ assert.equal((split.i * split.px.i + split.o * split.px.o + split.cacheRead * sp
   split.cacheWrite30m * split.px.cw30 + split.cacheWrite12h * split.px.cw12) / 1e6, .01519);
 assert.equal(old.cacheWrite30m, null);
 assert.equal(context.normUsage({ ...row, pricing_snapshot: { cache_write_ttl_valid: false } }).cacheWrite12h, null);
+const hourly = (source, five, hour, valid=true) => context.normUsage({ pricing_snapshot: {
+  input_price:.3, cache_write_tokens:100, cache_write_ttl_valid:valid, cache_write_ttl_source:source,
+  cache_write_5m_tokens:five, cache_write_1h_tokens:hour, cache_write_unclassified_tokens:0,
+  cache_write_price:.3, cache_write_5m_price:.3, cache_write_1h_price:0,
+} });
+const requested = hourly("request",0,100);
+assert.deepEqual(Array.from(requested.writeTiers,t=>[t.label,t.tokens,t.price]),[["写入 · 1 小时（按请求）",100,0]]);
+assert.deepEqual(Array.from(hourly("default",100,0).writeTiers,t=>t.label),["写入 · 5 分钟（默认）"]);
+assert.deepEqual(Array.from(hourly("upstream",30,70).writeTiers,t=>t.label),["写入 · 5 分钟","写入 · 1 小时"]);
+assert.equal(context.cacheWriteParts(hourly("request",0,100,false))[0].price,.3);
 console.log("Cache reads/writes, unknown counters and frozen 30m/12h billing display passed.");
 
 require("node:test")("admin cache account rows open and export exactly the selected calls", async () => {
