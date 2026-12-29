@@ -701,6 +701,7 @@ pub(super) async fn collect_chat(
     res: reqwest::Response,
     limit: usize,
     expected: u64,
+    mut trace: Option<&mut super::usage::Trace>,
 ) -> Result<Value> {
     let res = identify(res, limit).await?;
     if !is_event_stream(&res) {
@@ -738,13 +739,19 @@ pub(super) async fn collect_chat(
             if !v["error"].is_null() {
                 return Err(super::provider_error(invalid(), &v["error"]));
             }
+            if v["usage"].is_object() {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.observe(&v["usage"]);
+                }
+                super::usage::fill_missing(&mut v["usage"], &output["usage"]);
+                output["usage"] = v["usage"].take();
+            }
             for key in [
                 "id",
                 "model",
                 "created",
                 "system_fingerprint",
                 "service_tier",
-                "usage",
             ] {
                 if !v[key].is_null() {
                     output[key] = v[key].take();
@@ -857,9 +864,14 @@ mod tests {
         assert_eq!(collect(stream(frame(&event))).await.unwrap(), r);
         let chat =
             json!({"id":"chat","choices":[{"delta":{"content":"yes"},"finish_reason":"stop"}]});
-        let reply = collect_chat(stream(format!("data: {chat}\n\ndata: [DONE]\n\n")), 1024, 1)
-            .await
-            .unwrap();
+        let reply = collect_chat(
+            stream(format!("data: {chat}\n\ndata: [DONE]\n\n")),
+            1024,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(reply["choices"][0]["message"]["content"], "yes");
         let mut other = stream(String::new());
         other.headers_mut().insert(

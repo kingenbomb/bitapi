@@ -7,6 +7,7 @@ pub(crate) mod responses;
 pub(crate) mod scheduler;
 
 pub(crate) mod socket;
+mod usage;
 use crate::storage::Connection;
 use crate::{
     db::*,
@@ -1143,6 +1144,7 @@ fn failed_choice(choice: &Value) -> bool {
 }
 
 struct RequestState {
+    usage_trace: Option<usage::Trace>,
     binding: Option<(scheduler::Session, scheduler::Target)>,
     continuation: Option<responses::History>,
     shared: bool,
@@ -1163,6 +1165,12 @@ impl RequestState {
             fields.remove("usage");
         }
         if v["usage"].is_object() {
+            if self.ticket.stream
+                && let Some(trace) = &mut self.usage_trace
+            {
+                trace.observe(&v["usage"]);
+            }
+            usage::fill_missing(&mut v["usage"], &self.out.usage);
             self.out.usage = v["usage"].clone();
         }
         if !v["error"].is_null() {
@@ -1242,6 +1250,10 @@ impl RequestState {
         } else {
             None
         };
+        let diagnostic = self
+            .usage_trace
+            .filter(|_| reason == "done")
+            .and_then(|trace| trace.report(&self.ticket, &self.out));
         let result = self.ticket.settle(&self.app.db, self.out, switched).await;
         if reason == "done"
             && result.is_ok()
@@ -1251,6 +1263,9 @@ impl RequestState {
         }
         drop((self.permit, self.slot));
         let actual = result?;
+        if let Some(diagnostic) = diagnostic {
+            eprintln!("[bitapi] cache_usage {diagnostic}");
+        }
         if let Some(channel) = channel {
             let t = &self.ticket;
             if matches!(reason, "error" | "eof" | "idle_timeout" | "scanner_error") {
@@ -1758,8 +1773,15 @@ async fn compatible_request(
     if !res.status().is_success() {
         return Ok(res);
     }
-    let trace = UpstreamTrace::from_response(&res);
-    let reply = codex::collect_chat(res, limit, payload["n"].as_u64().unwrap_or(1)).await?;
+    let mut trace = UpstreamTrace::from_response(&res);
+    trace.retry_usage = usage::Trace::for_route(route);
+    let reply = codex::collect_chat(
+        res,
+        limit,
+        payload["n"].as_u64().unwrap_or(1),
+        trace.retry_usage.as_mut(),
+    )
+    .await?;
     Ok(axum::http::Response::builder()
         .extension(trace)
         .header("content-type", "application/json")
@@ -1826,6 +1848,7 @@ fn prefer_cache_session(
 struct UpstreamTrace {
     endpoint: Option<String>,
     id: Option<String>,
+    retry_usage: Option<usage::Trace>,
 }
 impl UpstreamTrace {
     fn from_response(res: &reqwest::Response) -> Self {
@@ -1871,7 +1894,11 @@ impl UpstreamTrace {
                 && !s.to_ascii_lowercase().contains("sk-")
         })
         .map(str::to_owned);
-        Self { endpoint, id }
+        Self {
+            endpoint,
+            id,
+            retry_usage: None,
+        }
     }
 }
 
@@ -2382,6 +2409,13 @@ async fn forward(
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {
+        usage_trace: if kind == "chat" {
+            trace
+                .retry_usage
+                .or_else(|| usage::Trace::for_route(&route))
+        } else {
+            None
+        },
         binding: session.map(|s| (s, scheduler::Target::from(&route))),
         continuation: continuation.take(),
         shared: route.shared,

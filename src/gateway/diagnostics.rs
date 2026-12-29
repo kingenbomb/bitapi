@@ -123,6 +123,7 @@ async fn chat_events(res: reqwest::Response) -> Result<Value> {
             content.extend(protocol::text_parts(&delta["content"]));
             reasoning.push_str(protocol::reply_reasoning(delta));
             if frame["usage"].is_object() {
+                super::usage::fill_missing(&mut frame["usage"], &usage);
                 usage = frame["usage"].take();
             }
         }
@@ -1792,11 +1793,16 @@ mod tests {
     #[tokio::test]
     async fn streaming_probe_collects_text_parts_and_reasoning_alias() {
         let frame = json!({"choices":[{"delta":{"content":[{"type":"text","text":"pong"}],
-            "reasoning_content":null,"reasoning":"reason"}}]});
+            "reasoning_content":null,"reasoning":"reason"}}],"usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":70}});
+        let end = json!({"choices":[],"usage":{"completion_tokens":2}});
         let response = axum::http::Response::new(reqwest::Body::from(format!(
-            "data: {frame}\n\ndata: [DONE]\n\n"
+            "data: {frame}\n\ndata: {end}\n\ndata: [DONE]\n\n"
         )));
         let reply = chat_events(response.into()).await.unwrap();
+        assert_eq!(
+            reply["usage"],
+            json!({"prompt_tokens":100,"prompt_cache_hit_tokens":70,"completion_tokens":2})
+        );
         assert_eq!(reply["choices"][0]["message"]["content"], "pong");
         assert_eq!(
             reply["choices"][0]["message"]["reasoning_content"],

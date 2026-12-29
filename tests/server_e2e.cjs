@@ -86,7 +86,7 @@ function fixture(t) {
         (typeof reply?.detail === 'string' ? reply.detail : ''));
       return reply;
     }
-    return { root, log, api, stop };
+    return { root, log, api, stop, stderr: () => errors };
   }
   return { start, listen, dir };
 }

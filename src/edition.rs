@@ -112,6 +112,10 @@ pub(crate) fn payment(name: &str) -> Option<&'static dyn Payment> {
 }
 
 pub trait Channels: Sync {
+    /// Opt in to bounded, counter-only diagnostics for missing cache measurements.
+    fn trace_cache_usage(&self, _name: &str) -> bool {
+        false
+    }
     /// Public identifier for an enabled route in the model catalog.
     fn catalog_name<'a>(&self, name: &'a str) -> &'a str {
         name
