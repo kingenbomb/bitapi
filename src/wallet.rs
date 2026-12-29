@@ -909,6 +909,41 @@ impl Ticket {
             subscription,
         })
     }
+    // Only the selected attempt can be looked up. Persist the binding (or
+    // discard a rejected attempt's binding) before its dispatch lease commits.
+    pub(crate) fn bind_lookup(&self, tx: &Connection, proof: Option<Value>) -> Result<()> {
+        if tx.is_autocommit() || self.meter_id.is_empty() {
+            return Err(Error::internal());
+        }
+        let h = one(
+            tx,
+            "SELECT quote FROM wallet_holds WHERE id=? AND user_id=? AND request_id=?
+            AND state='held' AND released_at IS NULL AND payload IS NULL",
+            params![self.id, self.uid, self.rid],
+        )?;
+        let mut quote = decode(&h["quote"], Value::Null);
+        if quote["meter_id"] != self.meter_id || !quote["meter_missing"].is_null() {
+            return Err(Error::conflict("预占已改变，不能绑定查回凭据"));
+        }
+        if let Some(mut proof) = proof {
+            proof["meter_id"] = json!(self.meter_id);
+            quote["lookup"] = proof;
+        } else {
+            quote
+                .as_object_mut()
+                .ok_or_else(Error::internal)?
+                .remove("lookup");
+        }
+        if tx.execute(
+            "UPDATE wallet_holds SET quote=? WHERE id=? AND quote=? AND state='held'
+            AND released_at IS NULL AND payload IS NULL",
+            params![quote.to_string(), self.id, text(&h["quote"])],
+        )? != 1
+        {
+            return Err(Error::conflict("预占已改变，不能绑定查回凭据"));
+        }
+        Ok(())
+    }
     fn apply_gifts(&self, c: &Connection, amount: f64) -> Result<f64> {
         let mut left = amount;
         for g in grants(c, self.uid, &self.model, self.id)? {
@@ -1048,8 +1083,8 @@ impl Ticket {
             .settle(move |c| match t.persist_pending(c, delivery.payload()) {
                 Ok(1) => {
                     let paid = t.finish_pending(c, usage);
-                    delivery.confirm();
-                    paid.map(Ok)
+                    let accepted = delivery.accepted(c, paid.is_ok());
+                    Ok(Ok((paid, accepted)))
                 }
                 Ok(_) => Err(Error::conflict("预占状态已改变")),
                 Err(_) => {
@@ -1059,14 +1094,17 @@ impl Ticket {
             })
             .await?;
         let (usage, delivery) = match first {
-            Ok(amount) => return Ok(amount),
+            Ok((paid, accepted)) => {
+                journal::Delivery::acknowledge(accepted).await;
+                return paid;
+            }
             Err(retry) => retry,
         };
         // Retry only the durable handoff, once. Release the booking slot
         // during backoff and let the pool replace a disconnected session.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let t = self.clone();
-        db.settle(move |c| {
+        let (paid, accepted) = db.settle(move |c| {
             let payload = delivery.payload();
             if t.persist_pending(c, payload).map_err(|_| Error::internal())? != 1 {
                 // The first write may have committed before its reply was lost.
@@ -1084,10 +1122,12 @@ impl Ticket {
                 }
             }
             let paid = t.finish_pending(c, usage);
-            delivery.confirm();
-            paid
+            let accepted = delivery.accepted(c, paid.is_ok());
+            Ok((paid, accepted))
         })
-        .await
+        .await?;
+        journal::Delivery::acknowledge(accepted).await;
+        paid
     }
     fn persist_pending(&self, c: &Connection, payload: &str) -> Result<usize> {
         c.prepare_cached(
@@ -1351,7 +1391,8 @@ impl Ticket {
             } else {
                 Some(self.stream)
             },
-            (snap["manual_reconciliation"] != true).then(|| int(&log["duration_ms"])),
+            (snap["manual_reconciliation"] != true && snap["upstream_reconciliation"] != true)
+                .then(|| int(&log["duration_ms"])),
             at,
             account,
             log["account_cost"].as_f64()
@@ -2077,6 +2118,70 @@ mod tests {
         let recovered = Journal::open(&path)?;
         assert!(recovered.ensure_ready(1).is_err());
         recovered.ensure_ready(2)
+    }
+
+    #[tokio::test]
+    async fn slow_meter_ack_does_not_block_a_new_booking() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ack.db");
+        let mut db = Db::open(&path, "free")?;
+        let journal = Journal::open(&path)?;
+        db.meters = Some(journal.clone());
+        let (ticket, out) = injected_fixture(11);
+        let primary = Connection::open(&path)?;
+        primary.execute_batch(
+            "INSERT INTO users(email,password_hash,aff_code) VALUES('ack@example.org','mock','test');
+             INSERT INTO api_keys(user_id,key) VALUES(1,'mock-key');
+             INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
+                 units,estimate,reserved,gift_reserved,key_reserved,state)
+             VALUES(1,1,'injected','model','balance','{}',1,1,3,3,0,3,'held');",
+        )?;
+        primary.execute(
+            "UPDATE wallet_holds SET quote=json_object('meter_id','fixture','journal_id',?)",
+            [&journal.id],
+        )?;
+        write(&primary, |tx| {
+            credit(tx, 1, 20., "admin", "fixture", json!({}))
+        })?;
+        let local = Connection::open(&dir.path().join("ack.db.meter.sqlite3"))?;
+        // Stop the primary until the receipt is durable, then stall only
+        // the local DELETE. The next primary reservation must still run.
+        primary.execute_batch("BEGIN IMMEDIATE")?;
+        let writer = db.clone();
+        let job = tokio::spawn(async move { ticket.settle(&writer, &journal, out, None).await });
+        async fn wait_for(c: &Connection, sql: &str) -> Result<()> {
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                while scalar(c, sql, [])? == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Ok::<_, Error>(())
+            })
+            .await
+            .unwrap()
+        }
+        wait_for(&local, "SELECT count(*) FROM deliveries").await?;
+        local.execute_batch("BEGIN IMMEDIATE")?;
+        primary.execute_batch("COMMIT")?;
+        wait_for(
+            &primary,
+            "SELECT count(*) FROM wallet_holds WHERE state='settled'",
+        )
+        .await?;
+        let next = db
+            .reserve(|c| {
+                scalar(
+                    c,
+                    "SELECT count(*) FROM credit_ledger WHERE reason='usage'",
+                    [],
+                )
+            })
+            .await;
+        assert!(!job.is_finished());
+        local.execute_batch("COMMIT")?;
+        assert_eq!(job.await.unwrap()?, 3.);
+        assert_eq!(next?, 1);
+        assert_eq!(scalar(&local, "SELECT count(*) FROM deliveries", [])?, 0);
+        Ok(())
     }
 
     #[tokio::test]

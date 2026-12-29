@@ -105,6 +105,27 @@
     proxy_id: null, quota_limit: 0, quota_daily_limit: 0, quota_weekly_limit: 0, base_rpm: 0, window_cost_limit: 0,
     paused: false, note: "", credentials: "" });
 
+  // A new account's defaults are not a request to remove existing limits
+  // or confirm the unit cost of every selected account.
+  const batchNumbers = [
+    { key:"priority", label:"优先级", integer:true, max:100000, hint:"0 到 100000 的整数，越小越优先" },
+    { key:"concurrency", label:"最大并发", integer:true, max:10000, hint:"0 到 10000 的整数，0 为不限" },
+    { key:"base_rpm", label:"每分钟请求上限", integer:true, max:100000, hint:"0 到 100000 的整数，0 为不限" },
+    { key:"rate_multiplier", label:"账号倍率", max:10000, hint:"0 到 10000，支持小数" },
+    { key:"quota_daily_limit", label:"每日成本额度", hint:"非负数，0 为不限" },
+  ];
+  const blankBatchForm = () => ({ ...Object.fromEntries(batchNumbers.map(field => [field.key, null])),
+    group_ids: [], proxy_id: null, note: "", account_expires_at: 0, auto_pause_on_expired: true });
+  // Keep the draft text until validation. Clamping -1 or rounding 0.1 to 0
+  // on blur would silently remove a limit from every selected account.
+  const batchNumberValue = (field, raw) => {
+    const text = String(raw ?? "").trim();
+    if (!(field.integer ? /^\d+$/ : /^(?:\d+(?:\.\d+)?|\.\d+)$/).test(text)) return NaN;
+    const n = Number(text);
+    if (!Number.isFinite(n) || (field.max != null && n > field.max) || (n===0 && /[1-9]/.test(text))) return NaN;
+    return n;
+  };
+
   const Pool = {
     components: { Load, AdminIntro, Channels, AccountSetup, BarChart, Ic, GPTSettings, GPTOperations, GPTPAT, SiteUsage: P.LiveUsageMetrics },
     setup() {
@@ -385,9 +406,8 @@
       const batchPageSize = 100, targetPage = ref(1), failurePage = ref(1);
       const batchPage = (items, page) => items.slice((page - 1) * batchPageSize, page * batchPageSize);
       const visibleTargets = computed(() => batchPage(batch.targets, targetPage.value));
-      const batchFields = reactive({ priority: false, concurrency: false, rate_multiplier: false, group_ids: false,
-        proxy_id: false, account_expires_at: false, auto_pause_on_expired: false, quota_daily_limit: false, note: false });
-      const batchForm = reactive(blankForm());
+      const batchForm = reactive(blankBatchForm());
+      const batchFields = reactive(Object.fromEntries(Object.keys(batchForm).map(key => [key, false])));
       const pausing = reactive({ show: false, row: null, minutes: 60, reason: "", saving: false });
       const proxy = reactive({ show: false, name: "", url: "", running: false, error: "" });
       const proxyTests = reactive({});
@@ -610,6 +630,18 @@
         const names=new Set(batch.targets.map(row=>row.channel));
         const limits=options.value.channels.filter(c=>names.has(c.name) && c.group_ids).map(c=>new Set(c.group_ids));
         return groupOptions.value.filter(o=>limits.every(ids=>ids.has(o.value)));
+      });
+      const batchEditIssue = computed(() => {
+        if (!batch.edit || !canRunBatch.value) return "";
+        if (!Object.values(batchFields).some(Boolean)) return "请选择至少一个要修改的字段，其他设置保持原值。";
+        for (const field of batchNumbers) {
+          if (!batchFields[field.key]) continue;
+          if (!Number.isFinite(batchNumberValue(field, batchForm[field.key])))
+            return "请填写" + field.label + "（" + field.hint + "）。";
+        }
+        if (batchFields.group_ids && batchForm.group_ids?.some(id=>!batchGroups.value.some(g=>g.value===id)))
+          return "只能选择所有目标渠道都允许的用户分组";
+        return "";
       });
       const editingGpt = computed(() => (editor.id || editor.sourceId ? editor.form : selectedChannel.value)?.channel_type === "gpt");
       watch(() => editor.form.channel, () => {
@@ -926,7 +958,7 @@
         targetPage.value = failurePage.value = 1;
         if (batch.edit) {
           for (const key of Object.keys(batchFields)) batchFields[key] = false;
-          Object.assign(batchForm, blankForm());
+          Object.assign(batchForm, blankBatchForm());
         }
         batch.show = true; busy.add("preview");
         try {
@@ -962,13 +994,12 @@
       };
       const runBatch = async () => {
         if (!canRunBatch.value) return;
+        if (batchEditIssue.value) { batch.error = batchEditIssue.value; return; }
         const changes = {};
         if (batch.edit) {
-          for (const key of Object.keys(batchFields)) if (batchFields[key]) changes[key] = batchForm[key];
-          if (!Object.keys(changes).length) { batch.error = "请选择至少一个要修改的字段"; return; }
-          if (changes.group_ids?.some(id=>!batchGroups.value.some(g=>g.value===id))) {
-            batch.error = "只能选择所有目标渠道都允许的用户分组";
-            return;
+          for (const key of Object.keys(batchFields)) if (batchFields[key]) {
+            const field = batchNumbers.find(f => f.key === key);
+            changes[key] = field ? batchNumberValue(field, batchForm[key]) : batchForm[key];
           }
         }
         const succeeded = new Set(), selection = selected.value;
@@ -1299,7 +1330,7 @@
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
         channelPanel,channelsChanged,closeConnect,focusChannel,channelsOnly,setupIds,syncMappings,setupImported,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
-        autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, proxy, pausing,
+        autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, batchNumbers, batchEditIssue, proxy, pausing,
         showGpt: computed(() => filters.pool_kind === "account" && options.value.channels.some(c =>
           c.channel_type === "gpt" && (!filters.channel || filters.channel === c.name))),
         channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, editingGpt, counts, columns, columnOptions, scrollWidth, chartItems,
@@ -1454,10 +1485,14 @@
 
   <n-modal v-model:show="batch.show" preset="card" :title="ACTION[batch.action]+' · 操作预览'" class="pool-editor-modal" :mask-closable="!batch.running" :close-on-esc="!batch.running" :closable="!batch.running">
     <n-alert v-if="canRunBatch" :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span><span v-if="batch.action==='test'">逐个测试所选账号，含共享 Key。测试会消耗上游额度。</span></n-alert>
-    <n-alert v-if="batch.error" type="error" :show-icon="false" style="margin-top:12px">{{ batch.error }}</n-alert>
+    <n-alert v-if="batch.error && !canRunBatch" type="error" :show-icon="false" style="margin-top:12px">{{ batch.error }}</n-alert>
     <div v-if="batch.edit && canRunBatch" class="pool-batch-fields">
-      <p>只修改勾选的字段，其他设置保持原值。</p>
-      <div v-for="key in ['priority','concurrency','rate_multiplier','quota_daily_limit']" :key="key"><n-checkbox v-model:checked="batchFields[key]">{{ {priority:'优先级',concurrency:'最大并发',rate_multiplier:'账号倍率',quota_daily_limit:'每日成本额度'}[key] }}</n-checkbox><n-input-number v-model:value="batchForm[key]" :disabled="!batchFields[key]" :min="0"/></div>
+      <p aria-live="polite">{{ batchEditIssue || '只修改勾选的字段。并发、每分钟请求上限或每日成本额度填 0 表示不限。' }}</p>
+      <div v-for="field in batchNumbers" :key="field.key">
+        <n-checkbox v-model:checked="batchFields[field.key]">{{ field.label }}</n-checkbox>
+        <n-input v-model:value="batchForm[field.key]" :input-props="{'aria-label':field.label,inputmode:field.integer?'numeric':'decimal'}"
+          :disabled="!batchFields[field.key]" :placeholder="field.hint"/>
+      </div>
       <div><n-checkbox v-model:checked="batchFields.group_ids">用户分组</n-checkbox><n-select v-model:value="batchForm.group_ids" multiple filterable clearable :disabled="!batchFields.group_ids" :options="batchGroups" placeholder="仅可选各渠道共有分组，留空清除绑定"/></div>
       <div><n-checkbox v-model:checked="batchFields.proxy_id">代理</n-checkbox><n-select v-model:value="batchForm.proxy_id" clearable :disabled="!batchFields.proxy_id" :options="proxyOptions" placeholder="直连"/></div>
       <div><n-checkbox v-model:checked="batchFields.note">备注</n-checkbox><n-input v-model:value="batchForm.note" :disabled="!batchFields.note"/></div>
@@ -1472,7 +1507,7 @@
     <template #footer><n-space justify="end">
       <n-button :disabled="batch.running" @click="batch.show=false">{{ batch.submitted ? '关闭' : '取消' }}</n-button>
       <n-button v-if="canReviewFailedEdits" type="primary" :loading="busy.has('preview')" @click="reviewFailedEdits">重新预览失败项</n-button>
-      <n-button v-if="!batch.submitted || batch.running" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!canRunBatch" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button>
+      <n-button v-if="!batch.submitted || batch.running" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!canRunBatch || !!batchEditIssue" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button>
     </n-space></template>
   </n-modal>
 

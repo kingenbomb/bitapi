@@ -15,6 +15,43 @@ struct Event {
     payload: String,
 }
 
+// A frozen amount and its factors can each cross a JSON/SQL float
+// conversion. Allow the last few binary rounding bits, never a zero debit
+// in place of a positive one. Don't reprice using today's rules.
+fn same_amount(a: f64, b: f64) -> bool {
+    a.is_finite()
+        && b.is_finite()
+        && (a == b || a > 0. && b > 0. && a.to_bits().abs_diff(b.to_bits()) <= 4)
+}
+
+impl Event {
+    fn checked_log(payload: &str) -> Result<Value> {
+        let log: Value =
+            serde_json::from_str(payload).map_err(|_| Error::conflict("计量凭据无法解析"))?;
+        let snap = &log["pricing_snapshot"];
+        let invalid = || Error::conflict("计量凭据的金额或用量不一致，请核对原始记录");
+        let amount = |v: &Value| v.as_f64().filter(|&n| n >= 0.).ok_or_else(invalid);
+        let tokens = |v: &Value| v.as_i64().filter(|&n| n >= 0).ok_or_else(invalid);
+        let mut context = tokens(&log["input_tokens"])?;
+        tokens(&log["output_tokens"])?;
+        for key in ["cache_read_tokens", "cache_write_tokens"] {
+            if !snap[key].is_null() {
+                context = context.saturating_add(tokens(&snap[key])?);
+            }
+        }
+        if snap["total_ctx"] != context
+            || tokens(&snap["units"])? == 0
+            || !same_amount(
+                amount(&log["cost"])? * amount(&snap["rate_multiplier"])?,
+                amount(&log["actual_cost"])?,
+            )
+        {
+            return Err(invalid());
+        }
+        Ok(log)
+    }
+}
+
 pub(crate) struct Journal {
     pub(super) id: String,
     pub(super) rescue_id: String,
@@ -52,6 +89,32 @@ impl Delivery {
     pub(super) fn retrying(&self) {
         let event = self.event.as_ref().expect("unconfirmed delivery");
         self.journal.retain(event.clone(), true);
+    }
+
+    pub(super) fn accepted(self, c: &Connection, settled: bool) -> Option<Self> {
+        let event = self.event.as_ref().expect("unconfirmed delivery");
+        if (!settled || self.journal.waiting_for(event.payer))
+            && let Err(e) = self.journal.check_handoff(c, event)
+        {
+            // Keep the original receipt when the write outcome is ambiguous.
+            eprintln!(
+                "bit-api: unconfirmed primary meter for hold {}: {e}",
+                event.hold
+            );
+            return None;
+        }
+        Some(self)
+    }
+
+    // The primary has committed and its booking permit must already be free.
+    // Waiting on the local FULL-sync writer here cannot hold up admission.
+    pub(super) async fn acknowledge(delivery: Option<Self>) {
+        if let Some(delivery) = delivery
+            && let Err(e) = tokio::task::spawn_blocking(move || delivery.confirm()).await
+        {
+            // Dropping an unconfirmed delivery keeps it for recovery.
+            eprintln!("bit-api: local meter acknowledgement interrupted: {e}");
+        }
     }
 
     pub(super) fn confirm(mut self) {
@@ -158,7 +221,7 @@ impl Journal {
             )?;
             tx.execute("INSERT INTO journal VALUES(?)", [auth::random_hex::<16>()])?;
         }
-        let id = tx.query_row("SELECT id FROM journal", [], |r| r.get::<_, String>(0))?;
+        let id = Self::disk_id(&tx)?;
         {
             let mut stmt = tx.prepare("SELECT hold,payer,nonce,payload FROM deliveries")?;
             let mut rows = stmt.query([])?;
@@ -182,6 +245,14 @@ impl Journal {
         Ok((id, disk))
     }
 
+    fn disk_id(c: &rusqlite::Connection) -> Result<String> {
+        let (count, id) = c.query_row("SELECT count(*),min(id) FROM journal", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        id.filter(|id| count == 1 && !id.trim().is_empty())
+            .ok_or_else(|| Error::conflict("计量文件标识缺失或不唯一"))
+    }
+
     pub(super) fn matches(&self, quote: &Value) -> bool {
         quote["journal_id"] == self.id
             && (quote["rescue_id"].is_null() || quote["rescue_id"] == self.rescue_id)
@@ -196,14 +267,20 @@ impl Journal {
 
     pub(super) fn check_pending(&self, h: &Value, quote: &Value) -> Result<()> {
         let waiting = self.waiting.lock().map_err(|_| Error::internal())?;
-        if let Some(p) = waiting.get(&(int(&h["user_id"]), int(&h["id"])))
-            && (!self.matches(quote)
+        if let Some(p) = waiting.get(&(int(&h["user_id"]), int(&h["id"]))) {
+            if !self.matches(quote)
                 || quote["meter_id"] != p.event.nonce
-                || h["payload"] != p.event.payload)
-        {
-            return Err(Error::conflict(
-                "待结算记录与本地计量凭据不一致，请人工核对",
-            ));
+                || h["payload"] != p.event.payload
+            {
+                return Err(Error::conflict(
+                    "待结算记录与本地计量凭据不一致，请人工核对",
+                ));
+            }
+        }
+        drop(waiting);
+        // The primary may be the only remaining copy after a successful ACK.
+        if h["state"] == "pending" && quote["meter_id"].is_string() {
+            Event::checked_log(text(&h["payload"]))?;
         }
         Ok(())
     }
@@ -276,11 +353,22 @@ impl Journal {
 
     fn ack(&self, event: &Event) -> Result<()> {
         let mut disk = self.disk.lock().map_err(|_| Error::internal())?;
-        let remove = |c: &rusqlite::Connection| {
-            c.execute(
+        let remove = |c: &rusqlite::Connection| -> Result<()> {
+            let removed = c.execute(
                 "DELETE FROM deliveries WHERE hold=? AND payer=? AND nonce=? AND payload=?",
                 params![event.hold, event.payer, event.nonce, event.payload],
-            )
+            )?;
+            // A repeated ACK is harmless only if the original key is vacant.
+            if removed == 0
+                && c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deliveries WHERE hold=? OR nonce=?)",
+                    params![event.hold, event.nonce],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(Error::conflict("本地计量凭据已变化，拒绝确认"));
+            }
+            Ok(())
         };
         remove(&disk.connection)?;
         if disk.rescued.contains(&event.hold) {
@@ -289,10 +377,12 @@ impl Journal {
         }
         disk.unsaved.remove(&(event.payer, event.hold));
         drop(disk);
-        self.waiting
-            .lock()
-            .map_err(|_| Error::internal())?
-            .remove(&(event.payer, event.hold));
+        let mut waiting = self.waiting.lock().map_err(|_| Error::internal())?;
+        let key = (event.payer, event.hold);
+        if waiting.get(&key).is_some_and(|p| p.event.as_ref() != event) {
+            return Err(Error::conflict("待交接计量凭据已变化，拒绝确认"));
+        }
+        waiting.remove(&key);
         Ok(())
     }
 
@@ -313,7 +403,7 @@ impl Journal {
             } = &mut *disk;
             let save = |db: &mut rusqlite::Connection, id: &str| -> Result<()> {
                 let tx = db.transaction()?;
-                if tx.query_row("SELECT id FROM journal", [], |r| r.get::<_, String>(0))? != id {
+                if Self::disk_id(&tx)? != id {
                     return Err(Error::conflict("计量文件标识不一致"));
                 }
                 if unsaved.is_empty() {
@@ -362,73 +452,121 @@ impl Journal {
         failure.map_or(Ok(()), Err)
     }
 
+    fn load_hold(&self, c: &Connection, event: &Event, log: &Value) -> Result<Value> {
+        let h = one(c, "SELECT * FROM wallet_holds WHERE id=?", [event.hold])?;
+        let quote = decode(&h["quote"], Value::Null);
+        if h["user_id"] != event.payer
+            || !self.matches(&quote)
+            || event.nonce.is_empty()
+            || quote["meter_id"] != event.nonce
+        {
+            return Err(Error::conflict("离线计量与原预占标识不一致"));
+        }
+        validate_meter(&h, &quote, log)?;
+        Ok(h)
+    }
+
+    fn pending(c: &Connection, h: &Value, event: &Event, log: &Value) -> Result<bool> {
+        if h["state"] == "settled" && !h["usage_id"].is_null() {
+            Self::check_settled(c, h, log)?;
+            return Ok(false);
+        }
+        if h["state"] == "pending"
+            && h["released_at"].is_null()
+            && h["usage_id"].is_null()
+            && h["payload"] == event.payload
+        {
+            return Ok(true);
+        }
+        Err(Error::conflict("原预占与待交接的计量凭据不一致"))
+    }
+
+    fn check_handoff(&self, c: &Connection, event: &Event) -> Result<()> {
+        if !c.is_autocommit() {
+            return Err(Error::internal());
+        }
+        let log = Event::checked_log(&event.payload)?;
+        read_snapshot(c, |tx| {
+            let h = self.load_hold(tx, event, &log)?;
+            Self::pending(tx, &h, event, &log).map(|_| ())
+        })
+    }
+
     fn handoff(&self, c: &Connection, event: &Event) -> Result<()> {
-        let log = decode(&Value::String(event.payload.clone()), Value::Null);
+        let log = Event::checked_log(&event.payload)?;
         let pending = write(c, |tx| {
-            let h = one(tx, "SELECT * FROM wallet_holds WHERE id=?", [event.hold])?;
-            let quote = decode(&h["quote"], Value::Null);
-            if h["user_id"] != event.payer
-                || !self.matches(&quote)
-                || event.nonce.is_empty()
-                || quote["meter_id"] != event.nonce
-            {
-                return Err(Error::conflict("离线计量与原预占标识不一致"));
+            let h = self.load_hold(tx, event, &log)?;
+            if h["state"] != "held" {
+                return Self::pending(tx, &h, event, &log);
             }
-            validate_meter(&h, &quote, &log)?;
-            if h["state"] == "settled" && !h["usage_id"].is_null() {
-                // Never acknowledge a restored receipt against an unrelated
-                // row, or silently discard evidence after manual review.
-                let row = one(
-                    tx,
-                    usage_id_sql!(
-                        "SELECT input_tokens,output_tokens,actual_cost,pricing_snapshot FROM usage_logs
-                     WHERE id=?1 AND user_id=?2 AND (",
-                        ")=?3"
-                    ),
-                    params![int(&h["usage_id"]), event.payer, text(&h["request_id"])],
-                )?;
-                let stored = decode(&row["pricing_snapshot"], Value::Null);
-                if row.is_null()
-                    || !quote["reconciliation"].is_null()
-                        && (["input_tokens", "output_tokens", "actual_cost"]
-                            .iter()
-                            .any(|k| row[*k] != log[*k])
-                            || [
-                                "units",
-                                "total_ctx",
-                                "cache_read_tokens",
-                                "cache_write_tokens",
-                                "cache_write_1h_tokens",
-                                "separate_reasoning_tokens",
-                            ]
-                            .iter()
-                            .any(|k| stored[*k] != log["pricing_snapshot"][*k]))
-                {
-                    return Err(Error::conflict(
-                        "已结算记录与恢复的计量凭据不一致，请人工核对",
-                    ));
-                }
-                return Ok(false);
-            }
-            if h["state"] == "pending"
-                && h["released_at"].is_null()
-                && h["payload"] == event.payload
-            {
-                return Ok(true);
-            }
-            if tx.execute("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held' AND released_at IS NULL AND payload IS NULL",
+            if tx.execute("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held'
+                AND released_at IS NULL AND payload IS NULL AND usage_id IS NULL AND settled_at IS NULL",
                 params![event.payload,event.hold])? != 1 {
                 return Err(Error::conflict("原预占不可恢复"));
             }
-            Ok(true)
+            // A row count alone cannot prove what an UPDATE trigger stored.
+            let stored = self.load_hold(tx, event, &log)?;
+            Self::pending(tx, &stored, event, &log)
         })?;
-        // A failure at this point leaves a protected, durable primary pending
-        // event. The ordinary operator/maintenance retry path owns it.
+        // A failed debit can be handed off to primary recovery only when
+        // that database still has our exact event or its committed result.
         if pending && let Err(e) = retry(c, event.hold, 0) {
+            self.check_handoff(c, event)?;
             eprintln!(
                 "bit-api: recovered meter pending settlement for hold {}: {e}",
                 event.hold
             );
+        }
+        Ok(())
+    }
+
+    fn check_settled(c: &Connection, h: &Value, log: &Value) -> Result<()> {
+        let row = one(
+            c,
+            usage_id_sql!(
+                "SELECT model,api_key_id,billing_mode,input_tokens,output_tokens,cost,actual_cost,pricing_snapshot
+                 FROM usage_logs WHERE id=?1 AND user_id=?2 AND (",
+                ")=?3"
+            ),
+            params![int(&h["usage_id"]), int(&h["user_id"]), text(&h["request_id"])],
+        )?;
+        let stored = decode(&row["pricing_snapshot"], Value::Null);
+        // Cache-switch subsidies are applied inside the debit transaction,
+        // after the receipt is frozen. Compare the original rated amount.
+        let actual = row["actual_cost"].as_f64().unwrap_or(-1.);
+        let before = stored["before_subsidy_cost"].as_f64().unwrap_or(actual);
+        if row.is_null()
+            || [
+                "model",
+                "api_key_id",
+                "billing_mode",
+                "input_tokens",
+                "output_tokens",
+            ]
+            .iter()
+            .any(|k| row[*k] != log[*k])
+            || !same_amount(row["cost"].as_f64().unwrap_or(-1.), num(&log["cost"]))
+            || !same_amount(before, num(&log["actual_cost"]))
+            || !same_amount(before, actual + num(&stored["cache_switch_subsidy"]))
+            || [
+                "units",
+                "total_ctx",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "cache_write_5m_tokens",
+                "cache_write_1h_tokens",
+                "cache_write_30m_tokens",
+                "cache_write_12h_tokens",
+                "image_input_tokens",
+                "image_cache_read_tokens",
+                "separate_reasoning_tokens",
+            ]
+            .iter()
+            .any(|k| stored[*k] != log["pricing_snapshot"][*k])
+        {
+            return Err(Error::conflict(
+                "已结算记录与恢复的计量凭据不一致，请人工核对",
+            ));
         }
         Ok(())
     }
@@ -438,13 +576,23 @@ impl Journal {
         write(c, |tx| {
             for h in rows(
                 tx,
-                "SELECT id,quote FROM wallet_holds WHERE state='held' AND released_at IS NULL",
+                "SELECT id,quote,usage_id,settled_at,payload IS NOT NULL AS has_payload
+                 FROM wallet_holds WHERE state='held' AND released_at IS NULL",
                 [],
             )? {
                 let mut quote = decode(&h["quote"], Value::Null);
-                let tagged = ["meter_id", "journal_id", "rescue_id", "meter_missing"]
-                    .iter()
-                    .any(|field| quote.get(*field).is_some());
+                let tagged = [
+                    "meter_id",
+                    "journal_id",
+                    "rescue_id",
+                    "meter_missing",
+                    "lookup",
+                ]
+                .iter()
+                .any(|field| quote.get(*field).is_some());
+                if !h["usage_id"].is_null() || !h["settled_at"].is_null() || h["has_payload"] == 1 {
+                    return Err(Error::conflict("在途预占已有异常结算数据，请核对原始记录"));
+                }
                 if !quote.is_object()
                     || tagged && (text(&quote["meter_id"]).is_empty() || !self.matches(&quote))
                 {
@@ -468,5 +616,178 @@ impl Journal {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(dir: &Path) -> Result<(Connection, Arc<Journal>, Arc<Event>)> {
+        let journal = Journal::open(&dir.join("site.db"))?;
+        let mut c = Connection::open_in_memory()?;
+        c.bind_meters(Some(journal.clone()));
+        c.execute_batch(include_str!("../schema.sql"))?;
+        #[cfg(feature = "indexed-usage")]
+        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        c.execute_batch(
+            "INSERT INTO users(email,password_hash,aff_code) VALUES('payer@example.org','mock','payer');
+             INSERT INTO api_keys(user_id,key) VALUES(1,'fixture');",
+        )?;
+        write(&c, |tx| credit(tx, 1, 1., "admin", "fixture", json!({})))?;
+        let quote = json!({"meter_id":"original","journal_id":journal.id,"rescue_id":journal.rescue_id,
+            "price":{"billing_mode":"per_request","per_request_price":0.25},"multiplier":2});
+        c.execute(
+            "INSERT INTO wallet_holds(user_id,key_id,request_id,model,policy,quote,created_at,
+                units,estimate,reserved,gift_reserved,key_reserved,state)
+             VALUES(1,1,'receipt','local','balance',?,1,1,0.5,0.5,0,0.5,'held')",
+            [quote.to_string()],
+        )?;
+        let event = Arc::new(Event {
+            hold: 1,
+            payer: 1,
+            nonce: "original".into(),
+            payload: json!({
+                "user_id":1,"api_key_id":1,"model":"local","channel":"demo","stream":false,
+                "input_tokens":100,"output_tokens":5,"cost":0.25,"actual_cost":0.5,
+                "billing_mode":"per_request","token_source":"upstream",
+                "pricing_snapshot":{"request_id":"receipt","policy":"balance","end_reason":"done",
+                    "total_ctx":100,"units":1,"rate_multiplier":2,"ledger_key":"usage-v2:1:receipt"}
+            })
+            .to_string(),
+        });
+        Ok((c, journal, event))
+    }
+
+    fn stage(journal: &Arc<Journal>, event: &Arc<Event>) -> Result<Delivery> {
+        Journal::store(&journal.disk.lock().unwrap().connection, event)?;
+        Ok(Delivery {
+            journal: journal.clone(),
+            event: Some(event.clone()),
+        })
+    }
+
+    #[test]
+    fn failed_debit_keeps_the_original_until_the_primary_has_the_same_meter() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, journal, event) = fixture(dir.path())?;
+        let delivery = stage(&journal, &event)?;
+        c.execute_batch(
+            "CREATE TRIGGER change_meter AFTER UPDATE OF state ON wallet_holds
+             WHEN NEW.state='pending' BEGIN
+                UPDATE wallet_holds SET payload=json_set(NEW.payload,'$.actual_cost',0.05) WHERE id=NEW.id;
+             END;",
+        )?;
+        c.execute(
+            "UPDATE wallet_holds SET state='pending',payload=?",
+            [&event.payload],
+        )?;
+        assert!(delivery.accepted(&c, false).is_none());
+        assert!(journal.waiting_for(1));
+        assert!(retry(&c, 1, 0).is_err());
+        assert!(journal.recover(&c).is_err());
+        c.execute("UPDATE wallet_holds SET state='held',payload=NULL", [])?;
+        // The same fault during replay must roll back the handoff itself.
+        assert!(journal.recover(&c).is_err());
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM wallet_holds WHERE state='held'",
+                []
+            )?,
+            1
+        );
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 0);
+        c.execute_batch(
+            "DROP TRIGGER change_meter;
+             CREATE TRIGGER fail_debit BEFORE INSERT ON usage_logs
+             BEGIN SELECT RAISE(ABORT,'simulated debit failure'); END;",
+        )?;
+        // Once the primary owns the exact payload its retry path is safe.
+        journal.recover(&c)?;
+        assert!(!journal.waiting_for(1));
+        assert_eq!(
+            one(&c, "SELECT payload FROM wallet_holds", [])?["payload"],
+            event.payload
+        );
+        c.execute_batch("DROP TRIGGER fail_debit")?;
+        // Neither the operator nor the scheduler can charge an inconsistent
+        // pending amount even after the local copy has been acknowledged.
+        c.execute(
+            "UPDATE wallet_holds SET payload=json_set(payload,'$.actual_cost',0.05)",
+            [],
+        )?;
+        for actor in [0, 1] {
+            assert_eq!(retry(&c, 1, actor).unwrap_err().0, StatusCode::CONFLICT);
+        }
+        c.execute("UPDATE wallet_holds SET payload=?", [&event.payload])?;
+        assert_eq!(retry(&c, 1, 0)?, retry(&c, 1, 1)?);
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM credit_ledger WHERE reason='usage'",
+                []
+            )?,
+            1
+        );
+        assert_eq!(num(&funds(&c, 1)?["balance"]), 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_lookup_proof_cannot_be_released_as_a_legacy_hold() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, journal, _) = fixture(dir.path())?;
+        c.execute(
+            "UPDATE wallet_holds SET quote=?",
+            [json!({"lookup":{"meter_id":"original"}}).to_string()],
+        )?;
+        assert_eq!(
+            journal.release_interrupted(&c).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM wallet_holds WHERE state='held' AND released_at IS NULL",
+                []
+            )?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_local_meter_is_not_promoted_or_discarded() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, journal, mut event) = fixture(dir.path())?;
+        let mut log = Event::checked_log(&event.payload)?;
+        log["actual_cost"] = json!(0.05);
+        Arc::get_mut(&mut event).unwrap().payload = log.to_string();
+        drop(stage(&journal, &event)?);
+        assert!(journal.release_interrupted(&c).is_err());
+        assert!(journal.waiting_for(1));
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 0);
+        assert_eq!(num(&funds(&c, 1)?["balance"]), 1.);
+        assert!(Journal::open(&dir.path().join("site.db"))?.waiting_for(1));
+        Ok(())
+    }
+
+    #[test]
+    fn late_meter_must_match_the_settled_usage_even_without_manual_review() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, journal, mut event) = fixture(dir.path())?;
+        drop(stage(&journal, &event)?);
+        journal.recover(&c)?;
+        let mut log = Event::checked_log(&event.payload)?;
+        log["pricing_snapshot"]["cache_read_tokens"] = json!(40);
+        log["pricing_snapshot"]["total_ctx"] = json!(140);
+        Arc::get_mut(&mut event).unwrap().payload = log.to_string();
+        drop(stage(&journal, &event)?);
+        assert!(journal.recover(&c).is_err());
+        assert!(journal.waiting_for(1));
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 1);
+        assert_eq!(num(&funds(&c, 1)?["balance"]), 0.5);
+        Ok(())
     }
 }

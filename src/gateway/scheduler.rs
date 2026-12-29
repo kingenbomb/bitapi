@@ -58,7 +58,8 @@ struct Sessions {
 
 struct Entry {
     stamp: Instant,
-    target: Target,
+    // Keep this allocation for renewals, replace it on every actual rebind.
+    target: Arc<Target>,
     sample: Option<Arc<Sample>>,
 }
 
@@ -146,7 +147,7 @@ impl Sessions {
 
 pub(super) struct Session {
     key: String,
-    observed: Option<Target>,
+    observed: Option<Arc<Target>>,
     primary: Option<Target>,
     pub subsidy: Option<Policy>,
     previous: Option<Arc<Sample>>,
@@ -155,6 +156,12 @@ pub(super) struct Session {
 }
 
 impl Session {
+    // The preceding measurement is single-use, shared by concurrent turns
+    // and deliberately not persisted. A restart cannot recreate its claim.
+    pub(super) fn may_subsidize(&self) -> bool {
+        self.subsidy.is_some() && self.previous.as_ref().is_some_and(|s| s.read > 0)
+    }
+
     pub(super) fn pinned(&self) -> bool {
         self.primary.is_some()
     }
@@ -269,7 +276,7 @@ impl Scheduler {
                 .reported_read
                 .unwrap_or(0);
         }
-        if s.observed.as_ref() == Some(target) {
+        if s.observed.as_deref() == Some(target) {
             return None;
         }
         let previous = s.previous.as_ref()?;
@@ -298,8 +305,17 @@ impl Scheduler {
         let at = Instant::now();
         sessions.expire(at);
         let key = session.key;
+        let mut renewal = None;
         if let Some(current) = sessions.targets.get(&key) {
-            if Some(&current.target) != session.observed.as_ref() && current.target != target {
+            if current.target.as_ref() == &target {
+                renewal = Some(current.target.clone());
+            } else if !session
+                .observed
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &current.target))
+            {
+                // A -> C -> A is a new binding. A slow fallback from the
+                // first A cannot move the second A to another account.
                 return;
             }
             let entry = (current.stamp, key.clone());
@@ -313,7 +329,7 @@ impl Scheduler {
             key,
             Entry {
                 stamp: at,
-                target,
+                target: renewal.unwrap_or_else(|| Arc::new(target)),
                 sample,
             },
         );
@@ -501,6 +517,44 @@ mod tests {
         drop(active);
         assert!(next.rx.try_recv().is_ok());
         assert_eq!(app.scheduler.queues.lock().unwrap().total, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_failover_cannot_replace_a_new_binding_to_the_same_account() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = super::super::tests::gateway_test_app(&dir.path().join("rebind.db"));
+        let scheduler = &app.scheduler;
+        let a = route("west", 1);
+        let b = route("west", 2);
+        let c = route("west", 3);
+        let order = |expected: &Route| -> Result<Session> {
+            let mut choices = [b.clone(), a.clone(), c.clone()];
+            let turn = scheduler.order(&app, &mut choices, "key".into(), None)?;
+            assert!(turn.pinned());
+            assert_eq!(choices[0].aid, expected.aid);
+            Ok(turn)
+        };
+        let initial = scheduler.order(&app, &mut [a.clone()], "key".into(), None)?;
+        scheduler.complete(initial, Target::from(&a));
+        let mut slow = order(&a)?;
+        slow.credential_rejected(&a);
+        let mut fast = order(&a)?;
+        fast.credential_rejected(&a);
+        scheduler.complete(fast, Target::from(&c));
+        let mut back = order(&c)?;
+        back.credential_rejected(&c);
+        scheduler.complete(back, Target::from(&a));
+        scheduler.complete(slow, Target::from(&b));
+
+        // A successful renewal keeps ownership. A concurrent rejection of
+        // that same binding must still be able to switch it away from A.
+        let mut switch = order(&a)?;
+        scheduler.complete(order(&a)?, Target::from(&a));
+        switch.credential_rejected(&a);
+        scheduler.complete(switch, Target::from(&b));
+        order(&b)?;
+        assert_eq!(scheduler.sessions.lock().unwrap().ages.len(), 1);
         Ok(())
     }
 

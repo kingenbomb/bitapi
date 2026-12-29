@@ -3086,8 +3086,62 @@
     </div>`,
   };
 
+  // 订阅归使用人，充值订单归付款人。分开查询，避免把团队代付金额算作个人充值。
+  const UserSubscriptions = {
+    props:{userId:{type:[Number,String],required:true}},components:{Load},
+    setup(props){
+      const uid=P.userIdValue(props.userId);
+      const {signal}=P.usePageSession();
+      const {saved,save}=recordPosition("userSubscriptions");
+      const list=useRecordList(async({offset})=>{
+        if(uid==null)throw new Error("用户编号无效，无法查询订阅");
+        const data=await api("GET","/ops/commerce"+qs({view:"subscriptions",uid,offset}),undefined,{signal});
+        P.restoreRowIds(data.items,["id","user_id"]);
+        if(data.items.some(row=>row.user_id!==uid))throw new Error("订阅记录与当前用户不符，请刷新后重试");
+        return data;
+      },{});
+      if(saved.owner===uid)list.page.value=saved.page;
+      watch(list.data,()=>save({owner:uid,page:list.page.value}));
+      const subscriptions=id=>adminLink("trade",{section:"subscriptions",uid,...(id?{subscription_id:id}:{})});
+      const recharges=adminLink("trade",{uid,kind:"recharge",status:"completed"});
+      const {status,names}=window.BitCommerce;
+      return {...list,subscriptions,recharges,status,names,recordTime,recordMoney,nf,compact:useCompactList()};
+    },
+    template:`<section aria-label="用户订阅记录">
+      <div class="admin-split">
+        <b>订阅记录<span v-if="!loading&&!error"> · {{nf(data.total)}} 条</span></b>
+        <div class="record-actions">
+          <a class="console-text-link" :href="recharges">已完成充值</a>
+          <a class="console-text-link" :href="subscriptions()">全部订阅</a>
+          <n-button size="small" secondary :loading="loading" @click="reload">刷新订阅</n-button>
+        </div>
+      </div>
+      <Load :key="page" :loading="loading" :error="error" :on-retry="reload">
+        <div v-if="data.items?.length" class="admin-mobile-list">
+          <article v-for="row in data.items" :key="row.id">
+            <div class="admin-split">
+              <strong>{{row.name}}</strong>
+              <n-tag size="small" :type="row.state==='active'?'success':'default'">{{status[row.state]||row.state}}</n-tag>
+            </div>
+            <div class="admin-split">
+              <span>标价 {{recordMoney(row.spec.price)}} / {{row.spec.months}} 个月</span>
+              <a class="console-text-link" :href="subscriptions(row.id)">订阅 #{{row.id}}</a>
+            </div>
+            <small>本期 {{recordTime(row.starts_at)}} 至 {{recordTime(row.ends_at)}}</small>
+            <div v-if="row.state==='active'" class="ops-line">
+              <span v-for="w in row.windows" :key="w.key">{{names[w.key]||w.key}}可用 <b>{{recordMoney(w.remaining)}}</b></span>
+            </div>
+          </article>
+        </div>
+        <p v-else class="catalog-meta">该用户暂无订阅记录</p>
+        <n-pagination v-if="data.total>20" :page="page" :item-count="data.total" :page-size="20"
+          :page-slot="5" :simple="compact" :disabled="loading" @update:page="jump"/>
+      </Load>
+    </section>`,
+  };
+
   const Users = {
-    components: { Load, AdminIntro, Ledger },
+    components: { Load, AdminIntro, Ledger, UserSubscriptions },
     setup() {
       const {saved,save}=recordPosition("userDirectory");
       const rows = ref([]);
@@ -3648,7 +3702,10 @@
           style="margin-top:10px" @click="disableTotp">关闭二次验证</n-button>
       </n-card>
 
-      <Ledger v-if="userTask==='usage'" :key="cur.id" :user-id="cur.id"/>
+      <template v-if="userTask==='usage'" :key="cur.id">
+        <UserSubscriptions :user-id="cur.id"/>
+        <Ledger :user-id="cur.id"/>
+      </template>
     </n-space>
   </n-drawer-content>
 </n-drawer>

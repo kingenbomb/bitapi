@@ -63,6 +63,9 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
     tokio::spawn(app.clone().pricing_worker());
     tokio::spawn(crate::pricing::official::sync::worker(app.clone()));
     tokio::spawn(app.clone().account_worker());
+    if app.stored_chat.enabled() {
+        tokio::spawn(crate::gateway::stored_chat::worker(app.clone()));
+    }
     // Recover disconnected primary writes independently of slow external
     // payment and account maintenance.
     let metering = app.clone();

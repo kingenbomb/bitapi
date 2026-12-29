@@ -46,6 +46,12 @@ Anthropic 的 5 小时和 7 天统一窗口在 `status` 为 `rejected`、`utiliz
 
 原生 GPT 的 WebSocket 默认关闭。在号池中编辑账号，选择「跨轮重连」可逐轮建立上游连接，选择「保持上游连接」只在同一客户端连接内复用。切换会话、账号、凭据、代理或覆盖请求头时重新连接。网页专用生图和部分自定义传输选项不受支持。生图请使用支持该能力的兼容渠道。运行 `cargo test --locked --test rust_gateway native_authorization_single_use_and_streaming` 可用本地模拟服务检查会话隔离、连接复用和扣费。
 
+## 已存储的 Chat 查回
+
+仅对启用 `BITAPI_STORED_CHAT_CHANNELS` 的自有普通 OpenAI 渠道，且客户端显式请求 `POST /v1/chat/completions`、`store:true`、单份回答时建立关联。最终出站也必须保留存储设置。元数据有空位且未占用 `bitapi_lookup` 时，按次加入随机标识，回显时移除该标识。明确拒绝后改道会在下一次派发前更新关联。贡献账号、挂载账号、启用请求钩子的调用、原生 GPT 和 Responses 不参加。
+
+原账号与出站配置匹配时，按 [OpenAI 存储 Chat 列表协议](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/list/) 在同一地址执行 `GET /v1/chat/completions?metadata[bitapi_lookup]=标识&limit=2`，不重新生成。只接受一条无后续页、时间相符、映射后模型名一致、有有效内容和完成状态的记录。用量必须同时包含非负的输入、输出和一致的总量。只把核实的计量、请求和结果编号用于结算，不保存查回的提示、回答或用户元数据。模型别名与快照名不同也需人工核对。
+
 ## 账号管理
 
 在「模型部署 → 号池管理」依次填写接入信息、请求模型与实际模型的映射、调用容量、调度设置及分组。选择「保存并打开测试」只打开测试器，手动选择一个模型或全部模型后再开始测试。复制分组时重新选择账号与授权范围。

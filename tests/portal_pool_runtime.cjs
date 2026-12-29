@@ -384,6 +384,44 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.deepEqual(Array.from(secondEdit.ids), [2]);
   assert.deepEqual({ ...secondEdit.changes }, { concurrency: 4 });
   instance.batch.show = false;
+  await instance.openBatch("edit", [1, 2]);
+  await V.nextTick();
+  const numericEdit = () => nodesOf(target).find(n => n.props.class === "pool-batch-fields");
+  const editSubmit = () => nodesOf(target).find(n => n.props.onClick && textOf(n).trim() === "确认批量编辑");
+  const beforeLimits = calls.length;
+  for (const [label, key, invalid, valid] of [
+    ["最大并发", "concurrency", [1.5, 10001], 0],
+    ["优先级", "priority", [-1, 100001], 100000],
+    ["每分钟请求上限", "base_rpm", [1.5, 100001, "-1", "0.1", "100001"], "100000"],
+    ["账号倍率", "rate_multiplier", [10000.1, NaN], 0.25],
+    ["每日成本额度", "quota_daily_limit", [-1, Infinity], 0],
+  ]) {
+    const check = nodesOf(numericEdit()).find(n => n.props["onUpdate:checked"] && textOf(n).trim() === label);
+    check.props["onUpdate:checked"](true);
+    await V.nextTick();
+    assert.equal(instance.batchForm[key], null, "checking " + label + " must not apply an implicit default");
+    assert.equal(editSubmit().props.disabled, true);
+    assert.ok(textOf(numericEdit()).includes("请填写" + label));
+    const input = nodesOf(numericEdit()).find(n => n.props["input-props"]?.["aria-label"] === label);
+    for (const value of [null, "", "  ", "1e-9999", ...invalid]) {
+      input.props["onUpdate:value"](value);
+      await V.nextTick();
+      assert.equal(instance.batchForm[key], value, "preserve invalid text until corrected");
+      assert.equal(editSubmit().props.disabled, true);
+      await instance.runBatch();
+      assert.equal(calls.length, beforeLimits, "invalid values must not write or refresh the account list");
+    }
+    input.props["onUpdate:value"](valid);
+    await V.nextTick();
+    assert.equal(editSubmit().props.disabled, false);
+  }
+  await editSubmit().props.onClick();
+  const explicitLimits = calls.findLast(call => call.url.endsWith("/bulk")).body;
+  assert.deepEqual(Array.from(explicitLimits.ids), [1, 2]);
+  assert.deepEqual({ ...explicitLimits.changes }, {
+    priority:100000, concurrency:0, base_rpm:100000, rate_multiplier:0.25, quota_daily_limit:0,
+  });
+  instance.batch.show = false;
   instance.selected = [1, 2];
   for (const item of [fixtures[2], fixtures[1]]) {
     await instance.rowAction("delete", item);
@@ -1175,6 +1213,7 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.equal(planAction("确认批量编辑").props.disabled, true);
   const beforeMismatch = calls.length;
   instance.batchFields.priority = true;
+  instance.batchForm.priority = 12;
   await instance.runBatch();
   assert.equal(calls.length, beforeMismatch, "missing IDs must not silently shrink a batch");
   instance.batch.show = false;
@@ -1319,9 +1358,11 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   await instance.openBatch("edit");
   assert.equal(instance.batchForm.note, "", "unrelated previews never inherit the retry draft");
   instance.batchFields.concurrency = true;
+  instance.batchForm.concurrency = 0;
   bulkResponse = () => { throw new Error("edit result unknown"); };
   await instance.runBatch();
   await V.nextTick();
+  assert.equal(instance.batch.error, "edit result unknown");
   assert.equal(planAction("重新预览失败项"), undefined, "an unknown result is not a confirmed failure");
   instance.batch.show = false;
   selectionFixture = Array.from({length: 201}, (_, i) => 800 + i);

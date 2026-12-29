@@ -42,6 +42,7 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
 }
 const HOLD_COLUMNS:&str=concat!("h.id,h.request_id,h.model,h.policy,h.created_at,h.input_estimate,
     CASE WHEN ",wallet::missing_meter_sql!()," THEN 1 ELSE 0 END meter_missing,
+    CASE WHEN h.state='held' AND json_extract(h.quote,'$.lookup.nonce') IS NOT NULL THEN 1 ELSE 0 END meter_lookup,
     CASE WHEN json_extract(h.quote,'$.default_output_tokens') IS NULL THEN h.output_limit END output_limit,
     h.output_limit output_estimate,json_extract(h.quote,'$.default_output_tokens') default_output_tokens,h.units,h.estimate,
     json_extract(h.quote,'$.unbounded_native') unbounded_native,json_extract(h.quote,'$.ignored_output_limit') ignored_output_limit,

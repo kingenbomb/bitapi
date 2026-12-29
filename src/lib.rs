@@ -331,6 +331,7 @@ pub struct App {
     recovery: Arc<Mutex<wallet::PendingRecovery>>,
     meters: Arc<wallet::Journal>,
     meter_recovery: Arc<tokio::sync::Mutex<()>>,
+    stored_chat: Arc<gateway::stored_chat::Recovery>,
     order_cursor: Arc<tokio::sync::Mutex<payment::ReconcileRange>>,
     client: reqwest::Client,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
@@ -501,6 +502,10 @@ impl App {
             vault,
             meters,
             meter_recovery: Default::default(),
+            stored_chat: Arc::new(gateway::stored_chat::Recovery::new(&opt(
+                "STORED_CHAT_CHANNELS",
+                "",
+            ))),
             capacity: Arc::new(Mutex::new(capacity)),
             guard: Default::default(),
             db,
@@ -979,6 +984,9 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             sharing::handle(&app, int(&user["id"]), &cx).await
         }
         ("POST", "/api/admin/model-status/run") => monitor::schedule(&app, true).await,
+        ("POST", path) if path.starts_with("/api/ops/funds/lookup/") => {
+            gateway::stored_chat::manual(&app, &user, &cx).await
+        }
         ("POST", "/api/ops/probe") => monitor::incidents::trigger(&app, &user, &cx.path).await,
         ("POST", p) if p.starts_with("/api/ops/alerts/") && p.ends_with("/retry") => {
             monitor::incidents::trigger(&app, &user, p).await

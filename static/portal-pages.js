@@ -1436,7 +1436,8 @@
         if (closed || loading.value || error.value) return false;
         if (kind==="apply") return canApply;
         if (!canReview || !row || !response.value.items.includes(row)) return false;
-        if (kind==="reconcile") return ["holds","missing"].includes(view.value) && missingMeter(row)
+        if (kind==="reconcile" || kind==="lookup") return ["holds","missing"].includes(view.value) && missingMeter(row)
+          && (kind!=="lookup" || row.meter_lookup===1)
           && P.userIdValue(row.id)!=null && P.userIdValue(props.uid)!=null && !!row.request_id?.trim();
         if (row.state!=="pending") return false;
         if (kind==="retry") return ["holds","pending"].includes(view.value);
@@ -1465,7 +1466,7 @@
           return msg.warning("账户记录已变化，请重新核对后操作");
         }
         const reason = form.reason.trim();
-        const settlement = kind==="retry" || kind==="reconcile";
+        const settlement = kind==="retry" || kind==="reconcile" || kind==="lookup";
         if (!reason && !settlement) return msg.warning("请填写处理依据");
         const target = settlement ? row.request_id : kind==="apply" ? "" : String(row.id);
         const inspect = (term=target) => {
@@ -1494,6 +1495,19 @@
             if (result.state!=="pending" || !P.userIdValue(result.id)) throw Error("未收到有效的申请编号");
             msg.success("申请已提交，等待其他管理员复核");
             await inspect(String(result.id));
+          } else if(kind==="lookup"){
+            if (confirm!==true) return;
+            const result=await api("POST","/ops/funds/lookup/"+row.id,{
+              user_id:props.uid,request_id:row.request_id,confirm:true
+            });
+            if (closed) return;
+            P.restoreRecordIds(result,["id","user_id","usage_id"]);
+            if (result.id!==row.id || result.user_id!==props.uid || result.request_id!==row.request_id
+                || result.outcome!=="upstream" || result.confirmed!==true || !P.userIdValue(result.usage_id)
+                || ![result.actual_cost,result.paid].every(n=>Number.isFinite(n) && n>=0))
+              throw Error("上游查回结果与当前请求不符");
+            msg.success("已从上游查回并结算，记录 #"+result.usage_id);
+            await inspect();
           } else if(kind==="reconcile"){
             const m=modal.value, revision=meterRevision;
             if (confirm!==!!m.preview) return;
@@ -1555,7 +1569,7 @@
             if (!confirm && e.status!==409) return msg.error("预览未完成，尚未提交结算。"+e.message);
           }
           // 并发复核或写入回执丢失时只查结果，不重发申请或沿用旧确认框。
-          if (e.status===409 && kind!=="apply") {
+          if ((e.status===409 && kind!=="apply") || (kind==="lookup" && [400,403,422,502].includes(e.status))) {
             msg.error(e.message);
             await inspect();
           } else if (!e.status || e.status>=500) {
@@ -1576,7 +1590,7 @@
         walletViews,walletSearch,query,search,related,previous,backToRecords,missingMeter,
         data:response,bal:summary,actions,busy,modal,form,open,submit,warning,saveWarning,
         actionNames,stateNames,MODE,reasonOf,fmt,usd:usdDetail,absTime,callLink,matchedRequest,copy,
-        dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算",reconcile:"核对用量"},
+        dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算",reconcile:"核对用量",lookup:"从上游查回并结算"},
         orderUnit:r=>r.pay_amount_mao!=null?"毛":r.pay_amount_cny!=null?"CNY":(["balance","mock"].includes(r.provider)?"USD":null),
         day:t=>new Date((t+28800)*1000).toISOString().slice(5,10),
         pageTo:n=>{page.value=n;expanded="";return reload();}};
@@ -1729,17 +1743,21 @@ ${meterNotice}
               @click="related('grants',String(a.id),r.request_id)">批次 #{{a.id}}</n-button> {{usd(a.spent)}}</span></p>
           <p v-if="r.state==='pending'">已保存计量 · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} · 待扣 {{usd(r.policy==='balance'?r.rated:0)}}</p>
           <p v-if="r.usage_id">用量 #{{r.usage_id}} · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} ·
-            {{({upstream:'上游计量',manual:'人工核对上游用量',estimate:'本站估算',per_request:'按次',none:'未计量'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
+            {{r.reconciliation_outcome==='upstream'?'上游查回':({upstream:'上游计量',manual:'人工核对上游用量',estimate:'本站估算',per_request:'按次',none:'未计量'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
           <p v-if="r.released_at">{{absTime(r.released_at)}} · {{({no_usage:'无用量释放',restart:'服务重启释放',settlement:'结算差额',no_charge:'无扣款',manual_no_charge:'核实不计费，已释放预占'})[r.release_reason]}}
             {{r.settled_at && ['restart','no_usage'].includes(r.release_reason)?' · 迟到用量已结算':''}}</p>
-          <p v-if="['measured','no_charge'].includes(r.reconciliation_outcome)">管理员<span v-if="r.recovered_by"> #{{r.recovered_by}}</span>{{r.reconciliation_outcome==='measured'?' 已核对用量并结算':' 已核实不计费'}}</p>
+          <p v-if="r.reconciliation_outcome==='upstream'">已按上游查回的用量结算<span v-if="staff && r.recovered_by"> · 发起人 #{{r.recovered_by}}</span></p>
+          <p v-else-if="['measured','no_charge'].includes(r.reconciliation_outcome)">管理员<span v-if="r.recovered_by"> #{{r.recovered_by}}</span>{{r.reconciliation_outcome==='measured'?' 已核对用量并结算':' 已核实不计费'}}</p>
           <p v-else-if="r.recovered_by===0">系统已自动恢复结算</p>
           <p v-else-if="r.recovered_by">由管理员 #{{r.recovered_by}} 恢复</p>
           <div class="ops-line">
             <a class="console-text-link" v-if="callLink(r)" :href="callLink(r)">查看调用日志</a>
             <a class="console-text-link" v-if="r.usage_id && r.request_id && !staff" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(r.request_id)">提出计费争议</a>
             <n-button v-if="r.request_id" size="tiny" secondary @click="copy(r.request_id)">复制请求编号</n-button>
-            <n-button v-if="canReview && missingMeter(r)" size="small" type="primary" @click="open('reconcile',r)">核对用量</n-button>
+            <template v-if="canReview && missingMeter(r)">
+              <n-button v-if="r.meter_lookup===1" size="small" type="primary" @click="open('lookup',r)">从上游查回并结算</n-button>
+              <n-button size="small" :type="r.meter_lookup===1?'default':'primary'" @click="open('reconcile',r)">核对用量</n-button>
+            </template>
             <n-button v-if="canReview && r.state==='pending'" size="small" type="primary" @click="open('retry',r)">恢复结算</n-button>
           </div>
         </div>
@@ -1821,6 +1839,10 @@ ${meterNotice}
     :title="modal.intent==='deduct'?'申请扣款':modal.intent==='grant'?'申请赠额':dialogTitles[modal.kind]" :mask-closable="false" @close="!busy && (modal=null)">
     <form class="ops-stack" @submit.prevent="submit()">
       <div class="ops-inset">个人账户 #{{uid}} · USD<p>可用 {{usd(bal.available)}} · 已冻结 {{usd(bal.frozen)}}</p></div>
+      <div v-if="['lookup','reconcile'].includes(modal.kind)" class="ops-inset">
+        请求 {{modal.row.request_id}}
+        <p>{{modal.row.model}} · {{MODE[modal.row.mode]}} · 原请求 {{modal.row.units}} 份 · 原预占 {{usd(modal.row.reserved)}} · {{absTime(modal.row.created_at)}}</p>
+      </div>
       <template v-if="modal.kind==='apply'">
         <label v-if="!modal.intent">变动类型<n-select v-model:value="form.action" :options="actions"/></label>
         <template v-if="form.action==='gift_plan'">
@@ -1835,11 +1857,10 @@ ${meterNotice}
         </template>
         <span>需其他管理员复核通过后生效。</span>
       </template>
+      <n-alert v-else-if="modal.kind==='lookup'" type="warning">
+        确认后将查询上游记录，查到完整用量即按原报价结算，实际费用可能超过预占金额。查不到完整用量时请手动核对。
+      </n-alert>
       <template v-else-if="modal.kind==='reconcile'">
-        <div class="ops-inset">
-          请求 {{modal.row.request_id}}
-          <p>{{modal.row.model}} · {{MODE[modal.row.mode]}} · 原请求 {{modal.row.units}} 份 · 原预占 {{usd(modal.row.reserved)}} · {{absTime(modal.row.created_at)}}</p>
-        </div>
         <div>
           <b>核对结果（单选）</b>
           <n-radio-group aria-label="核对结果" v-model:value="modal.outcome" :disabled="busy" class="ops-line">
@@ -1871,10 +1892,11 @@ ${meterNotice}
       <div v-else class="ops-inset">申请 #{{modal.row.id}} · {{actionNames[modal.row.action]}} {{usd(modal.row.amount)}}
         <p>{{modal.row.reason}}</p>
         <p v-if="modal.row.gift">{{modal.row.gift.name}} · 版本 #{{modal.row.gift.version_id}} · {{modal.row.gift.starts_at?absTime(modal.row.gift.starts_at):'通过后生效'}}</p><p v-if="modal.row.expires_at">{{modal.row.model||'全部模型'}} · {{absTime(modal.row.expires_at)}} 到期</p></div>
-      <label v-if="!['retry','reconcile'].includes(modal.kind)">处理依据<n-input type="textarea" v-model:value="form.reason" :maxlength="300"
+      <label v-if="!['retry','reconcile','lookup'].includes(modal.kind)">处理依据<n-input type="textarea" v-model:value="form.reason" :maxlength="300"
         :rows="2" :placeholder="modal.kind==='apply'?'通过后持有人可见，请勿填写敏感信息':'填写复核意见'"/></label>
       <div class="ops-line"><n-button :disabled="busy" @click="modal=null">取消</n-button>
-        <n-button v-if="modal.kind==='reconcile' && modal.preview" attr-type="button" type="primary" :loading="busy" @click="submit(true)">
+        <n-button v-if="modal.kind==='lookup'" attr-type="button" type="primary" :loading="busy" @click="submit(true)">确认查回并结算</n-button>
+        <n-button v-else-if="modal.kind==='reconcile' && modal.preview" attr-type="button" type="primary" :loading="busy" @click="submit(true)">
           {{modal.outcome==='measured'?'确认结算':'确认不计费'}}
         </n-button>
         <n-button v-else attr-type="submit" type="primary" :loading="busy">{{modal.kind==='reconcile'?'预览结算':modal.kind==='apply'?'提交申请':dialogTitles[modal.kind]}}</n-button></div>

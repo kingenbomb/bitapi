@@ -7,6 +7,7 @@ pub(crate) mod responses;
 pub(crate) mod scheduler;
 
 pub(crate) mod socket;
+pub(crate) mod stored_chat;
 mod usage;
 use crate::storage::Connection;
 use crate::{
@@ -1256,6 +1257,7 @@ fn native_only_output(item: &Value) -> bool {
 }
 
 struct RequestState {
+    lookup_nonce: Option<String>,
     delivered_choices: std::collections::HashSet<u64>,
     usage_trace: Option<usage::Trace>,
     cache_writes: usage::CacheWrites,
@@ -1274,6 +1276,12 @@ struct RequestState {
 }
 impl RequestState {
     fn record(&mut self, v: &mut Value) -> Result<()> {
+        if let Some(nonce) = &self.lookup_nonce
+            && v["metadata"][stored_chat::MARKER].as_str() == Some(nonce)
+            && let Some(metadata) = v["metadata"].as_object_mut()
+        {
+            metadata.remove(stored_chat::MARKER);
+        }
         if self.shared
             && let Some(fields) = v.as_object_mut()
         {
@@ -1913,7 +1921,8 @@ async fn choose_probe(
     request: &Invocation,
     ticket: &Ticket,
     requirements: &RouteRequirements,
-) -> Result<(Route, Permit, Option<String>)> {
+    track: bool,
+) -> Result<(Route, Permit, Option<String>, Option<String>)> {
     if pending.is_empty() || request.client.is_closed() {
         return Err(no_route());
     }
@@ -1926,7 +1935,8 @@ async fn choose_probe(
     let overrides = previous.param_override.clone();
     let unbounded = unbounded_native(previous, &q, "chat");
     let requirements = requirements.clone();
-    let (route, slot, token, rest) = app
+    let tracked = track.then(|| ticket.clone());
+    let (route, slot, token, rest, lookup) = app
         .db
         .run(move |c| {
             write(c, |tx| {
@@ -1961,13 +1971,18 @@ async fn choose_probe(
                     };
                     let (allowed, token) = channels::claim_probe(tx, &route.name)?;
                     if allowed {
+                        let lookup = if let Some(ticket) = &tracked {
+                            worker.stored_chat.bind(tx, ticket, &route, &q.body, true)?
+                        } else {
+                            None
+                        };
                         // A disconnect while waiting for the database must
                         // roll back the lease and provisional account RPM.
                         if client.is_closed() {
                             return Err(Error::bad("客户端已断开"));
                         }
                         remaining.remove(&scheduler::Target::from(&route));
-                        return Ok((route, slot, token, remaining));
+                        return Ok((route, slot, token, remaining, lookup));
                     }
                     blocked.insert(route.name);
                 }
@@ -1983,7 +1998,7 @@ async fn choose_probe(
     }
     *pending = rest;
     route.mark_probe_dispatched();
-    Ok((route, slot, token))
+    Ok((route, slot, token, lookup))
 }
 pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -2380,6 +2395,14 @@ struct UpstreamTrace {
     retry_usage: Option<usage::Trace>,
     cache_writes: usage::CacheWrites,
 }
+fn valid_upstream_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 160
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        && !s.to_ascii_lowercase().contains("sk-")
+}
+
 impl UpstreamTrace {
     fn from_response(res: &reqwest::Response) -> Self {
         if let Some(trace) = res.extensions().get::<Self>() {
@@ -2416,13 +2439,7 @@ impl UpstreamTrace {
         ]
         .into_iter()
         .filter_map(|key| res.headers().get(key)?.to_str().ok())
-        .find(|s| {
-            !s.is_empty()
-                && s.len() <= 160
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-                && !s.to_ascii_lowercase().contains("sk-")
-        })
+        .find(|s| valid_upstream_id(s))
         .map(str::to_owned);
         Self {
             endpoint,
@@ -2650,11 +2667,17 @@ async fn forward(
     let scope = continuation
         .as_ref()
         .map(|v| (v.scope.clone(), v.preferred));
+    // A middleware or channel override cannot grant storage consent.
+    let requested_lookup = app.stored_chat.enabled()
+        && kind == "chat"
+        && cx.path == "/v1/chat/completions"
+        && stored_chat::accepts_marker(&cx.body);
     let mut hooks = if wire == Wire::Chat && kind == "chat" {
         market::hooks::before(&app, cx).await?
     } else {
         vec![]
     };
+    let track = requested_lookup && hooks.is_empty() && stored_chat::accepts_marker(&cx.body);
     // Zero means no requested ceiling. Drop it before translation so it
     // cannot replace a positive alias or become a literal upstream limit.
     if matches!(kind, "chat" | "compact")
@@ -2845,6 +2868,15 @@ async fn forward(
                     {
                         s.subsidy = wallet::subsidy::policy(tx)?;
                     }
+                    let lookup = if track
+                        && !session
+                            .as_ref()
+                            .is_some_and(scheduler::Session::may_subsidize)
+                    {
+                        worker.stored_chat.bind(tx, &t, &route, &q.body, false)?
+                    } else {
+                        None
+                    };
                     connected()?;
                     Ok(Either::Left((
                         t,
@@ -2854,6 +2886,7 @@ async fn forward(
                         slot,
                         probe_token,
                         session,
+                        lookup,
                     )))
                 });
                 if empty && worker.alerts.target.is_some() {
@@ -2885,7 +2918,16 @@ async fn forward(
     }
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + scheduler::WAIT;
-    let (ticket, permit, mut pending, mut route, mut slot, mut probe_token, mut session) = loop {
+    let (
+        ticket,
+        permit,
+        mut pending,
+        mut route,
+        mut slot,
+        mut probe_token,
+        mut session,
+        mut lookup,
+    ) = loop {
         let step = if let Some(step) = next.take() {
             step
         } else {
@@ -2950,6 +2992,9 @@ async fn forward(
         }
         attempt["model"] = json!(route.mapped);
         channels::apply_param_override(&mut attempt, &route.param_override);
+        if let Some(nonce) = &lookup {
+            attempt["metadata"][stored_chat::MARKER] = json!(nonce);
+        }
         if let Some(ttl) = ticket.price["_dimensions"]["cache_write_requested_ttl"].as_str() {
             forward_cache_ttl(&mut attempt, route.provider == "anthropic-messages", ttl);
         }
@@ -3009,8 +3054,19 @@ async fn forward(
             channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
         }
         if retryable
-            && let Ok((other, acquired, token)) =
-                choose_probe(&app, &mut pending, &route, request, &ticket, &requirements).await
+            && let Ok((other, acquired, token, next_lookup)) = choose_probe(
+                &app,
+                &mut pending,
+                &route,
+                request,
+                &ticket,
+                &requirements,
+                track
+                    && !session
+                        .as_ref()
+                        .is_some_and(scheduler::Session::may_subsidize),
+            )
+            .await
         {
             if !unavailable && let Some(s) = &mut session {
                 s.credential_rejected(&route);
@@ -3020,6 +3076,7 @@ async fn forward(
                 "id":route.aid.to_string(), "injected":route.injected
             }));
             route = other;
+            lookup = next_lookup;
             slot = acquired;
             probe_token = token;
             continue;
@@ -3039,6 +3096,7 @@ async fn forward(
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {
+        lookup_nonce: lookup,
         delivered_choices: Default::default(),
         cache_writes: trace.cache_writes,
         usage_trace: if kind == "chat" {

@@ -1234,11 +1234,12 @@ test('failover rechecks busy original accounts across retries without replaying 
   } finally {db.close();}
 });
 
-async function meterRestart(t, missing) {
+async function meterRestart(t, {missing=false,lookup}={}) {
   const {start,listen,dir}=fixture(t);
   const {DatabaseSync}=require('node:sqlite');
   const options={BITAPI_METER_DIR:path.join(dir,'local'),BITAPI_METER_RESCUE_DIR:path.join(dir,'rescue')};
   for (const folder of Object.values(options)) fs.mkdirSync(folder);
+  if(lookup) options.BITAPI_STORED_CHAT_CHANNELS='other,meter-provider';
   const primary=path.join(dir,'fixture.db');
   const local=path.join(options.BITAPI_METER_DIR,'fixture.db.meter.sqlite3');
   const rescue=path.join(options.BITAPI_METER_RESCUE_DIR,'fixture.db.meter-rescue.sqlite3');
@@ -1248,12 +1249,25 @@ async function meterRestart(t, missing) {
     try {return run(db);} finally {db.close();}
   }
   const receipts=file=>withDb(file,db=>db.prepare('SELECT hold,payer,nonce,payload FROM deliveries').all());
-  const id='meter-overrun', model='local-meter', calls=[];
+  const id='meter-overrun', model='local-meter', calls=[], traffic=[];
+  const metadata={project:'fixture-job'};
+  let stored, ambiguous=lookup==='ambiguous';
   const port=await listen(http.createServer(async(req,res)=>{
     let raw='';
     for await(const chunk of req) raw+=chunk;
-    const content=JSON.parse(raw).messages[0].content;
+    traffic.push({method:req.method,url:req.url,auth:req.headers.authorization,raw});
+    if(req.method==='GET'){
+      const data=ambiguous?[stored,{...stored,id:'chatcmpl-second'}]:[stored];
+      res.writeHead(200,{'content-type':'application/json'});
+      return res.end(JSON.stringify({object:'list',has_more:false,data}));
+    }
+    const body=JSON.parse(raw),content=body.messages[0].content;
     calls.push(content);
+    if(lookup && !stored){
+      stored={id:'chatcmpl-original',object:'chat.completion',model:body.model,created:Math.floor(Date.now()/1000),
+        metadata:body.metadata,usage:{prompt_tokens:10,completion_tokens:1500,total_tokens:1510,prompt_tokens_details:{cached_tokens:0}},
+        choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content:'private-answer'}}]};
+    }
     const event=v=>'data: '+JSON.stringify(v)+'\n\n';
     res.writeHead(200,{'content-type':'text/event-stream'});
     res.end(event({choices:[{index:0,delta:{content:'private-answer'}}]})+
@@ -1271,13 +1285,14 @@ async function meterRestart(t, missing) {
   await original.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
   const {key}=await original.api('/api/keys',{name:'payer',quota:3},token);
   const send=(api,credential,rid,status=200)=>api('/v1/chat/completions',{model,max_tokens:125,stream:true,
+    ...(lookup?{store:true,metadata}:{}),
     messages:[{role:'user',content:credential===key?'private-payer':'private-other'}]},
     credential,status,'POST',{'X-Request-ID':rid});
 
   // Only the handoff fails. Booking the original hold and reading the
   // delivered response must still work. Keep the faults until the child dies.
   const faults=[primary,local];
-  if(missing) faults.push(rescue);
+  if(missing || lookup) faults.push(rescue);
   for(const file of faults) {
     const action=file===primary?"UPDATE OF state ON wallet_holds WHEN OLD.state='held' AND NEW.state='pending'":
       'INSERT ON deliveries';
@@ -1295,7 +1310,7 @@ async function meterRestart(t, missing) {
   });
   const hold=checkHeld();
   assert.equal(receipts(local).length,0);
-  if(!missing) {
+  if(!missing && !lookup) {
     for(let i=0;i<80 && !receipts(rescue).length;i++) await new Promise(r=>setTimeout(r,25));
     const saved=receipts(rescue);
     assert.deepEqual(saved.map(r=>[r.hold,r.payer,r.nonce]),[[hold.id,1,hold.nonce]]);
@@ -1303,12 +1318,60 @@ async function meterRestart(t, missing) {
     assert.deepEqual([log.token_source,log.output_tokens,log.actual_cost],['upstream',1500,1.5]);
     assert.doesNotMatch(saved[0].payload,/private-payer|private-answer/);
   } else assert.equal(receipts(rescue).length,0);
+  if(lookup){
+    assert.equal(traffic.length,1);
+    const post=traffic[0];
+    assert.deepEqual([post.method,post.url,post.auth,JSON.parse(post.raw).store,stored.model],
+      ['POST','/v1/chat/completions','Bearer fixture',true,model]);
+    const match=stored.metadata.bitapi_lookup;
+    assert.match(match,/^[a-f0-9]{32}$/);
+    assert.deepEqual(stored.metadata,{...metadata,bitapi_lookup:match});
+    // The receipt must be priced from the hold even if the live rate doubles.
+    await original.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:2000},token);
+  }
   await original.stop();
   for(const file of faults) withDb(file,db=>db.exec('DROP TRIGGER reject_meter'));
 
-  let otherToken;
+  async function secondPayer(api) {
+    const email='other-meter@example.org';
+    const uid=withDb(primary,db=>db.prepare("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) "+
+      "SELECT ?,password_hash,group_id,'fixture-other',unixepoch() FROM users WHERE id=1").run(email).lastInsertRowid);
+    await api('/api/admin/users/'+uid+'/balance',{amount:1,notes:'fixture'},token);
+    return (await api('/api/login',{...login,email})).token;
+  }
+  async function raceConfirmation(root,route,confirm) {
+    const attempts=await Promise.all(Array.from({length:8},()=>fetch(root+route,{
+      method:'POST',signal:AbortSignal.timeout(10000),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify(confirm)
+    }).then(async res=>{await res.text();return res.status})));
+    assert.deepEqual(attempts.sort(),[200,409,409,409,409,409,409,409]);
+  }
+  let otherToken,afterRecovery;
   for(let boot=0;boot<2;boot++){
     const {api,stop,root}=await start(options);
+    if(lookup && !boot) {
+      for(let i=0;i<240;i++){
+        if(traffic.length>1 && (ambiguous || (await api('/api/wallet?query='+id,null,token)).items[0].state==='settled')) break;
+        await new Promise(r=>setTimeout(r,25));
+      }
+      assert.equal(traffic.length,2);
+      if(ambiguous){
+        const review=await api('/api/ops/funds/1?view=missing',null,token);
+        assert.deepEqual(review.items.map(h=>[h.id,h.state,h.meter_missing,h.meter_lookup]),[[hold.id,'held',1,1]]);
+        assert.deepEqual([review.summary.meter_pending,review.summary.available],[true,0]);
+        assert.equal((await api('/api/ops/funds?queue=missing&request_id='+id,null,token)).total,1);
+        const route='/api/ops/funds/lookup/'+hold.id,confirm={user_id:1,request_id:id,confirm:true};
+        await api(route,confirm,await secondPayer(api),403);
+        await api(route,{...confirm,user_id:2},token,409);
+        assert.equal(traffic.length,2);
+        assert.equal(checkHeld().id,hold.id);
+        ambiguous=false;
+        await raceConfirmation(root,route,confirm);
+        assert.ok(traffic.length>=3);
+        await api(route,confirm,token,409);
+      }
+      afterRecovery=traffic.length;
+    }
     await send(api,key,id,409);
     const queue=await api('/api/ops/funds?queue=missing&request_id='+id,null,token);
     assert.equal(queue.total,missing?1:0);
@@ -1323,11 +1386,7 @@ async function meterRestart(t, missing) {
       }
       await send(api,key,'blocked-'+boot,503);
       if(!boot){
-        const email='other-meter@example.org';
-        const uid=withDb(primary,db=>db.prepare("INSERT INTO users(email,password_hash,group_id,aff_code,created_at) "+
-          "SELECT ?,password_hash,group_id,'fixture-other',unixepoch() FROM users WHERE id=1").run(email).lastInsertRowid);
-        await api('/api/admin/users/'+uid+'/balance',{amount:1,notes:'fixture'},token);
-        otherToken=(await api('/api/login',{...login,email})).token;
+        otherToken=await secondPayer(api);
         const other=(await api('/api/keys',{name:'other'},otherToken)).key;
         assert.match(await send(api,other,id),/\[DONE\]/);
       }
@@ -1341,6 +1400,12 @@ async function meterRestart(t, missing) {
         [-0.5,0.5,0,false,0]);
       assert.deepEqual(items.map(h=>[h.id,h.state,h.reserved,h.paid,h.output_tokens,h.debt_increase,h.debt]),
         [[hold.id,'settled',0.125,1.5,1500,0.5,0.5]]);
+      if(lookup){
+        assert.deepEqual([items[0].reconciliation_outcome,items[0].token_source,items[0].output_price],
+          ['upstream','upstream',1000]);
+        assert.doesNotMatch(JSON.stringify(items),/private-payer|private-answer|fixture-job|bitapi_lookup/);
+        assert.ok(!JSON.stringify(items).includes(stored.metadata.bitapi_lookup));
+      }
       const blocked=await send(api,key,'overdue-'+boot,402);
       assert.equal(blocked.detail.debt,0.5);
     }
@@ -1368,11 +1433,7 @@ async function meterRestart(t, missing) {
       await api(route,{...evidence,confirm:true,expected_cost:0.125},token,409);
       assert.equal(checkHeld().id,hold.id);
       const confirm={...evidence,confirm:true,expected_cost:preview.actual_cost};
-      const attempts=await Promise.all(Array.from({length:8},()=>fetch(root+route,{
-        method:'POST',signal:AbortSignal.timeout(10000),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-        body:JSON.stringify(confirm)
-      }).then(async res=>{await res.text();return res.status})));
-      assert.deepEqual(attempts.sort(),[200,409,409,409,409,409,409,409]);
+      await raceConfirmation(root,route,confirm);
       const result=await api('/api/wallet?query='+id,null,token);
       assert.deepEqual([result.summary.meter_missing,result.summary.debt,result.items[0].paid,result.items[0].token_source],
         [0,0.5,1.5,'manual']);
@@ -1385,11 +1446,119 @@ async function meterRestart(t, missing) {
       });
     }
     await stop();
+    if(lookup){
+      assert.equal(traffic.length,afterRecovery);
+      for(const request of traffic.slice(1)){
+        const url=new URL(request.url,'http://127.0.0.1:'+port);
+        assert.deepEqual([request.method,url.pathname,request.auth,request.raw],
+          ['GET','/v1/chat/completions','Bearer fixture','']);
+        assert.deepEqual([...url.searchParams].sort(),[['limit','2'],['metadata[bitapi_lookup]',stored.metadata.bitapi_lookup]]);
+      }
+    }
   }
 }
 
-test('meter rescue replays an overrun once across restarts', t=>meterRestart(t,false));
-test('meter missing preserves the payer hold across restarts', t=>meterRestart(t,true));
+test('meter rescue replays an overrun once across restarts', t=>meterRestart(t));
+test('meter missing preserves the payer hold across restarts', t=>meterRestart(t,{missing:true}));
+test('meter lookup recovers a stored Chat at its original price without replay', t=>meterRestart(t,{lookup:'auto'}));
+test('meter lookup leaves duplicate results for an authorized retry', t=>meterRestart(t,{lookup:'ambiguous'}));
+
+test('meter lookup requires caller consent and rebinds on 429 failover', async t=>{
+  const {start,listen,dir}=fixture(t);
+  const seen=[],nonces=new Set();
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const name=req.headers.authorization.slice('Bearer '.length),body=JSON.parse(raw);
+    // Capture the committed binding while each upstream attempt is active.
+    seen.push({name,body,hold:hold.get(body.messages[0].content)});
+    if(name.startsWith('first-')){
+      res.writeHead(429,{'content-type':'application/json'});
+      return res.end(JSON.stringify({error:{resets_in_seconds:600}}));
+    }
+    const {model,metadata}=body,usage={prompt_tokens:4,completion_tokens:2,total_tokens:6};
+    if(body.stream){
+      const event=v=>'data: '+JSON.stringify({model,metadata,...v})+'\n\n';
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      return res.end(event({choices:[{index:0,delta:{content:name}}]})+
+        event({choices:[{index:0,delta:{},finish_reason:'stop'}],usage})+'data: [DONE]\n\n');
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({model,metadata,usage,choices:Array.from({length:body.n||1},(_,index)=>({
+      index,message:{role:'assistant',content:name},finish_reason:'stop'
+    }))}));
+  }));
+  const login={email:'marker@example.org',password:'local-marker-fixture'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password,
+    BITAPI_STORED_CHAT_CHANNELS:'plain,forced,first-a,next-a,first-b'});
+  const {token}=await api('/api/login',login);
+  const routes=[['plain','ordinary'],['forced','override'],['first-a','both'],['next-a','both'],
+    ['first-b','first-only'],['next-b','first-only']];
+  for(const [name,model] of routes){
+    await api('/api/admin/channels',{name,models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+      api_key:name,account:{group_ids:[1]},param_override:name==='forced'?{store:true}:{}},token);
+    await api('/api/admin/channels/'+name+'/routing',{priority:name.startsWith('first-')?3:1,weight:1},token,200,'PATCH');
+  }
+  for(const model of new Set(routes.map(([,model])=>model))){
+    await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  }
+  const {key}=await api('/api/keys',{name:'marker'},token);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
+  const hold=db.prepare('SELECT id,state,quote FROM wallet_holds WHERE user_id=1 AND request_id=?');
+  const account=db.prepare('SELECT id FROM accounts WHERE channel=?');
+  async function send(id,model,options,plan){
+    const input={model,messages:[{role:'user',content:id}],temperature:0.4,max_tokens:25,...options};
+    const reply=await api('/v1/chat/completions',input,key,200,'POST',{'X-Request-ID':id});
+    const attempts=seen.splice(0),settled=hold.get(id);
+    assert.deepEqual(attempts.map(a=>a.name),plan.map(([name])=>name),id);
+    assert.equal(settled.state,'settled');
+    for(const [i,{name,body,hold:active}] of attempts.entries()){
+      assert.deepEqual([active.id,active.state],[settled.id,'held']);
+      const quote=JSON.parse(active.quote);
+      assert.deepEqual([body.model,body.messages,body.temperature,body.max_tokens,body.n,body.store],
+        [model,input.messages,0.4,25,input.n,name==='forced'?true:input.store]);
+      if(plan[i][1]){
+        const nonce=body.metadata.bitapi_lookup;
+        assert.match(nonce,/^[a-f0-9]{32}$/);
+        assert.ok(!nonces.has(nonce),'each dispatched attempt needs its own marker');
+        nonces.add(nonce);
+        assert.deepEqual(body.metadata,{...input.metadata,bitapi_lookup:nonce});
+        const proof=quote.lookup;
+        assert.deepEqual([proof.nonce,proof.channel,proof.account,proof.model,proof.meter_id],
+          [nonce,name,account.get(name).id,model,quote.meter_id]);
+        assert.ok(!JSON.stringify(reply).includes(nonce));
+      } else {
+        assert.deepEqual(body.metadata,input.metadata);
+        assert.equal(quote.lookup,undefined);
+      }
+    }
+    assert.deepEqual(JSON.parse(settled.quote).lookup,JSON.parse(attempts.at(-1).hold.quote).lookup);
+    const winner=attempts.at(-1).name;
+    if(input.stream){
+      assert.match(reply,/\[DONE\]/);
+      const events=reply.split(/\r?\n/).filter(line=>line.startsWith('data: {')).map(line=>JSON.parse(line.slice(6)));
+      assert.deepEqual(events.map(e=>e.metadata),[input.metadata,input.metadata]);
+      assert.equal(events[0].choices[0].delta.content,winner);
+    } else {
+      assert.deepEqual(reply.metadata,input.metadata);
+      assert.deepEqual(reply.choices.map(c=>c.message.content),Array(input.n||1).fill(winner));
+    }
+  }
+  try {
+    const metadata={project:'caller'},full=n=>Object.fromEntries(Array.from({length:n},(_,i)=>['key'+i,'value']));
+    for(const [id,options] of [
+      ['absent',{}],['disabled',{store:false,metadata}],['multi',{store:true,n:2,metadata}],
+      ['collision',{store:true,metadata:{...metadata,bitapi_lookup:'a'.repeat(32)}}],
+      ['full',{store:true,metadata:full(16)}],
+    ]) await send(id,'ordinary',options,[['plain',false]]);
+    await send('one-slot','ordinary',{store:true,n:1,metadata:full(15)},[['plain',true]]);
+    // An existing channel override still applies on the wire, but it cannot grant lookup consent.
+    await send('forced-default','override',{metadata},[['forced',false]]);
+    await send('forced-false','override',{store:false,metadata},[['forced',false]]);
+    await send('two-markers','both',{store:true,metadata,stream:true},[['first-a',true],['next-a',true]]);
+    await send('cleared','first-only',{store:true,metadata},[['first-b',true],['next-b',false]]);
+  } finally {db.close();}
+});
 
 test('storage admission blocks new usage without dropping billing data or writing rejection logs', async t => {
   const { start, listen } = fixture(t);
