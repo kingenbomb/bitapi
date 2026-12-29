@@ -143,29 +143,63 @@ fn error_reset(e: &Value, at: i64) -> Option<i64> {
         })
 }
 
-// A successful upgrade can precede many turns. Only use the failed turn's
-// own signal, never a quota snapshot from the original 101 response.
-pub(super) fn websocket_error(event: &Value, at: i64) -> Option<i64> {
+fn websocket_limited(event: &Value) -> bool {
     if failure_event(text(&event["type"])) != Some("error")
         && !event["error"].is_object()
         && !event["response"]["error"].is_object()
     {
-        return None;
+        return false;
     }
-    let error = [&event["error"], &event["response"]["error"]]
-        .into_iter()
-        .find(|e| e.is_object())
-        .unwrap_or(event);
-    let limited = [&event["status"], &error["status"], &error["code"]]
-        .into_iter()
-        .any(|v| int(v) == 429 || text(v).trim() == "429");
-    let code = text(&error["code"]).trim().to_ascii_lowercase();
-    let kind = text(&error["type"]).trim().to_ascii_lowercase();
-    let signal = [code.as_str(), kind.as_str()]
-        .into_iter()
-        .any(|s| s.starts_with("rate_limit") || s.starts_with("usage_limit"));
-    (limited || signal || code == "insufficient_quota")
-        .then(|| error_reset(error, at).unwrap_or(at + FALLBACK))
+    // The HTTP status can be on the envelope while the reset is on the
+    // nested error. An empty error wrapper must not mask response.error.
+    let details = [&event["error"], &event["response"]["error"], event];
+    let quota = |v: &Value| {
+        let code = text(v).trim().to_ascii_lowercase();
+        code.starts_with("rate_limit") || code.starts_with("usage_limit")
+    };
+    // Only nested types describe errors. The envelope type names an
+    // event, e.g. rate_limits.updated.
+    details[..2].iter().any(|error| quota(&error["type"]))
+        || details.into_iter().any(|error| {
+            [&error["status"], &error["status_code"], &error["code"]]
+                .into_iter()
+                .any(|v| int(v) == 429 || text(v).trim() == "429")
+                || quota(&error["code"])
+                || text(&error["code"])
+                    .trim()
+                    .eq_ignore_ascii_case("insufficient_quota")
+        })
+}
+
+// A successful upgrade can precede many turns. Only combine the failed
+// turn's own signals, never a quota snapshot from the original 101 response.
+#[derive(Default)]
+pub(super) struct WebsocketLimit {
+    first: Option<i64>,
+    reset: Option<i64>,
+}
+
+impl WebsocketLimit {
+    pub(super) fn observe(&mut self, event: &Value, now: i64) {
+        if !websocket_limited(event) {
+            return;
+        }
+        // A duplicate relative delay still describes the first rejection.
+        let at = *self.first.get_or_insert(now);
+        let reset = [&event["error"], &event["response"]["error"], event]
+            .into_iter()
+            .find_map(|error| error_reset(error, at));
+        self.reset = self.reset.max(reset);
+    }
+
+    pub(super) fn until(&self, finished: bool) -> Option<i64> {
+        // Protect the account during the one-second bare-error tail, but
+        // don't let a provisional 30s outrank an explicit shorter reset.
+        self.reset.or_else(|| {
+            self.first
+                .map(|at| at + if finished { FALLBACK } else { 1 })
+        })
+    }
 }
 
 pub(super) fn deadline(error: &Error) -> Option<i64> {
@@ -181,6 +215,34 @@ pub(super) fn deadline(error: &Error) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn websocket_error(event: &Value, at: i64) -> Option<i64> {
+        let mut limit = WebsocketLimit::default();
+        limit.observe(event, at);
+        limit.until(true)
+    }
+
+    #[test]
+    fn websocket_duplicate_limits_use_one_clock_and_prefer_explicit_resets() {
+        let at = 1_700_000_000;
+        for (first, last) in [(Some(5), None), (None, Some(5)), (Some(5), Some(5))] {
+            let mut limit = WebsocketLimit::default();
+            limit.observe(
+                &json!({"type":"error","status":429,"error":{
+                    "resets_in_seconds": first
+                }}),
+                at,
+            );
+            assert_eq!(limit.until(false), Some(at + first.unwrap_or(1)));
+            limit.observe(
+                &json!({"type":"response.failed","response":{"error":{
+                    "status_code":429,"resets_in_seconds":last
+                }}}),
+                at + 1,
+            );
+            assert_eq!(limit.until(true), Some(at + 5));
+        }
+    }
 
     #[test]
     fn websocket_rate_limits_require_a_signal_and_use_the_failed_turns_reset() {
@@ -203,6 +265,29 @@ mod tests {
         assert_eq!(websocket_error(&invalid, at), None);
         let snapshot = json!({"type":"rate_limits.updated","rate_limits":[{"remaining":0}]});
         assert_eq!(websocket_error(&snapshot, at), None);
+    }
+
+    #[test]
+    fn websocket_status_code_cools_only_the_failed_turn() {
+        let at = 1_700_000_000;
+        for event in [
+            json!({"type":"error","status_code":429,"error":{"resets_in_seconds":75}}),
+            json!({"type":"error","error":{"status_code":"429","resets_in_seconds":75}}),
+            json!({"type":"response.failed","error":{},"response":{
+                "error":{"status_code":429,"resets_in_seconds":75}
+            }}),
+        ] {
+            assert!(codex::terminal(&event).is_err());
+            assert_eq!(websocket_error(&event, at), Some(at + 75));
+        }
+        let invalid = json!({"type":"error","error":{"status_code":400,"message":"429"}});
+        assert_eq!(websocket_error(&invalid, at), None);
+        let snapshot = json!({"type":"rate_limits.updated","status_code":429});
+        assert_eq!(websocket_error(&snapshot, at), None);
+        assert_eq!(
+            websocket_error(&json!({"type":"rate_limits.updated","error":{}}), at),
+            None
+        );
     }
 
     #[test]

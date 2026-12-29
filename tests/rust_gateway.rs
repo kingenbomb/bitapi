@@ -6023,9 +6023,23 @@ async fn native_authorization_single_use_and_streaming() {
         let spark_hits = spark_requests.clone();
         let cache_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = cache_keys.clone();
+        let resume = Arc::new(Notify::new());
+        let waiting = resume.clone();
+        let dropped = Arc::new(Notify::new());
+        let closed = dropped.clone();
         let mock=spawn(Router::new()
+        .route("/resume-progress",post(move||async move{resume.notify_one()}))
+        .route("/progress-discarded",post(move||async move{
+            if tokio::time::timeout(std::time::Duration::from_secs(3),closed.notified()).await.is_ok() {
+                StatusCode::OK
+            } else {
+                StatusCode::REQUEST_TIMEOUT
+            }
+        }))
         .route("/responses",axum::routing::get(move|ws:axum::extract::ws::WebSocketUpgrade,h:HeaderMap|{
             let id=connections.fetch_add(1,Ordering::SeqCst);
+            let waiting=waiting.clone();
+            let dropped=dropped.clone();
             async move{
                 assert_eq!(h["authorization"],"Bearer fixture-renewed");
                 assert_eq!(h["chatgpt-account-id"],"demo-id");
@@ -6040,6 +6054,27 @@ async fn native_authorization_single_use_and_streaming() {
                         assert_eq!(payload["type"],"response.create");
                         if id>=3 { assert_eq!(payload["prompt_cache_key"], session); }
                         assert_eq!(payload["model"],"local");
+                        if id==0 && turn==2 {
+                            assert_eq!(payload["input"][0]["content"][0]["text"],"private-prompt");
+                            for event in [
+                                json!({"type":"response.in_progress","response":{"id":"resp_original","status":"in_progress",
+                                    "usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13,"note":"private-note"}}}),
+                                json!({"type":"response.output_text.delta","output_index":0,"delta":"private-output"}),
+                            ] {
+                                stream.send(Message::Text(event.to_string().into())).await.unwrap();
+                            }
+                            waiting.notified().await;
+                            // A different response must not inherit the original input counters.
+                            let end=json!({"type":"response.completed","response":{"id":"resp_unrelated","status":"completed",
+                                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"private-output"}]}],
+                                "usage":{"output_tokens":5,"total_tokens":15}}});
+                            stream.send(Message::Text(end.to_string().into())).await.unwrap();
+                            // A late reply on this connection cannot serve the next turn.
+                            if !matches!(stream.recv().await, Some(Ok(Message::Text(_)))) {
+                                dropped.notify_one();
+                            }
+                            break;
+                        }
                         if id==4 && turn==1 {
                             let error=json!({"type":"error","status":429,
                                 "error":{"code":"rate_limit_exceeded","resets_in_seconds":60}});
@@ -6063,9 +6098,26 @@ async fn native_authorization_single_use_and_streaming() {
                         let item=json!({"type":"function_call","call_id":"fn1","name":"store__lookup","arguments":"{}"});
                         let end=json!({"type":"response.completed","response":{"id":format!("resp_{id}_{turn}"),"status":"completed","output":[item],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}});
                         stream.send(Message::Text(end.to_string().into())).await.unwrap();
+                        if id==0 && turn==1 {
+                            // Must never fulfill the next call or count a second time.
+                            stream.send(Message::Text(end.to_string().into())).await.unwrap();
+                        }
                     }
                 })
             }
+        }))
+        .route("/responses/compact",post(|h:HeaderMap,Json(body):Json<Value>|async move{
+            assert_eq!(h["authorization"],"Bearer fixture-renewed");
+            assert_eq!(body["model"],"local");
+            let mut r=json!({"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"sample"}],
+                "usage":{"input_tokens":10,"output_tokens":5}});
+            match body["input"][0]["content"][0]["text"].as_str().unwrap() {
+                "compact-unfinished"=>r["status"]=json!("in_progress"),
+                "compact-empty"=>r["output"]=json!([]),
+                "compact-valid"=>(),
+                _=>panic!("unexpected compact request"),
+            }
+            Json(r)
         }))
         .route("/whoami",axum::routing::get(|h:HeaderMap|async move{
             assert_eq!(h["authorization"],"Bearer at-fake-fixture");
@@ -6497,6 +6549,7 @@ async fn native_authorization_single_use_and_streaming() {
             .contains("恢复")
     );
     verify_native_ws(&s, aid).await;
+    verify_native_compact(&s).await;
     verify_native_spark_probe_rpm(&s, aid).await;
     s.app
         .db
@@ -6558,6 +6611,145 @@ async fn verify_native_spark_probe_rpm(s: &TestSite, aid: i64) {
         probe("test").await.unwrap().status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+async fn verify_native_compact(s: &TestSite) {
+    let before = s.get("me").await["balance"].as_f64().unwrap();
+    for (rid, valid) in [
+        ("compact-unfinished", false),
+        ("compact-empty", false),
+        ("compact-valid", true),
+    ] {
+        let reply = s
+            .client
+            .post(format!("{}/v1/responses/compact", s.root))
+            .bearer_auth(&s.key)
+            .header("X-Request-ID", rid)
+            .json(&json!({"model":"local","input":rid,"max_output_tokens":12}))
+            .send()
+            .await
+            .unwrap();
+        if valid {
+            let result = value(reply).await;
+            assert_eq!(result["output"][0]["encrypted_content"], "sample");
+        } else {
+            assert_eq!(reply.status(), StatusCode::BAD_GATEWAY, "{rid}");
+        }
+        let page = s.get(&format!("usage?request_id={rid}")).await;
+        assert_eq!(page["total"], 1);
+        let log = &page["recent"][0];
+        let cost = if valid { 0.02 } else { 0. };
+        let reason = if valid { "done" } else { "error" };
+        assert_eq!(log["pricing_snapshot"]["end_reason"], reason, "{log}");
+        assert_eq!(log["token_source"], "upstream");
+        assert_eq!(log["input_tokens"], 10);
+        assert_eq!(log["output_tokens"], 5);
+        close(&log["actual_cost"], cost);
+        let billing = s.get("billing").await;
+        close(&billing["balance"], before - cost);
+        close(&billing["reserved"], 0.);
+    }
+}
+
+async fn verify_native_progress(s: &TestSite, socket: &mut ResponseSocket) {
+    use futures_util::{SinkExt, StreamExt};
+    use rusqlite::OptionalExtension;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::Message;
+
+    async fn receive(socket: &mut ResponseSocket) -> Value {
+        let frame = timeout(Duration::from_secs(6), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    let before = s.get("me").await["balance"].as_f64().unwrap();
+    let turn = json!({"type":"response.create","model":"local","input":"private-prompt","max_output_tokens":12});
+    socket
+        .send(Message::Text(turn.to_string().into()))
+        .await
+        .unwrap();
+    let partial = receive(socket).await;
+    assert_eq!(partial["response"]["id"], "resp_original", "{partial}");
+    let delta = receive(socket).await;
+    assert_eq!(delta["delta"], "private-output", "{delta}");
+
+    // This is the sole outstanding turn. The original hold must remain
+    // untouched until the final frame, even with both token counts known.
+    let hold = s
+        .app
+        .db
+        .run(|c| {
+            db::one(
+                c,
+                "SELECT id,request_id,json_extract(quote,'$.meter_id') nonce FROM wallet_holds
+                 WHERE user_id=1 AND state='held' AND payload IS NULL AND released_at IS NULL",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    let id = hold["id"].as_i64().unwrap();
+    let rid = hold["request_id"].as_str().unwrap();
+    let nonce = hold["nonce"].as_str().unwrap();
+    let journal = rusqlite::Connection::open_with_flags(
+        s._dir.path().join("temp.db.meter.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let progress = || {
+        journal
+            .query_row(
+                "SELECT payload FROM meter_progress WHERE hold=? AND payer=1 AND nonce=?",
+                rusqlite::params![id, nonce],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap()
+    };
+    let raw = progress().expect("WebSocket usage must be durable before forwarding");
+    let saved: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["phase"], "partial");
+    assert_eq!(saved["request_id"], rid);
+    assert_eq!(saved["response_id"], "resp_original");
+    assert_eq!(saved["usage"]["input_tokens"], 10);
+    assert_eq!(saved["usage"]["output_tokens"], 3);
+    assert!(!raw.contains("private-") && !raw.contains("fixture-renewed"));
+    assert_eq!(s.get(&format!("usage?request_id={rid}")).await["total"], 0);
+    close(&s.get("me").await["balance"], before);
+    let mock = std::env::var("BITAPI_GPT_BASE_URL").unwrap();
+    s.client
+        .post(format!("{mock}/resume-progress"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let error = receive(socket).await;
+    assert_eq!(error["type"], "error", "{error}");
+    s.client
+        .post(format!("{mock}/progress-discarded"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let page = s.get(&format!("usage?request_id={rid}")).await;
+    assert_eq!(page["total"], 1);
+    let log = &page["recent"][0];
+    assert_eq!(log["pricing_snapshot"]["end_reason"], "error", "{log}");
+    assert_eq!(log["token_source"], "upstream");
+    assert_eq!(log["input_tokens"], 10);
+    assert_eq!(log["output_tokens"], 3);
+    close(&log["actual_cost"], 0.);
+    let billing = s.get("billing").await;
+    close(&billing["balance"], before);
+    close(&billing["reserved"], 0.);
+    assert!(progress().is_none());
 }
 
 async fn verify_native_ws(s: &TestSite, aid: i64) {
@@ -6645,13 +6837,17 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
             assert_eq!(result["output"][0]["namespace"], "store");
             assert_eq!(result["output"][0]["name"], "lookup");
         }
+        if expected[1] == "resp_0_2" {
+            verify_native_progress(s, &mut socket).await;
+        }
         if mode == "ctx_pool" {
             close(&s.get("me").await["balance"], before - 0.08);
         }
     }
     close(&s.get("me").await["balance"], before - 0.12);
     let holds = s.get("wallet?view=holds").await;
-    for h in &holds["items"].as_array().unwrap()[..6] {
+    // Six completed turns and the failed third turn on the first socket.
+    for h in &holds["items"].as_array().unwrap()[..7] {
         assert_eq!(h["output_estimate"], 32);
         assert_eq!(h["output_limit"], Value::Null);
         assert_eq!(h["ignored_output_limit"], 12);

@@ -46,6 +46,14 @@ Anthropic 的 5 小时和 7 天统一窗口在 `status` 为 `rejected`、`utiliz
 
 原生 GPT 的 WebSocket 默认关闭。在号池中编辑账号，选择「跨轮重连」可逐轮建立上游连接，选择「保持上游连接」只在同一客户端连接内复用。切换会话、账号、凭据、代理或覆盖请求头时重新连接。网页专用生图和部分自定义传输选项不受支持。生图请使用支持该能力的兼容渠道。运行 `cargo test --locked --test rust_gateway native_authorization_single_use_and_streaming` 可用本地模拟服务检查会话隔离、连接复用和扣费。
 
+## 原生 Responses 的计量进度
+
+GPT 原生请求维持 `store:false`。OpenAI 的 [请求 ID](https://developers.openai.com/api/reference/overview) 可用于排查，[读取响应](https://developers.openai.com/api/reference/resources/responses/methods/retrieve/) 需要上游仍可读取的响应和对应的 `response_id`。网关不以请求 ID 代替响应 ID，不重放生成请求，也不把账号总用量分摊给单次调用。
+
+自有账号的原生 Responses 在接收响应头和解析事件时保存进度，包括非流式调用在网关内部读取的流。响应 ID 来自响应对象或事件的 `response_id`。输出项 ID、事件 ID 和上一次响应的 ID 均不用于合并用量。同一轮上游响应 ID 发生冲突时按失败处理，WebSocket 连接停止复用。压缩响应仍在排队、处理中或输出列表为空时返回错误。
+
+管理员查看 `GET /api/ops/funds/{user_id}?view=missing` 或 `view=holds` 时，缺失行可带 `native_progress`。字段包括记录时间 `at`（Unix 秒）、渠道 `channel`、账号 `account_id`、可选的 `upstream_request_id`、`response_id`、`usage` 和阶段 `phase`。阶段为开始、部分计量、收到结束事件、失败或标识冲突，分别对应 `started`、`partial`、`terminal`、`failed`、`conflict`。超出 JavaScript 安全整数范围的账号编号以字符串返回。个人钱包和非管理员视图不返回该对象。
+
 ## 已存储的 Chat 查回
 
 仅对启用 `BITAPI_STORED_CHAT_CHANNELS` 的自有普通 OpenAI 渠道，且客户端显式请求 `POST /v1/chat/completions`、`store:true`、单份回答时建立关联。最终出站也必须保留存储设置。元数据有空位且未占用 `bitapi_lookup` 时，按次加入随机标识，回显时移除该标识。明确拒绝后改道会在下一次派发前更新关联。贡献账号、挂载账号、启用请求钩子的调用、原生 GPT 和 Responses 不参加。

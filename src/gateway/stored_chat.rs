@@ -137,15 +137,10 @@ impl Recovery {
             ),
             [id],
         )?;
-        let uid = int(&h["user_id"]);
-        if h.is_null()
-            || manual.is_some_and(|b| {
-                b["request_id"] != h["request_id"]
-                    || (b["user_id"] != uid && b["user_id"] != uid.to_string())
-            })
-        {
+        if h.is_null() || manual.is_some_and(|b| !wallet::reconcile::matches_hold(b, &h)) {
             return Err(Error::conflict("原预占不匹配或已处理，请刷新后核对"));
         }
+        let uid = int(&h["user_id"]);
         let mut quote = decode(&h["quote"], Value::Null);
         let proof = quote["lookup"].take();
         let channel = text(&proof["channel"]);

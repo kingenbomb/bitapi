@@ -54,8 +54,8 @@ function fixture(t) {
     const child = spawn(binary, [], { cwd: repo, env, windowsHide: true, stdio: ['ignore','pipe','pipe'] });
     let exited = false;
     const done = new Promise(resolve => child.once('close', code => { exited = true; resolve(code); }));
-    async function stop() {
-      if (!exited) child.kill('SIGTERM');
+    async function stop({force=false}={}) {
+      if (!exited) child.kill(force?'SIGKILL':'SIGTERM');
       await done;
     }
     cleanup.push(stop);
@@ -3629,6 +3629,225 @@ test('channel resets discard in-flight key checks even when timestamps have not 
     }
   } finally { db.close(); }
 });
+
+async function nativeMeterRestart(t,stream,loseFinal=false) {
+  const {start,listen,dir}=fixture(t);
+  const {DatabaseSync}=require('node:sqlite');
+  const primary=path.join(dir,'fixture.db'),local=primary+'.meter.sqlite3',rescue=primary+'.meter-rescue.sqlite3';
+  const model='fixture-native-progress',id='interrupted-native',calls=[];
+  const usage=(output,cached=20,reasoning=8)=>({input_tokens:100,output_tokens:output,total_tokens:100+output,
+    input_tokens_details:{cached_tokens:cached},output_tokens_details:{reasoning_tokens:reasoning}});
+  const first=usage(80,25,9),corrected=usage(64),verified=usage(100);
+  let active;
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    res.setHeader('Content-Type','application/json');
+    if(req.url==='/token')return res.end(JSON.stringify({access_token:'private-oauth',refresh_token:'private-refresh',
+      email:'mock@example.org',account_id:'mock-account',expires_in:3600}));
+    if(req.url.startsWith('/models'))return res.end(JSON.stringify({models:[{id:model}]}));
+    const body=JSON.parse(raw);
+    calls.push([req.url,body.stream,body.store]);
+    const responseId='resp_native_'+calls.length;
+    res.setHeader('x-request-id','req-native-'+calls.length);
+    res.setHeader('Content-Type','text/event-stream');
+    const emit=v=>res.write('data: '+JSON.stringify(v)+'\n\n');
+    const report=u=>emit({type:'response.in_progress',response:{status:'in_progress',
+      metadata:{note:'private-metadata'},usage:{...u,raw:'private-usage',
+        input_tokens_details:{...u.input_tokens_details,opaque:'private-input'},
+        output_tokens_details:{...u.output_tokens_details,text:'private-output'}}}});
+    emit({type:'response.created',response:{id:responseId,model,status:'in_progress',instructions:'private-instructions'}});
+    emit({type:'response.output_text.delta',output_index:0,content_index:0,delta:'private-answer'});
+    report(first);
+    active={
+      correct:()=>report(corrected),
+      complete:()=>{
+        emit({type:'response.completed',response:{id:responseId,model,status:'completed',usage:verified,
+          output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'private-answer'}]}]}});
+        res.end();
+      },
+    };
+    if(calls.length>2) setTimeout(active.complete,60);
+  }));
+  const mock='http://127.0.0.1:'+port,login={email:'native-meter@example.org',password:'local-fixture-test'};
+  const options={BITAPI_GPT_BASE_URL:mock,BITAPI_GPT_BACKEND_URL:mock,BITAPI_GPT_AUTHORIZE_URL:mock+'/auth',
+    BITAPI_GPT_TOKEN_URL:mock+'/token',BITAPI_GPT_MODELS:model};
+  const site=await start({...options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await site.api('/api/login',login);
+  const group=await site.api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  await site.api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await site.api('/api/admin/users/1/balance',{amount:1,notes:'fixture'},token);
+  const oauth='/api/admin/pool/oauth/gpt/';
+  const {session_id,auth_url}=await site.api(oauth+'start',{},token);
+  const params=new URL(auth_url).searchParams,callback=new URL(params.get('redirect_uri'));
+  callback.searchParams.set('state',params.get('state'));
+  callback.searchParams.set('code',params.get('code_challenge'));
+  const {account}=await site.api(oauth+'finish',{session_id,callback_url:callback.href},token);
+  await site.api('/api/admin/pool/accounts/'+account.id,{group_ids:[group.id]},token,200,'PATCH');
+  await site.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
+  const {key}=await site.api('/api/keys',{name:'native-meter',quota:1},token);
+  const request={model,stream,input:'private-prompt',max_output_tokens:125};
+  const send=(api,rid,code=200)=>api('/v1/responses',request,key,code,'POST',{'X-Request-ID':rid});
+  function read(file,sql,...args){
+    const db=new DatabaseSync(file,{readOnly:true,timeout:2000});
+    try {return db.prepare(sql).get(...args);} finally {db.close();}
+  }
+  function fault(enabled){
+    for(const file of [local,rescue]){
+      const db=new DatabaseSync(file,{timeout:2000});
+      try {
+        db.exec(enabled?"CREATE TRIGGER deny_progress BEFORE INSERT ON meter_progress BEGIN SELECT RAISE(ABORT,'fixture'); END":
+          'DROP TRIGGER deny_progress');
+      } finally {db.close();}
+    }
+  }
+  function finalFault(enabled) {
+    fault(enabled);
+    for(const file of [primary,local,rescue]){
+      const db=new DatabaseSync(file,{timeout:2000});
+      try {
+        const operation=file===primary?'UPDATE OF quote,state ON wallet_holds':'INSERT ON deliveries';
+        db.exec(enabled?"CREATE TRIGGER reject_final BEFORE "+operation+" BEGIN SELECT RAISE(ABORT,'fixture'); END":
+          'DROP TRIGGER reject_final');
+      } finally {db.close();}
+    }
+  }
+  const hold=rid=>read(primary,'SELECT id,state,quote FROM wallet_holds WHERE user_id=1 AND request_id=?',rid);
+  const journalSizes=()=>[local,rescue].map(file=>read(file,'SELECT count(*) n FROM meter_progress').n);
+  async function waitProgress(rid,expected,fallback=false){
+    for(let i=0;i<240;i++){
+      const h=hold(rid);
+      if(h){
+        assert.equal(h.state,'held');
+        const quote=JSON.parse(h.quote);
+        const row=read(local,'SELECT hold,payer,nonce,seq,payload FROM meter_progress WHERE hold=?',h.id);
+        const snapshot=fallback?quote.native_progress:row && JSON.parse(row.payload);
+        if(snapshot?.usage?.output_tokens===expected.output_tokens){
+          assert.deepEqual(snapshot.usage,expected);
+          assert.doesNotMatch(JSON.stringify(snapshot),/private-/);
+          if(fallback) assert.deepEqual(journalSizes(),[0,0]);
+          else assert.deepEqual([row.hold,row.payer,row.nonce,row.seq],[h.id,1,quote.meter_id,snapshot.seq]);
+          return {id:h.id,seq:snapshot.seq};
+        }
+      }
+      await new Promise(r=>setTimeout(r,25));
+    }
+    assert.fail('no durable native progress for '+rid+' at output '+expected.output_tokens);
+  }
+  // The collected request still uses an upstream stream. Reject only its
+  // progress writes on both volumes so the original hold must retain it.
+  if(!stream) fault(true);
+  const started=Math.floor(Date.now()/1000);
+  let original,status,partial='';
+  const interrupted=fetch(site.root+'/v1/responses',{method:'POST',signal:AbortSignal.timeout(15000),
+    headers:{Authorization:'Bearer '+key,'Content-Type':'application/json','X-Request-ID':id},
+    body:JSON.stringify(request)
+  }).then(async response=>{
+    status=response.status;
+    for await(const chunk of response.body) partial+=Buffer.from(chunk).toString();
+  }).then(()=>null,error=>error);
+  try {
+    original=await waitProgress(id,first,!stream);
+    active.correct();
+    const updated=await waitProgress(id,corrected,!stream);
+    assert.equal(updated.id,original.id);
+    assert.ok(updated.seq>original.seq);
+    if(stream) {
+      for(let i=0;i<80 && !partial.includes('private-answer');i++) await new Promise(r=>setTimeout(r,25));
+      assert.equal(status,200);
+      assert.match(partial,/private-answer/);
+    }
+    if(loseFinal) {
+      // Lose the terminal checkpoint and the complete receipt on all three
+      // stores after the earlier correction has already reached disk.
+      finalFault(true);
+      active.complete();
+      assert.equal(await interrupted,null);
+      assert.match(partial,/计费结算未完成/);
+      assert.doesNotMatch(partial,/response\.completed/);
+      assert.equal(hold(id).state,'held');
+      assert.deepEqual([local,rescue].map(file=>read(file,'SELECT count(*) n FROM deliveries').n),[0,0]);
+    }
+  } finally {
+    // SIGTERM drains active responses on Unix, which would mask a crash.
+    await site.stop({force:true});
+  }
+  const interruption=await interrupted;
+  if(loseFinal) finalFault(false);
+  else assert.ok(interruption && interruption.name!=='TimeoutError');
+  if(!stream) assert.equal(partial,'');
+  if(!stream) fault(false);
+  const {api,stop,root:siteAfter}=await start(options);
+  const admin=await api('/api/ops/funds/1?view=missing',null,token);
+  assert.deepEqual(admin.items.map(r=>[r.id,r.request_id,r.state,r.meter_missing]),[[original.id,id,'held',1]]);
+  const progress=admin.items[0].native_progress;
+  assert.ok(Number.isSafeInteger(progress.at) && progress.at>=started && progress.at<=Math.floor(Date.now()/1000));
+  assert.deepEqual(progress,{at:progress.at,channel:'gpt',account_id:account.id,upstream_request_id:'req-native-1',
+    response_id:'resp_native_1',phase:'partial',usage:corrected});
+  assert.doesNotMatch(JSON.stringify(admin),/private-/);
+  const mine=await api('/api/wallet?view=missing',null,token);
+  assert.deepEqual(mine.items.map(r=>[r.id,r.state]),[[original.id,'held']]);
+  assert.doesNotMatch(JSON.stringify(mine),/native_progress|req-native-1|resp_native_1|private-/);
+  assert.deepEqual([mine.summary.balance,mine.summary.available,mine.summary.meter_pending,mine.summary.meter_missing],
+    [1,0,true,1]);
+  assert.deepEqual(journalSizes(),[0,0]);
+  await send(api,id,409);
+  await send(api,'native-blocked',503);
+  assert.deepEqual(calls,[['/responses',true,false]]);
+  const debits=()=>read(primary,"SELECT count(*) n FROM credit_ledger WHERE user_id=1 AND reason='usage'").n;
+  assert.equal(debits(),0);
+  assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,0);
+  // A later, separately verified receipt supersedes the partial observation.
+  const route='/api/ops/funds/reconcile/'+original.id;
+  const evidence={user_id:1,request_id:id,outcome:'measured',units:1,confirm:false,usage:verified,reference:'fixture-final'};
+  const preview=await api(route,evidence,token);
+  assert.deepEqual([preview.output_tokens,preview.paid,preview.confirmed],[100,0.1,false]);
+  assert.equal(debits(),0);
+  const confirm={...evidence,confirm:true,expected_cost:preview.actual_cost};
+  await api(route,confirm,token);
+  await api(route,confirm,token,409);
+  const recovered=await api('/api/wallet?query='+id,null,token);
+  assert.deepEqual(recovered.items.map(r=>[r.id,r.state,r.output_tokens,r.token_source,r.paid]),
+    [[original.id,'settled',100,'manual',0.1]]);
+  assert.deepEqual([debits(),recovered.summary.meter_missing,recovered.summary.balance],[1,0,0.9]);
+  assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,0.1);
+  const normal=send(api,'native-normal').then(reply=>({reply}),error=>({error}));
+  try {
+    await waitProgress('native-normal',first);
+    active.complete();
+    const {reply,error}=await normal;
+    if(error) throw error;
+    if(stream) assert.match(reply,/response\.completed/);
+    else assert.equal(reply.usage.output_tokens,100);
+    assert.deepEqual(journalSizes(),[0,0]);
+    assert.equal(JSON.parse(hold('native-normal').quote).native_progress,undefined);
+    assert.deepEqual([calls.length,debits(),(await api('/api/billing',null,token)).balance],[2,2,0.8]);
+    if(stream && !loseFinal) {
+      // Six more ten-cent receipts. Binary addition used to leave the
+      // reported spend and key limit just below the exact ledger sum.
+      const statuses=await Promise.all(Array.from({length:12},async(_,i)=>{
+        const r=await fetch(siteAfter+'/v1/responses',{method:'POST',signal:AbortSignal.timeout(15000),
+          headers:{Authorization:'Bearer '+key,'Content-Type':'application/json','X-Request-ID':'native-parallel-'+(i%6)},
+          body:JSON.stringify(request)});
+        const answer=await r.text();
+        if(r.status===200) assert.match(answer,/response\.completed/);
+        return r.status;
+      }));
+      assert.deepEqual(statuses.sort(),[200,200,200,200,200,200,409,409,409,409,409,409]);
+      assert.deepEqual([calls.length,debits(),...journalSizes()],[8,8,0,0]);
+      const user=read(primary,'SELECT balance,total_spent FROM users WHERE id=1');
+      assert.deepEqual([user.balance,user.total_spent,(await api('/api/keys',null,token)).keys[0].used_quota],
+        [0.2,0.8,0.8]);
+    }
+  } finally {
+    await stop({force:true});
+    await normal;
+  }
+}
+
+test('native meter retains only corrected GPT progress across a forced restart', t=>nativeMeterRestart(t,true));
+test('native meter falls back to the primary for interrupted collected GPT', t=>nativeMeterRestart(t,false));
+test('native meter keeps the last durable observation when every final write fails', t=>nativeMeterRestart(t,true,true));
 
 test('native GPT preserves HTTP caps and isolates unbounded usage from other wallet callers', async t => {
   const {start,listen}=fixture(t);

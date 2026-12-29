@@ -3,6 +3,8 @@ use crate::protocol::{Bridge, Wire};
 mod codex;
 pub(crate) mod cooldown;
 pub(crate) mod diagnostics;
+mod progress;
+pub(crate) use progress::native_progress_usage;
 pub(crate) mod responses;
 pub(crate) mod scheduler;
 
@@ -1494,13 +1496,13 @@ impl RequestState {
         mut bridge: Bridge,
         mut hooks: market::hooks::Chain,
         native: Option<Wire>,
+        mut response_usage: codex::StreamUsage,
     ) {
         const SEND_TIMEOUT: Duration = Duration::from_secs(30);
         let names = res.extensions_mut().remove::<codex::Namespaces>();
         let mut stream = res.bytes_stream();
         let mut parser = Events::default();
         let mut decoder = codex::Decoder::default();
-        let mut response_usage = codex::StreamUsage::default();
         let mut delivered = codex::DeliveredOutput::default();
         let mut accepted_len = 0;
         let mut accepted_chat = (!hooks.is_empty()).then(String::new);
@@ -1536,10 +1538,12 @@ impl RequestState {
                     }
                 };
                 let done = if let Some(wire) = native {
-                    if !self.shared {
-                        response_usage.observe(&mut value);
-                    }
-                    let done = match codex::terminal(&value) {
+                    let status = if self.shared {
+                        codex::terminal(&value)
+                    } else {
+                        response_usage.observe(&mut value).await
+                    };
+                    let done = match status {
                         Ok(v) => v,
                         Err(e) => {
                             bare_error = value["type"] == "error" && value["response"].is_null();
@@ -2395,7 +2399,7 @@ struct UpstreamTrace {
     retry_usage: Option<usage::Trace>,
     cache_writes: usage::CacheWrites,
 }
-fn valid_upstream_id(s: &str) -> bool {
+pub(crate) fn valid_upstream_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 160
         && s.bytes()
@@ -3095,6 +3099,13 @@ async fn forward(
     }
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
+    // Bind only an accepted attempt. A rejection may still select a different account.
+    let mut observed = codex::StreamUsage::default();
+    if response.is_ok() && (native.is_some() || kind == "compact") {
+        observed
+            .start(&app, &ticket, &route, trace.id.as_deref())
+            .await;
+    }
     let mut ctx = RequestState {
         lookup_nonce: lookup,
         delivered_choices: Default::default(),
@@ -3154,7 +3165,7 @@ async fn forward(
         let sse = codex::is_event_stream(&res);
         if native.is_some() && !sse {
             let names = res.extensions_mut().remove::<codex::Namespaces>();
-            let v = match codex::collect(res).await {
+            let v = match codex::collect_tracked(res, &mut observed).await {
                 Ok(v) => v,
                 Err(e) => {
                     ctx.upstream_failure = true;
@@ -3184,7 +3195,7 @@ async fn forward(
         // does not poll the child until after Axum has drained its connections.
         let task = request.task.clone();
         tokio::spawn(async move {
-            ctx.stream(res, tx, bridge, hooks, native).await;
+            ctx.stream(res, tx, bridge, hooks, native, observed).await;
             drop(task);
         });
         return Ok((
@@ -3198,8 +3209,9 @@ async fn forward(
             .into_response());
     }
     let names = res.extensions_mut().remove::<codex::Namespaces>();
-    let mut v = if upstream_responses {
-        match codex::collect(res).await {
+    let collect_responses = native.is_some() && kind != "compact";
+    let mut v = if collect_responses {
+        match codex::collect_tracked(res, &mut observed).await {
             Ok(v) => v,
             Err(e) => {
                 ctx.upstream_failure = true;
@@ -3235,7 +3247,15 @@ async fn forward(
     if let Some(names) = names {
         names.restore(&mut v)
     }
-    if upstream_responses && !direct {
+    let invalid_compact = if kind == "compact" {
+        let valid = codex::validate_result(&v).is_ok()
+            && v["output"].as_array().is_some_and(|a| !a.is_empty());
+        observed.observe_result(&v, valid).await;
+        !valid
+    } else {
+        false
+    };
+    if collect_responses && !direct {
         v = match codex::completion(&v) {
             Ok(v) => v,
             Err(e) => return ctx.fail(e).await,
@@ -3251,7 +3271,7 @@ async fn forward(
         || kind == "speech"
         || kind == "predictions" && v["predictions"].is_null() && v["data"].is_null()
         || kind == "transcription" && !v["text"].is_string()
-        || kind == "compact" && !v["output"].is_array()
+        || invalid_compact
         || kind == "chat" && !direct && !v["choices"].as_array().is_some_and(|a| !a.is_empty())
         || matches!(kind, "image" | "embeddings" | "video")
             && !v["data"].as_array().is_some_and(|a| !a.is_empty())

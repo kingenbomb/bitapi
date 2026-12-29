@@ -2,6 +2,14 @@
 //! Only the original quote may supply a price. The reference stays private.
 use super::*;
 
+// The portal sends large IDs as canonical decimal strings. Both lookup
+// and manual review must bind to the same payer and original request.
+pub(crate) fn matches_hold(body: &Value, hold: &Value) -> bool {
+    let uid = int(&hold["user_id"]);
+    body["request_id"] == hold["request_id"]
+        && (body["user_id"] == uid || body["user_id"].as_str() == Some(uid.to_string().as_str()))
+}
+
 fn count(values: &[&Value]) -> Result<Option<i64>> {
     let mut result = None;
     for value in values.iter().filter(|v| !v.is_null()) {
@@ -250,9 +258,7 @@ fn review(c: &Connection, id: i64, actor: Option<i64>, evidence: Evidence) -> Re
         }
         match evidence {
             Evidence::Manual(b) => {
-                if b["request_id"] != rid
-                    || (b["user_id"] != uid && b["user_id"] != uid.to_string())
-                {
+                if !matches_hold(b, &h) {
                     return Err(Error::conflict("核对用户或请求号与原预占不符"));
                 }
                 if !matches!(outcome, "measured" | "no_charge") {

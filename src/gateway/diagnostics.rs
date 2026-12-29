@@ -313,7 +313,7 @@ async fn probe(
         }
         return Ok(json!({"ok":false,"error_code":code,"error":format!("上游返回 HTTP {code}")}));
     }
-    let data = if responses || (stream && r.provider == "gpt") {
+    let data = if responses || r.provider == "gpt" {
         let response = super::codex::identify(response, PROBE_LIMIT).await?;
         if stream && !super::codex::is_event_stream(&response) {
             return Ok(json!({"ok":false,"error":"上游未返回流式响应"}));
@@ -1689,8 +1689,7 @@ async fn generate(app: &App, r: &Route, prompt: &str) -> Result<Vec<Value>> {
     let payload = json!({"input":prompt,"tools":[{"type":"image_generation","quality":"low","output_format":"png"}],"tool_choice":{"type":"image_generation"}});
     let session_id = super::codex_cache_session(r, "admin-image-diagnostic");
     let res = codex::start(app, r, &json!({}), Some(&payload), false, &session_id, None).await?;
-    let result: Value = serde_json::from_slice(&read_response(res).await?)
-        .map_err(|_| Error::upstream("生图响应无效"))?;
+    let result = codex::collect(res).await?;
     let mut images = Vec::new();
     for item in result["output"]
         .as_array()

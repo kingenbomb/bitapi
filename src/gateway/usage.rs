@@ -74,8 +74,7 @@ impl Tail<'_> {
                         .ok_or_else(|| crate::Error::upstream("上游事件不是有效的 JSON 对象"))?;
                     match &mut self {
                         Self::Responses(observed) => {
-                            observed.observe(&mut value);
-                            match super::codex::terminal(&value) {
+                            match observed.observe(&mut value).await {
                                 Ok(true) => return Ok(()),
                                 Ok(false) => (),
                                 // Some providers emit error and response.failed

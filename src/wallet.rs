@@ -20,6 +20,14 @@ fn real(n: Decimal) -> Result<f64> {
     n.to_f64().ok_or_else(Error::internal)
 }
 
+fn add_money(before: f64, delta: f64) -> Result<f64> {
+    real(
+        money(before)?
+            .checked_add(money(delta)?)
+            .ok_or_else(Error::internal)?,
+    )
+}
+
 // Empty f64 sums otherwise serialize as -0.0 on the public JSON endpoints.
 pub(crate) fn total(values: impl Iterator<Item = f64>) -> f64 {
     values.reduce(|a, b| a + b).unwrap_or_default()
@@ -125,14 +133,13 @@ pub fn credit(
     if c.is_autocommit() || !amount.is_finite() {
         return Err(Error::internal());
     }
-    let before: f64 = c
-        .prepare_cached("SELECT balance FROM users WHERE id=?")?
-        .query_row([uid], |r| r.get(0))?;
-    let after = real(
-        money(before)?
-            .checked_add(money(amount)?)
-            .ok_or_else(Error::internal)?,
-    )?;
+    let (before, mut spent): (f64, Option<f64>) = c
+        .prepare_cached("SELECT balance,total_spent FROM users WHERE id=?")?
+        .query_row([uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let after = add_money(before, amount)?;
+    if reason == "usage" {
+        spent = spent.map(|n| add_money(n, -amount)).transpose()?;
+    }
     let changed = c.prepare_cached(
         "INSERT INTO credit_ledger(user_id,amount,reason,idem_key,meta,balance_after,created_at)
         VALUES(?,?,?,?,?,?,?)")?.execute(
@@ -142,9 +149,12 @@ pub fn credit(
         return Err(Error::conflict("无法写入流水"));
     }
     let id = c.last_insert_rowid();
-    let spent = if reason == "usage" { -amount } else { 0. };
-    c.prepare_cached("UPDATE users SET balance=?,total_spent=total_spent+? WHERE id=?")?
-        .execute(params![after, spent, uid])?;
+    if c.prepare_cached("UPDATE users SET balance=?,total_spent=? WHERE id=? AND balance=?")?
+        .execute(params![after, spent, uid, before])?
+        != 1
+    {
+        return Err(Error::conflict("余额已变更"));
+    }
     Ok(id)
 }
 
@@ -517,7 +527,7 @@ pub(crate) fn record_rejection(
 #[derive(Clone)]
 pub struct Ticket {
     pub id: i64,
-    meter_id: String,
+    pub(crate) meter_id: String,
     pub uid: i64,
     pub kid: i64,
     pub rid: String,
@@ -785,7 +795,7 @@ impl Ticket {
             if price["billing_mode"] != "free" && active["busy"] == 1 {
                 return Err(budget_busy());
             }
-            let used = num(&key["used_quota"]) + num(&active["amount"]);
+            let used = add_money(num(&key["used_quota"]), num(&active["amount"]))?;
             if used >= quota || used + estimate > quota + 1e-12 {
                 return Err(Error::payment(
                     "KEY_QUOTA_EXHAUSTED",
@@ -1316,14 +1326,19 @@ impl Ticket {
         // Recovery can commit after the pending event is durable but before
         // the original worker obtains the wallet lock. Return its receipt,
         // including any subsidy, before attempting any financial writes.
+        let member = int(&self.team["member_id"]);
         let hold = one(
             c,
             "SELECT h.state,h.paid,h.usage_id,h.released_at,
+                (SELECT k.used_quota FROM api_keys k WHERE k.id=?) key_spent,
+                (SELECT m.spent FROM team_members m WHERE m.id=?) member_spent,
                 CASE WHEN ?=1 THEN EXISTS(SELECT 1 FROM credit_ledger l
                     WHERE l.user_id=h.user_id AND l.idem_key=? AND l.reason='usage')
                 ELSE FALSE END legacy_debit
              FROM wallet_holds h WHERE h.id=? AND h.user_id=? AND h.request_id=?",
             params![
+                self.kid,
+                member,
                 i64::from(amount > 0.),
                 format!("usage:{}", self.rid),
                 self.id,
@@ -1425,15 +1440,28 @@ impl Ticket {
             return Err(Error::conflict("套餐预占缺失"));
         }
         let holder = self.team["holder_id"].as_i64().unwrap_or(self.uid);
-        if self.kid>0&&c.execute("UPDATE api_keys SET used_quota=used_quota+?,last_used_at=? WHERE id=? AND user_id=?",params![actual,at,self.kid,holder])?!=1{return Err(Error::conflict("密钥已变更"))}
+        // Compare the old counters in the same transaction. A conflicting
+        // update must roll back the usage log and debit together.
+        if self.kid > 0 {
+            let before = hold["key_spent"]
+                .as_f64()
+                .ok_or_else(|| Error::conflict("密钥已变更"))?;
+            if c.execute(
+                "UPDATE api_keys SET used_quota=?,last_used_at=? WHERE id=? AND user_id=? AND used_quota=?",
+                params![add_money(before, actual)?, at, self.kid, holder, before],
+            )? != 1 {
+                return Err(Error::conflict("密钥已变更"));
+            }
+        }
         if amount > 0.
             && !self.team.is_null()
             && c.execute(
-                "UPDATE team_members SET spent=spent+? WHERE id=? AND team_id=?",
+                "UPDATE team_members SET spent=? WHERE id=? AND team_id=? AND spent=?",
                 params![
-                    amount,
-                    int(&self.team["member_id"]),
-                    int(&self.team["team_id"])
+                    add_money(num(&hold["member_spent"]), amount)?,
+                    member,
+                    int(&self.team["team_id"]),
+                    num(&hold["member_spent"])
                 ],
             )? != 1
         {

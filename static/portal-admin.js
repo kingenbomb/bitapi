@@ -3086,26 +3086,33 @@
     </div>`,
   };
 
+  function useUserRecords(name,uid,read){
+    const {signal}=P.usePageSession();
+    const {saved,save}=recordPosition(name);
+    const list=useRecordList(({offset})=>{
+      if(uid==null)throw new Error("用户编号无效，无法查询记录");
+      return read(offset,signal);
+    },{});
+    if(saved.owner===uid)list.page.value=saved.page;
+    watch(list.data,()=>save({owner:uid,page:list.page.value}));
+    return {...list,recordTime,recordMoney,nf,compact:useCompactList()};
+  }
+
   // 订阅归使用人，充值订单归付款人。分开查询，避免把团队代付金额算作个人充值。
   const UserSubscriptions = {
     props:{userId:{type:[Number,String],required:true}},components:{Load},
     setup(props){
       const uid=P.userIdValue(props.userId);
-      const {signal}=P.usePageSession();
-      const {saved,save}=recordPosition("userSubscriptions");
-      const list=useRecordList(async({offset})=>{
-        if(uid==null)throw new Error("用户编号无效，无法查询订阅");
+      const list=useUserRecords("userSubscriptions",uid,async(offset,signal)=>{
         const data=await api("GET","/ops/commerce"+qs({view:"subscriptions",uid,offset}),undefined,{signal});
         P.restoreRowIds(data.items,["id","user_id"]);
         if(data.items.some(row=>row.user_id!==uid))throw new Error("订阅记录与当前用户不符，请刷新后重试");
         return data;
-      },{});
-      if(saved.owner===uid)list.page.value=saved.page;
-      watch(list.data,()=>save({owner:uid,page:list.page.value}));
+      });
       const subscriptions=id=>adminLink("trade",{section:"subscriptions",uid,...(id?{subscription_id:id}:{})});
       const recharges=adminLink("trade",{uid,kind:"recharge",status:"completed"});
       const {status,names}=window.BitCommerce;
-      return {...list,subscriptions,recharges,status,names,recordTime,recordMoney,nf,compact:useCompactList()};
+      return {...list,subscriptions,recharges,status,names};
     },
     template:`<section aria-label="用户订阅记录">
       <div class="admin-split">
@@ -3140,8 +3147,56 @@
     </section>`,
   };
 
+  const UserReferralHistory = {
+    props:{userId:{type:[Number,String],required:true}},components:{Load},
+    setup(props){
+      const owner=P.userIdValue(props.userId);
+      const list=useUserRecords("userReferralHistory",owner,async(offset,signal)=>{
+        const data=await api("GET","/admin/checkout/referrals"+qs({view:"tasks",owner,offset}),undefined,{signal});
+        P.restoreRowIds(data.items,["id","owner","revision","usage_id","ledger_id"]);
+        if(data.items.some(row=>row.owner!==owner))throw new Error("奖励记录与当前邀请人不符，请刷新后重试");
+        return data;
+      });
+      const history=adminLink("ledger",{user_id:owner,reason:"affiliate"});
+      return {...list,history,adminLink,ledgerLink,triggerName:window.BitCommerce.triggerName};
+    },
+    template:`<section aria-label="固定邀请奖励记录">
+      <div class="admin-split">
+        <b>固定奖励记录<span v-if="!loading&&!error"> · {{nf(data.total)}} 条</span></b>
+        <div class="record-actions">
+          <a class="console-text-link" :href="history">全部返利流水</a>
+          <n-button size="small" secondary :loading="loading" @click="reload">刷新记录</n-button>
+        </div>
+      </div>
+      <p class="catalog-meta">仅列出注册时生成的固定奖励任务。未生成任务的用户仍计入邀请人数。</p>
+      <Load :key="page" :loading="loading" :error="error" :on-retry="reload">
+        <div v-if="data.items?.length" class="admin-mobile-list">
+          <article v-for="row in data.items" :key="row.id">
+            <div class="admin-split">
+              <a class="console-text-link" :href="adminLink('users',{user_id:row.id})">受邀用户 #{{row.id}}</a>
+              <strong v-if="row.result==='credited'" class="record-in">已入账 {{recordMoney(row.amount)}}</strong>
+              <span v-else-if="row.result==='waiting'">等待触发 · 预计 {{recordMoney(row.amount)}}</span>
+              <span v-else-if="row.result==='capped'">已达人数上限，未发放</span>
+              <span v-else>状态未记录</span>
+            </div>
+            <small>任务创建于 {{recordTime(row.created_at)}} · {{triggerName[row.trigger]||'触发条件未记录'}} · {{row.revision===0?'默认规则':row.revision?'规则 #'+row.revision:'规则未记录'}}</small>
+            <div v-if="row.usage_id||row.ledger_id" class="admin-split">
+              <span v-if="row.usage_id">触发调用 #{{row.usage_id}}
+                <a class="console-text-link" :href="adminLink('logs',{user_id:row.id})">查看受邀人调用</a>
+              </span>
+              <a v-if="row.ledger_id" class="console-text-link" :href="ledgerLink(row.ledger_id,row.owner)">流水 #{{row.ledger_id}}</a>
+            </div>
+          </article>
+        </div>
+        <p v-else class="catalog-meta">该用户暂无固定奖励记录</p>
+        <n-pagination v-if="data.total>20" :page="page" :item-count="data.total" :page-size="20"
+          :page-slot="5" :simple="compact" :disabled="loading" @update:page="jump"/>
+      </Load>
+    </section>`,
+  };
+
   const Users = {
-    components: { Load, AdminIntro, Ledger, UserSubscriptions },
+    components: { Load, AdminIntro, Ledger, UserSubscriptions, UserReferralHistory },
     setup() {
       const {saved,save}=recordPosition("userDirectory");
       const rows = ref([]);
@@ -3476,7 +3531,7 @@
         {title:"用户编号",key:"id",width:94,render:r=>"#"+r.id},
         {title:"二次验证",key:"totp",width:92,render:r=>r.totp_enabled?"已开启":muted("未开启")},
         {title:"个人密钥",key:"keys",width:92,align:"right",render:r=>r.activity?nf(r.activity.keys):"—"},
-        {title:"邀请码",key:"code",width:116,render:r=>recordButton(r.custom_code||r.aff_code,()=>copy(r.custom_code||r.aff_code,"已复制邀请码"))},
+        {title:"邀请码",key:"code",width:116,render:r=>r.custom_code||r.aff_code?recordButton(r.custom_code||r.aff_code,()=>copy(r.custom_code||r.aff_code,"已复制邀请码")):"—"},
         {title:"邀请人",key:"inviter",width:100,render:r=>r.inviter_id?recordLink("#"+r.inviter_id,adminLink("users",{user_id:r.inviter_id})):"—"},
         {title:"操作",key:"act",width:110,fixed:"right",render:r=>h(UserActions,{row:r})},
       ];
@@ -3625,9 +3680,13 @@
         <div><span>邀请人数</span><b>{{cur.activity?nf(cur.activity.invited):'—'}}</b></div>
         <div><span>邀请奖励</span><b>{{cur.activity?recordMoney(cur.activity.rewards):'—'}}</b></div>
         <div><span>邀请人</span><a v-if="cur.inviter_id" :href="adminLink('users',{user_id:cur.inviter_id})">#{{cur.inviter_id}}</a><b v-else>无</b></div>
-        <div><span>分享邀请码</span><button class="admin-identity" @click="copy(cur.custom_code||cur.aff_code,'已复制邀请码')">{{cur.custom_code||cur.aff_code}} · 复制</button>
-          <a class="console-text-link" :href="referralLink(cur)">设置专属返利</a></div>
+        <div class="admin-split"><span>分享邀请码</span>
+          <button v-if="cur.custom_code||cur.aff_code" type="button" class="admin-identity" @click="copy(cur.custom_code||cur.aff_code,'已复制邀请码')">{{cur.custom_code||cur.aff_code}} · 复制</button>
+          <b v-else>未设置</b>
+          <a class="console-text-link" :href="referralLink(cur)">设置专属返利</a>
+        </div>
       </div>
+      <UserReferralHistory v-if="userTask==='referrals'" :key="cur.id" :user-id="cur.id"/>
       <div v-if="userTask==='groups'" class="admin-profile">
         <div><span>默认分组</span><n-select style="width:min(210px,60%)" :options="gopts" :value="cur.group_id" @update:value="v=>patch(cur,{group_id:v})"/></div>
         <div><span>生效分组</span><b>{{groupOf(cur)}}</b></div>

@@ -1,11 +1,15 @@
-//! A durable handoff, never a second ledger. Only frozen usage, never
-//! prompts, completions or credentials, crosses this boundary.
+//! A durable handoff, never a second ledger. Only frozen usage can be
+//! replayed. Interrupted stream observations are kept separately for review.
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+mod progress;
+
+const METER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(PartialEq)]
 struct Event {
@@ -71,6 +75,7 @@ struct Local {
     connection: rusqlite::Connection,
     rescue: rusqlite::Connection,
     rescued: BTreeSet<i64>,
+    progress: BTreeSet<String>,
     // A local write can fail while its primary handoff is still running.
     // Track it immediately so repair cannot miss the in-flight entry.
     unsaved: BTreeMap<(i64, i64), Arc<Event>>,
@@ -159,6 +164,7 @@ impl Journal {
         if id == rescue_id {
             return Err(Error::conflict("计量库与应急库不能使用同一份文件"));
         }
+        let progress = progress::nonces(&connection, &rescue)?;
         let waiting = events
             .into_values()
             .map(|event| {
@@ -178,6 +184,7 @@ impl Journal {
                 connection,
                 rescue,
                 rescued,
+                progress,
                 unsaved: BTreeMap::new(),
             }),
             waiting: Mutex::new(waiting),
@@ -205,7 +212,7 @@ impl Journal {
                 .map_err(|_| Error::internal())?;
         }
         let mut disk = rusqlite::Connection::open(path)?;
-        disk.busy_timeout(std::time::Duration::from_secs(2))?;
+        disk.busy_timeout(METER_BUSY_TIMEOUT)?;
         disk.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         let tx = disk.transaction()?;
         let empty = tx.query_row(
@@ -222,6 +229,11 @@ impl Journal {
             tx.execute("INSERT INTO journal VALUES(?)", [auth::random_hex::<16>()])?;
         }
         let id = Self::disk_id(&tx)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meter_progress(
+                hold INTEGER NOT NULL,payer INTEGER NOT NULL,nonce TEXT NOT NULL,
+                seq INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(hold,payer,nonce));",
+        )?;
         {
             let mut stmt = tx.prepare("SELECT hold,payer,nonce,payload FROM deliveries")?;
             let mut rows = stmt.query([])?;
@@ -267,15 +279,14 @@ impl Journal {
 
     pub(super) fn check_pending(&self, h: &Value, quote: &Value) -> Result<()> {
         let waiting = self.waiting.lock().map_err(|_| Error::internal())?;
-        if let Some(p) = waiting.get(&(int(&h["user_id"]), int(&h["id"]))) {
-            if !self.matches(quote)
+        if let Some(p) = waiting.get(&(int(&h["user_id"]), int(&h["id"])))
+            && (!self.matches(quote)
                 || quote["meter_id"] != p.event.nonce
-                || h["payload"] != p.event.payload
-            {
-                return Err(Error::conflict(
-                    "待结算记录与本地计量凭据不一致，请人工核对",
-                ));
-            }
+                || h["payload"] != p.event.payload)
+        {
+            return Err(Error::conflict(
+                "待结算记录与本地计量凭据不一致，请人工核对",
+            ));
         }
         drop(waiting);
         // The primary may be the only remaining copy after a successful ACK.
@@ -375,6 +386,9 @@ impl Journal {
             remove(&disk.rescue)?;
             disk.rescued.remove(&event.hold);
         }
+        if disk.progress.contains(&event.nonce) {
+            disk.clear_progress(event.hold, event.payer, &event.nonce, i64::MAX);
+        }
         disk.unsaved.remove(&(event.payer, event.hold));
         drop(disk);
         let mut waiting = self.waiting.lock().map_err(|_| Error::internal())?;
@@ -400,6 +414,7 @@ impl Journal {
                 rescue,
                 rescued,
                 unsaved,
+                ..
             } = &mut *disk;
             let save = |db: &mut rusqlite::Connection, id: &str| -> Result<()> {
                 let tx = db.transaction()?;
@@ -573,10 +588,11 @@ impl Journal {
 
     pub(crate) fn release_interrupted(&self, c: &Connection) -> Result<()> {
         self.recover(c)?;
+        let mut progress = self.interrupted_progress()?;
         write(c, |tx| {
             for h in rows(
                 tx,
-                "SELECT id,quote,usage_id,settled_at,payload IS NOT NULL AS has_payload
+                "SELECT id,user_id,request_id,quote,usage_id,settled_at,payload IS NOT NULL AS has_payload
                  FROM wallet_holds WHERE state='held' AND released_at IS NULL",
                 [],
             )? {
@@ -587,6 +603,7 @@ impl Journal {
                     "rescue_id",
                     "meter_missing",
                     "lookup",
+                    "native_progress",
                 ]
                 .iter()
                 .any(|field| quote.get(*field).is_some());
@@ -605,17 +622,38 @@ impl Journal {
                 // receipt. Legacy holds without a meter retain their contract.
                 if !tagged {
                     tx.execute("UPDATE wallet_holds SET state='released',released=reserved,released_at=?,release_reason='restart' WHERE id=? AND state='held' AND released_at IS NULL",params![now(),int(&h["id"])])?;
-                } else if quote["meter_missing"] != 1 {
+                } else {
+                    let missing = quote["meter_missing"] == 1;
+                    if !progress.merge(&h, &mut quote) && missing {
+                        continue;
+                    }
                     quote["meter_missing"] = json!(1);
-                    tx.execute("UPDATE wallet_holds SET quote=? WHERE id=? AND state='held' AND released_at IS NULL",params![quote.to_string(),int(&h["id"])])?;
-                    eprintln!(
-                        "bit-api: interrupted hold {} requires usage reconciliation",
-                        int(&h["id"])
-                    );
+                    if tx.execute(
+                        "UPDATE wallet_holds SET quote=? WHERE id=? AND user_id=? AND request_id=?
+                         AND quote=? AND state='held' AND released_at IS NULL AND payload IS NULL
+                         AND usage_id IS NULL AND settled_at IS NULL",
+                        params![
+                            quote.to_string(),
+                            int(&h["id"]),
+                            int(&h["user_id"]),
+                            text(&h["request_id"]),
+                            text(&h["quote"])
+                        ],
+                    )? != 1 {
+                        return Err(Error::conflict("在途预占已变化，拒绝覆盖计量参考"));
+                    }
+                    if !missing {
+                        eprintln!(
+                            "bit-api: interrupted hold {} requires usage reconciliation",
+                            int(&h["id"])
+                        );
+                    }
                 }
             }
             Ok(())
-        })
+        })?;
+        progress.acknowledge(self, c);
+        Ok(())
     }
 }
 
@@ -665,6 +703,134 @@ mod tests {
             journal: journal.clone(),
             event: Some(event.clone()),
         })
+    }
+
+    fn snapshot(seq: i64, tokens: i64) -> Value {
+        json!({
+            "seq":seq, "request_id":"receipt", "account_id":7, "channel":"渠道 A",
+            "phase":"partial", "response_id":"resp_123", "at":12,
+            "usage":{"input_tokens":tokens,"output_tokens_details":{"reasoning_tokens":0}}
+        })
+    }
+
+    fn progress_counts(journal: &Journal) -> Result<(i64, i64)> {
+        let disk = journal.disk.lock().unwrap();
+        let count = |c: &rusqlite::Connection| {
+            c.query_row("SELECT count(*) FROM meter_progress", [], |r| r.get(0))
+        };
+        Ok((count(&disk.connection)?, count(&disk.rescue)?))
+    }
+
+    #[test]
+    fn stream_progress_import_is_ordered_and_waits_for_commit_without_charging() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, journal, _) = fixture(dir.path())?;
+        let save = |seq, tokens| {
+            journal.save_progress(1, 1, "original", seq, &snapshot(seq, tokens).to_string())
+        };
+        save(2, 120)?;
+        save(2, 120)?;
+        assert!(save(1, 900).is_err());
+        assert!(save(2, 100).is_err());
+        let busy = rusqlite::Connection::open(dir.path().join("site.db.meter.sqlite3"))?;
+        busy.execute_batch("BEGIN IMMEDIATE")?;
+        save(4, 0)?;
+        {
+            let disk = journal.disk.lock().unwrap();
+            for c in [&disk.connection, &disk.rescue] {
+                assert_eq!(
+                    c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?,
+                    2000
+                );
+            }
+        }
+        let rescue = rusqlite::Connection::open(dir.path().join("site.db.meter-rescue.sqlite3"))?;
+        rescue.execute_batch("BEGIN IMMEDIATE")?;
+        assert!(save(5, 500).is_err());
+        rescue.execute_batch("ROLLBACK")?;
+        busy.execute_batch("ROLLBACK")?;
+        std::thread::scope(|scope| {
+            let writer = journal.disk.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(save(5, 500).is_err());
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(1));
+            drop(writer);
+            assert_eq!(result, Ok(true));
+        });
+        c.execute(
+            "UPDATE wallet_holds SET quote=json_set(quote,'$.native_progress',json(?))",
+            [snapshot(3, 90).to_string()],
+        )?;
+        c.execute_batch(
+            "CREATE TRIGGER block_copy BEFORE UPDATE ON wallet_holds
+             BEGIN SELECT RAISE(ABORT,'primary unavailable'); END;",
+        )?;
+        let reopened = Journal::open(&dir.path().join("site.db"))?;
+        assert!(!reopened.needs_recovery());
+        assert!(reopened.release_interrupted(&c).is_err());
+        assert_eq!(progress_counts(&reopened)?, (1, 1));
+        c.execute_batch("DROP TRIGGER block_copy")?;
+        reopened.release_interrupted(&c)?;
+        reopened.release_interrupted(&c)?;
+        let h = one(&c, "SELECT * FROM wallet_holds", [])?;
+        let quote = decode(&h["quote"], Value::Null);
+        assert_eq!(h["state"], "held");
+        assert!(h["payload"].is_null());
+        assert_eq!(quote["meter_missing"], 1);
+        assert_eq!(quote["native_progress"], snapshot(4, 0));
+        assert_eq!(progress_counts(&reopened)?, (0, 0));
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 0);
+        assert_eq!(num(&funds(&c, 1)?["balance"]), 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_progress_preserves_conflicts_and_never_competes_with_final_usage() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, journal, event) = fixture(dir.path())?;
+        let save =
+            |v: &Value| journal.save_progress(1, 1, "original", int(&v["seq"]), &v.to_string());
+        let mut bad = snapshot(1, 98);
+        bad["usage"]["text"] = json!("private");
+        assert!(save(&bad).is_err());
+        save(&snapshot(2, 98))?;
+        let mut different = snapshot(3, 200);
+        different["response_id"] = json!("resp_other");
+        assert!(save(&different).is_err());
+        journal.save_progress(1, 1, "other", 4, &snapshot(4, 999).to_string())?;
+        c.execute(
+            "UPDATE wallet_holds SET quote=json_set(quote,'$.native_progress',json(?))",
+            [snapshot(2, 90).to_string()],
+        )?;
+        journal.release_interrupted(&c)?;
+        let h = one(&c, "SELECT * FROM wallet_holds", [])?;
+        let quote = decode(&h["quote"], Value::Null);
+        assert_eq!(quote["native_progress"], snapshot(2, 90));
+        assert_eq!(quote["meter_missing"], 1);
+        assert_eq!(progress_counts(&journal)?, (2, 0));
+        drop(stage(&journal, &event)?);
+        let reopened = Journal::open(&dir.path().join("site.db"))?;
+        reopened.release_interrupted(&c)?;
+        assert_eq!(progress_counts(&reopened)?, (1, 0));
+        // Simulate a volume coming back with a stale row after final ACK.
+        reopened.save_progress(1, 1, "original", 3, &snapshot(3, 122).to_string())?;
+        assert_eq!(progress_counts(&reopened)?, (2, 0));
+        reopened.release_interrupted(&c)?;
+        assert_eq!(progress_counts(&reopened)?, (1, 0));
+        assert_eq!(
+            reopened.disk.lock().unwrap().connection.query_row(
+                "SELECT nonce FROM meter_progress",
+                [],
+                |r| r.get::<_, String>(0),
+            )?,
+            "other"
+        );
+        assert_eq!(scalar(&c, "SELECT count(*) FROM usage_logs", [])?, 1);
+        assert_eq!(scalar(&c, "SELECT input_tokens FROM usage_logs", [])?, 100);
+        assert_eq!(num(&funds(&c, 1)?["balance"]), 0.5);
+        Ok(())
     }
 
     #[test]

@@ -219,15 +219,74 @@ pub(super) fn usage(u: &Value) -> Value {
 // Responses providers can report cumulative usage on the event itself or
 // inside response, sometimes only before the terminal event.
 #[derive(Default)]
-pub(super) struct StreamUsage(Value);
+pub(super) struct StreamUsage {
+    latest: Value,
+    response_id: Option<String>,
+    recorder: Option<progress::Recorder>,
+}
+
+// A terminal frame is also checked here by the WebSocket transport before
+// the socket can be reused. Item IDs and event IDs live in different scopes.
+pub(super) fn bind_response_id(stored: &mut Option<String>, event: &Value) -> bool {
+    for id in [&event["response"]["id"], &event["response_id"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        match stored {
+            Some(old) if old != id => return false,
+            None => *stored = Some(id.to_owned()),
+            _ => (),
+        }
+    }
+    true
+}
 
 impl StreamUsage {
-    pub(super) fn observe(&mut self, event: &mut Value) {
+    pub(super) async fn start(
+        &mut self,
+        app: &App,
+        ticket: &Ticket,
+        route: &Route,
+        upstream_id: Option<&str>,
+    ) {
+        self.recorder = progress::Recorder::new(app, ticket, route, upstream_id);
+        if upstream_id.is_some() {
+            self.checkpoint("started").await;
+        }
+    }
+
+    async fn checkpoint(&mut self, phase: &'static str) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder
+                .observe(self.response_id.as_deref(), &self.latest, phase)
+                .await;
+        }
+    }
+
+    pub(super) async fn observe_result(&mut self, r: &Value, valid: bool) {
+        self.response_id = r["id"]
+            .as_str()
+            .filter(|id| valid_upstream_id(id))
+            .map(str::to_owned);
+        self.latest = r["usage"].clone();
+        self.checkpoint(if valid { "terminal" } else { "failed" })
+            .await;
+    }
+
+    pub(super) async fn observe(&mut self, event: &mut Value) -> Result<bool> {
+        let unbound = self.response_id.is_none();
+        if !bind_response_id(&mut self.response_id, event) {
+            self.checkpoint("conflict").await;
+            return Err(Error::upstream("上游响应标识不一致"));
+        }
+        let mut changed = unbound && self.response_id.is_some();
         for current in [&event["usage"], &event["response"]["usage"]] {
             if current.is_object() {
                 let mut next = current.clone();
-                super::usage::fill_missing(&mut next, &self.0);
-                self.0 = next;
+                super::usage::fill_missing(&mut next, &self.latest);
+                self.latest = next;
+                changed = true;
             }
         }
         // Incomplete counters stay incomplete. Only the settlement and
@@ -235,18 +294,26 @@ impl StreamUsage {
         if matches!(
             text(&event["type"]),
             "response.completed" | "response.incomplete" | "response.done"
-        ) && self.0.is_object()
+        ) && self.latest.is_object()
             && event["response"].is_object()
         {
             let target = &mut event["response"]["usage"];
             if target.is_null() || target.is_object() {
-                super::usage::fill_missing(target, &self.0);
+                super::usage::fill_missing(target, &self.latest);
             }
         }
+        let status = terminal(event);
+        match &status {
+            Ok(true) => self.checkpoint("terminal").await,
+            Err(_) => self.checkpoint("failed").await,
+            Ok(false) if changed => self.checkpoint("partial").await,
+            _ => (),
+        }
+        status
     }
 
     pub(super) fn interrupted(&self) -> Option<Value> {
-        self.0.is_object().then(|| usage(&self.0))
+        self.latest.is_object().then(|| usage(&self.latest))
     }
 }
 
@@ -510,7 +577,7 @@ pub(super) fn completion(r: &Value) -> Result<Value> {
         json!({"id":r["id"],"object":"chat.completion","model":r["model"],"created":r["created_at"],"choices":[{"index":0,"message":msg,"finish_reason":finish(r)}],"usage":usage(&r["usage"])}),
     )
 }
-fn validate_result(r: &Value) -> Result<()> {
+pub(super) fn validate_result(r: &Value) -> Result<()> {
     // Compatible providers may omit status. An explicit nonterminal state
     // must never become a successful reply just because output exists.
     check_provider_error(r)?;
@@ -727,26 +794,12 @@ pub(super) async fn start(
         );
         return Err(super::http_failure(res, error).await);
     }
-    if compact || body["stream"] == true {
-        if let Some(names) = names {
-            res.extensions_mut().insert(names);
-        }
-        return Ok(res);
-    }
-    let mut result = collect(res).await?;
+    // Return the original transport even for buffered callers. The gateway
+    // needs its request ID before the first byte and observes every frame.
     if let Some(names) = names {
-        names.restore(&mut result)
+        res.extensions_mut().insert(names);
     }
-    let v = if raw.is_some() {
-        result
-    } else {
-        completion(&result)?
-    };
-    Ok(axum::http::Response::builder()
-        .header("content-type", "application/json")
-        .body(reqwest::Body::from(v.to_string()))
-        .unwrap()
-        .into())
+    Ok(res)
 }
 // A provider can interleave choices and reuse a tool index across them.
 // Append in place so long responses do not recopy the entire reply per token.
@@ -1010,8 +1063,21 @@ pub(super) async fn collect(res: reqwest::Response) -> Result<Value> {
 }
 pub(super) async fn collect_limit(res: reqwest::Response, limit: usize) -> Result<Value> {
     let res = identify(res, limit).await?;
-    let mut observed = StreamUsage::default();
-    collect_measured(res, limit, &mut observed)
+    collect_checked(res, limit, &mut StreamUsage::default()).await
+}
+pub(super) async fn collect_tracked(
+    res: reqwest::Response,
+    observed: &mut StreamUsage,
+) -> Result<Value> {
+    let limit = 64 * 1024 * 1024;
+    collect_checked(identify(res, limit).await?, limit, observed).await
+}
+async fn collect_checked(
+    res: reqwest::Response,
+    limit: usize,
+    observed: &mut StreamUsage,
+) -> Result<Value> {
+    collect_measured(res, limit, observed)
         .await
         .map_err(|mut error| {
             if let Some(measured) = observed.interrupted() {
@@ -1027,10 +1093,11 @@ async fn collect_measured(
     usage: &mut StreamUsage,
 ) -> Result<Value> {
     if !is_event_stream(&res) {
-        let mut r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
+        let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
             .map_err(|_| invalid())?;
-        usage.observe(&mut r);
-        validate_result(&r)?;
+        let result = validate_result(&r);
+        usage.observe_result(&r, result.is_ok()).await;
+        result?;
         return Ok(r);
     }
     let mut src = res.bytes_stream();
@@ -1045,7 +1112,7 @@ async fn collect_measured(
         for (offset, &byte) in chunk.iter().enumerate() {
             if let Some(data) = parser.push(byte)? {
                 let mut event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
-                usage.observe(&mut event);
+                let done = usage.observe(&mut event).await;
                 if event["type"] == "error" && event["response"].is_null() {
                     let remaining = chunk.slice(offset + 1..);
                     // total already includes this chunk's unread suffix.
@@ -1054,7 +1121,7 @@ async fn collect_measured(
                         .read(&mut parser, remaining, &mut src, budget)
                         .await;
                 }
-                if terminal(&event)? {
+                if done? {
                     return Ok(event["response"].take());
                 }
             }

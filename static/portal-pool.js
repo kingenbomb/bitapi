@@ -921,12 +921,26 @@
             detail.error = "账号已保存，详情刷新失败。请重新打开账号详情。" + e.message;
         } finally { if (seq === detailRequestSeq) detail.loading = false; }
       };
+      const scheduleDisabled = row => busy.has(row.id) || loading.value || !!error.value;
       const setPaused = async (row, paused) => {
-        if (busy.has(row.id)) return;
+        if (scheduleDisabled(row)) return;
         busy.add(row.id);
         const body = { paused, expected_paused: row.paused, expected_group_ids: row.group_ids, ...keyExpectations(row) };
         try { await api("PATCH", root + "/accounts/" + row.id, body); }
-        catch (e) { msg.error(e.message); } finally { busy.delete(row.id); await reload(); }
+        catch (e) { msg.error(e.message); }
+        finally {
+          // The old row still supplies expected_paused until the list refreshes.
+          try { if (!destroyed) await reload(); }
+          finally { busy.delete(row.id); }
+        }
+      };
+      const scheduleProps = row => {
+        const disabled = scheduleDisabled(row);
+        return {
+          size: "small", value: !row.paused, "aria-label": row.name + "的调度开关",
+          loading: busy.has(row.id), disabled, "aria-disabled": disabled,
+          onUpdateValue: enabled => setPaused(row, !enabled),
+        };
       };
       const readBatchPreview = async (chosen, current) => {
         const targets = [];
@@ -1262,8 +1276,7 @@
         { title: "并发 / 上限", key: "concurrency", width: 140, sorter: true, render: r => stack(
           h("span", { style: MONO, class: { "admin-warning": atLimit(r.inflight,r.concurrency) } }, capacity(r.inflight,r.concurrency)),
           h("small", { class: { "admin-warning": atLimit(r.current_rpm,r.base_rpm) } }, "RPM " + capacity(r.current_rpm,r.base_rpm))) },
-        { title: "调度开关", key: "schedulable", width: 92, render: (r) => h(naive.NSwitch, { size: "small", value: !r.paused,
-          loading: busy.has(r.id), onUpdateValue: (v) => setPaused(r, !v), "aria-label": r.name + "的调度开关" }) },
+        { title: "调度开关", key: "schedulable", width: 92, render: r => h(naive.NSwitch, scheduleProps(r)) },
         { title: "累计用量", key: "total_usage", width: 190, render: (r) => r.channel_type === "gpt" ? gptTotal(r) : h("div", { class: "pool-usage-cell" }, [
           h("span", [h("small", "请求"), h("b", nf(r.total_usage.requests))]), h("span", [h("small", "Token"), h("b", compact(r.total_usage.tokens))]),
           h("span", { title: costCoverage(r.total_usage) + " · 官方原价 " + usd(r.total_usage.standard_cost) },
@@ -1341,7 +1354,7 @@
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
         reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, closeEditor, editorDirty, saveEditor,
         openBatch, runBatch, canRunBatch, openDetails, accountLogs, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
-        saveProxy, testProxy, proxyTests, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
+        saveProxy, testProxy, proxyTests, scheduleProps, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
     template: `
 <div class="pool-manager">
@@ -1435,6 +1448,7 @@
         </div>
         <p>#{{r.id}} · {{r.channel}} · {{TYPE[r.account_type] || r.account_type}}</p>
         <div class="admin-split"><span>{{stateLabel(r)}}</span><b :class="r.schedulable?'':'admin-warning'">{{r.schedulable?'可调度':'不可调度'}}</b></div>
+        <div class="admin-split"><span>调度开关</span><n-switch v-bind="scheduleProps(r)"/></div>
         <div v-if="r.upstream_limited" class="admin-split admin-warning"><span>{{limitReason(r)}}</span><span>限流至 {{clock(r.upstream_until)}}</span></div>
         <div class="admin-split">
           <span :class="{'admin-warning':atLimit(r.inflight,r.concurrency)}">并发 {{capacity(r.inflight,r.concurrency)}}</span>

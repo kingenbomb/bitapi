@@ -16,12 +16,105 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 struct Idle {
     key: [u8; 32],
     socket: Socket,
+    response_id: Option<String>,
 }
 #[derive(Default, Clone)]
 pub(crate) struct Session(Arc<tokio::sync::Mutex<Option<Idle>>>);
 
+struct TurnLimit<'a> {
+    app: &'a App,
+    route: &'a Route,
+    signals: cooldown::WebsocketLimit,
+    written: Option<i64>,
+}
+
+impl<'a> TurnLimit<'a> {
+    fn new(app: &'a App, route: &'a Route) -> Self {
+        Self {
+            app,
+            route,
+            signals: Default::default(),
+            written: None,
+        }
+    }
+
+    fn pending(&self, finished: bool) -> Option<i64> {
+        self.signals
+            .until(finished)
+            .filter(|t| Some(*t) > self.written)
+    }
+
+    async fn persist(&mut self, finished: bool) {
+        if let Some(until) = self.pending(finished) {
+            diagnostics::rejected(self.app, self.route, 429, Some(until)).await;
+            self.written = Some(until);
+        }
+    }
+}
+
+impl Drop for TurnLimit<'_> {
+    fn drop(&mut self) {
+        // A cancelled reader or an expired tail may never poll after yield.
+        // Finish a provisional cooldown even then, including during shutdown.
+        let Some(until) = self.pending(true) else {
+            return;
+        };
+        let (app, route) = (self.app.clone(), self.route.clone());
+        let task = app.gateway_shutdown.subscribe();
+        tokio::spawn(async move {
+            diagnostics::rejected(&app, &route, 429, Some(until)).await;
+            drop(task);
+        });
+    }
+}
+
 fn failed() -> Error {
     Error::upstream("上游 WebSocket 连接失败")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dropped_websocket_tail_finishes_fallback_without_shortening_other_turns() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn-limit.db");
+    let app = super::tests::gateway_test_app(&path);
+    let c = Connection::open(&path)?;
+    c.execute(
+        "INSERT INTO accounts(id,channel,identity,status) VALUES(57,'gpt','mock','active')",
+        [],
+    )?;
+    let route = Route {
+        provider: "gpt".into(),
+        name: "gpt".into(),
+        aid: 57,
+        identity: "mock".into(),
+        ..Route::default()
+    };
+    let deadline = || scalar(&c, "SELECT upstream_until FROM accounts WHERE id=57", []);
+    let at = now();
+    let bare = json!({"type":"error","status_code":429});
+    let mut turn = TurnLimit::new(&app, &route);
+    turn.signals.observe(&bare, at);
+    turn.persist(false).await;
+    assert_eq!(deadline()?, at + 1);
+    drop(turn);
+    timeout(Duration::from_secs(3), app.gateway_shutdown.closed())
+        .await
+        .unwrap();
+    assert_eq!(deadline()?, at + 30);
+
+    let mut next = TurnLimit::new(&app, &route);
+    next.signals.observe(&bare, at);
+    next.persist(false).await;
+    next.signals.observe(
+        &json!({"type":"response.failed","response":{
+            "error":{"status":429,"resets_in_seconds":5}
+        }}),
+        at,
+    );
+    next.persist(true).await;
+    assert_eq!(deadline()?, at + 30);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -124,9 +217,9 @@ impl Session {
         )
         .await?;
         let previous = self.0.lock().await.take();
-        let mut socket = match previous {
-            Some(idle) if keep && idle.key == key => idle.socket,
-            _ => connect(req).await?,
+        let (mut socket, previous_id) = match previous {
+            Some(idle) if keep && idle.key == key => (idle.socket, idle.response_id),
+            _ => (connect(req).await?, None),
         };
         payload["type"] = json!("response.create");
         let outbound = Message::Text(payload.to_string().into());
@@ -140,6 +233,8 @@ impl Session {
         let stream = async_stream::stream! {
             let mut deadline=Clock::now()+idle;
             let mut reusable = keep;
+            let mut response_id = None;
+            let mut limit = TurnLimit::new(&app, &route);
             while let Ok(Some(Ok(msg)))=timeout_at(deadline,socket.next()).await {
                 let parsed=match msg {
                     Message::Text(s)=>serde_json::from_str::<Value>(&s),
@@ -148,26 +243,36 @@ impl Session {
                     _=>continue,
                 };
                 let Ok(value)=parsed else {break};
+                // A duplicate terminal event can already be queued when the
+                // socket is checked out. It belongs to the previous receipt.
+                let done=codex::terminal(&value);
+                if matches!(done, Ok(true)) && let Some(id) = previous_id.as_deref()
+                    && value["response"]["id"].as_str() == Some(id)
+                    && value["response_id"].as_str().is_none_or(|other| other == id)
+                {
+                    continue;
+                }
+                reusable &= codex::bind_response_id(&mut response_id, &value);
                 // Let the common stream parser record any measured usage
                 // and translate the failure. Never reuse a failed socket.
-                let done=codex::terminal(&value);
                 let frame=Bytes::from(codex::frame(&value));
                 let Ok(done)=done else {
                     reusable = false;
-                    if let Some(until) = cooldown::websocket_error(&value, now()) {
-                        diagnostics::rejected(&app, &route, 429, Some(until)).await;
-                    }
+                    let bare = value["type"] == "error" && value["response"].is_null();
+                    limit.signals.observe(&value, now());
+                    limit.persist(!bare).await;
                     yield Ok::<_,std::io::Error>(frame);
                     // Only the bounded usage tail reader polls after a bare
                     // error. A following response.failed may carry the 429.
-                    if value["type"] == "error" && value["response"].is_null() {
+                    if bare {
                         continue;
                     }
                     break
                 };
                 if done {
+                    limit.persist(true).await;
                     if reusable {
-                        *session.0.lock().await=Some(Idle{key,socket});
+                        *session.0.lock().await=Some(Idle{key,socket,response_id});
                     }
                     yield Ok::<_,std::io::Error>(frame);
                     break
@@ -177,6 +282,7 @@ impl Session {
                 }
                 yield Ok::<_,std::io::Error>(frame);
             }
+            limit.persist(true).await;
         };
         Ok(axum::http::Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")

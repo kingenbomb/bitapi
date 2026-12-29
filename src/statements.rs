@@ -63,6 +63,41 @@ const HOLD_COLUMNS:&str=concat!("h.id,h.request_id,h.model,h.policy,h.created_at
     coalesce(u.actual_cost,json_extract(h.payload,'$.actual_cost')) rated,coalesce(u.token_source,json_extract(h.payload,'$.token_source')) token_source,
     coalesce(u.input_tokens,json_extract(h.payload,'$.input_tokens')) input_tokens,coalesce(u.output_tokens,json_extract(h.payload,'$.output_tokens')) output_tokens,
     coalesce(json_extract(u.pricing_snapshot,'$.units'),json_extract(h.payload,'$.pricing_snapshot.units')) actual_units");
+
+// Progress is advisory. Never forward the stored object or reuse it as a bill.
+fn native_progress(raw: &Value) -> Option<Value> {
+    let v = decode(raw, Value::Null);
+    let mut out = json!({});
+    if v["at"].is_i64() {
+        out["at"] = v["at"].clone();
+    }
+    for key in ["channel", "upstream_request_id", "response_id"] {
+        if v[key].is_string() && (key == "channel" || gateway::valid_upstream_id(text(&v[key]))) {
+            out[key] = v[key].clone();
+        }
+    }
+    if let Some(id) = v["account_id"]
+        .as_i64()
+        .or_else(|| text(&v["account_id"]).parse().ok())
+    {
+        out["account_id"] = if id.unsigned_abs() >= 1 << 53 {
+            json!(id.to_string())
+        } else {
+            json!(id)
+        };
+    }
+    if matches!(
+        text(&v["phase"]),
+        "started" | "partial" | "terminal" | "failed" | "conflict"
+    ) {
+        out["phase"] = v["phase"].clone();
+    }
+    if let Some(usage) = gateway::native_progress_usage(&v["usage"]) {
+        out["usage"] = usage;
+    }
+    (!out.as_object()?.is_empty()).then_some(out)
+}
+
 pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<Value> {
     let staff = actor.is_some();
     let view = match cx.query("view") {
@@ -128,11 +163,29 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         condition = "";
         extra = "";
         total = count(from, condition)?;
+    } else if matches!(view, "holds" | "missing")
+        && let Some(actor) = actor
+        && scalar(
+            &tx,
+            "SELECT count(*) FROM users WHERE id=? AND role='admin' AND status='active'",
+            [actor],
+        )? == 1
+    {
+        extra = concat!(
+            ",h.recovered_by,CASE WHEN ",
+            wallet::missing_meter_sql!(),
+            " THEN json_extract(h.quote,'$.native_progress') END progress_json"
+        );
     }
     let sql =
         format!("SELECT {cols}{extra} FROM {from}{condition} ORDER BY 1 DESC LIMIT 20 OFFSET ?3");
     let mut items = rows(&tx, &sql, params![uid, query, offset])?;
     for r in &mut items {
+        if let Some(raw) = r.as_object_mut().unwrap().remove("progress_json")
+            && let Some(progress) = native_progress(&raw)
+        {
+            r["native_progress"] = progress;
+        }
         match view {
             "ledger" => {
                 let meta = decode(
@@ -609,6 +662,87 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_admins_can_view_filtered_progress_on_missing_holds() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code,role,status) VALUES
+             (1,'payer@example.org','mock','payer','user','active'),
+             (2,'admin@example.org','mock','admin','admin','active'),
+             (3,'staff@example.org','mock','staff','user','active'),
+             (4,'former@example.org','mock','former','admin','disabled');",
+        )?;
+        let progress = json!({"phase":"partial","at":100,"channel":"source",
+            "account_id":9007199254740993_i64,"seq":4,"request_id":"internal",
+            "upstream_request_id":"provider","response_id":"resp_123",
+            "usage":{"input_tokens":20,"output_tokens":0,"private":"internal",
+                     "input_tokens_details":{"cached_tokens":10,"private":"internal"},
+                     "output_tokens_details":{"reasoning_tokens":0}}});
+        for (uid, missing) in [(1, 1), (1, 0), (3, 1)] {
+            c.execute(
+                "INSERT INTO wallet_holds(user_id,request_id,model,policy,quote,created_at,
+                    units,estimate,reserved,gift_reserved,key_reserved,state)
+                 VALUES(?,?,'demo','balance',?,1,1,0,0,0,0,'held')",
+                params![
+                    uid,
+                    format!("request-{missing}"),
+                    json!({"meter_missing":missing,"native_progress":progress}).to_string()
+                ],
+            )?;
+        }
+        let page = |actor: Option<i64>, view: &str| {
+            read(
+                &c,
+                &Call {
+                    method: "GET".into(),
+                    path: if actor.is_some() {
+                        "/api/ops/funds/1"
+                    } else {
+                        "/api/wallet"
+                    }
+                    .into(),
+                    q: [("view".into(), view.into())].into(),
+                    headers: Default::default(),
+                    ip: [127, 0, 0, 1].into(),
+                    body: Value::Null,
+                    models: vec![],
+                    session_uid: None,
+                    audio: None,
+                    image_edit: None,
+                    upstream_ws: None,
+                },
+                1,
+                actor,
+            )
+        };
+        for view in ["missing", "holds"] {
+            let result = page(Some(2), view)?;
+            let items = result["items"].as_array().unwrap();
+            assert_eq!(items.len(), if view == "holds" { 2 } else { 1 });
+            if view == "holds" {
+                assert!(items[0].get("native_progress").is_none());
+            }
+            assert_eq!(
+                items.last().unwrap()["native_progress"],
+                json!({
+                    "phase":"partial","at":100,"channel":"source","account_id":"9007199254740993",
+                    "upstream_request_id":"provider","response_id":"resp_123",
+                    "usage":{"input_tokens":20,"output_tokens":0,
+                             "input_tokens_details":{"cached_tokens":10},
+                             "output_tokens_details":{"reasoning_tokens":0}}
+                })
+            );
+            assert!(!result.to_string().contains("internal"));
+            for actor in [None, Some(3), Some(4)] {
+                let hidden = page(actor, view)?.to_string();
+                assert!(!hidden.contains("native_progress"));
+                assert!(!hidden.contains("resp_123"));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn commerce_keeps_large_subjects_and_linked_records_distinct() -> Result<()> {

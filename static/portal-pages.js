@@ -1347,8 +1347,42 @@
     @click="fundsOpen=false;related('missing')">查看缺失记录</n-button>
   <n-button size="small" secondary :loading="loading" @click="reload(true)">刷新核对状态</n-button>
 </n-alert>`;
+  // 原生流可能只留下部分计量。只展示已记录的字段，不把它们写入核对表单。
+  const NativeProgress = {
+    props:["progress"],
+    setup(props) {
+      const phases={started:"请求已发出",partial:"收到部分响应",terminal:"收到结束事件",failed:"收到失败事件",conflict:"记录冲突"};
+      const ids=computed(()=>{
+        const p=props.progress;
+        const account=Number.isSafeInteger(p.account_id)?String(p.account_id):p.account_id;
+        return [["上游账号 ID",account],["上游请求 ID",p.upstream_request_id],["响应 ID",p.response_id]]
+          .filter(([,value])=>typeof value==="string" && value.trim());
+      });
+      const counts=computed(()=>{
+        const u=props.progress.usage;
+        return [["输入",u?.input_tokens],["其中缓存",u?.input_tokens_details?.cached_tokens],
+          ["输出",u?.output_tokens],["其中推理",u?.output_tokens_details?.reasoning_tokens],["合计",u?.total_tokens]]
+          .filter(([,count])=>Number.isSafeInteger(count) && count>=0)
+          .map(([label,count])=>label+" "+nf(count)).join(" · ");
+      });
+      return {phases,ids,counts,copy,absTime};
+    },
+    template:`
+<section class="ops-inset" aria-label="原生 Responses 记录">
+  <div class="heading-line"><b>原生 Responses 记录</b>
+    <n-tag size="small" :type="['conflict','failed'].includes(progress.phase)?'warning':'default'">{{phases[progress.phase]||'阶段未知'}}</n-tag>
+  </div>
+  <p>{{absTime(progress.at)}}<span v-if="progress.channel"> · 渠道 {{progress.channel}}</span></p>
+  <p v-for="[label,value] in ids" :key="label">{{label}} <code style="font-size:inherit">{{value}}</code>
+    <n-button attr-type="button" size="tiny" text type="primary" style="margin-inline-start:8px" :aria-label="'复制'+label" @click="copy(value,'已复制'+label)">复制</n-button>
+  </p>
+  <p v-if="counts">累计 Token · {{counts}}</p>
+  <p v-else>未记录累计用量</p>
+  <b>分段记录仅供核对，请核实上游最终账单后再处理。</b>
+</section>`,
+  };
   const Statement = {
-    components:{ Load },
+    components:{ Load, NativeProgress },
     props:{ uid:[Number,String], actor:[Number,String], permissions:{type:Array,default:()=>[]}, manage:Boolean, initial:String, requestId:String, initialAction:String },
     setup(props) {
       const staff = !!props.uid, view = ref(props.initial || "holds"), input = ref(props.requestId || "");
@@ -1390,6 +1424,7 @@
           if (id !== version) return;
           if (adjustWalletPage(page,r)) return reload(refreshBalance);
           for (const row of r.items) {
+            if (row.native_progress && !(canReview && props.manage && missingMeter(row))) delete row.native_progress;
             P.restoreRecordIds(row, ["id", "actor", "ledger_id", "change_id", "grant_id", "usage_id", "seat_user_id", "recovered_by"]
               .filter(field => typeof row[field] === "number"));
             for (const batch of row.batches || []) P.restoreRecordIds(batch, ["id"]);
@@ -1716,6 +1751,7 @@ ${meterNotice}
         </div></summary>
         <div class="ops-inset">
           <p>请求 {{r.request_id}}</p>
+          <NativeProgress v-if="r.native_progress" :progress="r.native_progress"/>
           <p v-if="r.subscription_id">订阅 #{{r.subscription_id}} · {{r.subscription_source==='subscription'?'套餐内':'超额按量'}}</p>
           <p v-if="r.state==='legacy'">无历史预占数据</p>
           <p v-else-if="r.subscription_source==='subscription'">余额实扣 {{usd(r.paid)}}</p>
@@ -1843,6 +1879,7 @@ ${meterNotice}
         请求 {{modal.row.request_id}}
         <p>{{modal.row.model}} · {{MODE[modal.row.mode]}} · 原请求 {{modal.row.units}} 份 · 原预占 {{usd(modal.row.reserved)}} · {{absTime(modal.row.created_at)}}</p>
       </div>
+      <NativeProgress v-if="modal.kind==='reconcile' && modal.row.native_progress" :progress="modal.row.native_progress"/>
       <template v-if="modal.kind==='apply'">
         <label v-if="!modal.intent">变动类型<n-select v-model:value="form.action" :options="actions"/></label>
         <template v-if="form.action==='gift_plan'">
