@@ -159,31 +159,54 @@ fn payout(v: &Value) -> Value {
         Value::Null
     }
 }
-pub fn reward(c: &Connection, uid: i64, log_id: i64, cost: f64) -> Result<()> {
+// Read the consumption terms once so the subsidy calculation and the actual
+// referral credit use the same inviter, thresholds and revision.
+pub(crate) struct Consumption {
+    owner: i64,
+    rule: Value,
+    rate: f64,
+    minimum: f64,
+}
+pub(crate) fn consumption_terms(c: &Connection, uid: i64) -> Result<Option<Consumption>> {
     let owner = scalar(
         c,
         "SELECT coalesce(inviter_id,0) FROM users WHERE id=?",
         [uid],
     )?;
     if owner == 0 || uid == owner {
-        return Ok(());
+        return Ok(None);
     }
     let rule = consumption(c, &terms(c, owner)?)?;
     let fee = payout(&rule);
     let rate = num(&fee["rate"]);
-    let amount = cost * rate;
-    if rate > 0. && rate <= 1. && amount >= num(&fee["min_payout"]) {
+    Ok((rate > 0. && rate <= 1.).then_some(Consumption {
+        owner,
+        rule,
+        rate,
+        minimum: num(&fee["min_payout"]),
+    }))
+}
+impl Consumption {
+    pub(crate) fn amount(&self, charge: f64) -> f64 {
+        let amount = charge * self.rate;
+        if amount >= self.minimum { amount } else { 0. }
+    }
+    pub(crate) fn reward(&self, c: &Connection, uid: i64, log_id: i64, cost: f64) -> Result<()> {
+        let amount = self.amount(cost);
+        if amount == 0. {
+            return Ok(());
+        }
         wallet::credit(
             c,
-            owner,
+            self.owner,
             amount,
             "affiliate",
             &format!("aff:usage:{log_id}"),
-            json!({"kind":"revshare","source_user_id":uid,"log_id":log_id,"rate":rate,
-            "consumption_revision":rule["revision"],"personal_revision":rule["personal_revision"]}),
+            json!({"kind":"revshare","source_user_id":uid,"log_id":log_id,"rate":self.rate,
+            "consumption_revision":self.rule["revision"],"personal_revision":self.rule["personal_revision"]}),
         )?;
+        Ok(())
     }
-    Ok(())
 }
 pub fn invite(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);

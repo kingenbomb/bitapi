@@ -753,6 +753,12 @@ const TYPE:&str="CASE WHEN channel='gpt' AND coalesce(
     ELSE coalesce(nullif(account_type,''),CASE WHEN json_extract(secret,'$.refresh_token') IS NOT NULL THEN 'oauth'
     WHEN json_extract(secret,'$.api_key') IS NOT NULL THEN 'apikey' WHEN channel='gpt' THEN 'oauth'
     WHEN json_extract(secret,'$.password') IS NOT NULL THEN 'password' ELSE 'token' END) END";
+// Inventory has a legacy DEFAULT 1. Only an explicit setting can distinguish
+// an actual unit rate from that display and quota fallback.
+pub(crate) fn account_multiplier(rate: &Value, confirmed: bool) -> Option<f64> {
+    rate.as_f64().filter(|n| *n != 1. || confirmed)
+}
+
 const FIELDS: [&str; 17] = [
     "name",
     "priority",
@@ -2014,6 +2020,10 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
             item["name"] = row["identity"].clone();
         }
         item["note"] = json!(text(&meta["note"]));
+        item["cost_rate_confirmed"] = json!(
+            account_multiplier(&row["rate_multiplier"], meta["cost_rate_confirmed"] == 1)
+                .is_some_and(|v| v > 0. && v <= 10000.)
+        );
         item["account_type"] = row["kind"].clone();
         item["group_ids"] = decode(&row["group_ids"], json!([]));
         item["privacy_mode"] = meta["pool_privacy_mode"].clone();
@@ -2289,6 +2299,9 @@ impl AccountFields {
         }
         if let Some(note) = b["note"].as_str() {
             meta["note"] = json!(note);
+        }
+        if b["rate_multiplier"].as_f64() == Some(1.) {
+            meta["cost_rate_confirmed"] = json!(1);
         }
         let mut columns = Vec::new();
         let mut proxy_available = false;

@@ -148,7 +148,7 @@ pub struct Route {
     codex_session: String,
     concurrency: i64,
     rpm: i64,
-    multiplier: f64,
+    multiplier: Option<f64>,
 }
 
 // Inventory IDs are global. A mounted credential's ID belongs to one
@@ -399,6 +399,7 @@ const ACCOUNT_FLAGS: &str = concat!(
 fn credential_columns(private: &str) -> String {
     let api_key = pool::STATIC_KEY_SQL;
     format!("id,identity,priority,concurrency,rate_multiplier,base_rpm,
+        json_extract(meta,'$.cost_rate_confirmed') cost_rate_confirmed,
         coalesce({api_key},case when {private} then token end) api_key,
         CASE WHEN json_type(secret,'$.magpie')='text' THEN json_extract(secret,'$.magpie') END magpie,
         proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1) proxy")
@@ -524,7 +525,7 @@ struct AccountRoute<'a> {
     priority: i64,
     concurrency: i64,
     rpm: i64,
-    multiplier: f64,
+    multiplier: Option<f64>,
 }
 
 // Resolve adapter policy once for this normalized channel, across quota batches.
@@ -608,7 +609,10 @@ impl<'a> ChannelCredentials<'a> {
             priority: int(&account["priority"]),
             concurrency: int(&account["concurrency"]),
             rpm: int(&account["base_rpm"]),
-            multiplier: account["rate_multiplier"].as_f64().unwrap_or(1.),
+            multiplier: pool::account_multiplier(
+                &account["rate_multiplier"],
+                injected || account["cost_rate_confirmed"] == 1,
+            ),
         })
     }
 }
@@ -2219,7 +2223,7 @@ async fn forward(
                             && t.group["billing_policy"] == "balance"
                             && t.price["billing_mode"] == "token"
                         {
-                            s.cap = wallet::subsidy::cap(tx)?;
+                            s.subsidy = wallet::subsidy::policy(tx)?;
                         }
                     }
                     Ok(Either::Left((

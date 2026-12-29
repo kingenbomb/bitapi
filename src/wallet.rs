@@ -666,7 +666,7 @@ pub struct Outcome {
     pub channel: String,
     pub account: i64,
     pub injected: bool,
-    pub multiplier: f64,
+    pub multiplier: Option<f64>,
     pub elapsed: i64,
     pub first: Option<i64>,
     pub usage: Value,
@@ -692,8 +692,9 @@ impl Ticket {
         }
         let t = self.clone();
         db.settle(move|c|{
+            let known = out.multiplier.is_some_and(|m| m > 0. && m <= 10000.);
             let mut usage=t.meter(out)?;
-            if let Some(switch) = switched {
+            if known && let Some(switch) = switched {
                 subsidy::quote(&mut usage, switch)?;
             }
             // A streaming request can already be minutes old when metering finishes.
@@ -807,20 +808,18 @@ impl Ticket {
             json!({"user_id":self.uid,"api_key_id":(self.kid>0).then_some(self.kid),"channel":out.channel,"model":self.model,
             "input_tokens":meter.input,"output_tokens":meter.output,
             "cost":base,"actual_cost":actual,"billing_mode":self.price["billing_mode"],"pricing_snapshot":snap,
-            "token_source":source,"stream":self.stream,"duration_ms":out.elapsed,"upstream_account_id":account,"account_cost":base*out.multiplier}),
+            "token_source":source,"stream":self.stream,"duration_ms":out.elapsed,"upstream_account_id":account,"account_cost":base*out.multiplier.unwrap_or(1.)}),
         )
     }
     fn finish(&self, c: &Connection, mut log: Value) -> Result<f64> {
         let at = now();
-        subsidy::apply(c, &mut log, at)?;
-        let actual = num(&log["actual_cost"]);
-        let snap = &log["pricing_snapshot"];
-        let amount = if snap["policy"] == "balance" {
-            actual
+        let mut amount = if log["pricing_snapshot"]["policy"] == "balance" {
+            num(&log["actual_cost"])
         } else {
             0.
         };
         let mut gift = 0.;
+        let mut referral = None;
         if amount > 0. {
             // Once the upstream has performed the work, settle actual usage even
             // when it exceeds the hold. Existing debt blocks the next admission.
@@ -832,16 +831,24 @@ impl Ticket {
             {
                 return Err(Error::conflict("已有扣款记录"));
             }
+            // Grants are spent first. Protection can reduce only the cash
+            // portion, so the same allocation is valid after the discount.
             gift = self.apply_gifts(c, amount)?;
+            referral = referrals::consumption_terms(c, self.uid)?;
+            let fee = referral.as_ref().map_or(0., |r| r.amount(amount));
+            subsidy::apply(c, &mut log, at, gift, fee)?;
+            amount = num(&log["actual_cost"]);
             credit(
                 c,
                 self.uid,
                 -amount,
                 "usage",
-                required(snap, "ledger_key")?,
+                required(&log["pricing_snapshot"], "ledger_key")?,
                 json!({"request_id":self.rid,"model":self.model,"channel":log["channel"],"gift":gift}),
             )?;
         }
+        let actual = num(&log["actual_cost"]);
+        let snap = &log["pricing_snapshot"];
         // A pending injected event may still contain the old placeholder 0.
         // An unmarked numeric ID, including 0, belongs to inventory.
         let account = log["upstream_account_id"]
@@ -878,8 +885,8 @@ impl Ticket {
                 values.iter().copied().chain(extra),
             ))?;
         let log_id = c.last_insert_rowid();
-        if amount > 0. {
-            referrals::reward(c, self.uid, log_id, amount)?;
+        if let Some(rule) = referral {
+            rule.reward(c, self.uid, log_id, amount)?;
         }
         if snap["end_reason"] == "done" {
             rewards::award(c, self.uid, Some(log_id))?;
@@ -1226,7 +1233,7 @@ mod tests {
             channel: "demo".into(),
             account: ID,
             injected: true,
-            multiplier: 2.,
+            multiplier: Some(2.),
             elapsed: 10,
             first: None,
             usage: Value::Null,

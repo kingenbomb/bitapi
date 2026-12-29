@@ -281,6 +281,11 @@ pub(super) fn duplicate(app: &App, c: &Connection, cx: &Call, aid: i64) -> Resul
     }
     let mut payload = json!({"credentials":{"api_key":secret["api_key"]},"note":text(&meta["note"]),"paused":admin_paused(&meta)});
     for k in FIELDS {
+        if k == "rate_multiplier"
+            && account_multiplier(&row[k], meta["cost_rate_confirmed"] == 1).is_none()
+        {
+            continue;
+        }
         payload[k] = row[k].clone()
     }
     payload["group_ids"] = decode(&row["group_ids"], json!([]));
@@ -466,7 +471,7 @@ fn outcome(id: i64, result: Result<()>) -> Value {
     }
 }
 
-// Only these columns and the two validated metadata fields can be changed by
+// Only these columns and the validated metadata fields can be changed by
 // one common edit. No credentials, model mappings or unrelated state are rewritten.
 fn write_selection(
     c: &Connection,

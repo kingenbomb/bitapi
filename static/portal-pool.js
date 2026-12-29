@@ -765,6 +765,8 @@
       const openEditor = (row) => {
         editor.id = row ? row.id : null; editor.sourceId = null; editor.error = "";
         const initial = Object.assign(blankForm(), row, { credentials: "", group_ids: [...(row?.group_ids || [])], gpt_settings: row?.gpt_settings || {} });
+        // A displayed default of 1 is not confirmation of the provider's cost.
+        if(!row || (row.rate_multiplier===1 && row.cost_rate_confirmed===false))initial.rate_multiplier=null;
         editor.before = initial;
         editor.form = { ...initial, group_ids: [...initial.group_ids], gpt_settings: JSON.parse(JSON.stringify(initial.gpt_settings)) };
         editKey.value++;
@@ -790,6 +792,7 @@
           if (editingGpt.value && editor.id && !sameField(editor.form, editor.before, "gpt_settings"))
             body.gpt_settings = editor.form.gpt_settings;
           for (const k of editKeys) {
+            if(k==="rate_multiplier" && editor.form[k]==null && editor.before[k]==null)continue;
             if (!editor.id || !sameField(editor.form, editor.before, k)) body[k] = editor.form[k];
           }
           if (editor.form.credentials.trim()) {
@@ -1091,7 +1094,7 @@
         { title: "分组", key: "groups", width: 140, render: (r) => h("span", { title: groupNames(r.group_ids || []) }, groupNames(r.group_ids || [])) },
         { title: "代理", key: "proxy", width: 130, render: (r) => (options.value.proxies.find((p) => p.id === r.proxy_id) || {}).name || "直连" },
         { title: "优先级", key: "priority", width: 88, sorter: true, render: (r) => h("span", { style: MONO, title: "数字越小优先级越高" }, r.priority) },
-        { title: "账号倍率", key: "rate", width: 96, render: (r) => r.rate_multiplier + "×" },
+        { title: "账号倍率", key: "rate", width: 96, render: (r) => r.cost_rate_confirmed===false && r.rate_multiplier!==0 ? "未确认" : r.rate_multiplier + "×" },
         { title: "最后使用", key: "last_used_at", width: 120, sorter: true, render: (r) => h("span", { title: clock(r.last_used_at) }, r.last_used_at ? relTime(r.last_used_at) : "尚未记录") },
         { title: "到期时间", key: "account_expires_at", width: 166, sorter: true, render: (r) => h("div", { class: "pool-expiry-cell" }, [
           h("span", r.account_expires_at ? clock(r.account_expires_at) : "账号未设到期"),
@@ -1118,7 +1121,7 @@
           [r.channel_type === "gpt" ? "工作区" : "上游余额", r.channel_type === "gpt" ? r.workspace_name || "—" : r.balance == null ? "上游未提供" : String(r.balance)], ["备注", r.note || "未填写", true]] },
         { title: "调度设置", icon: "sliders", fields: [
           ["优先级", r.priority + " · 数值越小越优先"], ["当前并发 / 上限", r.inflight + " / " + (r.concurrency || "不限")],
-          ["当前 RPM / 上限", (r.current_rpm || 0) + " / " + (r.base_rpm || "不限")], ["计费倍率", r.rate_multiplier + "×"],
+          ["当前 RPM / 上限", (r.current_rpm || 0) + " / " + (r.base_rpm || "不限")], ["计费倍率", r.cost_rate_confirmed===false && r.rate_multiplier!==0 ? "未确认" : r.rate_multiplier + "×"],
           ["用户分组", groupNames(r.group_ids || [])], ["账号代理", (options.value.proxies.find((p) => p.id === r.proxy_id) || {}).name || "直连"]] },
         { title: "有效期与活动", icon: "clock", fields: [
           ["账号到期", r.account_expires_at ? clock(r.account_expires_at) : "未设置"], ["凭据到期", clock(r.expires_at)],
@@ -1250,7 +1253,7 @@
     </div>
     <n-data-table v-else remote :columns="columns" :data="rows" :loading="loading" :bordered="false" size="small" :row-key="r=>r.id"
       :scroll-x="scrollWidth" :checked-row-keys="selected" @update:checked-row-keys="v=>{selected=v;allResults=false}" @update:sorter="updateSort"/>
-    <div class="pool-table-footer"><InfoTip label="号池统计说明">逐号用量从 {{clock(summary.tracking_since)}} 起记录。今天有 {{nf(summary.unassigned_today)}} 条日志未归属账号。最后使用与巡检时间分别记录。账号倍率仅用于账号成本统计，用户扣费按分组规则计算。</InfoTip>
+    <div class="pool-table-footer"><InfoTip label="号池统计说明">逐号用量从 {{clock(summary.tracking_since)}} 起记录。今天有 {{nf(summary.unassigned_today)}} 条日志未归属账号。最后使用与巡检时间分别记录。账号倍率用于统计成本和计算切号补贴上限。未确认的倍率按 1 倍统计，未确认或为 0 时不补贴。用户基础费用按分组规则计算。</InfoTip>
       <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="total" :page-slot="5" show-size-picker :page-sizes="[20,50,100,200]"/>
     </div>
     </template>
@@ -1266,7 +1269,7 @@
       <n-form-item label="显示名称"><n-input v-model:value="editor.form.name" placeholder="便于识别的账号名称" maxlength="100"/></n-form-item>
       <n-form-item label="优先级（越小越优先）"><n-input-number v-model:value="editor.form.priority" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="最大并发（0 为不限）"><n-input-number v-model:value="editor.form.concurrency" :min="0" :precision="0"/></n-form-item>
-      <n-form-item label="账号计费倍率"><n-input-number v-model:value="editor.form.rate_multiplier" :min="0" :step="0.1"/></n-form-item>
+      <n-form-item label="账号计费倍率"><n-input-number v-model:value="editor.form.rate_multiplier" :min="0" :max="10000" :step="0.1" placeholder="未确认，统计按 1 倍"/></n-form-item>
       <n-form-item label="允许的用户分组（可多选）"><n-select v-model:value="editor.form.group_ids" multiple clearable filterable :options="editorGroups" :disabled="selectedChannel?.group_ids?.length===0 && !editor.form.group_ids.length" aria-label="允许的用户分组" :placeholder="selectedChannel?.group_ids?.length===0?'请先在渠道中设置分组':'请选择分组，留空不对用户开放'"/></n-form-item>
       <n-form-item label="账号到期时间"><n-date-picker v-model:value="expiryMillis" type="datetime" clearable/></n-form-item>
       <n-form-item label="到期策略"><n-checkbox v-model:checked="editor.form.auto_pause_on_expired">到期自动暂停调度</n-checkbox></n-form-item>

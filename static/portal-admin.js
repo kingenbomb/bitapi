@@ -1955,9 +1955,13 @@
         {in_tok:"普通输入",out_tok:"输出",cache_read:"缓存读",cache_write:"缓存写",units:"按次数量"});
       let first = true;
       const busy = reactive({ save: false, seed: false, imp: false, sync:false, schedule:false });
-      const subsidy=ref(null), subsidyOpen=ref(false), limits=reactive({per_request_usd:0,daily_budget_usd:0});
+      const subsidy=ref(null), subsidyOpen=ref(false);
+      const limits=reactive({per_request_usd:0,daily_budget_usd:0,min_margin_percent:null,max_profit_share_percent:null});
       const subsidyPath="/admin/pricing/cache-switch-subsidy";
+      const subsidyActive=computed(()=>limits.per_request_usd>0 && limits.daily_budget_usd>0 &&
+        limits.min_margin_percent<100 && limits.max_profit_share_percent>0);
       const canSaveSubsidy=computed(()=>Object.values(limits).every(v=>Number.isFinite(v)&&v>=0) &&
+        limits.min_margin_percent<=100 && limits.max_profit_share_percent<=100 &&
         Object.keys(limits).some(k=>limits[k]!==subsidy.value?.[k]));
       const openSubsidy=async()=>{
         if(busy.subsidy)return;
@@ -1976,7 +1980,7 @@
         try {
           subsidy.value=await api("PUT",subsidyPath,{revision:subsidy.value.revision,...limits});
           subsidyOpen.value=false;
-          msg.success(subsidy.value.enabled?"已保存切号补贴额度":"已暂停切号补贴");
+          msg.success(subsidy.value.enabled?"已保存切号补贴设置":"设置已保存，切号补贴已暂停");
         } catch(e){msg.error(e.message);}
         finally {busy.subsidy=false;}
       };
@@ -2297,7 +2301,7 @@
         ])};
       const groupRate=computed(()=>groups.value.find(g=>g.id===p.group_id)?.rate_multiplier);
       return Object.assign({ levels, resolutions, selectOpts, addTier, rows, filters, searchText, initialQuery,
-        subsidy,subsidyOpen,limits,canSaveSubsidy,openSubsidy,saveSubsidy,
+        subsidy,subsidyOpen,limits,subsidyActive,canSaveSubsidy,openSubsidy,saveSubsidy,
         syncState,syncDetails,intervals,syncNow,setSchedule,absTime,fillMissing,priceText,
         officialName,applyOfficial,manual,groupRate,compareId,compareGroup,compareOptions,imageRates,toggleImage,
         cat, cols, p, busy, file, showEditor, openNew, gname, rates, expandedRules, flash1214, applyFlashPrices,
@@ -2371,7 +2375,7 @@
   <n-button type="primary" @click="openNew">＋ 新增定价</n-button>
 </n-space>
 <AdminEditor v-if="subsidy" v-model:show="subsidyOpen" title="切号缓存补贴" :busy="busy.subsidy"
-  :disabled="!canSaveSubsidy" :action="limits.per_request_usd && limits.daily_budget_usd ? '保存额度' : '暂停补贴'" @submit="saveSubsidy">
+  :disabled="!canSaveSubsidy" :action="subsidy.enabled && !subsidyActive ? '暂停补贴' : '保存设置'" @submit="saveSubsidy">
   <section class="ae-block">
     <h3>全站今日预算 <n-tag :type="!subsidy.enabled?'default':subsidy.remaining_usd?'success':'warning'" size="small" :bordered="false">
       {{!subsidy.enabled?'已暂停':subsidy.remaining_usd?'已启用':'今日已用完'}}</n-tag></h3>
@@ -2386,8 +2390,20 @@
     <p class="ae-warn" v-if="limits.daily_budget_usd>0 && limits.daily_budget_usd<=subsidy.spent_usd">新预算已用完，今天将停止补贴。</p>
   </section>
   <section class="ae-block">
+    <h3>利润保护</h3>
+    <div class="ae-grid">
+      <label>最低保留利润率<n-input-number v-model:value="limits.min_margin_percent" :min="0" :max="100" :show-button="false" :input-props="{'aria-label':'最低保留利润率'}"><template #suffix>%</template></n-input-number>
+        <small>补贴后，毛利占实付现金的最低比例。</small></label>
+      <label>最大毛利补贴比例<n-input-number v-model:value="limits.max_profit_share_percent" :min="0" :max="100" :show-button="false" :input-props="{'aria-label':'最大毛利补贴比例'}"><template #suffix>%</template></n-input-number>
+        <small>补贴最多可用掉补贴前毛利的比例。</small></label>
+    </div>
+    <p>按实付现金扣除账号成本和消费返利计算，赠额不计入收入。成本未确认、毛利为零或亏损时不补贴。</p>
+    <p class="ae-warn" v-if="limits.min_margin_percent===100 || limits.max_profit_share_percent===0">保留利润率为 100% 或可用毛利为 0% 时暂停补贴。</p>
+    <small v-else>比例支持 0 至 100，最多 2 位小数。请在号池中核实账号计费倍率。</small>
+  </section>
+  <section class="ae-block">
     <h3>补贴范围</h3>
-    <p>仅限按 Token 扣余额的对话。系统切换账号后，首次成功回答若保留上轮输入且两轮均有缓存读取记录，平台补贴少命中部分的输入差价。补贴不超过单次上限和全站剩余预算。</p>
+    <p>仅限按 Token 扣余额的对话。系统切号后首次成功回答保留上轮输入，且两轮均上报缓存读取量时，按少命中部分的输入差价补贴。各项限制同时生效，取最低金额。</p>
   </section>
 </AdminEditor>
 <AdminList title="当前价格" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"

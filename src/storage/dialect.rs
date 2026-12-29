@@ -65,6 +65,7 @@ pub(crate) fn statement(sql: &str) -> String {
             | "started"
             | "shared_at"
             | "admin_paused"
+            | "cost_rate_confirmed"
             | "auto_reset"
             | "automatic"
             | "shared_key" => "::bigint",

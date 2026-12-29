@@ -411,8 +411,8 @@ test('cache switch subsidy preserves real usage, caps the net debit and survives
   const {token}=await api('/api/login',login);
   const model='subsidy-demo',config='/api/admin/pricing/cache-switch-subsidy';
   const get=()=>api(config,null,token);
-  const save=(revision,per_request_usd,daily_budget_usd,status=200)=>api(config,
-    {revision,per_request_usd,daily_budget_usd},token,status,'PUT');
+  const save=(revision,per_request_usd,daily_budget_usd,status=200,protection={})=>api(config,
+    {revision,per_request_usd,daily_budget_usd,...protection},token,status,'PUT');
   const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:0.5,concurrency_limit:12},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
@@ -448,13 +448,88 @@ test('cache switch subsidy preserves real usage, caps the net debit and survives
   };
   const quota=()=>withDb(db=>db.prepare("SELECT used_quota FROM api_keys WHERE name='subsidy'").get().used_quota);
   await api(config,null,null,401);
-  assert.equal((await get()).enabled,false);
+  const defaults=await get();
+  assert.deepEqual([defaults.enabled,defaults.min_margin_percent,defaults.max_profit_share_percent],[false,15,30]);
   await warm('off');
   assert.equal(subsidy(await send('off','disabled',2000,503)),0);
   for(const invalid of [-1,null,'1',1e-9])await save(0,invalid,1,400);
-  const enabled=await save(0,0.01,0.015);
-  assert.equal(enabled.enabled,true);
+  for(const field of ['min_margin_percent','max_profit_share_percent']){
+    for(const invalid of [-1,100.01,0.001,null,'10'])await save(0,0.01,1,400,{[field]:invalid});
+  }
+  const original=await save(0,0.01,1);
+  assert.deepEqual([original.enabled,original.min_margin_percent,original.max_profit_share_percent],[true,15,30]);
   await save(0,1,1,409);
+  const changeRate=rate_multiplier=>api('/api/admin/groups/'+group.id,{rate_multiplier},token,200,'PATCH');
+  const accounts=withDb(db=>db.prepare("SELECT id FROM accounts WHERE channel='subsidy'").all().map(r=>r.id));
+  const costRate=async rate_multiplier=>{
+    for(const aid of accounts)await api('/api/admin/pool/accounts/'+aid,{rate_multiplier},token,200,'PATCH');
+  };
+  const switchCall=async name=>{
+    await warm(name);
+    return send(name,'switch-'+name,2000,503);
+  };
+  // A legacy 1x fallback would look profitable here. Only a confirmed
+  // multiplier on the actual fallback account may unlock compensation.
+  await changeRate(2);
+  assert.equal(subsidy(await switchCall('unknown')),0);
+  await costRate(0);
+  assert.equal(subsidy(await switchCall('zero-cost')),0);
+  await costRate(1);
+  assert.equal(subsidy(await switchCall('confirmed')),0.00966);
+  await changeRate(0.5);
+  const spent=(await get()).spent_usd;
+  assert.equal(subsidy(await switchCall('loss')),0);
+  await costRate(0.5);
+  assert.equal(subsidy(await switchCall('break-even')),0);
+  await costRate(0.45);
+  assert.equal(subsidy(await switchCall('below-margin')),0);
+  assert.equal((await get()).spent_usd,spent);
+  await costRate(0.4);
+  const protectedRow=await switchCall('margin');
+  close(protectedRow.account_cost,0.01288);
+  assert.equal(subsidy(protectedRow),0.00094705);
+  assert.ok((protectedRow.actual_cost-protectedRow.account_cost)/protectedRow.actual_cost>=0.15);
+  await costRate(0.1);
+  assert.equal(subsidy(await switchCall('profit-share')),0.003864);
+  // The gift reduces cash revenue first. It must be spent just once even
+  // when the remaining cash qualifies for a small discount.
+  await warm('gift');
+  await api('/api/admin/users/1/balance',{amount:0.01,notes:'fixture-grant'},token);
+  withDb(db=>db.exec(`INSERT INTO wallet_grants(user_id,amount,remaining,model,expires_at,reason,ledger_id)
+    SELECT 1,0.01,0.01,'subsidy-demo',unixepoch()+86400,'fixture',max(id) FROM credit_ledger WHERE user_id=1`));
+  const gifted=await send('gift','with-gift',2000,503);
+  const giftBill=(await api('/api/wallet?query=with-gift',null,token)).items[0];
+  close(giftBill.gift_used,0.01);
+  assert.equal(subsidy(gifted),0.000864);
+  close(giftBill.paid-giftBill.gift_used,0.005236);
+  // Reserve the original commission for protection, but pay the inviter
+  // only on the actual, discounted debit.
+  withDb(db=>db.exec(`INSERT INTO users(email,password_hash,aff_code) VALUES('inviter@example.org','mock','fixture-aff');
+    UPDATE users SET inviter_id=(SELECT id FROM users WHERE aff_code='fixture-aff') WHERE id=1;
+    INSERT INTO settings(key,value) VALUES('referral_consumption','{"enabled":true,"percent":10,"revision":1}')
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`));
+  const invited=await switchCall('invited');
+  assert.equal(subsidy(invited),0.003381);
+  close(withDb(db=>db.prepare("SELECT amount FROM credit_ledger WHERE idem_key=?").get('aff:usage:'+invited.id).amount),
+    invited.actual_cost*0.1);
+  withDb(db=>db.exec('UPDATE users SET inviter_id=NULL WHERE id=1'));
+  const custom=await save(original.revision,0.01,1,200,{min_margin_percent:20.25,max_profit_share_percent:12.5});
+  assert.deepEqual([custom.min_margin_percent,custom.max_profit_share_percent],[20.25,12.5]);
+  assert.equal(subsidy(await switchCall('custom-share')),0.00161);
+  const stopped=await save(custom.revision,0.01,1,200,{max_profit_share_percent:0});
+  assert.equal(stopped.enabled,false);
+  assert.equal(stopped.min_margin_percent,20.25);
+  assert.equal(subsidy(await switchCall('no-share')),0);
+  const fullRetention=await save(stopped.revision,0.01,1,200,{min_margin_percent:100,max_profit_share_percent:100});
+  assert.equal(fullRetention.enabled,false);
+  assert.equal(subsidy(await switchCall('full-retention')),0);
+  assert.equal((await get()).spent_usd,stopped.spent_usd);
+  const resetDay=()=>withDb(db=>db.exec("UPDATE settings SET value=json_set(value,'$.day',json_extract(value,'$.day')-86400) WHERE key='cache_switch_subsidy'"));
+  resetDay();
+  // Keep the original full-difference and budget cases, now with a
+  // verified cost and enough headroom for the entire 0.006 difference.
+  const enabled=await save(fullRetention.revision,0.01,0.015,200,{min_margin_percent:15,max_profit_share_percent:100});
+  assert.equal(enabled.enabled,true);
   await warm('matched');
   const previous=await balance(),used=quota();
   const paid=await send('matched','paid',2000,503,{stream:true});
@@ -521,7 +596,7 @@ test('cache switch subsidy preserves real usage, caps the net debit and survives
   close(quota()-quotaBefore,recovered.actual_cost);
   assert.equal((await get()).spent_usd,0.02);
   // Move the fixture's last spend to the preceding budget day.
-  withDb(db=>db.exec("UPDATE settings SET value=json_set(value,'$.day',json_extract(value,'$.day')-86400) WHERE key='cache_switch_subsidy'"));
+  resetDay();
   assert.equal((await get()).spent_usd,0);
   assert.equal((await get()).remaining_usd,0.02);
   await save(restored.revision,0.01,0.005);

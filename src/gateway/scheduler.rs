@@ -1,6 +1,6 @@
 //! Per-instance conversation affinity. Only digests, measurements and route IDs are retained.
 use super::*;
-use crate::wallet::subsidy::Switch;
+use crate::wallet::subsidy::{Policy, Switch};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::{BTreeSet, VecDeque};
@@ -149,7 +149,7 @@ pub(super) struct Session {
     observed: Option<Target>,
     pub pinned: bool,
     pub temporary: bool,
-    pub cap: i64,
+    pub subsidy: Option<Policy>,
     previous: Option<Arc<Sample>>,
     sample: Option<Sample>,
     verified: bool,
@@ -157,7 +157,7 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn prepare(&mut self, cx: &Call, route: &Route) {
-        if self.cap > 0
+        if self.subsidy.is_some()
             && let Some((sample, verified)) =
                 fingerprint(cx, &route.param_override, self.previous.as_deref())
         {
@@ -241,7 +241,7 @@ impl Scheduler {
             previous,
             sample: None,
             verified: false,
-            cap: 0,
+            subsidy: None,
             temporary: false,
         })
     }
@@ -272,7 +272,7 @@ impl Scheduler {
         entry.sample = None;
         s.verified.then_some(Switch {
             previous_read: previous.read,
-            cap: s.cap,
+            policy: s.subsidy?,
         })
     }
 
