@@ -2050,7 +2050,6 @@ a.dash-row:hover b { color:var(--console-accent); }
 .market-filters header button:not(.n-button) { font-size:12px; color:var(--console-accent); }
 .market-filters details { padding-block:12px; border-top:1px solid var(--console-line); }
 .market-filters summary { cursor:pointer; list-style:none; font-weight:600; font-size:13px; }
-.market-filters summary small { margin-left:auto; font-size:12px; font-weight:400; color:var(--console-muted); }
 .market-filters summary::-webkit-details-marker { display:none; }
 .market-filters summary svg { transition:transform .18s var(--ease); color:var(--console-muted); }
 .market-filters details:not([open]) svg { transform:rotate(-90deg); }

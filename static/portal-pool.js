@@ -1270,7 +1270,7 @@
       <n-form-item label="优先级（越小越优先）"><n-input-number v-model:value="editor.form.priority" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="最大并发（0 为不限）"><n-input-number v-model:value="editor.form.concurrency" :min="0" :precision="0"/></n-form-item>
       <n-form-item label="账号计费倍率"><n-input-number v-model:value="editor.form.rate_multiplier" :min="0" :max="10000" :step="0.1" placeholder="未确认，统计按 1 倍"/></n-form-item>
-      <n-form-item label="允许的用户分组（可多选）"><n-select v-model:value="editor.form.group_ids" multiple clearable filterable :options="editorGroups" :disabled="selectedChannel?.group_ids?.length===0 && !editor.form.group_ids.length" aria-label="允许的用户分组" :placeholder="selectedChannel?.group_ids?.length===0?'请先在渠道中设置分组':'请选择分组，留空不对用户开放'"/></n-form-item>
+      <n-form-item label="允许的用户分组"><n-select v-model:value="editor.form.group_ids" multiple clearable filterable :options="editorGroups" :disabled="selectedChannel?.group_ids?.length===0 && !editor.form.group_ids.length" aria-label="允许的用户分组" :placeholder="selectedChannel?.group_ids?.length===0?'请先在渠道中设置分组':'请选择分组，留空不对用户开放'"/></n-form-item>
       <n-form-item label="账号到期时间"><n-date-picker v-model:value="expiryMillis" type="datetime" clearable/></n-form-item>
       <n-form-item label="到期策略"><n-checkbox v-model:checked="editor.form.auto_pause_on_expired">到期自动暂停调度</n-checkbox></n-form-item>
       <n-form-item label="总成本额度（0 为不限）"><n-input-number v-model:value="editor.form.quota_limit" :min="0"/></n-form-item>

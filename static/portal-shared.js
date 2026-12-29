@@ -1828,7 +1828,7 @@
     <div class="model-cache-trend-heading">
       <div><h3 v-if="!dashboard">Token 使用趋势</h3><p class="console-section-note">北京时间 · {{ trendCaption }}<template v-if="trend"> · 截至 {{ trendTime(trend.as_of) }}</template></p></div>
       <n-select v-model:value="trendModels" class="model-cache-trend-select" :options="trendOptions" multiple :max-tag-count="2"
-        filterable clearable :disabled="loading" placeholder="选择模型对比（可多选）" aria-label="多选 Token 使用趋势模型"/>
+        filterable clearable :disabled="loading" placeholder="选择模型对比" aria-label="选择 Token 使用趋势对比模型"/>
     </div>
     <n-alert v-if="error" type="error" :show-icon="false">{{ error }} <n-button text @click="load">重试</n-button></n-alert>
     <div v-else-if="loading || trendLoading" class="model-cache-trend-loading"><n-spin size="small"/>正在读取按天趋势</div>
@@ -1843,11 +1843,10 @@
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 16 6-8 4 3 6-9M2 5l5 5 5-6 6 11"/></svg>叠加
           </button>
         </div>
-        <span v-if="layout==='tracks'">指标可多选，各轨独立刻度，命中率按 0–100% 显示</span>
+        <span v-if="layout==='tracks'">各轨独立刻度，命中率按 0–100% 显示</span>
         <span v-else>左轴 Token，右轴命中率</span>
       </div>
       <div v-if="layout==='overlay'" class="model-cache-trend-legend" aria-label="Token 使用趋势图例">
-        <span class="rubber-caption">可多选</span>
         <button v-for="metric in metricDefs" :key="metric.key" type="button" :style="{'--metric-color':metric.color}"
           :aria-pressed="!hiddenMetrics.includes(metric.key)" :class="{'is-hidden':hiddenMetrics.includes(metric.key)}" @click="toggleMetric(metric.key)">
           <i></i>{{ metric.label }}

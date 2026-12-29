@@ -4460,7 +4460,7 @@
       <div v-if="row" class="channel-editor connect-form">
         <section class="connect-part"><h3>上游账号</h3><div>
           <strong>{{row.name || row.identity}} · {{row.channel}}</strong>
-          <label>允许的用户分组（可多选）<n-select multiple clearable filterable v-model:value="groupIds" :options="groups" :disabled="saving || channelGroups?.length===0" aria-label="允许的用户分组" placeholder="请选择分组，留空不对用户开放"/></label>
+          <label>允许的用户分组<n-select multiple clearable filterable v-model:value="groupIds" :options="groups" :disabled="saving || channelGroups?.length===0" aria-label="允许的用户分组" placeholder="请选择分组，留空不对用户开放"/></label>
           <div v-if="channelGroups" class="channel-row">
             <small>{{!channelGroups.length?'渠道未开放用户分组。请先编辑渠道。':followsGroups?'跟随渠道全部分组':'保存渠道会覆盖此 Key 的单独分组。'}}</small>
             <button v-if="!followsGroups" class="channel-action" type="button" :disabled="saving" @click="groupIds=[...channelGroups]">跟随渠道分组</button>
@@ -4470,7 +4470,7 @@
           <small v-if="row.paused">账号已暂停，保存设置会保留暂停状态。</small>
         </div></section>
         <section v-if="row.can_map_models && row.channel_type!=='gpt'" class="connect-part"><h3>可用模型</h3><div>
-          <label>从渠道中选择（可多选）
+          <label>从渠道中选择
             <n-select multiple clearable filterable :max-tag-count="3" :value="pairs.map(p=>p.model)" :options="choices" :disabled="saving || !choices.length"
               :placeholder="choices.length?'选择此 Key 可以调用的模型':'请先编辑渠道，添加模型'" @update:value="pickModels"/>
           </label>
@@ -5336,7 +5336,7 @@
       <h3>用户分组</h3>
       <div>
         <n-select v-model:value="form.group_ids" multiple filterable clearable :options="groupOpts" :disabled="saving"
-          placeholder="选择分组（可多选），留空不对用户开放" aria-label="允许的用户分组"/>
+          placeholder="选择分组，留空不对用户开放" aria-label="允许的用户分组"/>
         <small>新 Key 自动继承所选分组，单把 Key 只能在此范围内调整。</small>
         <div class="channel-row">
           <a href="#/admin?tab=groups" class="console-text-link" target="_blank" rel="noopener">管理分组 ↗</a>

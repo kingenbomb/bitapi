@@ -3337,7 +3337,7 @@
     <aside class="market-filters" :class="{'is-expanded':expanded}">
       <header><strong>筛选条件</strong><button type="button" @click="reset" :disabled="!q&&!filterCount&&sort==='featured'">重置</button></header>
       <details v-for="f in facets" :key="f.id" :data-filter="f.id" open>
-        <summary>{{f.title}}<small>可多选</small><Ic name="chevronDown" :size="16"/></summary>
+        <summary>{{f.title}}<Ic name="chevronDown" :size="16"/></summary>
         <button v-for="o in f.options" :key="o.value" class="market-option" type="button" :aria-pressed="filters[f.id].includes(o.value)"
           :disabled="!o.count && !filters[f.id].includes(o.value)" @click="toggle(f.id,o.value)">
           <i><Ic v-if="filters[f.id].includes(o.value)" name="check" :size="12"/></i>
