@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 mod probe_tests;
 
-pub use crate::gateway::{Route, read_response, throttle};
+pub use crate::gateway::{Route, http_failure, read_response, throttle};
 pub use crate::market::lifecycle::plugin_enabled;
 pub use crate::proxies::client as proxy_client;
 pub use crate::verification::cipher;

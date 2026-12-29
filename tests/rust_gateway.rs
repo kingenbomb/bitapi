@@ -6593,6 +6593,10 @@ async fn marketplace_rejection_fixture(
                             .into_response();
                         }
                         match body["messages"][0]["content"].as_str() {
+                            Some("rate-limit") => {
+                                return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", "91")])
+                                    .into_response();
+                            }
                             Some("exhaust") => StatusCode::PAYMENT_REQUIRED,
                             Some("forbidden") => StatusCode::FORBIDDEN,
                             _ => StatusCode::UNAUTHORIZED,
@@ -6651,6 +6655,33 @@ async fn marketplace_rejection_fixture(
         .await
         .unwrap();
     (channel, aid)
+}
+
+#[tokio::test]
+async fn marketplace_retry_after_reaches_the_dispatched_account() {
+    let s = TestSite::new().await;
+    let script = r#"export default async () => ({
+      config(cfg) {
+        cfg.provider.example = {api:"https://mock.invalid/v1",models:{local:{}}};
+      },
+      auth:{provider:"example",methods:[{type:"api"}],async loader(getAuth) {
+        return {baseURL:LOCAL_MOCK,apiKey:(await getAuth()).key};
+      }}
+    });"#;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (_, aid) = marketplace_rejection_fixture(&s, script, seen.clone()).await;
+    let before = bit_api::now();
+    let res = s
+        .call("limited", "rate-limit", false, 12)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let row = s.get(&format!("admin/pool/accounts/{aid}")).await;
+    let until = row["account"]["upstream_until"].as_i64().unwrap();
+    assert!((before + 91..=bit_api::now() + 91).contains(&until));
+    assert_eq!(row["account"]["schedulable"], false);
+    assert_eq!(seen.lock().unwrap().as_slice(), ["Bearer initial"]);
 }
 
 #[tokio::test]

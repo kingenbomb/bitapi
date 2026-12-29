@@ -11,9 +11,14 @@ import { Failure, login, methodsOf } from "./magpie_login.mjs";
 
 // A local authorization conflict can have the same code as a provider reply.
 class UpstreamHttpFailure extends Failure {
-  constructor(status, credentialMatches) {
+  constructor(status, credentialMatches, headers) {
     super(status,"喜鹊插件上游请求失败");
     this.credentialMatches=credentialMatches;
+    // Only forward scheduling metadata, never credentials or the response body.
+    if (status === 429 && headers instanceof Headers) {
+      this.limits=Object.fromEntries([...headers].filter(([name,value]) =>
+        value.length <= 128 && /^(retry-after|x-ratelimit-(reset|remaining)-(requests|tokens)|x-codex-(primary|secondary)-(used-percent|reset-at|reset-after-seconds)|anthropic-ratelimit-(requests|tokens|input-tokens|output-tokens)-(remaining|reset))$/.test(name)));
+    }
   }
 }
 
@@ -315,7 +320,7 @@ async function call(request, id, signal, provider) {
     const status = response.status;
     try { await response.body?.cancel(); } catch { /* The HTTP status is already known. */ }
     if (Number.isInteger(status) && status>=400 && status<=599)
-      throw new UpstreamHttpFailure(status,state.credential?.matched.has(response)===true);
+      throw new UpstreamHttpFailure(status,state.credential?.matched.has(response)===true,response.headers);
     throw new Failure(502,"喜鹊插件上游请求失败");
   }
   if (!request.stream) {
@@ -386,7 +391,7 @@ async function dispatch(id, request) {
     const failure = e instanceof Failure ? e : ctrl.signal.aborted ?
       new Failure(504,"插件请求超时") : new Failure(502,"喜鹊插件加载失败或返回了不完整的响应");
     await send(id,{error:failure.code,message:failure.message,upstream_http:failure instanceof UpstreamHttpFailure,
-      credential_matches:failure.credentialMatches});
+      credential_matches:failure.credentialMatches,limits:failure.limits});
   } finally {
     clearTimeout(timer);
     running.delete(id);

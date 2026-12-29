@@ -119,6 +119,7 @@ struct ErrorInfo {
     request_id: Option<String>,
     log_reason: Option<String>,
     upstream_http: Option<StatusCode>,
+    retry_until: Option<i64>,
 }
 #[derive(Debug, Clone)]
 pub struct Error(pub StatusCode, pub String, Option<Box<ErrorInfo>>);
@@ -314,6 +315,7 @@ pub struct App {
     client: reqwest::Client,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     active: Arc<Mutex<HashMap<String, i64>>>,
+    scheduler: Arc<gateway::scheduler::Scheduler>,
     backup_lock: Arc<Mutex<()>>,
     official_sync: Arc<tokio::sync::Mutex<()>>,
     alerts: Arc<alerts::Alerts>,
@@ -454,6 +456,7 @@ impl App {
             recovery: Default::default(),
             order_cursor: Default::default(),
             active: Default::default(),
+            scheduler: Default::default(),
             backup_lock: Default::default(),
             official_sync: Default::default(),
             alerts: Arc::new(alerts::Alerts::configured()),

@@ -300,7 +300,10 @@ impl Client {
                     }
                     meta["pool_upstream_usage"] = copy;
                     tx.execute(
-                        "UPDATE accounts SET meta=?,upstream_until=?,upstream_reason=? WHERE id=?",
+                        "UPDATE accounts SET meta=?1,
+                         upstream_until=CASE WHEN upstream_reason=?5 AND upstream_until>?6 AND upstream_until>?2 THEN upstream_until ELSE ?2 END,
+                         upstream_reason=CASE WHEN upstream_reason=?5 AND upstream_until>?6 AND upstream_until>?2 THEN upstream_reason ELSE ?3 END
+                         WHERE id=?4",
                         params![
                             meta.to_string(),
                             until,
@@ -309,7 +312,9 @@ impl Client {
                             } else {
                                 ""
                             },
-                            id
+                            id,
+                            crate::gateway::cooldown::REASON,
+                            now()
                         ],
                     )?;
                     Ok(())

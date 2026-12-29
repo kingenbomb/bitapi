@@ -1,8 +1,10 @@
 //! OpenAI-compatible forwarding. Never keep a database connection across network I/O.
 use crate::protocol::{Bridge, Wire};
 mod codex;
+pub(crate) mod cooldown;
 pub(crate) mod diagnostics;
 pub(crate) mod responses;
+pub(crate) mod scheduler;
 
 pub(crate) mod socket;
 use crate::storage::Connection;
@@ -13,7 +15,7 @@ use crate::{
 };
 use axum::body::Body;
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::Either};
 use rusqlite::params;
 use std::{cmp::Reverse, sync::Once, time::Instant};
 use tokio::sync::mpsc;
@@ -82,6 +84,9 @@ impl Drop for Permit {
             if *n <= 0 {
                 active.remove(&self.key);
             }
+            if self.key.starts_with("account:") {
+                self.app.scheduler.wake(&self.key);
+            }
         }
     }
 }
@@ -138,6 +143,7 @@ pub struct Route {
     pub timeout: u64,
     pub aid: i64,
     injected: bool,
+    channel_tier: (i64, bool),
     account_priority: i64,
     codex_session: String,
     concurrency: i64,
@@ -209,7 +215,7 @@ fn route_rank(priority: i64, weight: i64, draw: f64) -> (Reverse<i64>, bool, u64
 }
 
 enum RouteFor<'a> {
-    User(&'a Value),
+    User(&'a Value, Option<&'a str>),
     AdminTest(Option<i64>),
     MountedProbe(Option<&'a [Value]>, Option<Instant>),
     MountedMonitor(Option<&'a [Value]>, i64),
@@ -246,7 +252,7 @@ fn routes(
     kind: &str,
     candidates: impl IntoIterator<Item = Value>,
 ) -> Result<Vec<Route>> {
-    let user = matches!(audience, RouteFor::User(_));
+    let user = matches!(audience, RouteFor::User(..));
     let mut out = vec![];
     visit_routes(c, audience, model, kind, candidates, |route| {
         out.push(route);
@@ -694,6 +700,7 @@ impl AccountRoute<'_> {
             timeout,
             aid,
             injected: self.injected,
+            channel_tier: (int(&ch["priority"]), int(&ch["weight"]) == 0),
             account_priority: self.priority,
             codex_session: String::new(),
             concurrency: if self.concurrency > 0 {
@@ -720,7 +727,7 @@ fn visit_routes<T: std::borrow::Borrow<Value>>(
     // Explicit admin tests may spend a contributed key's upstream quota.
     // Automatic model monitoring must never use these keys.
     let (group, test_account, allow_shared) = match audience {
-        RouteFor::User(id) => (Some(id), None, kind == "chat"),
+        RouteFor::User(id, _) => (Some(id), None, kind == "chat"),
         RouteFor::AdminTest(id) => (None, id, kind == "chat"),
         RouteFor::MountedProbe(..) | RouteFor::Recheck(_, false) => (None, None, kind == "chat"),
         RouteFor::Monitor | RouteFor::MountedMonitor(..) | RouteFor::Recheck(_, true) => {
@@ -764,7 +771,12 @@ fn visit_routes<T: std::borrow::Borrow<Value>>(
     // Exponential races give a weighted permutation within a priority tier.
     chs.sort_by_cached_key(|item| {
         let r = item.borrow();
-        route_rank(int(&r["priority"]), int(&r["weight"]), rand::random())
+        // Parallel first turns can arrive before either one has settled.
+        let draw = match audience {
+            RouteFor::User(_, Some(key)) => scheduler::channel_draw(key, text(&r["name"])),
+            _ => rand::random(),
+        };
+        route_rank(int(&r["priority"]), int(&r["weight"]), draw)
     });
     let at = match audience {
         RouteFor::MountedMonitor(_, at) => at,
@@ -1014,9 +1026,9 @@ fn probes_try_the_first_limited_account_before_batching_sparse_successors() -> R
         RouteFor::AdminTest(None),
         RouteFor::Monitor,
         RouteFor::MountedProbe(Some(&injected), None),
-        RouteFor::User(&group),
+        RouteFor::User(&group, None),
     ] {
-        let live = matches!(audience, RouteFor::User(_));
+        let live = matches!(audience, RouteFor::User(..));
         let c = Connection::open_in_memory()?;
         c.execute_batch(include_str!("schema.sql"))?;
         c.execute_batch(
@@ -1127,6 +1139,7 @@ fn failed_choice(choice: &Value) -> bool {
 }
 
 struct RequestState {
+    binding: Option<(scheduler::Session, scheduler::Target)>,
     continuation: Option<responses::History>,
     shared: bool,
     app: App,
@@ -1217,6 +1230,12 @@ impl RequestState {
         let alerts = &self.app.alerts;
         let channel = alerts.target.is_some().then(|| self.out.channel.clone());
         let result = self.ticket.settle(&self.app.db, self.out).await;
+        if reason == "done"
+            && result.is_ok()
+            && let Some((session, target)) = self.binding
+        {
+            self.app.scheduler.complete(session, target);
+        }
         drop((self.permit, self.slot));
         let actual = result?;
         if let Some(channel) = channel {
@@ -1487,23 +1506,49 @@ async fn choose_probe(
     overrides: &Value,
 ) -> Result<(Route, Permit, Option<String>)> {
     let mut blocked = std::collections::HashSet::<String>::new();
-    loop {
-        let (route, slot) = choose(
-            app,
-            routes.by_ref().filter(|r| {
-                !blocked.contains(&r.name) && same_budget(overrides, &r.param_override)
-            }),
-        )?;
+    for route in routes.by_ref() {
+        if blocked.contains(&route.name)
+            || !same_budget(overrides, &route.param_override)
+            || !app.scheduler.injected_ready(&route)
+        {
+            continue;
+        }
+        // Hold RPM provisionally until the candidate has passed both checks.
+        let Ok((route, slot)) = ProbeCandidate::reserve(app, route).permitted() else {
+            continue;
+        };
         let name = route.name.clone();
-        let (allowed, token) = app
+        let aid = (!route.injected).then_some(route.aid);
+        // Another request may have received a 429 while our first attempt
+        // was on the wire. Do not reuse that stale inventory snapshot.
+        let claim = app
             .db
-            .run(move |c| write(c, |tx| channels::claim_probe(tx, &name)))
+            .run(move |c| {
+                write(c, |tx| {
+                    if let Some(id) = aid {
+                        let ready = format!(
+                            "SELECT count(*) FROM accounts base WHERE id=?1 AND channel=?3
+                             AND status='active' AND coalesce(json_extract(meta,'$.admin_paused'),0)=0
+                             AND {READY_ACCOUNT}"
+                        );
+                        if scalar(tx, &ready, params![id, now(), name])? == 0 {
+                            return Ok(None);
+                        }
+                    }
+                    channels::claim_probe(tx, &name).map(Some)
+                })
+            })
             .await?;
+        let Some((allowed, token)) = claim else {
+            continue;
+        };
         if allowed {
+            route.mark_probe_dispatched();
             return Ok((route, slot, token));
         }
         blocked.insert(route.name);
     }
+    Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
 }
 pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -1545,9 +1590,13 @@ fn provider_error(error: Error, detail: &Value) -> Error {
         None => error,
     }
 }
-pub(crate) async fn http_failure(res: reqwest::Response, error: Error) -> Error {
-    let error = error.with_upstream_http();
+pub async fn http_failure(res: reqwest::Response, error: Error) -> Error {
+    let mut error = error.with_upstream_http_status(res.status());
     let status = res.status().as_u16();
+    if status == 429 {
+        error.2.get_or_insert_with(Default::default).retry_until =
+            cooldown::from_headers(res.headers(), now());
+    }
     let Ok(Ok(raw)) = tokio::time::timeout(
         Duration::from_millis(200),
         read_response_limit(res, 32 * 1024),
@@ -1556,10 +1605,16 @@ pub(crate) async fn http_failure(res: reqwest::Response, error: Error) -> Error 
     else {
         return error;
     };
-    if let Ok(body) = serde_json::from_slice::<Value>(&raw)
-        && let Some(reason) = provider_reason(&body["error"])
-    {
-        return error.with_log_reason(format!("上游返回 HTTP {status}，{reason}"));
+    if let Ok(body) = serde_json::from_slice::<Value>(&raw) {
+        if status == 429 {
+            let info = error.2.get_or_insert_with(Default::default);
+            info.retry_until = info
+                .retry_until
+                .or_else(|| cooldown::from_body(&body, now()));
+        }
+        if let Some(reason) = provider_reason(&body["error"]) {
+            return error.with_log_reason(format!("上游返回 HTTP {status}，{reason}"));
+        }
     }
     error
 }
@@ -1820,6 +1875,9 @@ async fn send_attempt(
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
         }
+        if !route.injected {
+            route.mounted_renewal = Some(Default::default());
+        }
         return edition::current()
             .channels
             .ok_or_else(Error::missing)?
@@ -1908,6 +1966,7 @@ fn same_budget(a: &Value, b: &Value) -> bool {
 struct Invocation {
     call: Arc<Call>,
     reserved: bool,
+    disconnected: tokio::sync::oneshot::Receiver<()>,
 }
 
 // Check the translated history as well as the current tool declarations.
@@ -1992,9 +2051,9 @@ async fn forward(
     let cx = request.call.clone();
     let q = cx.clone();
     let worker = app.clone();
-    // Use a single blocking task for normal calls. Only synchronous audit needs
-    // to hand the connection back and resume after a remote classification.
-    let prep = app
+    // Ordinary calls still use one blocking task. A remote audit or a busy
+    // conversation yields the connection before waiting and rechecks admission.
+    let (check, mut next, mut reserve) = app
         .db
         .reserve(move |c| {
             let who = Identity::load(c, &q, &worker)?;
@@ -2004,8 +2063,12 @@ async fn forward(
             check_model(c, &who, required(&q.body, "model")?)?;
             let check = guard::prepare(&worker, c, &who, &q, &rid)?;
             let payer = if who.team.is_null() { who.uid } else { 0 };
-            let reserve = move |c: &Connection| {
-                who.renew_bound(c)?;
+            let mut first = true;
+            let mut reserve = move |c: &Connection, may_wait: bool| {
+                if first {
+                    who.renew_bound(c)?;
+                    first = false;
+                }
                 let mut empty = false;
                 let result = db::wallet_write(c, payer, |tx| {
                     let who = Identity::load(tx, &q, &worker)?;
@@ -2014,14 +2077,23 @@ async fn forward(
                     }
                     let model = required(&q.body, "model")?;
                     check_model(tx, &who, model)?;
+                    let conversation = matches!(kind, "chat" | "compact").then(|| {
+                        let hint = cache_session_key(&q, &who);
+                        let key = privacy::digest(&format!("{hint}:{model}"));
+                        (hint, key)
+                    });
                     let mut choices = routes(
                         tx,
-                        RouteFor::User(&who.group),
+                        RouteFor::User(&who.group, conversation.as_ref().map(|(_, k)| k.as_str())),
                         model,
                         kind,
                         channels::load(tx)?,
                     )
                     .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
+                    choices.retain(|r| worker.scheduler.injected_ready(r));
+                    if choices.is_empty() {
+                        return Err(no_route());
+                    }
                     if is_image_edit {
                         choices.retain(|r| matches!(r.provider.as_str(), "openai" | "image"));
                         if choices.is_empty() {
@@ -2052,10 +2124,10 @@ async fn forward(
                                     ))
                                 && (!image_tool || r.policy["image_tool"] != "disabled"))
                     });
-                    if let Some(e) = translation_error {
+                    if let Some(e) = &translation_error {
                         choices.retain(|r| r.provider == "gpt" || r.responses_upstream);
                         if choices.is_empty() {
-                            return Err(e);
+                            return Err(e.clone());
                         }
                     }
                     if kind == "chat" && int(&q.body["n"]) > 1 {
@@ -2076,20 +2148,33 @@ async fn forward(
                     } else {
                         None
                     };
-                    if preferred.is_some()
-                        || choices.iter().any(|r| r.provider == "gpt")
-                        || kind == "chat" && choices.len() > 1
-                    {
-                        prefer_cache_session(
-                            &mut choices,
-                            &cache_session_key(&q, &who),
-                            preferred,
-                            (kind == "chat").then_some(model),
-                        );
-                    }
-                    let mut options = choices.into_iter();
+                    let mut session =
+                        if let Some((hint, key)) = conversation.filter(|_| !choices.is_empty()) {
+                            prefer_cache_session(
+                                &mut choices,
+                                &hint,
+                                preferred,
+                                (kind == "chat").then_some(model),
+                            );
+                            Some(
+                                worker
+                                    .scheduler
+                                    .order(&worker, &mut choices, key, preferred)?,
+                            )
+                        } else {
+                            None
+                        };
                     let permit = Permit::acquire(&worker, format!("user:{}", who.uid), who.limit)
                         .map_err(|e| e.with_log_reason("已达到用户并发上限"))?;
+                    let pinned = session.as_ref().is_some_and(|s| s.pinned);
+                    if pinned
+                        && may_wait
+                        && let Some(waiter) = worker.scheduler.wait_if_busy(&worker, &choices[0])?
+                    {
+                        return Ok(Either::Right(waiter));
+                    }
+                    let primary = pinned.then(|| scheduler::Target::from(&choices[0]));
+                    let mut options = choices.into_iter();
                     throttle(&worker, format!("rpm:{}", who.uid), who.rpm)
                         .map_err(|e| e.with_log_reason("已达到用户每分钟请求上限"))?;
                     let mut blocked = std::collections::HashSet::<String>::new();
@@ -2117,8 +2202,20 @@ async fn forward(
                     } else {
                         &q.body
                     };
-                    let t = Ticket::reserve(tx, &q, &who, final_body, rid)?;
-                    Ok((t, permit, options, route, slot, probe_token))
+                    if primary.is_some_and(|target| !target.matches(&route)) {
+                        // Capacity spillover belongs to this request only.
+                        session = None;
+                    }
+                    let t = Ticket::reserve(tx, &q, &who, final_body, rid.clone())?;
+                    Ok(Either::Left((
+                        t,
+                        permit,
+                        options,
+                        route,
+                        slot,
+                        probe_token,
+                        session,
+                    )))
                 });
                 if empty && worker.alerts.target.is_some() {
                     let model = text(&q.body["model"]);
@@ -2132,22 +2229,44 @@ async fn forward(
                 }
                 result
             };
-            Ok(match check {
-                None => futures_util::future::Either::Left(reserve(c)?),
-                Some(job) => futures_util::future::Either::Right((job, reserve)),
-            })
+            let next = if check.is_none() {
+                Some(reserve(c, true)?)
+            } else {
+                None
+            };
+            Ok((check, next, reserve))
         })
         .await?;
-    let (ticket, permit, mut pending, mut route, mut slot, mut probe_token) = match prep {
-        futures_util::future::Either::Left(ready) => ready,
-        futures_util::future::Either::Right((job, reserve)) => {
-            guard::inspect(&app, job).await?;
-            app.db.reserve(reserve).await?
+    if let Some(job) = check {
+        guard::inspect(&app, job).await?;
+    }
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + scheduler::WAIT;
+    let (ticket, permit, mut pending, mut route, mut slot, mut probe_token, mut session) = loop {
+        let step = if let Some(step) = next.take() {
+            step
+        } else {
+            let (step, retry) = app
+                .db
+                .reserve(move |c| {
+                    let step = reserve(c, tokio::time::Instant::now() < deadline)?;
+                    Ok((step, reserve))
+                })
+                .await?;
+            reserve = retry;
+            step
+        };
+        match step {
+            Either::Left(ready) => break ready,
+            Either::Right(mut waiter) => tokio::select! {
+                biased;
+                _ = &mut request.disconnected => return Err(Error::bad("客户端已断开")),
+                _ = tokio::time::timeout_at(deadline, &mut waiter.rx) => {}
+            },
         }
     };
     // From here on only the ticket can publish usage, including on settlement retry.
     request.reserved = true;
-    let started = Instant::now();
     const MAX_ATTEMPTS: usize = 5;
     let mut attempts = 0usize;
     let mut upstream_failure = false;
@@ -2191,6 +2310,11 @@ async fn forward(
             .unwrap_or_default();
         let (status, error, failed_response) = match result {
             Ok(r) if r.status().is_success() => break Ok(r),
+            Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => (
+                429,
+                http_failure(r, Error::upstream("上游返回 HTTP 429")).await,
+                None,
+            ),
             Ok(r) => (
                 r.status().as_u16(),
                 Error::upstream(format!("上游返回 HTTP {}", r.status().as_u16())),
@@ -2198,7 +2322,7 @@ async fn forward(
             ),
             Err(e) => (e.0.as_u16(), e, None),
         };
-        diagnostics::rejected(&app, &route, status).await;
+        diagnostics::rejected(&app, &route, status, cooldown::deadline(&error)).await;
         // Only fail over on an explicit rejection before output. A transport
         // error or interrupted stream may already have produced billable tokens.
         let unavailable = status == 503
@@ -2213,6 +2337,9 @@ async fn forward(
                 choose_probe(&app, &mut pending, &route.param_override).await
         {
             channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
+            if unavailable && session.as_ref().is_some_and(|s| s.pinned) {
+                session = None;
+            }
             route = other;
             slot = acquired;
             probe_token = token;
@@ -2228,6 +2355,7 @@ async fn forward(
     let upstream_responses = route.responses_upstream;
     let native = (route.provider == "gpt" || upstream_responses).then_some(wire);
     let mut ctx = RequestState {
+        binding: session.map(|s| (s, scheduler::Target::from(&route))),
         continuation: continuation.take(),
         shared: route.shared,
         app,
@@ -2533,11 +2661,15 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
         .map_err(|e| e.with_request_id(rid.clone()))?;
     let worker = app.clone();
     let id = rid.clone();
+    // Dropping the caller cancels queued work. Once admitted, the owned worker
+    // still runs to settlement even when the downstream has gone away.
+    let (_client, disconnected) = tokio::sync::oneshot::channel();
     let result = tokio::spawn(async move {
         let started = Instant::now();
         let mut request = Invocation {
             call: Arc::new(cx),
             reserved: false,
+            disconnected,
         };
         let result = match kind {
             Ok(kind) => forward(worker.clone(), &mut request, kind, id.clone()).await,
@@ -3367,7 +3499,7 @@ mod tests {
             let expected = (1..=520)
                 .filter(|id| ![1, 256, 257, 512, 519].contains(id))
                 .collect::<Vec<_>>();
-            for audience in [RouteFor::User(&group), RouteFor::Monitor] {
+            for audience in [RouteFor::User(&group, None), RouteFor::Monitor] {
                 let routes = routes(tx, audience, "alpha", "chat", channels::load(tx)?)?;
                 assert_eq!(routes.iter().map(|r| r.aid).collect::<Vec<_>>(), expected);
             }
@@ -3484,7 +3616,7 @@ mod tests {
         })?;
         writer.execute("INSERT INTO usage_logs(user_id,model,upstream_account_id,account_cost,created_at) VALUES(1,'alpha',35,1,?)", [now()])?;
         assert_eq!(pick()?.unwrap().0.aid, 36);
-        for audience in [RouteFor::Monitor, RouteFor::User(&group)] {
+        for audience in [RouteFor::Monitor, RouteFor::User(&group, None)] {
             let candidates = routes(&reader, audience, "alpha", "chat", channels::load(&reader)?)?;
             assert_eq!(candidates.len(), 74);
             assert_eq!(candidates[34].aid, 36);

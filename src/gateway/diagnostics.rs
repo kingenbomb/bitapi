@@ -13,7 +13,7 @@ pub(super) struct MountedRenewal {
 
 impl Route {
     /// Record the credential transition committed by this adapter request.
-    /// Regular gateway calls and routes without a stored account need no receipt.
+    /// A rejection or probe must follow the dispatched credential across a refresh.
     pub fn mounted_credential_renewed(
         &self,
         previous: Value,
@@ -32,37 +32,54 @@ impl Route {
     }
 }
 
-fn update_result(c: &Connection, r: &Route, error: &str, status: &str) -> Result<()> {
+fn update_result(c: &Connection, r: &Route, error: &str, status: &str, until: i64) -> Result<()> {
     // Native credentials rotate during a probe. Match their stable owner, while
     // a replaced API key must never inherit the previous key's probe result.
     // A mounted probe also checks the full secret in this transaction. Its
     // session can live entirely in secret.cookie with a NULL token column.
     c.execute(
-        &format!("UPDATE accounts SET last_check=?1,last_error=?2,status=coalesce(nullif(?3,''),status)
+        &format!("UPDATE accounts SET last_check=?1,last_error=?2,status=coalesce(nullif(?3,''),status),
+         upstream_until=CASE WHEN ?11>upstream_until THEN ?11 ELSE upstream_until END,
+         upstream_reason=CASE WHEN ?11>upstream_until THEN ?12 ELSE upstream_reason END
          WHERE id=?4 AND channel=?5 AND identity=?6 AND CASE
              WHEN ?7 THEN channel='gpt' OR json_type(secret,'$.native')='text' OR json_type(meta,'$.parent_account_id')='integer'
              WHEN ?8 THEN json_extract(secret,'$.magpie')=?9
              ELSE coalesce({},token,CASE WHEN ?10 THEN '' END)=?9 END",pool::STATIC_KEY_SQL),
-        params![now(),error,status,r.aid,r.name,r.identity,r.provider=="gpt",r.sealed,r.secret,r.mounted_renewal.is_some()],
+        params![now(),error,status,r.aid,r.name,r.identity,r.provider=="gpt",r.sealed,r.secret,r.mounted_renewal.is_some(),until,cooldown::REASON],
     )?;
     Ok(())
 }
 
-fn update_failure(c: &Connection, r: &Route, code: u16) -> Result<()> {
+fn update_failure(c: &Connection, r: &Route, code: u16, until: i64) -> Result<()> {
     let status = match code {
         401 | 403 => "cooldown",
         402 => "exhausted",
         _ => "",
     };
-    update_result(c, r, &format!("HTTP {code}"), status)
+    update_result(c, r, &format!("HTTP {code}"), status, until)
 }
 
-pub(super) async fn rejected(app: &App, r: &Route, code: u16) {
-    if r.injected || !matches!(code, 401..=403 | 429) {
+pub(super) async fn rejected(app: &App, r: &Route, code: u16, until: Option<i64>) {
+    if r.injected {
+        if let Some(until) = until {
+            app.scheduler.cool_injected(r, until);
+        }
         return;
     }
-    let route = r.clone();
-    if let Err(e) = app.db.run(move |c| update_failure(c, &route, code)).await {
+    if !matches!(code, 401..=403 | 429) {
+        return;
+    }
+    let mut route = r.clone();
+    if let Some(update) = r.mounted_renewal.as_ref().and_then(|v| v.get())
+        && text(&update.secret["api_key"]).is_empty()
+    {
+        route.secret.clone_from(&update.token);
+    }
+    if let Err(e) = app
+        .db
+        .run(move |c| update_failure(c, &route, code, until.unwrap_or(0)))
+        .await
+    {
         eprintln!("Could not record upstream rejection: {e}");
     }
 }
@@ -204,7 +221,7 @@ async fn probe(
         match super::codex::start(app, r, &input, None, false, &session_id, None).await {
             Ok(response) => response,
             Err(e) if matches!(e.0.as_u16(), 401..=403 | 429) => {
-                return Ok(json!({"ok":false,"error_code":e.0.as_u16(),"error":e.1}));
+                return Ok(failure_report(&e, &e.1));
             }
             Err(e) => return Err(e),
         }
@@ -233,6 +250,10 @@ async fn probe(
     };
     if !response.status().is_success() {
         let code = response.status().as_u16();
+        if code == 429 {
+            let error = http_failure(response, Error::limited()).await;
+            return Ok(failure_report(&error, "上游返回 HTTP 429"));
+        }
         return Ok(json!({"ok":false,"error_code":code,"error":format!("上游返回 HTTP {code}")}));
     }
     let data = if responses || (stream && r.provider == "gpt") {
@@ -1240,6 +1261,14 @@ struct ProbeTarget {
     deadline: Option<Instant>,
 }
 
+fn failure_report(error: &Error, message: &str) -> Value {
+    let mut report = json!({"ok":false,"error_code":error.0.as_u16(),"error":message});
+    if let Some(until) = cooldown::deadline(error) {
+        report["retry_until"] = json!(until);
+    }
+    report
+}
+
 async fn run_probe(
     app: &App,
     choice: Selection,
@@ -1267,7 +1296,7 @@ async fn run_probe(
     {
         Ok(Ok(v)) => v,
         Ok(Err(e)) if matches!(e.0.as_u16(), 401..=403 | 429) => {
-            json!({"ok":false,"error_code":e.0.as_u16(),"error":format!("上游返回 HTTP {}",e.0.as_u16())})
+            failure_report(&e, &format!("上游返回 HTTP {}", e.0.as_u16()))
         }
         Ok(Err(e)) => json!({"ok":false,"error":e.1}),
         Err(_) => json!({"ok":false,"error":"测试超时（30 秒）"}),
@@ -1507,7 +1536,7 @@ fn record_probe(
         check(tx)?;
         let at = now();
         if let Some(code) = code {
-            update_failure(tx, r, code as u16)?;
+            update_failure(tx, r, code as u16, int(&report["retry_until"]))?;
         } else {
             let passed = report["ok"] == true;
             update_result(
@@ -1515,6 +1544,7 @@ fn record_probe(
                 r,
                 text(&report["error"]),
                 if passed { "active" } else { "" },
+                0,
             )?;
         }
         if let Some(id) = aid {

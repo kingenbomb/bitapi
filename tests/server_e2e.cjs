@@ -200,7 +200,9 @@ test('upstream cache affinity, read accounting and measured coverage survive fai
   assert.equal(zero.pricing_snapshot.cache_read_tokens,0);
   assert.ok(Math.abs(zero.cost-0.00312)<1e-10);
   assert.equal(new Set(seen).size,1);
-  for(const status of [429,503]){
+  // A transient 503 borrows capacity without moving the binding. A 429
+  // now cools the original account, so exercise that rejection last.
+  for(const status of [503,429]){
     reject=status;
     const fallback=await send('fallback-'+status,{});
     assert.notEqual(fallback.upstream_account_id,a.upstream_account_id);
@@ -216,6 +218,166 @@ test('upstream cache affinity, read accounting and measured coverage survive fai
   assert.deepEqual([second.requests,second.reported,second.cache_read_tokens,second.total_input_tokens],[2,0,null,null]);
   assert.deepEqual((await api(endpoint+'?account_id='+first.upstream_account_id,null,token)).items,[first]);
   assert.deepEqual((await api(endpoint+'?model=other',null,token)).items,[]);
+  const afterLimit=await send('after-429',{});
+  assert.equal(afterLimit.upstream_account_id,second.upstream_account_id);
+  assert.notEqual(seen.at(-1),seen[0]);
+  assert.equal(seen.length,9);
+});
+
+test('upstream cache affinity binds both levels, queues before billing and observes cooldown', async t => {
+  const {start,listen,dir}=fixture(t);
+  const seen=[], holds=new Map();
+  let reject;
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const body=JSON.parse(raw), id=body.messages.at(-1).content;
+    const account=req.headers.authorization.slice(-1);
+    seen.push({id,account});
+    const hold=holds.get(id);
+    if(hold) {
+      hold.started.resolve();
+      await hold.release.promise;
+    }
+    if(reject) {
+      const {headers,error}=reject;
+      reject=null;
+      res.writeHead(429,{'content-type':'application/json',...headers});
+      return res.end(JSON.stringify({error}));
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({model:body.model,choices:[{index:0,message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+      usage:{prompt_tokens:20,completion_tokens:3,total_tokens:23}}));
+  }));
+  const login={email:'session@example.org',password:'local-fixture-token'};
+  const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const model='session-demo', account={group_ids:[1],concurrency:1};
+  const patch=(path,body)=>api('/api/admin/'+path,body,token,200,'PATCH');
+  const priority=(name,n)=>patch('channels/'+name+'/routing',{priority:n,weight:1});
+  const channel=id=>id<=2?'west':'east';
+  for(const [name,first,next] of [['west',1,2],['east',3,4]]) {
+    await api('/api/admin/channels',{name,models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+      api_key:'fixture-'+first,account},token);
+    const {account_ids}=await api('/api/admin/channels/'+name+'/keys',{keys:['fixture-'+next]},token);
+    assert.deepEqual(account_ids,[next]);
+    await patch('pool/accounts/'+next,account);
+    await priority(name,1);
+  }
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:1,output_price:2},token);
+  const key=(await api('/api/keys',{name:'conversation'},token)).key;
+  const pathChat='/v1/chat/completions';
+  const body=id=>({model,messages:[{role:'user',content:id}],max_tokens:16});
+  const send=(id,thread='shared')=>api(pathChat,body(id),key,200,'POST',{'x-request-id':id,'x-session-id':thread});
+  const calls=id=>seen.filter(v=>v.id===id).map(v=>Number(v.account));
+  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const hold=async id=>{
+    const started=Promise.withResolvers(),release=Promise.withResolvers();
+    holds.set(id,{started,release});
+    const done=send(id);
+    await Promise.race([started.promise,done.then(()=>assert.fail('upstream did not hold'))]);
+    return async()=>{release.resolve();await done;};
+  };
+  await send('initial');
+  const [primary]=calls('initial'), home=channel(primary), other=home==='west'?'east':'west';
+  for(let i=0;i<12;i++)await send('repeat-'+i);
+  assert.deepEqual(seen.map(v=>Number(v.account)),Array(13).fill(primary));
+  const withDb=fn=>{
+    const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+    try {return fn(db);} finally {db.close();}
+  };
+  const reserved=id=>withDb(db=>db.prepare('SELECT count(*) n FROM wallet_holds WHERE request_id=?').get(id).n);
+  const release=await hold('holding');
+  const queued=send('queued');
+  await pause(180);
+  assert.deepEqual(calls('queued'),[]);
+  assert.equal(reserved('queued'),0);
+  await release();
+  await queued;
+  assert.deepEqual(calls('queued'),[primary]);
+  assert.equal(reserved('queued'),1);
+
+  const free=await hold('full');
+  const startWait=Date.now();
+  await send('spill');
+  assert.ok(Date.now()-startWait>=2800);
+  assert.notEqual(calls('spill')[0],primary);
+  assert.equal(channel(calls('spill')[0]),home);
+  await free();
+  await send('back');
+  assert.deepEqual(calls('back'),[primary]);
+
+  const resume=await hold('pause-window');
+  const aborted=new AbortController();
+  const cancelled=fetch(root+pathChat,{method:'POST',signal:aborted.signal,headers:{
+    authorization:'Bearer '+key,'content-type':'application/json','x-request-id':'cancelled','x-session-id':'shared'
+  },body:JSON.stringify(body('cancelled'))});
+  await pause(150);
+  aborted.abort();
+  await assert.rejects(cancelled,{name:'AbortError'});
+  const waiting=send('recheck');
+  await pause(150);
+  assert.deepEqual(calls('recheck'),[]);
+  await patch('pool/accounts/'+primary,{paused:true});
+  await resume();
+  await waiting;
+  assert.deepEqual(calls('cancelled'),[]);
+  assert.equal(reserved('cancelled'),0);
+  const [alternate]=calls('recheck');
+  assert.notEqual(alternate,primary);
+  assert.equal(channel(alternate),home);
+  await patch('pool/accounts/'+primary,{paused:false});
+  await send('kept');
+  assert.deepEqual(calls('kept'),[alternate]);
+
+  const before=Math.floor(Date.now()/1000);
+  reject={headers:{'retry-after':'60'},error:{resets_in_seconds:7200}};
+  await send('limited');
+  assert.deepEqual(calls('limited'),[alternate,primary]);
+  const row=async id=>(await api('/api/admin/pool/accounts/'+id,null,token)).account;
+  const cooled=await row(alternate);
+  assert.equal(cooled.schedulable,false);
+  assert.equal(cooled.status,'active');
+  assert.equal(cooled.status_label,'上游限流');
+  assert.ok(cooled.upstream_until>=before+60&&cooled.upstream_until<=Math.floor(Date.now()/1000)+60);
+  assert.equal((await api('/api/admin/pool?channel='+home+'&schedulable=true',null,token)).total,1);
+  assert.equal((await api('/api/admin/usage?request_id=limited',null,token)).total,1);
+  await send('cooling');
+  assert.deepEqual(calls('cooling'),[primary]);
+  withDb(db=>db.prepare('UPDATE accounts SET upstream_until=unixepoch()-1 WHERE id=?').run(alternate));
+  assert.equal((await row(alternate)).schedulable,true);
+  await send('recovered');
+  assert.deepEqual(calls('recovered'),[primary]);
+  await priority(other,2);
+  await send('priority');
+  assert.equal(channel(calls('priority')[0]),other);
+  await priority(other,1);
+  await send('still-bound');
+  assert.deepEqual(calls('still-bound'),calls('priority'));
+
+  // Both attempts start with the same two accounts available. The later
+  // request cools the first request's backup while it is still on the wire.
+  await priority(other,2);
+  const releaseStale=await hold('stale');
+  const [original]=calls('stale');
+  const started=Math.floor(Date.now()/1000);
+  reject={headers:{},error:{resets_in_seconds:71}};
+  await send('overlap','separate-thread');
+  assert.equal(calls('overlap').length,2);
+  const [sibling,backup]=calls('overlap');
+  assert.equal(channel(sibling),other);
+  assert.notEqual(sibling,original);
+  assert.equal(channel(backup),home);
+  const reset=(await row(sibling)).upstream_until;
+  assert.ok(reset>=started+71&&reset<=Math.floor(Date.now()/1000)+71);
+  reject={headers:{},error:{}};
+  await releaseStale();
+  assert.equal(calls('stale').length,2);
+  assert.equal(channel(calls('stale')[1]),home);
+  const until=(await row(original)).upstream_until;
+  assert.ok(until>=started+30&&until<=Math.floor(Date.now()/1000)+30);
+  await send('settled');
+  assert.deepEqual(calls('settled'),[calls('stale')[1]]);
 });
 
 test('admin upstream cache, usage and CSV distinguish inventory, injected and unknown accounts', async t => {

@@ -264,7 +264,12 @@ impl Worker {
             );
             return Err(if v["upstream_http"] == true {
                 rejection(v["credential_matches"] == true);
-                error.with_upstream_http()
+                let mut error = error.with_upstream_http();
+                if code == 429 {
+                    error.2.get_or_insert_with(Default::default).retry_until =
+                        gateway::cooldown::from_hints(|name| v["limits"][name].as_str(), now());
+                }
+                error
             } else {
                 error
             });

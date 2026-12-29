@@ -24,6 +24,29 @@ fn failed() -> Error {
     Error::upstream("上游 WebSocket 连接失败")
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn websocket_upgrade_preserves_retry_after() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        stream.read(&mut request).await.unwrap();
+        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 61\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let before = now();
+    let error = connect(client.get(format!("http://{addr}/responses")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.0, StatusCode::TOO_MANY_REQUESTS);
+    assert!((before + 61..=now() + 61).contains(&cooldown::deadline(&error).unwrap()));
+    peer.await.unwrap();
+}
+
 async fn connect(request: reqwest::RequestBuilder) -> Result<Socket> {
     let key = generate_key();
     let expected = derive_accept_key(key.as_bytes());
@@ -39,6 +62,10 @@ async fn connect(request: reqwest::RequestBuilder) -> Result<Socket> {
         .await
         .map_err(|_| failed())?;
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            let error = Error::new(response.status(), "上游 WebSocket 返回 HTTP 429".into());
+            return Err(http_failure(response, error).await);
+        }
         return Err(
             if response.status().is_client_error() || response.status().is_server_error() {
                 Error::new(
