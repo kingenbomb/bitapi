@@ -130,9 +130,6 @@ html.dark .btn-gray:hover{background:#3a3a3c}
   display:inline-flex; isolation:isolate; flex-wrap:wrap; align-items:center; gap:4px; max-width:100%; height:auto;
   padding:4px; border:0; border-radius:12px; background:var(--console-soft);
 }
-:is(.console-sidebar .rubber-segment,.console-main .rubber-segment,.n-modal .rubber-segment,.n-drawer .rubber-segment,.n-radio-group.n-radio-group--button-group)::before {
-  content:"单选"; flex:none; margin-inline:4px; font:400 12px/16px var(--f-text); color:var(--ink-3);
-}
 .rubber-segment > button,
 .n-radio-group.n-radio-group--button-group > label.n-radio-button {
   position:relative; display:inline-flex; align-items:center; justify-content:center;

@@ -124,7 +124,6 @@ html.dark body { background:var(--console-canvas); }
 .console-sidebar .brand > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .console-sidebar .brandmark { width:32px; height:32px; border-radius:8px; }
 .console-workspace-switch { margin:12px 12px 0; }
-.console-sidebar .console-workspace-switch.rubber-segment::before { content:none; }
 .console-workspace-switch button { flex:1; min-width:0; }
 .console-navigation {
   flex:1; min-height:0; position:relative; overflow:auto; overscroll-behavior:contain;
