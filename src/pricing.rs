@@ -79,23 +79,32 @@ pub(crate) fn list(c: &Connection) -> Result<PriceBook> {
     read_snapshot(c, list_in)
 }
 fn list_in(c: &Connection) -> Result<PriceBook> {
-    let mut rules = rows(c, "SELECT * FROM model_pricing ORDER BY id", [])?;
-    for r in &mut rules {
-        r["price_rules"] = decode(&r["price_rules"], json!({}));
-        official::upgrade_flash_binding(&mut r["price_rules"]);
-    }
-    let mut links = BTreeMap::new();
-    for row in rows(
+    let rules = decode_rules(rows(c, "SELECT * FROM model_pricing ORDER BY id", [])?);
+    let links = decode_links(rows(
         c,
         "SELECT target,after_json FROM catalog_changes WHERE id IN
         (SELECT max(id) FROM catalog_changes WHERE kind='price_link' GROUP BY target) AND after_json IS NOT NULL",
         [],
-    )? {
+    )?)?;
+    Ok(PriceBook { rules, links })
+}
+
+fn decode_rules(mut rules: Vec<Value>) -> Vec<Value> {
+    for r in &mut rules {
+        r["price_rules"] = decode(&r["price_rules"], json!({}));
+        official::upgrade_flash_binding(&mut r["price_rules"]);
+    }
+    rules
+}
+
+fn decode_links(changes: Vec<Value>) -> Result<BTreeMap<String, String>> {
+    let mut links = BTreeMap::new();
+    for row in changes {
         let source: String =
             serde_json::from_str(text(&row["after_json"])).map_err(|_| Error::internal())?;
         links.insert(text(&row["target"]).to_owned(), source);
     }
-    Ok(PriceBook { rules, links })
+    Ok(links)
 }
 
 fn record_link(
@@ -282,6 +291,33 @@ fn targets_in(c: &Connection, b: &Value) -> Result<Value> {
     let info = crate::catalog::admin_info(group);
     Ok(json!({"options":options,"deleted":deleted,"group":info,"version":rules.version()}))
 }
+fn matches_pattern(name: &str, pattern: &str, case_sensitive: bool) -> bool {
+    let (pattern, prefix) = pattern
+        .strip_suffix('*')
+        .map_or((pattern, false), |p| (p, true));
+    if case_sensitive {
+        return if prefix {
+            name.starts_with(pattern)
+        } else {
+            name == pattern
+        };
+    }
+    if pattern.is_ascii() && name.is_ascii() {
+        let candidate = if prefix {
+            name.get(..pattern.len()).unwrap_or(name)
+        } else {
+            name
+        };
+        return candidate.eq_ignore_ascii_case(pattern);
+    }
+    let (name, pattern) = (name.to_lowercase(), pattern.to_lowercase());
+    if prefix {
+        name.starts_with(&pattern)
+    } else {
+        name == pattern
+    }
+}
+
 fn best<'a>(
     rows: &'a [Value],
     name: &str,
@@ -291,36 +327,10 @@ fn best<'a>(
     // The previous store read ORDER BY model_pattern, then matched without
     // regard to case. Preserve its first match even for a reordered preview.
     // The bundled price catalog has always kept case-sensitive identifiers.
-    let matches = |pattern: &str| {
-        let (pattern, prefix) = pattern
-            .strip_suffix('*')
-            .map_or((pattern, false), |p| (p, true));
-        if case_sensitive {
-            return if prefix {
-                name.starts_with(pattern)
-            } else {
-                name == pattern
-            };
-        }
-        if pattern.is_ascii() && name.is_ascii() {
-            let candidate = if prefix {
-                name.get(..pattern.len()).unwrap_or(name)
-            } else {
-                name
-            };
-            return candidate.eq_ignore_ascii_case(pattern);
-        }
-        let (name, pattern) = (name.to_lowercase(), pattern.to_lowercase());
-        if prefix {
-            name.starts_with(&pattern)
-        } else {
-            name == pattern
-        }
-    };
     rows.iter()
         .filter(|r| {
             let pattern = text(&r["model_pattern"]);
-            r["group_id"].as_i64() == gid && matches(pattern)
+            r["group_id"].as_i64() == gid && matches_pattern(name, pattern, case_sensitive)
         })
         .max_by_key(|v| {
             let p = text(&v["model_pattern"]);
@@ -374,36 +384,89 @@ pub(crate) fn rate(c: &Connection, book: &PriceBook, model: &str, group: i64) ->
     }
     Ok(price)
 }
+// A reservation already owns the payer transaction. Follow only this model's
+// latest links via idx_catalog_target. UNION stops cycles so source() can
+// reject them, and a tombstone ends the chain without reviving older links.
+pub(crate) fn request_rate(c: &Connection, model: &str, group: i64) -> Result<Value> {
+    read_snapshot(c, |tx| {
+        let links = decode_links(rows(
+            tx,
+            "WITH RECURSIVE links(target,after_json) AS (
+                SELECT target,after_json FROM catalog_changes WHERE id=(
+                    SELECT id FROM catalog_changes WHERE kind='price_link' AND target=? ORDER BY id DESC LIMIT 1)
+                UNION
+                SELECT c.target,c.after_json FROM links l JOIN catalog_changes c ON c.id=(
+                    SELECT id FROM catalog_changes WHERE kind='price_link' AND target=json_extract(l.after_json,'$') ORDER BY id DESC LIMIT 1)
+            ) SELECT target,after_json FROM links WHERE after_json IS NOT NULL",
+            [model],
+        )?)?;
+        let mut book = PriceBook {
+            rules: Vec::new(),
+            links,
+        };
+        let source = book.source(model)?;
+        let reference = price_reference(source);
+        let case_sensitive = !crate::edition::current().legacy_prices;
+        // Match the narrow projection with the same Unicode and prefix logic
+        // used by previews. Fetch the full matching documents in one batch.
+        let mut ids = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id,model_pattern FROM model_pricing WHERE group_id=? OR group_id IS NULL",
+            )?;
+            let mut candidates = stmt.query([group])?;
+            while let Some(r) = candidates.next_row()? {
+                let pattern = r.get::<String>(1)?;
+                if matches_pattern(source, &pattern, case_sensitive)
+                    || reference
+                        .is_some_and(|(id, _)| matches_pattern(id, &pattern, case_sensitive))
+                {
+                    ids.push(r.get::<i64>(0)?);
+                }
+            }
+        }
+        if !ids.is_empty() {
+            book.rules = decode_rules(rows(
+                tx,
+                "SELECT * FROM model_pricing WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?)) ORDER BY id",
+                [json!(ids).to_string()],
+            )?);
+        }
+        rate(tx, &book, model, group)
+    })
+}
+
+fn price_reference(model: &str) -> Option<(&str, Option<&str>)> {
+    if model == "gpt-image-2-web" {
+        return Some(("gpt-image-2.5-flare", None));
+    }
+    let (channel, id) = model.strip_prefix("shared/")?.split_once('/')?;
+    Some((id, Some(channel)))
+}
+
 fn direct_rate(c: &Connection, rules: &[Value], model: &str, group: i64) -> Result<Value> {
     let direct = resolve(rules, model, group);
     if matches!(text(&direct["source"]), "group" | "global") {
         return Ok(direct);
     }
-    if model == "gpt-image-2-web" {
-        let mut reference = resolve(rules, "gpt-image-2.5-flare", group);
-        if reference.is_object() {
-            reference["model_pattern"] = json!(model);
-            reference["pricing_model"] = json!("gpt-image-2.5-flare");
-        }
-        return Ok(reference);
-    }
-    if let Some((channel, id)) = model
-        .strip_prefix("shared/")
-        .and_then(|v| v.split_once('/'))
+    let Some((id, channel)) = price_reference(model) else {
+        return Ok(direct);
+    };
+    if let Some(channel) = channel
         && scalar(
             c,
             "SELECT count(*) FROM channels ch,json_each(ch.model_map) m WHERE ch.name=? AND ch.shared_key=1 AND m.key=? AND m.value=?",
             params![channel, model, id],
-        )? == 1
+        )? != 1
     {
-        let mut reference = resolve(rules, id, group);
-        if reference.is_object() {
-            reference["model_pattern"] = json!(model);
-            reference["pricing_model"] = json!(id);
-        }
-        return Ok(reference);
+        return Ok(direct);
     }
-    Ok(direct)
+    let mut reference = resolve(rules, id, group);
+    if reference.is_object() {
+        reference["model_pattern"] = json!(model);
+        reference["pricing_model"] = json!(id);
+    }
+    Ok(reference)
 }
 #[derive(Default, Clone, Copy)]
 pub struct Usage {
@@ -1586,6 +1649,67 @@ pub fn sample(b: &Value) -> Result<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reservation_matches_the_catalog_in_the_callers_snapshot() -> Result<()> {
+        let c = match std::env::var("BITAPI_PG_TEST_URL") {
+            Ok(url) => {
+                let target = crate::test_postgres::test_database(&url).await;
+                let c = Connection::postgres(target.as_str())?;
+                crate::storage::schema::create(&c)?;
+                c
+            }
+            Err(_) => {
+                let c = Connection::open_in_memory()?;
+                c.execute_batch(include_str!("schema.sql"))?;
+                c
+            }
+        };
+        c.execute_batch(
+            r#"INSERT INTO channels(name,base_url,shared_key,model_map)
+               VALUES('demo','',1,'{"shared/demo/m":"m"}');
+               INSERT INTO model_pricing(model_pattern,group_id,input_price,price_rules) VALUES
+                 ('m',NULL,1,'{"effort":{"high":2}}'),('m*',3,2,'{}'),
+                 ('m',4,3,'{}'),('model*',3,4,'{}'),('gpt-image-2.5-flare',NULL,5,'{}'),
+                 ('Äbc',NULL,6,'{}'),('äbc',NULL,7,'{}'),('unlinked',NULL,8,'{}');
+               INSERT INTO catalog_changes(kind,target,actor_id,after_json,created_at) VALUES
+                 ('price_link','a',1,'"obsolete"',3),('price_link','a',1,'"b"',2),
+                 ('price_link','b',1,'"m"',1),('price_link','wild',1,'"model*"',1),
+                 ('price_link','unlinked',1,'"a"',1),('price_link','unlinked',1,NULL,1),
+                 ('price_link','loop',1,'"loop"',1);"#,
+        )?;
+        let all = list(&c)?;
+        for name in [
+            "a",
+            "wild",
+            "model-1",
+            "unlinked",
+            "gpt-image-2-web",
+            "shared/demo/m",
+            "shared/missing/m",
+            "äbc",
+            "unknown",
+            "gpt-4o",
+        ] {
+            for group in [3, 4, 5] {
+                assert_eq!(
+                    request_rate(&c, name, group)?,
+                    rate(&c, &all, name, group)?,
+                    "{name}/{group}"
+                );
+            }
+        }
+        assert!(request_rate(&c, "loop", 3).is_err());
+        assert_eq!(request_rate(&c, "a", 3)?["input_price"], 2.0);
+        let tx = c.write_transaction()?;
+        record_link(&tx, 1, "b", Some("m"), Some("unlinked"))?;
+        assert_eq!(request_rate(&tx, "a", 3)?["input_price"], 8.0);
+        assert!(!tx.is_autocommit());
+        tx.rollback()?;
+        assert_eq!(request_rate(&c, "a", 3)?["input_price"], 2.0);
+        Ok(())
+    }
+
     #[test]
     fn merged_import_keeps_unmentioned_fields_and_honors_explicit_null() -> Result<()> {
         let c = Connection::open_in_memory()?;

@@ -5777,7 +5777,7 @@ ${meterNotice}
 /* 站点设置、邮件与提示词审计。 */
 (function () {
   "use strict";
-  const {ref, computed, reactive, watch, onUnmounted} = Vue;
+  const {ref, computed, reactive, watch} = Vue;
   const {api, msg, qs, absTime, Load, useFetch} = window.BitPortal;
   const base = "/admin/site";
   const labels = {sent:"已发送", sending:"发送中", failed:"失败"};
@@ -5819,19 +5819,18 @@ ${meterNotice}
       const d=ref({}),draft=ref(null),raw=ref(""),page=ref(1),selected=ref("verify"),filter=ref(null);
       const test=reactive({to:"",template:"test",subject:"",body:""});
       const {busy,work}=operation();
-      const s=useFetch(async()=>api("GET",base+"/mail"+qs({offset:(page.value-1)*20,
+      const mail = window.BitPortal.usePollingGet(30000, () => {
+        if (props.tab === "alerts" && !busy.value) s.reload();
+      });
+      const s=useFetch(()=>mail.read(base+"/mail"+qs({offset:(page.value-1)*20,
           kind:props.tab==="tests"?"test":props.tab==="alerts"?"alert":filter.value})),data=>{
+        if (data === undefined) return;
         d.value=data;
         if(!draft.value){draft.value=structuredClone(data.current);raw.value=data.current.recipients.join("\n");}
       });
       const options=computed(()=>Object.entries(d.value.names||{}).map(([value,label])=>({value,label})));
       const jump=n=>{page.value=n;s.reload();};
-      let timer;
-      watch(()=>props.tab,k=>{
-        filter.value=null;jump(1);clearInterval(timer);
-        if(k==="alerts")timer=setInterval(()=>s.reload(),30000);
-      });
-      onUnmounted(()=>clearInterval(timer));
+      watch(()=>props.tab,()=>{filter.value=null;jump(1);});
       const payload=computed(()=>draft.value&&({...draft.value,recipients:raw.value.split(/[,，\s]+/).filter(Boolean)}));
       const changed=computed(()=>!!draft.value && JSON.stringify(payload.value)!==JSON.stringify(d.value.current));
       window.BitPortal.useAdminDraftGuard(changed);

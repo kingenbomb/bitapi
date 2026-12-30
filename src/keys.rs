@@ -381,10 +381,27 @@ fn issue(
     result["keys"] = Value::Array(items);
     Ok(result)
 }
+// Log filters need every owned key, including disabled keys and prior team
+// memberships. No credentials, model catalogs or usage aggregates are needed.
+fn usage_labels(c: &Connection, uid: i64) -> Result<Value> {
+    let mut keys = rows(
+        c,
+        "SELECT id,name FROM api_keys WHERE user_id=? ORDER BY id DESC",
+        [uid],
+    )?;
+    for key in &mut keys {
+        api_fields::preserve_large_ids(key, &["id"]);
+    }
+    Ok(json!({"keys":keys}))
+}
+
 pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Value> {
     let uid = int(&u["id"]);
     if path.is_empty() && cx.method == "GET" {
         let team = cx.q.contains_key("team_id").then(|| cx.n("team_id", 0));
+        if team.is_none() && cx.query("view") == "usage" {
+            return usage_labels(c, uid);
+        }
         return read_snapshot(c, |tx| list(tx, u, team));
     }
     change(c, cx, uid, path, None)
@@ -514,6 +531,34 @@ fn change(c: &Connection, cx: &Call, uid: i64, path: &[&str], actor: Option<i64>
         }
         Ok(json!({"ok":true}))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn usage_labels_only_return_owned_names_including_former_team_and_revoked_keys() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(
+        "INSERT INTO users(id,email,password_hash,aff_code) VALUES
+            (1,'member','-','A'),(2,'other','-','B'),(3,'empty','-','C');
+         INSERT INTO teams(id,name,owner_id,created) VALUES(1,'team',2,0);
+         INSERT INTO team_members(id,team_id,user_id,joined,ended) VALUES(1,1,1,1,2);
+         INSERT INTO api_keys(id,user_id,key,name,status) VALUES
+            (1,1,'a',NULL,'disabled'),(2,2,'b','private','active'),
+            (9007199254740992,1,'c','former','active'),
+            (9007199254740993,1,'d','old','revoked');
+         INSERT INTO team_keys(key_id,member_id) VALUES(9007199254740992,1);",
+    )?;
+    assert_eq!(
+        usage_labels(&c, 1)?,
+        json!({"keys":[
+            {"id":9007199254740993_i64,"id_str":"9007199254740993","name":"old"},
+            {"id":9007199254740992_i64,"id_str":"9007199254740992","name":"former"},
+            {"id":1,"name":null}
+        ]})
+    );
+    assert_eq!(usage_labels(&c, 3)?, json!({"keys":[]}));
+    Ok(())
 }
 
 #[cfg(test)]

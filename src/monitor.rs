@@ -462,27 +462,34 @@ fn market_samples(
     {
         return Ok(val.clone());
     }
-    let since = calendar::day_start(at) - (days - 1) * calendar::DAY;
+    let today = calendar::day_start(at);
+    let since = today - (days - 1) * calendar::DAY;
+    let bars_since = today - 6 * calendar::DAY;
     let mut current = latest_samples(c, &pairs, at)?;
     let mut out = json!({});
     let mut models = BTreeMap::<String, Vec<Pair>>::new();
     for pair in pairs {
         models.entry(pair.1.clone()).or_default().push(pair);
     }
-    let mut stmt=c.prepare_cached("SELECT checked_at/60,max(CASE WHEN ok!=1 THEN 0 WHEN (CASE WHEN ttft_ms>0 THEN ttft_ms ELSE coalesce(latency_ms,0) END)>?1 THEN 1 ELSE 2 END)
-        FROM model_status WHERE channel=?2 AND model=?3 AND checked_at>=?4 AND checked_at<=?5 GROUP BY checked_at/60")?;
+    // A minute belongs to one hour and one local day. Its best visible
+    // sample can serve both strips and the configured availability window.
+    let mut stmt = c.prepare_cached(
+        "SELECT checked_at/60,max(CASE WHEN ok!=1 THEN 0 WHEN
+             (CASE WHEN ttft_ms>0 THEN ttft_ms ELSE coalesce(latency_ms,0) END)>?1 THEN 1 ELSE 2 END)
+         FROM model_status WHERE channel IN (SELECT value FROM json_each(?2))
+           AND model=?3 AND checked_at>=?4 AND checked_at<=?5 GROUP BY checked_at/60",
+    )?;
     let slow = opt("MODEL_STATUS_SLOW_MS", "10000")
         .parse::<i64>()
         .unwrap_or(10000);
     for (name, members) in models {
-        let mut samples = BTreeMap::<i64, usize>::new();
-        let mut points = vec![];
+        let mut channels = Vec::with_capacity(members.len());
         let mut best = Value::Null;
         for pair in members {
             let Some(r) = current.remove(&pair) else {
                 continue;
             };
-            points.extend(recent_points(c, &pair, at)?);
+            channels.push(pair.0);
             // Compare channels within the latest observed minute. Keep the
             // winning sample's time and latency together, as in the daily rollup.
             let priority = |x: &Value| {
@@ -497,26 +504,40 @@ fn market_samples(
             if best.is_null() || priority(&r) > priority(&best) {
                 best = r;
             }
-            let mut data = stmt.query(params![slow, pair.0, name, since, at])?;
+        }
+        let mut points = vec![];
+        let mut daily = BTreeMap::<i64, [usize; 3]>::new();
+        let (mut good, mut count) = (0usize, 0usize);
+        if !channels.is_empty() {
+            let mut data = stmt.query(params![
+                slow,
+                json!(channels).to_string(),
+                name,
+                since.min(bars_since),
+                at
+            ])?;
             while let Some(row) = data.next_row()? {
-                let grade: usize = row.get(1)?;
-                let entry = samples.entry(row.get(0)?).or_default();
-                *entry = (*entry).max(grade);
+                let time = row.get::<i64>(0)? * 60;
+                let score: usize = row.get(1)?;
+                if time >= bars_since {
+                    // rank swaps the display codes for slow and healthy.
+                    points.push((time, rank(score as i64)));
+                }
+                if time >= since {
+                    count += 1;
+                    good += usize::from(score != 0);
+                    daily.entry(calendar::day_start(time)).or_default()[score] += 1;
+                }
             }
         }
         let mut result = latest(best, &points, at, true);
         result["days"] = json!(days);
         result["through"] = json!(calendar::date(at));
-        if !samples.is_empty() {
-            let count = samples.len();
-            let mut daily = BTreeMap::<String, [usize; 3]>::new();
-            let mut good = 0;
-            for (minute, grade) in samples {
-                if grade != 0 {
-                    good += 1
-                }
-                daily.entry(calendar::date(minute * 60)).or_default()[grade] += 1;
-            }
+        if count != 0 {
+            let daily = daily
+                .into_iter()
+                .map(|(day, counts)| (calendar::date(day), counts))
+                .collect::<BTreeMap<_, _>>();
             result["availability"] = json!((10000. * good as f64 / count as f64).round() / 100.);
             result["daily"] = json!(daily);
         }
@@ -697,6 +718,50 @@ mod tests {
         assert_eq!(report["chat"]["ttft_ms"], 500);
         assert_eq!(report["chat"]["latency_ms"], 18000);
         assert_eq!(report["chat"]["checked_at"], 864122);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn market_keeps_visible_minutes_and_calendar_windows_separate() -> Result<()> {
+        let c = match std::env::var("BITAPI_PG_TEST_URL") {
+            Ok(url) => {
+                let target = crate::test_postgres::test_database(&url).await;
+                let c = Connection::postgres(target.as_str())?;
+                crate::storage::schema::create(&c)?;
+                c
+            }
+            Err(_) => {
+                let c = Connection::open_in_memory()?;
+                c.execute_batch(include_str!("schema.sql"))?;
+                c
+            }
+        };
+        // The seventh bar starts Dec 26. Midnight on Jan 1 is 1704038400.
+        c.execute_batch(
+            "INSERT INTO model_status(channel,model,ok,latency_ms,checked_at) VALUES
+             ('east','m',1,10,1703519999),('east','m',0,5,1703520000),
+             ('east','m',1,80000,1704038399),('east','m',1,80000,1704038400),
+             ('west','m',1,10,1704038430),('west','m',0,5,1704038490),
+             ('hidden','m',1,10,1704038490),('east','m',1,10,1704038491)",
+        )?;
+        let monitor = Monitor::default();
+        let load = |days| {
+            let pairs = ["east", "west"]
+                .map(|ch| (ch.to_owned(), "m".to_owned()))
+                .to_vec();
+            market_samples(&monitor, &c, pairs, days, 1704038490)
+        };
+        let short = load(1)?;
+        let long = load(8)?;
+        assert_eq!(short["m"]["daily"], json!({"2024-01-01":[1,0,1]}));
+        assert_eq!(short["m"]["availability"], 50.0);
+        assert_eq!(long["m"]["availability"], 60.0);
+        assert_eq!(short["m"]["bars"], long["m"]["bars"]);
+        assert_eq!(short["m"]["bars"][0]["grade"], 0);
+        assert_eq!(short["m"]["bars"][5]["grade"], 2);
+        assert_eq!(short["m"]["bars"][6]["grade"], 1);
+        assert_eq!(short["m"]["heartbeats"][22]["grade"], 2);
+        assert_eq!(short["m"]["ok"], 0);
         Ok(())
     }
 

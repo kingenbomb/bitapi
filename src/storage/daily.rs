@@ -151,24 +151,51 @@ fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: boo
     let day = |t: i64| (t as i128 + offset).div_euclid(DAY as i128) * DAY as i128 - offset;
     let mut days = String::from("1=1");
     let mut edges = Vec::new();
+    // A partial day can still use its counters when there is no excluded
+    // sample. Seek the omitted interval in the same statement/snapshot as the
+    // report. Keep the time columns bare so both range scans remain indexable.
+    let has_calls = |a: i128, b: i128| {
+        format!("EXISTS(SELECT 1 FROM usage_logs WHERE created_at>={a} AND created_at<{b}{owner})")
+    };
     if since > 0 {
         let first = day(since);
-        let start = if first == since as i128 {
-            first
+        let next = first + DAY as i128;
+        if first == since as i128 {
+            days.push_str(&format!(" AND day>={first}"));
         } else {
-            first + DAY as i128
-        };
-        days.push_str(&format!(" AND day>={start}"));
-        if start > since as i128 {
-            let end = until.map_or(start, |t| start.min(t as i128));
-            edges.push(format!("first_at>={since} AND first_at<{end}"));
+            let end = until.map_or(next, |t| next.min(t as i128));
+            // A window wholly inside one day needs just one raw interval.
+            if end == next && first >= 0 && next <= i64::MAX as i128 {
+                let before = has_calls(first, since as i128);
+                days.push_str(&format!(
+                    " AND day>=CASE WHEN {before} THEN {next} ELSE {first} END"
+                ));
+                edges.push(format!(
+                    "first_at>={since} AND first_at<CASE WHEN {before} THEN {next} ELSE {since} END"
+                ));
+            } else {
+                days.push_str(&format!(" AND day>={next}"));
+                edges.push(format!("first_at>={since} AND first_at<{end}"));
+            }
         }
     }
     if let Some(end) = until {
         let last = day(end);
-        days.push_str(&format!(" AND day<{last}"));
-        if last < end as i128 && (since <= 0 || last >= since as i128) {
-            edges.push(format!("first_at>={last} AND first_at<{end}"));
+        let next = last + DAY as i128;
+        let partial = last < end as i128 && (since <= 0 || last >= since as i128);
+        if partial && last >= 0 && next <= i64::MAX as i128 {
+            let after = has_calls(end as i128, next);
+            days.push_str(&format!(
+                " AND day<CASE WHEN {after} THEN {last} ELSE {next} END"
+            ));
+            edges.push(format!(
+                "first_at>={last} AND first_at<CASE WHEN {after} THEN {end} ELSE {last} END"
+            ));
+        } else {
+            days.push_str(&format!(" AND day<{last}"));
+            if partial {
+                edges.push(format!("first_at>={last} AND first_at<{end}"));
+            }
         }
     }
     // Both windows need the same token projections. The admin dashboard

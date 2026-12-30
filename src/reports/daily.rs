@@ -6,6 +6,39 @@ mod tests {
     use crate::{Result, json};
 
     #[test]
+    fn partial_days_reuse_only_counters_wholly_inside_the_snapshot() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("../schema.sql"))?;
+        write(&c, install)?;
+        c.execute_batch(
+            "INSERT INTO usage_logs(user_id,model,created_at) VALUES
+             (1,'x',57602),(1,'x',57603),(1,'x',144001),(1,'x',144002),
+             (1,'x',NULL),(1,'x',-1),(2,'x',57600),(2,'x',144003);",
+        )?;
+        let check = |owner, groups| -> Result<()> {
+            let source = window(owner, 57601, Some(144003));
+            let data = one(
+                &c,
+                &format!("SELECT count(*) n,sum(requests) calls FROM {source} WHERE model='x'"),
+                [],
+            )?;
+            assert_eq!(data, json!({"n":groups,"calls":4}));
+            Ok(())
+        };
+        // Only the second user has an earlier or later log on either day.
+        check(None, 4)?;
+        check(Some(1), 2)?;
+        let tx = c.unchecked_transaction()?;
+        tx.execute_batch(
+            "INSERT INTO usage_logs(user_id,model,created_at) VALUES
+             (1,'x',57600),(1,'x',144003);",
+        )?;
+        check(Some(1), 4)?;
+        tx.rollback()?;
+        check(Some(1), 2)
+    }
+
+    #[test]
     fn rollups_match_the_log_during_upgrade_writes_repairs_and_rollback() -> Result<()> {
         let c = Connection::open_in_memory()?;
         c.execute_batch(include_str!("../schema.sql"))?;
@@ -35,6 +68,10 @@ mod tests {
                 (57601, None),
                 (0, Some(57601)),
                 (0, Some(144000)),
+                (0, Some(144003)),
+                (57600, Some(57604)),
+                (57601, Some(144000)),
+                (0, Some(i64::MAX)),
             ] {
                 for uid in [None, Some(1), Some(2), Some(99)] {
                     let daily = window(uid, start, end);

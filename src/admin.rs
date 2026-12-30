@@ -539,14 +539,30 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         ("role", "role=?"),
         ("status", "status=?"),
         ("user_id", "id=?"),
-        (
-            "group_id",
-            "EXISTS (SELECT 1 FROM groups g WHERE g.id=? AND g.status='active' AND (g.key_access='public' OR (g.key_access='exclusive' AND users.id IN (SELECT CAST(value AS BIGINT) FROM json_each(g.key_user_ids)))))",
-        ),
     ] {
         if !cx.query(k).is_empty() {
             filters.push(sql);
             p.push(json!(cx.query(k)));
+        }
+    }
+    let gid = cx.query("group_id");
+    if !gid.is_empty() {
+        // Resolve visibility in the page snapshot. An uncorrelated IN lets
+        // SQLite expand the grant list once and seek users by primary key.
+        let group = one(
+            &tx,
+            "SELECT key_access FROM groups WHERE id=? AND status='active'",
+            [gid],
+        )?;
+        match text(&group["key_access"]) {
+            "public" => (),
+            "exclusive" => {
+                filters.push(
+                    "id IN (SELECT CAST(m.value AS BIGINT) FROM groups g,json_each(g.key_user_ids) m WHERE g.id=?)",
+                );
+                p.push(json!(gid));
+            }
+            _ => filters.push("1=0"),
         }
     }
     for (k, sql) in [
@@ -826,6 +842,33 @@ mod tests {
         let granted = list_users(&c, &call, 1)?;
         assert_eq!(granted["total"], 1);
         assert_eq!(granted["users"][0]["id"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_group_filter_uses_live_grants_for_counts_and_pages() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO groups(id,name,key_access,key_user_ids,status) VALUES
+               (1,'all','public','[]','active'),
+               (2,'selected','exclusive','[1,1,null,9007199254740993]','active'),
+               (3,'inactive','public','[]','disabled');
+             INSERT INTO users(id,email,password_hash,aff_code,group_id) VALUES
+               (1,'a@example.org','mock','a',NULL),
+               (9007199254740992,'b@example.org','mock','b',2),
+               (9007199254740993,'c@example.org','mock','c',1);",
+        )?;
+        let mut call = get("/api/admin/users", &[("group_id", "2"), ("limit", "1")]);
+        let first = list_users(&c, &call, 1)?;
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["users"][0]["id_str"], "9007199254740993");
+        call.q.insert("offset".into(), "1".into());
+        assert_eq!(list_users(&c, &call, 1)?["users"][0]["id"], 1);
+        for (group, total) in [("1", 3), ("3", 0), ("4", 0)] {
+            call.q.insert("group_id".into(), group.into());
+            assert_eq!(list_users(&c, &call, 1)?["total"], total);
+        }
         Ok(())
     }
 

@@ -25,6 +25,7 @@ pub struct Db {
     pool: Arc<Mutex<Vec<Connection>>>,
     slots: Arc<Semaphore>,
     portal: Arc<Semaphore>,
+    portal_writer: Arc<Semaphore>,
     reports: Arc<Semaphore>,
     report_queue: Arc<Semaphore>,
     pending: Arc<Mutex<PendingReports>>,
@@ -141,6 +142,7 @@ impl Db {
             pool: Arc::new(Mutex::new(vec![c])),
             slots: Arc::new(Semaphore::new(DB_SLOTS)),
             portal: Arc::new(Semaphore::new(256)),
+            portal_writer: Arc::new(Semaphore::new(1)),
             reports: Arc::new(Semaphore::new(REPORT_SLOTS)),
             report_queue: Arc::new(Semaphore::new(REPORT_CAPACITY)),
             pending: Default::default(),
@@ -154,6 +156,39 @@ impl Db {
     }
     pub(crate) fn admit_portal(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
         self.portal.try_acquire().map_err(|_| Error::limited())
+    }
+    // Short member writes are already bounded by portal admission. Queue
+    // them before taking a SQLite connection so a burst cannot tie up all
+    // eight workers in busy_timeout. Never queue settlement behind this lane.
+    pub(crate) async fn member_write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if matches!(&*self.target, Target::Postgres(_)) {
+            return self.run(f).await;
+        }
+        let permit = self
+            .portal_writer
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::internal())?;
+        // A steady stream of short transactions can repeatedly win SQLite's
+        // write lock while a reservation is backing off in busy_timeout.
+        // Let existing bookings and settlements go first. Only the head of
+        // the portal queue waits here, and it never holds the booking permit
+        // while acquiring a connection or running the handler.
+        drop(
+            self.bookings
+                .acquire()
+                .await
+                .map_err(|_| Error::internal())?,
+        );
+        self.run(move |c| {
+            let _permit = permit;
+            f(c)
+        })
+        .await
     }
     // Acquire before taking a connection. The guard must outlive HTTP cancellation
     // if the blocking task is already running.
@@ -532,6 +567,52 @@ mod tests {
             assert_eq!(scalar(c, "SELECT count(*) FROM api_keys WHERE key='sk-new' AND status='active' AND route_group_id=3", [])?, 1);
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn pending_booking_precedes_member_writes_without_occupying_connections() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("priority.db"), "free")?;
+        let booking = db.bookings.acquire().await.unwrap();
+        let member = db.member_write(|_| Ok(()));
+        tokio::pin!(member);
+        assert!(futures_util::poll!(&mut member).is_pending());
+        assert_eq!(db.slots.available_permits(), DB_SLOTS);
+        assert_eq!(db.portal_writer.available_permits(), 0);
+        drop(booking);
+        member.await?;
+        assert_eq!(db.bookings.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_member_write_keeps_its_lane_but_leaves_connections_for_settlement()
+    -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("members.db"), "free")?;
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer = db.clone();
+        let pending = tokio::spawn(async move {
+            writer
+                .member_write(move |_| {
+                    let _ = entered.send(());
+                    wait.recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| Error::internal())
+                })
+                .await
+        });
+        ready.await.unwrap();
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let next = db.member_write(|_| Ok(()));
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(db.slots.available_permits(), DB_SLOTS - 1);
+        db.settle(|c| c.execute("INSERT INTO wallet_preferences VALUES(1,1)", []))
+            .await?;
+        release.send(()).unwrap();
+        next.await
     }
 
     #[tokio::test]

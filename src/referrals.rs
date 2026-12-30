@@ -1,5 +1,5 @@
 //! Registration freezes fixed rewards. Consumption uses the rule at settlement.
-use crate::storage::Connection;
+use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
 
@@ -455,23 +455,40 @@ fn users(c: &Connection, cx: &Call) -> Result<Value> {
     let q = cx.query("q").trim();
     let id = cx.n("owner", 0);
     let custom = matches!(cx.query("custom_only"), "1" | "true");
-    let filter=" FROM users u LEFT JOIN referral_rules r ON r.id=(SELECT max(id) FROM referral_rules WHERE owner=u.id)
+    let mut filter = String::from(" FROM users u LEFT JOIN referral_rules r ON r.id=(SELECT max(id) FROM referral_rules WHERE owner=u.id)
         LEFT JOIN referral_terms t ON t.revision=r.id LEFT JOIN referral_codes code ON code.owner=u.id AND code.active=1
-        WHERE (CAST(?1 AS BIGINT)=0 OR u.id=?1) AND (?2=0 OR r.id IS NOT NULL AND coalesce(t.spec,'')<>'{}')
-        AND (?3='' OR instr(lower(u.email),lower(?3))>0 OR instr(lower(u.display_name),lower(?3))>0 OR u.aff_code=upper(?3)
-        OR code.code=upper(?3) OR cast(u.id AS TEXT)=ltrim(?3,'#'))";
-    let total = scalar(
-        c,
-        &format!("SELECT count(*){filter}"),
-        params![id, custom, q],
-    )?;
+        WHERE 1=1");
+    let mut args = Vec::new();
+    if id != 0 {
+        filter.push_str(" AND u.id=?");
+        args.push(rusqlite::types::Value::Integer(id));
+    }
+    if custom {
+        filter.push_str(" AND r.id IS NOT NULL AND coalesce(t.spec,'')<>'{}'");
+    }
+    if !q.is_empty() {
+        let p = args.len() + 1;
+        filter.push_str(&format!(" AND (instr(lower(u.email),lower(?{p}))>0 OR instr(lower(u.display_name),lower(?{p}))>0 OR u.aff_code=upper(?{p})
+            OR code.code=upper(?{p}) OR cast(u.id AS TEXT)=ltrim(?{p},'#'))"));
+        args.push(q.to_owned().into());
+    }
+    let total = if id == 0 && !custom && q.is_empty() {
+        scalar(c, "SELECT count(*) FROM users", [])?
+    } else {
+        scalar(
+            c,
+            &format!("SELECT count(*){filter}"),
+            params_from_iter(&args),
+        )?
+    };
+    args.push(cx.page().1.into());
     let mut items = rows(
         c,
         &format!(
             "SELECT u.id,u.email,u.display_name name,u.aff_code original_code,u.status,
-                r.id revision,r.trigger,r.rate,t.spec{filter} ORDER BY u.id DESC LIMIT 20 OFFSET ?4"
+                r.id revision,r.trigger,r.rate,t.spec{filter} ORDER BY u.id DESC LIMIT 20 OFFSET ?"
         ),
-        params![id, custom, q, cx.page().1],
+        params_from_iter(&args),
     )?;
     for u in &mut items {
         let mut terms = decode_terms(u);
@@ -503,12 +520,19 @@ fn history(c: &Connection, cx: &Call) -> Result<Value> {
           (SELECT coalesce(sum(amount),0) FROM rebate_recoveries WHERE order_id=r.order_id) recovered"),
         _=>return Err(Error::bad("未知视图"))
     };
-    let from = format!("FROM {table} r WHERE ?1 IS NULL OR r.owner=?1");
-    let total = scalar(c, &format!("SELECT count(*) {from}"), [owner])?;
+    let mut from = format!("FROM {table} r");
+    if owner.is_some() {
+        from.push_str(" WHERE r.owner=?");
+    }
+    let total = scalar(
+        c,
+        &format!("SELECT count(*) {from}"),
+        params_from_iter(owner),
+    )?;
     let mut items = rows(
         c,
-        &format!("SELECT {cols} {from} ORDER BY id DESC LIMIT 20 OFFSET ?2"),
-        params![owner, cx.page().1],
+        &format!("SELECT {cols} {from} ORDER BY id DESC LIMIT 20 OFFSET ?"),
+        params_from_iter(owner.into_iter().chain([cx.page().1])),
     )?;
     for row in &mut items {
         crate::api_fields::preserve_large_ids(

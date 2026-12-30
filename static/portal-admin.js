@@ -7149,13 +7149,6 @@
       const linkedReason = route.get("end_reason");
       const ranges = [{label:"全部时间",h:0},{label:"近 1 小时",h:1},{label:"近 24 小时",h:24},{label:"近 7 天",h:168},{label:"近 30 天",h:720},{label:"近 90 天",h:2160}];
       const live=ref({}),auto=ref(false),advanced=ref(false);
-      const refreshMetrics=async(light=false)=>{
-        try{live.value={...live.value,...await api("GET","/admin/usage/metrics"+(light?"?light=true":""))};}
-        catch{if(light)auto.value=false;else live.value={};}
-      };
-      Vue.onMounted(()=>refreshMetrics());
-      const tick=setInterval(()=>{if(auto.value&&!document.hidden)refreshMetrics(true);},15000);
-      Vue.onUnmounted(()=>clearInterval(tick));
       const searchFields={mode:"计费方式",policy:"结算方式",group_id:"分组 ID",account_id:"上游账号 ID",
         injected_account_id:"注入账号 ID",account_source:"上游账号未记录",stream:"请求类型",
         effort:"思考等级",resolution:"图片分辨率",min_cost:"最低费用 ($)",max_cost:"最高费用 ($)",min_tokens:"最少 Token",
@@ -7186,6 +7179,27 @@
         ...linkedAccount, selectedInjection:linkedAccount.injected_account_id,
         rid:route.get("request_id") || "",keyId:route.get("api_key_id") || ""});
       const checkinsOnly = computed(()=>withCheckins && f.recordType==="only");
+      let deferred = false;
+      const metrics = P.usePollingGet(15000, () => {
+        if (deferred || auto.value) refreshMetrics(!deferred);
+      });
+      async function refreshMetrics(light = false) {
+        if (checkinsOnly.value) return;
+        deferred = document.hidden;
+        if (deferred) return;
+        try {
+          const result = await metrics.read("/admin/usage/metrics" + (light ? "?light=true" : ""));
+          if (result !== undefined) live.value = { ...live.value, ...result };
+        } catch {
+          if (light) auto.value = false;
+          else live.value = {};
+        }
+      }
+      Vue.onMounted(() => refreshMetrics());
+      watch(checkinsOnly, only => {
+        if (only) { metrics.cancel(); live.value = {}; }
+        else refreshMetrics();
+      });
       for (const field of ["mode","policy","effort","resolution","stream"]) {
         f[field] = choices[field].find(o=>String(o.value)===route.get(field))?.value ?? null;
       }

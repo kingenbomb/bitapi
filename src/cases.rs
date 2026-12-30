@@ -306,9 +306,12 @@ fn queue(c: &Connection, cx: &Call, mut access: Access) -> Result<Value> {
     if invoices {
         clause.push_str(" LEFT JOIN service_invoices inv ON inv.case_id=s.id");
     }
-    clause.push_str(" WHERE s.kind IN (SELECT value FROM json_each(?1)) AND ((s.user_id>0 AND (s.user_id=?2)<>(?3=1)) OR (?3=1 AND s.kind='difference' AND s.user_id IS NULL))");
+    clause.push_str(" WHERE s.kind IN (SELECT value FROM json_each(?1))");
     let mut args = vec![json!(access.kinds), json!(actor), json!(staff)];
     if staff {
+        clause.push_str(
+            " AND ?3=1 AND ((s.user_id>0 AND s.user_id<>?2) OR (s.kind='difference' AND s.user_id IS NULL))",
+        );
         match owner {
             "mine" => clause.push_str(" AND s.assignee=?2"),
             "unassigned" => clause.push_str(" AND s.assignee IS NULL"),
@@ -322,6 +325,8 @@ fn queue(c: &Connection, cx: &Call, mut access: Access) -> Result<Value> {
             clause.push_str(" AND 1=0");
         }
     } else {
+        // Keep the owner lookup directly indexable in both count and page queries.
+        clause.push_str(" AND ?3=0 AND s.user_id=?2 AND s.user_id>0");
         if yes(cx.query("exclude_invoice")) {
             clause.push_str(" AND s.kind<>'invoice'");
         }

@@ -113,7 +113,7 @@
     }
     function fetchKeys(signal) {
       if (!keyRequest) {
-        const keys = start("/keys");
+        const keys = start("/keys?view=usage");
         keyRequest = keys;
         keys.request = keys.request.then(data => {
           P.keyRecords(data);

@@ -70,26 +70,56 @@ fn aggregate(c: &Connection, source: &str, p: &[Value]) -> Result<Value> {
     r["end_reasons"] = decode(&r["end_reasons"], json!({}));
     Ok(r)
 }
-fn split(
-    c: &Connection,
-    uid: Option<i64>,
-    start: i64,
-    key: &str,
-    limit: usize,
-) -> Result<Vec<Value>> {
-    let source = crate::storage::daily::breakdown(uid, start, None);
-    let extra = if key == "user_id" {
-        ",(SELECT email FROM users WHERE id=l.user_id) email,(SELECT display_name FROM users WHERE id=l.user_id) display_name,(SELECT status FROM users WHERE id=l.user_id) status"
-    } else {
-        ""
+// The three dashboard rankings use the same rolling week. Project that
+// window once, especially the JSON snapshots on the first partial day.
+fn dashboard_rankings(c: &Connection, start: i64) -> Result<[Vec<Value>; 3]> {
+    let source = crate::storage::daily::breakdown(None, start, None);
+    let top = |key: &str, limit: usize| {
+        // Keep numeric user IDs separate from nullable text on both engines.
+        let (id, label) = if key == "user_id" {
+            (key, "CAST(NULL AS TEXT)")
+        } else {
+            ("CAST(NULL AS BIGINT)", key)
+        };
+        format!(
+            "SELECT * FROM (SELECT '{key}' dimension,{id} user_id,{label} label,
+                sum(requests) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
+                sum(tokens) tokens,sum(cost) cost,sum(actual_cost) actual_cost FROM data
+                GROUP BY {key} ORDER BY actual_cost DESC,requests DESC LIMIT {limit}) subset"
+        )
     };
-    let sql=format!("SELECT l.{key} key,l.{key},sum(requests) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
-        sum(tokens) tokens,sum(cost) cost,sum(actual_cost) actual_cost{extra} FROM {source} l
-        GROUP BY l.{key} ORDER BY actual_cost DESC,requests DESC LIMIT {limit}");
-    rows(c, &sql, [])
+    let sql = format!(
+        "WITH data AS MATERIALIZED (
+            SELECT user_id,model,channel,requests,input_tokens,output_tokens,tokens,cost,actual_cost FROM {source}
+         ), ranked AS ({} UNION ALL {} UNION ALL {})
+         SELECT t.*,u.email,u.display_name,u.status FROM ranked t LEFT JOIN users u ON u.id=t.user_id
+         ORDER BY t.dimension,t.actual_cost DESC,t.requests DESC",
+        top("user_id", 10),
+        top("channel", 20),
+        top("model", 12)
+    );
+    let mut rankings = [vec![], vec![], vec![]];
+    for mut row in rows(c, &sql, [])? {
+        let fields = row.as_object_mut().unwrap();
+        let dimension = fields.remove("dimension").unwrap();
+        let label = fields.remove("label").unwrap();
+        if dimension == "user_id" {
+            row["key"] = row["user_id"].clone();
+            api_fields::preserve_large_ids(&mut row, &["user_id"]);
+            rankings[0].push(row);
+        } else {
+            for k in ["user_id", "email", "display_name", "status"] {
+                fields.remove(k);
+            }
+            row[text(&dimension)] = label.clone();
+            row["key"] = label;
+            rankings[if dimension == "channel" { 1 } else { 2 }].push(row);
+        }
+    }
+    Ok(rankings)
 }
-fn series(c: &Connection, uid: Option<i64>, days: i64) -> Result<Vec<Value>> {
-    let start = today() - (days - 1) * DAY;
+fn series(c: &Connection, uid: Option<i64>, days: i64, today: i64) -> Result<Vec<Value>> {
+    let start = today - (days - 1) * DAY;
     let source = crate::storage::daily::window(uid, start, None);
     let sql=format!("SELECT date(day,'unixepoch','+8 hours') date,sum(requests) requests,count(distinct user_id) users,sum(input_tokens) input_tokens,
         sum(output_tokens) output_tokens,sum(tokens) tokens,sum(actual_cost) cost,sum(actual_cost) actual_cost,
@@ -234,9 +264,10 @@ fn overview_summary(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
     let mut out = billing_summary(c, u)?;
     let keys = key_counts(c, uid)?;
+    let today = today();
     out["today"] = aggregate(
         c,
-        &crate::storage::daily::window(Some(uid), today(), None),
+        &crate::storage::daily::window(Some(uid), today, None),
         &[],
     )?;
     out["total"] = aggregate(c, "usage_totals WHERE user_id=?", &[json!(uid)])?;
@@ -253,7 +284,7 @@ fn overview_summary(c: &Connection, u: &Value) -> Result<Value> {
     out["checkin"] = rewards::status(c, uid, false)?;
     out["latest_call"] = out["total"]["last_at"].clone();
     out["latest_call_detail"] = latest_call_detail(c, Some(uid), &out["latest_call"])?;
-    out["series"] = json!(series(c, Some(uid), 14)?);
+    out["series"] = json!(series(c, Some(uid), 14, today)?);
     out["by_model"] = json!(top_models(c, uid)?);
     Ok(out)
 }
@@ -331,6 +362,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         w.push_str(" AND l.model=?");
         p.push(json!(model.trim()));
     }
+    let owner_only = w.len() == shared_len;
     let reason = format!("coalesce(json_extract({SNAP},'$.end_reason'),'done')");
     match cx.query("end_reason") {
         "" => (),
@@ -340,6 +372,9 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
             p.push(json!(s));
         }
     }
+    // The all-time projection has exactly two dimensions: owner and reason.
+    // Any later predicate (including "check-ins only") rules it out.
+    let totals_len = owner_only.then_some(w.len());
     // Only dimensions in the daily key can be filtered after aggregation.
     // New filters default to examining individual logs.
     let mut by_day = true;
@@ -504,8 +539,10 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     };
     // Keep the model ranking and the headline totals on the same projection,
     // including filters that need the raw snapshot instead of daily counters.
-    let (source, filters) = if !analysis && since <= 0 && until <= 0 && w.len() == scope_len {
-        (format!("usage_totals l WHERE {w}"), &p[..])
+    let all_time = since <= 0 && until <= 0;
+    let (source, filters) = if !analysis && all_time && totals_len == Some(w.len()) {
+        let filter = w.replace(&reason, "l.reason");
+        (format!("usage_totals l WHERE {filter}"), &p[..])
     } else if by_day {
         let source = crate::storage::daily::window(uid, since, (until > 0).then_some(until));
         let filter = w[scope_len..].replace(&reason, "l.reason");
@@ -545,34 +582,54 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     };
     // Page a narrow event index before loading details. A ledger ID can equal
     // a call ID, so the discriminator is also part of the stable page order.
-    let (page, joins, order, checkin_count) = if let Some((filter, args)) = checkins {
-        let count = scalar(
+    let checkin_count = if let Some((filter, args)) = &checkins {
+        scalar(
             &tx,
             &format!("SELECT count(*) FROM credit_ledger l WHERE {filter}"),
             params_from_iter(args.iter().map(bind)),
-        )?;
+        )?
+    } else {
+        0
+    };
+    let total = int(&totals["requests"]) + checkin_count;
+    // The count and page share a snapshot. For an unfiltered feed the index
+    // can be read from either end. Avoid reversing a sparse filtered search
+    // (the first match could be millions of unrelated entries away).
+    let remaining = total - offset;
+    let reverse =
+        !exporting && all_time && w.len() == scope_len && remaining > 0 && remaining <= offset;
+    let (page_limit, skip) = if reverse {
+        (limit.min(remaining), (remaining - limit).max(0))
+    } else {
+        (limit, offset)
+    };
+    let (page, joins, order) = if let Some((filter, args)) = checkins {
         p.extend(args);
+        let ordering = if reverse {
+            "created_at ASC NULLS FIRST,is_checkin ASC,id ASC"
+        } else {
+            "created_at DESC NULLS LAST,is_checkin DESC,id DESC"
+        };
         columns.push_str(",reward.id checkin_id,reward.user_id checkin_user_id,reward.amount checkin_amount,reward.created_at checkin_at");
         (
             format!("SELECT l.id,l.created_at,0 AS is_checkin FROM usage_logs l WHERE {w}
                 UNION ALL SELECT l.id,l.created_at,1 AS is_checkin FROM credit_ledger l WHERE {filter}
-                ORDER BY created_at DESC NULLS LAST,is_checkin DESC,id DESC"),
+                ORDER BY {ordering}"),
             "LEFT JOIN usage_logs l ON p.is_checkin=0 AND p.id=l.id
              LEFT JOIN credit_ledger reward ON p.is_checkin=1 AND p.id=reward.id
              LEFT JOIN users u ON coalesce(l.user_id,reward.user_id)=u.id",
             "ORDER BY p.created_at DESC NULLS LAST,p.is_checkin DESC,p.id DESC",
-            count,
         )
     } else {
+        let direction = if reverse { "ASC" } else { "DESC" };
         (
-            format!("SELECT l.id FROM usage_logs l WHERE {w} ORDER BY l.id DESC"),
+            format!("SELECT l.id FROM usage_logs l WHERE {w} ORDER BY l.id {direction}"),
             "CROSS JOIN usage_logs l LEFT JOIN users u ON l.user_id=u.id",
             "WHERE p.id=l.id ORDER BY p.id DESC",
-            0,
         )
     };
-    p.push(json!(limit));
-    p.push(json!(offset));
+    p.push(json!(page_limit));
+    p.push(json!(skip));
     // Drive lookups from this page. A reordered join scans the entire log a
     // second time just to satisfy ORDER BY, even with LIMIT 1.
     let sql=format!("WITH page AS MATERIALIZED ({page} LIMIT ? OFFSET ?)
@@ -580,7 +637,6 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         {joins} LEFT JOIN api_keys k ON l.api_key_id=k.id AND l.user_id=k.user_id
         LEFT JOIN credit_ledger entry ON entry.idem_key=json_extract({SNAP},'$.ledger_key') AND entry.user_id=l.user_id AND entry.reason='usage'
         {order}");
-    let total = int(&totals["requests"]) + checkin_count;
     let mut logs = if !exporting && offset >= total {
         Vec::new()
     } else {
@@ -708,6 +764,7 @@ pub fn live(c: &Connection, uid: Option<i64>) -> Result<Value> {
 }
 pub fn stats(c: &Connection, days: i64) -> Result<Value> {
     let at = now();
+    let today = day_start(at);
     let week = at - 7 * DAY;
     let month = at - 30 * DAY;
     let tx = c.unchecked_transaction()?;
@@ -715,9 +772,9 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
     let mut users = one(
         &tx,
         "SELECT count(*) total,coalesce(sum(created_at>=?),0) new_today,coalesce(sum(created_at>=?),0) new_week,coalesce(sum(created_at>=?),0) new_month FROM users",
-        params![today(), week, month],
+        params![today, week, month],
     )?;
-    for (key, start) in [("today", today()), ("week", week), ("month", month)] {
+    for (key, start) in [("today", today), ("week", week), ("month", month)] {
         let totals = aggregate(&tx, &crate::storage::daily::window(None, start, None), &[])?;
         let mut ledger = json!({});
         let mut admin_credits = 0.;
@@ -762,12 +819,9 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         [],
     )?;
     let latest = latest_call_detail(&tx, None, &total["last_at"])?;
-    let mut top_users = split(&tx, None, week, "user_id", 10)?;
-    for row in &mut top_users {
-        api_fields::preserve_large_ids(row, &["user_id"]);
-    }
+    let [top_users, by_channel, by_model] = dashboard_rankings(&tx, week)?;
     let out = json!({"generated_at":at,"windows":windows,"users":users,"latest_call":total["last_at"],"latest_call_detail":latest,"total_usage":total,"balances":balances,
-        "series":series(&tx,None,days)?,"by_channel":split(&tx,None,week,"channel",20)?,"by_model":split(&tx,None,week,"model",12)?,"top_users":top_users});
+        "series":series(&tx,None,days,today)?,"by_channel":by_channel,"by_model":by_model,"top_users":top_users});
     tx.commit()?;
     Ok(out)
 }
@@ -1214,6 +1268,71 @@ mod tests {
     }
 
     #[test]
+    fn tail_pages_preserve_nulls_ties_sparse_ids_and_original_offsets() -> Result<()> {
+        let c = database()?;
+        c.execute_batch(
+            r#"INSERT INTO usage_logs(id,user_id,model,created_at,pricing_snapshot) VALUES
+              (2,1,'a',NULL,NULL),(9,1,'b',10,'{"end_reason":"error"}'),
+              (11,2,'a',12,'{"end_reason":"error"}'),(30,1,'a',10,NULL),(34,1,'b',15,NULL);
+            INSERT INTO credit_ledger(id,user_id,reason,amount,idem_key,created_at) VALUES
+              (2,1,'checkin',1,'a',NULL),(30,2,'checkin',2,'b',10);"#,
+        )?;
+        let path = "/api/admin/usage";
+        for (mode, ids) in [
+            (
+                "",
+                vec![json!(34), json!(30), json!(11), json!(9), json!(2)],
+            ),
+            (
+                "true",
+                vec![
+                    json!(34),
+                    json!(11),
+                    json!("checkin:30"),
+                    json!(30),
+                    json!(9),
+                    json!("checkin:2"),
+                    json!(2),
+                ],
+            ),
+        ] {
+            for start in 0..=ids.len() {
+                let page = usage(
+                    &c,
+                    &request(
+                        path,
+                        &[
+                            ("include_checkins", mode),
+                            ("offset", &start.to_string()),
+                            ("limit", "3"),
+                        ],
+                    ),
+                    None,
+                )?;
+                assert_eq!(page["offset"], start);
+                assert_eq!(page["limit"], 3);
+                assert_eq!(page["total"], ids.len());
+                let actual: Vec<_> = page["logs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|log| log["id"].clone())
+                    .collect();
+                assert_eq!(actual, ids[start..ids.len().min(start + 3)]);
+            }
+        }
+        let filtered = usage(
+            &c,
+            &request(path, &[("user_id", "1"), ("end_reason", "failed")]),
+            None,
+        )?;
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["logs"][0]["id"], 9);
+        assert_eq!(filtered["totals"]["end_reasons"], json!({"error":1}));
+        Ok(())
+    }
+
+    #[test]
     fn admin_usage_checkins_page_real_rewards_without_inflating_calls() -> Result<()> {
         let c = database()?;
         c.execute_batch(
@@ -1568,16 +1687,26 @@ mod tests {
         assert_eq!(dash["total_usage"]["tokens"], 1121);
         assert_eq!(dash["series"][5]["tokens"], 1010);
         assert_eq!(dash["series"][6]["tokens"], 111);
-        assert_eq!(series(&c, Some(1), 7)?[5]["tokens"], 1010);
-        for (group, key) in [
+        assert_eq!(series(&c, Some(1), 7, today())?[5]["tokens"], 1010);
+        let at_start = dashboard_rankings(&c, at)?;
+        let after_start = dashboard_rankings(&c, at + 1)?;
+        for (i, (group, key)) in [
             ("top_users", "user_id"),
-            ("by_model", "model"),
             ("by_channel", "channel"),
-        ] {
+            ("by_model", "model"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(dash[group][0]["tokens"], 1121);
-            assert_eq!(split(&c, None, at, key, 10)?[0]["tokens"], 1121);
-            assert_eq!(split(&c, None, at + 1, key, 10)?[0]["tokens"], 111);
+            assert_eq!(at_start[i][0]["tokens"], 1121);
+            assert_eq!(after_start[i][0]["tokens"], 111);
+            assert_eq!(at_start[i][0][key], dash[group][0]["key"]);
+            assert_eq!(at_start[i][0].get("email").is_some(), key == "user_id");
         }
+        assert_eq!(dash["top_users"][0]["key"], 1);
+        assert_eq!(dash["by_channel"][0]["key"], "b");
+        assert_eq!(dash["by_model"][0]["key"], "a");
         let personal = usage(
             &c,
             &request("/api/usage", &[("since", &at.to_string())]),

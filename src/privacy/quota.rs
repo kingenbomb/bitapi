@@ -110,10 +110,13 @@ pub(super) fn expire(vault: &Vault, at: i64) -> Result<()> {
         } else {
             ("", format!("DELETE FROM {table}"))
         };
+        // Any prefix of the bounded, unordered batch is valid. An explicit
+        // ROWS frame counts bytes one row at a time without forcing a scan
+        // in primary-key order instead of using the expiry indexes.
         let sql = format!(
             "WITH due AS (SELECT {key}, {bytes} AS size FROM {table}
                            WHERE expires<=? {scope} LIMIT 2048),
-             sized AS (SELECT {key},sum(size) OVER (ORDER BY {key})-size AS preceding_size FROM due)
+             sized AS (SELECT {key},sum(size) OVER (ROWS UNBOUNDED PRECEDING)-size AS preceding_size FROM due)
              {action} WHERE {key} IN (SELECT {key} FROM sized WHERE preceding_size<16777216)"
         );
         for _ in 0..16 {

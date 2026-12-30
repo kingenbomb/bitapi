@@ -799,7 +799,7 @@ impl Ticket {
             frozen_group["billing_policy"] = json!(policy);
         }
         if price.is_null() {
-            let p = pricing::rate(c, &pricing::list(c)?, name, int(&g["id"]))?;
+            let p = pricing::request_rate(c, name, int(&g["id"]))?;
             if p.is_null() {
                 return Err(Error::forbidden("模型未定价"));
             }

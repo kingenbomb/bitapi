@@ -1562,6 +1562,43 @@
     return { loading, error, reload, reloadWith };
   }
 
+  // 轮询只在页面可见且上次读取结束后触发。手动刷新、切换条件可替换在途读取。
+  function usePollingGet(interval, refresh) {
+    let request, timer;
+    function cancel() {
+      request?.abort();
+      request = null;
+    }
+    const { currentSession } = usePageSession(() => {
+      cancel();
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    });
+    function tick() {
+      if (!document.hidden && !request && currentSession()) refresh();
+    }
+    onMounted(() => {
+      timer = setInterval(tick, interval);
+      document.addEventListener("visibilitychange", tick);
+    });
+    async function read(path) {
+      if (!currentSession()) return;
+      cancel();
+      const controller = request = new AbortController();
+      try {
+        const result = await api("GET", path, undefined, {
+          signal: controller.signal, timeout: 20000, timeoutMessage: "读取数据超时，请重试",
+        });
+        if (!controller.signal.aborted && currentSession()) return result;
+      } catch (error) {
+        if (!controller.signal.aborted && currentSession()) throw error;
+      } finally {
+        if (request === controller) request = null;
+      }
+    }
+    return { read, cancel };
+  }
+
   const when = t => t ? absTime(t) : "—";
   const options = obj => Object.entries(obj).map(([value,label]) => ({label,value}));
   const rangeOptions = options({"1":"近 24 小时","7":"近 7 天","30":"近 30 天","0":"全部时间"});
@@ -2164,7 +2201,7 @@
   };
 
   window.BitPortal = {
-    Load, useFetch, when, options, rangeOptions, since, listStart,
+    Load, useFetch, usePollingGet, when, options, rangeOptions, since, listStart,
     LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
     selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, managementWorkspaces, useAdminDraftGuard, userLookup, adminPath,
     isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreIdList, restoreMemberIds, keyRecords, loadKeys, poolStateLabel,

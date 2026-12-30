@@ -145,11 +145,19 @@ fn issue(c: &Connection, b: &Value) -> Result<Value> {
     Ok(json!({"ok":true,"codes":codes}))
 }
 fn records(c: &Connection, cx: &Call) -> Result<Value> {
-    let mut sql=String::from(" FROM (SELECT r.*,u.email used_email,o.out_trade_no,o.order_id,o.n IS NOT NULL internal,
-        CASE WHEN r.status='unused' AND r.expires_at<>0 AND r.expires_at<? THEN 'expired' WHEN r.status='unused' AND o.n IS NOT NULL
-        THEN 'reserved' WHEN r.status='unused' THEN 'usable' ELSE r.status END state FROM redeem_codes r LEFT JOIN users u ON u.id=r.used_by
-        LEFT JOIN (SELECT recharge_code,count(*) n,CASE WHEN count(*)=1 THEN min(id) END order_id,CASE WHEN count(*)=1 THEN min(out_trade_no) END out_trade_no
-        FROM orders WHERE recharge_code IS NOT NULL GROUP BY recharge_code) o ON o.recharge_code=r.code) x WHERE 1=1");
+    // A reused historical code is internal but has no unambiguous order.
+    // Resolve the two display fields only for page rows or a trade search.
+    let mut sql = String::from(
+        " FROM (SELECT linked.*,
+            CASE WHEN status='unused' AND expires_at<>0 AND expires_at<? THEN 'expired'
+                 WHEN status='unused' AND internal THEN 'reserved'
+                 WHEN status='unused' THEN 'usable' ELSE status END state
+            FROM (SELECT r.*,u.email used_email,
+                (SELECT CASE WHEN count(*)=1 THEN min(out_trade_no) END FROM orders WHERE recharge_code=r.code) out_trade_no,
+                (SELECT CASE WHEN count(*)=1 THEN min(id) END FROM orders WHERE recharge_code=r.code) order_id,
+                EXISTS(SELECT 1 FROM orders WHERE recharge_code=r.code) internal
+                FROM redeem_codes r LEFT JOIN users u ON u.id=r.used_by) linked) x WHERE 1=1",
+    );
     let mut args = vec![bind(&json!(now()))];
     for (k, op) in [
         ("type", "x.type="),
@@ -179,14 +187,15 @@ fn records(c: &Connection, cx: &Call) -> Result<Value> {
         }
     }
     let tx = c.unchecked_transaction()?;
-    let mut result=one(&tx,&format!("SELECT count(*) total,count(*) FILTER(WHERE state='usable') usable,count(*) FILTER(WHERE state='used') used,
-      count(*) FILTER(WHERE state='expired') expired,count(*) FILTER(WHERE state='disabled') disabled,coalesce(sum(value) FILTER(WHERE state='used'),0) used_value{sql}"),
+    let mut result=one(&tx,&format!("SELECT count(*) total,count(*) FILTER(WHERE state='usable') usable,count(*) FILTER(WHERE status='used') used,
+      count(*) FILTER(WHERE state='expired') expired,count(*) FILTER(WHERE status='disabled') disabled,coalesce(sum(value) FILTER(WHERE status='used'),0) used_value{sql}"),
       crate::storage::params_from_iter(args.iter()))?;
     args.push(cx.n("limit", 100).clamp(1, 500).into());
     args.push(cx.page().1.into());
     let mut codes=rows(&tx,&format!("SELECT x.*,l.id ledger_id FROM (SELECT x.*{sql} ORDER BY x.id DESC LIMIT ? OFFSET ?) x
-        LEFT JOIN credit_ledger l ON x.type='balance' AND x.status='used' AND l.user_id=x.used_by AND
-        ((NOT x.internal AND l.reason='redeem' AND l.idem_key='redeem:'||x.code) OR (x.out_trade_no IS NOT NULL AND l.reason='recharge' AND l.idem_key='recharge:'||x.out_trade_no))
+        LEFT JOIN credit_ledger l ON x.type='balance' AND x.status='used' AND l.user_id=x.used_by
+        AND l.idem_key=CASE WHEN x.internal THEN 'recharge:'||x.out_trade_no ELSE 'redeem:'||x.code END
+        AND l.reason=CASE WHEN x.internal THEN 'recharge' ELSE 'redeem' END
         ORDER BY x.id DESC"),crate::storage::params_from_iter(args.iter()))?;
     for code in &mut codes {
         api_fields::preserve_large_ids(code, &["id", "ledger_id", "used_by", "order_id"]);
@@ -275,5 +284,64 @@ pub fn award(c: &Connection, uid: i64, usage: Option<i64>) -> Result<()> {
             params![usage, ledger, uid],
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn code_pages_keep_ambiguous_recharge_codes_internal_without_linking_an_order() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(include_str!("report_indexes.sql"))?;
+    c.execute_batch(
+        "INSERT INTO redeem_codes(id,code,status,value,used_by,expires_at) VALUES
+            (1,'MANUAL','used',2,7,0),(2,'SINGLE','used',3,7,0),
+            (3,'REUSED','used',4,7,0),(4,'LOCKED','unused',5,NULL,0),
+            (5,'EXPIRED','unused',6,NULL,1);
+         INSERT INTO orders(id,user_id,out_trade_no,amount,provider,recharge_code) VALUES
+            (1,7,'trade-1',3,'mock','SINGLE'),(2,7,'trade-2',4,'mock','REUSED'),
+            (3,7,'trade-3',4,'mock','REUSED'),(4,7,'trade-4',5,'mock','LOCKED'),
+            (5,7,'trade-5',5,'mock','LOCKED'),(6,7,'trade-6',6,'mock','EXPIRED');
+         INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key) VALUES
+            (1,7,2,'redeem','redeem:MANUAL'),(2,7,3,'recharge','recharge:trade-1'),
+            (3,7,4,'recharge','recharge:trade-2'),(4,7,4,'redeem','redeem:REUSED');",
+    )?;
+    let page = |params: &[(&str, &str)]| {
+        records(
+            &c,
+            &Call {
+                method: "GET".into(),
+                path: "/api/admin/codes".into(),
+                q: params.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+                headers: Default::default(),
+                ip: [127, 0, 0, 1].into(),
+                body: Value::Null,
+                models: vec![],
+                session_uid: None,
+                audio: None,
+                image_edit: None,
+                upstream_ws: None,
+            },
+        )
+    };
+    let orders = page(&[("source", "order"), ("limit", "3")])?;
+    assert_eq!(orders["total"], 4);
+    assert_eq!(orders["expired"], 1);
+    assert_eq!(orders["used"], 2);
+    assert_eq!(orders["used_value"], 7.);
+    let items = &orders["codes"];
+    assert_eq!(items.as_array().unwrap().len(), 3);
+    assert_eq!(items[0]["state"], "expired");
+    assert_eq!(items[1]["state"], "reserved");
+    assert_eq!(items[2]["code"], "REUSED");
+    for field in ["out_trade_no", "order_id", "ledger_id"] {
+        assert_eq!(items[2][field], Value::Null);
+    }
+    let next = page(&[("source", "order"), ("state", "used"), ("offset", "1")])?;
+    assert_eq!(next["total"], 2);
+    assert_eq!(next["codes"][0]["order_id"], 1);
+    assert_eq!(next["codes"][0]["ledger_id"], 2);
+    assert_eq!(page(&[("source", "manual")])?["codes"][0]["ledger_id"], 1);
+    assert_eq!(page(&[("q", "trade-2")])?["total"], 0);
+    assert_eq!(page(&[("q", "trade-1"), ("user_id", "7")])?["total"], 1);
     Ok(())
 }

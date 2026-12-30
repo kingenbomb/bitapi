@@ -880,6 +880,10 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                 ("GET", "/api/admin/channels") if cx.query("view") == "routing" => {
                     app.db.run(handle).await
                 }
+                ("PUT", "/api/wallet/warning" | "/api/me/login-email")
+                | ("POST", "/api/announcements/read" | "/api/checkin" | "/api/redeem") => {
+                    app.db.member_write(handle).await
+                }
                 (
                     "GET",
                     "/api/overview"
@@ -911,6 +915,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                     "GET",
                     "/api/wallet"
                     | "/api/model-status"
+                    | "/api/admin/codes"
                     | "/api/admin/ledger/records"
                     | "/api/admin/audit"
                     | "/api/ops/audit"

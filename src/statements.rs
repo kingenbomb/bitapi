@@ -31,10 +31,15 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
         ("wallet_holds", "released_at", "released", "released"),
         ("credit_ledger", "created_at", "amount", "net"),
     ] {
+        // Seven disjoint index ranges avoid sorting every event by a computed day.
+        // A day with settlements of unknown value must still report NULL.
         let sql = format!(
-            "SELECT ({stamp}-?1)/86400 AS day,sum({field}) total FROM {tbl} WHERE user_id=?2 AND {stamp}>=?1 AND {stamp}<?3 GROUP BY 1"
+            "WITH days(i) AS (VALUES (0),(1),(2),(3),(4),(5),(6))
+             SELECT i AS day,(SELECT CASE WHEN count(*)=0 THEN 0 ELSE sum({field}) END
+               FROM {tbl} WHERE user_id=?2 AND {stamp}>=CAST(?1 AS BIGINT)+i*86400
+               AND {stamp}<CAST(?1 AS BIGINT)+(i+1)*86400) AS total FROM days"
         );
-        for r in rows(c, &sql, params![start, uid, start + 7 * 86400])? {
+        for r in rows(c, &sql, params![start, uid])? {
             trend[int(&r["day"]) as usize][key] = r["total"].clone();
         }
     }
@@ -396,21 +401,28 @@ pub fn orders(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
     } else {
         cx.n("limit", 100).clamp(1, 500)
     };
-    let status = if uid.is_none() {
-        cx.query("status")
-    } else {
-        ""
-    };
     let sql = format!(
-        "SELECT * FROM (
-            SELECT id,user_id,out_trade_no,amount,pay_amount,pay_amount_cny,pay_amount_mao,provider,{} status,
-                   expires_at,paid_at,completed_at,created_at,payment_trade_no
-            FROM orders o WHERE (?1 IS NULL OR user_id=?1)
-            AND (?3=0 OR NOT EXISTS(SELECT 1 FROM checkout_quotes q WHERE q.order_id=o.id AND q.version_id IS NOT NULL))
-        ) visible WHERE (?2='' OR status=?2) ORDER BY id DESC LIMIT ?4 OFFSET ?5",
+        "SELECT id,user_id,out_trade_no,amount,pay_amount,pay_amount_cny,pay_amount_mao,provider,{} status,
+                expires_at,paid_at,completed_at,created_at,payment_trade_no FROM orders o",
         checkout::ORDER_STATUS
     );
-    let data = rows(c, &sql, params![uid, status, recharge, limit, cx.page().1])?;
+    let data = if let Some(uid) = uid {
+        rows(
+            c,
+            &format!("{sql} WHERE o.user_id=? ORDER BY id DESC LIMIT ? OFFSET ?"),
+            params![uid, limit, cx.page().1],
+        )?
+    } else {
+        rows(
+            c,
+            &format!(
+                "SELECT * FROM ({sql} WHERE (?1=0 OR NOT EXISTS(
+                SELECT 1 FROM checkout_quotes q WHERE q.order_id=o.id AND q.version_id IS NOT NULL))
+                ) visible WHERE (?2='' OR status=?2) ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+            ),
+            params![recharge, cx.query("status"), limit, cx.page().1],
+        )?
+    };
     Ok(json!({"orders":data}))
 }
 pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {
@@ -574,25 +586,38 @@ pub(crate) fn finance(c: &Connection, cx: &Call) -> Result<Value> {
 
 pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
     let now = now();
-    let (mut query,stats)=match cx.query("view"){
+    let mut order_totals = None;
+    let (source,stats)=match cx.query("view"){
         "subscriptions"=>(format!("SELECT s.*,CASE WHEN starts_at>{now} THEN 'scheduled' WHEN ends_at<={now} THEN 'expired' ELSE 'active' END state FROM ({}) s",subscriptions::CURRENT),
             "count(DISTINCT user_id) customers,coalesce(sum(auto_renew),0) renewals"),
         "unmatched"=>("SELECT p.*,o.user_id FROM payment_checks p LEFT JOIN orders o ON o.out_trade_no=p.out_trade_no WHERE p.reason<>'matched'".to_owned(),
             "count(*) FILTER(WHERE reviewer IS NULL) unresolved"),
-        ""|"orders"=>(format!("SELECT o.id,o.user_id,o.amount,o.out_trade_no,o.provider,o.payment_trade_no,o.paid_at,o.completed_at,
-            o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,o.created_at,o.expires_at,coalesce(q.kind,'recharge') kind,q.version_id,v.name,
+        ""|"orders"=>{
+            // Receipt, catalog and ledger lookups are unique and contribute
+            // only display fields. Only a kind filter needs the quote in totals.
+            let status = format!("CASE WHEN o.status='pending' AND o.expires_at>0 AND o.expires_at<={now} THEN 'expired' ELSE o.status END display_status");
+            let quote = "LEFT JOIN checkout_quotes q ON q.order_id=o.id";
+            let kind = "coalesce(q.kind,'recharge') kind";
+            let fields = "o.id,o.user_id,o.amount,o.out_trade_no,o.provider,o.payment_trade_no,o.created_at";
+            order_totals = Some(if cx.query("kind").is_empty() {
+                format!("SELECT {fields},{status} FROM orders o")
+            } else {
+                format!("SELECT {fields},{status},{kind} FROM orders o {quote}")
+            });
+            (format!("SELECT {fields},o.paid_at,o.completed_at,
+            o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,o.expires_at,{kind},q.version_id,v.name,
             p.subscription_id,json_extract(q.terms,'$.seat_user_id') seat_user_id,coalesce(l.id,p.ledger_id) ledger_id,
-            (SELECT id FROM redeem_codes WHERE code=o.recharge_code) code_id,
-            CASE WHEN o.status='pending' AND o.expires_at>0 AND o.expires_at<={now} THEN 'expired' ELSE o.status END display_status
-            FROM orders o LEFT JOIN checkout_quotes q ON q.order_id=o.id LEFT JOIN sales_versions v ON v.id=q.version_id
+            (SELECT id FROM redeem_codes WHERE code=o.recharge_code) code_id,{status}
+            FROM orders o {quote} LEFT JOIN sales_versions v ON v.id=q.version_id
             LEFT JOIN subscription_periods p ON p.business_key=o.out_trade_no LEFT JOIN credit_ledger l ON l.idem_key='recharge:'||o.out_trade_no
             AND l.reason='recharge' AND l.user_id=o.user_id"),
-            "coalesce(sum(amount),0) order_amount,count(*) FILTER(WHERE display_status IN ('paid','recharging')) unfulfilled,count(*) FILTER(WHERE display_status='completed') completed"),
+            "coalesce(sum(amount),0) order_amount,count(*) FILTER(WHERE display_status IN ('paid','recharging')) unfulfilled,count(*) FILTER(WHERE display_status='completed') completed")
+        },
         _=>return Err(Error::bad("无效的交易类型"))
     };
     let subs = cx.query("view") == "subscriptions";
     let unmatched = cx.query("view") == "unmatched";
-    query = format!(" FROM ({query}) x WHERE 1=1");
+    let mut query = String::from(" WHERE 1=1");
     let mut args = Vec::new();
     // 编号溢出或格式错误不能退回到不限定主体的查询。
     let filter_id = |field| match cx.query(field) {
@@ -664,15 +689,16 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
         _ => return Err(Error::bad("无效的状态")),
     }
     let tx = c.unchecked_transaction()?;
+    let totals = order_totals.as_ref().unwrap_or(&source);
     let mut out = one(
         &tx,
-        &format!("SELECT count(*) total,{stats}{query}"),
+        &format!("SELECT count(*) total,{stats} FROM ({totals}) x{query}"),
         crate::storage::params_from_iter(args.iter()),
     )?;
     args.push(cx.page().1.into());
     let mut items = rows(
         &tx,
-        &format!("SELECT x.*{query} ORDER BY x.id DESC LIMIT 20 OFFSET ?"),
+        &format!("SELECT x.* FROM ({source}) x{query} ORDER BY x.id DESC LIMIT 20 OFFSET ?"),
         crate::storage::params_from_iter(args.iter()),
     )?;
     for v in &mut items {
@@ -716,6 +742,39 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallet_trend_keeps_event_days_owners_and_unknown_payments_separate() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code) VALUES
+            (1,'payer','-','a'),(2,'other','-','b')",
+        )?;
+        let start = calendar::today() - 6 * calendar::DAY;
+        c.execute(
+            "INSERT INTO wallet_holds(user_id,request_id,model,policy,quote,created_at,
+                units,estimate,reserved,gift_reserved,key_reserved,state,settled_at,paid,released_at,released)
+             VALUES (1,'a','m','balance','{}',?1-1,1,0,9,0,0,'settled',?1,NULL,NULL,0),
+                    (1,'b','m','balance','{}',?1+86399,1,0,3,0,0,'settled',?1+86400,2,?1+604799,1),
+                    (2,'c','m','balance','{}',?1,1,0,7,0,0,'settled',?1,7,NULL,0)",
+            [start],
+        )?;
+        c.execute(
+            "INSERT INTO credit_ledger(user_id,amount,reason,idem_key,created_at)
+             VALUES(1,-2,'usage','a',?1+604799),(1,4,'grant','b',?1+604800)",
+            [start],
+        )?;
+        let trend = &summary(&c, 1)?["trend"];
+        assert_eq!(trend.as_array().unwrap().len(), 7);
+        assert_eq!(trend[0]["reserved"], 3.0);
+        assert_eq!(trend[0]["paid"], Value::Null);
+        assert_eq!(trend[1]["paid"], 2.0);
+        assert_eq!(trend[2]["paid"], 0);
+        assert_eq!(trend[6]["released"], 1.0);
+        assert_eq!(trend[6]["net"], -2.0);
+        Ok(())
+    }
 
     #[test]
     fn only_active_admins_can_view_filtered_progress_on_missing_holds() -> Result<()> {
@@ -844,6 +903,14 @@ mod tests {
         assert_eq!(order["user_id_str"], "9007199254740993");
         assert_eq!(order["seat_user_id_str"], "9007199254740997");
         assert_eq!(order["subscription_id_str"], "9007199254741001");
+        let purchases = query("orders", "kind", "purchase")?;
+        assert_eq!(purchases["items"], orders["items"]);
+        assert_eq!(purchases["order_amount"], 12.);
+        assert_eq!(purchases["total"], 1);
+        let recharges = query("orders", "kind", "recharge")?;
+        assert_eq!(recharges["total"], 2);
+        assert_eq!(recharges["order_amount"], 11.);
+        assert_eq!(recharges["items"].as_array().unwrap().len(), 2);
         let previous = query("orders", "org_id", "9007199254740993")?;
         assert_eq!(previous["items"][0]["user_id_str"], "-9007199254740993");
         assert!(previous["items"][0].get("id_str").is_none());
