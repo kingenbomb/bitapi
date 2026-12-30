@@ -3070,7 +3070,7 @@ test('unchecked Keys require a matching model to activate through edits, detecti
   assert.equal((await row(stale)).status,'active');
 });
 
-test('plugin probes discard success and failures after provider disable', async t => {
+test('native Messages probes discard success and failures after channel changes', async t => {
   const {start,listen,dir}=fixture(t);
   const login={email:'provider-check@example.org',password:'local-fixture-test'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
@@ -3080,6 +3080,8 @@ test('plugin probes discard success and failures after provider disable', async 
   let gate;
   const port=await listen(http.createServer(async(req,res)=>{
      req.resume();
+     assert.equal(req.url,'/v1/messages');
+     assert.equal(req.headers['x-api-key'],'fixture-west');
      const held=gate;
      held.started.resolve();
      await held.done.promise;
@@ -3088,12 +3090,21 @@ test('plugin probes discard success and failures after provider disable', async 
        res.writeHead(403);res.end('{"error":{"message":"mock-denial"}}');
      }else res.end(JSON.stringify({type:'message',role:'assistant',content:[{type:'text',text:'fixture reply'}],stop_reason:'end_turn',usage:{input_tokens:1,output_tokens:1}}));
   }));
-  const plugin='/api/admin/plugins/providers/anthropic-messages';
-  const switchPlugin=action=>api(plugin,{action},auth);
-  await switchPlugin('install');await switchPlugin('enable');
-  await api(ch,{name:'west',base_url:'http://127.0.0.1:'+port,models:['alpha'],api_key:'fixture-west'},auth);
-  const db=new DatabaseSync(path.join(dir,'fixture.db'));
-  try{db.exec("UPDATE channels SET type='anthropic-messages',chat_path='/messages' WHERE name='west'")}finally{db.close()}
+  const config={name:'west',type:'anthropic-messages',base_url:'https://127.0.0.1:'+port,models:['alpha']};
+  const toggle=disabled=>api(ch+'/west/switch',{disabled},auth,200,'PATCH');
+  const {channel}=await api(ch,{...config,api_key:'fixture-west'},auth);
+  assert.equal(channel.disabled,true);
+  assert.equal(channel.plugin_blocked,false);
+  assert.equal(channel.chat_path,'/messages');
+  assert.equal(channel.base_url,config.base_url+'/v1');
+  // Only the isolated HTTP mock needs an exception to HTTPS configuration.
+  const useMock=()=>{
+    const db=new DatabaseSync(path.join(dir,'fixture.db'));
+    try{db.prepare("UPDATE channels SET base_url=? WHERE name='west'").run('http://127.0.0.1:'+port+'/v1')}
+    finally{db.close()}
+  };
+  useMock();
+  await toggle(false);
   const [row]=(await api(pool+'?channel=west',null,auth)).accounts;
   const account=pool+'/accounts/'+row.id;
   const read=async()=>{
@@ -3107,7 +3118,9 @@ test('plugin probes discard success and failures after provider disable', async 
     const reply=api(path,{},auth,bulk?200:409);
     try {
       await Promise.race([gate.started.promise,reply.then(()=>assert.fail('probe skipped the mock'))]);
-      await switchPlugin('disable');
+      // Manual diagnostics allow offline channels. Change their endpoint instead.
+      if(bulk) await toggle(true);
+      else await api(ch+'/west',config,auth,200,'PATCH');
     } finally {gate.done.resolve();}
     const result=await reply;
     if(bulk){
@@ -3116,7 +3129,8 @@ test('plugin probes discard success and failures after provider disable', async 
       assert.match(report.error,/变化/);
     }
     assert.deepEqual(await read(),before);
-    await switchPlugin('enable');
+    if(bulk) await toggle(false);
+    else useMock();
   }
 });
 
@@ -5698,16 +5712,18 @@ test('header-only cache writes bill the same prompt once through Chat and Messag
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
   const {key}=await api('/api/keys',{route_group_id:group.id,name:'cache',quota:2},token);
-  for(const action of ['install','enable']) await api('/api/admin/plugins/providers/anthropic-messages',{action},token);
   for(const model of ['chat-cache','messages-cache']){
-    await api('/api/admin/channels',{name:model+'-provider',models:[model],api_key:'fixture',base_url:'http://127.0.0.1:'+port+'/v1',
+    const native=model==='messages-cache';
+    await api('/api/admin/channels',{name:model+'-provider',models:[model],api_key:'fixture',
+      type:native?'anthropic-messages':'openai',base_url:(native?'https':'http')+'://127.0.0.1:'+port+'/v1',
       account:{group_ids:[group.id]}},token);
     await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:2,output_price:4,
       cache_read_price:0.5,cache_write_price:6,...(model==='messages-cache'?{price_rules:{cache_write_1h_price:12}}:{})},token);
   }
   const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
-  try{db.exec("UPDATE channels SET type='anthropic-messages',chat_path='/messages' WHERE name='messages-cache-provider'");}
+  try{db.prepare("UPDATE channels SET base_url=? WHERE name='messages-cache-provider'").run('http://127.0.0.1:'+port+'/v1');}
   finally{db.close();}
+  await api('/api/admin/channels/messages-cache-provider/switch',{disabled:false},token,200,'PATCH');
   // Chat reports all 100 input tokens together. Messages separates them into 50 + 20 + 30.
   // Both cost (50*2 + 20*0.5 + 30*6 + 10*4) / 1e6, despite the requested one-hour TTL.
   for(const model of ['chat-cache','messages-cache'])for(const stream of [false,true]){
@@ -6480,8 +6496,42 @@ test('shared keys discover aliases, probe one model without rewards and only rou
   await chat("second",200);
 });
 
-test('permanent plugin deletion survives restart and blocks stale actions',async t=>{
+test('Messages configuration and channel state survive restart independently of plugins',async t=>{
   const {start}=fixture(t);
+  const login={email:'native-channel@example.org',password:'local-fixture-test'};
+  const env={AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password};
+  const {api,stop}=await start(env);
+  const {token}=await api('/api/login',login);
+  const root='/api/admin/plugins',type='anthropic-messages',old=root+'/providers/'+type;
+  assert(!(await api(root,null,token)).providers.some(p=>p.id===type));
+  for(const action of ['install','enable','disable','delete'])await api(old,{action,confirm:type},token,404);
+  await api(old+'/models',{},token,404);
+  const channels='/api/admin/channels',west=channels+'/west';
+  const spec={name:'west',type,base_url:'https://127.0.0.1:1',models:['alpha'],model_map:{alpha:'beta'}};
+  await api(channels,{...spec,base_url:'http://127.0.0.1:1'},token,400);
+  await api(channels,{...spec,api_key:'fixture-west'},token);
+  await api(west,{...spec,type:'openai'},token,409,'PATCH');
+  const edited=await api(west,{...spec,base_url:spec.base_url+'/proxy/v1'},token,200,'PATCH');
+  assert.equal(edited.channel.disabled,true);
+  await stop();
+  const next=await start(env);
+  const read=async()=>(await next.api(channels,null,token)).channels.find(c=>c.name==='west');
+  const row=await read();
+  assert.equal(row.type,type);
+  assert.equal(row.kind,'chat');
+  assert.equal(row.streaming,true);
+  assert.deepEqual(row.test_models,['alpha']);
+  assert.equal(row.config.base_url,spec.base_url+'/proxy/v1');
+  assert.deepEqual(row.config.model_map,spec.model_map);
+  assert.equal(row.disabled,true);
+  assert.equal(row.plugin_blocked,false);
+  await next.api(west+'/switch',{disabled:false},token,200,'PATCH');
+  assert.equal((await read()).disabled,false);
+  assert(!(await next.api(root,null,token)).providers.some(p=>p.id===type));
+});
+
+test('permanent plugin deletion survives restart and blocks stale actions',async t=>{
+  const {start,dir}=fixture(t);
   const env={AUTO_SETUP:'true',ADMIN_EMAIL:'plugin@example.org',ADMIN_PASSWORD:'plugin-test-only',BITAPI_PLUGINS:'alert_webhook'};
   const {api,stop}=await start(env);
   const {token}=await api('/api/login',{email:env.ADMIN_EMAIL,password:env.ADMIN_PASSWORD});
@@ -6494,15 +6544,22 @@ test('permanent plugin deletion survives restart and blocks stale actions',async
   await api(deployed,{id,action:'enable'},token);
   await api(deployed,{id,action:'delete'},token,400);
   await api(deployed,remove,token);
-  const provider='anthropic-messages', path=root+'/providers/'+provider;
-  await api(path,{action:'delete',confirm:provider},token);
+  const pkg='github:example/probe',integrity='fixture';
+  const provider='mp-'+require('node:crypto').createHash('sha256').update(pkg+'/chat').digest('hex').slice(0,24);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try{
+    db.prepare("INSERT INTO settings(key,value) VALUES('magpie_packages',?)")
+      .run(JSON.stringify({[pkg]:{version:'1.0.0',integrity,providers:{[provider]:{remote:'chat'}}}}));
+  }finally{db.close()}
+  const providerPath=root+'/providers/'+provider;
+  await api(providerPath,{action:'delete',confirm:provider,integrity},token);
   await stop();
   const next=await start(env);
   const items=await next.api(root,null,token);
   assert(!items.deployed.some(p=>p.id===id));
   assert(!items.providers.some(p=>p.id===provider));
   await next.api(deployed,{id,action:'enable'},token,404);
-  await next.api(path,{action:'install'},token,404);
+  await next.api(providerPath,{action:'install'},token,404);
 });
 
 test('official pricing charges actual image tokens and preserves modality rates on sync', async t => {
@@ -6786,10 +6843,9 @@ test('donated Keys stop serving after an ordinary channel changes protocol',asyn
     const models=['alpha','beta'];
     await api(ch,{name:'west',base_url,type:'openai',models},token);
     await api('/api/admin/pricing',{model_pattern:'beta',billing_mode:'token',input_price:1,output_price:2},token);
-    const share='/api/admin/plugins/shared-key', provider='/api/admin/plugins/providers/anthropic-messages';
+    const share='/api/admin/plugins/shared-key';
     const installed=await api(share,{action:'install'},token);
     await api(share,{action:'enable',policy:installed.policy},token);
-    for(const action of ['install','enable'])await api(provider,{action},token);
     await api('/api/share/keys',{channel:'west',key:'mock-share',models:['beta'],model:'beta'},token);
     const shared=(await api(pool+'?channel=west',null,token)).accounts.find(a=>a.shared_key);
     await api('/api/admin/groups/1',{account_ids:[shared.id],expected_account_ids:[]},token,200,'PATCH');

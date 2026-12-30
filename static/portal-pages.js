@@ -3221,36 +3221,35 @@ ${meterNotice}
       }
       const domestic = new Set(["Qwen", "DeepSeek", "Zhipu", "Moonshot", "MiniMax", "StepFun", "Alibaba", "ByteDance", "Kling"]);
       const rows = computed(() => board.value?.rows || []);
-      // 显式分组保持管理员排序。组内异常、偏慢和缺少近期样本的模型优先，卡上各项均取同一模型。
-      const severity = row => ({0:3, 2:2, 1:0})[grade(row)] ?? 1;
-      const channels = computed(() => {
-        const byChannel = new Map();
+      // 同一模型在不同渠道有独立的检测和缓存数据。分类仅控制布局。
+      const cards = computed(() => {
+        const result = new Map();
         for (const row of rows.value) {
-          const key = JSON.stringify(row.category ? [row.category, row.group] : [row.channel]);
-          if (!byChannel.has(key))
-            byChannel.set(key, {key, name:row.group || row.channel, category:row.category, rows:[], sample:row});
-          const channel = byChannel.get(key);
-          channel.rows.push(row);
-          if (severity(row) > severity(channel.sample)) channel.sample = row;
+          const key = JSON.stringify([row.category, row.group, row.channel, row.model]);
+          const brand = prov(row.model);
+          const icon = !brand.i && row.provider ? prov(row.provider) : brand;
+          const route = row.category ? row.group + " · " + row.channel : row.channel;
+          result.set(key, {key, route, sample:row, icon, provider:row.provider || icon.n});
         }
-        for (const c of byChannel.values()) {
-          const brand = prov(c.sample.model);
-          c.icon = !brand.i && c.sample.provider ? prov(c.sample.provider) : brand;
-          c.provider = c.sample.provider || c.icon.n;
-        }
-        return byChannel;
+        return result;
       });
       const groups = computed(() => {
         const byProvider = new Map();
-        for (const channel of channels.value.values()) {
-          const brand = channel.icon.n;
-          const name = channel.category || (domestic.has(brand) ? "国产模型" : brand === "自建" ? channel.provider : brand);
-          if (!byProvider.has(name)) byProvider.set(name, {name, channels:[]});
-          byProvider.get(name).channels.push(channel);
+        for (const card of cards.value.values()) {
+          const brand = card.icon.n;
+          const name = card.sample.category || (domestic.has(brand) ? "国产模型" : brand === "自建" ? card.provider : brand);
+          if (!byProvider.has(name)) byProvider.set(name, {name, cards:[]});
+          byProvider.get(name).cards.push(card);
         }
         return Array.from(byProvider.values());
       });
-      const detail = computed(() => channels.value.get(selected.value) || null);
+      const detail = computed(() => {
+        const current = cards.value.get(selected.value)?.sample;
+        if (!current) return null;
+        const others = rows.value.filter(row => row !== current && row.category === current.category &&
+          (current.category ? row.group === current.group : row.channel === current.channel));
+        return {name:current.group || current.channel, category:current.category, rows:[current, ...others]};
+      });
       const state = useFetch(() => api("GET", "/model-status?view=channels"), data => {
         if (!Array.isArray(data.rows)) throw new Error("渠道检测数据不完整，请重试");
         hovered.value = null;
@@ -3313,19 +3312,17 @@ ${meterNotice}
     :description="board?.enabled===false ? '渠道检测尚未启用' : board?.visible===false ? '暂未开放渠道状态' : '暂无可查看的渠道检测记录'"/>
   <div v-else class="channel-board">
     <div class="channel-board-grid">
-      <section v-for="g in groups" :key="g.name" v-memo="[g,days]" class="channel-board-group" :style="{'--channel-count':g.channels.length}">
-        <h2>{{g.name}} <span>{{g.channels.length}}</span></h2>
-        <button v-for="c in g.channels" :key="c.key" type="button" class="channel-board-card"
-          aria-haspopup="dialog" :aria-label="c.name+'，'+(c.category ? c.sample.channel+'，' : '')+c.sample.model+'，'+label(c.sample)+'，'+days+' 天可用性 '+percent(c.sample['availability_'+days+'d'])+'，查看全部模型详情'"
+      <section v-for="g in groups" :key="g.name" v-memo="[g,days]" class="channel-board-group" :style="{'--channel-count':g.cards.length}">
+        <h2>{{g.name}} <span>{{g.cards.length}}</span></h2>
+        <button v-for="c in g.cards" :key="c.key" type="button" class="channel-board-card"
+          aria-haspopup="dialog" :aria-label="c.sample.model+'，'+c.route+'，'+label(c.sample)+'，'+days+' 天可用性 '+percent(c.sample['availability_'+days+'d'])+'，查看全部模型详情'"
           @click="selected=c.key">
           <span class="channel-board-name" :style="{'--brand':c.icon.c}">
             <span class="channel-board-logo" aria-hidden="true" :data-icon="c.icon.i"><PIcon :model="c.icon" :size="19"/></span>
-            <strong :title="c.name">{{c.name}}</strong>
-            <span class="channel-board-vendor">{{c.provider}}</span>
-            <span class="channel-board-model" :title="c.sample.model">{{c.sample.model}}</span>
-            <small v-if="c.rows.length>1">共 {{c.rows.length}} 项</small>
+            <strong>{{c.sample.model}}</strong>
+            <span class="channel-board-vendor" :title="c.provider">{{c.provider}}</span>
+            <span class="channel-board-route" :title="c.route">{{c.route}}</span>
             <span class="channel-board-state" :data-grade="grade(c.sample)" :title="'最近检测 '+when(c.sample.checked_at)">{{label(c.sample)}}</span>
-            <span v-if="c.category" class="channel-board-route" :title="c.sample.channel">渠道 · {{c.sample.channel}}</span>
           </span>
           <span class="channel-board-metrics">
             <span title="最近检测的首字延迟，缺少首字时间时显示完整响应耗时">

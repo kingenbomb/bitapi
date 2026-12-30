@@ -1,4 +1,5 @@
 use super::*;
+use crate::market::tests::{PROBE_PROVIDER, set_probe_provider};
 use crate::{Config, Error, db, gateway::diagnostics};
 use axum::{Json, Router, http::StatusCode, routing::post};
 use serde_json::json;
@@ -49,7 +50,7 @@ impl Channels for Legacy {
             return Ok(());
         }
         let kind = if self.provider.load(Ordering::SeqCst) {
-            "anthropic-messages"
+            PROBE_PROVIDER.as_str()
         } else {
             "openai"
         };
@@ -893,21 +894,13 @@ async fn assert_no_route(app: &App, channel: &str, model: &str) {
 }
 
 async fn set_provider_enabled(database: &db::Db, enabled: bool) -> Result<()> {
-    database
-        .run(move |c| {
-            db::put_setting(
-                c,
-                "provider_plugin.anthropic-messages",
-                &json!({"version":"1.0.0","enabled":enabled}),
-            )
-        })
-        .await
+    database.run(move |c| set_probe_provider(c, enabled)).await
 }
 
 async fn check_transport_provider(app: &App, site: &Legacy, hits: &AtomicUsize) -> Result<()> {
     let sent = hits.load(Ordering::SeqCst);
     set_provider_enabled(&app.db, false).await?;
-    for plugin in ["mp-missing", "anthropic-messages"] {
+    for plugin in ["mp-missing", PROBE_PROVIDER.as_str()] {
         *site.plugin_transport.lock().unwrap() = Some(plugin);
         let report = app.db.run(crate::channels::list).await?;
         let row = report["channels"]
@@ -937,6 +930,8 @@ async fn check_transport_provider(app: &App, site: &Legacy, hits: &AtomicUsize) 
             .await?;
     }
     set_provider_enabled(&app.db, true).await?;
+    check_probe_plan(app, 1, json!(["local", "second"])).await?;
+    *site.plugin_transport.lock().unwrap() = Some("anthropic-messages");
     check_probe_plan(app, 1, json!(["local", "second"])).await?;
     assert_eq!(hits.load(Ordering::SeqCst), sent);
     *site.plugin_transport.lock().unwrap() = None;

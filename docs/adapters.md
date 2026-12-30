@@ -2,7 +2,7 @@
 
 兼容渠道走 [渠道配置](../src/channels.rs) 和 [转发调度](../src/gateway.rs)。管理员从 `/portal#/admin?tab=pool` 点击「接入上游渠道」，模型发现仅访问公网 HTTPS 地址。团队与个人密钥的权限在预占前校验。账号绑定的代理停用后该账号不参与调度。模型监测、手动测试和号池定时检测会发起请求，可能产生上游费用，不扣用户余额。
 
-管理员可在插件商城配置内置的 [共享 Key](../src/sharing.rs)，选择允许的渠道、单次奖励和每人奖励次数上限。服务先测试密钥，再在同一个事务中核对渠道状态、重复提交和奖励次数，写入账号与相应流水。外部供应商请使用[插件商城](plugins.md#对话供应商插件)接入。
+管理员可在插件商城配置内置的 [共享 Key](../src/sharing.rs)，选择允许的渠道、单次奖励和每人奖励次数上限。服务先测试密钥，再在同一个事务中核对渠道状态、重复提交和奖励次数，写入账号与相应流水。需要第三方供应商插件时，从[插件商城](plugins.md#对话供应商插件)接入。
 
 原生 GPT 从号池进入 OAuth 授权，回调会话绑定发起管理员，有效期 30 分钟，限用一次。也可核对个人访问令牌后确认导入。授权数据加密保存在账号记录中。Spark 关联主账号，不复制凭据。账号支持模型同步、白名单、映射及图片工具测试。启用自动重置后可能消耗上游重置券，执行前会重新检查额度、账号状态和券编号。回执不明的操作须先到上游核对。
 
@@ -18,9 +18,9 @@ Responses 支持 `response.completed`、`response.incomplete` 和 `response.done
 
 Responses WebSocket 等待预占或上游内容时也会读取关闭帧。每条连接按顺序处理，最多排队 32 条、合计 8 MiB。超限时终止会话，尝试发送错误码 429 并以 1013 关闭。尚未受理的请求取消，已经受理的请求由原任务结算。原生上游连接升级后若返回结构化 429 或配额耗尽错误，按本次错误的重置时间冷却账号，不重放当前请求。
 
-请求多份对话回答时，请使用 `/v1/chat/completions` 并传 `n > 1`。调度前会排除只支持单份回答的原生 GPT、Responses 和 Anthropic Messages 渠道。候选全部被排除，或在 Responses、Messages 入口请求多份回答时，返回 HTTP 400，不预占费用。
+请求多份对话回答时，请使用 `/v1/chat/completions` 并传 `n > 1`。调度前会排除只支持单份回答的原生 GPT、Responses、Anthropic Messages 和 Gemini 渠道。候选全部被排除，或在 Responses、Messages 入口请求多份回答时，返回 HTTP 400，不预占费用。
 
-Chat 使用旧版 `functions`、`function_call` 或 `role=function` 历史时，网关会在预占前排除无法保留这些字段的原生 GPT、Responses 和 Anthropic Messages 渠道。没有兼容候选时返回 HTTP 400。
+Chat 使用旧版 `functions`、`function_call` 或 `role=function` 历史时，网关会在预占前排除无法保留这些字段的原生 GPT、Responses、Anthropic Messages 和 Gemini 渠道。没有兼容候选时返回 HTTP 400。
 
 Chat 流只有角色声明或用量时按失败处理。网关检查 SSE 事件名、数据中的错误或取消状态，以及 `choices` 各项和 `message`、`delta` 内的 `error`。`finish_reason` 为 `error`、`failed`、`cancelled` 或 `canceled` 也算失败。即使此前已有正文，后续 `[DONE]` 也不能把失败改为成功。Responses 的取消、排队和进行中状态不能作为成功终帧。转换为 Chat 时，终帧可以补全已发送前缀之后的正文、推理和工具参数。
 
@@ -68,7 +68,7 @@ GPT 原生请求维持 `store:false`。OpenAI 的 [请求 ID](https://developers
 
 「上游限流」与账号本身的启停状态独立。使用 `status=upstream` 可按同一规则筛选、全选、预览和导出。列表的 `upstream_limited`、汇总的 `totals.upstream` 及 `channels[].upstream` 使用同一采样时间。核对成本时区分未记录、部分记录和实际零成本。
 
-在管理后台进入「号池管理」，分别查看授权账号和 Key。按渠道、分组与状态筛选后再选择操作对象。批量操作请先预览目标，状态变化导致预览失效时重新选择。导出结果可能含凭据，仅保存在受控位置。渠道或账号使用代理时先在「代理池」建立记录，停用前核查绑定关系。
+在管理后台进入「号池管理」，分别查看授权账号和 Key。按渠道、分组与状态筛选后再选择操作对象。批量操作请先预览目标，状态变化导致预览失效时重新选择。导出结果可能含凭据，仅保存在受控位置。渠道或账号使用代理时先在「模型部署 → IP管理」建立记录，停用前核查绑定关系。
 
 从账号池删除站点自管的登录账号时，先调用 `POST /api/admin/pool/preview`，再将目标编号和对应的 `versions` 传给 `POST /api/admin/pool/bulk`，操作为 `delete`。按账号检查预览，未预览、已变化或用户贡献的共享账号不会删除。核对每条执行结果。已删除账号的检测计划一并清除，历史用量保留。
 
@@ -143,6 +143,25 @@ GPT 原生请求维持 `store:false`。OpenAI 的 [请求 ID](https://developers
 - 下架后可指定已绑定的上架型号作为替代建议。携带原型号打开在线体验时，用户须自行选择可用的新型号。旧 ID 不会自动指向新型号。前台仍按分组和密钥限制筛选，管理接口需要管理员会话。
 - GPT 空号池下，控制台保留预置型号供配置。客户端 `/v1/models` 的 GPT 清单只返回账号发现的型号。服务状态页的固定健康探针独立于可售清单，遵守上架和分组限制。
 
+## 内置对话渠道
+
+在「管理后台 → 模型部署 → 号池管理 → 接入上游渠道」选择「接口类型」。Anthropic Messages 和 Gemini 随服务提供，无需在插件商城安装。同一服务可接入多个渠道，分别设置地址、账号、模型映射和分组。
+
+| 接口类型 | `type` | 默认上游地址 | 网关发送的鉴权头 |
+| --- | --- | --- | --- |
+| Anthropic Messages | `anthropic-messages` | `https://api.anthropic.com/v1` | `x-api-key`、`anthropic-version: 2023-06-01` |
+| Gemini | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `x-goog-api-key` |
+
+1. 选择类型后核对自动填入的 HTTPS 地址。只填根地址时会按类型补上 `/v1` 或 `/v1beta`，自定义路径原样保留。使用兼容服务时，先确认地址归属，再填写上游 Key。拉取模型只访问公网 HTTPS，获取列表不会保存 Key。也可手动填写型号，用 `model_map` 将对外型号映射到上游型号。
+2. 保存时可同时导入首把 Key，也可稍后在号池导入。新渠道默认下线。点「保存并打开测试」核对普通与流式回答，测试可能消耗上游额度。确认分组、定价和路由后，再打开渠道行的上线开关。已有渠道的接口类型不可切换。
+3. 客户端继续使用站点密钥和对外型号，调用 `/v1/chat/completions`、`/v1/messages` 或 `/v1/responses`。上表中的地址和上游密钥只在服务端使用。
+
+管理员用 `POST /api/admin/channels/discover` 提交 `type`、`base_url`、`api_key` 拉取模型。已有渠道可传 `channel` 复用已保存的协议和地址，省略 `api_key` 时使用号池中可直连的非捐赠 Key。用 `POST /api/admin/channels` 提交 `name`、`type`、`base_url`、`models` 及可选的 `model_map`、`api_key` 创建渠道。已有渠道用 `PATCH /api/admin/channels/{name}` 编辑，测试用 `POST /api/admin/channels/{name}/test`，上下线用 `PATCH /api/admin/channels/{name}/switch` 提交布尔值 `disabled`。
+
+- Anthropic Messages 转发到 `/messages`，支持文本、图片、函数工具及工具结果。未指定输出上限时默认 4096 Token。流式回答以完整的 `message_stop` 为结束标志。缓存读写单独计量。
+- Gemini 转发到 `/models/{上游型号}:generateContent`，流式调用使用 `:streamGenerateContent?alt=sse`。支持单份回答、系统提示、文本、内联图片、函数工具及结果。Gemini 渠道不支持多份回答、远程图片、严格工具模式和指定缓存寿命。续接带签名的工具调用时保留 `extra_content.google.thought_signature`，此类历史只能发往 Gemini 渠道。
+- Gemini 输入计数合并 `promptTokenCount` 和 `toolUsePromptTokenCount`，其中 `cachedContentTokenCount` 计为缓存读取。输出计数合并 `candidatesTokenCount` 和 `thoughtsTokenCount`，后者也单列为推理用量。
+
 ## 数据渠道（管理台建的 OpenAI 兼容上游）
 
 渠道名按上游域名生成。只填域名时自动补全 HTTPS，粘贴完整的对话或模型列表地址时会移除接口后缀。填写 Key 后自动拉取，支持搜索、全选和手动输入。「模型映射」选择对外 ID，「首把 Key 调度」配置账号限制。
@@ -180,5 +199,7 @@ GPT 原生请求维持 `store:false`。OpenAI 的 [请求 ID](https://developers
 - 客户端调用使用用户 API 密钥。运行前检查模型、分组、[定价](pricing.md)和 Key 限制。免费分组也要确认可访问范围。按请求号从调用记录核对模型、最终渠道、用量来源、缓存读写与费用。
 
 ## 本地检查
+
+用临时库运行 `cargo test --locked --features indexed-usage --lib --test rust_gateway -- channels::native_chat::tests gemini_ messages_pool_probes messages_adapter_`，检查旧渠道开关迁移、模型拉取、原生探测、工具往返、流式结束和用量。构建后运行 `node --test --test-name-pattern="native Messages probes|Messages configuration" tests/server_e2e.cjs`，核对配置变更后探测结果不会写回旧渠道，重启后仍可独立管理渠道开关。
 
 `cargo test --locked --test rust_gateway` 使用模拟上游验证渠道、模型权限、参数覆盖与结算、并发预占、熔断恢复、批量测活、流式协议、音频和插件调用。`node --test tests/server_e2e.cjs` 验证管理端配置渠道、用户创建密钥并实际调用的完整路径。同时覆盖图片编辑的文件转发、无效输入和重复请求结算。

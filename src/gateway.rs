@@ -141,7 +141,7 @@ pub struct Route {
     pub proxy: String,
     pub mapped: String,
     pub secret: String,
-    headers: Value,
+    pub(crate) headers: Value,
     param_override: Value,
     // chat_path ends in /responses: a responses-only upstream behind a plain
     // openai channel; request/response are translated chat<->Responses.
@@ -197,6 +197,10 @@ impl<'a> AccountBucket<'a> {
 }
 
 impl Route {
+    fn native_chat(&self) -> bool {
+        channels::native_chat_protocol(&self.provider)
+    }
+
     pub async fn check_dispatch(&self) -> Result<()> {
         let Some(dispatch) = &self.dispatch else {
             return Ok(());
@@ -791,6 +795,7 @@ fn visit_routes<T: std::borrow::Borrow<Value>>(
                 && r["disabled"] == false
                 && (kind != "compact" || matches!(text(&r["type"]), "openai" | "gpt"))
                 && (r["type"] != "gpt" || matches!(kind, "chat" | "compact"))
+                && (kind == "chat" || !channels::native_chat_protocol(text(&r["type"])))
                 && (int(&r["shared_key"]) == 0 || (allow_shared && sharing::supports_protocol(r)))
                 && channels::has(&r["models"], model)
                 && !channels::has(&r["paused_models"], model)
@@ -1850,6 +1855,8 @@ struct RouteRequirements {
     is_image_edit: bool,
     needs_tools: bool,
     legacy_functions: bool,
+    gemini_history: bool,
+    gemini_tools: bool,
     translation_error: Option<Error>,
 }
 impl RouteRequirements {
@@ -1885,9 +1892,10 @@ impl RouteRequirements {
             .is_some_and(|a| a.iter().any(|t| t["type"] == "image_generation"));
         if self.needs_tools {
             choices.retain(|r| {
-                edition::current()
-                    .channels
-                    .is_none_or(|e| e.tools(&r.provider))
+                (r.provider != "gemini" || self.gemini_tools)
+                    && edition::current()
+                        .channels
+                        .is_none_or(|e| e.tools(&r.provider))
             });
             if choices.is_empty() {
                 return Err(Error::bad("该模型没有支持原生工具的渠道"));
@@ -1906,11 +1914,22 @@ impl RouteRequirements {
                 return Err(e.clone());
             }
         }
+        if self.gemini_history {
+            choices.retain(|r| r.provider == "gemini");
+            if choices.is_empty() {
+                return Err(Error::bad("含 Gemini 签名的历史消息需要使用 Gemini 渠道"));
+            }
+        }
+        // Messages' top-level cache_control is not part of translated Chat.
+        // Check it even when the model has no separate cache-write tariff.
+        if kind == "chat" && !choices.is_empty() {
+            choices.retain(|r| r.provider != "gemini" || cache_ttl(q, &r.param_override).is_none());
+            if choices.is_empty() {
+                return Err(Error::bad("Gemini 不支持指定缓存写入时长"));
+            }
+        }
         if self.legacy_functions {
-            choices.retain(|r| {
-                !r.responses_upstream
-                    && !matches!(r.provider.as_str(), "gpt" | "anthropic-messages")
-            });
+            choices.retain(|r| !r.responses_upstream && r.provider != "gpt" && !r.native_chat());
             if choices.is_empty() {
                 return Err(Error::bad("该模型没有支持旧版函数调用的渠道"));
             }
@@ -1918,7 +1937,8 @@ impl RouteRequirements {
         if kind == "chat" && int(&q.body["n"]) > 1 {
             choices.retain(|r| {
                 !r.responses_upstream
-                    && !matches!(r.provider.as_str(), "gpt" | "anthropic-messages")
+                    && r.provider != "gpt"
+                    && !r.native_chat()
                     && edition::current()
                         .channels
                         .is_none_or(|e| e.multiple_choices(&r.provider))
@@ -2116,15 +2136,57 @@ pub async fn http_failure(res: reqwest::Response, error: Error) -> Error {
     }
     error
 }
+async fn native_chat_request(app: &App, r: &Route, body: &Value) -> Result<reqwest::Response> {
+    let client = proxies::client(app, &r.proxy)?;
+    r.check_dispatch().await?;
+    if r.provider == "anthropic-messages" {
+        return anthropic::send(client, r, body).await;
+    }
+    let model = channels::gemini_model(&r.mapped)?;
+    let stream = body["stream"] == true;
+    let action = if stream {
+        "streamGenerateContent"
+    } else {
+        "generateContent"
+    };
+    let mut url = channels::base(&r.base)?;
+    url.path_segments_mut()
+        .map_err(|_| Error::bad("Gemini 上游地址无效"))?
+        .pop_if_empty()
+        .push("models")
+        .push(&format!("{model}:{action}"));
+    if stream {
+        url.query_pairs_mut().append_pair("alt", "sse");
+    }
+    let request = client
+        .post(url)
+        .header("x-goog-api-key", &r.secret)
+        .timeout(Duration::from_secs(r.timeout))
+        .json(&gemini::payload(body)?);
+    let request = channels::with_native_headers(request, &r.headers)?;
+    let response = r
+        .send_request(request)
+        .await
+        .map_err(|_| Error::upstream("Gemini 上游不可用"))?;
+    if !response.status().is_success() {
+        let error = Error::new(response.status(), "Gemini 请求失败".into());
+        return Err(http_failure(response, error).await);
+    }
+    // The adapter emits a synthetic Chat response. Keep the operation and
+    // request ID without retaining the tenant's prefix or mapped model.
+    let mut trace = UpstreamTrace::from_response(&response);
+    trace.endpoint = Some(format!("/models/{{model}}:{action}"));
+    let mut chat = gemini::convert(response, &r.mapped, stream).await?;
+    chat.extensions_mut().insert(trace);
+    Ok(chat)
+}
+
 async fn plugin(
     app: &App,
     r: &Route,
     body: &Value,
     renewal: Option<market::Renewal>,
 ) -> Result<reqwest::Response> {
-    if r.provider == "anthropic-messages" {
-        return anthropic::send(proxies::client(app, &r.proxy)?, r, body).await;
-    }
     market::send(
         app,
         market::Request {
@@ -2412,7 +2474,7 @@ fn prefer_cache_session(
             tier.sort_by(|a, b| b.codex_session.cmp(&a.codex_session));
         } else if let Some(model) = chat_model
             && tier.len() > 1
-            && matches!(tier[0].provider.as_str(), "openai" | "anthropic-messages")
+            && (tier[0].provider == "openai" || tier[0].native_chat())
         {
             // Rendezvous hashing keeps the preferred account and the fallback order
             // stable across last_used_at changes, without storing any prompt data.
@@ -2549,7 +2611,10 @@ async fn send_attempt(
         )
         .await;
     }
-    if route.provider.starts_with("mp-") || route.provider == "anthropic-messages" {
+    if route.native_chat() {
+        return native_chat_request(app, route, &attempt).await;
+    }
+    if route.provider.starts_with("mp-") {
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
         }
@@ -2828,9 +2893,16 @@ async fn forward(
         || cx.body["tool_choice"].is_object()
         || kind == "chat" && needs_tool_history(&body);
     let image_edit = cx.image_edit.take();
+    let history = if translation_error.is_some() {
+        &cx.body
+    } else {
+        &body
+    };
     let requirements = RouteRequirements {
         is_image_edit: image_edit.is_some(),
         needs_tools,
+        gemini_history: kind == "chat" && protocol::has_gemini_history(history),
+        gemini_tools: needs_tools && gemini::tools_compatible(&body),
         translation_error,
         legacy_functions: kind == "chat" && wire == Wire::Chat && legacy_functions(&body),
     };
@@ -5164,7 +5236,7 @@ mod tests {
 
     #[test]
     fn compatible_chat_affinity_stays_inside_the_eligible_tier() {
-        for provider in ["openai", "anthropic-messages"] {
+        for provider in ["openai", "anthropic-messages", "gemini"] {
             let route = |name: &str, aid, account_priority| Route {
                 provider: provider.into(),
                 name: name.into(),

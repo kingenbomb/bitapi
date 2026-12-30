@@ -11,6 +11,10 @@ use std::{
 };
 use url::Url;
 
+mod native_chat;
+pub(crate) use native_chat::{
+    gemini_model, supports as native_chat_protocol, upgrade_native_messages, with_native_headers,
+};
 pub(crate) mod selections;
 pub(crate) mod versions;
 
@@ -461,43 +465,70 @@ pub async fn public_client(url: &Url) -> Result<reqwest::Client> {
 pub(crate) async fn discover(app: &App, cx: &Call) -> Result<Value> {
     let b = &cx.body;
     let name = text(&b["channel"]).to_owned();
-    let (addr, key, extra) = if !name.is_empty() {
+    let (typ, addr, key, extra) = if !name.is_empty() {
         if b.get("base_url").is_some() || b.get("headers").is_some() || b["try_v1"] == true {
             return Err(Error::bad("使用号池密钥时不能覆盖上游地址或请求头"));
         }
-        if let Some(key) = b.get("api_key") {
-            let v=app.db.run(move|c|one(c,"SELECT base_url,headers FROM channels WHERE name=? AND shared_key=0 AND type IN ('openai','image','video','speech')",[name])).await?;
-            (
-                required(&v, "base_url")?.to_owned(),
-                text(key).trim().to_string(),
-                decode(&v["headers"], json!({})),
-            )
-        } else {
-            app.db.run(move|c|{
+        let supplied = b.get("api_key").is_some();
+        let v = app.db.run(move |c| {
+            if supplied {
+                return one(c, "SELECT type,base_url,headers FROM channels WHERE name=? AND shared_key=0", [name]);
+            }
             let api_key = crate::pool::STATIC_KEY_SQL;
             let donated = crate::sharing::donated_sql!("a.meta");
-            let v=one(c,&format!("SELECT ch.base_url,ch.headers,{api_key} AS api_key FROM channels ch JOIN accounts a ON a.channel=ch.name
-                WHERE ch.name=? AND ch.type IN ('openai','image','video','speech') AND ch.shared_key=0 AND a.status='active'
+            one(c, &format!("SELECT ch.type,ch.base_url,ch.headers,{api_key} AS api_key FROM channels ch JOIN accounts a ON a.channel=ch.name
+                WHERE ch.name=? AND ch.shared_key=0 AND a.status='active'
                 AND coalesce(a.proxy_id,0)=0 AND NOT ({donated}) AND coalesce(json_extract(a.meta,'$.admin_paused'),0)=0
                 AND a.temp_until<=? AND a.upstream_until<=? AND (a.auto_pause_on_expired=0 OR a.account_expires_at=0 OR a.account_expires_at>?)
                 AND {api_key} IS NOT NULL
-                ORDER BY a.priority,a.last_check,a.id LIMIT 1"),params![name,now(),now(),now()])?;
-            Ok((required(&v,"base_url")?.to_owned(),required(&v,"api_key")?.to_owned(),decode(&v["headers"],json!({}))))
-        }).await?
-        }
-    } else {
+                ORDER BY a.priority,a.last_check,a.id LIMIT 1"), params![name,now(),now(),now()])
+        }).await?;
+        let key = if supplied {
+            text(&b["api_key"]).trim()
+        } else {
+            required(&v, "api_key")?
+        };
         (
-            required(b, "base_url")?.to_string(),
+            required(&v, "type")?.to_owned(),
+            required(&v, "base_url")?.to_owned(),
+            key.to_owned(),
+            decode(&v["headers"], json!({})),
+        )
+    } else {
+        let typ = b["type"].as_str().unwrap_or("openai");
+        (
+            typ.to_owned(),
+            native_chat::address(typ, required(b, "base_url")?)?,
             text(&b["api_key"]).trim().to_owned(),
             headers(&b["headers"])?,
         )
     };
-    if !key.is_empty() && !key_valid(&key) {
+    if !discoverable(&typ) {
+        return Err(Error::bad("此渠道不支持拉取模型"));
+    }
+    if (!key.is_empty() || native_chat::supports(&typ)) && !key_valid(&key) {
         return Err(Error::bad("请填写单个有效的 API Key"));
     }
     let url = base(&addr)?;
     let client = public_client(&url).await?;
-    models(client, &addr, &key, &extra, b["try_v1"] == true).await
+    discover_models(&typ, client, &addr, &key, &extra, b["try_v1"] == true).await
+}
+pub(crate) fn discoverable(typ: &str) -> bool {
+    matches!(typ, "openai" | "image" | "speech" | "video") || native_chat::supports(typ)
+}
+pub(crate) async fn discover_models(
+    typ: &str,
+    client: reqwest::Client,
+    addr: &str,
+    key: &str,
+    extra: &Value,
+    try_v1: bool,
+) -> Result<Value> {
+    if native_chat::supports(typ) {
+        native_chat::models(typ, client, addr, key, extra).await
+    } else {
+        models(client, addr, key, extra, try_v1).await
+    }
 }
 pub(crate) async fn models(
     client: reqwest::Client,
@@ -720,10 +751,7 @@ pub(crate) fn magpie_channel(ch: &Value) -> bool {
     text(&ch["type"]).starts_with("mp-")
 }
 pub(crate) fn requires_provider(ch: &Value) -> bool {
-    !matches!(
-        text(&ch["type"]),
-        "openai" | "image" | "speech" | "video" | "gpt"
-    )
+    ch["type"] != "gpt" && !discoverable(text(&ch["type"]))
 }
 pub(crate) fn channel_target<'a>(ch: &'a Value, model: &'a str) -> &'a str {
     ch["model_map"][model].as_str().unwrap_or(model)
@@ -903,7 +931,10 @@ fn apply_policies(item: &mut Value, rules: &Value, disabled: &Value, plugin: Opt
     let blocked = requires_provider(item) && plugin.is_none_or(|p| p["enabled"] != true);
     item["plugin_blocked"] = json!(blocked);
     item["disabled"] = json!(has(disabled, text(&item["name"])) || blocked);
-    item["kind"] = if matches!(text(&item["type"]), "openai" | "gpt") || plugin.is_some() {
+    item["kind"] = if matches!(text(&item["type"]), "openai" | "gpt")
+        || native_chat::supports(text(&item["type"]))
+        || plugin.is_some()
+    {
         json!("chat")
     } else {
         item["type"].clone()
@@ -927,8 +958,7 @@ fn apply_policies(item: &mut Value, rules: &Value, disabled: &Value, plugin: Opt
 
 // A mount can use a plugin transport in addition to its declared provider.
 pub(crate) fn transport_provider<'a>(ch: &Value, transport: &'a str) -> Option<&'a str> {
-    (ch["type"] != transport && (transport == "anthropic-messages" || transport.starts_with("mp-")))
-        .then_some(transport)
+    (ch["type"] != transport && transport.starts_with("mp-")).then_some(transport)
 }
 
 fn apply_transport(
@@ -1395,7 +1425,7 @@ pub(crate) fn list_in(
             "key_version":versions.get(name).map_or("empty", String::as_str),
             "import_version":import_version(ch,&limits[name]),
             "shared_models":shared,"last_route":last,"paused_models":paused,"shared_key":int(&ch["shared_key"])!=0,
-            "circuit":circuit_view(&circuit_states[name],at),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt"),"pool":pool,"disabled":ch["disabled"]});
+            "circuit":circuit_view(&circuit_states[name],at),"source":if ch["private"]==true{"plugin"}else if ch["type"]=="gpt"{"builtin"}else{"data"},"proxy":int(&ch["shared_key"])!=0||ch["managed_proxy"]==true,"capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"stateless_keys":ch["stateless_keys"].as_bool().unwrap_or(ch["type"]!="gpt"),"streaming":matches!(text(&ch["type"]),"openai"|"gpt")||native_chat::supports(text(&ch["type"])),"pool":pool,"disabled":ch["disabled"]});
         if let Some(probes) = crate::gateway::diagnostics::injected_probe_models(c, ch, at)? {
             item["probe_models"] = probes;
         }
@@ -1541,9 +1571,24 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         .unwrap_or(text(&b["name"]).trim())
         .to_ascii_lowercase();
     check_name(&name)?;
-    let url = required(b, "base_url")?.trim_end_matches('/');
-    base(url)?;
     let typ = b["type"].as_str().unwrap_or("openai");
+    let raw = required(b, "base_url")?.trim_end_matches('/');
+    let normalized = native_chat::address(typ, raw)?;
+    // A legacy Messages proxy may serve /messages at its root. Editing its
+    // models or limits must not silently change that endpoint to /v1/messages.
+    let url = if editing.is_some()
+        && typ == "anthropic-messages"
+        && normalized != raw
+        && scalar(
+            c,
+            "SELECT count(*) FROM channels WHERE name=? AND type=? AND base_url=?",
+            params![name, typ, raw],
+        )? != 0
+    {
+        raw
+    } else {
+        normalized.as_str()
+    };
     let path = match typ {
         "openai" => {
             let p = text(&b["chat_path"]).trim();
@@ -1552,17 +1597,15 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         "image" => "/images/generations",
         "video" => "/videos/generations",
         "speech" => "/audio/speech",
+        "anthropic-messages" => "/messages",
+        "gemini" => "/models",
         _ => {
             let p = market::providers(c)?
                 .into_iter()
                 .find(|p| p["id"] == typ)
                 .ok_or_else(|| Error::bad("不支持此上游协议"))?;
             market::accepts(&p, url)?;
-            if typ == "anthropic-messages" {
-                "/messages"
-            } else {
-                "/chat/completions"
-            }
+            "/chat/completions"
         }
     };
     let path = format!("/{}", path.trim_start_matches('/'));
@@ -1571,7 +1614,7 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         return Err(Error::bad("请检查模型名称"));
     }
     ensure_models(c, &models)?;
-    let mapping = mapping(&b["model_map"], true)?;
+    let mut mapping = mapping(&b["model_map"], true)?;
     let pairs = mapping.as_object().ok_or_else(Error::internal)?;
     let ids: HashSet<_> = models.iter().collect();
     if pairs.keys().any(|k| !ids.contains(k)) {
@@ -1580,7 +1623,19 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
     if pairs.values().any(|v| !valid_model(text(v))) {
         return Err(Error::bad("请检查映射的上游模型 ID"));
     }
+    if typ == "gemini" {
+        for model in &models {
+            let target = mapping[model].as_str().unwrap_or(model);
+            let id = gemini_model(target)?;
+            if target != id {
+                mapping[model] = json!(id);
+            }
+        }
+    }
     let extra = headers(&b["headers"])?;
+    if native_chat::supports(typ) {
+        native_chat::check_headers(&extra)?;
+    }
     let over = match b.get("param_override") {
         Some(v) => param_override(v)?,
         None if editing.is_some() => {
@@ -1628,7 +1683,7 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
     }
     let specs = b.get("video_specs").cloned().unwrap_or(json!([]));
     if editing.is_some() {
-        let changed=c.execute("UPDATE channels SET type=?,base_url=?,chat_path=?,models=?,model_map=?,headers=?,param_override=?,timeout=?,key_concurrency=?,notes=?,video_specs=?,updated_at=? WHERE name=? AND shared_key=0 AND (type IN ('openai','image','video','speech') OR (type=?1 AND base_url=?2))",
+        let changed=c.execute("UPDATE channels SET type=?,base_url=?,chat_path=?,models=?,model_map=?,headers=?,param_override=?,timeout=?,key_concurrency=?,notes=?,video_specs=?,updated_at=? WHERE name=? AND shared_key=0 AND (type IN ('openai','image','video','speech') OR (type=?1 AND (type IN ('anthropic-messages','gemini') OR base_url=?2)))",
             params![typ,url,path,json!(models).to_string(),mapping.to_string(),extra.to_string(),over.to_string(),timeout,limit,text(&b["notes"]),specs.to_string(),now(),name])?;
         if changed == 0 {
             return Err(Error::conflict("该渠道不可修改"));
@@ -1644,6 +1699,9 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         }
         if let Some(k) = b["api_key"].as_str().filter(|k| !k.is_empty()) {
             first_account(c, &name, k.trim(), &limits[&name], &b["account"])?;
+        }
+        if native_chat::supports(typ) {
+            set_disabled(c, &name, true)?;
         }
     }
     let mut row = load(c)?

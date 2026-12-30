@@ -144,7 +144,7 @@ fn filtered_ids(tx: &Connection, cx: &Call) -> Result<Value> {
 }
 
 pub(super) enum Selection<'a> {
-    Preview,
+    Preview(&'a [Value]),
     Export(&'a [Value]),
 }
 
@@ -158,9 +158,9 @@ pub(super) fn targets(
     if !(0..=i32::MAX as i64).contains(&offset) {
         return Err(Error::bad("分页参数无效"));
     }
-    let (offset, limit) = match selection {
-        Selection::Preview => (offset, 500),
-        Selection::Export(_) => (0, i64::MAX),
+    let (offset, limit, channels) = match selection {
+        Selection::Preview(channels) => (offset, 500, channels),
+        Selection::Export(channels) => (0, i64::MAX, channels),
     };
     let (sql, args, order) = if !input["ids"].is_null() {
         let selected = ids(&input["ids"], MAX_SELECTION)?;
@@ -184,14 +184,6 @@ pub(super) fn targets(
             "j.key",
         )
     } else {
-        let loaded;
-        let channels = match selection {
-            Selection::Preview => {
-                loaded = channels::load(tx)?;
-                &loaded[..]
-            }
-            Selection::Export(channels) => channels,
-        };
         let (sql, args) = filtered_query(tx, cx, channels)?;
         (sql, args, "id DESC")
     };
@@ -224,11 +216,25 @@ pub(super) fn preview(c: &Connection, cx: &Call) -> Result<Value> {
     }
     let offset = cx.body["offset"].as_i64().unwrap_or(0);
     let tx = c.unchecked_transaction()?;
-    let (total, items) = targets(&tx, cx, Selection::Preview)?;
+    let testing = cx.body["action"] == "test";
+    let channels = if testing || cx.body["ids"].is_null() {
+        channels::load(&tx)?
+    } else {
+        vec![]
+    };
+    let (total, items) = targets(&tx, cx, Selection::Preview(&channels))?;
     let mut catalog = KeyCatalog::default();
     catalog.preload(&tx, &items)?;
+    let delegated = if testing {
+        page_delegations(&tx, &channels, &items)?
+    } else {
+        HashMap::new()
+    };
     // Version the captured rows and channels after releasing the read snapshot.
     tx.commit()?;
+    let by_name: HashMap<_, _> = channels.iter().map(|ch| (text(&ch["name"]), ch)).collect();
+    let mut models = PageModels::default();
+    let mut indexes = HashMap::new();
     let mut targets = Vec::with_capacity(items.len());
     for r in &items {
         let name = if text(&r["name"]).is_empty() {
@@ -242,6 +248,25 @@ pub(super) fn preview(c: &Connection, cx: &Call) -> Result<Value> {
             .ok_or_else(Error::internal)?
             .as_ref();
         let mut target = json!({"id":r["id"],"name":name,"channel":r["channel"],"pool_kind":kind(r),"version":version(r,channel)});
+        if testing {
+            // Use the same local model snapshot as the account picker. The
+            // manual probe rechecks the account version and model at execution.
+            let name = text(&r["channel"]);
+            target["test_models"] = if let Some(&ch) = by_name.get(name) {
+                let meta = account_meta(&r["meta"]);
+                let configured = models.for_account(ch, &meta);
+                let available = indexes.entry(name).or_insert_with(|| schedulable_ids(ch));
+                test_models(
+                    ch,
+                    &configured,
+                    &meta,
+                    available,
+                    delegated.get(&int(&r["id"])),
+                )
+            } else {
+                json!([])
+            };
+        }
         portal::preserve_large_ids(&mut target, &["id"]);
         targets.push(target);
     }
@@ -662,6 +687,13 @@ pub(crate) async fn bulk(app: &App, call: Arc<Call>) -> Result<Value> {
     let action = required(&call.body, "action")?;
     let mut results = Vec::with_capacity(selected.len());
     if action == "test" {
+        // Omitting the model keeps automatic selection. A malformed explicit
+        // choice must never turn into a probe of a different model.
+        if let Some(model) = call.body.get("model")
+            && !channels::valid_model(text(model))
+        {
+            return Err(Error::bad("请选择有效的测试模型"));
+        }
         for aid in selected {
             let result = gateway::diagnostics::manual(app, None, Some(aid), &call.body)
                 .await
@@ -729,6 +761,54 @@ fn verify(c: &Connection, row: &Value, b: &Value, catalog: &mut KeyCatalog) -> R
 }
 
 #[cfg(test)]
+fn preview_call(body: Value) -> Call {
+    Call {
+        method: "POST".into(),
+        path: "/api/admin/pool/preview".into(),
+        q: Default::default(),
+        headers: Default::default(),
+        ip: [127, 0, 0, 1].into(),
+        body,
+        models: vec![],
+        session_uid: None,
+        audio: None,
+        image_edit: None,
+        upstream_ws: None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_preview_uses_only_each_accounts_available_chat_models() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("../schema.sql"))?;
+    c.execute_batch(
+        r#"INSERT INTO channels(name,type,base_url,models)
+           VALUES('gpt','gpt','','["alpha","beta","gamma"]'),
+                 ('video','video','','["film"]');
+           INSERT INTO accounts(id,channel,identity,meta) VALUES
+             (1,'gpt','parent','{"pool_gpt_manifest":{"models":["alpha","beta","gamma"]}}'),
+             (2,'gpt','child','{"parent_account_id":1,"gpt_settings":{"model_whitelist":["beta"]}}'),
+             (3,'video','films','{}'),(4,'removed','orphan','{}');
+           INSERT INTO catalog_changes(kind,target,actor_id,after_json,created_at)
+           VALUES('model','gamma',1,'{"disabled_channels":["gpt"]}',1)"#,
+    )?;
+    let cx = preview_call(json!({"action":"test","ids":[1,2,3,4]}));
+    let page = preview(&c, &cx)?;
+    let targets = page["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 4);
+    assert_eq!(targets[0]["test_models"], json!(["alpha"]));
+    assert_eq!(targets[1]["test_models"], json!(["beta"]));
+    assert_eq!(targets[2]["test_models"], json!([]));
+    assert_eq!(targets[3]["test_models"], json!([]));
+    for target in &targets[..3] {
+        let ch = test_channel(&c, int(&target["id"]), &Value::Null)?;
+        assert_eq!(target["test_models"], ch["models"]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 #[test]
 fn preview_paginates_only_existing_accounts() -> Result<()> {
     let c = Connection::open_in_memory()?;
@@ -737,19 +817,7 @@ fn preview_paginates_only_existing_accounts() -> Result<()> {
         "WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<501)
          INSERT INTO accounts(id,channel,identity) SELECT id,'demo',id FROM ids;",
     )?;
-    let mut cx = Call {
-        method: "POST".into(),
-        path: "/api/admin/pool/preview".into(),
-        q: Default::default(),
-        headers: Default::default(),
-        ip: [127, 0, 0, 1].into(),
-        body: json!({"ids":(1..=502).rev().collect::<Vec<_>>()}),
-        models: vec![],
-        session_uid: None,
-        audio: None,
-        image_edit: None,
-        upstream_ws: None,
-    };
+    let mut cx = preview_call(json!({"ids":(1..=502).rev().collect::<Vec<_>>()}));
     let first = preview(&c, &cx)?;
     assert_eq!(first["count"], 501);
     assert_eq!(first["targets"][0]["id"], 501);

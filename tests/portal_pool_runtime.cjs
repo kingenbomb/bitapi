@@ -1420,17 +1420,47 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert.deepEqual(Object.keys(retried.versions),["9007199254740993"]);
   assert.equal(instance.selected.length,0);
   instance.batch.show = false;
+  // Model choices come from the entire preview, including accounts off the current page.
+  selectionFixture = ["9007199254740993", 798, 799];
+  await instance.selectAllResults();
+  const testTargets = selectionFixture.map((id, i) => ({
+    id, name:"fixture-" + id, version:"v" + id, channel:"fixture",
+    test_models:i === 1 ? ["alpha"] : ["alpha","second"],
+  }));
+  nextPreview = { targets:testTargets, count:3 };
+  await instance.openBatch("test");
+  await V.nextTick();
+  assert.equal(calls.at(-1).body.action,"test");
+  const modelPicker = nodesOf(target).find(n => n.props["aria-label"] === "批量测试模型");
+  assert.deepEqual(Array.from(modelPicker.props.options, o => [o.value,o.count]), [["alpha",3],["second",2]]);
+  modelPicker.props["onUpdate:value"]("second");
+  await V.nextTick();
+  assert.match(textOf(target),/1 个账号不支持此模型/);
+  assert.equal(instance.batchTargets.length,2);
+  const startTest = calls.length;
+  await planAction("确认测试 2 个账号").props.onClick();
+  await V.nextTick();
+  const tested = calls.slice(startTest).filter(c=>c.url.endsWith("/bulk")).map(c=>c.body);
+  assert.deepEqual(tested.map(b=>[b.ids[0],b.model,b.versions[b.ids[0]]]),[
+    ["9007199254740993","second","v9007199254740993"], [799,"second","v799"],
+  ]);
+  assert.equal(instance.batch.done,2);
+  assert.match(textOf(target),/已完成 2 \/ 2/);
+  assert.deepEqual(Array.from(instance.selected),[798]);
+  instance.batch.show=false;
   // Losing the first response is not proof that the upstream test never ran.
   selectionFixture = [800, 801];
   await instance.selectAllResults();
   await instance.openBatch("test");
   await V.nextTick();
   bulkResponse = () => { throw new Error("fixture connection lost"); };
+  assert.equal(instance.batch.model,null);
   const confirmTest = planAction("确认测试账号").props.onClick;
   await confirmTest();
   await V.nextTick();
   assert.equal(instance.batch.done, 0);
   assert.equal(instance.batch.error, "fixture connection lost");
+  assert.equal(Object.hasOwn(calls.findLast(c=>c.url.endsWith("/bulk")).body,"model"),false);
   assert.match(textOf(target), /2 个账号未确认执行结果/);
   assert.deepEqual(Array.from(instance.selected), selectionFixture);
   assert.equal(planAction("确认测试账号"), undefined);

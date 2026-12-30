@@ -47,6 +47,8 @@
 
 ## 对话供应商插件
 
+[Anthropic Messages 和 Gemini](adapters.md#内置对话渠道) 由网关直接接入。在「号池管理 → 接入上游渠道」选择接口类型，无需安装插件。以下安装流程适用于第三方供应商。
+
 1. 在「插件商城 → 安装插件」搜索名称、包名，或粘贴 npm 包详情页链接。默认列出供应商、页面、中间件、智能体和工具。粘贴 npm 链接、输入 magpie 包名或指定版本时会自动查询 npm 公开元数据。其他完整包名可点击「查询 npm」。查询结果标明插件类型和安装限制，不授予安装权限。支持声明 API Key、OAuth 或免登录方式的兼容对话供应商。也可以输入 `包名@精确版本`，例如 `magpie-provider-litellm@0.1.5`。默认接受[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json)中声明供应商的包、`@magpie-community/` 作用域和站点通过 `BITAPI_MAGPIE_PACKAGES` 补充的包名。默认从 npm 官方源取包，可在安装弹窗选择国内下载镜像。目录收录不保证包已发布或能通过检查。
 2. 核对包名、版本和直接依赖。**仅安装信任的发布者和依赖。** 确认后才会下载、解包并执行第三方代码做兼容检查。服务端自动按 npm 声明的完整性值核对主包，仍需自行判断发布者是否可信。依赖按声明的版本范围解析，重装时可能变化。插件能联网，运行时会读到该请求的上游 Key 和内容。Node 权限限制和独立进程不能隔离恶意代码。
 3. 单个新供应商可选「安装并连接」，自动启用并进入账号连接。选「仅安装」或安装多个供应商后，在具体供应商详情点「连接账号」。按提示填写 API Key、登录或完成设备码确认。自动登录期间保持详情打开。使用本机回调的插件在远端部署时，按提示把登录后的完整地址粘贴到当前授权窗口。授权链接及回调地址仅供本人使用。每次授权有效期最多 5 分钟，关闭详情会取消等待。
@@ -76,29 +78,13 @@
 
 运行时和备份见[部署说明](deploy.md#喜鹊插件运行环境)。`cargo test --locked marketplace` 使用本地生成的插件包验证安装、升级、账号连接、页面、智能体、中间件和工具的运行。
 
-## Anthropic Messages 反代
-
-1. 在商城安装并启用插件，选择「新建反代渠道」。每个渠道独立管理地址、Key、模型和路由。默认上游为 `https://api.anthropic.com/v1`，也可指定有权使用的兼容服务。请确认地址归属，外部地址必须使用 HTTPS，只有本机回环允许 HTTP。地址不能包含凭据、查询参数或片段。
-2. 手动填写对外模型，或输入上游 Key 并点击「拉取模型」，多选后加入清单。该操作访问上游 `/models`，不保存 Key。对外名和上游名不同时，在模型映射中填写 `对外名=上游名`。同一个上游可建立多个渠道。
-3. 新渠道默认下线。确认导入刚才的 Key 或通过号池批量导入。先用普通或流式测试确认上游可用，测试可能消耗上游额度，平台不记用户消费。为模型配价、核对分组和路由，再在「号池管理」中打开对应渠道行的开关。改地址需单独新建渠道，防止已有账号凭据被转发给另一个站点。
-4. 用户沿用本站 API Key 和 `/v1/chat/completions` 或 `/v1/messages`。插件将网关的对话请求转换为 [Messages 请求](https://platform.claude.com/docs/en/api/messages/create)，支持文本、图片输入、函数工具与工具结果、流式返回。未指定输出上限时插件请求上限为 4096。仅在收到完整的 [message_stop](https://platform.claude.com/docs/en/build-with-claude/streaming) 后发送结束帧。用量按平台规则结算，缓存读写单列，上游缺失用量时由平台估算。
-
-插件详情可查看关联渠道、号池、调用记录和进程状态。请求计数包含模型发现、测试及巡检，服务重启后归零。停用或卸载会立即停止向该插件分配新请求，已进入进程的请求继续执行。保留渠道、Key、手动下线状态和历史用量。重新安装后要显式启用，之前上线的渠道会恢复调度。
-
-| 管理员接口 | 约定 |
-| --- | --- |
-| `POST /api/admin/plugins/providers/anthropic-messages` | `action` 为 `install`、`enable`、`disable`、`uninstall`、`delete` 或 `upgrade`。安装及升级后默认停用。升级仅用于安装版本与当前随服务发布的版本不一致时。 |
-| `POST /api/admin/plugins/providers/anthropic-messages/models` | 提交 `base_url` 和一把 `api_key`，返回 `models` 数组。仅供已启用的插件使用。 |
-| `POST /api/admin/channels` | `type` 为 `anthropic-messages`，传入 `name`、`base_url`、`models` 和可选的 `model_map`、`timeout`、`key_concurrency`、`notes`。插件固定使用 `/messages` 和 Key 池鉴权，禁止自定义请求头。 |
-| `POST /api/admin/channels/{name}/test` | 提交 `model`，可选 `stream: true` 测试插件的完整流式返回。导入、定价和上下线沿用[渠道管理](adapters.md)。 |
-
 ### 开发边界
 
-[插件管理](../src/market.rs)处理来源、安装记录和状态，[插件进程](../src/market/runtime.rs)负责启动、超时和消息交互。网关负责鉴权、调度、限流和账务。内置 Messages 转发由 Rust 处理。第三方插件通过 `core/magpie_*.mjs` 与 Node.js 进程交互，使用标准输入输出传递协议消息。请勿在协议输出中插入日志。
+[插件管理](../src/market.rs)处理来源、安装记录和状态，[插件进程](../src/market/runtime.rs)负责启动、超时和消息交互。网关负责鉴权、调度、限流和账务。内置 Anthropic Messages 和 Gemini 请求由 Rust 处理。第三方插件通过 `core/magpie_*.mjs` 与 Node.js 进程交互，使用标准输入输出传递协议消息。请勿在协议输出中插入日志。
 
 ## 共享 Key
 
-奖励候选只包含已上线、支持对话且可接收 Key 的站点渠道，排除用户自建端点和反代插件渠道。贡献列表只读，读取失败可单独重试。
+奖励候选仅包含已上线、支持对话且可接收 Key 的 OpenAI 兼容站点渠道。用户自建端点、反代插件渠道、原生 Anthropic Messages 和 Gemini 均不参与。贡献列表只读，读取失败可单独重试。
 
 `POST /api/admin/plugins/shared-key` 接受以下 `action`。所有操作都要求管理员身份，浏览器沿用门户的会话防护。
 

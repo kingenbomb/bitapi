@@ -4112,12 +4112,6 @@ async fn redacted_code_audit() {
 async fn monitor_429_cools_only_the_dispatched_credential_before_live_traffic() {
     for provider in ["openai", "anthropic-messages"] {
         let s = TestSite::new().await;
-        if provider == "anthropic-messages" {
-            let plugin = "admin/plugins/providers/anthropic-messages";
-            for action in ["install", "enable"] {
-                s.post(plugin, json!({"action":action})).await;
-            }
-        }
         let app = s.app.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
@@ -4200,9 +4194,6 @@ async fn monitor_429_cools_only_the_dispatched_credential_before_live_traffic() 
 #[tokio::test]
 async fn monitor_records_upstream_http_409_but_discards_local_conflicts() {
     let s = TestSite::new().await;
-    let plugin = "admin/plugins/providers/anthropic-messages";
-    s.post(plugin, json!({"action":"install"})).await;
-    s.post(plugin, json!({"action":"enable"})).await;
     let address = spawn(Router::new().route(
         "/messages",
         post(|h: HeaderMap, Json(body): Json<Value>| async move {
@@ -6419,9 +6410,6 @@ async fn cancel_chat_before_tail(
 #[tokio::test]
 async fn messages_adapter_error_after_disconnect_is_not_billable() {
     let s = TestSite::new().await;
-    let plugin = "admin/plugins/providers/anthropic-messages";
-    s.post(plugin, json!({"action":"install"})).await;
-    s.post(plugin, json!({"action":"enable"})).await;
     let log = cancel_chat_before_tail(
         &s,
         "messages-late-failure",
@@ -6448,9 +6436,6 @@ async fn messages_adapter_error_after_disconnect_is_not_billable() {
 #[tokio::test]
 async fn messages_adapter_reserves_its_required_output_limit_instead_of_the_site_estimate() {
     let s = TestSite::new().await;
-    let plugin = "admin/plugins/providers/anthropic-messages";
-    s.post(plugin, json!({"action":"install"})).await;
-    s.post(plugin, json!({"action":"enable"})).await;
     let address = spawn(Router::new().route(
         "/messages",
         post(|Json(b): Json<Value>| async move {
@@ -6491,20 +6476,18 @@ async fn messages_adapter_reserves_its_required_output_limit_instead_of_the_site
 }
 
 #[tokio::test]
-async fn installed_chat_provider_pool_probes_use_its_protocol_and_enabled_state() {
+async fn messages_pool_probes_use_native_protocol_without_enabling_a_plugin() {
     let s = TestSite::new().await;
-    let plugin = "admin/plugins/providers/anthropic-messages";
-    s.post(plugin, json!({"action":"install"})).await;
     let address = spawn(Router::new().route("/messages",
         post(|h:HeaderMap,Json(b):Json<Value>| async move {
             assert_eq!(h["x-api-key"],"fake-upstream");
             assert_eq!(b["model"],"upstream");
             assert_eq!(b["max_tokens"],256);
-            Json(json!({"type":"message","role":"assistant","content":[{"type":"text","text":"plugin OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}))
+            Json(json!({"type":"message","role":"assistant","content":[{"type":"text","text":"messages OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}))
         })
     )).await;
     s.app.db.run(move|c|{
-        c.execute("UPDATE channels SET type='anthropic-messages',base_url=?,chat_path='/messages' WHERE name='demo'",[address])?;
+        c.execute("UPDATE channels SET type='mp-missing',base_url=?,chat_path='/messages' WHERE name='demo'",[address])?;
         Ok(())
     }).await.unwrap();
     assert_eq!(
@@ -6521,9 +6504,24 @@ async fn installed_chat_provider_pool_probes_use_its_protocol_and_enabled_state(
         .await
         .unwrap();
     assert_eq!(r.status(), 400);
-    s.post(plugin, json!({"action":"enable"})).await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE channels SET type='anthropic-messages' WHERE name='demo'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let account = "admin/pool/accounts/1";
-    assert_eq!(s.get(account).await["account"]["can_map_models"], true);
+    let data = s.get(account).await;
+    let row = &data["account"];
+    // An unrestricted account lists the full catalog without a test override.
+    assert_eq!(row["models"], json!(["local"]));
+    assert!(row.get("test_models").is_none());
+    assert_eq!(row["can_map_models"], true);
     let select = |target: &str| {
         s.client
             .patch(format!("{}/api/{account}", s.root))
@@ -6560,14 +6558,14 @@ async fn installed_chat_provider_pool_probes_use_its_protocol_and_enabled_state(
     );
     assert_eq!(
         s.post(test, json!({"model":"local"})).await["reply"],
-        "plugin OK"
+        "messages OK"
     );
     let history = run_due_test(&s, 1).await;
     assert_eq!(
         db::decode(&history["plan"]["last_result"], Value::Null)["reply"],
-        "plugin OK"
+        "messages OK"
     );
-    assert_eq!(history["history"][0]["reply"], "plugin OK");
+    assert_eq!(history["history"][0]["reply"], "messages OK");
     assert_eq!(history["history"].as_array().unwrap().len(), 2);
     assert_eq!(s.get("admin/usage").await["total"], 0);
     s.app.db.run(|c|{
@@ -10447,6 +10445,74 @@ async fn external_payment_quote_identifies_merchant_and_fulfils_once() {
 }
 
 #[tokio::test]
+async fn pool_batch_test_uses_the_selected_public_model_for_each_account() {
+    let s = TestSite::new().await;
+    // The mock requires "upstream", the mapping for the second model "local".
+    // The second account accepts only that model, even though the channel has two.
+    s.app
+        .db
+        .run(|c| {
+            c.execute_batch(
+                r#"UPDATE channels SET models='["other","local"]' WHERE name='demo';
+                   INSERT INTO accounts(channel,identity,status,secret,meta,group_ids)
+                   VALUES('demo','restricted','active','{"api_key":"fake-upstream"}',
+                          '{"model_routes":{"local":"upstream"}}','[1]');"#,
+            )
+        })
+        .await
+        .unwrap();
+    let preview = "admin/pool/preview";
+    let bulk = "admin/pool/bulk";
+    let mut query = json!({"ids":[1,2,999],"filters":{"pool_kind":"key"}});
+    let initial = s.post(preview, query.clone()).await;
+    assert!(initial["targets"][0].get("test_models").is_none());
+    query["action"] = json!("test");
+    let plan = s.post(preview, query).await;
+    assert_eq!(plan["count"], 2);
+    let targets = &plan["targets"];
+    assert_eq!(targets[0]["id"], 1);
+    assert_eq!(targets[0]["test_models"], json!(["other", "local"]));
+    assert_eq!(targets[1]["id"], 2);
+    assert_eq!(targets[1]["test_models"], json!(["local"]));
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+
+    let versions = json!({"1":targets[0]["version"],"2":targets[1]["version"]});
+    let mut body =
+        json!({"action":"test","pool_kind":"key","ids":[1,2],"versions":versions,"model":"local"});
+    let result = s.post(bulk, body.clone()).await;
+    assert_eq!(result["success"], 2, "{result}");
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    for id in [1, 2] {
+        let history = s.get(&format!("admin/pool/accounts/{id}/tests")).await;
+        assert_eq!(history["history"][0]["model"], "local");
+    }
+
+    // An unsupported choice must not silently run the default model instead.
+    body["ids"] = json!([2]);
+    body["model"] = json!("other");
+    let refused = s.post(bulk, body.clone()).await;
+    assert_eq!(refused["failed"], 1, "{refused}");
+    for invalid in [json!("  "), Value::Null] {
+        body["model"] = invalid;
+        let response = s
+            .client
+            .post(format!("{}/api/{bulk}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 2);
+    body.as_object_mut().unwrap().remove("model");
+    let default = s.post(bulk, body).await;
+    assert_eq!(default["success"], 1, "{default}");
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
+    assert_eq!(s.get("admin/usage").await["total"], 0);
+}
+
+#[tokio::test]
 async fn pool_preview_matches_filters_and_rejects_stale_changes() {
     let s = TestSite::new().await;
     let copy = s
@@ -11865,3 +11931,6 @@ async fn cache_usage_keeps_injected_and_inventory_ids_distinct_across_databases(
         );
     }
 }
+
+#[path = "support/gemini.rs"]
+mod gemini;

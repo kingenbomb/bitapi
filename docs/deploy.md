@@ -12,6 +12,8 @@ Rust 进程通过 Axum 提供控制台、管理后台与 API。主库支持 Post
 
 ## 流式停服与离线计量
 
+批量测试的模型预览和执行接口须与号池页面、`static/portal-console.css`、`static/portal-shared.js` 同步更新。升级后可打开测试预览核对模型与可测账号数，取消即可避免实际消耗。
+
 同步发布 `portal.html`、`static/portal-admin.js`、`static/portal-pages.js`、`static/portal-pool.js` 和 `static/ui/logs.js`。先摘流再停服。收到正常停服信号后，进程等待网关收完在途请求，包括客户端已断开但仍在等待用量的流。Compose 和 systemd 样板预留 5 分钟，按默认渠道超时 180 秒留出结算余量。较长渠道或多次故障转移须按最长处理时间再调高 `stop_grace_period` 或 `TimeoutStopSec`。
 
 SQLite 和 PostgreSQL 部署都只运行一个服务进程，独占两份计量文件。常规文件默认是 `<BITAPI_DB>.meter.sqlite3`，应急文件默认是 `<BITAPI_DB>.meter-rescue.sqlite3`。可分别用 `BITAPI_METER_DIR`、`BITAPI_METER_RESCUE_DIR` 指向预先挂载的可写绝对目录。两个路径独立取默认值，改目录后文件名仍沿用 `BITAPI_DB` 的文件名和对应后缀。
@@ -167,6 +169,8 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 [官方定价同步](pricing.md#官方定价)使用现有 `settings` 保存周期和最近结果。单实例启动后每分钟检查是否到期，重启沿用上次时间。默认读取 `raw.githubusercontent.com` 的 LiteLLM 厂商直供价，`xingdu.site/api/v1/model-plaza` 仅作型号核对。可用 `BITAPI_OFFICIAL_LITELLM_URL` 和 `BITAPI_OFFICIAL_XINGDU_URL` 分别指定相同格式的 HTTPS 源，关闭厂商源会停止同步，关闭星渡只停止覆盖对照。图片 Token 规则随服务、价目表与门户脚本一起发布，旧服务不能按图文拆分计费。若 `BITAPI_PRICING_URL` 显式为空，两者默认也关闭。离线使用内置报价和已保存的变更。在临时库运行 `node --test --test-name-pattern="official pricing" tests/server_e2e.cjs`，使用回环模拟源检查并发、异常响应、保留手动编辑、更新绑定及重启。
 
 启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。渠道分组保存在现有 `settings` 表，无需迁移，升级时不改写已有账号。首次保存旧渠道前请核对所选分组。保存将覆盖该渠道普通 Key 的分组和模型选择，分组留空会撤销这些 Key 的分组绑定。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。控制台按 `channel_type` 区分普通渠道和原生 GPT，编辑账号和渠道时依赖服务端的 `model_version` 和 `key_version`，模型资料与改名使用 `details_version` 和 `rename_locked`。渠道可用数及号池全选分别依赖 `pool.available` 和 `ids_only`。管理仪表盘通过 `view=stock` 读取渠道库存，手填模型重试依赖错误码 `provider_models_invalid`。导入 Key 时管理页通过 `expected_import_version` 核对渠道配置。同步更新私有程序与静态资源，在测试实例中确认旧窗口追加 Key 返回 409，新窗口可以正常导入。定时测试的并发保存校验依赖服务端识别 `expected_plan`，升级后用两个窗口确认旧表单保存返回 409。号池整页和分页请求分别使用 `view=dashboard` 和 `view=page`，升级后检查翻页时列表与汇总一致。同步更新 `portal.html`、`static/portal-shared.js`、`static/portal-admin.js` 和 `static/portal-pool.js`，渠道、模型绑定和删除确认采用新的版本摘要，包含跟随渠道的 Key。升级前打开的表单保存或确认时可能返回 409。更新后刷新控制台并重新打开旧编辑窗口。
+
+[Anthropic Messages 和 Gemini](adapters.md#内置对话渠道) 由网关直接转发，服务、号池页面与静态脚本须一起更新。首次升级时，原 Anthropic 插件已启用的渠道保留各自开关，插件未安装、停用、卸载或删除时相关渠道转为下线。已有渠道、账号、映射和历史用量保留。升级后在「号池管理」逐条核对，确认后按渠道上线。后续重启沿用渠道开关。
 
 ## 喜鹊插件运行环境
 

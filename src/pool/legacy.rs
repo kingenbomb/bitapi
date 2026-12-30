@@ -228,7 +228,7 @@ async fn detect(app: &App, id: i64, preview: bool) -> Result<Value> {
         .db
         .run(move |c| {
             let row = key_probe_snapshot(c, id, !preview)?;
-            if !matches!(text(&row["type"]), "openai" | "image" | "speech" | "video")
+            if !channels::discoverable(text(&row["type"]))
                 || row["shared_key"] != 0
                 || row["donor"] != 0
                 || !preview && row["paused"] != 0
@@ -241,7 +241,8 @@ async fn detect(app: &App, id: i64, preview: bool) -> Result<Value> {
         .await?;
     let key = required(&row["secret"], "api_key")?;
     let client = proxies::client(app, text(&row["proxy"]))?;
-    let result = channels::models(
+    let result = channels::discover_models(
+        text(&row["type"]),
         client,
         required(&row, "base_url")?,
         key,
@@ -326,7 +327,7 @@ pub(crate) async fn scan(app: &App, name: &str) -> Result<Value> {
     let ids=app.db.run(move|c|{
         if !name.is_empty(){channel(c,&name)?}
         rows(c,"SELECT a.id FROM accounts a JOIN channels ch ON ch.name=a.channel
-        WHERE (?1='' OR a.channel=?1) AND ch.shared_key=0 AND ch.type IN ('openai','image','speech','video')
+        WHERE (?1='' OR a.channel=?1) AND ch.shared_key=0 AND ch.type IN ('openai','image','speech','video','anthropic-messages','gemini')
         AND a.status IN ('active','unchecked') AND coalesce(json_extract(a.meta,'$.admin_paused'),0)=0
         AND a.temp_until<=?2 AND a.upstream_until<=?2 AND (a.auto_pause_on_expired=0 OR a.account_expires_at=0 OR a.account_expires_at>?2)",params![name,now()])
     }).await?;

@@ -279,7 +279,9 @@ async fn probe(
             .ok_or_else(Error::missing)?
             .send_probe(app, r, &input)
             .await?
-    } else if r.provider.starts_with("mp-") || r.provider == "anthropic-messages" {
+    } else if r.native_chat() {
+        super::native_chat_request(app, r, &input).await?
+    } else if r.provider.starts_with("mp-") {
         super::plugin(app, r, &input, renewal).await?
     } else {
         let base = r.base.trim_end_matches('/');

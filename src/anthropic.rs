@@ -408,7 +408,7 @@ pub async fn send(
         .timeout(Duration::from_secs(route.timeout))
         .json(&payload(b)?);
     let res = route
-        .send_request(request)
+        .send_request(channels::with_native_headers(request, &route.headers)?)
         .await
         .map_err(|_| Error::upstream("Messages 上游不可用"))?;
     if !res.status().is_success() {
@@ -416,44 +416,6 @@ pub async fn send(
         return Err(gateway::http_failure(res, error).await);
     }
     convert(res, text(&b["model"]), b["stream"] == true).await
-}
-pub async fn models(app: &App, base: &str, key: &str) -> Result<Value> {
-    let mut names = vec![];
-    let mut cursor = String::new();
-    for _ in 0..10 {
-        let mut req = app
-            .client
-            .get(format!("{}/models", base.trim_end_matches('/')))
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01")
-            .query(&[("limit", "100")])
-            .timeout(Duration::from_secs(15));
-        if !cursor.is_empty() {
-            req = req.query(&[("after_id", &cursor)])
-        }
-        let v = req
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| invalid())?
-            .json::<Value>()
-            .await
-            .map_err(|_| invalid())?;
-        names.extend(
-            v["data"]
-                .as_array()
-                .ok_or_else(invalid)?
-                .iter()
-                .filter_map(|x| x["id"].as_str())
-                .filter(|n| channels::valid_model(n))
-                .map(str::to_owned),
-        );
-        if v["has_more"] != true {
-            break;
-        }
-        cursor = required(&v, "last_id")?.to_owned()
-    }
-    Ok(json!({"models":names}))
 }
 
 #[cfg(test)]

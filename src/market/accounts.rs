@@ -131,9 +131,6 @@ pub(super) async fn models(app: &App, id: &str, b: &Value) -> Result<Value> {
     let base = required(b, "base_url")?;
     accepts(&provider, base)?;
     let key = required(b, "api_key")?;
-    if id == NATIVE {
-        return crate::anthropic::models(app, base, key).await;
-    }
     let items = runtime::invoke(
         app,
         &provider,
@@ -174,8 +171,7 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
             .db
             .run(move |c| {
                 let p = provider(c, &id)?;
-                if id == NATIVE
-                    || p["integrity"] != info["integrity"]
+                if p["integrity"] != info["integrity"]
                     || !info["method"].is_i64()
                     || !p["methods"]
                         .as_array()

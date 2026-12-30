@@ -857,6 +857,8 @@ mod tests {
 
     #[test]
     fn empty_probe_rechecks_only_its_channel_and_model() -> Result<()> {
+        use crate::market::tests::{PROBE_PROVIDER, set_probe_provider};
+
         let c = Connection::open_in_memory()?;
         // No account inventory. Unrelated catalog and plugin records must
         // never be decoded in the sample's write transaction.
@@ -867,7 +869,8 @@ mod tests {
                INSERT INTO channels VALUES
                    ('local','openai','["m","picture","other"]','{"picture":"gpt-image-2"}',0),
                    ('shared','openai','["m"]','{}',1),
-                   ('plugin','anthropic-messages','["m"]','{}',0);
+                   ('messages','anthropic-messages','["m"]','{}',0),
+                   ('google','gemini','["m"]','{}',0);
                INSERT INTO settings VALUES('magpie_packages','invalid');
                INSERT INTO catalog_changes(kind,target,after_json) VALUES('model','other','invalid');"#,
         )?;
@@ -877,24 +880,30 @@ mod tests {
         assert!(!eligible("local", "absent")?);
         assert!(!eligible("missing", "m")?);
         assert!(!eligible("shared", "m")?);
-        assert!(!eligible("plugin", "m")?);
-        put_setting(
-            &c,
-            "provider_plugin.anthropic-messages",
-            &json!({"enabled":true,"version":"1.0.0"}),
+        assert!(eligible("messages", "m")?);
+        assert!(eligible("google", "m")?);
+        c.execute(
+            r#"INSERT INTO channels VALUES('plugin',?,'["m"]','{}',0)"#,
+            [PROBE_PROVIDER.as_str()],
         )?;
+        set_probe_provider(&c, false)?;
+        assert!(!eligible("plugin", "m")?);
+        set_probe_provider(&c, true)?;
         assert!(eligible("plugin", "m")?);
         let before = target(&c, "plugin", "m")?.unwrap();
-        put_setting(
-            &c,
-            "provider_plugin.anthropic-messages",
-            &json!({"enabled":true,"version":"1.0.0","activation_revision":"reactivated"}),
-        )?;
+        set_probe_provider(&c, false)?;
+        set_probe_provider(&c, true)?;
         let resumed = target(&c, "plugin", "m")?.unwrap();
         assert_eq!(before.channel, resumed.channel);
         assert!(before != resumed);
-        put_setting(&c, "disabled_channels", &json!(["plugin"]))?;
+        put_setting(
+            &c,
+            "disabled_channels",
+            &json!(["plugin", "messages", "google"]),
+        )?;
         assert!(!eligible("plugin", "m")?);
+        assert!(!eligible("messages", "m")?);
+        assert!(!eligible("google", "m")?);
         for (policy, expected) in [
             (Some(r#"{"disabled_channels":["local"]}"#), false),
             (Some(r#"{"published":false}"#), false),

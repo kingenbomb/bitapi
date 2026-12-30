@@ -23,7 +23,6 @@ const FINGERPRINT: &str = "magpie-fingerprint-lab";
 const PACKAGES: &str = "magpie_packages";
 const EXTENSIONS: &str = "magpie_extensions";
 const PAGE: &str = "magpie_fingerprint_page";
-const NATIVE: &str = "anthropic-messages";
 const PREFIX: &str = "/api/admin/plugins/magpie";
 #[derive(Default)]
 pub struct Market {
@@ -131,17 +130,8 @@ fn set_provider_state(
         &json!({"version":version,"enabled":enabled,"activation_revision":auth::random_hex::<16>()}),
     )
 }
-fn native() -> Value {
-    json!({"id":NATIVE,"name":"Anthropic Messages 反代","version":"1.0.0","base_url":"https://api.anthropic.com/v1","path":"/messages","summary":"接入 Messages 上游，支持流式响应、工具调用与缓存用量。"})
-}
 fn provider_definitions(c: &Connection, only: Option<&str>) -> Result<Vec<Value>> {
     let mut items = Vec::new();
-    if only.is_none_or(|id| id == NATIVE) && lifecycle::plugin_enabled(c, NATIVE)? {
-        items.push(native());
-    }
-    if only == Some(NATIVE) {
-        return Ok(items);
-    }
     let all = setting(c, PACKAGES, json!({}))?;
     for (package, record) in all.as_object().into_iter().flatten() {
         for (id, p) in record["providers"].as_object().into_iter().flatten() {
@@ -303,13 +293,10 @@ fn change(c: &Connection, app: &App, id: &str, b: &Value) -> Result<Value> {
     write(c, |tx| {
         let v = provider(tx, id)?;
         let action = required(b, "action")?;
-        if id != NATIVE && action == "enable" {
+        if action == "enable" {
             root(app, &v)?;
         }
         match action {
-            "install" | "upgrade" if id == NATIVE => {
-                set_provider_state(tx, id, &v["version"], Some(false))?
-            }
             "enable" | "disable" if v["installed"] == true => {
                 set_provider_state(tx, id, &v["version"], Some(action == "enable"))?
             }
@@ -362,8 +349,7 @@ pub(crate) fn accepts(p: &Value, base: &str) -> Result<()> {
     }
     let u = channels::base(base)?;
     if u.scheme() != "https"
-        || p["id"] != NATIVE
-            && p["custom_url"] != true
+        || p["custom_url"] != true
             && !text(&p["base_url"]).is_empty()
             && text(&p["base_url"]).trim_end_matches('/') != base.trim_end_matches('/')
     {
@@ -444,8 +430,22 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    const PROBE_PACKAGE: &str = "github:example/probe";
+    pub(crate) static PROBE_PROVIDER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("mp-{}", hash(&format!("{PROBE_PACKAGE}/chat"))));
+
+    pub(crate) fn set_probe_provider(c: &Connection, enabled: bool) -> Result<()> {
+        let id = PROBE_PROVIDER.as_str();
+        put_setting(
+            c,
+            PACKAGES,
+            &json!({(PROBE_PACKAGE):{"version":"1.0.0","providers":{(id):{"remote":"chat"}}}}),
+        )?;
+        set_provider_state(c, id, &json!("1.0.0"), Some(enabled))
+    }
 
     #[test]
     fn channel_connection_requires_exactly_one_plugin_account() -> Result<()> {

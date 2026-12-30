@@ -1117,7 +1117,7 @@ fn options(c: &Connection) -> Result<Value> {
             name.to_owned(),
             json!({"name":name,"channel_type":ch["type"],"loaded":ch["disabled"]==false,"models":ch["models"],"group_ids":limits[name],
             "default_models":defaults.as_ref().unwrap_or(&ch["models"]),"model_map":ch["model_map"],"model_version":model_version(&ch),
-            "discoverable":channels::ordinary_channel(&ch) && matches!(text(&ch["type"]),"openai"|"image"|"video"|"speech"),
+            "discoverable":channels::ordinary_channel(&ch) && channels::discoverable(text(&ch["type"])),
             "capabilities":ch.get("capabilities").cloned().unwrap_or_else(||json!([ch["kind"]])),"can_proxy":int(&ch["shared_key"])==0 && !channels::magpie_channel(&ch),"pool_kinds":[if ch["stateless_keys"]==false{"account"}else{"key"}]}),
         );
     }
@@ -1779,6 +1779,22 @@ fn has_native_gpt(channels: &[Value]) -> bool {
         .any(|ch| ch["name"] == "gpt" && ch["type"] == "gpt")
 }
 
+fn page_delegations(
+    c: &Connection,
+    channels: &[Value],
+    rows: &[Value],
+) -> Result<HashMap<i64, HashSet<String>>> {
+    if !has_native_gpt(channels) {
+        return Ok(HashMap::new());
+    }
+    let parents = rows
+        .iter()
+        .filter(|row| row["channel"] == "gpt")
+        .map(|row| int(&row["id"]))
+        .collect::<Vec<_>>();
+    native::delegated_models(c, &parents)
+}
+
 fn enabled_channels(channels: &[Value], offline_probes: bool) -> (Value, bool) {
     let native = has_native_gpt(channels);
     let enabled: Vec<_> = channels
@@ -1991,13 +2007,7 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
     let mut accounts = vec![];
     let mut versions = HashMap::new();
     let mut indexes = HashMap::new();
-    let native_gpt = has_native_gpt(&channels);
-    let parents = rows
-        .iter()
-        .filter(|row| native_gpt && row["channel"] == "gpt")
-        .map(|row| int(&row["id"]))
-        .collect::<Vec<_>>();
-    let delegated = native::delegated_models(c, &parents)?;
+    let delegated = page_delegations(c, &channels, &rows)?;
     let mut models = PageModels::default();
     let by_name: HashMap<_, _> = channels.iter().map(|ch| (text(&ch["name"]), ch)).collect();
     for row in rows {

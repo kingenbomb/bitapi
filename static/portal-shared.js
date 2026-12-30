@@ -1498,7 +1498,7 @@
     group("模型部署", "layers", [
       ["", admin("pool")],
       ["", admin("groups","分组管理")],
-      ["", ops("proxies","IP 与代理管理")],
+      ["", ops("proxies","IP管理")],
       ["", admin("monitor")],
       ["", admin("resources")],
       ["", admin("plugins")],

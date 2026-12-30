@@ -399,8 +399,20 @@
         if (!count && catalog.allow_custom === false) return "此账号当前没有可测试的对话模型。";
         return count ? "可选 " + count + " 个型号 · " + verified + " 个已验证。" + (catalog.allow_custom ? "可选择或输入模型 ID 测试。" : "") : "暂无模型目录，点击“检测可用模型”同步上游。";
       };
-      const batch = reactive({ show: false, action: "", pool_kind: null, targets: [], ready: false, submitted: false, running: false, error: "", done: 0, singleDelete: false, edit: false });
-      const canRunBatch = computed(() => batch.show && batch.ready && !batch.submitted);
+      const batch = reactive({ show: false, action: "", model: null, pool_kind: null, targets: [], ready: false, submitted: false, running: false, error: "", done: 0, singleDelete: false, edit: false });
+      const batchModelOptions = computed(() => {
+        const counts = new Map();
+        for (const row of batch.targets) {
+          for (const id of new Set(row.test_models || [])) counts.set(id, (counts.get(id) || 0) + 1);
+        }
+        return Array.from(counts, ([id, count]) => ({
+          value: id, label: id + "  ·  " + nf(count) + " / " + nf(batch.targets.length) + " 个账号", count,
+        })).sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+      });
+      const matchesBatchModel = row => !batch.model || row.test_models?.includes(batch.model);
+      const batchTargets = computed(() => batch.action === "test" && batch.model
+        ? batch.targets.filter(matchesBatchModel) : batch.targets);
+      const canRunBatch = computed(() => batch.show && batch.ready && !batch.submitted && batchTargets.value.length > 0);
       const failedResults = ref([]);
       const canReviewFailedEdits = computed(() => batch.show && batch.edit && batch.ready && batch.submitted &&
         !batch.running && batch.done === batch.targets.length && failedResults.value.length > 0 &&
@@ -974,6 +986,7 @@
         for (let start = 0; start < chosen.length; start += 500) {
           const page = await api("POST", root + "/preview", {
             ids: chosen.slice(start, start + 500), filters: { pool_kind: batch.pool_kind },
+            ...(batch.action === "test" ? { action: "test" } : {}),
           });
           if (!current()) return;
           targets.push(...page.targets);
@@ -992,7 +1005,7 @@
         if (!chosen.length) return;
         const seq = ++batchRequestSeq;
         const current = () => !destroyed && seq === batchRequestSeq && batch.show;
-        batch.action = action; batch.targets = []; failedResults.value = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
+        batch.action = action; batch.model = null; batch.targets = []; failedResults.value = []; batch.done = 0; batch.error = ""; batch.edit = action === "edit";
         batch.ready = false; batch.submitted = false;
         batch.pool_kind = filters.pool_kind;
         batch.singleDelete = action === "delete" && ids?.length === 1;
@@ -1044,13 +1057,15 @@
           }
         }
         const succeeded = new Set(), selection = selected.value;
+        const targets = batchTargets.value;
+        const testConfig = batch.action === "test" && batch.model ? { model: batch.model } : {};
         batch.submitted = true; batch.running = true; batch.error = "";
         try {
           const chunkSize = ["sync", "usage", "refresh", "test", "privacy", "balance"].includes(batch.action) ? 1 : 100;
-          for (let start = 0; start < batch.targets.length; start += chunkSize) {
-            const part = batch.targets.slice(start, start + chunkSize), versions = {};
+          for (let start = 0; start < targets.length; start += chunkSize) {
+            const part = targets.slice(start, start + chunkSize), versions = {};
             part.forEach((r) => { versions[r.id] = r.version; });
-            const r = await api("POST", root + "/bulk", { action: batch.action, pool_kind: batch.pool_kind, ids: part.map((x) => x.id), versions, changes });
+            const r = await api("POST", root + "/bulk", { action: batch.action, pool_kind: batch.pool_kind, ids: part.map((x) => x.id), versions, changes, ...testConfig });
             for (const row of r.results) {
               if (row.ok) succeeded.add(row.id);
               else failedResults.value.push(row);
@@ -1379,7 +1394,7 @@
         showGpt: computed(() => filters.pool_kind === "account" && options.value.channels.some(c =>
           c.channel_type === "gpt" && (!filters.channel || filters.channel === c.name))),
         channelOptions, typeOptions, groupOptions, editorGroups, batchGroups, proxyOptions, selectedChannel, editingGpt, counts, columns, columnOptions, scrollWidth, chartItems,
-        failedResults, canReviewFailedEdits, reviewFailedEdits, batchPageSize, targetPage, failurePage, visibleTargets, visibleFailures,
+        batchModelOptions, batchTargets, matchesBatchModel, failedResults, canReviewFailedEdits, reviewFailedEdits, batchPageSize, targetPage, failurePage, visibleTargets, visibleFailures,
         expiryMillis, TYPE, STATUS, ACTION, POOL_STATUS, nf, usd, compact, clock, relTime, groupNames, canTest,
         capacity, atLimit, limitReason, accountCost, costCoverage,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
@@ -1538,7 +1553,22 @@
   </n-modal>
 
   <n-modal v-model:show="batch.show" preset="card" :title="ACTION[batch.action]+' · 操作预览'" class="pool-editor-modal" :mask-closable="!batch.running" :close-on-esc="!batch.running" :closable="!batch.running">
-    <n-alert v-if="canRunBatch" :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span><span v-if="batch.action==='test'">逐个测试所选账号，含共享 Key。测试会消耗上游额度。</span></n-alert>
+    <div v-if="batch.action==='test' && batch.ready" class="pool-batch-test">
+      <div class="admin-split">
+        <strong>测试模型</strong>
+        <span aria-live="polite">{{ batch.submitted ? '本次测试' : '将测试' }} {{ nf(batchTargets.length) }} / {{ nf(batch.targets.length) }} 个账号</span>
+      </div>
+      <n-select v-if="!batch.submitted" v-model:value="batch.model" :options="batchModelOptions"
+        :disabled="!batchModelOptions.length" filterable clearable aria-label="批量测试模型"
+        placeholder="自动选择各账号的默认模型"/>
+      <strong v-else>{{ batch.model || '自动选择各账号的默认模型' }}</strong>
+      <p v-if="batchTargets.length<batch.targets.length" class="pool-batch-skip" role="status">
+        {{ nf(batch.targets.length-batchTargets.length) }} 个账号不支持此模型，将跳过并保留勾选。
+      </p>
+      <p v-else-if="!batchModelOptions.length">未找到可指定的模型，仅支持按账号默认配置测试。</p>
+      <p v-if="!batch.submitted">逐个测试所选账号，含共享 Key。测试会消耗上游额度。{{ batch.model ? '清空选择可恢复默认模型。' : '可搜索并指定同一个模型。' }}</p>
+    </div>
+    <n-alert v-else-if="canRunBatch" :type="batch.action==='delete' ? 'error' : 'info'" :show-icon="false">将对预览中的 {{ nf(batch.targets.length) }} 个账号执行「{{ ACTION[batch.action] }}」。<span v-if="batch.action==='delete'">账号将永久移除，历史用量保留。</span></n-alert>
     <n-alert v-if="batch.error && !canRunBatch" type="error" :show-icon="false" style="margin-top:12px">{{ batch.error }}</n-alert>
     <div v-if="batch.edit && canRunBatch" class="pool-batch-fields">
       <p aria-live="polite">{{ batchEditIssue || '只修改勾选的字段。并发、每分钟请求上限或每日成本额度填 0 表示不限。' }}</p>
@@ -1551,17 +1581,17 @@
       <div><n-checkbox v-model:checked="batchFields.proxy_id">代理</n-checkbox><n-select v-model:value="batchForm.proxy_id" clearable :disabled="!batchFields.proxy_id" :options="proxyOptions" placeholder="直连"/></div>
       <div><n-checkbox v-model:checked="batchFields.note">备注</n-checkbox><n-input v-model:value="batchForm.note" :disabled="!batchFields.note"/></div>
     </div>
-    <n-spin :show="busy.has('preview')"><div class="pool-target-list"><div v-for="r in visibleTargets" :key="r.id"><span>#{{ r.id }}</span><strong>{{ r.name }}</strong><span>{{ r.channel }}</span></div></div></n-spin>
+    <n-spin :show="busy.has('preview')"><div class="pool-target-list"><div v-for="r in visibleTargets" :key="r.id"><span>#{{ r.id }}</span><strong>{{ r.name }}</strong><span>{{ r.channel }}<b v-if="batch.action==='test' && !matchesBatchModel(r)" class="pool-batch-skip">跳过</b></span></div></div></n-spin>
     <n-pagination v-if="batch.targets.length>batchPageSize" v-model:page="targetPage" :page-size="batchPageSize" :item-count="batch.targets.length" :page-slot="5" aria-label="操作预览分页"/>
-    <n-progress v-if="batch.running || batch.done" type="line" :percentage="batch.targets.length ? Math.round(batch.done/batch.targets.length*100) : 0"/>
-    <p v-if="batch.done">已完成 {{ nf(batch.done) }} / {{ nf(batch.targets.length) }} · 成功 {{ nf(batch.done-failedResults.length) }} · 失败 {{ nf(failedResults.length) }}</p>
-    <p v-if="batch.submitted && !batch.running && batch.done<batch.targets.length">还有 {{ nf(batch.targets.length-batch.done) }} 个账号未确认执行结果，请先核对账号状态再重新预览。</p>
+    <n-progress v-if="batch.running || batch.done" type="line" :percentage="batchTargets.length ? Math.round(batch.done/batchTargets.length*100) : 0"/>
+    <p v-if="batch.done">已完成 {{ nf(batch.done) }} / {{ nf(batchTargets.length) }} · 成功 {{ nf(batch.done-failedResults.length) }} · 失败 {{ nf(failedResults.length) }}</p>
+    <p v-if="batch.submitted && !batch.running && batch.done<batchTargets.length">还有 {{ nf(batchTargets.length-batch.done) }} 个账号未确认执行结果，请先核对账号状态再重新预览。</p>
     <div v-if="failedResults.length" class="pool-operation-results"><div v-for="r in visibleFailures" :key="r.id">#{{ r.id }} · {{ r.message }}</div></div>
     <n-pagination v-if="failedResults.length>batchPageSize" v-model:page="failurePage" :page-size="batchPageSize" :item-count="failedResults.length" :page-slot="5" aria-label="失败结果分页"/>
     <template #footer><n-space justify="end">
       <n-button :disabled="batch.running" @click="batch.show=false">{{ batch.submitted ? '关闭' : '取消' }}</n-button>
       <n-button v-if="canReviewFailedEdits" type="primary" :loading="busy.has('preview')" @click="reviewFailedEdits">重新预览失败项</n-button>
-      <n-button v-if="!batch.submitted || batch.running" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!canRunBatch || !!batchEditIssue" @click="runBatch">确认{{ ACTION[batch.action] }}</n-button>
+      <n-button v-if="!batch.submitted || batch.running" :type="batch.action==='delete' ? 'error' : 'primary'" :loading="batch.running" :disabled="!canRunBatch || !!batchEditIssue" @click="runBatch">{{ batch.action==='test' && batch.model ? '确认测试 '+nf(batchTargets.length)+' 个账号' : '确认'+ACTION[batch.action] }}</n-button>
     </n-space></template>
   </n-modal>
 

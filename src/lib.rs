@@ -29,6 +29,7 @@ pub mod db;
 pub mod disk;
 mod funds;
 mod gateway;
+mod gemini;
 mod guard;
 mod image_edit;
 mod keys;
@@ -550,8 +551,12 @@ impl App {
         };
         // Opening the database alone must not retire user credentials. Wait
         // until the instance secrets, vault, meters and configuration are valid.
-        app.db
-            .startup(|c| db::write(c, db::Db::upgrade_key_groups))?;
+        app.db.startup(|c| {
+            db::write(c, |tx| {
+                db::Db::upgrade_key_groups(tx)?;
+                channels::upgrade_native_messages(tx)
+            })
+        })?;
         Ok(app)
     }
     fn pending(&self) -> bool {

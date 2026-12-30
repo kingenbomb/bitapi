@@ -5497,10 +5497,16 @@
   const blankChannel = () => ({ type: "openai", video_specs:"", name: "", base_url: "", chat_path: "/chat/completions",
     models: "", model_map: "", headers: "", param_override: "", timeout: 0, key_concurrency: 0, notes: "", group_ids: [] });
 
-  const channelAddress = (value) => {
+  const nativeChats = [
+    {value:"anthropic-messages", label:"Anthropic Messages", base_url:"https://api.anthropic.com/v1"},
+    {value:"gemini", label:"Gemini", base_url:"https://generativelanguage.googleapis.com/v1beta"},
+  ];
+  const nativeChatFor = type => nativeChats.find(o=>o.value===type);
+  const channelAddress = (value, type) => {
     let url = value.trim().replace(/\/+$/, "");
     if (/^[\w.-]+\.[\w-]+(?::\d+)?(?:\/|$)/.test(url)) url = "https://" + url;
-    const path = url.match(/\/(?:models|responses|chat\/completions|images\/generations|videos\/generations|audio\/speech)$/)?.[0] || "";
+    const path = type==="anthropic-messages" && url.endsWith("/messages") ? "/messages" :
+      url.match(/\/(?:models|responses|chat\/completions|images\/generations|videos\/generations|audio\/speech)$/)?.[0] || "";
     return { url, base: url.slice(0, url.length - path.length), path };
   };
   const channelUrl = value => {
@@ -5509,7 +5515,8 @@
   function suggestChannelName(base, reserved, models) {
     const host = channelUrl(base)?.hostname;
     if (!host) return "";
-    const label = host.replace(/^(?:api|www|gateway)\./, "").split(".")[0].replace(/[^a-z0-9_-]/g, "");
+    const label = host==="generativelanguage.googleapis.com" ? "gemini" :
+      host.replace(/^(?:api|www|gateway)\./, "").split(".")[0].replace(/[^a-z0-9_-]/g, "");
     const stem = /^[a-z0-9][a-z0-9_-]+$/.test(label) ? label.slice(0,32) : "upstream";
     let name = stem;
     for (let n = 2; reserved.has(name) || models.has(name); n++) {
@@ -5960,13 +5967,13 @@
 
   Object.assign(Models.components,{Pricing, AccountSetup, ModelPriceFields});
 
-  function useChannelModels(form, editing, isNew, provider, rows) {
+  function useChannelModels(form, editing, isNew, provider, nativeChat, rows) {
     const discoveryKey=ref(""), pairs=ref([]);
     const selected=computed(()=>new Set(pairs.value.map(r=>r.model).filter(Boolean)));
     const reserved=computed(()=>new Set(rows.value.flatMap(r=>[r.name,...r.models])));
     const suggested=computed(()=>isNew.value ? suggestChannelName(form.base_url,reserved.value,selected.value):"");
     watch(suggested,(value,old)=>{ if(isNew.value && (!form.name||form.name===old))form.name=value; });
-    const input=computed(()=>channelAddress(form.base_url));
+    const input=computed(()=>channelAddress(form.base_url,form.type));
     const normalizeBase=()=>{
       if(!isNew.value || provider.value)return;
       // Keep the endpoint visible. Blur and save can both run normalization.
@@ -5976,20 +5983,26 @@
       !!editing.value?.pool?.active && form.base_url.trim()===editing.value.config?.base_url &&
       form.headers===kvText(editing.value.config?.headers) && !discoveryKey.value.trim());
     watch(()=>form.base_url,(to,from)=>{
-      const origin=channelUrl(channelAddress(from).base)?.origin;
-      const {base,path}=channelAddress(to);
+      const origin=channelUrl(channelAddress(from,form.type).base)?.origin;
+      const {base,path}=channelAddress(to,form.type);
       if(origin && origin!==channelUrl(base)?.origin)discoveryKey.value="";
       if(isNew.value && form.type==="openai" && ["/responses","/chat/completions"].includes(path))
         form.chat_path=path;
     },{flush:"sync"});
     watch(()=>form.type,()=>{discoveryKey.value="";},{flush:"sync"});
-    const address=computed(()=>isNew.value&&!provider.value?input.value.base:form.base_url.trim());
-    const tryV1=computed(()=>isNew.value && !provider.value && !input.value.path && channelUrl(address.value)?.pathname==="/");
+    const address=computed(()=>{
+      const raw=form.base_url.trim();
+      if(isNew.value && !provider.value)return input.value.base;
+      if(nativeChat.value && raw!==editing.value?.config?.base_url)return input.value.base;
+      return raw;
+    });
+    const tryV1=computed(()=>isNew.value && !provider.value && !nativeChat.value && !input.value.path && channelUrl(address.value)?.pathname==="/");
     const duplicate=computed(()=>isNew.value && rows.value.find(r=>r.name===(form.name.trim()||suggested.value).toLowerCase()));
-    const canFetch=computed(()=>!duplicate.value && !!address.value && (!provider.value||!!discoveryKey.value.trim()));
+    const canFetch=computed(()=>!duplicate.value && !!address.value &&
+      (!(provider.value || nativeChat.value) || fromPool.value || !!discoveryKey.value.trim()));
     const canAppend=computed(()=>{
       const r=duplicate.value,base=address.value,path=input.value.path;
-      return r?.source==="data" && !r.shared_key && ["openai","image","speech","video"].includes(r.type)
+      return r?.source==="data" && !r.shared_key && (!!nativeChat.value || ["openai","image","speech","video"].includes(r.type))
         && r.type===form.type && !!discoveryKey.value.trim()
         && (r.config.base_url===base || (tryV1.value && r.config.base_url===base+"/v1"))
         && (!path || path==="/models" || path===r.config.chat_path)
@@ -5999,7 +6012,11 @@
       const plugin=provider.value;
       const path=plugin?"/admin/plugins/providers/"+encodeURIComponent(plugin.id)+"/models":"/admin/channels/discover";
       const body=fromPool.value?{channel:editing.value.name}:{base_url:address.value,api_key:discoveryKey.value.trim()};
-      if(!plugin && !fromPool.value)Object.assign(body,{headers:form.headers,try_v1:tryV1.value});
+      if(!plugin && !fromPool.value) {
+        body.headers=form.headers;
+        if(nativeChat.value)body.type=form.type;
+        else body.try_v1=tryV1.value;
+      }
       return api("POST",path,body,{timeout:30000});
     },()=>editing.value && canFetch.value && (fromPool.value || discoveryKey.value.trim()) &&
       [address.value,tryV1.value,form.type,form.headers,discoveryKey.value,fromPool.value],()=>{
@@ -6236,11 +6253,13 @@
         (r.stateless_keys ? "key" : "account")===props.poolKind && (!props.channel || r.name===props.channel)));
       const source = ref(null), kind = ref(null);
       const sources = [{label:"控制台创建",value:"data"},{label:"内置渠道",value:"code"}];
-      const typeLabels = reactive({openai:"对话与兼容接口",image:"图片",video:"视频",speech:"语音"});
+      const typeLabels = reactive({openai:"OpenAI 兼容对话",image:"图片",video:"视频",speech:"语音",
+        ...Object.fromEntries(nativeChats.map(o=>[o.value,o.label]))});
       const providers = ref([]), providerFor = id=>providers.value.find(p=>p.id===id);
       let requestedProvider = params.get("provider");
       const typeOptions = computed(()=>[
-        {label:"OpenAI 兼容对话",value:"openai"},{label:"图片生成 · /images/generations",value:"image"},
+        {label:typeLabels.openai,value:"openai"}, ...nativeChats,
+        {label:"图片生成 · /images/generations",value:"image"},
         {label:"同步视频 · /videos/generations",value:"video"},{label:"语音合成 · /audio/speech",value:"speech"},
         ...providers.value.map(p=>({label:p.name+(p.enabled?"":"（未启用）"),value:p.id,disabled:!p.enabled})),
       ]);
@@ -6267,7 +6286,8 @@
       const isNew = ref(true);
       const form = reactive(blankChannel());
       const provider = computed(()=>providerFor(form.type));
-      const picker = useChannelModels(form, editing, isNew, provider, rows);
+      const nativeChat = computed(()=>nativeChatFor(form.type));
+      const picker = useChannelModels(form, editing, isNew, provider, nativeChat, rows);
       const {discoveryKey, discovering, selected, pairs, duplicate, canAppend} = picker;
       // A background reload must not silently confirm a new destination.
       let appendVersion;
@@ -6301,14 +6321,15 @@
       let created="";
       const singleKey = ref(false);
       const selectType = type => {
-        const previous = provider.value;
+        if (type===form.type) return;
+        const previous = provider.value || nativeChat.value;
         form.type=type;
-        const plugin = provider.value;
-        if (plugin || previous) {
-          form.base_url=plugin?.base_url || "";
-          form.chat_path=plugin?.path || "/chat/completions";
+        const protocol = provider.value || nativeChat.value;
+        if (protocol || previous) {
+          form.base_url=protocol?.base_url || "";
+          form.chat_path=protocol?.path || "/chat/completions";
           form.headers="";
-          form.key_concurrency=plugin?.concurrency || 0;
+          form.key_concurrency=protocol?.concurrency || 0;
         }
       };
       const saving = ref(false);
@@ -6352,7 +6373,7 @@
       };
       const testDlg = ref(null), lastHealth = ref(null), healthScope = ref("first");
       const healthCount = computed(()=>probePlan(view.value, healthScope.value).count);
-      const openTest = r => { testDlg.value = probePlan([r], "channel", !!providerFor(r.type)); };
+      const openTest = r => { testDlg.value = probePlan([r], "channel", !!(nativeChatFor(r.type) || providerFor(r.type))); };
       function startHealth() {
         if (testDlg.value || !view.value.length) return;
         testDlg.value = probePlan(view.value, healthScope.value);
@@ -6373,9 +6394,9 @@
         providers.value=r.providers||[];
         for (const p of providers.value) typeLabels[p.id]=p.name;
         if (requestedProvider) {
-          const p=providerFor(requestedProvider);
+          const type=requestedProvider;
           requestedProvider=null;
-          if (p?.enabled) { openNew(); selectType(p.id); original.value=draft(); }
+          if (nativeChatFor(type) || providerFor(type)?.enabled) { openNew(); selectType(type); original.value=draft(); }
           else { msg.warning("请先在插件商城启用反代插件"); emit("close",false); }
         }
       }, !props.refreshPool);
@@ -6435,12 +6456,13 @@
       const postKeys = (name,key,version) => api("POST","/admin/channels/"+name+"/keys"+
         qs({expected_import_version:version}),{key});
       const saveChannel = (pendingKey,pluginCreate) => {
-        const body = { type: form.type, base_url: picker.finalBase(), chat_path: form.chat_path.trim(), group_ids:form.group_ids,
+        const body = { type: form.type, base_url: picker.finalBase(), group_ids:form.group_ids,
           models: [...selected.value], model_map: toRoutes(pairs.value.filter(p=>p.model!==p.upstream)), headers: form.headers,
           ...mappingChanges(pairs.value),
           param_override: form.param_override,
           timeout: Number(form.timeout) || 0,
           key_concurrency: Number(form.key_concurrency) || 0, notes: form.notes };
+        if (!nativeChat.value) body.chat_path = form.chat_path.trim();
         if (form.type === "video") body.video_specs = form.video_specs.split(/[，,\s]+/).filter(Boolean);
         if (isNew.value) body.name = form.name.trim() || picker.suggested.value;
         else {
@@ -6456,7 +6478,7 @@
       const canSave=computed(()=>!discovering.value && !pending.value && (canAppend.value ||
         (!duplicate.value && !routeProblem(pairs.value) && !!form.base_url.trim() && !!selected.value.size &&
           (!isNew.value || !!form.name.trim() || !!picker.suggested.value))));
-      const offerTest=computed(()=>form.type==="openai" && !canAppend.value && !duplicate.value &&
+      const offerTest=computed(()=>(form.type==="openai" || !!nativeChat.value) && !canAppend.value && !duplicate.value &&
         (!isNew.value || !!discoveryKey.value.trim() && !account.paused));
       const save = async (thenTest=false) => {
         if (saving.value || discovering.value || pending.value) return;
@@ -6515,7 +6537,7 @@
           closeKeys();
           if (await changed(name) === false || s.loading.value || s.error.value) return;
           const row=rows.value.find(r=>r.name===name);
-          if (row && providerFor(row.type) && !row.plugin_blocked && availableCount(row)) openTest(row);
+          if (row && (nativeChatFor(row.type) || providerFor(row.type)) && !row.plugin_blocked && availableCount(row)) openTest(row);
         } catch(e) { msg.error(e.message); }
         finally { importing.value = false; }
       };
@@ -6665,7 +6687,7 @@
               r.plugin_blocked ? tag("warning","插件未启用") : r.disabled ? tag("warning", "已下线") : null,
               circuitText(r) ? tag(r.circuit.state === "open" ? "error" : "warning", circuitText(r)) : null,
               r.kind === "generation" ? tag("default", "生成") : null,
-              ["image","video","speech"].includes(r.type) ? tag("info", {image:"图片",video:"视频",speech:"语音"}[r.type]) : null,
+              nativeChatFor(r.type) || ["image","video","speech"].includes(r.type) ? tag("info",typeLabels[r.type]) : null,
               r.proxy ? tag("default", "转发") : null]),
             r.source === "data" ? h("span",{class:"admin-channel-url"},(r.config || {}).base_url || "")
               : (r.streaming ? "SSE 透传 · " : "") + (r.billing_mode || "")) },
@@ -6702,7 +6724,7 @@
         closeEditor,changeDestination,pending,canSave,offerTest,
         setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,reloadRouting,
         keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, availableCount, startHealth, lastHealth, closeTest,
-        provider,providerFor,typeOptions,selectType,...picker,
+        provider,providerFor,nativeChat,nativeChatFor,typeOptions,selectType,...picker,
         singleKey,closeKeys,nf, MONO,groups,groupOpts,refreshGroups,account,setupIds,routeProblem,
         circuitEnabled, circuitBusy, toggleCircuit, circuitText,
         gptDlg, gptText, gptForce, gptBusy, gptResult, gptFiles, gptFileInput, gptError,
@@ -6817,8 +6839,8 @@
             :input-props="{'aria-label':'渠道名',autocomplete:'off'}"/>
         </label>
         <label :class="{'ae-full':!isNew}">接口类型
-          <n-select :value="form.type" :disabled="!!editing.shared_key || (!isNew && !!provider) || saving"
-            :options="typeOptions.map(o=>({...o,disabled:o.disabled||(!isNew && !!providerFor(o.value))}))" @update:value="selectType"/>
+          <n-select aria-label="接口类型" :value="form.type" :disabled="!!editing.shared_key || (!isNew && !!(provider || nativeChat)) || saving"
+            :options="typeOptions.map(o=>({...o,disabled:o.disabled||(!isNew && !!(nativeChatFor(o.value) || providerFor(o.value)))}))" @update:value="selectType"/>
         </label>
         <n-alert v-if="duplicate" class="ae-full" type="warning" :show-icon="false">
           渠道「{{duplicate.name}}」已存在。{{duplicate.config?.base_url}}
@@ -6840,7 +6862,8 @@
         <label class="ae-full">上游 API 地址
           <n-input v-model:value="form.base_url" :disabled="saving || (!!provider && (!isNew || !!(provider.package&&provider.base_url&&!provider.custom_url)))"
             :input-props="{'aria-label':'上游地址',inputmode:'url',autocomplete:'off',autocapitalize:'off',spellcheck:false}"
-            placeholder="https://api.example.com/v1" @blur="normalizeBase"/>
+            :placeholder="nativeChat?.base_url || 'https://api.example.com/v1'" @blur="normalizeBase"/>
+          <small v-if="nativeChat">可填写兼容 {{nativeChat.label}} 的服务地址。{{isNew?'新渠道默认下线，测试后可在渠道列表手动上线。':''}}</small>
         </label>
         <label v-if="form.type==='openai'">对话协议
           <n-select v-model:value="form.chat_path" filterable tag :disabled="saving" aria-label="对话协议"
@@ -6918,7 +6941,7 @@
             </n-form-item></n-gi>
           </n-grid>
           <label>备注<n-input v-model:value="form.notes" placeholder="选填"/></label>
-          <small v-if="!provider && form.type !== 'openai'">仅支持同步结果。视频、语音请配置按次价格或设为免费。超时后请先核对上游任务。</small>
+          <small v-if="['image','video','speech'].includes(form.type)">仅支持同步结果。视频、语音请配置按次价格或设为免费。超时后请先核对上游任务。</small>
         </div>
       </details>
     </div>
@@ -8276,7 +8299,7 @@
     "mobook.svg","joyclaw.ico","today.png",
   ].map(file=>[file.split(".")[0],file]));
   const brandAliases = new Map(Object.entries({
-    "anthropic-messages":"claude-color","magpie-fingerprint-lab":"fingerprint","today-global":"today",
+    "magpie-fingerprint-lab":"fingerprint","today-global":"today",
     "autoclaw-cn":"autoclaw","qoder-cn":"qoder-color","qoder-team":"qoder-color","qwenwork":"qwen-color",
     "minimax-code-global":"minimax-color","minimax-design-global":"minimax-color","workbuddy-ai":"workbuddy-color",
     agnes:"agnesai","agnes-cn":"agnesai","agnes-code":"agnesai","agnes-code-cn":"agnesai",
@@ -9848,7 +9871,7 @@
           </div>
           <a href="#/status" target="_blank" rel="noopener" class="console-text-link">查看渠道状态 ↗</a>
         </div>
-        <p v-if="auto">按供应商自动归类。{{dirty?'保存后会清除自定义分类。':''}}</p>
+        <p v-if="auto">按模型品牌自动归类，DeepSeek、MiniMax、Qwen 等归入「国产模型」。要修改分类名称或成员，请切换到「自定义」。{{dirty?'保存后会清除自定义分类。':''}}</p>
         <template v-else>
           <p>登录用户仅能看到自己可访问的渠道和模型，以及此处选定的分组名称。分类只调整展示，不会启动检测。检测范围请在「检测策略」中设置。</p>
           <n-alert v-if="!options.length" type="warning">没有可选分组，请先为启用的分组配置可监测模型。</n-alert>

@@ -42,6 +42,42 @@ pub(crate) fn reply_functions(message: &Value) -> impl Iterator<Item = (Option<&
         .chain((tools.is_none_or(Vec::is_empty) && legacy.is_object()).then_some((None, legacy)))
 }
 
+// Gemini verifies this opaque field when a client replies to a tool call.
+// No other provider metadata or thought text belongs in the tool item.
+fn gemini_signature(item: &Value) -> Option<&str> {
+    item["extra_content"]["google"]["thought_signature"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+}
+
+fn signed_tool(src: &Value, mut dst: Value) -> Value {
+    if let Some(signature) = gemini_signature(src) {
+        dst["extra_content"]["google"]["thought_signature"] = json!(signature);
+    }
+    dst
+}
+
+pub(crate) fn has_gemini_history(body: &Value) -> bool {
+    // A Responses request with a native-only tool can fail Chat translation.
+    // Its unconverted history must not then be sent to a different provider.
+    if let Some(items) = body["input"].as_array()
+        && items
+            .iter()
+            .any(|item| item["type"] == "function_call" && gemini_signature(item).is_some())
+    {
+        return true;
+    }
+    body["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|m| {
+            m["role"] == "assistant"
+                && (gemini_signature(m).is_some()
+                    || m["tool_calls"].as_array().is_some_and(|calls| {
+                        calls.iter().any(|call| gemini_signature(call).is_some())
+                    }))
+        })
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Wire {
     Chat,
@@ -83,7 +119,7 @@ impl Wire {
             for t in turns {
                 match text(&t["type"]){
                     "function_call"=>{
-                        let call=json!({"id":t["call_id"],"type":"function","function":{"name":t["name"],"arguments":t["arguments"]}});
+                        let call=signed_tool(t,json!({"id":t["call_id"],"type":"function","function":{"name":t["name"],"arguments":t["arguments"]}}));
                         if let Some(last)=messages.last_mut().filter(|v|v["role"]=="assistant"&&v["tool_calls"].is_array()){
                             last["tool_calls"].as_array_mut().unwrap().push(call);
                         }else{messages.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));}
@@ -97,8 +133,8 @@ impl Wire {
                         let mut parts=vec![];
                         for block in t["content"].as_array().into_iter().flatten(){
                             match text(&block["type"]){
-                                "tool_use"=>calls.push(json!({"id":block["id"],"type":"function","function":{
-                                    "name":block["name"],"arguments":block["input"].to_string()}})),
+                                "tool_use"=>calls.push(signed_tool(block,json!({"id":block["id"],"type":"function","function":{
+                                    "name":block["name"],"arguments":block["input"].to_string()}}))),
                                 "tool_result"=>messages.push(json!({"role":"tool","tool_call_id":block["tool_use_id"],"content":tool_result(&block["content"])?})),
                                 "thinking"=>turn["reasoning_content"]=block["thinking"].clone(),
                                 _=>parts.push(block.clone())
@@ -463,11 +499,12 @@ impl Bridge {
                     .unwrap_or_else(|| format!("call_{}", auth::random_hex::<12>()));
                 let name = required(&t["function"], "name")
                     .map_err(|_| Error::upstream("缺少工具名称"))?;
-                if self.wire == Wire::Messages {
+                let item = if self.wire == Wire::Messages {
                     json!({"type":"tool_use","id":cid,"name":name,"input":{}})
                 } else {
                     json!({"type":"function_call","id":id,"call_id":cid,"name":name,"arguments":"","status":"in_progress"})
-                }
+                };
+                signed_tool(t, item)
             } else if self.wire == Wire::Messages {
                 if kind == "thinking" {
                     json!({"type":"thinking","thinking":""})
@@ -649,6 +686,36 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_tool_signature_survives_stream_and_history_translation() -> Result<()> {
+        let frame = json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":"call_1","type":"function",
+            "function":{"name":"lookup","arguments":"{}"},
+            "extra_content":{"google":{"thought_signature":"opaque","thought":"not-for-client"}}
+        }]},"finish_reason":"tool_calls"}]});
+        for wire in [Wire::Responses, Wire::Messages] {
+            let mut bridge = Bridge::new(wire, &Value::Null, "test");
+            let events = bridge.feed(&frame)?;
+            assert!(events.contains("opaque"));
+            assert!(!events.contains("not-for-client"));
+            let (_, reply) = bridge.complete(&Value::Null, 1, 1)?;
+            let history = if wire == Wire::Responses {
+                let raw = json!({"input":reply["output"]});
+                assert!(has_gemini_history(&raw));
+                raw
+            } else {
+                json!({"messages":[{"role":"assistant","content":reply["content"]}]})
+            };
+            let chat = wire.request(&history)?;
+            assert!(has_gemini_history(&chat));
+            assert_eq!(
+                chat["messages"][0]["tool_calls"][0]["extra_content"],
+                json!({"google":{"thought_signature":"opaque"}})
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn translated_responses_project_only_accepted_cache_and_reasoning_counts() {
