@@ -12,7 +12,7 @@
     tpsOf, normUsage, usageColumns, END_TEXT, EXPIRY_PRESETS,
     planDur, planKind, planLeft,
     CCSWITCH_APPS, ccServerAddress, buildCCSwitchURL, ccLoadModels, go,
-    BASE, token, setToken, qs, download } = P;
+    BASE, token, qs, download } = P;
 
   const dash = (v) => (v == null ? "—" : v);
   const routeParams = () => new URLSearchParams(location.hash.split("?")[1] || "");
@@ -24,133 +24,27 @@
 
   const MONO_ATTR = { style: MONO };
 
-  const { Load, useFetch, when, rangeOptions, since, listStart } = P;
+  const { Load, useFetch, when, listStart } = P;
   const { PIcon } = P.UI.components;
 
-  /* 等间隔日序列。相邻两段斜率异号时取水平切线，转折处不会插出负用量。 */
-  function usagePath(values, ceiling) {
-    if (values.length < 2) return "";
-    const step = 1000 / (values.length - 1);
-    const y = values.map(v => 200 - 200 * v / ceiling);
-    const slope = y.map((v, i) => {
-      const a = v - y[i - 1], b = y[i + 1] - v;
-      if (!i) return b;
-      if (i === y.length - 1) return a;
-      return a * b > 0 ? 2 * a * b / (a + b) : 0;
-    });
-    let d = "M0 " + y[0];
-    for (let i = 1; i < y.length; i++) {
-      d += " C" + [(i - 2/3)*step, y[i-1]+slope[i-1]/3, (i - 1/3)*step, y[i]-slope[i]/3, i*step, y[i]].join(" ");
-    }
-    return d;
-  }
-  const CallTrend = {
-    props: ["series"],
-    components: { Ic },
-    setup(props) {
-      const range = ref(14), metric = ref("requests"), focus = ref(null);
-      const metrics = { tokens:"Token", requests:"请求数", cost:"消费" };
-      const lines = {
-        tokens:[["input_tokens","输入","blue"],["output_tokens","输出","teal"],["cache_tokens","可计缓存","purple"]],
-        requests:[["requests","请求数","blue"]], cost:[["cost","计量费用（USD）","blue"]]
-      };
-      const days = computed(() => (props.series || []).slice(-range.value));
-      const hasCalls = computed(() => days.value.some(r=>r.requests));
-      const legend = computed(() => lines[metric.value].map(([key,name,hue]) => ({
-        key,name,hue,values:days.value.map(r => r[key]), color:"var(--console-graph-"+hue+")",
-      })));
-      const maximum = computed(() => {
-        const n = Math.max(...legend.value.flatMap(s=>s.values));
-        if (!n) return 4;
-        const unit = Math.pow(10,Math.floor(Math.log10(n / 4)));
-        const interval = [1,1.5,2,2.5,3,4,5,6,8,10].find(t=>t*unit*4>=n) * unit;
-        return 4 * (metric.value === "cost" ? interval : Math.ceil(interval));
-      });
-      const curves = computed(() => legend.value.map(s=>({...s,path:usagePath(s.values, maximum.value)})));
-      const tick = n => {
-        if (metric.value !== "cost") return kf(n);
-        if (n > 0 && n < 0.001) return "$" + Number(n.toPrecision(3)).toExponential();
-        return "$" + (n >= 1000 ? kf(n) : Number(n.toPrecision(4)));
-      };
-      const read = (s,i) => s.key === "cost" ? P.usageAmount(s.values[i]) : nf(s.values[i]);
-      const picked = computed(()=>focus.value == null ? null : days.value[focus.value]);
-      const point = computed(()=>(focus.value ?? days.value.length-1)*100/(days.value.length-1));
-      const announce = computed(()=>{
-        const i=focus.value ?? days.value.length-1;
-        return days.value[i]?.date+"，"+legend.value.map(s=>s.name+" "+read(s,i)).join("，");
-      });
-      const inspect = e=>{
-        const area=e.currentTarget.getBoundingClientRect();
-        focus.value=Math.round(Math.max(0,Math.min(1,(e.clientX-area.left)/area.width))*(days.value.length-1));
-      };
-      const move = delta=>{focus.value=Math.min(days.value.length-1,Math.max(0,(focus.value??days.value.length-1)+delta));};
-      watch([range, metric],()=>{focus.value=null;});
-      return {range,metric,metrics,days,hasCalls,curves,maximum,tick,read,focus,picked,point,announce,inspect,move};
-    },
-    template:`
-<section class="dash-panel dash-history">
-  <header class="dash-head">
-    <h2>调用趋势</h2>
-    <div class="dash-segments rubber-segment" role="group" aria-label="趋势指标">
-      <button type="button" v-for="(name,k) in metrics" :key="k" :aria-pressed="metric===k" @click="metric=k">{{name}}</button>
-    </div>
-    <label class="dash-period"><select v-model.number="range" aria-label="趋势时间范围"><option :value="7">近 7 天</option><option :value="14">近 14 天</option></select><Ic name="chevronDown" :size="16"/></label>
-  </header>
-  <div v-if="hasCalls" class="dash-curve-key">
-    <span v-for="s in curves" :key="s.key"><i :style="{background:s.color}"></i>{{s.name}}</span>
-  </div>
-  <div class="dash-chart-space" v-if="hasCalls">
-    <div class="dash-plot" role="slider" aria-label="每日调用数据" :aria-valuemin="1" :aria-valuemax="days.length"
-      :aria-valuenow="(focus??days.length-1)+1" :aria-valuetext="announce" tabindex="0"
-      @pointermove="inspect" @pointerdown="inspect" @pointerleave="e=>{if(e.pointerType==='mouse') focus=null}"
-      @focus="focus=focus??(days.length-1)" @blur="focus=null" @keydown.left.prevent="move(-1)" @keydown.right.prevent="move(1)"
-      @keydown.home.prevent="focus=0" @keydown.end.prevent="focus=days.length-1" @keydown.esc="focus=null">
-      <div v-for="n in 5" :key="n" class="dash-gridline" :style="{top:(n-1)*25+'%'}"><span>{{tick(maximum*(5-n)/4)}}</span></div>
-      <svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">
-        <path v-if="curves.length===1" :d="curves[0].path+' L1000 200 L0 200 Z'" fill="var(--console-accent-soft)"/>
-        <path v-for="s in curves" :key="s.key" :d="s.path" fill="none" :stroke="s.color" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linecap="round"/>
-      </svg>
-      <div class="dash-xlabel" :class="{'is-long':days.length>7}">
-        <span v-for="(d,i) in days" :key="d.date" :style="{left:i*100/(days.length-1)+'%'}">{{d.label.replace('-','/')}}</span>
-      </div>
-      <div v-if="picked" class="dash-cursor" :style="{left:point+'%'}">
-        <i v-for="s in curves" :key="s.key" :style="{top:(1-s.values[focus]/maximum)*100+'%',background:s.color}"></i>
-        <div class="dash-readout" :class="{'on-left':point>50}">
-          <strong>{{picked.date}}</strong><span v-for="s in curves" :key="s.key"><i :style="{background:s.color}"></i>{{s.key==='cost'?'费用':s.name}} <b>{{read(s,focus)}}</b></span>
-        </div>
-      </div>
-    </div>
-  </div>
-  <div class="dash-blank" v-else>
-    <strong>近 {{range}} 天还没有调用</strong><a v-if="$site.features.playground!==false" class="dash-link" href="#/playground">去在线体验<Ic name="arrowRight" :size="16"/></a>
-  </div>
-</section>`
-  };
-
   const ModelShare = {
-    props:["rows","columns"],
-    components:{Ic},
-    setup(props){
-      const metric=ref("reqs"), chosen=ref(null), details=ref(false);
-      const sum=computed(()=>props.rows.reduce((a,b)=>a+b[metric.value],0));
-      const colors=["blue","teal","purple","gold","pink"].map(h=>"var(--console-graph-"+h+")");
-      const slices=computed(()=>{
-        const sorted=props.rows.map(r=>({name:r.model,value:r[metric.value]})).sort((a,b)=>b.value-a.value);
-        if (sorted.length > 5) {
-          const other = sorted.splice(4);
-          sorted.push({ name: "其他 " + other.length + " 个模型", value: other.reduce((a,s)=>a+s.value,0) });
-        }
-        let start=0;
-        return sorted.map((s,i)=>{
-          const size=sum.value?s.value/sum.value*100:0, gap=size<100?Math.min(0.65,size/3):0;
-          const slice={...s,color:colors[i],start,size,dash:(size-gap)+" "+(100-size+gap)};
-          start+=size;
-          return slice;
-        });
-      });
-      const active=computed(()=>slices.value[chosen.value]);
-      watch(metric,()=>{chosen.value=null;});
-      return {sum,metric,nf,kf,chosen,active,slices,details};
+    props: ["rows"],
+    components: { Ic, PIcon },
+    setup(props) {
+      const metric = ref("reqs"), details = ref(false);
+      const total = computed(() => props.rows.reduce((sum, row) => sum + row[metric.value], 0));
+      const ranked = computed(() => props.rows.map(row => {
+        const pct = total.value ? row[metric.value] * 100 / total.value : null;
+        const share = pct == null ? "—" : pct > 0 && pct < 0.05 ? "<0.1%" : pct.toFixed(1) + "%";
+        return { ...row, model: row.model || "未记录模型", share };
+      }).sort((a, b) => b[metric.value] - a[metric.value]));
+      const columns = computed(() => [
+        { title: "模型", key: "model", render: r => h("span", { style: { overflowWrap: "anywhere" } }, r.model) },
+        { title: "请求数", key: "reqs", align: "right", width: 100, render: r => nf(r.reqs) },
+        { title: "Token", key: "tokens", align: "right", width: 132, render: r => nf(r.tokens) },
+        { title: metric.value === "reqs" ? "请求占比" : "Token 占比", key: "share", align: "right", width: 112 },
+      ]);
+      return { metric, details, total, ranked, columns, kf, nf };
     },
     template:`
 <section class="dash-panel dash-mix">
@@ -160,40 +54,53 @@
       <button type="button" :aria-pressed="metric==='tokens'" @click="metric='tokens'">Token</button>
     </div>
   </header>
-  <div class="dash-share-body">
-    <div class="dash-ring" :title="metric==='tokens'?'按输入和输出统计，不含缓存':'按请求数统计'">
-      <svg viewBox="0 0 110 110" aria-hidden="true">
-        <circle cx="55" cy="55" r="45" stroke-width="12" fill="none" stroke="var(--console-soft)"/>
-        <circle v-for="(s,i) in slices" :key="s.name" cx="55" cy="55" r="45" transform="rotate(-90 55 55)"
-          pathLength="100" fill="none" :stroke="s.color" :stroke-width="chosen===i?15:12"
-          :opacity="active && chosen!==i ? 0.45 : 1" :stroke-dasharray="s.dash" :stroke-dashoffset="-s.start"
-          @pointerenter="chosen=i" @pointerleave="chosen=null"/>
-      </svg>
-      <div><b>{{kf(active?.value??sum)}}</b><span>{{metric==='tokens'?'输入 + 输出':active?'请求数':'总请求'}}</span></div>
-    </div>
-    <div v-if="sum" class="dash-distribution">
-      <button type="button" v-for="(s,i) in slices" :key="s.name" :class="{'is-current':chosen===i}" :title="s.name+' · '+nf(s.value)"
-        @mouseenter="chosen=i" @mouseleave="chosen=null" @focus="chosen=i" @blur="chosen=null" @click="details=true">
-        <i :style="{background:s.color}"></i><span>{{s.name}}</span><b>{{kf(s.value)}}</b><small>{{s.size.toFixed(1)}}%</small>
-      </button>
-    </div>
-    <p v-else class="dash-muted">今日暂无{{metric==='tokens'?'输入与输出 Token':'请求'}}记录</p>
+  <table v-if="rows.length" class="dash-distribution" aria-label="今日模型分布">
+    <thead>
+      <tr>
+        <th scope="col">模型</th>
+        <th scope="col" :aria-sort="metric==='reqs'?'descending':null">请求数</th>
+        <th scope="col" :aria-sort="metric==='tokens'?'descending':null" title="输入与输出合计，不含缓存">Token</th>
+        <th scope="col" :title="metric==='reqs'?'请求占比':'Token 占比'">占比</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr v-for="(row,i) in ranked.slice(0, 5)" :key="i">
+        <td>
+          <button type="button" aria-haspopup="dialog" @click="details=true" :title="row.model">
+            <PIcon :model="row.model" :size="18"/>
+            <span class="dash-share-name">{{row.model}}</span>
+          </button>
+        </td>
+        <td :title="nf(row.reqs)">{{kf(row.reqs)}}</td>
+        <td :title="nf(row.tokens)">{{kf(row.tokens)}}</td>
+        <td>{{row.share}}</td>
+      </tr>
+    </tbody>
+  </table>
+  <div v-else class="dash-blank dash-muted">
+    <Ic name="cube" :size="24"/>
+    <strong>今日暂无模型调用记录</strong>
+    <a class="dash-link" href="#/plaza">浏览模型广场<Ic name="chevronRight" :size="16"/></a>
   </div>
-  <button v-if="rows.length" type="button" class="dash-link dash-share-all" @click="details=true">查看全部 {{rows.length}} 个模型<Ic name="chevronRight" :size="16"/></button>
-  <a v-else class="dash-link dash-share-all" href="#/plaza">浏览模型广场<Ic name="chevronRight" :size="16"/></a>
+  <footer v-if="rows.length" class="dash-share-foot">
+    <span :title="metric==='tokens'?'输入与输出合计，不含缓存':'请求总数'">
+      {{metric==='tokens'?'总 Token':'总请求'}} <b :title="nf(total)">{{kf(total)}}</b>
+    </span>
+    <button type="button" class="dash-link dash-share-all" aria-haspopup="dialog" @click="details=true">查看全部 {{rows.length}} 个模型<Ic name="chevronRight" :size="16"/></button>
+  </footer>
   <n-modal v-model:show="details" preset="card" title="今日模型分布" style="width:min(740px,94vw)">
-    <p class="dash-muted">表内 Token 及其占比按输入与输出合计，不含缓存。</p>
-    <n-data-table :columns="columns" :data="rows" :bordered="false" size="small" :scroll-x="580" :pagination="{pageSize:8}"/>
+    <p class="dash-muted">按{{metric==='reqs'?'请求数':'Token 数'}}降序排列。Token 仅含输入与输出，不含缓存。</p>
+    <n-data-table :columns="columns" :data="ranked" :bordered="false" size="small" :scroll-x="580" :pagination="{pageSize:8}"/>
   </n-modal>
 </section>`
   };
 
 
   const Dashboard = {
-    components: { Load, PIcon, Ic, CallTrend, ModelShare, ModelCachePanel: P.ModelCachePanel, OverviewMetrics: P.OverviewMetrics },
+    components: { Load, PIcon, Ic, ModelShare, ModelCachePanel: P.ModelCachePanel, OverviewMetrics: P.OverviewMetrics },
     setup() {
       const o = ref({});
-      const sum = ref({});
+      const byModel = ref([]);
       const trendPanel = ref(null), updated = ref('');
       const recent = ref([]), recentLimit = 5;
       const s = useFetch(() => Promise.all([
@@ -202,7 +109,7 @@
         P.UI.checkUsagePage(usage, false, recentLimit, 0);
         o.value = overview;
         updated.value = new Date().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
-        sum.value = usage.summary || {};
+        byModel.value = usage.summary.by_model;
         recent.value = usage.recent.map(row => normUsage(row));
       });
       const policy = computed(() => o.value.policy || "free");
@@ -227,51 +134,6 @@
       const tokOf = (x) => (x.input_tokens || 0) + (x.output_tokens || 0) +
         (x.cache_tokens || 0);
 
-      const byModel = computed(() => {
-        const rows = sum.value.by_model || [];
-        const total = rows.reduce((a, r) => a + (r.tokens || 0), 0) || 1;
-        return rows.map((r) => Object.assign({}, r,
-          { pct: Math.round(((r.tokens || 0) / total) * 100) }));
-      });
-      const cols = [
-        { title: "模型", key: "model", render: (r) => modelChip(r.model) },
-        { title: "请求", key: "reqs", align: "right", width: 80,
-          render: (r) => h("span", { style: MONO }, nf(r.reqs)) },
-        { title: "Tokens", key: "tokens", align: "right", width: 110,
-          render: (r) => h("span", { style: MONO }, nf(r.tokens)) },
-        /* 百分数放条外:6px 高的条塞不进文字,inside 会把标签压在条上。 */
-        { title: "占比", key: "pct", width: 132, render: (r) =>
-            h(naive.NProgress, { type: "line", percentage: r.pct, height: 6,
-              borderRadius: 99, "indicator-placement": "outside",
-              style: "min-width:96px" }, () =>
-              h("span", { style: Object.assign({ fontSize: "11.5px" }, MONO) },
-                r.pct + "%")) },
-      ];
-      const quota = computed(() => {
-        const u = o.value.usage;
-        if (!u) return [];
-        const unit = o.value.limit_unit === "tokens" ? "Tokens" : "次";
-        return [["今日", u.daily], ["本周", u.weekly], ["本月", u.monthly]]
-          .filter((x) => x[1] && x[1].limit > 0)
-          .map((x) => ({ label: x[0], used: x[1].used, limit: x[1].limit, unit: unit,
-            pct: Math.min(100, Math.round((x[1].used / x[1].limit) * 100)) }));
-      });
-
-      /* 套餐卡要显示完整:分组、状态、计费、倍率、并发、限额口径、
-         可用模型、余额/累计消费。原先只有 4 行,可用模型与余额都看不到。 */
-      const planRows = computed(() => {
-        const rows = [["分组", o.value.group || "未分配"],
-          ["计费方式", POLICY[policy.value] || policy.value]];
-        if (o.value.rate_multiplier != null)
-          rows.push(["倍率", "×" + o.value.rate_multiplier]);
-        rows.push(["并发上限",
-          o.value.concurrency_limit ? o.value.concurrency_limit + " 个请求" : "不限"]);
-        rows.push(["限额口径",
-          o.value.limit_unit === "tokens" ? "Token" : "请求次数"]);
-        return rows;
-      });
-      const models = computed(() => o.value.supported_models || []);
-
       const rate = n => n < 10 ? fmt(n, 2) : nf(Math.round(n));
       const metrics = computed(() => {
         const t = today.value, all = total.value, speed = perf.value, wallet = o.value;
@@ -294,17 +156,10 @@
             unit:speed.samples ? "s" : "", sub:speed.samples ? nf(speed.samples) + " 次有效记录" : "暂无耗时样本" },
         ];
       });
-      const links = computed(() => [
-        ["plaza","模型广场","cube","查看模型能力"],
-        ["playground","在线体验","chat","免建密钥试调"],
-        ["keys","API 密钥","key",keys.value.total ? nf(keys.value.active)+" / "+nf(keys.value.total)+" 启用" : "创建第一把密钥"],
-        ["subscriptions","订阅套餐","ticket",o.value.group || "未分配分组"],
-      ].filter(([k])=>k!=="playground" || window.BitSite.features.playground!==false));
       return Object.assign({ policyName: computed(() => POLICY[policy.value] || policy.value),
-        metrics, links, updated, trendPanel, refreshAll:()=>{s.reload(); trendPanel.value?.load();}, recent, absTime, END_TEXT, byModel, cols, quota, o, policy, last: computed(() => o.value.latest_call_detail), usageLink, usageAmount: P.usageAmount,
-        checkin, checkingIn, doCheckin,
-        planRows, models, keys, nf, kf, fmt, MONO,
-        go: P.go }, s);
+        metrics, updated, trendPanel, refreshAll:()=>{s.reload(); trendPanel.value?.load();},
+        recent, absTime, END_TEXT, byModel, o, last: computed(() => o.value.latest_call_detail),
+        usageLink, usageAmount: P.usageAmount, checkin, checkingIn, doCheckin, fmt }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
@@ -327,10 +182,8 @@
   </header>
 
   <OverviewMetrics :items="metrics" label="账户与今日用量"/>
-  <ModelCachePanel ref="trendPanel" dashboard default-range="week"/>
+  <ModelCachePanel ref="trendPanel" dashboard :meter-missing="o.meter_missing" :meter-pending="o.meter_pending"/>
   <div class="dash-split">
-    <CallTrend :series="o.series"/>
-    <ModelShare :rows="byModel" :columns="cols"/>
     <section class="dash-panel dash-log">
       <header class="dash-head"><h2>最近调用</h2><a class="dash-link" href="#/usage">查看全部<Ic name="chevronRight" :size="16"/></a></header>
       <div v-if="recent.length" class="dash-calls">
@@ -353,72 +206,7 @@
         <a v-if="$site.features.home!==false && $site.features.public_models!==false" class="dash-link" href="/#hookup">选模型并复制接入代码</a>
       </div>
     </section>
-    <n-card size="small" class="dashboard-plan" :title="policy === 'quota' ? '额度用量与套餐' : '当前套餐'">
-      <template #header-extra>
-        <span class="dash-muted">{{o.group || '未分配'}}</span>
-      </template>
-      <n-space vertical :size="16">
-        <div v-if="quota.length">
-          <div v-for="q in quota" :key="q.label" style="margin-bottom:12px">
-            <n-space justify="space-between" style="margin-bottom:4px">
-              <n-text depth="3" style="font-size:12px">{{ q.label }}</n-text>
-              <n-text :style="MONO" style="font-size:12px">
-                {{ nf(q.used) }} / {{ nf(q.limit) }} {{ q.unit }}
-              </n-text>
-            </n-space>
-            <n-progress type="line" :percentage="q.pct" :height="8"
-              :show-indicator="false" :border-radius="4"
-              :status="q.pct >= 90 ? 'error' : q.pct >= 60 ? 'warning' : 'success'"/>
-          </div>
-        </div>
-
-        <n-descriptions :column="1" size="small" label-placement="left"
-          :label-style="{color:'var(--console-secondary)',width:'100px'}">
-          <n-descriptions-item v-for="r in planRows" :key="r[0]" :label="r[0]">
-            <span :style="r[0] === '倍率' || r[0] === '并发上限' ? MONO : null">
-              {{ r[1] }}</span>
-          </n-descriptions-item>
-          <n-descriptions-item v-if="policy === 'balance'" label="可用余额">
-            <span :style="MONO" style="font-weight:600">
-              \${{ fmt(o.available) }}</span>
-          </n-descriptions-item>
-          <n-descriptions-item v-if="policy === 'balance'" label="钱包累计支出">
-            <span :style="MONO">\${{ fmt(o.total_spent) }}</span>
-          </n-descriptions-item>
-        </n-descriptions>
-
-        <div>
-          <n-text depth="3" style="font-size:12px;display:block;margin-bottom:6px">
-            分组可用模型 · {{ models.length }} 个
-          </n-text>
-          <n-space :size="4">
-            <n-tag v-for="m in models.slice(0, 8)" :key="m" size="small" round
-              :bordered="false" :style="MONO">{{ m }}</n-tag>
-            <n-tooltip v-if="models.length > 8" placement="top">
-              <template #trigger>
-                <n-tag size="small" round :bordered="false" class="dtl">
-                  +{{ models.length - 8 }}</n-tag>
-              </template>
-              <div :style="MONO" style="font-size:11.5px">
-                <div v-for="m in models.slice(8)" :key="m">{{ m }}</div>
-              </div>
-            </n-tooltip>
-            <n-text v-if="!models.length" depth="3" style="font-size:12px">
-              当前分组暂无可用模型</n-text>
-          </n-space>
-        </div>
-
-        <n-button text type="primary" size="small"
-          @click="go('#/subscriptions?tab=billing')">查看套餐与单价 →</n-button>
-      </n-space>
-    </n-card>
-    <section class="dash-panel dash-quick">
-      <header class="dash-head"><h2>快捷入口</h2></header>
-      <a class="dash-shortcut" v-for="[id,title,icon,note] in links" :key="id" :href="'#/'+id">
-        <i class="dash-badge"><Ic :name="icon" :size="18"/></i>
-        <strong>{{title}}</strong><span>{{note}}</span>
-      </a>
-    </section>
+    <ModelShare :rows="byModel"/>
   </div>
 </div>
 </Load>`,
@@ -481,6 +269,11 @@
     setup(props) {
       const endpoint=computed(()=>ccServerAddress()+"/");
       const endpointChoice=computed({get:ccServerAddress,set:value=>{P.selectedEndpoint.value=value;}});
+      const addresses = computed(() => [
+        { label:"API 端点", url:endpoint.value, config:"ANTHROPIC_BASE_URL="+endpointChoice.value,
+          primary:!P.endpointOptions.value.length || endpointChoice.value===P.endpointOptions.value[0].value },
+        { label:"OpenAI 兼容", url:endpoint.value+"v1", config:"OPENAI_BASE_URL="+endpoint.value+"v1" },
+      ]);
       const endpointLabel = ({label, value}) => h("span", {class:"key-endpoint-option", title:label}, [
         h("span", null, label), h("code", null, value + "/")
       ]);
@@ -495,6 +288,15 @@
       const routeGroups=ref([]);
       const scopeFor=r=>r?.team?(scopes.value[r.team_id]||{name:"—",models:[]}):
         r?.route_group_id?(routeGroups.value.find(g=>g.id===r.route_group_id)||{name:"分组不可用",models:[]}):grp;
+      const groupName = row => scopeFor(row).name || "未分配";
+      const fgroup = ref("");
+      const groupFilters = computed(() => [
+        { label:"全部分组", value:"" },
+        ...Array.from(new Set(rows.value.map(groupName)), name => ({ label:name, value:name })),
+      ]);
+      watch(groupFilters, options => {
+        if (!options.some(o => o.value === fgroup.value)) fgroup.value = "";
+      });
       const groupOpts=computed(()=>[{label:"跟随账号 · "+grp.name,value:0},...routeGroups.value.map(g=>({
         label:g.name+" · "+(g.key_access==="exclusive"?"专属":"公开")+" · "+(POLICY[g.policy]||g.policy)+" ×"+g.rate_multiplier,value:g.id
       }))]);
@@ -729,6 +531,19 @@
         { title: "名称", key: "name", width: 112, fixed: "left",
           ellipsis: { tooltip: true },
           render: (r) => r.name || muted("未命名") },
+        /* 完整明文仅在点击复制时单取，搜索和表格只用脱敏串。 */
+        { title: "API 密钥", key: "key_masked", width: 154, render: (r) =>
+            h(naive.NSpace, { size: 2, wrap: false, align: "center" }, () => [
+              h("code", { style: Object.assign({ fontSize: "12px",
+                whiteSpace: "nowrap", color: "var(--console-secondary)" }, MONO) }, r.key_masked),
+              wrapTip(h(naive.NButton, { size: "tiny", quaternary: true,
+                disabled: r.status === "compromised", onClick: () => copyKey(r), "aria-label": "复制完整密钥" },
+                () => ic(copied[r.id] ? "check" : "copy", 13,
+                  copied[r.id] ? "var(--console-positive)" : undefined)),
+                [copied[r.id] ? "已复制" : "复制完整密钥"], "top"),
+            ]) },
+        { title: "分组", key: "group", width: 110, ellipsis: { tooltip:true },
+          render: r => scopeFor(r).name ? tag("info", groupName(r)) : muted("未分配") },
         { title: "状态", key: "status", width: 86, render: (r) => {
             if (r.status === "compromised") return tag("error","已失陷");
             const k = effStatus(r);
@@ -741,21 +556,6 @@
             r.team && window.BitSite.features.teams===false ? "团队 · "+r.team :
             r.team&&!r.team_id ? "已退出 · "+r.team :
             h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"原分组") },
-        { title: "分组", key: "group", width: 84, render: r =>
-            (scopeFor(r).name ? tag("info", scopeFor(r).name) : muted("未分配")) },
-        /* 只显示脱敏串,完整明文点复制按钮时按 id 单取。
-           表格是截图/投屏露得最多的界面,一次露的是所有行;
-           而且 67 字符全文要吃掉近 430px,把其余九列挤成横向滚动。 */
-        { title: "密钥", key: "key_masked", width: 154, render: (r) =>
-            h(naive.NSpace, { size: 2, wrap: false, align: "center" }, () => [
-              h("code", { style: Object.assign({ fontSize: "12px",
-                whiteSpace: "nowrap", color: "var(--console-secondary)" }, MONO) }, r.key_masked),
-              wrapTip(h(naive.NButton, { size: "tiny", quaternary: true,
-                disabled: r.status === "compromised", onClick: () => copyKey(r), "aria-label": "复制完整密钥" },
-                () => ic(copied[r.id] ? "check" : "copy", 13,
-                  copied[r.id] ? "var(--console-positive)" : undefined)),
-                [copied[r.id] ? "已复制" : "复制完整密钥"], "top"),
-            ]) },
         { title: "可用模型", key: "allowed_models", width: 94, render: (r) =>
             tagList(r.allowed_models, "跟随分组", "74px",
               (scopeFor(r).models.length ? scopeFor(r).models : ["无"]).map(
@@ -808,6 +608,7 @@
       const view = computed(() => {
         const kw = q.value.trim().toLowerCase();
         return rows.value.filter((r) => {
+          if (fgroup.value && groupName(r) !== fgroup.value) return false;
           if (kw && (r.name || "").toLowerCase().indexOf(kw) < 0 &&
             (r.key_masked || "").toLowerCase().indexOf(kw) < 0) return false;
           return !fstatus.value || effStatus(r) === fstatus.value;
@@ -839,11 +640,11 @@
 
       return Object.assign({ rows, view, created, dr, narrow:P.narrow, stacked:P.UI.stackedColumns(cols),
         ...P.UI.responsiveColumns("keys", cols, ["name","status","key_masked","act"],
-          ["created_at","last_used_at","group","expires_at","allowed_ips","allowed_models","subscription_id"]), save, openCreate, owner, requested, tryModel,
+          ["created_at","last_used_at","expires_at","allowed_ips","allowed_models","subscription_id","quota"]), save, openCreate, owner, requested, tryModel,
         cc, ccFields, fireCC, copy:copyHere, groupOpts, setGroup, q, fstatus, statusOpts, cards,
         setExp, EXP_QUICK, MONO, endpoint, endpointChoice, endpointOptions:P.endpointOptions,
-        endpointLabel, filterEndpoint,
-        copyEndpoint: () => copyHere(endpoint.value, "已复制 API 端点"),
+        endpointLabel, filterEndpoint, addresses, fgroup, groupFilters,
+        copyEndpoint: (item=addresses.value[0]) => copyHere(item.url, "已复制 "+item.label),
         pagination: computed(() => ({ pageSize: 20, itemCount: view.value.length,
           showSizePicker: true, pageSizes: [10, 20, 50],
           prefix: (p) => "显示 " + (p.itemCount ? p.startIndex + 1 : 0) + " 至 " +
@@ -851,12 +652,20 @@
         CCSWITCH_APPS: CCSWITCH_APPS, base: computed(ccServerAddress) }, s);
     },
     template: `
-<div class="console-page-stack console-keys">
+<div class="console-page-stack console-keys" :class="{'personal-keys':!teamId}">
 <MetricGrid v-if="!teamId" :items="cards" label="密钥统计"/>
 <RecordPanel ref="records" :title="teamId?'团队密钥':'我的密钥'"
   :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人钱包计费。':'可单独限制额度、模型和 IP。可选公开或已授权的专属分组，模型留空时跟随分组。密钥只显示首尾片段，复制时获取完整值。'">
   <template #tools>
+    <div class="key-filters">
+      <n-input v-model:value="q" clearable placeholder="搜索名称或密钥尾号…" :input-props="{'aria-label':'搜索名称或密钥尾号'}">
+        <template #prefix><Ic name="search" :size="17"/></template>
+      </n-input>
+      <n-select v-model:value="fgroup" aria-label="密钥分组筛选" :options="groupFilters" :filterable="groupFilters.length>6"/>
+      <n-select v-model:value="fstatus" aria-label="密钥状态" :options="statusOpts"/>
+    </div>
     <div class="record-actions">
+      <span v-if="q || fgroup || fstatus" class="key-count" role="status">{{view.length}} 条匹配</span>
       <ColumnPicker :options="columnOptions" @select="toggleColumn"/>
       <RefreshButton :loading="loading" @refresh="reload"/>
       <n-button type="primary" @click="openCreate">
@@ -864,32 +673,28 @@
       </n-button>
     </div>
   </template>
-  <template v-if="!teamId" #live>
-    <div class="key-endpoint" :class="{'has-options':endpointOptions.length>1}">
-      <span class="key-endpoint-label"><Ic name="link" :size="16"/>API 端点</span>
+  <template v-if="!teamId" #filters>
+    <div class="key-endpoints">
       <n-select v-if="endpointOptions.length>1" aria-label="选择 API 端点" v-model:value="endpointChoice"
         :options="endpointOptions" :render-label="endpointLabel" :consistent-menu-width="false"
         :virtual-scroll="false" :filterable="endpointOptions.length>6" :filter="filterEndpoint"/>
-      <code class="key-endpoint-url" aria-live="polite">{{endpoint}}</code>
-      <n-button type="primary" secondary size="small" aria-label="复制 API 端点" @click="copyEndpoint">
-        <template #icon><Ic name="copy" :size="15"/></template>复制
-      </n-button>
-    </div>
-  </template>
-  <template #filters>
-    <div class="console-toolbar">
-      <n-input v-model:value="q" clearable placeholder="搜索名称或密钥尾号…">
-        <template #prefix><Ic name="search" :size="14"/></template>
-      </n-input>
-      <n-select v-model:value="fstatus" aria-label="密钥状态" :options="statusOpts"/>
-      <n-text depth="3">{{ view.length }} 条匹配密钥</n-text>
+      <div class="key-endpoint" v-for="item in addresses" :key="item.label">
+        <span class="key-endpoint-label">{{item.label}}<small v-if="item.primary">默认</small></span>
+        <code class="key-endpoint-url" aria-live="polite">{{item.url}}</code>
+        <button type="button" :aria-label="'复制 '+item.label" :title="'复制 '+item.label" @click="copyEndpoint(item)">
+          <Ic name="copy" :size="14"/>
+        </button>
+        <button type="button" :aria-label="'复制配置 '+item.config" :title="'复制配置 '+item.config" @click="copy(item.config,'已复制客户端配置')">
+          <Ic name="bolt" :size="14"/>
+        </button>
+      </div>
     </div>
   </template>
   <Load :loading="loading" :error="error" :on-retry="reload">
     <n-data-table :columns="narrow?stacked:cols" :class="{'record-stacked':narrow}" :data="view" :bordered="false" size="small"
       :scroll-x="narrow?undefined:tableWidth" :row-key="r=>r.id" :pagination="pagination">
       <template #empty>
-        <n-empty :description="q || fstatus ? '没有匹配的密钥，请调整筛选条件' : teamId?'还没有团队密钥':'还没有密钥，创建后即可接入应用'"/>
+        <n-empty :description="q || fgroup || fstatus ? '没有匹配的密钥，请调整筛选条件' : teamId?'还没有团队密钥':'还没有密钥，创建后即可接入应用'"/>
       </template>
     </n-data-table>
   </Load>
@@ -1704,7 +1509,7 @@ ${meterNotice}
       <n-button size="small" @click="fundsOpen=true">{{staff?'资金明细':'资金明细与预警'}}</n-button>
       <ActionMenu v-if="!staff" label="更多服务">
         <a href="#/support?kind=refund">可退本金与退款工单</a>
-        <a v-if="$site.features.invoices!==false" href="#/support?kind=invoice">申请发票</a>
+        <a v-if="$site.features.invoices!==false" href="#/invoice">申请开票</a>
         <a v-if="$site.features.purchases!==false" href="#/subscriptions">订阅套餐</a>
         <a href="#/subscriptions?tab=billing">套餐与单价</a>
       </ActionMenu>
@@ -1850,7 +1655,7 @@ ${meterNotice}
             <a class="console-text-link" :href="'#/support?kind=ticket&create=1&order_no='+encodeURIComponent(r.out_trade_no)">提交工单</a>
             <a v-if="r.refunded || r.lock" class="console-text-link" :href="'#/support?q='+encodeURIComponent(r.out_trade_no)">查看售后记录</a>
             <a v-if="r.refundable>0" class="console-text-link" :href="'#/support?kind=refund&create=1&order_no='+encodeURIComponent(r.out_trade_no)">申请退款</a>
-            <a v-if="r.billable>0 && $site.features.invoices!==false" class="console-text-link" :href="'#/support?kind=invoice&create=1&order_no='+encodeURIComponent(r.out_trade_no)">开票</a>
+            <a v-if="r.billable>0 && $site.features.invoices!==false" class="console-text-link" :href="'#/invoice?create=1&order_no='+encodeURIComponent(r.out_trade_no)">开票</a>
           </div></div>
       </div>
     </template>
@@ -2287,8 +2092,38 @@ ${meterNotice}
 </section>`,
   };
 
+  const InviteeList = {
+    components: { Load },
+    setup() {
+      const page = ref(1), total = ref(0), rows = ref([]);
+      const s = useFetch(() => api("GET", "/invitees" + qs({limit:10,offset:(page.value-1)*10})), result => {
+        rows.value = result.items;
+        total.value = result.total;
+      });
+      const labels = {waiting:"等待触发",credited:"已入账",capped:"已达奖励上限"};
+      const columns = [
+        {title:"受邀用户",key:"name",minWidth:112},
+        {title:"注册时间",key:"created_at",minWidth:175,render:r=>absTime(r.created_at)},
+        {title:"固定邀请奖励",key:"result",minWidth:132,render:r=>labels[r.result] || "—"},
+      ];
+      return {...s,rows,total,page,columns,toPage:n=>{page.value=n;return s.reload();}};
+    },
+    template:`
+<n-card class="console-panel" size="small" title="已邀请用户">
+  <Load :loading="loading" :error="error" :on-retry="reload" :loaded="!!rows.length">
+    <div v-if="!rows.length" class="invite-empty">暂无邀请记录</div>
+    <template v-else>
+      <n-data-table :columns="columns" :data="rows" :bordered="false" :scroll-x="420" size="small"/>
+      <div v-if="total>10" class="admin-pager admin-split"><span>共 {{total}} 人</span>
+        <n-pagination :page="page" :page-size="10" :item-count="total" :page-slot="5" @update:page="toPage"/>
+      </div>
+    </template>
+  </Load>
+</n-card>`,
+  };
+
   const Invite = {
-    components: { Load, StatCard },
+    components: { Load, InviteeList },
     setup() {
       const inv = ref({});
       const affRows = ref([]), affPage=ref(1), affTotal=ref(0);
@@ -2315,50 +2150,15 @@ ${meterNotice}
         { title:"流水号",key:"id",width:90,render:r=>"#"+r.id },
         { title:"变动后余额",key:"balance_after",width:132,align:"right",render:r=>window.BitCommerce.money(r.balance_after) },
       ];
-      return Object.assign({ inv,affRows,affPage,affTotal,toPage,cols,link,fmt,go,
-        earned:computed(()=>window.BitCommerce.money(inv.value.earned)),
-        copyCode: () => copy(inv.value.aff_code || "", "已复制返佣码"),
-        copyLink: () => copy(link.value, "已复制邀请链接") }, s);
+      return { ...s, inv,affRows,affPage,affTotal,toPage,cols,link };
     },
     template: `
-<Load :loading="loading" :error="error" :on-retry="reload">
+<Load :loading="loading" :loaded="!!inv.aff_code" :error="error" :on-retry="reload">
 <div class="console-page-stack">
-
-<MetricSection label="邀请统计" :items="[
-  {label:'累计返利入账',icon:'coins',value:earned,href:'#/wallet',hint:'可转入的充值返利需手动转入余额。已入账的奖励及冲正可在钱包核对。'},
-  {label:'邀请注册',icon:'users',value:inv.invitees || 0,unit:'人'}
-]"/>
-<referral-panel @transferred="toPage(1)"/>
-<div class="console-workspace-grid">
-  <n-card class="console-panel" size="small" title="分享邀请">
-    <n-space vertical :size="14">
-      <div class="console-eyebrow">我的邀请码</div>
-      <span v-if="inv.original_code && inv.original_code!==inv.aff_code" class="console-section-note">当前分享专属码，原码 {{ inv.original_code }} 仍然有效。</span>
-      <n-input-group>
-        <n-input :value="inv.aff_code || ''" readonly/>
-        <n-button type="primary" ghost @click="copyCode">复制</n-button>
-      </n-input-group>
-      <div class="console-eyebrow">专属邀请链接</div>
-      <n-input-group>
-        <n-input :value="link" readonly/>
-        <n-button type="primary" @click="copyLink">复制邀请链接</n-button>
-      </n-input-group>
-    </n-space>
-  </n-card>
-  <n-card class="console-panel" size="small" title="邀请规则">
-    <template v-if="inv.reward_policy && inv.reward_policy.enabled">
-      <div class="console-inline-stat"><span class="console-inline-stat-label">每位新用户达成奖励条件后</span><strong class="console-inline-stat-value">\${{ fmt(inv.reward_policy.amount, 4) }}</strong></div>
-
-      <p>已奖励 {{inv.rewarded_invitees}} 人 · {{inv.reward_policy.max_invitees ? '上限 '+inv.reward_policy.max_invitees+' 人' : '不限人数'}}</p>
-      <n-tag v-if="inv.reward_policy.max_invitees && inv.rewarded_invitees >= inv.reward_policy.max_invitees" type="warning">已达上限，后续邀请不再发奖</n-tag>
-    </template>
-    <p v-else>注册奖励未开启，邀请关系仍会记录。</p>
-    <template #header-extra>
-      <InfoTip label="邀请条件" text="邮箱注册须完成验证。邀请制下还需一次性注册邀请码。仅首次注册绑定邀请人。奖励按注册时的规则自动入账，后续变更不补发。"/>
-    </template>
-  </n-card>
-</div>
-<n-card class="console-table-card" size="small" title="返利入账记录">
+<referral-panel :inv="inv" :link="link" @transferred="toPage(1)"/>
+<InviteeList/>
+<n-card v-if="affTotal" class="console-table-card" size="small" title="返利入账记录">
+  <template #header-extra><a class="console-text-link" href="#/wallet">在钱包核对入账与冲正</a></template>
   <n-data-table :columns="cols" :data="affRows" :bordered="false" size="small"
     :scroll-x="598" :row-key="(r) => r.id"/>
   <div class="admin-pager admin-split"><span>共 {{affTotal}} 条</span>
@@ -2609,332 +2409,446 @@ ${meterNotice}
         </Load>
       </section>`,
   };
+  const BalanceNotice = {
+    props: ["email"],
+    components: { Load },
+    setup(props) {
+      const {signal, currentSession} = P.usePageSession();
+      const prefs = ref({}), threshold = ref(""), busy = ref("");
+      const address = ref(""), sent = ref(""), code = ref(""), editing = ref(false);
+      const path = "/me/balance-notice";
+      const s = useFetch(() => api("GET", path, undefined, {signal}), r => {
+        prefs.value = r;
+        threshold.value = String(r.threshold ?? "");
+        address.value = r.email || props.email || "";
+      });
+      const run = async (action, method, suffix, body) => {
+        if (busy.value || !currentSession()) return;
+        busy.value = action;
+        try {
+          const r = await api(method, path + suffix, body, {signal});
+          if (!currentSession()) return;
+          if (action === "send") {
+            sent.value = body.email;
+            code.value = "";
+            msg.success("验证码已发送至 " + body.email);
+            return;
+          }
+          prefs.value = r;
+          if (action === "threshold") threshold.value = String(r.threshold ?? "");
+          if (action === "verify" || action === "remove") {
+            address.value = r.email || props.email || "";
+            sent.value = code.value = "";
+            editing.value = false;
+          }
+          msg.success(({threshold:"提醒阈值已保存", verify:"通知邮箱已验证", remove:"通知邮箱已移除",
+            toggle:r.enabled ? "已开启余额不足提醒" : "已关闭余额不足提醒"})[action]);
+        } catch(e) { if (currentSession()) msg.error(e.message); }
+        finally { busy.value = ""; }
+      };
+      const toggle = enabled => run("toggle","PUT","",{enabled,threshold:prefs.value.threshold});
+      const save = () => {
+        const input = threshold.value.trim();
+        if (input && (!/^\d+(?:\.\d+)?$/.test(input) || !Number.isFinite(Number(input)))) return msg.warning("请填写有效的提醒金额");
+        return run("threshold","PUT","",{enabled:prefs.value.enabled,threshold:input ? Number(input) : null});
+      };
+      const send = () => {
+        if (!address.value.trim()) return msg.warning("请填写通知邮箱");
+        return run("send","POST","/send",{email:address.value.trim()});
+      };
+      const verify = () => {
+        if (address.value.trim() !== sent.value || !sent.value) return msg.warning("请先获取验证码");
+        if (!/^\d{6}$/.test(code.value.trim())) return msg.warning("请输入 6 位验证码");
+        return run("verify","POST","/verify",{email:sent.value,code:code.value.trim()});
+      };
+      return {...s,prefs,threshold,address,sent,code,busy,editing,toggle,save,send,verify,
+        remove:() => run("remove","DELETE","/email")};
+    },
+    template:`
+<n-card size="small" class="console-panel" id="profile-balance">
+  <template #header>余额不足提醒<p class="profile-hint">当账户余额低于阈值时发送邮件提醒</p></template>
+  <Load :loading="loading" :error="error" :on-retry="reload">
+    <div class="profile-flow">
+      <div class="profile-line"><strong>启用余额不足提醒</strong>
+        <n-switch aria-label="启用余额不足提醒" :value="prefs.enabled" :disabled="!!busy"
+          :loading="busy==='toggle'" @update:value="toggle"/></div>
+      <template v-if="prefs.enabled">
+        <div><label for="balance-threshold">自定义提醒阈值</label><span class="profile-hint">留空使用系统默认值</span>
+          <div class="profile-entry"><span>$</span>
+            <n-input v-model:value="threshold" :input-props="{id:'balance-threshold',inputmode:'decimal'}"
+              :placeholder="'系统默认值 $'+prefs.default_threshold" :disabled="!!busy" @keyup.enter="save"/>
+            <n-button type="primary" :disabled="!!busy" :loading="busy==='threshold'" @click="save">保存</n-button>
+          </div>
+        </div>
+      </template>
+      <div v-if="prefs.enabled || prefs.email">
+        <strong>通知邮箱</strong>
+        <p v-if="!prefs.can_email" class="profile-hint"><n-text type="warning">站点尚未启用邮件服务，暂时无法发送提醒。</n-text></p>
+        <p v-else-if="!prefs.email" class="profile-hint"><n-text type="warning">请添加并验证通知邮箱，验证后才能收到余额提醒。</n-text></p>
+        <div v-if="prefs.email" class="profile-line profile-entry">
+          <span class="profile-expand">{{ prefs.email }} <n-tag type="success" size="small" :bordered="false">已验证</n-tag></span>
+          <n-button v-if="prefs.can_email && prefs.enabled" :disabled="!!busy" @click="editing=!editing">{{ editing?'取消':'更换' }}</n-button>
+          <n-popconfirm @positive-click="remove"><template #trigger>
+            <n-button :disabled="!!busy" :loading="busy==='remove'">移除</n-button></template>移除后将无法收到余额提醒，确认移除？</n-popconfirm>
+        </div>
+        <template v-if="prefs.enabled && (!prefs.email || editing)">
+          <div class="profile-entry">
+            <n-input v-model:value="address" placeholder="填写通知邮箱" :input-props="{'aria-label':'通知邮箱',autocomplete:'email'}" :disabled="!!busy" @keyup.enter="send"/>
+            <n-button :disabled="!!busy || !prefs.can_email" :loading="busy==='send'" @click="send">{{ sent?'重新发送':prefs.email?'发验证码':'添加' }}</n-button>
+          </div>
+          <div v-if="sent && sent===address.trim()" class="profile-entry">
+            <n-input v-model:value="code" placeholder="通知邮箱验证码" maxlength="6" :input-props="{inputmode:'numeric',autocomplete:'one-time-code'}" @keyup.enter="verify"/>
+            <n-button type="primary" :disabled="!!busy" :loading="busy==='verify'" @click="verify">验证</n-button>
+          </div>
+        </template>
+      </div>
+    </div>
+  </Load>
+</n-card>`,
+  };
+
+  const ProfileAccess = {
+    components: { Load, Ic },
+    props: ["me"],
+    setup(props) {
+      const {signal,currentSession} = P.usePageSession();
+      const sessions = ref([]), busy = ref(""), closing = ref(false), problem = ref("");
+      const form = reactive({confirm:"", password:"", code:""});
+      const s = useFetch(() => api("GET","/me/sessions",undefined,{signal}), r => { sessions.value = r.sessions; });
+      const logout = async (row) => {
+        if (busy.value || !currentSession()) return;
+        busy.value = row?.sid || "others";
+        try {
+          if (row?.current) {
+            await api("POST","/logout");
+            location.hash = "#/login";
+            return;
+          }
+          await api("DELETE", "/me/sessions/" + encodeURIComponent(busy.value), undefined, {signal});
+          if (!currentSession()) return;
+          msg.success(row ? "该设备已登出" : "已退出其他会话");
+          await s.reload();
+        } catch (e) { if (currentSession()) msg.error(e.message); }
+        finally { busy.value = ""; }
+      };
+      const blocked = computed(() => props.me.role === "admin" ? "管理员账户需先移交管理权限。" :
+        !props.me.has_password ? "请先通过已验证邮箱设置登录密码。" : "");
+      const reset = () => {
+        if (busy.value) return;
+        form.password = form.code = form.confirm = problem.value = "";
+        closing.value = false;
+      };
+      const closeAccount = async () => {
+        if (busy.value || blocked.value || !currentSession() || form.confirm !== "删除账户") return;
+        busy.value = "close";
+        problem.value = "";
+        try {
+          await api("POST", "/me/close", {...form});
+          msg.success("账户已删除");
+          location.hash = "#/login";
+        } catch(e) {
+          if (currentSession()) problem.value = e.message;
+        } finally {
+          form.password = form.code = "";
+          busy.value = "";
+        }
+      };
+      return {sessions, busy, closing, form, problem, blocked, logout, closeAccount, reset, absTime, relTime, ...s};
+    },
+    template:`
+<n-card title="会话与访问" class="console-panel" size="small">
+  <Load :loading="loading" :error="error" :on-retry="reload">
+    <div class="profile-devices">
+      <div class="profile-line">
+        <div class="profile-expand"><strong>登录会话</strong><p class="profile-hint">查看已登录的设备，退出不再使用的会话。</p></div>
+        <n-popconfirm @positive-click="logout()">
+          <template #trigger><n-button size="small" :disabled="!!busy || !sessions.some(r=>!r.current)" :loading="busy==='others'">
+            <template #icon><Ic name="logout" :size="16"/></template>退出其他会话</n-button></template>
+          确认退出除当前设备以外的所有登录会话？
+        </n-popconfirm>
+      </div>
+      <div class="profile-line profile-device" v-for="r in sessions" :key="r.sid">
+        <span class="bindicon"><Ic name="laptop" :size="20"/></span>
+        <div class="profile-expand">
+          <strong>{{r.device}}</strong> <n-tag v-if="r.current" size="small" type="info" :bordered="false">当前</n-tag>
+          <p class="profile-hint">IP {{r.ip || "未记录"}} · 登录方式 {{r.login_method || "未记录"}}</p>
+          <p class="profile-hint">{{ r.last_active_at ? "最后活跃于 "+relTime(r.last_active_at) : "登录于 "+absTime(r.issued_at) }} · 到期时间 {{absTime(r.expires_at).slice(0,16)}}</p>
+        </div>
+        <n-popconfirm @positive-click="logout(r)">
+          <template #trigger><n-button size="small" :loading="busy===r.sid" :disabled="!!busy">登出</n-button></template>
+          {{r.current ? "确认退出当前登录？" : "确认退出此设备上的登录？"}}
+        </n-popconfirm>
+      </div>
+    </div>
+  </Load>
+</n-card>
+<n-card title="账户操作" class="console-panel" size="small">
+  <div class="bindrow profile-danger">
+    <span class="bindicon"><Ic name="trash" :size="17"/></span>
+    <div class="profile-expand"><strong>删除账户</strong>
+      <p class="profile-hint">{{ blocked || '永久停用账户并清除登录资料，账务和历史记录保留。' }}</p>
+    </div>
+    <n-button type="error" secondary :disabled="!!blocked || !!busy" @click="closing=true">删除账户</n-button>
+  </div>
+  <n-modal :show="closing" preset="card" title="删除账户" style="width:min(460px,94vw)"
+    :closable="!busy" :mask-closable="false" :close-on-esc="!busy" @update:show="reset">
+    <div class="profile-flow">
+      <n-alert type="error" :bordered="false">确认删除 {{me.email}}？此操作无法撤销。所有会话和密钥将失效。账务、使用及审计记录保留，媒体与导出文件按原期限清理。</n-alert>
+      <div>当前密码<n-input type="password" v-model:value="form.password" placeholder="请输入当前密码" :input-props="{autocomplete:'current-password'}"/></div>
+      <div v-if="me.totp_enabled">双因素验证码<n-input v-model:value="form.code" maxlength="6" placeholder="6 位验证码" :input-props="{inputmode:'numeric'}"/></div>
+      <div>输入「删除账户」以确认<n-input v-model:value="form.confirm" placeholder="删除账户"/></div>
+      <n-text v-if="problem" type="error" role="alert">{{problem}}</n-text>
+      <n-space justify="end">
+        <n-button :disabled="!!busy" @click="reset">取消</n-button>
+        <n-button type="error" :loading="busy==='close'" :disabled="form.confirm!=='删除账户' || !form.password || (me.totp_enabled && form.code.length!==6)" @click="closeAccount">确认删除</n-button>
+      </n-space>
+    </div>
+  </n-modal>
+</n-card>`,
+  };
+
   const Profile = {
-    components: { Load, SectionHead, Avatar, Ic, PersonalDownloads },
+    components: { Load, Avatar, Ic, PersonalDownloads, BalanceNotice, ProfileAccess },
     setup() {
+      const {signal, currentSession} = P.usePageSession();
       const me = ref({});
-      const pw = reactive({ old: "", now: "", again: "" });
-      const bind = reactive({ email: "", code: "" });
-      const busy = reactive({ pw: false, send: false, verify: false,
-        save: false, totp: false });
-      /* TOTP:secret 非空 = 正在绑定(等验证码确认);已开启时 password + code 用于关闭 */
-      const tf = reactive({ secret: "", uri: "", code: "", password: "" });
-      const totpSetup = () => {
-        busy.totp = true;
-        api("POST", "/2fa/setup")
-          .then((r) => { tf.secret = r.secret; tf.uri = r.otpauth_uri; tf.code = ""; })
-          .catch((e) => msg.error(e.message)).then(() => { busy.totp = false; });
-      };
-      const totpEnable = () => {
-        if ((tf.code || "").trim().length < 6) return msg.warning("填 authenticator 里当前的 6 位码");
-        busy.totp = true;
-        api("POST", "/2fa/enable", { code: tf.code.trim() })
-          .then(() => {
-            msg.success("二次验证已开启,下次登录要带验证码");
-            tf.secret = tf.uri = tf.code = "";
-            return s.reload();
-          })
-          .catch((e) => msg.error(e.message)).then(() => { busy.totp = false; });
-      };
-      const totpDisable = () => {
-        if (!tf.password) return msg.warning("填当前密码");
-        if ((tf.code || "").trim().length < 6) return msg.warning("填当前的 6 位验证码");
-        busy.totp = true;
-        api("POST", "/2fa/disable", { password: tf.password, code: tf.code.trim() })
-          .then(() => {
-            msg.success("二次验证已关闭");
-            tf.password = tf.code = "";
-            return s.reload();
-          })
-          .catch((e) => msg.error(e.message)).then(() => { busy.totp = false; });
-      };
-      /* 只打 /me:分组与计费策略搬到「计费与套餐」页与顶栏下拉,
-         concurrency_limit 已随 /me 一起返回,不必再要一次 /billing。 */
-      const s = useFetch(() => api("GET", "/me").then((r) => {
+      const form = reactive({name:"",avatar:""});
+      const pw = reactive({old:"",now:"",again:""});
+      const bind = reactive({open:false,email:"",sent:"",code:""});
+      const tf = reactive({open:false,secret:"",uri:"",password:"",code:""});
+      const busy = reactive({});
+      const s = useFetch(() => api("GET","/me",undefined,{signal}), r => {
         me.value = r;
         form.name = r.display_name || "";
         form.avatar = r.avatar || "";
-      }));
-      /* 头像与昵称先改本地副本,点保存才提交:参考图里「上传图片 / 保存 /
-         删除」是三个动作,选完图能先看预览再决定要不要落库。 */
-      const form = reactive({ name: "", avatar: "" });
-      const dirty = computed(() =>
-        form.name !== (me.value.display_name || "") ||
-        form.avatar !== (me.value.avatar || ""));
-
-      /* 昵称为空就回落邮箱前缀,不显示空白 —— 顶栏也是这个规则。 */
-      const shown = computed(() => me.value.display_name ||
-        String(me.value.email || "").split("@")[0] || "未登录");
-      const initial = computed(() => shown.value.slice(0, 1).toUpperCase());
-      const regMonth = computed(() => {
-        const t = me.value.created_at;
-        if (!t) return "—";
-        const d = new Date(t * 1000);
-        return d.getFullYear() + " 年 " + (d.getMonth() + 1) + " 月";
       });
-
+      const shown = computed(() => me.value.display_name || me.value.email || "—");
+      const initial = computed(() => shown.value.slice(0,1).toUpperCase());
+      const regMonth = computed(() => {
+        if (!me.value.created_at) return "—";
+        const d = new Date(me.value.created_at * 1000);
+        return d.getFullYear()+"年"+(d.getMonth()+1)+"月";
+      });
+      const run = async (key, task) => {
+        if (busy[key] || !currentSession()) return;
+        busy[key] = true;
+        try { await task(); }
+        catch(e) { if (currentSession()) msg.error(e.message); }
+        finally { busy[key] = false; }
+      };
+      const changed = () => window.dispatchEvent(new Event("bitapi:me-changed"));
       function pickFile() {
         const el = document.createElement("input");
         el.type = "file";
         el.accept = "image/png,image/jpeg,image/webp,image/gif";
         el.onchange = () => {
-          const f = el.files && el.files[0];
-          if (!f) return;
-          shrinkAvatar(f).then((uri) => {
-            form.avatar = uri;
-            msg.success("已选择,记得点保存");
-          }).catch((e) => msg.error(e.message));
+          const f = el.files?.[0];
+          if (f) run("avatar",async () => {
+            form.avatar = await shrinkAvatar(f);
+            if (currentSession()) msg.success("头像已预览，请点击保存");
+          });
         };
         el.click();
       }
-      const saveProfile = () => {
-        busy.save = true;
-        api("PATCH", "/me", { display_name: form.name, avatar: form.avatar })
-          .then(() => {
-            msg.success("资料已更新");
-            window.dispatchEvent(new Event("bitapi:me-changed"));
-            return s.reload();
-          })
-          .catch((e) => msg.error(e.message))
-          .then(() => { busy.save = false; });
-      };
-      const dropAvatar = () => {
-        if (!me.value.avatar && !form.avatar) return msg.info("当前没有头像");
-        dlg.warning({ title: "删除头像", positiveText: "删除",
-          negativeText: "取消", content: "删除后回到邮箱首字母头像。",
-          onPositiveClick: () => {
-            form.avatar = "";
-            return api("PATCH", "/me", { avatar: "" })
-              .then(() => {
-                msg.success("已删除头像");
-                window.dispatchEvent(new Event("bitapi:me-changed"));
-                return s.reload();
-              })
-              .catch((e) => msg.error(e.message));
-          } });
-      };
-
-      const savePw = () => {
-        if (pw.now.length < 6) return msg.warning("新密码至少 6 位");
+      const update = (key, body, message) => run(key, async () => {
+        await api("PATCH", "/me", body, {signal});
+        if (!currentSession()) return;
+        Object.assign(me.value, body);
+        if (key === "avatar") form.avatar = body.avatar;
+        msg.success(message);
+        changed();
+      });
+      const dropAvatar = () => dlg.warning({
+        title:"删除头像",content:"删除后将显示用户名首字。",positiveText:"删除",negativeText:"取消",
+        onPositiveClick:() => update("avatar",{avatar:""},"已删除头像")
+      });
+      const savePw = () => run("pw", async () => {
+        if (!pw.old) return msg.warning("请输入当前密码");
+        if (Array.from(pw.now).length < 8 || Array.from(pw.now).length > 128) return msg.warning("新密码应为 8 至 128 个字符");
         if (pw.now !== pw.again) return msg.warning("两次输入的新密码不一致");
-        busy.pw = true;
-        api("POST", "/me/password", { old_password: pw.old, new_password: pw.now })
-          .then((r) => {
-            /* 改密让旧会话作废(含本机这个),服务端顺手回了新会话,换上就不掉线 */
-            if (r.token) setToken(r.token);
-            msg.success("密码已更新,其他设备上的登录已失效");
-            pw.old = pw.now = pw.again = "";
-          })
-          .catch((e) => msg.error(e.message)).then(() => { busy.pw = false; });
+        await api("POST","/me/password",{old_password:pw.old,new_password:pw.now});
+        pw.old = pw.now = pw.again = "";
+        msg.success("密码已更新，请重新登录");
+        location.hash = "#/login";
+      });
+      const manage = () => {
+        bind.open = !bind.open;
+        bind.email = me.value.email || "";
+        bind.code = bind.sent = "";
       };
-      const send = () => {
-        const e = bind.email.trim();
-        if (!e) return msg.warning("请填写邮箱");
-        busy.send = true;
-        api("POST", "/email/bind", { email: e })
-          .then((r) => (r.sent
-            ? msg.success("验证码已发到 " + e + ",15 分钟内有效")
-            : msg.warning(r.message || "站点未配置邮件服务,请联系站长")))
-          .catch((x) => msg.error(x.message)).then(() => { busy.send = false; });
+      const send = () => run("email", async () => {
+        const email = bind.email.trim();
+        if (!email) return msg.warning("请填写邮箱");
+        const r = await api("POST","/email/bind",{email},{signal});
+        if (!currentSession()) return;
+        if (!r.sent) return msg.warning(r.message || "站点未配置邮件服务");
+        bind.code = "";
+        bind.sent = email;
+        msg.success("验证码已发送至 "+email+"，15 分钟内有效");
+      });
+      const verify = () => run("email",async () => {
+        if (!bind.sent || bind.sent!==bind.email.trim()) return msg.warning("请先获取验证码");
+        if (!/^\d{6}$/.test(bind.code.trim())) return msg.warning("请输入 6 位验证码");
+        await api("POST", "/email/verify", {code:bind.code.trim()}, {signal});
+        if (!currentSession()) return;
+        manage();
+        changed();
+        msg.success("邮箱已验证");
+        me.value = await api("GET","/me",undefined,{signal});
+      });
+      const setLoginEmail = enabled => run("loginEmail",async () => {
+        await api("PUT", "/me/login-email", {enabled}, {signal});
+        if (!currentSession()) return;
+        me.value.login_email = enabled;
+        msg.success(enabled ? "已开启登录邮件提醒" : "已关闭登录邮件提醒");
+      });
+      const cancelTotp = () => {
+        tf.open = false;
+        tf.secret = tf.uri = tf.code = tf.password = "";
       };
-      const verify = () => {
-        if (!bind.code.trim()) return msg.warning("请输入验证码");
-        busy.verify = true;
-        api("POST", "/email/verify", { code: bind.code.trim() })
-          .then(() => { msg.success("邮箱已验证"); bind.code = ""; s.reload(); })
-          .catch((x) => msg.error(x.message)).then(() => { busy.verify = false; });
-      };
-      return Object.assign({ ...Ext.profile?.({busy,msg}), showFiles: routeParams().get("files")==="1", me, pw, bind, busy, savePw, send,
-        verify, absTime, relTime, go, fmt, MONO,
-        form, dirty, shown, initial, regMonth, pickFile, saveProfile,
-        dropAvatar, copy, tf, totpSetup, totpEnable, totpDisable,
-        focusSection: (id) => {
-          const section = document.getElementById(id);
-          if (section) { section.scrollIntoView({ block: "start" }); section.focus({ preventScroll: true }); }
-        } }, s);
+      const startTotp = () => run("totp", async () => {
+        if (!me.value.totp_enabled) {
+          const r = await api("POST","/2fa/setup",undefined,{signal});
+          tf.secret = r.secret;
+          tf.uri = r.otpauth_uri;
+        }
+        tf.open = true;
+      });
+      const saveTotp = () => run("totp", async () => {
+        const disable = me.value.totp_enabled;
+        if (disable && !tf.password) return msg.warning("请输入当前密码");
+        if (!/^\d{6}$/.test(tf.code.trim())) return msg.warning("请输入 6 位验证码");
+        await api("POST",disable ? "/2fa/disable" : "/2fa/enable",
+          {code:tf.code.trim(),password:disable ? tf.password : undefined},{signal});
+        if (!currentSession()) return;
+        me.value.totp_enabled = !disable;
+        cancelTotp();
+        msg.success(disable ? "已关闭双因素认证" : "已启用双因素认证");
+      });
+      return {...s,...Ext.profile?.({busy,msg}), showFiles:routeParams().get("files")==="1",
+        me, form, shown, initial, regMonth, busy, fmt, absTime, pickFile, dropAvatar,
+        saveName:() => update("name",{display_name:form.name},"资料已更新"),
+        saveAvatar:() => update("avatar",{avatar:form.avatar},"头像已保存"),
+        bind, manage, send, verify, setLoginEmail, pw, savePw, copy, tf, startTotp, cancelTotp, saveTotp};
     },
-    template: `
+    template:`
 <Load :loading="loading" :error="error" :on-retry="reload">
-<div class="console-page-stack">
-<PersonalDownloads v-if="showFiles"/>
-
-<MetricSection label="个人账户" :items="[
-  {label:'账户余额',icon:'wallet',value:'$'+fmt(me.balance)},
-  {label:'累计消费',icon:'coins',value:'$'+fmt(me.total_spent)},
-  {label:'并发上限',icon:'gauge',value:me.concurrency_limit || '不限',unit:me.concurrency_limit?'个请求':''},
-  {label:'邮箱验证',icon:'mail',value:me.email_verified?'已验证':'未验证'}
-]"/>
-<section class="console-panel profile-summary">
-  <Avatar :src="me.avatar" :text="initial" :size="52" radius="14px"/>
-  <div><h2 class="console-section-title">{{shown}}</h2><span>{{ me.email }} · {{ regMonth }} 加入</span></div>
-  <n-space :size="8">
-    <n-tag size="small" :bordered="false" :type="me.role==='admin'?'warning':'default'">{{me.role==='admin'?'管理员':'用户'}}</n-tag>
-    <n-tag size="small" :bordered="false" :type="me.status==='active'?'success':'error'">{{me.status==='active'?'启用':'已禁用'}}</n-tag>
-  </n-space>
-</section>
-<div class="console-profile-layout">
-  <nav class="console-anchor-nav" aria-label="资料分区">
-    <button type="button" @click="focusSection('profile-identity')">资料与头像</button>
-    <button type="button" @click="focusSection('profile-login')">登录方式</button>
-    <button v-if="me.has_password" type="button" @click="focusSection('profile-password')">登录密码</button>
-    <button v-if="me.has_password" type="button" @click="focusSection('profile-security')">二次验证</button>
-  </nav>
-  <div class="console-page-stack">
-<n-card id="profile-identity" class="console-anchor-section" tabindex="-1" size="small">
-  <SectionHead icon="user" title="资料与头像"
-    sub="维护公开展示信息,并保持头像与昵称风格一致" color="#4a6fa5"/>
-  <n-grid :cols="'1 900:2'" :x-gap="14" :y-gap="14" responsive="self"
-    style="margin-top:16px">
-    <n-gi><div class="subpanel">
-      <Avatar :src="form.avatar" :text="initial" :size="64" radius="16px"/>
-      <div style="margin-top:12px;font-size:13px;font-weight:650">资料头像</div>
-      <n-text depth="3" style="font-size:11.5px;display:block;margin-top:4px">
-        自动裁切和压缩，GIF 需在 20 KB 内。</n-text>
-      <n-space :size="8" style="margin-top:12px">
-        <n-button size="small" secondary @click="pickFile">
-          <template #icon><Ic name="image" :size="14"/></template>
-          上传图片</n-button>
-        <n-button size="small" type="primary" :disabled="!dirty"
-          :loading="busy.save" @click="saveProfile">保存</n-button>
-        <n-button size="small" secondary type="error"
-          :disabled="!me.avatar && !form.avatar" @click="dropAvatar">
-          删除</n-button>
-      </n-space>
-    </div></n-gi>
-    <n-gi><div class="subpanel">
-      <div style="font-size:13px;font-weight:650;margin-bottom:12px">
-        编辑个人资料</div>
-      <n-form label-placement="top">
-        <n-form-item label="昵称" :show-feedback="false"
-          style="margin-bottom:6px">
-          <n-input v-model:value="form.name" placeholder="留空则显示邮箱前缀"
-            clearable maxlength="32" show-count/>
-        </n-form-item>
-      </n-form>
-      <n-text depth="3" style="font-size:11.5px;display:block;margin-top:8px">
-        昵称只用于界面展示,登录仍用邮箱。
-      </n-text>
-      <n-space justify="end" style="margin-top:14px">
-        <n-button size="small" type="primary" :disabled="!dirty"
-          :loading="busy.save" @click="saveProfile">更新资料</n-button>
-      </n-space>
-    </div></n-gi>
-  </n-grid>
-</n-card>
-
-<n-card id="profile-login" class="console-anchor-section" tabindex="-1" size="small">
-  ${Ext.profileBinding || ''}
-  <SectionHead icon="mail" title="登录方式绑定"
-    sub="查看当前绑定状态,并把更多登录方式关联到这个账号" color="#15803d"/>
-  <div class="bindrow" style="margin-top:16px">
-    <span class="bindicon" style="background:rgba(127,127,127,.12)">
-      <Ic name="mail" :size="17" color="#4a6fa5"/></span>
-    <div style="flex:1;min-width:0">
-      <n-space align="center" :size="7">
-        <span style="font-size:13px;font-weight:600">邮箱</span>
-        <n-tag size="small" round :bordered="false"
-          :type="me.email_verified ? 'success' : 'warning'">
-          {{ me.email_verified ? '已验证' : '未验证' }}</n-tag>
-      </n-space>
-      <div class="bindsub" :style="MONO">{{ me.email }}</div>
-      <div class="bindsub" v-if="me.email_verified">
-        验证于 {{ absTime(me.email_verified_at) }}
+<div class="console-page-stack profile-page">
+  <PersonalDownloads v-if="showFiles"/>
+  <section class="console-panel profile-summary">
+    <Avatar :src="me.avatar" :text="initial" :size="72" radius="17px"/>
+    <div class="profile-expand">
+      <div class="profile-title">
+        <h2>{{shown}}</h2>
+        <n-tag size="small" :bordered="false">{{me.role==='admin'?'管理员':me.staff_permissions?.length?'团队成员':'用户'}}</n-tag>
+        <n-tag size="small" :bordered="false" :type="me.status==='active'?'success':'error'">{{me.status==='active'?'启用':'已禁用'}}</n-tag>
       </div>
-      <div class="bindsub" v-else>
-        填邮箱、点发送,把收到的 6 位验证码填回来。找回密码也走这个邮箱。
+      <div class="profile-hint">{{me.email}}</div>
+    </div>
+    <dl class="profile-stats">
+      <div class="subpanel"><dt>账户余额</dt><dd><n-text :type="me.balance<0?'error':'success'">{{'$'+fmt(me.balance)}}</n-text></dd></div>
+      <div class="subpanel"><dt>并发限制</dt><dd>{{me.concurrency_limit || '不限'}}</dd></div>
+      <div class="subpanel"><dt>注册时间</dt><dd>{{regMonth}}</dd></div>
+    </dl>
+  </section>
+  <n-card id="profile-identity" class="console-panel" size="small">
+    <template #header>资料与头像<p class="profile-hint">更改头像和用户名</p></template>
+    <div class="profile-identity">
+      <div class="subpanel">
+        <Avatar :src="form.avatar" :text="initial" :size="64" radius="16px"/>
+        <strong>资料头像</strong>
+        <p class="profile-hint">静态图片会自动压缩至 20 KB 以内，GIF 请上传不超过 20 KB 的文件。</p>
+        <n-space :size="8">
+          <n-button size="small" :disabled="busy.avatar" @click="pickFile">上传图片</n-button>
+          <n-button size="small" type="primary" :loading="busy.avatar" :disabled="form.avatar===(me.avatar||'')" @click="saveAvatar">保存</n-button>
+          <n-button size="small" :disabled="busy.avatar || (!form.avatar&&!me.avatar)" @click="dropAvatar">删除</n-button>
+        </n-space>
+      </div>
+      <div class="subpanel">
+        <strong>编辑个人资料</strong>
+        <label for="profile-name">用户名</label>
+        <n-input v-model:value="form.name" :input-props="{id:'profile-name'}" maxlength="32" placeholder="输入用户名" :disabled="busy.name" @keyup.enter="saveName"/>
+        <n-space justify="end"><n-button type="primary" :disabled="form.name===(me.display_name||'')" :loading="busy.name" @click="saveName">更新资料</n-button></n-space>
       </div>
     </div>
-    <n-space vertical :size="6" style="width:220px">
-      <n-input-group>
-        <n-input v-model:value="bind.email" size="small"
-          placeholder="you@example.com"/>
-        <n-button size="small" ghost :loading="busy.send" @click="send">
-          发码</n-button>
-      </n-input-group>
-      <n-input-group>
-        <n-input v-model:value="bind.code" size="small" placeholder="验证码"
-          @keyup.enter="verify"/>
-        <n-button size="small" type="primary" ghost :loading="busy.verify"
-          @click="verify">验证</n-button>
-      </n-input-group>
-    </n-space>
-  </div>
-</n-card>
-
-<n-card v-if="me.has_password" id="profile-password" class="console-anchor-section" tabindex="-1" size="small">
-  <SectionHead icon="shield" title="安全" sub="修改登录密码" color="#b91c1c"/>
-  <n-form label-placement="top" style="margin-top:16px">
-    <n-grid :cols="'1 760:3'" :x-gap="12" :y-gap="12" responsive="self">
-      <n-gi><n-form-item label="当前密码" :show-feedback="false">
-        <n-input v-model:value="pw.old" type="password" show-password-on="click"
-          placeholder="••••••••"
-          :input-props="{autocomplete:'current-password'}"/></n-form-item></n-gi>
-      <n-gi><n-form-item label="新密码" :show-feedback="false">
-        <n-input v-model:value="pw.now" type="password" show-password-on="click"
-          placeholder="至少 6 位"
-          :input-props="{autocomplete:'new-password'}"/></n-form-item></n-gi>
-      <n-gi><n-form-item label="确认新密码" :show-feedback="false">
-        <n-input v-model:value="pw.again" type="password"
-          show-password-on="click" placeholder="再输入一次"
-          :input-props="{autocomplete:'new-password'}"/></n-form-item></n-gi>
-    </n-grid>
-  </n-form>
-  <n-space justify="end" style="margin-top:14px">
-    <n-button type="primary" size="small" :loading="busy.pw" @click="savePw">
-      更新密码</n-button>
-  </n-space>
-</n-card>
-<n-alert v-else type="default" :bordered="false" :show-icon="false">
-  当前账户尚未设置本地密码，可通过已验证邮箱找回密码。
-</n-alert>
-
-<n-card v-if="me.has_password" id="profile-security" class="console-anchor-section" tabindex="-1" size="small">
-  <SectionHead icon="key" title="二次验证(TOTP)"
-    :sub="me.totp_enabled ? '已开启:登录要密码 + authenticator 里的 6 位码' : '未开启。管理员账号建议开启 —— 管理台管的是钱'"
-    :color="me.totp_enabled ? '#15803d' : '#a17a10'"/>
-  <div style="margin-top:14px">
-    <template v-if="!me.totp_enabled && !tf.secret">
-      <n-button size="small" type="primary" ghost :loading="busy.totp" @click="totpSetup">
-        开启二次验证</n-button>
-    </template>
-    <template v-else-if="!me.totp_enabled">
-      <n-space vertical :size="10">
-        <n-text depth="3" style="font-size:12.5px">
-          在 Google Authenticator / 1Password / Aegis 里「手动输入密钥」,或把下面的
-          otpauth 链接导入;然后填一个当前显示的 6 位码确认。密钥只显示这一次。</n-text>
-        <n-input :value="tf.secret" readonly :style="MONO">
-          <template #suffix><n-button text size="tiny" @click="copy(tf.secret, '已复制密钥')">复制</n-button></template>
-        </n-input>
-        <n-input :value="tf.uri" readonly type="textarea" :autosize="{minRows:1,maxRows:3}"
-          style="font-size:11.5px">
-        </n-input>
-        <n-input-group style="width:280px">
-          <n-input v-model:value="tf.code" placeholder="6 位验证码" maxlength="8"
-            :input-props="{inputmode:'numeric'}" @keyup.enter="totpEnable"/>
-          <n-button type="primary" :loading="busy.totp" @click="totpEnable">确认开启</n-button>
-        </n-input-group>
-        <n-button text size="tiny" @click="tf.secret = ''">取消</n-button>
-      </n-space>
-    </template>
-    <template v-else>
-      <n-space align="end" :size="10" wrap>
-        <n-form-item label="当前密码" :show-feedback="false" label-placement="top">
-          <n-input v-model:value="tf.password" type="password" show-password-on="click"
-            placeholder="••••••••" style="width:180px"/></n-form-item>
-        <n-form-item label="验证码" :show-feedback="false" label-placement="top">
-          <n-input v-model:value="tf.code" placeholder="123456" maxlength="8" style="width:140px"
-            :input-props="{inputmode:'numeric'}"/></n-form-item>
-        <n-button size="small" type="error" secondary :loading="busy.totp" @click="totpDisable">
-          关闭二次验证</n-button>
-      </n-space>
-      <n-text depth="3" style="font-size:11.5px;display:block;margin-top:8px">
-        手机丢了:请另一位管理员在「用户」页替你关闭。
-      </n-text>
-    </template>
-  </div>
-</n-card>
-</div>
-</div>
+  </n-card>
+  <n-card id="profile-login" class="console-panel" size="small" title="登录邮箱">
+    <div class="profile-flow">
+      <div class="bindrow">
+        <span class="bindicon"><Ic name="mail" :size="18"/></span>
+        <div class="profile-expand">
+          <strong>邮箱</strong> <n-tag size="small" :type="me.email_verified?'success':'warning'" :bordered="false">{{me.email_verified?'已绑定':'未验证'}}</n-tag>
+          <p class="profile-hint">{{me.email}}</p>
+          <p class="profile-hint">{{me.email_verified?'验证于 '+absTime(me.email_verified_at):'验证邮箱后可用于找回密码。'}}</p>
+        </div>
+        <n-button size="small" :disabled="busy.email" @click="manage">{{bind.open?'取消':'管理邮箱'}}</n-button>
+      </div>
+      <div v-if="bind.open">
+        <label for="profile-email">登录邮箱</label>
+        <div class="profile-entry">
+          <n-input v-model:value="bind.email" :disabled="busy.email" :input-props="{id:'profile-email',autocomplete:'email'}" placeholder="填写邮箱" @keyup.enter="send"/>
+          <n-button :loading="busy.email" @click="send">{{bind.sent?'重新发送':'发送验证码'}}</n-button>
+        </div>
+        <div v-if="bind.sent && bind.sent===bind.email.trim()" class="profile-entry">
+          <n-input v-model:value="bind.code" placeholder="登录邮箱验证码" maxlength="6" :input-props="{inputmode:'numeric',autocomplete:'one-time-code'}" @keyup.enter="verify"/>
+          <n-button type="primary" :loading="busy.email" @click="verify">验证并绑定</n-button>
+        </div>
+      </div>
+      <div v-if="me.can_email || me.login_email" class="profile-line">
+        <strong>登录邮件提醒</strong>
+        <n-switch aria-label="登录邮件提醒" :value="me.login_email" :loading="busy.loginEmail" @update:value="setLoginEmail"/>
+      </div>
+      ${Ext.profileBinding || ''}
+    </div>
+  </n-card>
+  <n-card v-if="me.has_password" id="profile-password" class="console-panel" size="small" title="修改密码">
+    <n-form label-placement="top" class="profile-flow" @submit.prevent="savePw">
+      <n-form-item label="当前密码" :show-feedback="false">
+        <n-input v-model:value="pw.old" type="password" show-password-on="click" placeholder="请输入当前密码"
+          :input-props="{autocomplete:'current-password'}"/>
+      </n-form-item>
+      <n-form-item label="新密码" :show-feedback="false">
+        <n-input v-model:value="pw.now" type="password" show-password-on="click" placeholder="请输入新密码"
+          :input-props="{autocomplete:'new-password'}"/>
+        <p class="profile-hint">密码至少需要 8 个字符</p>
+      </n-form-item>
+      <n-form-item label="确认新密码" :show-feedback="false">
+        <n-input v-model:value="pw.again" type="password" show-password-on="click" placeholder="请再次输入新密码"
+          :input-props="{autocomplete:'new-password'}"/>
+      </n-form-item>
+      <div class="profile-line"><span class="profile-hint">修改后所有设备都需重新登录。</span>
+        <n-button type="primary" attr-type="submit" :loading="busy.pw">修改密码</n-button></div>
+    </n-form>
+  </n-card>
+  <n-alert v-else type="default" :bordered="false">当前账户尚未设置本地密码，可通过已验证邮箱找回密码。</n-alert>
+  <BalanceNotice :email="me.email"/>
+  <n-card v-if="me.has_password" id="profile-security" class="console-panel" size="small">
+    <template #header>双因素认证 (2FA)<p class="profile-hint">使用 Google Authenticator 等应用增强账户安全</p></template>
+    <div class="profile-flow">
+      <div class="profile-line">
+        <span class="bindicon"><Ic name="shield" :size="21"/></span>
+        <div class="profile-expand"><strong>{{me.totp_enabled?'已启用':'未启用'}}</strong>
+          <p class="profile-hint">启用后，密码登录还需输入验证器生成的 6 位验证码。</p></div>
+        <n-button v-if="!tf.open" :type="me.totp_enabled?'default':'primary'" :loading="busy.totp" @click="startTotp">{{me.totp_enabled?'关闭':'启用'}}</n-button>
+        <n-button v-else :disabled="busy.totp" @click="cancelTotp">取消</n-button>
+      </div>
+      <template v-if="tf.open">
+        <template v-if="!me.totp_enabled">
+          <p class="profile-hint">将密钥添加到验证器，或导入下方链接。请勿向他人分享密钥。</p>
+          <n-input :value="tf.secret" readonly :input-props="{'aria-label':'验证器密钥'}">
+            <template #suffix><n-button text size="small" @click="copy(tf.secret,'已复制密钥')">复制</n-button></template>
+          </n-input>
+          <n-input :value="tf.uri" readonly type="textarea" :autosize="{minRows:1,maxRows:3}" :input-props="{'aria-label':'验证器链接'}"/>
+        </template>
+        <n-input v-else v-model:value="tf.password" type="password" show-password-on="click" placeholder="当前密码" :input-props="{autocomplete:'current-password'}"/>
+        <div class="profile-entry">
+          <n-input v-model:value="tf.code" placeholder="6 位验证码" maxlength="6" :input-props="{inputmode:'numeric',autocomplete:'one-time-code'}" @keyup.enter="saveTotp"/>
+          <n-button :type="me.totp_enabled?'error':'primary'" :loading="busy.totp" @click="saveTotp">{{me.totp_enabled?'确认关闭':'确认启用'}}</n-button>
+        </div>
+      </template>
+    </div>
+  </n-card>
+  <ProfileAccess :me="me"/>
 </div>
 </Load>`,
   };
@@ -3425,17 +3339,21 @@ ${meterNotice}
       const grade = row => row.stale ? null : row.grade;
       const label = row => row.stale ? "已过期" : ["异常", "正常", "偏慢"][row.grade] || "待检测";
       const hovered = ref(null);
+      const hideProbe = () => { hovered.value = null; };
       function showProbe(event, point) {
+        if (event.pointerType === "touch") return;
         const age = Math.max(0, Math.floor(Date.now() / 1000) - point.checked_at);
         const time = age < 60 ? "刚刚" : age < 3600 ? Math.floor(age / 60) + " 分钟前"
           : age < 86400 ? Math.floor(age / 3600) + " 小时前" : Math.floor(age / 86400) + " 天前";
         const ms = point.latency_ms == null ? "耗时未记录" : latency(point.latency_ms) + "ms";
         const rect = event.currentTarget.getBoundingClientRect();
+        const above = rect.top > window.innerHeight - rect.bottom;
         hovered.value = {
           text: [time, label(point), ms].join(" · "),
           style: {
-            left: Math.max(6, Math.min(rect.right + 5, window.innerWidth - 226)) + "px",
-            top: (rect.bottom + 42 < window.innerHeight ? rect.bottom + 6 : rect.top - 35) + "px",
+            "--probe-x": event.clientX + "px",
+            "--probe-y": above ? "-100%" : "0px",
+            top: (above ? rect.top - 8 : rect.bottom + 10) + "px",
           },
         };
       }
@@ -3503,10 +3421,14 @@ ${meterNotice}
         reload();
         timer = setInterval(tick, 1000);
         document.addEventListener("visibilitychange", tick);
+        window.addEventListener("scroll", hideProbe, true);
+        window.addEventListener("resize", hideProbe);
       });
       onUnmounted(() => {
         clearInterval(timer);
         document.removeEventListener("visibilitychange", tick);
+        window.removeEventListener("scroll", hideProbe, true);
+        window.removeEventListener("resize", hideProbe);
       });
       return { ...state, reload, board, groups, selected, detail, days, periods, summary, remaining,
         automatic, toggleAuto, percent, latency, grade, label, hovered, showProbe, when };
@@ -3569,9 +3491,11 @@ ${meterNotice}
         </button>
       </section>
     </div>
-    <span v-if="hovered" role="tooltip" class="channel-board-tip" :style="hovered.style">{{hovered.text}}</span>
   </div>
 </Load>
+<Teleport v-if="hovered" to="body">
+  <span role="tooltip" class="channel-board-tip" :style="hovered.style">{{hovered.text}}</span>
+</Teleport>
 <n-modal :show="!!detail" preset="card" class="channel-board-dialog" :title="detail?.name"
   @update:show="open=>{ if(!open) selected=null }">
   <div v-if="detail" class="channel-board-scroll">
@@ -3592,14 +3516,42 @@ ${meterNotice}
   };
 
   const Plaza = {
-    components: { TokenRates, Load, SectionHead, Ic, PIcon, ModelStatus },
+    components: { TokenRates, Load, SectionHead, Ic, PIcon, ModelStatus,
+      PlazaRate: {
+        props: ["rate"],
+        template: `<span v-if="rate.before" class="plaza-offer" :title="rate.title">
+          <s>{{rate.before}}</s><span aria-hidden="true">→</span><strong>{{rate.now}}</strong>
+        </span><span v-else>{{rate.now}}</span>`
+      }
+    },
     props: { requestedView: String },
     setup(props) {
       const d = ref({ data: [], rate_multiplier: 1 });
       const showPrices=computed(()=>d.value.price_access==="visible");
+      // 只在可能换价的时间点重新读取目录，节假日、跨日及生效倍率均由服务端判断。
+      let priceTimer;
+      const refreshAtBoundary = catalog => {
+        if (priceTimer != null) clearTimeout(priceTimer);
+        if (!catalog.price_as_of || catalog.price_access !== "visible") return;
+        const clock = (catalog.price_as_of + 8 * 3600) % 86400;
+        let next = null;
+        for (const row of catalog.data) for (const model of row.variants?.length ? row.variants : [row]) {
+          for (const w of model.price_rules?.windows || []) {
+            next ??= 86400;
+            for (const time of [w.start, w.end]) {
+              const [h,m] = time.split(":").map(Number);
+              const boundary = h * 3600 + m * 60;
+              if (boundary > clock) next = Math.min(next, boundary);
+            }
+          }
+        }
+        if (next != null) priceTimer = setTimeout(() => s.reload(), (next-clock)*1000+250);
+      };
+      onUnmounted(() => { if (priceTimer != null) clearTimeout(priceTimer); });
       const s = useFetch(() => api("GET", "/models"), r => {
         if (!Array.isArray(r.data)) throw new Error("模型目录响应不完整，请重试");
         d.value = r;
+        refreshAtBoundary(r);
         if(!r.show_status) filters.health=[];
         for (const id in filters) {
           if (!filters[id].length) continue;
@@ -3666,13 +3618,55 @@ ${meterNotice}
             }
           }
         }
-        return [...byKey.values()].filter(route=>route.models.length);
+        return [...byKey.values()].filter(route=>route.models.length)
+          .map(route=>({...route,rate:showPrices.value ? routeRate(route) : null}));
       });
       const activeRoute = computed(() => routes.value.find(r=>r.key===routeKey.value) || routes.value[0]);
       const multiplier = computed(() => d.value.rate_multiplier ?? 1);
-      const ratio = value => Number(value).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:10})+"×";
+      const ratio = (value, digits=2) => Number(value).toLocaleString("en-US",{minimumFractionDigits:digits,maximumFractionDigits:10})+"×";
+      const effectiveRate = row => multiplier.value * (row?.time_multiplier ?? 1);
+      const hasTimedRate = row => showPrices.value && d.value.policy !== "free"
+        && row.billing_mode !== "free" && row.time_multiplier != null;
       const ratePrice = (value,row) => value == null || !showPrices.value ? "—"
-        : unitPrice(value * multiplier.value * (row?.time_multiplier ?? 1));
+        : unitPrice(value * effectiveRate(row));
+      const rateLabel = (model) => {
+        const time = model?.time_multiplier ?? 1;
+        const current = effectiveRate(model);
+        const base = d.value.base_rate_multiplier ?? multiplier.value;
+        const original = Math.max(base, multiplier.value) * Math.max(1, time);
+        if (current >= original || d.value.policy === "free" || model?.billing_mode === "free")
+          return { now: ratio(current) };
+        const title = [base > multiplier.value && "用户专属倍率", time < 1 && "限时优惠"].filter(Boolean).join(" · ");
+        return { before: ratio(original,3), now: ratio(current,3), title };
+      };
+      const routeRate = line => {
+        const billable = line.models.filter(r=>r.billing_mode!=="free");
+        const rates = billable.map(effectiveRate);
+        if (!rates.length) return { now:"免费" };
+        const min = Math.min(...rates), max = Math.max(...rates);
+        return min === max ? rateLabel(billable[0]) : { mixed:true, now:ratio(min).slice(0,-1)+"–"+ratio(max) };
+      };
+      const timeRules = model => {
+        if (!showPrices.value) return "";
+        const windows = new Map();
+        for (const w of model.price_rules?.windows || []) {
+          const key = (w.calendar==="cn_weekday" ? "工作日" : "每天") + " " + w.multiplier;
+          if (!windows.has(key)) windows.set(key,[]);
+          windows.get(key).push(w.start+"–"+w.end);
+        }
+        return [...windows].map(([key,periods])=>{
+          const [calendar, rate] = key.split(" ");
+          return calendar+" "+periods.join("、")+" 按 "+rate+" 倍计价";
+        }).join("；");
+      };
+      const commonSchedule = computed(() => {
+        const rules = (activeRoute.value?.models || []).map(timeRules);
+        return rules.length && rules.every(rule=>rule===rules[0]) ? rules[0] : "";
+      });
+      const routeIntro = computed(() => {
+        const items = activeRoute.value?.models || [], first = items[0]?.source.description;
+        return (first && items.every(r=>r.source.description===first) ? first : d.value.group_description);
+      });
 
       // 合并同线路各型号的分档边界。每个区间的左端点即可确定该行应使用的价格。
       const contextOptions = computed(() => {
@@ -3708,9 +3702,8 @@ ${meterNotice}
         const blocks = new Map();
         for (const r of activeRoute.value?.models || []) {
           const key = !showPrices.value ? "hidden" : r.billing_mode==="per_request" && r.kind==="image" ? "image" : r.billing_mode;
-          if (!blocks.has(key)) blocks.set(key,{key,rows:[],timed:false,unit:{token:"百万 Token",image:"张",per_request:"次"}[key]});
+          if (!blocks.has(key)) blocks.set(key,{key,rows:[],unit:{token:"百万 Token",image:"张",per_request:"次"}[key]});
           const block = blocks.get(key);
-          if (r.price_rules?.windows?.length) block.timed = true;
           block.rows.push(r);
         }
         return [...blocks.values()];
@@ -3862,9 +3855,12 @@ ${meterNotice}
         { title: "计费方式", key: "billing_mode", width: 92, render: (r) =>
             tag(MODE_TAG[r.billing_mode] || "default",
               MODE[r.billing_mode] || "混合计费") },
-        { title: "单价 · 美元", key: "price", minWidth: 224, render: r =>
-            r.billing_mode==="token"&&!r.variants.length ? h(TokenRates,{row:r}) :
-            h("div",[priceBrief(r),...Object.entries(r.price_rules?.image||{}).map(([k,v])=>h("small",{class:"maas-unit"},k+" "+unitPrice(v)))]) },
+        { title: "原始单价 · 美元", key: "price", minWidth: 224, render: r => {
+            const prices = r.billing_mode==="token"&&!r.variants.length ? h(TokenRates,{row:r}) :
+              h("div",[priceBrief(r),...Object.entries(r.price_rules?.image||{}).map(([k,v])=>h("small",{class:"maas-unit"},k+" "+unitPrice(v)))]);
+            return hasTimedRate(r) ? h("div",[prices,
+              h("small",{class:"maas-unit"},["当前倍率 ",h(Plaza.components.PlazaRate,{rate:rateLabel(r)})])]) : prices;
+          } },
         { title: "规格", key: "variants", width: 58, align: "right",
           render: (r) => (r.variants.length
             ? h("span", MONO_ATTR, r.variants.length) : "—") },
@@ -3882,6 +3878,7 @@ ${meterNotice}
       const tableWidth=computed(()=>visibleCols.value.reduce((sum,c)=>sum+(c.width||c.minWidth),0));
       return Object.assign({ d, q, view, sort, detail, list, reset, expanded, filters, facets, filterCount, toggle,
         routes, routeKey, activeRoute, query, multiplier, ratio, ratePrice, rateBlocks, tokenColumns, tokenRate,
+        rateLabel, hasTimedRate, routeIntro, timeRules, commonSchedule,
         contextOptions, contextSize, viewOptions, selectView,
         healthText, timing, noticeText, kindNames, canShowHealth, absTime, visibleCols, tableWidth,
         compare, compareWith, usage, fields, choices, images, hourlyWrite, selection, estimate, estimates, amount, pending,
@@ -3914,7 +3911,7 @@ ${meterNotice}
           <span class="plaza-mark" :style="{'--brand':line.p?.c}" aria-hidden="true">
             <PIcon v-if="line.p" :model="line.p" :size="16"/><Ic v-else name="cube" :size="16"/>
           </span>
-          <span>{{line.name}}</span><small v-if="showPrices">{{ratio(multiplier)}}</small>
+          <span>{{line.name}}</span><small v-if="showPrices"><PlazaRate :rate="line.rate"/></small>
         </button>
       </div>
     </aside>
@@ -3925,17 +3922,23 @@ ${meterNotice}
         </span>
         <div>
           <h2>{{activeRoute.name}}</h2>
-          <p><template v-if="activeRoute.p && activeRoute.p.n!==activeRoute.name">{{activeRoute.p.n}} · </template>{{[...activeRoute.kinds].join(' / ')}} · {{activeRoute.models.length}} 个模型</p>
+          <p v-if="routeIntro">{{routeIntro}}</p>
+          <p v-else><template v-if="activeRoute.p && activeRoute.p.n!==activeRoute.name">{{activeRoute.p.n}} · </template>{{[...activeRoute.kinds].join(' / ')}} · {{activeRoute.models.length}} 个模型</p>
         </div>
       </header>
       <div class="plaza-group">
         <div class="plaza-label">分组</div>
-        <div class="plaza-current"><span>{{d.group || (d.guest ? '默认分组' : '未分配')}}</span><span v-if="showPrices">{{ratio(multiplier)}}</span></div>
-        <div class="plaza-description"><Ic name="info" :size="14"/><span>
-          {{d.group_description || (d.guest ? '登录后按你的分组显示可用模型和价格。' : '线路仅用于查看模型，调用时由网关自动选择。')}}
-          <template v-if="showPrices && d.policy==='free'">分组免费，单价仅供参考。</template>
-          <template v-else-if="showPrices && d.policy==='quota'">按分组额度结算。</template>
-        </span></div>
+        <div class="plaza-current">
+          <span>{{d.group || (d.guest ? '默认分组' : '未分配')}}</span>
+          <PlazaRate v-if="showPrices" :rate="activeRoute.rate.mixed ? rateLabel() : activeRoute.rate"/>
+        </div>
+        <div v-if="d.plaza_notice && !d.guest" class="plaza-description"><Ic name="info" :size="14"/><span class="plaza-notice">{{d.plaza_notice}}</span></div>
+        <div v-if="d.guest || (showPrices && ['free','quota'].includes(d.policy))" class="plaza-description">
+          <Ic name="info" :size="14"/><span>{{d.guest ? '登录后按你的分组显示可用模型和价格。' : d.policy==='free' ? '分组免费，单价仅供参考。' : '按分组额度结算。'}}</span>
+        </div>
+        <div v-if="commonSchedule" class="plaza-description">
+          <Ic name="clock" :size="14"/><span>{{commonSchedule}}（北京时间）</span>
+        </div>
       </div>
       <section class="plaza-price" v-for="block in rateBlocks" :key="block.key">
         <div class="plaza-price-title">
@@ -3946,11 +3949,11 @@ ${meterNotice}
               <button v-for="o in contextOptions" :key="o.value" type="button" :aria-pressed="contextSize===o.value" @click="contextSize=o.value">{{o.label}}</button>
             </div>
           </template>
-          <span v-if="block.unit" class="plaza-caption">美元额度 / {{block.unit}} · 已按 {{ratio(multiplier)}} 折算</span>
+          <span v-if="block.unit" class="plaza-caption">美元额度 / {{block.unit}} · 已按{{activeRoute.rate.mixed?'各模型当前倍率':' '+activeRoute.rate.now+' '}}折算</span>
           <a v-else-if="d.price_access==='login'" href="#/login?next=plaza" class="console-text-link plaza-caption">登录查看价格</a>
         </div>
-        <p v-if="block.timed" class="plaza-snapshot">含时段倍率，以{{d.price_as_of ? ' '+absTime(d.price_as_of)+' ' : '刷新时'}}的价格为准</p>
-        <table class="plaza-table">
+        <div class="plaza-table-scroll" :class="{'has-token-prices':block.key==='token'}">
+        <table class="plaza-table" :aria-label="activeRoute.name+'模型价格'">
           <thead><tr>
             <th scope="col"><span class="console-sr-only">模型</span></th>
             <template v-if="block.key==='token'">
@@ -3965,23 +3968,25 @@ ${meterNotice}
                   <button type="button" class="plaza-id" :aria-label="'查看 '+r.model+' 详情'" @click="detail=r.source">{{r.model}}</button>
                   <button type="button" class="plaza-copy" title="复制模型 ID" :aria-label="'复制模型 ID '+r.model" @click="copy(r.model,'已复制模型 ID')"><Ic name="copy" :size="14"/></button>
                 </div>
-                <small v-if="showPrices && r.time_window">时段 {{r.time_window}} · {{ratio(r.time_multiplier)}}</small>
+                <small v-if="showPrices && !commonSchedule && r.price_rules?.windows?.length">{{timeRules(r)}}（北京时间）</small>
+                <small v-if="showPrices && activeRoute.rate.mixed && r.time_multiplier!=null"><PlazaRate :rate="rateLabel(r)"/></small>
               </th>
               <template v-if="block.key==='token'">
-                <td v-for="[key,label] in tokenColumns" :key="key" :data-label="label">
+                <td v-for="[key] in tokenColumns" :key="key">
                   {{ratePrice(tokenRate(r,key),r)}}
                   <small v-if="key==='cache_write_price' && r.price_rules?.cache_write_1h_price!=null">1 小时 {{ratePrice(r.price_rules.cache_write_1h_price,r)}}</small>
                   <small v-if="r.price_rules?.image_tokens?.[key]!=null">图片 {{ratePrice(r.price_rules.image_tokens[key],r)}}</small>
                 </td>
               </template>
-              <td v-else-if="block.unit" :data-label="block.key==='image'?'每张':'每次'">
+              <td v-else-if="block.unit">
                 {{ratePrice(r.per_request_price,r)}}
                 <small v-if="block.key==='image'" v-for="(price,size) in r.price_rules?.image" :key="size">{{size}} {{ratePrice(price,r)}}</small>
               </td>
-              <td v-else-if="block.key!=='hidden'" data-label="计费方式">{{priceBrief(r)}}</td>
+              <td v-else-if="block.key!=='hidden'">{{priceBrief(r)}}</td>
             </tr>
           </tbody>
         </table>
+        </div>
       </section>
     </section>
   </div>
@@ -4028,7 +4033,7 @@ ${meterNotice}
       </div>
       <div class="market-explain">
         <template v-if="showPrices">
-        <span v-if="d.policy==='balance'">原始单价 · 结算倍率 ×{{d.rate_multiplier}}</span>
+        <span v-if="d.policy==='balance'">原始单价 · 分组倍率 <PlazaRate :rate="rateLabel()"/></span>
         <span v-else>{{d.policy==='free'?'分组免费':'按额度限制'}} · 原始单价仅供参考</span>
         <span v-if="d.guest">登录后的价格和可用范围以你的分组为准</span>
         </template>
@@ -4066,8 +4071,8 @@ ${meterNotice}
               <small class="maas-unit" v-for="(v,k) in r.price_rules?.image">{{k}} {{unitPrice(v)}}</small>
             </div>
             <small v-if="r.price_rules?.tiers?.length">上下文 {{r.price_rules.tiers.length}} 档</small>
-            <small v-if="r.price_rules?.windows?.length">含时段倍率</small>
           </div>
+          <small v-if="hasTimedRate(r)" class="maas-unit">当前倍率 <PlazaRate :rate="rateLabel(r)"/></small>
           <div v-if="canShowHealth" class="market-signal">
             <ModelStatus :status="r.status" :state="r.health" :label="healthText[r.health]"/>
             <small v-if="r.status?.checked_at">最近检测 {{absTime(r.status.checked_at)}}<template v-if="r.status.ttft_ms"> · 首字 {{timing(r.status.ttft_ms)}}</template></small>
@@ -4091,7 +4096,7 @@ ${meterNotice}
 
 <n-modal v-model:show="compare" preset="card" title="对比费用" style="width:min(780px,calc(100vw - 24px))">
   <n-space vertical :size="15">
-    <div>选择 1 至 3 个实际调用型号，按「{{ d.group }}」×{{ d.rate_multiplier }} 试算。只计算价格，不发起调用。</div>
+    <div>选择 1 至 3 个实际调用型号，按「{{ d.group }}」的分组倍率和各模型当前时段试算。只计算价格，不发起调用。</div>
     <n-select :value="selection" @update:value="v=>selection=v || []" multiple filterable clearable :options="choices" :max="3" placeholder="添加对比型号"/>
     <div class="catalog-samples"><label v-for="(label,k) in fields" :key="k">{{label}}
       <n-input-number v-model:value="usage[k]" :min="k==='units'?1:0" :max="k==='units'?1000000:1000000000" :precision="0" :show-button="false"/></label></div>
@@ -4142,9 +4147,11 @@ ${meterNotice}
     <p v-if="detail.description" style="white-space:pre-wrap;overflow-wrap:anywhere">{{ detail.description }}</p>
     <template v-if="showPrices">
     <n-button v-if="!detail.variants.length" secondary style="margin-bottom:14px" @click="compareWith(detail)">加入费用对比</n-button>
-    <SectionHead icon="dollar" :title="detail.price_rules?.official_model?'官方定价':'生效单价'"
-      :sub="(detail.price_rules?.official_model || SRC_TEXT[detail.price_source] || '各规格来源不一') +
-        ' · 结算再乘分组倍率 ×' + d.rate_multiplier" color="#4a6fa5"/>
+    <SectionHead icon="dollar" :title="detail.price_rules?.official_model?'官方定价':'原始单价'"
+      :sub="detail.price_rules?.official_model || SRC_TEXT[detail.price_source] || '各规格来源不一'" color="#4a6fa5"/>
+    <small v-if="detail.billing_mode!=='free' && d.policy!=='free'" class="maas-unit">
+      当前倍率 <PlazaRate :rate="rateLabel(detail)"/>
+    </small>
 
     <TokenRates v-if="priceRows.length" :row="detail"/>
     <n-alert v-else-if="detail.billing_mode === 'free'" type="success"
@@ -4178,7 +4185,7 @@ ${meterNotice}
             overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}]"
             :title="v.model">{{ v.spec }}</span>
           <span v-if="showPrices" :style="[MONO, {fontSize:'12px',fontWeight:600}]">
-            {{ priceBrief(v) }}</span>
+            {{ priceBrief(v) }}<br v-if="hasTimedRate(v)"/><PlazaRate v-if="hasTimedRate(v)" :rate="rateLabel(v)"/></span>
           <n-button v-if="showPrices" size="tiny" secondary @click="compareWith(v)">试算</n-button>
           <n-button quaternary circle size="tiny"
             @click="copy(v.model, '已复制模型名')">
@@ -4599,61 +4606,6 @@ ${meterNotice}
 </Load>`,
   };
 
-  const Security = {
-    components:{Load},
-    setup() {
-      const d = ref({}), days = ref("30"), busy = ref(false), start = ref(0);
-      const loadPage = async (more=false) => {
-        if (!more) start.value = since(days.value);
-        const r = await api("GET","/me/security"+qs({since:start.value, before:more ? d.value.events.at(-1).id : null}));
-        if (more) r.events = [...d.value.events, ...r.events];
-        d.value = r;
-      };
-      const fetch = useFetch(loadPage);
-      const run = async fn => {
-        if (busy.value) return;
-        busy.value = true;
-        try { await fn(); } catch(e) { msg.error(e.message); } finally { busy.value = false; }
-      };
-      const update = (method,path,body) => run(async () => {
-        await api(method,"/me/"+path,body);
-        await fetch.reload(); msg.success("安全设置已更新");
-      });
-      return {d,days,when,busy,rangeOptions,update,more:() => run(() => loadPage(true)),...fetch};
-    },
-    template:listStart + `<div class="ops-stack">
-      <section class="console-panel ops-panel">
-        <div class="ops-line"><h3>登录设备</h3><a class="console-text-link" href="#/profile">资料与密码</a>
-          <n-button size="small" @click="reload">刷新</n-button></div>
-        <p v-if="d.legacy">旧版登录凭据无法单独退出。修改密码可使旧凭据失效。</p>
-        <div v-for="r in d.sessions" :key="r.sid" class="ops-row">
-          <div><strong>{{ r.device }}</strong><p>登录于 {{ when(r.issued_at) }}</p></div>
-          <span>到期 {{ when(r.expires_at) }}</span>
-          <n-tag v-if="r.current" type="success" :bordered="false">当前设备</n-tag>
-          <n-popconfirm v-else @positive-click="update('DELETE','sessions/'+r.sid)">
-            <template #trigger><n-button size="small" :disabled="busy">退出该设备</n-button></template>确认终止这次登录？
-          </n-popconfirm>
-        </div>
-        <div class="ops-row"><div><strong>登录邮件提醒</strong><p>{{ d.can_email ? '登录后发送提醒至已验证邮箱' : '需已验证邮箱，且站点已启用邮件服务' }}</p></div>
-          <n-switch :disabled="busy || (!d.login_email && !d.can_email)" :value="d.login_email" @update:value="enabled => update('PUT','login-email',{enabled})"/></div>
-      </section>
-      <section class="console-panel ops-panel">
-        <div class="ops-line"><h3>个人操作记录</h3><n-select v-model:value="days" :options="rangeOptions" @update:value="reload" style="width:150px"/></div>
-        <div v-for="e in d.events" class="ops-row" :key="e.id">
-          <div><b>{{ e.action }}</b><p>{{ e.item }}</p></div><span>操作人 #{{ e.actor_id }}</span><time>{{ when(e.at) }}</time>
-        </div>
-        <n-empty v-if="!d.events?.length" description="所选时间内暂无记录"/>
-        <n-button v-if="d.more" :loading="busy" @click="more">查看更多</n-button>
-      </section>
-      <section class="console-panel ops-panel">
-        <div class="ops-line"><h3>已同意的协议</h3></div>
-        <details class="ops-terms" v-for="v in d.terms" :key="v.id">
-          <summary>{{ v.title }} · 第 {{ v.id }} 版 · {{ when(v.accepted_at) }} 同意</summary><p>{{ v.content }}</p>
-        </details>
-        <p v-if="!d.terms?.length" class="catalog-meta">暂无协议确认记录</p>
-      </section>
-    </div></Load>`
-  };
   const Media = {
     components:{Load,Ic},
     setup() {
@@ -4839,7 +4791,7 @@ ${meterNotice}
     </div></Load>`
   };
 
-  window.BitPortalPages = { Load, useFetch, Security, Media, usdDetail,
+  window.BitPortalPages = { Load, useFetch, Media, usdDetail,
     Dashboard: Dashboard, Keys: Keys, Usage: Usage, Wallet: Wallet, Funds, settlementLink,
     Billing: Billing, Invite: Invite, Share: Share, Leaderboard: Leaderboard,
     Profile: Profile, Plaza: Plaza, ChannelStatus,
@@ -5131,41 +5083,119 @@ ${meterNotice}
   };
 
   const ReferralPanel = {
-    components:{Load},emits:["transferred"],
+    props:["inv","link"],components:{Load,Ic:window.BitPortal.Ic},emits:["transferred"],
     setup(_, {emit}){
-      const d=ref({}),busy=ref(false);
-      const fetch=useFetch(()=>api("GET","/referrals"), result=>{
+      const d=ref({}),busy=ref(false),progress=ref(""),problem=ref("");
+      const {signal,currentSession}=usePageSession();
+      const fetch=useFetch(()=>api("GET","/referrals",undefined,{signal}), result=>{
         restoreRowIds(result.rebates, ["id","revision","ledger_id"]);
         for (const task of result.tasks) restoreRecordIds(task, ["revision","ledger_id"]);
         d.value=result;
       });
       const canTransfer=r=>r.amount>0 && !r.reversed_at && !r.ledger_id;
-      const transfer=async r=>{
-        if(busy.value || !canTransfer(r)) return;
+      const available=computed(()=>(d.value.rebates || []).filter(canTransfer));
+      const percent=value=>Number((value*100).toFixed(8));
+      const rate=computed(()=>d.value.rule?.rate ?? percent(d.value.recharge_default?.rate || 0));
+      // Each rebate is an idempotent transfer. Stop at the first uncertain result
+      // and refresh from the ledger before offering the remaining rows again.
+      const transfer=async (row)=>{
+        const targets=row ? (canTransfer(row)?[row]:[]) : available.value;
+        if(busy.value || !targets.length || !currentSession()) return;
         busy.value=true;
+        problem.value="";
+        let done=0;
         try{
-          await api("POST","/referrals/"+r.id+"/transfer",{});
-          msg.success("返利已转入余额");refreshBalance();await fetch.reload();emit("transferred");
-        }catch(e){msg.error(e.message);}finally{busy.value=false;}
+          for (const r of targets) {
+            if (!currentSession()) return;
+            progress.value="正在转入 "+(done+1)+" / "+targets.length;
+            await api("POST","/referrals/"+r.id+"/transfer",{},{signal});
+            done++;
+          }
+          if (currentSession()) msg.success("返利已转入余额");
+        }catch(e){
+          if (currentSession()) problem.value="已确认转入 "+done+" / "+targets.length+" 笔。"+e.message+"。请核对入账记录，再转入剩余额度。";
+        }finally{
+          if(currentSession()){
+            refreshBalance();
+            await fetch.reload();
+            if(currentSession()) emit("transferred");
+          }
+          busy.value=false;
+          progress.value="";
+        }
       };
-      return {d,transfer,canTransfer,busy,triggerName,money,absTime,...fetch};
+      const confirmTransfer=row=>{
+        if(busy.value || !currentSession()) return;
+        const count=row?1:available.value.length, amount=row?row.amount:d.value.available;
+        if (!count || !amount) return;
+        window.BitPortal.dlg.warning({title:"返利额度转余额",
+          content:"确认将 "+count+" 笔返利共 "+money(amount)+" 转入账户余额？",
+          positiveText:"确认转入",negativeText:"取消",onPositiveClick:()=>transfer(row)});
+      };
+      return {d,transfer,confirmTransfer,canTransfer,available,busy,progress,problem,
+        copy:window.BitPortal.copy,rate,percent,triggerName,money,absTime,...fetch};
     },
-    template:`<Load :loading="loading" :error="error" :on-retry="reload">
-      <section class="console-panel ops-panel" v-if="d.rule">
-        <div class="ops-line"><h3>邀请奖励与充值返利</h3><b>可转入 {{money(d.available)}}</b></div>
-        <p class="console-section-note">有效邀请按绑定时的奖励设置结算。当前触发条件为{{triggerName[d.rule.trigger]}}，{{d.rule.rate==null?(d.recharge_default?'站点默认充值返利为 '+(d.recharge_default.rate*100)+'%，'+(d.recharge_default.first_only?'仅限首次充值。':'符合条件时直接入账。'):'充值返利未开启。'):'新充值返利比例为 '+d.rule.rate+'%。'}}<span v-if="d.consumption">符合条件的消费按 {{Number((d.consumption.rate*100).toFixed(8))}}% 分成。</span></p>
+    template:`<Load :loading="loading" :loaded="!!d.rule" :error="error" :on-retry="reload">
+    <div v-if="d.rule" class="console-page-stack">
+      <section class="referral-stats" aria-label="邀请统计">
+        <article class="console-panel"><span class="referral-icon">
+          <Ic name="percent" :size="21"/>
+        </span><div>我的返利比例<b>{{ rate }}<small>%</small></b><span>朋友充值时，你享的比例</span></div></article>
+        <article class="console-panel"><span class="referral-icon"><Ic name="users" :size="21"/></span><div>邀请人数<b>{{ inv.invitees }}</b></div></article>
+        <article class="console-panel"><span class="referral-icon"><Ic name="wallet" :size="21"/></span><div>可转返利额度<b>{{ money(d.available) }}</b></div></article>
+        <article class="console-panel"><span class="referral-icon"><Ic name="coins" :size="21"/></span><div>历史返利额度<b>{{ money(d.historical) }}</b></div></article>
+      </section>
+      <section class="console-panel">
+        <div class="referral-share">
+          <div><strong>我的邀请码</strong>
+            <div><code>{{inv.aff_code || '—'}}</code>
+              <n-button size="small" :disabled="!inv.aff_code" @click="copy(inv.aff_code,'已复制邀请码')">
+                <template #icon><Ic name="copy" :size="15"/></template>复制邀请码</n-button></div>
+          </div>
+          <div><strong>邀请链接</strong>
+            <div><code>{{inv.aff_code?link:'—'}}</code>
+              <n-button size="small" :disabled="!inv.aff_code" @click="copy(link,'已复制邀请链接')">
+                <template #icon><Ic name="copy" :size="15"/></template>复制链接</n-button></div>
+          </div>
+        </div>
+        <div class="referral-guide">
+          <strong>使用说明</strong>
+          <ol>
+            <li>将邀请码或邀请链接分享给新用户。<span v-if="inv.require_invite">邀请制注册还需要一次性注册邀请码。</span>
+              <span v-if="inv.original_code && inv.original_code!==inv.aff_code">原码 {{inv.original_code}} 仍然有效。</span>
+              <span v-if="inv.registration_policy?.closed">当前站点已暂停注册。</span></li>
+            <li v-if="rate">被邀请用户{{d.recharge_default?.first_only && d.rule.rate==null?'首次':''}}充值后，你可获得 {{rate}}% 的返利额度。</li>
+            <li v-else>当前未开启充值返利，邀请关系仍会记录。</li>
+            <li v-if="d.rule.rate==null && rate">充值返利直接转入账户余额。</li>
+            <li v-else-if="rate || available.length">可转返利额度可随时转入账户余额。</li>
+            <li v-if="inv.reward_policy?.enabled">受邀用户完成{{triggerName[d.rule.trigger]}}后，按绑定时的规则发奖。当前每人 {{money(inv.reward_policy.amount)}}，已奖励 {{inv.rewarded_invitees}} 人{{inv.reward_policy.max_invitees?'，上限 '+inv.reward_policy.max_invitees+' 人':'，不限人数'}}。
+              <n-tag v-if="inv.reward_policy.max_invitees && inv.rewarded_invitees>=inv.reward_policy.max_invitees" type="warning" size="small">已达奖励上限</n-tag></li>
+            <li v-if="d.consumption">符合条件的消费按 {{percent(d.consumption.rate)}}% 分成。</li>
+          </ol>
+        </div>
+      </section>
+      <section class="console-panel">
+        <div class="referral-transfer">
+          <div><h3 class="console-section-title">返利额度转余额</h3><p>将当前可用返利额度一键转入账户余额</p>
+            <p v-if="!available.length" class="referral-empty">当前没有可转入额度</p></div>
+          <n-button type="primary" :disabled="!available.length || busy" :loading="busy" @click="confirmTransfer()">
+            <template #icon><Ic name="coins" :size="17"/></template>{{ progress || '转入余额' }}</n-button>
+        </div>
+        <n-alert v-if="problem" type="warning" role="alert">{{problem}}</n-alert>
+        <details v-if="d.rebates.length" class="sale-info"><summary>充值返利明细 · {{d.rebates.length}}</summary>
         <div v-for="r in d.rebates" :key="r.id" class="ops-row">
           <div><b>返利 #{{r.id}} · {{money(r.amount)}}</b><p>{{absTime(r.created_at)}} · {{r.rate}}% · 规则 #{{r.revision}}</p></div>
           <span v-if="r.reversed_at">已冲回</span><span v-else-if="r.ledger_id">已转入 · 流水 #{{r.ledger_id}}</span>
-          <n-button v-else-if="canTransfer(r)" type="primary" size="small" :loading="busy" @click="transfer(r)">转入余额</n-button>
+          <n-button v-else-if="canTransfer(r)" size="small" :disabled="busy" @click="confirmTransfer(r)">转入此笔</n-button>
           <span v-else>无可转入金额</span>
-        </div>
-        <details class="sale-info"><summary>邀请任务 · {{d.tasks.length}}</summary>
+        </div></details>
+        <details v-if="d.tasks.length" class="sale-info"><summary>邀请任务 · {{d.tasks.length}}</summary>
           <div v-for="(r,i) in d.tasks" :key="i" class="ops-row">
             <div>{{triggerName[r.trigger]}} · {{money(r.amount)}}<p>{{absTime(r.created_at)}} · 规则 #{{r.revision}}</p></div>
             <span>{{({waiting:'等待触发',credited:'已入账',capped:'已达奖励上限'})[r.result]}} {{r.ledger_id?'· 流水 #'+r.ledger_id:''}}</span>
           </div></details>
-      </section></Load>`
+      </section>
+    </div></Load>`
   };
   window.BitCommerce={Subscriptions,Checkout,ReferralPanel,PlanRecord,PlanInfo,money,status,sources,names,channels,triggerName};
 })();
@@ -5174,7 +5204,7 @@ ${meterNotice}
 (function () {
   "use strict";
   const {ref,reactive,computed} = Vue;
-  const {api,msg,qs,absTime,download} = window.BitPortal;
+  const {api,msg,qs,absTime,download,Ic,usePageSession} = window.BitPortal;
   const {money,channels} = window.BitCommerce;
   const {Load,useFetch} = window.BitPortal;
   const kinds={all:"全部记录",ticket:"客服工单",refund:"退款工单",invoice:"发票",dispute:"计费争议",
@@ -5189,7 +5219,9 @@ ${meterNotice}
     submit:"提交复核",approve:"审核通过",reject:"驳回",execute:"执行模拟退款",query:"查原退款结果",
     result:"渠道结果",issue:"开具测试票据",red:"整张红冲",reissue:"申请重开",correct:"追加更正",
     evidence:"提交举证",win:"登记胜诉",lose:"登记败诉"};
-  const names={payment:"支付与余额",subscription:"订阅",model:"调用问题",security:"账号安全",invoice:"票据",exit:"退出服务",other:"其他"};
+  const topics={quota:"额度问题",platform:"平台错误",ui:"界面问题",api:"API错误",refund:"退款申请",account:"账户问题",other:"其他问题"};
+  const names={payment:"支付与余额",subscription:"订阅",model:"调用问题",security:"账号安全",invoice:"票据",exit:"退出服务",...topics};
+  const progress={processing:"平台处理中",reply:"等待你回复",done:"已处理",withdrawn:"已撤回"};
   const diff={missing:"漏单",amount:"金额差",duplicate:"重复回执",unfulfilled:"已付未履约",other:"其他"};
   const levels={low:"低",normal:"普通",high:"高",urgent:"紧急"};
   const policy={unused:"未消费本金",duplicate:"重复付款",unauthorized:"非本人支付",failure:"履约失败",platform:"平台原因",contract:"约定退款"};
@@ -5201,22 +5233,32 @@ ${meterNotice}
   const scopeLabel = o=>!o.verified?"付款凭据不完整":o.lock?kinds[o.lock]+"占用":
     o.kind!=="recharge"?"订阅付款":o.unused?("未消费 "+money(o.unused)):"已消费或已退";
   const Center={
-    props:["tab","permissions","manage"],
-    components:{Load},
+    props:["tab","permissions","manage","invoice"],
+    components:{Load,Ic},
     setup(props) {
       const staff=props.tab==="desk";
+      const invoice=!staff&&!!props.invoice;
+      const {signal,currentSession}=usePageSession();
       const p=new URLSearchParams(location.hash.split("?")[1]||"");
-      const kind=ref(p.get("kind")||"all"),offset=ref(Math.max(0,Number(p.get("offset"))||0));
+      const kind=ref(invoice?"invoice":p.get("kind")||"all"),offset=ref(Math.max(0,Number(p.get("offset"))||0));
       const filter=reactive({q:p.get("q")||"",owner:p.get("owner")||"",state:p.get("state")||"",
         category:p.get("category")||"",batch:p.get("batch")||"",uid:p.get("uid")||"",org_id:p.get("org_id")||null,pending:p.has("pending")});
+      if(!staff) Object.assign(filter,{title:p.get("title")||"",status:p.get("status")||"",unread:p.get("unread")==="1"?1:null});
       const list=ref({items:[],kinds:[],permissions:[]}),basis=ref(null),item=ref(null),panel=ref(false);
       const busy=ref(false),form=ref({}),file=ref(null),action=ref(""),feedback=ref(""),audit=ref(null);
+      const images=ref([]),picker=ref(null),docPicker=ref(null),detailBusy=ref(false),listPane=ref(null),bodyPane=ref(null);
+      const noun=invoice?"开票申请":"工单";
+      const pageCount=computed(()=>Math.max(1,Math.ceil((list.value.total||0)/20)));
+      const statusOptions=opts({"":"全部"+noun,...progress});
+      const emptyHint=computed(()=>filter.title||filter.q||filter.status||filter.unread||(!invoice&&kind.value!=="all"));
       const isSource=computed(()=>staff && kind.value==="sources");
       const createKinds=computed(()=>(staff ? list.value.permissions.includes("prepare_case")
-        ? list.value.kinds.filter(k=>["invoice","difference","complaint","chargeback"].includes(k)) : [] : list.value.kinds).filter(k=>k!=="invoice"||window.BitSite.features.invoices!==false));
+        ? list.value.kinds.filter(k=>["invoice","difference","complaint","chargeback"].includes(k)) : [] :
+        list.value.kinds.filter(k=>invoice?k==="invoice":k!=="invoice")).filter(k=>k!=="invoice"||window.BitSite.features.invoices!==false));
       const tabs=computed(()=>[...(staff?["sources"]:[]),...(list.value.kinds.length?["all",...list.value.kinds]:[])]);
       const entry=computed(()=>createKinds.value.includes(kind.value)?kind.value:createKinds.value[0]);
       const current=computed(()=>item.value?.kind||form.value.kind);
+      const composing=computed(()=>!staff&&!item.value&&current.value==="ticket");
       const can=perm=>list.value.permissions?.includes(perm);
       const selected=computed(()=>basis.value?.items.find(o=>o.out_trade_no===form.value.order_no));
       const available=computed(()=>form.value.order_no?selected.value?.refundable||0:basis.value?.refundable||0);
@@ -5230,20 +5272,20 @@ ${meterNotice}
       const fileAllowed=computed(()=>item.value?["reply","ask","note","evidence","resolve","explain"].includes(action.value):current.value!=="invoice");
       const internal=computed(()=>["note","assign","priority","classify","draft","withdraw","evidence","win","lose","execute","query"].includes(action.value));
       const isAmount=computed(()=>["correct","draft"].includes(action.value)||(!item.value&&["chargeback","refund"].includes(current.value)));
-      const actionTitle=a=>!staff&&a==="reply"?"补充材料":verbs[a]||a;
+      const actionTitle=a=>!staff&&a==="reply"?"回复":!staff&&a==="close"&&item.value?.state!=="resolved"?"撤回工单":verbs[a]||a;
       let query={...filter},generation=0,first=true;
       let detailVersion=0, auditVersion=0;
-      const invalidateDetail=()=>{detailVersion++;auditVersion++;audit.value=null;};
+      const invalidateDetail=()=>{detailVersion++;auditVersion++;audit.value=null;detailBusy.value=false;images.value=[];};
       Vue.onUnmounted(()=>{generation++;invalidateDetail();});
       const permalink=()=>{
-        const path=(staff?"#/ops":"#/support")+qs({tab:staff?"desk":null,kind:kind.value,...query,
+        const path=(staff?"#/ops":invoice?"#/invoice":"#/support")+qs({tab:staff?"desk":null,kind:invoice?null:kind.value,...query,
           pending:query.pending?1:null,offset:offset.value||null,id:item.value?.id}, {keepAll:true});
         history.replaceState(history.state,"",path);
       };
       const readBasis=async()=>{
         const uid=form.value.uid;
         if (staff && !uid) return;
-        const response=await api("GET",staff?"/ops/desk/basis?uid="+uid:"/service/basis");
+        const response=await api("GET",staff?"/ops/desk/basis?uid="+uid:"/service/basis",undefined,{signal});
         if(!staff || form.value.uid===uid) basis.value=response;
       };
       const checkBuyer=async()=>{
@@ -5256,21 +5298,30 @@ ${meterNotice}
         if(refresh) await fetch.reload();
         if(version!==detailVersion) return;
         feedback.value="";action.value="";file.value=null;form.value={};
-        item.value=null;
+        item.value=null;detailBusy.value=true;
         try {
-          const r=await api("GET","/service/cases/"+id+qs({staff}));
+          const r=await api("GET","/service/cases/"+encodeURIComponent(id)+qs({staff}),undefined,{signal});
           if(version!==detailVersion) return;
+          if(!staff && (r.kind==="invoice")!==invoice) {
+            location.replace((invoice?"#/support":"#/invoice")+qs({id:r.id}));
+            return;
+          }
           item.value=r;panel.value=true;
           const row=list.value.items.find(v=>v.id===r.id && !v.source);
           if(row) row.unread=false;
           permalink();
+          if(!staff) {
+            if(query.unread) fetch.reload();
+            Vue.nextTick(()=>bodyPane.value?.parentElement?.scrollTo(0,0));
+          }
           return item.value;
         } catch(e) { if(version===detailVersion){panel.value=false;msg.error(e.message);} }
+        finally {if(version===detailVersion) detailBusy.value=false;}
       };
-      const close=()=>{invalidateDetail();panel.value=false;item.value=null;action.value="";file.value=null;feedback.value="";permalink();};
+      const close=()=>{invalidateDetail();panel.value=false;item.value=null;action.value="";file.value=null;feedback.value="";form.value={};permalink();};
       const blank=()=>({note:"",amount:null,buyer:"",assignee:null,policy:"unused",priority:"normal"});
       const choose=a=>{
-        action.value=a;feedback.value="";file.value=null;
+        action.value=a;feedback.value="";file.value=null;images.value=[];
         form.value={...blank(),topic:item.value.topic||"",priority:item.value.priority||"normal",buyer:item.value.invoice?.buyer||"",
           amount:a==="draft"?item.value.decision?.amount||item.value.limit||null:null,
           policy:item.value.decision?.policy||"unused"};
@@ -5291,12 +5342,20 @@ ${meterNotice}
           amount:null,orders:k==="invoice" && basis.value?.items.some(o=>o.out_trade_no===number&&o.billable)?[number]:[],
           submission:Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")};
         panel.value=true;
+        if(!staff) Vue.nextTick(()=>bodyPane.value?.parentElement?.scrollTo(0,0));
       };
       const fetch=useFetch(async()=>{
         const gen=++generation;
-        const base=await api("GET","/service/cases"+qs({staff,...(isSource.value?{}:query),
-          kind:isSource.value?"":kind.value,offset:offset.value}, {keepAll:true}));
+        const read=()=>api("GET","/service/cases"+qs({staff,...(isSource.value?{}:query),
+          exclude_invoice:!staff&&!invoice?1:null,kind:isSource.value?"":kind.value,offset:offset.value}, {keepAll:true}),undefined,{signal});
+        let base=await read();
         if(gen!==generation) return;
+        if(!staff&&offset.value&&offset.value>=base.total) {
+          offset.value=Math.max(0,Math.floor((base.total-1)/20)*20);
+          permalink();
+          if(base.total) base=await read();
+          if(gen!==generation) return;
+        }
         list.value=base;
         if(staff&&!base.kinds.length) kind.value="sources";
         if (isSource.value) {
@@ -5310,16 +5369,17 @@ ${meterNotice}
         }
         if(first) {
           first=false;
-          if(p.has("id")) await view(Number(p.get("id")));
-          else if(p.has("create")&&createKinds.value.includes(kind.value)) start(kind.value,true);
+          if(p.has("id")) await view(p.get("id"));
+          else if((p.has("create")||(invoice&&!base.total))&&createKinds.value.includes(kind.value)) start(kind.value,true);
         }
       });
-      const search=(n=0)=>{offset.value=n;query={...filter};permalink();fetch.reload();};
+      const search=(n=0)=>{offset.value=n;query={...filter};permalink();listPane.value?.scrollTo(0,0);fetch.reload();};
       const switchTab=k=>{
         if(staff && (k==="sources")!==isSource.value){
           location.hash="#/ops?tab=desk&kind="+encodeURIComponent(k);
           return;
         }
+        if(!staff) Object.assign(filter,{title:"",status:"",unread:null});
         kind.value=k;Object.assign(filter,{q:"",uid:"",org_id:null,state:"",owner:"",category:"",batch:"",pending:false});search();
       };
       const getFile=(path,name)=>download("/service/cases/"+item.value.id+"/"+path+qs({staff}),name).catch(e=>msg.error(e.message));
@@ -5341,6 +5401,21 @@ ${meterNotice}
         if(tab==="funds") params.uid=r.user_id;
         return "#/ops"+qs(params);
       };
+      const addImages=files=>{
+        if(busy.value||!files.length) return;
+        const picked=Array.from(files);
+        if(picked.length+images.value.length>5) return msg.warning("最多添加 5 张图片");
+        if(picked.some(f=>!f.size||f.size>2097152||!/[.](png|jpe?g|webp)$/i.test(f.name)))
+          return msg.warning("请选择 PNG、JPG 或 WebP 图片，每张不超过 2 MB");
+        if(file.value) return msg.warning("请先移除文档再添加图片");
+        images.value.push(...picked);
+      };
+      const pasteImages=event=>{
+        const files=event.clipboardData?.files;
+        if(staff||!fileAllowed.value||!files?.length) return;
+        event.preventDefault();
+        addImages(files);
+      };
       const upload=f=>new Promise((resolve,reject)=>{
         if(f.size>2097152 || !f.size) return reject(new Error("请选择不超过 2 MB 的非空文件"));
         const reader=new FileReader();
@@ -5349,8 +5424,8 @@ ${meterNotice}
         reader.readAsDataURL(f);
       });
       const submit=async()=>{
-        if(busy.value) return;
-        const f=form.value,r=item.value,a=action.value;
+        if(busy.value||!currentSession()) return;
+        const f=form.value,r=item.value,a=action.value,version=detailVersion;
         busy.value=true;feedback.value="";
         try {
           let payload;
@@ -5359,56 +5434,96 @@ ${meterNotice}
           } else {
             payload={...f,balance:f.kind==="refund"&&!f.order_no};
             for(const key of ["order_no","request_id","external"]) if(!payload[key]) delete payload[key];
+            if(composing.value&&(!f.title.trim()||!f.note.trim())) throw new Error("请填写工单主题和问题详情");
             if(f.kind==="refund"&&(!f.amount||f.amount>available.value))
               throw new Error("请填写不超过可退本金的金额，凭据有疑问可另提客服工单。");
             if(f.kind==="invoice"&&!f.orders.length) throw new Error("请勾选可用于开票的实付订单");
           }
           if(fileAllowed.value && file.value) payload.file=await upload(file.value);
-          const result=await api("POST",(staff?"/ops/desk":"/service")+"/cases"+(r?"/"+r.id+"/actions":""),payload);
+          if(fileAllowed.value && images.value.length) payload.files=await Promise.all(images.value.map(upload));
+          if(version!==detailVersion||!currentSession()) return;
+          const result=await api("POST",(staff?"/ops/desk":"/service")+"/cases"+(r?"/"+r.id+"/actions":""),payload,{signal});
+          if(version!==detailVersion||!currentSession()) return;
           msg.success(result.ids?.length>1?"已按币种拆分为 "+result.ids.length+" 笔，请逐项查看":"已保存，请查看最新处理记录");
+          if(!r&&!staff) {
+            kind.value=invoice?"invoice":"all";offset.value=0;
+            Object.assign(filter,{q:"",title:"",status:"",unread:null,pending:false,state:"",category:""});
+            query={...filter};
+          }
           await fetch.reload();
-          await view(result.id);
-        } catch(e){feedback.value=e.message;}
+          if(version===detailVersion&&currentSession()) await view(result.id);
+        } catch(e){if(version===detailVersion&&currentSession())feedback.value=e.message;}
         finally {busy.value=false;}
       };
       return {staff,kind,filter,offset,list,item,basis,panel,busy,form,file,feedback,audit,can,createKinds,tabs,entry,current,
+        noun,progress,topics,statusOptions,emptyHint,detailBusy,pageCount,composing,images,picker,docPicker,listPane,bodyPane,addImages,pasteImages,
         isSource,selected,available,invoiceTotal,internal,isAmount,fileAllowed,action,actionTitle,scopeLabel,levels,names,
         policy,states,kinds,verbs,campaigns,diff,channels,stateName,sources,opts,money,absTime,start,primary,view,choose,search,
         switchTab,checkBuyer,link,getFile,document,logs,submit,close,...fetch};
     },
     template:`
-<div class="ops-stack case-center">
-  <section v-if="!staff && basis" class="console-panel ops-panel">
-
-    <div class="ops-line case-head">
-      <div class="heading-line">
-        <h3>可退实付本金</h3><strong class="case-total">{{money(basis.refundable)}}</strong>
-        <InfoTip label="退款明细">
-          <div class="funds-list">
-            <div><span>未消费本金</span><b>{{money(basis.principal)}}</b></div>
-            <div><span>专项赠款</span><b>{{money(basis.gift)}}</b></div>
-            <div><span>其他不可退余额</span><b>{{money(basis.other)}}</b></div>
-            <div><span>售后冻结</span><b>{{money(basis.frozen)}}</b></div>
-          </div>
-          仅退未消费的充值本金。赠送、兑换和无法核实的入账不计入本金。
-        </InfoTip>
+<div :class="staff?'ops-stack case-center':'ticket-workspace'">
+  <div :class="staff?'ops-stack':['console-panel','ticket-desk',{'is-reading':panel||detailBusy}]">
+  <aside v-if="!staff" class="ticket-sidebar">
+    <header>
+      <div class="ticket-line">
+        <h3 class="console-section-title">{{invoice?'开票申请':'我的工单'}}</h3>
+        <span aria-live="polite">已加载 {{list.items.length}} 条{{noun}}</span>
       </div>
-      <n-button type="primary" @click="start('refund')" :disabled="!basis.refundable">提交退款工单</n-button>
+      <form class="ticket-line" @submit.prevent="search()">
+        <n-input :value="filter.title||filter.q" @update:value="v=>{filter.q='';filter.title=v}" @clear="filter.title=filter.q='';search()"
+          clearable size="small" :placeholder="invoice?'搜索开票申请':'搜索工单主题'" :input-props="{'aria-label':'搜索'+noun}"/>
+        <n-button attr-type="submit" size="small" secondary :loading="loading">搜索</n-button>
+      </form>
+      <div class="ticket-line">
+        <n-select size="small" :value="filter.status" :options="statusOptions" :aria-label="noun+'状态'"
+          @update:value="v=>{filter.status=v;search()}"/>
+        <n-button size="small" :type="filter.unread?'primary':'default'" secondary :aria-pressed="!!filter.unread"
+          @click="filter.unread=filter.unread?null:1;search()">仅未读</n-button>
+        <n-button size="small" secondary :loading="loading" :aria-label="'刷新'+noun" @click="reload">
+          <template #icon><Ic name="refresh" :size="17"/></template>
+        </n-button>
+      </div>
+      <div v-if="!invoice&&kind!=='all'" class="ticket-line">
+        <span>{{kinds[kind]}}</span><n-button text size="tiny" @click="switchTab('all')">查看全部工单</n-button>
+      </div>
+    </header>
+    <div class="ticket-list" ref="listPane">
+      <Load :loading="loading" :error="error" :on-retry="reload">
+        <div class="ticket-blank" v-if="!list.items.length">
+          <span class="ticket-icon"><Ic :name="invoice?'invoice':'headset'" :size="27"/></span>
+          <strong>{{emptyHint?'没有匹配的'+noun:'这里还没有'+noun}}</strong>
+          <n-button v-if="emptyHint" text type="primary" @click="switchTab(invoice?'invoice':'all')">清空筛选</n-button>
+          <p v-else-if="invoice">选择可开票的实付订单，提交后在这里查看进度。</p>
+          <p v-else>遇到问题时点击“新建工单”，<br>客服回复会显示在这里。</p>
+        </div>
+        <button v-for="r in list.items" :key="r.id" type="button" class="ticket-row" :aria-current="item?.id===r.id?'true':undefined"
+          :disabled="busy" @click="view(r.id)">
+          <span class="ticket-line"><span>#{{r.id}} · {{kinds[r.kind]}}</span><b v-if="r.unread" class="case-new">未读</b></span>
+          <strong>{{r.title||kinds[r.kind]}}</strong>
+          <span class="ticket-line">
+            <span>{{r.kind==='ticket'?(progress[r.status]||stateName(r.state)):stateName(r.state)}}</span>
+            <time>{{absTime(r.updated_at).slice(5,16)}}</time>
+          </span>
+        </button>
+      </Load>
     </div>
-    <p>仅支持模拟支付。提交复核时重新核算并冻结金额，审核通过后按原单模拟退回。</p>
-    <p v-if="basis.reserved || basis.manual_frozen" class="console-section-note">已扣除在途预占 {{money(basis.reserved)}} 和手工冻结 {{money(basis.manual_frozen)}}，同一笔付款有售后占用时暂不可再申请。</p>
-    <p v-if="!basis.verified_history" role="alert">历史流水不连续，暂无法确认可退本金，请提交客服工单核对。</p>
-    <details class="sale-info" v-if="basis.items.length"><summary>查看实付订单与占用情况 · {{basis.items.length}} 笔</summary>
-      <div class="ops-row" v-for="o in basis.items" :key="o.id">
-        <div><b>{{o.out_trade_no}}</b><p>{{absTime(o.completed_at)}} · {{channels[o.provider]||o.provider}}</p></div>
-        <div>{{scopeLabel(o)}}<p>可退 {{money(o.refundable)}} · 已退或扣回 {{money(o.refunded)}}</p></div>
-        <div>可开票 {{o.billable}} {{o.unit}}<p>实收 {{o.pay_amount??'—'}} {{o.unit}}</p></div>
+    <footer class="ticket-line">
+      <span>总计　{{list.total||0}}</span>
+      <div class="ticket-line">
+        <n-button size="small" secondary :disabled="!offset||loading" aria-label="上一页" @click="search(offset-20)">
+          <template #icon><Ic class="ticket-prev" name="chevronRight" :size="16"/></template>
+        </n-button>
+        <span>{{1+Math.floor(offset/20)}} / {{pageCount}}</span>
+        <n-button size="small" secondary :disabled="offset+20>=list.total||loading" aria-label="下一页" @click="search(offset+20)">
+          <template #icon><Ic name="chevronRight" :size="16"/></template>
+        </n-button>
       </div>
-    </details>
-  </section>
-  <section class="console-panel ops-panel">
+    </footer>
+  </aside>
+  <section v-else class="console-panel ops-panel">
     <div class="ops-line case-head">
-      <h3>{{isSource?(filter.q?'关联记录':'开放待办'):staff?'案件队列':'我的申请'}}</h3>
+      <h3>{{isSource?(filter.q?'关联记录':'开放待办'):'案件队列'}}</h3>
       <div class="ops-line">
         <n-button v-for="k in createKinds.filter(k=>staff||k!=='refund')" :key="k" size="small"
           :type="k===entry?'primary':'default'" @click="start(k)">{{staff&&k==='invoice'?'代录开票':campaigns[k]}}</n-button>
@@ -5455,12 +5570,57 @@ ${meterNotice}
         <n-button size="small" :disabled="offset+20>=list.total" @click="search(offset+20)">下一页</n-button></div>
     </Load>
   </section>
-  <n-modal :show="panel" @update:show="v=>!v && close()" :mask-closable="false" :closable="!busy"
-    :close-on-esc="!busy" preset="card" class="case-card" :bordered="false"
-    :title="item?kinds[item.kind]+' #'+item.id:(staff && current==='invoice'?'代录个人开票申请':campaigns[current])">
-    <div class="ops-stack" v-if="panel">
+  <component :is="staff?'n-modal':'section'" v-bind="staff?{
+      show:panel,maskClosable:false,closable:!busy,closeOnEsc:!busy,preset:'card',class:'case-card',bordered:false,
+      title:item?kinds[item.kind]+' #'+item.id:(current==='invoice'?'代录个人开票申请':campaigns[current])
+    }:{class:'ticket-main'}" @update:show="v=>!v&&close()">
+    <div v-if="!staff&&detailBusy" class="ticket-blank" role="status"><n-spin/></div>
+    <div v-else-if="!staff&&!panel&&kind!=='refund'" class="ticket-blank ticket-welcome">
+      <span class="ticket-icon"><Ic :name="invoice?'invoice':'headset'" :size="27"/></span>
+      <strong>选择一条{{noun}}</strong>
+      <n-button v-if="entry" type="primary" size="small" :disabled="busy" @click="start(entry)">
+        {{invoice?'申请开票':entry==='dispute'?'提出计费争议':'新建工单'}}</n-button>
+      <p v-else-if="!loading&&!error">当前无法新建{{noun}}</p>
+      <nav v-if="!invoice&&entry" aria-label="售后申请">
+        <n-button v-if="createKinds.includes('refund')" text size="tiny" @click="switchTab('refund')">可退本金与退款</n-button>
+        <n-button v-if="createKinds.includes('dispute')&&entry!=='dispute'" text size="tiny" @click="start('dispute')">计费争议</n-button>
+      </nav>
+    </div>
+    <div v-else-if="!staff" class="ticket-line ticket-toolbar">
+      <h2>{{item?kinds[item.kind]+' #'+item.id:composing?'把问题说清楚，我们一起解决':campaigns[current]||'退款工单'}}</h2>
+      <n-button text size="small" :disabled="busy" @click="panel?close():switchTab('all')">返回{{noun}}列表</n-button>
+    </div>
+  <section v-if="!staff && !detailBusy && basis && !item && (panel?current==='refund':kind==='refund')" class="console-panel ops-panel">
+
+    <div class="ops-line case-head">
+      <div class="heading-line">
+        <h3>可退实付本金</h3><strong class="case-total">{{money(basis.refundable)}}</strong>
+        <InfoTip label="退款明细">
+          <div class="funds-list">
+            <div><span>未消费本金</span><b>{{money(basis.principal)}}</b></div>
+            <div><span>专项赠款</span><b>{{money(basis.gift)}}</b></div>
+            <div><span>其他不可退余额</span><b>{{money(basis.other)}}</b></div>
+            <div><span>售后冻结</span><b>{{money(basis.frozen)}}</b></div>
+          </div>
+          仅退未消费的充值本金。赠送、兑换和无法核实的入账不计入本金。
+        </InfoTip>
+      </div>
+      <n-button v-if="!panel" type="primary" @click="start('refund')" :disabled="!basis.refundable">提交退款工单</n-button>
+    </div>
+    <p>仅支持模拟支付。提交复核时重新核算并冻结金额，审核通过后按原单模拟退回。</p>
+    <p v-if="basis.reserved || basis.manual_frozen" class="console-section-note">已扣除在途预占 {{money(basis.reserved)}} 和手工冻结 {{money(basis.manual_frozen)}}，同一笔付款有售后占用时暂不可再申请。</p>
+    <p v-if="!basis.verified_history" role="alert">历史流水不连续，暂无法确认可退本金，请提交客服工单核对。</p>
+    <details class="sale-info" v-if="basis.items.length"><summary>查看实付订单与占用情况 · {{basis.items.length}} 笔</summary>
+      <div class="ops-row" v-for="o in basis.items" :key="o.id">
+        <div><b>{{o.out_trade_no}}</b><p>{{absTime(o.completed_at)}} · {{channels[o.provider]||o.provider}}</p></div>
+        <div>{{scopeLabel(o)}}<p>可退 {{money(o.refundable)}} · 已退或扣回 {{money(o.refunded)}}</p></div>
+        <div>可开票 {{o.billable}} {{o.unit}}<p>实收 {{o.pay_amount??'—'}} {{o.unit}}</p></div>
+      </div>
+    </details>
+  </section>
+    <div class="ops-stack" v-if="panel&&!detailBusy" ref="bodyPane">
       <template v-if="item">
-        <div class="ops-line case-head"><strong>{{item.title}}</strong><n-tag>{{stateName(item.state)}}</n-tag>
+        <div class="ops-line case-head"><strong>{{item.title}}</strong><n-tag>{{!staff&&item.kind==='ticket'?(progress[item.status]||stateName(item.state)):stateName(item.state)}}</n-tag>
           <n-button size="small" secondary :disabled="busy" @click="view(item.id,true)">刷新详情</n-button></div>
         <div class="ops-inset">
           <p v-if="staff">{{item.user_id<0?'历史主体 #'+(-item.user_id):item.user_id?'用户 #'+item.user_id:'未匹配用户'}} · {{item.assignee?'处理人 #'+item.assignee:'未分配'}} · {{levels[item.priority]}}优先级</p>
@@ -5514,7 +5674,10 @@ ${meterNotice}
               <div class="case-text">{{e.note}}</div>
               <small v-if="staff&&e.details?.after!=null">{{names[e.details.before]||levels[e.details.before]||e.details.before||'未分配'}} → {{names[e.details.after]||levels[e.details.after]||e.details.after}}</small>
               <small v-if="staff&&e.details?.policy">{{policy[e.details.policy]}} · {{money(e.details.amount)}}</small>
-              <button v-if="e.name" class="ops-code" @click="getFile('files/'+e.id,e.name)">下载 {{e.name}} · {{Math.ceil(e.size/1024)}} KB</button>
+              <div v-if="e.files?.length" class="ops-line">
+                <button v-for="f in e.files" :key="f.id" class="ops-code" @click="getFile('files/'+f.id,f.name)">下载 {{f.name}} · {{Math.ceil(f.size/1024)}} KB</button>
+              </div>
+              <button v-else-if="e.name" class="ops-code" @click="getFile('files/'+e.id,e.name)">下载 {{e.name}} · {{Math.ceil(e.size/1024)}} KB</button>
             </li>
           </ol>
         </div>
@@ -5533,9 +5696,20 @@ ${meterNotice}
         </div>
         <p v-else class="console-section-note">当前阶段无需你操作。</p>
       </template>
-      <form class="ops-stack" v-if="!item || (action && action!=='claim')" @submit.prevent="submit">
+      <form :class="composing?'ticket-compose':'ops-stack'" v-if="!item || (action && action!=='claim')" @submit.prevent="submit" @paste="pasteImages">
+        <div class="ops-stack">
         <template v-if="!item">
-          <template v-if="current==='invoice'">
+          <template v-if="composing">
+            <label>工单主题<n-input v-model:value="form.title" :disabled="busy" maxlength="140"
+              placeholder="用一句话描述遇到的问题" :input-props="{'aria-label':'工单主题'}"/></label>
+            <label>问题分类<n-select v-model:value="form.category" :disabled="busy" :options="opts(topics)" aria-label="问题分类"/></label>
+            <div class="ticket-description">
+              <label>问题详情<n-input type="textarea" v-model:value="form.note" :disabled="busy" :rows="9" maxlength="3000"
+                :input-props="{'aria-label':'问题详情'}" placeholder="请描述发生时间、模型、请求 ID、预期结果与实际报错。提交前请遮盖敏感信息。"/></label>
+              <p>请勿上传密码、API 密钥、银行卡信息或私钥。</p>
+            </div>
+          </template>
+          <template v-else-if="current==='invoice'">
             <div v-if="staff" class="ops-line">
               <n-input-number v-model:value="form.uid" :min="1" :precision="0" :show-button="false" placeholder="用户 ID"
                 @update:value="basis=null;form.orders=[]"/>
@@ -5553,7 +5727,7 @@ ${meterNotice}
           </template>
           <template v-else>
             <label>主题<n-input v-model:value="form.title" placeholder="简要说明问题" maxlength="140"/></label>
-            <label v-if="['ticket','refund','difference'].includes(current)">问题类型
+          <label v-if="['ticket','difference'].includes(current)">问题类型
               <n-select v-model:value="form.category" :options="opts(current==='ticket'?names:diff)"/></label>
             <label v-if="staff">外部案件编号<n-input v-model:value="form.external" placeholder="同一来源请勿重复登记"/></label>
             <div v-if="current==='difference'" class="sale-fields">
@@ -5590,22 +5764,64 @@ ${meterNotice}
         <label v-if="current==='invoice'&&(!item||action==='reissue')">个人抬头<n-input v-model:value="form.buyer" maxlength="100" placeholder="个人姓名"/></label>
         <label v-if="isAmount">{{current==='refund'?'退款':current==='chargeback'?'拒付':'更正'}}金额 · USD
           <n-input-number v-model:value="form.amount" :show-button="false" placeholder="请输入金额" :min="0" :precision="8"/></label>
-        <label>{{item?'处理说明':current==='invoice'?'备注（可选）':'原始说明'}}
+        <label v-if="!composing">{{item?'处理说明':current==='invoice'?'备注（可选）':'原始说明'}}
           <n-input type="textarea" v-model:value="form.note" :rows="3" maxlength="3000"
             :placeholder="internal?'填写内部处理依据':'描述情况，请勿填写密码、完整密钥或银行卡号'"/></label>
-        <n-checkbox v-if="!staff && !item && current!=='invoice' && list.can_notify" v-model:checked="form.notify">有新回复时提醒我（发送到已验证邮箱，仅含查看链接）</n-checkbox>
-        <label v-if="fileAllowed">附件（可选） · TXT、PNG、JPG、PDF，最多 2 MB
+        <n-checkbox v-if="!staff && !composing && !item && current!=='invoice' && list.can_notify" v-model:checked="form.notify">有新回复时提醒我（发送到已验证邮箱，仅含查看链接）</n-checkbox>
+        <label v-if="fileAllowed&&staff">附件（可选） · TXT、PNG、JPG、PDF，最多 2 MB
           <input type="file" :key="action" accept=".png,.jpg,.jpeg,.txt,.pdf" @change="file=$event.target.files[0]"/></label>
+        <div v-else-if="fileAllowed" class="ticket-attachments">
+          图片附件
+          <div class="ticket-drop" @dragover.prevent @drop.prevent="addImages($event.dataTransfer.files)">
+            <input ref="picker" hidden type="file" multiple accept=".png,.jpg,.jpeg,.webp"
+              @change="addImages($event.target.files);$event.target.value=''"/>
+            <n-button size="small" secondary :disabled="busy||images.length>=5||!!file" @click="picker.click()">＋ 添加图片</n-button>
+            <span>支持点击、粘贴或拖放，PNG / JPG / WebP，最多 5 张，每张 2 MB。</span>
+            <div class="ticket-line" v-for="(f,i) in images" :key="i">
+              <span>{{f.name}} · {{Math.ceil(f.size/1024)}} KB</span>
+              <n-button text size="tiny" :disabled="busy" @click="images.splice(i,1)">移除</n-button>
+            </div>
+          </div>
+          <details v-if="!images.length" class="ticket-related">
+            <summary>改用文档附件</summary>
+            <label>单个 TXT 或 PDF，最多 2 MB
+              <input ref="docPicker" type="file" :disabled="busy" :key="action" accept=".txt,.pdf" @change="file=$event.target.files[0]||null"/></label>
+            <n-button v-if="file" text :disabled="busy" @click="file=null;docPicker.value=''">移除文档</n-button>
+          </details>
+        </div>
         <p v-if="feedback" role="alert" class="case-error">{{feedback}}</p>
         <div class="ops-line case-bottom">
-          <n-button :disabled="busy" @click="item?action='':close()">取消</n-button>
+          <span v-if="composing" class="console-section-note">客服回复会显示在我的工单中。</span>
+          <n-button v-else :disabled="busy" @click="item?action='':close()">取消</n-button>
           <n-button type="primary" attr-type="submit" :loading="busy"
-            :disabled="!item&&current==='refund'&&!available">{{item?'确认'+actionTitle(action):'确认提交'}}</n-button>
+            :disabled="!item&&current==='refund'&&!available">{{item?'确认'+actionTitle(action):composing?'提交工单':'确认提交'}}</n-button>
         </div>
+        </div>
+        <aside v-if="composing">
+          <div class="ops-inset">
+            <strong>提供这些，处理更高效</strong>
+            <p>尽量附上请求 ID 与报错截图。退款申请由人工核对，提交工单不会自动改变余额。</p>
+            <n-button v-if="form.category==='refund'&&createKinds.includes('refund')" text type="primary" size="small"
+              @click="start('refund')">按充值订单申请退款</n-button>
+          </div>
+          <section>
+            <strong>账户绑定邮箱</strong>
+            <p>{{list.email||'尚未绑定已验证邮箱'}}</p>
+            <n-checkbox v-if="list.can_notify" v-model:checked="form.notify" :disabled="busy">有新回复时发送邮件提醒</n-checkbox>
+            <p v-else>请在工单列表查看最新回复。{{list.email?'当前未开启工单邮件提醒。':''}}</p>
+          </section>
+          <details class="ticket-related" :open="!!(form.order_no||form.request_id)">
+            <summary>关联订单或请求</summary>
+            <label>订单号<n-input v-model:value="form.order_no" :disabled="busy" placeholder="完整订单号" maxlength="180"/></label>
+            <label>请求 ID<n-input v-model:value="form.request_id" :disabled="busy" placeholder="从调用日志复制" maxlength="180"/></label>
+            <label>期望结果<n-input v-model:value="form.expected" :disabled="busy" placeholder="希望如何处理" maxlength="600"/></label>
+          </details>
+        </aside>
       </form>
       <p v-else-if="feedback" role="alert" class="case-error">{{feedback}}</p>
     </div>
-  </n-modal>
+  </component>
+</div>
 </div>`
   };
   window.BitService={Center};

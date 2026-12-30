@@ -32,16 +32,13 @@
       itemTextColorActiveHover:primary, itemIconColorActiveHover:primary });
   }, {immediate:true});
 
-  P.ICONS.history = "M3 4v6h6M3.6 10a9 9 0 1 1 .1 4M12 7v5l4 2";
-  P.ICONS.overview = "M4 3h16a1.5 1.5 0 0 1 1.5 1.5v15A1.5 1.5 0 0 1 20 21H4a1.5 1.5 0 0 1-1.5-1.5v-15A1.5 1.5 0 0 1 4 3Zm7 0v18";
-  P.ICONS.coins = "M21 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0ZM6 10a6 6 0 1 0 8 8m-8-4 3 3m5-11h1v4";
   function groupNavigation(routes) {
     const groups = [
       ["工作空间", "dashboard", "keys", "usage"],
       ["模型与渠道", "plaza", "status"],
-      ["费用与套餐", "wallet", "subscriptions", "invite"],
+      ["费用与套餐", "wallet", "subscriptions", "invoice", "invite"],
       ["开发与集成", "playground", "media", "leaderboard", "orgs", "share"],
-      ["账户", "profile", "security", "support"],
+      ["账户", "profile", "support"],
     ];
     const positions = new Map();
     for (const [group,...keys] of groups) {

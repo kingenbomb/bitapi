@@ -13,7 +13,8 @@ fn templates() -> Value {
         "verify":["[{site}] 邮箱验证码 {code}","你的 {site} 验证码为 {code}，{minutes} 分钟内有效。请勿转发。"],
         "reset":["[{site}] 重置密码","请在 {minutes} 分钟内打开链接设置新密码，链接仅可用一次。\n{link}"],
         "test":["[{site}] SMTP 测试邮件","这是一封来自 {site} 的测试邮件。"],
-        "login":["账号登录提醒","账号刚刚登录。如非本人操作，请及时退出该设备并修改密码。\n{link}"],
+        "login":["账号登录提醒","账号刚刚登录。如非本人操作，请及时修改密码，使旧会话失效。\n{link}"],
+        "balance":["[{site}] 余额不足提醒","您的账户余额已低于提醒阈值，请及时查看钱包并充值。\n{link}"],
         "ticket":["你的工单有新回复","请登录控制台查看处理结果。\n{link}"],
         "alert":["模型服务状态变化","模型服务状态有变化，请进入后台核对。\n{link}"],
         "export":["个人资料包已生成","资料包已就绪，请在有效期内登录下载。\n{link}"]
@@ -26,7 +27,7 @@ pub fn preferences(c: &Connection) -> Result<Value> {
     for (k, parts) in templates().as_object().unwrap() {
         v["subjects"][k] = saved["subjects"].get(k).unwrap_or(&parts[0]).clone();
         v["bodies"][k] = saved["bodies"].get(k).unwrap_or(&parts[1]).clone();
-        if matches!(k.as_str(), "login" | "ticket" | "export" | "alert") {
+        if matches!(k.as_str(), "login" | "balance" | "ticket" | "export" | "alert") {
             v["reminders"][k] = json!(saved["reminders"][k].as_bool().unwrap_or(true));
         }
     }
@@ -104,7 +105,7 @@ pub fn view(c: &Connection, cx: &Call) -> Result<Value> {
         WHERE ?1='' OR kind=?1 ORDER BY id DESC LIMIT 20 OFFSET ?2",params![kind,cx.page().1])?;
     Ok(
         json!({"current":preferences(c)?,"configured":configured(&cfg),"history":history,"templates":templates(),
-        "names":{"verify":"邮箱验证","reset":"密码重置","test":"测试邮件","login":"登录提醒","ticket":"售后通知","alert":"服务告警","export":"资料导出"},
+        "names":{"verify":"邮箱验证","reset":"密码重置","test":"测试邮件","login":"登录提醒","balance":"余额不足提醒","ticket":"售后通知","alert":"服务告警","export":"资料导出"},
         "total":scalar(c,"SELECT count(*) FROM delivery_log WHERE ?1='' OR kind=?1",[kind])?,
         "failed":scalar(c,"SELECT count(*) FROM (SELECT state FROM delivery_log ORDER BY id DESC LIMIT 100) WHERE state='failed'",[])?}),
     )
@@ -287,7 +288,15 @@ pub fn login_preference(c: &Connection, u: &Value, b: &Value) -> Result<Value> {
         .ok_or_else(|| Error::bad("请设置是否发送登录邮件"))?;
     let uid = int(&u["id"]);
     write(c, |tx| {
-        if enabled && !can_notify(tx, u)? {
+        let current = one(
+            tx,
+            "SELECT email_verified_at FROM users WHERE id=? AND status='active'",
+            [uid],
+        )?;
+        if current.is_null() {
+            return Err(Error::unauthorized());
+        }
+        if enabled && !can_notify(tx, &current)? {
             return Err(Error::bad("需要已验证邮箱和已配置的邮件服务"));
         }
         tx.execute("INSERT INTO user_preferences(user_id,login_email) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET login_email=excluded.login_email",params![uid,enabled])?;

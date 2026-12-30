@@ -62,7 +62,7 @@ async function page(name, storage = new Map(), keys, rate) {
   };
   for(const file of ['chat-history','turn-bill','image-references'])vm.runInContext(read('ui/'+file+'.js'),context);
   const pages=read('portal-pages.js');
-  const source=pages.slice(pages.indexOf(name==='Media'?'  const Media = {':'  async function readSSE('),pages.indexOf(name==='Media'?'  window.BitPortalPages =':'  const Security ='));
+  const source=pages.slice(pages.indexOf(name==='Media'?'  const Media = {':'  async function readSSE('),pages.indexOf(name==='Media'?'  window.BitPortalPages =':'  const Media ='));
   const view=vm.runInContext(source+'\n'+name+'.setup()',context);
   for(const init of mounted)await init();
   await context.Vue.nextTick();

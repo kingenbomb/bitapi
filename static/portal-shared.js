@@ -516,120 +516,93 @@
   };
   /* 内联 SVG:一个名字一条 path,零依赖零额外请求,专供「图 + 文字」并排。 */
   const ICONS = {
-    compose: "M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6M16 5l3 3m1-4a2.1 2.1 0 0 1 0 3L12 15l-4 1 1-4 8-8a2.1 2.1 0 0 1 3 0Z",
-    spark: "M11 3c1 5.8 3.2 8 9 9-5.8 1-8 3.2-9 9-1-5.8-3.2-8-9-9 5.8-1 8-3.2 9-9Zm8-2v6m-3-3h6",
-    halt: "M6 6h12v12H6z",
-    list: "M8 6h13M8 12h13M8 18h13M3 6h.2M3 12h.2M3 18h.2",
-    puzzle: "M5 4h5a2 2 0 1 1 4 0h5v6a2 2 0 1 1 0 4v6h-6a2 2 0 1 0-4 0H4v-6a2 2 0 1 0 0-4V5z",
-    exportFile: "M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4",
-    info: "M12 11v5m0-8v.25M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
-    calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18m-13 5 2.5 2.5L16 13",
-    chat: "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4.2A3 3 0 0 1 3 15V7a3 3 0 0 1 3-3ZM8 9h8m-8 4h5",
-    headset: "M3 14v-2a9 9 0 0 1 18 0v5a4 4 0 0 1-4 4h-4M3 12h4v6H5a2 2 0 0 1-2-2Zm18 0h-4v6h3",
-    layers: "m12 3 10 5-10 5L2 8Zm-9.5 9L12 17l9.5-5m-19 4.5L12 21l9.5-4.5",
-    terminal: "m4 6 6 6-6 6m9 0h7",
-    arrowUpRight: "M6 18 18 6M6 6h12v12",
-    plug: "M5 9h14v2a7 7 0 0 1-14 0ZM9 3v6m6-6v6m-3 9v3",
-    pulse: "M3 12h4l2.5-7 4.5 14 2.5-7H21",
-    server: "M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1",
-    network: "M9 3h6v5H9V3Zm-6 13h6v5H3v-5Zm12 0h6v5h-6v-5ZM12 8v4m-6 4v-4h12v4",
-    users: "M15 20v-2a5 5 0 0 0-10 0v2m13-8a4 4 0 0 1 3 4v3M14 4a4 4 0 0 1 0 8M14 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
-    ticket: "M3 5h18v5a2 2 0 0 0 0 4v5H3v-5a2 2 0 0 0 0-4V5Zm12 0v3m0 3v2m0 3v3",
-    arrowRight: "M4 12h16m-6-6 6 6-6 6",
-    cacheRead: "M4 6.5c0-1.4 3.6-2.5 8-2.5s8 1.1 8 2.5S16.4 9 12 9 4 7.9 4 6.5Z" +
-      "m16 5.3c0 1.4-3.6 2.5-8 2.5s-8-1.1-8-2.5m16 5.2c0 1.4-3.6 2.5-8 2.5" +
-      "s-8-1.1-8-2.5M4 6.5V17m16-10.5V17",
-    cacheWrite: "M4.5 19.5h4L19 9a2.83 2.83 0 0 0-4-4L4.5 15.5v4Zm10-14 4 4",
-    clock: "M12 7.2V12l3.4 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
-    refresh: "M20 7v5h-5m5 0a8 8 0 1 0-2.3 5.7",
-    bolt: "M13.2 3 5.5 14h5.6l-.9 7 7.9-11h-5.7l.8-7Z",
-    dollar: "M12 3.2v17.6M15.8 7.4c0-1.6-1.7-2.4-3.8-2.4s-3.8.8-3.8 2.5S9.9 10 12 10" +
-      "s4 1 4 2.7-1.7 2.6-4 2.6-4-.9-4-2.6",
-    cube: "M20 7.1 12 3.2 4 7.1m16 0-8 3.9m8-3.9v9.8l-8 3.9m0-13.7L4 7.1m8 3.9v9.8" +
-      "M4 7.1v9.8l8 3.9",
-    doc: "M4 14.5h4l1.2 2.2h5.6L16 14.5h4M4 14.5l2.6-7A2 2 0 0 1 8.5 6h7a2 2 0 0 1 " +
-      "1.9 1.5l2.6 7v3.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3.5Z",
-    fire: "M12 20.8c3.6 0 6-2.3 6-5.4 0-3.9-3.4-5.3-2.9-9.2-2.4 1-3.9 2.9-3.9 4.9 0 " +
-      "0-1.4-1-1.4-2.9C7.9 9.7 6 11.6 6 15.4c0 3.1 2.4 5.4 6 5.4Z",
-    xCircle: "M9.4 9.4l5.2 5.2m0-5.2-5.2 5.2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
-    alert: "M12 9.5v3.6m0 3h.01M10.3 4.2 2.7 17.3a2 2 0 0 0 1.7 3h15.2a2 2 0 0 0 " +
-      "1.7-3L13.7 4.2a2 2 0 0 0-3.4 0Z",
-    tag: "M7.4 7.4h.01M3 12.6V5.4A2.4 2.4 0 0 1 5.4 3h7.2c.6 0 1.2.3 1.7.7l6 6a2.4 " +
-      "2.4 0 0 1 0 3.4l-6.8 6.8a2.4 2.4 0 0 1-3.4 0l-6-6c-.4-.5-.7-1.1-.7-1.7Z",
-    key: "M15.5 7.5a4 4 0 1 1-3.7 5.5H8.5v2.8H6v2.7H3v-3.5l8.8-8.8a4 4 0 0 1 3.7 1.3Z",
-    user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 0c-3.6 0-6.5 2.6-6.5 5.8V20h13v-2.2" +
-      "c0-3.2-2.9-5.8-6.5-5.8Z",
-    gift: "M4 11h16M4 11v8a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-8M4 11V8h16v3M12 20V8" +
-      "m0 0S11 4 8.5 4a2 2 0 0 0 0 4H12Zm0 0s1-4 3.5-4a2 2 0 0 1 0 4H12Z",
-    gear: "M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Zm7.4-3.2c0 .5 0 1-.1 1.4" +
-      "l2 1.5-1.9 3.3-2.4-1a7.4 7.4 0 0 1-2.4 1.4l-.3 2.5h-3.8l-.3-2.5a7.4 7.4 0 0 1" +
-      "-2.4-1.4l-2.4 1L3.5 15l2-1.5a8 8 0 0 1 0-2.9L3.5 9l1.9-3.3 2.4 1a7.4 7.4 0 0 1 " +
-      "2.4-1.4l.3-2.5h3.8l.3 2.5a7.4 7.4 0 0 1 2.4 1.4l2.4-1L21.3 9l-2 1.5c.1.5.1 1 .1 1.5Z",
-    grid: "M4 4h6v6H4V4Zm10 0h6v6h-6V4ZM4 14h6v6H4v-6Zm10 0h6v6h-6v-6Z",
-    link: "M10.5 13.5a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1.7 1.7M13.5 10.5a3.5 " +
-      "3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1.7-1.7",
-    /* 共享 Key:托盘 + 上行箭头(交上来换奖励) */
-    share: "M12 15.5V4m0 0L8.3 7.7M12 4l3.7 3.7M5 13.5V19a1 1 0 0 0 1 1h12a1 1 0 " +
-      "0 0 1-1v-5.5",
-    wallet: "M3 8.5h14.5a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8Zm0 0V7a2 2 " +
-      "0 0 1 2-2h10.5v3.5M16 13.5h.01",
-    /* 下面五个专供图标按钮:文字按钮换成图标后,靠形状认功能,别改几何。 */
-    copy: "M10 9.5h9a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 " +
-      "8.5 20.5v-9A1.5 1.5 0 0 1 10 9.5ZM15.5 9.5V5a1.5 1.5 0 0 0-1.5-1.5H5A1.5 " +
-      "1.5 0 0 0 3.5 5v9A1.5 1.5 0 0 0 5 15.5h3.5",
-    pencil: "M5 19h3.8L19.4 8.4a2.4 2.4 0 0 0-3.4-3.4L5 15.6V19ZM15.4 5.6l3.4 3.4",
-    trash: "M4.5 7.5h15M9.5 7.5V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2.5M6.6 7.5l.8 11.6a1.5 " +
-      "1.5 0 0 0 1.5 1.4h6.2a1.5 1.5 0 0 0 1.5-1.4l.8-11.6M10.5 11v6M13.5 11v6",
-    ban: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM5.6 5.6 18.4 18.4",
-    check: "m4.5 12.8 5 5 10-11.2",
-    circleCheck: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-13-1 3 3 5-5",
-    circleX: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9 9l6 6m0-6-6 6",
-    arrowDown: "M12 4v16m-6-6 6 6 6-6",
-    arrowUp: "M12 20V4m-6 6 6-6 6 6",
-    database: "M4 6c0-4 16-4 16 0S4 10 4 6Zm0 0v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0",
-    databaseRead: "M3 5c0-3 12-3 12 0S3 8 3 5Zm0 0v12c0 3 8 3 10 2M15 5v4" +
-      "M3 10c0 2 6 3 9 2M3 15c0 2 4 3 7 3M14 15h8m-3-3 3 3-3 3",
-    databaseWrite: "M3 5c0-3 12-3 12 0S3 8 3 5Zm0 0v12c0 3 8 3 10 2M15 5v4" +
-      "M3 10c0 2 6 3 9 2M3 15c0 2 4 3 7 3M22 15h-8m3-3-3 3 3 3",
-    stream: "M3 12h3l3-7 6 14 3-7h3",
-    response: "M4 5h16v12H9l-5 4V5Zm4 4h8m-8 4h5",
-    eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z",
-    chevronUp: "m6.5 14.8 5.5-5.6 5.5 5.6",
-    chevronDown: "m6.5 9.2 5.5 5.6 5.5-5.6",
-    chevronRight: "m9 5 7 7-7 7",
-    moreHorizontal: "M5 12h.01M12 12h.01M19 12h.01",
-    minusCircle: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM8 12h8",
-    sun: "M12 4.2V2.6m0 18.8v-1.6M6.5 6.5 5.4 5.4m13.2 13.2-1.1-1.1M4.2 12H2.6" +
-      "m18.8 0h-1.6M6.5 17.5l-1.1 1.1M18.6 5.4l-1.1 1.1M16.2 12a4.2 4.2 0 1 1" +
-      "-8.4 0 4.2 4.2 0 0 1 8.4 0Z",
-    moon: "M20 14.4A8.6 8.6 0 0 1 9.6 4 8.4 8.4 0 1 0 20 14.4Z",
-    logout: "M14.5 8.2V5.6a1.6 1.6 0 0 0-1.6-1.6H5.6A1.6 1.6 0 0 0 4 5.6v12.8" +
-      "a1.6 1.6 0 0 0 1.6 1.6h7.3a1.6 1.6 0 0 0 1.6-1.6v-2.6M9.5 12H21m0 0" +
-      "-3.4-3.4M21 12l-3.4 3.4",
-    bars: "M5 20V13.5m7 6.5V4m7 16v-9",
-    bell: "M18 8.8a6 6 0 1 0-12 0c0 4.7-2 6.2-2 6.2h16s-2-1.5-2-6.2M13.8 18.8" +
-      "a2 2 0 0 1-3.6 0",
-    gauge: "M12 13.5 15.6 9M21 13.5a9 9 0 1 0-18 0",
-    coins: "M4 7.2c0-1.3 3.6-2.4 8-2.4s8 1.1 8 2.4-3.6 2.4-8 2.4-8-1.1-8-2.4Z" +
-      "M4 7.2v9.6c0 1.3 3.6 2.4 8 2.4s8-1.1 8-2.4V7.2M4 12c0 1.3 3.6 2.4 8 2.4" +
-      "s8-1.1 8-2.4",
-    mail: "M3.5 7.5h17v9a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5v-9Z" +
-      "m0 .3 8.5 5.4 8.5-5.4",
-    image: "M4 6.5A1.5 1.5 0 0 1 5.5 5h13A1.5 1.5 0 0 1 20 6.5v11A1.5 1.5 0 0 1 " +
-      "18.5 19h-13A1.5 1.5 0 0 1 4 17.5v-11Zm0 9.5 4.3-4.3 3.2 3.2 3-3L20 15" +
-      "M9 9.8h.01",
-    shield: "M12 3.6 5 6v5.4c0 4 2.8 7.4 7 9 4.2-1.6 7-5 7-9V6l-7-2.4Z" +
-      "m-2.6 8.6 2 2 3.6-4",
-    search: "M10.8 17.6a6.8 6.8 0 1 0 0-13.6 6.8 6.8 0 0 0 0 13.6Zm4.9-.2 4 4",
-    sliders: "M4 8.5h9m4.5 0H20M4 15.5h2.5m4.5 0H20M13 8.5a2.2 2.2 0 1 0 4.5 0 " +
-      "2.2 2.2 0 0 0-4.5 0Zm-6.5 7a2.2 2.2 0 1 0 4.5 0 2.2 2.2 0 0 0-4.5 0Z",
-    /* 窄屏顶栏的导航开关。bars 是柱状图不是汉堡,别混用。 */
-    menu: "M4 7h16M4 12h16M4 17h16",
+    compose: "M18 13v5a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5V8A2.5 2.5 0 0 1 6 5.5h5M9 15l.7-3.6L18 3a2 2 0 0 1 3 3l-8.4 8.3Z",
+    spark: "M10 4q.8 8 8 9-7.2.8-8 8-.9-7.2-8-8 7.1-1 8-9ZM18 2v6m-3-3h6m-2 12v4m-2-2h4",
+    halt: "M7 4h10q3 0 3 3v10q0 3-3 3H7q-3 0-3-3V7q0-3 3-3Z",
+    list: "M4 5.5h.6m4.4 0h11M4 12h.6M9 12h11M4 18.5h.6m4.4 0h11",
+    puzzle: "M4 5h5a3 3 0 1 1 6 0h5v5a3 3 0 1 0 0 6v4h-5a3 3 0 1 0-6 0H4v-5a3 3 0 0 0 0-6Z",
+    exportFile: "M12 2.5v12M7.5 10l4.5 4.5 4.5-4.5M3 14v3.5A3 3 0 0 0 6 20.5h12a3 3 0 0 0 3-3V14",
+    info: "M21.25 12a9.25 9.25 0 1 1-18.5 0 9.25 9.25 0 1 1 18.5 0ZM11.2 11H12v5h1m-1-8.5v.2",
+    calendar: "M6 5h12q3 0 3 3v10q0 3-3 3H6q-3 0-3-3V8q0-3 3-3ZM8 2.5v5m8-5v5M3 10h18M8 14h.2m3.8 0h.2m3.8 0h.2M8 17.5h.2m3.8 0h.2",
+    chat: "M8 18.5 4 21v-5a8 8 0 0 1-1.5-5c0-5 4-8 9.5-8s9.5 3 9.5 8-4 8-9.5 8q-2 0-4-.5ZM8 10h8m-8 3.5h5",
+    headset: "M3 13v-2a9 9 0 0 1 18 0v4q0 5-5 5h-3M3 12q0-1 1-1h3v6H5a2 2 0 0 1-2-2ZM21 12q0-1-1-1h-3v6h3M11 20h3",
+    layers: "M2.5 7.5 12 2l9.5 5.5L12 13ZM2.5 12 12 17.5l9.5-5.5m-19 4.5L12 22l9.5-5.5",
+    terminal: "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM7 9l3 3-3 3m6 0h4",
+    arrowUpRight: "M5 19 19 5M7.5 5H19v11.5",
+    plug: "M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0ZM12 18v4",
+    pulse: "M2 12h5l3-9 4 18 3-9h5",
+    monitor: "M3 8V6q0-3 3-3h3m6 0h3q3 0 3 3v2M3 16v2q0 3 3 3h3m6 0h3q3 0 3-3v-2M3 12h5l2-5 4 10 2-5h5",
+    server: "M5.5 3.5h13A2.5 2.5 0 0 1 21 6v2a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 8V6a2.5 2.5 0 0 1 2.5-2.5Zm0 10h13A2.5 2.5 0 0 1 21 16v2a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 18v-2a2.5 2.5 0 0 1 2.5-2.5ZM7 7h.2m7.8 0h2M7 17h.2m7.8 0h2",
+    network: "M9 3h6v5H9ZM2 16h6v5H2Zm14 0h6v5h-6ZM5 16v-4h14v4m-7-4V8",
+    users: "M13.5 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM2.5 20c0-7.6 14-7.6 14 0M17 4.5c4 .8 4 6.3 0 7m1.5 3.5c2 .7 3 2.4 3 5",
+    ticket: "M3 6q0-1 1-1h16q1 0 1 1v3a3 3 0 0 0 0 6v3q0 1-1 1H4q-1 0-1-1v-3a3 3 0 0 0 0-6ZM15 5v2m0 4v2m0 4v2",
+    invoice: "M5 21V5.5A2.5 2.5 0 0 1 7.5 3h9A2.5 2.5 0 0 1 19 5.5V21l-3.5-2-3.5 2-3.5-2ZM9 8h6m-6 4h4.5",
+    subscription: "M5 8h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2v-9q0-2 2-2Zm1-4h12M3 12h18m-14 5h4",
+    arrowRight: "M3.5 12h17m-7-7 7 7-7 7",
+    cacheRead: "M20 6c0 4-16 4-16 0s16-4 16 0Zm0 0v5M4 6v11c0 2 3 3 6 3M4 11.5q1 2.5 7 2.5m11 3h-8m3-3-3 3 3 3",
+    cacheWrite: "M20 6c0 4-16 4-16 0s16-4 16 0Zm0 0v5M4 6v11c0 2 3 3 6 3M4 11.5q1 2.5 7 2.5m3 3h8m-3-3 3 3-3 3",
+    clock: "M21.3 12a9.3 9.3 0 1 1-18.6 0 9.3 9.3 0 1 1 18.6 0ZM12 6.5v6l3.7 2.1",
+    refresh: "M20.5 9A9 9 0 0 0 5 6.5L3.5 9m0-5v5h5m-5 6A9 9 0 0 0 19 17.5l1.5-2.5m0 5v-5h-5",
+    bolt: "M14 2 4 14h7l-1 8 10-12h-7Z",
+    dollar: "M17 7q-1-2-5-2-5 0-5 3.5c0 5 10 2 10 7q0 3.5-5 3.5-4 0-5.5-2.5M12 2v20",
+    cube: "m12 2 9 5v10l-9 5-9-5V7Zm-9 5 9 5 9-5m-9 5v10M7.5 4.5l9 5",
+    doc: "M5 5q0-2 2-2h7l5 5v11q0 2-2 2H7q-2 0-2-2ZM14 3v5h5M9 12h6m-6 4h4",
+    fire: "M12 2c1 4-6 5-4 11-2-1-2.5-3-2.5-4C1 17 7 22 12 22s10-4 7-12q-1 2-3 2 1-6-4-10Zm0 20q-5-3 0-8 5 5 0 8Z",
+    xCircle: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9 9l6 6m0-6-6 6",
+    alert: "M10.25 4a2 2 0 0 1 3.5 0L22 18a2 2 0 0 1-1.75 3H3.75A2 2 0 0 1 2 18ZM12 9v4.5m0 3.2v.1",
+    tag: "M3 5q0-2 2-2h7l9 9-9 9-9-9Zm6 2.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z",
+    key: "M9 10a6.5 6.5 0 1 1 5 5l-2 2H9v3H6v2H2.5v-5.5ZM16 7.5h.5",
+    user: "M16.5 7.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM4 20.5c0-7.6 16-7.6 16 0Z",
+    gift: "M3 8h18v4H3ZM5 12v8.5h14V12m-7-4v12M12 8c-8 0-8-5.5-4.5-5.5C10 2.5 12 8 12 8Zm0 0c8 0 8-5.5 4.5-5.5C14 2.5 12 8 12 8Z",
+    gear: "M10 2.5h4l.6 2.6 2 .9L19 4.8l2 3.5L19 10v4l2 1.7-2 3.5-2.4-1.2-2 .9-.6 2.6h-4l-.6-2.6-2-.9L5 19.2l-2-3.5L5 14v-4L3 8.3l2-3.5L7.4 6l2-.9ZM15.4 12a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0Z",
+    grid: "M3 4h7v7H3Zm11 0h7v7h-7ZM3 15h7v6H3Zm11 0h7v6h-7Z",
+    overview: "M3 5q0-2 2-2h5v10H3Zm11-2h5q2 0 2 2v4h-7ZM3 17h7v4H5q-2 0-2-2Zm11-4h7v6q0 2-2 2h-5Z",
+    history: "M4 5v5h5M4.2 10a8.6 8.6 0 1 1 .3 6M12.5 7.5V13l3.5 2",
+    link: "m9 15 6-6m-4 8-2 2a4.25 4.25 0 0 1-6-6l3-3a4 4 0 0 1 5-.6M13 7l2-2a4.25 4.25 0 0 1 6 6l-3 3a4 4 0 0 1-5 .6",
+    share: "M8 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm13-7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm0 14a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM8 10.5l7-4M8 13.5l7 4",
+    wallet: "M20 8V6q0-2-2-2L5 6q-2 .4-2 2.5V18q0 2 2 2h14q2 0 2-2V10q0-2-2-2H4m17 4h-5a2 2 0 0 0 0 4h5",
+    copy: "M9 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Zm-6 7V5q0-2 2-2h10",
+    pencil: "M3 21l1.4-5.6L16.7 3.1a2 2 0 0 1 2.8 0l1.4 1.4a2 2 0 0 1 0 2.8L8.6 19.6ZM14 6l4 4",
+    trash: "M3 6h18m-12 0V3h6v3M5 6l1 13q.2 2 2.2 2h7.6q2 0 2.2-2l1-13m-9 4v7m4-7v7",
+    ban: "M21.2 12a9.2 9.2 0 1 1-18.4 0 9.2 9.2 0 1 1 18.4 0ZM5.6 5.6l12.8 12.8",
+    check: "m3.5 12.5 5.6 5.6L20.5 6.5",
+    circleCheck: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-13 .4 2.6 2.6 5.7-6",
+    arrowDown: "M12 3.5v17m-7-7 7 7 7-7",
+    arrowUp: "M12 20.5v-17m-7 7 7-7 7 7",
+    database: "M20 6a8 3.5 0 1 1-16 0 8 3.5 0 1 1 16 0ZM4 6v12a8 3.5 0 0 0 16 0V6M4 12a8 3.5 0 0 0 16 0",
+    stream: "M2.5 10v4M7 6v12m5-15v18m5-15v12m4.5-8v4",
+    response: "M8 5 2.5 10.5 8 16m-5.5-5.5h13q5 0 5 5V20",
+    eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
+    chevronUp: "M5.5 15.5 12 9l6.5 6.5",
+    chevronDown: "M5.5 8.5 12 15l6.5-6.5",
+    chevronRight: "M9 5.5l6.5 6.5L9 18.5",
+    moreHorizontal: "M4 12a.65.65 0 1 1 1.3 0 .65.65 0 1 1-1.3 0Zm7.35 0a.65.65 0 1 1 1.3 0 .65.65 0 1 1-1.3 0Zm7.35 0a.65.65 0 1 1 1.3 0 .65.65 0 1 1-1.3 0Z",
+    minusCircle: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12h8",
+    sun: "M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5",
+    moon: "M20.5 14.2a9 9 0 0 1-10.7-10.7 9 9 0 1 0 10.7 10.7ZM17 3v5m-2.5-2.5h5",
+    logout: "M11 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h5M9 12h12m-5-5 5 5-5 5",
+    bars: "M3 20v-9h5v9Zm5 0V4h8v16Zm8 0v-6h5v6Z",
+    bell: "M5.5 10a6.5 6.5 0 1 1 13 0c0 4 2 5 2 7H3.5c0-2 2-3 2-7ZM10 20a2.4 2.4 0 0 0 4 0M12 2v1",
+    gauge: "M3 18a10 10 0 1 1 18 0ZM12 15l5-6M6 13h.5M8 8l.4.5M12 6v.7",
+    coins: "M13 13a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0ZM10 5a7 7 0 1 1 6 12M7.5 11v4M16 7v4",
+    mail: "M6 4.5h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3ZM3 7l9 6 9-6",
+    image: "M6 3h12q3 0 3 3v12q0 3-3 3H6q-3 0-3-3V6q0-3 3-3Zm-3 14 5-5 3.5 3.5 5-5L21 15M14.5 7.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0Z",
+    shield: "M12 2q4 3 8 3v6q0 7-8 11-8-4-8-11V5q4 0 8-3ZM8.5 12l2.5 2.5 4.5-5",
+    search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5",
+    sliders: "M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Zm7 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z",
+    menu: "M3 5.5h18M3 12h14M3 18.5h18",
+    percent: "M5 19 19 5M9 6.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Zm11 11a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z",
+    laptop: "M4 16V6q0-2 2-2h12q2 0 2 2v10M4 16h16l2 4H2Zm7 0h2",
+    play: "M6 4.5q0-1.7 1.5-1l13 7.5q1.5 1 0 2l-13 7.5q-1.5.7-1.5-1Z",
+    pause: "M6 4h3v16H6Zm9 0h3v16h-3Z",
   };
+  ICONS.databaseWrite = ICONS.cacheWrite;
+  ICONS.databaseRead = ICONS.cacheRead;
+  ICONS.circleX = ICONS.xCircle;
   const ic = (name, size, color, sw) => h("svg", { viewBox: "0 0 24 24",
     class: "console-icon", "aria-hidden": "true", focusable: "false",
     width: size || 16, height: size || 16, fill: "none", stroke: "currentColor",
-    "stroke-width": sw || 1.5, "stroke-linecap": "round", "stroke-linejoin": "round",
+    "stroke-width": sw || 1.7, "stroke-linecap": "round", "stroke-linejoin": "round",
     style: { color: color, flex: "0 0 auto", display: "block" } },
     h("path", { d: ICONS[name] }));
   const Ic = { props: ["name", "size", "color", "sw"],
@@ -1475,17 +1448,17 @@
   const ADMIN_NAV = [
     { key: "stats", label: "仪表盘", icon: "grid", group: "平台管理", description: "请求趋势、消费与上游资源的运行视图" },
     { key: "resources", label: "服务器资源", icon: "server", group: "平台管理", description: "查看当前网关服务器的 CPU、内存、磁盘和网络收发速率" },
-    { key: "monitor", label: "模型监测", icon: "pulse", group: "平台管理", description: "配置自动检测、提示词、定时周期及广场可用率" },
+    { key: "monitor", label: "模型检测", icon: "monitor", group: "平台管理", description: "配置模型监测范围、检测间隔和渠道状态分类" },
     { key: "pool", label: "号池管理", icon: "database", group: "运行管理", description: "接入上游渠道、配置路由，管理账号与 Key 的调度和用量" },
-    { key: "models", label: "模型管理", icon: "grid", group: "运行管理", description: "维护模型资料、发布状态、渠道映射与模型定价" },
+    { key: "models", label: "模型管理", icon: "layers", group: "运行管理", description: "维护模型资料、发布状态、渠道映射与模型定价" },
     { key: "official-pricing", label: "官方定价", icon: "tag", group: "运行管理", description: "维护厂商标准价格，查看绑定和调价影响" },
     { key: "logs", label: "调用记录", icon: "doc", group: "运行管理", description: "从请求结果定位模型、用户与计费明细" },
     { key: "users", label: "用户管理", icon: "user", group: "访问与计费", description: "查找用户,管理分组、状态与账户余额" },
     { key: "groups", label: "用户分组", icon: "users", group: "访问与计费", description: "定义模型范围、访问限制与计费策略" },
-    { key: "catalog", label: "商品与收银", icon: "ticket", group: "交易与财务", description: "发布服务和套餐版本，配置收款和订单规则" },
+    { key: "catalog", label: "商品与收银", icon: "subscription", group: "交易与财务", description: "发布服务和套餐版本，配置收款和订单规则" },
     { key: "referrals", label: "邀请返利", icon: "gift", group: "访问与计费", description: "设置邀请奖励与充值比例，核对消费分成与入账" },
-    { key: "ledger", label: "余额流水", icon: "wallet", group: "交易与财务", description: "核对入账、扣费和变动后余额" },
-    { key: "trade", label: "订单与订阅", icon: "wallet", group: "交易与财务", description: "核对收款、履约、异常回款和订阅用量" },
+    { key: "ledger", label: "余额流水", icon: "invoice", group: "交易与财务", description: "核对入账、扣费和变动后余额" },
+    { key: "trade", label: "订单与订阅", icon: "subscription", group: "交易与财务", description: "核对收款、履约、异常回款和订阅用量" },
     { key: "governance", label: "通用设置", icon: "gear", group: "后台设置", description: "管理站点资料" },
     { key: "announcements", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
     { key: "invites", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },
@@ -1523,10 +1496,10 @@
         pages.push({group, groupIcon, label:title || first.label, key:first.key, icon:first.icon, sections});
       }
     }
-    group("工作空间", "grid", [
+    group("工作空间", "overview", [
       ["工作台", admin("stats","运营概览"), ops("desk","待办事项",{kind:"sources"})],
     ]);
-    group("模型与商品", "tag", [
+    group("模型与商品", "cube", [
       ["", admin("models","模型与价格")],
       ["", admin("official-pricing")],
       ["套餐与权益", admin("catalog","订阅套餐"), admin("catalog","服务权益","entitlements"), admin("catalog","收银设置","rules")],
@@ -1544,14 +1517,15 @@
       ["订阅管理", admin("trade","客户订阅","subscriptions")],
       ["钱包与额度", admin("ledger","钱包与流水"), admin("codes"), ops("funds")],
     ]);
-    group("客户服务", "chat", [
+    group("客户服务", "headset", [
       ["客户支持", ops("desk","工单与售后")],
     ]);
-    group("模型部署", "server", [
+    group("模型部署", "layers", [
       ["", admin("pool")],
       ["", admin("groups","分组管理")],
       ["", ops("proxies","IP 与代理管理")],
-      ["运维监控", admin("monitor"), admin("resources")],
+      ["", admin("monitor")],
+      ["", admin("resources")],
       ["", admin("plugins")],
     ]);
     group("后台设置", "gear", [
@@ -1644,7 +1618,8 @@
   };
 
   const ModelCachePanel = {
-    props: { dashboard: Boolean, scope: { type: String, default: "user" }, defaultRange: { type: String, default: "all" } },
+    props: { dashboard: Boolean, meterMissing: Number, meterPending: Boolean,
+      scope: { type: String, default: "user" }, defaultRange: { type: String, default: "all" } },
     setup(props) {
       const range = ref(props.defaultRange), search = ref(""), data = ref(null), page = ref(1);
       const loading = ref(false), error = ref("");
@@ -1670,6 +1645,8 @@
           if (signal.aborted) return;
           if (!hasSummary(result) || !Array.isArray(result.models) || !Number.isSafeInteger(result.as_of) ||
               result.range !== range.value) throw new Error("缓存统计响应不完整，请重试");
+          if (props.dashboard && trendModels.value.length && !result.models.some(row => row.model === trendModels.value[0]))
+            trendModels.value = [];
           data.value = result;
         } catch (e) { if (!signal.aborted) error.value = e.message; }
         finally { if (!signal.aborted) { summaryRequest = null; loading.value = false; } }
@@ -1677,7 +1654,7 @@
       onMounted(load);
       onMounted(() => {
         chartObserver = new ResizeObserver(entries => {
-          chartWidth.value = Math.max(360, Math.round(entries[0].contentRect.width));
+          chartWidth.value = Math.max(props.dashboard ? 220 : 360, Math.round(entries[0].contentRect.width));
         });
         chartObserver.observe(trendRoot.value);
       });
@@ -1699,6 +1676,8 @@
       const pagination = computed(() => ({ page: page.value, pageSize: 10,
         onChange: value => { page.value = value; } }));
       const rate = row => row?.cache_rate == null ? "—" : fmt(row.cache_rate, 1) + "%";
+      const cumulative = computed(() => trendModels.value.length
+        ? data.value?.models.find(row => row.model === trendModels.value[0]) : data.value?.summary);
       const count = (value) => value == null ? "未提供" : nf(value);
       const tokens = (row, field, coverage) => h("span", {
         class: "model-cache-number", title: "缓存数据覆盖 " + row[coverage] + " / " + row.requests + " 次请求",
@@ -1713,12 +1692,13 @@
         trendLoading.value = true;
         try {
           const base = props.scope === "site" ? "/admin/usage/cache/trend" : "/usage/cache/trend";
-          const query = "?range=" + snapshot.range + "&as_of=" + snapshot.as_of +
-            trendModels.value.map(model => "&models=" + encodeURIComponent(model)).join("");
+          // 个人概览的模型列表和累计率取全部历史，曲线只取同一截止时刻的最近七个自然日。
+          const query = "?range=" + (props.dashboard ? "week" : snapshot.range) + "&as_of=" + snapshot.as_of +
+            trendModels.value.map(model => (props.dashboard ? "&model=" : "&models=") + encodeURIComponent(model)).join("");
           const result = await api("GET", base + query, undefined,
             { signal, timeout: 20000, timeoutMessage: "缓存趋势加载超时，请重试" });
           if (signal.aborted) return;
-          if (!hasSeries(result) || (trendModels.value.length && (!Array.isArray(result.model_series) ||
+          if (!hasSeries(result) || (!props.dashboard && trendModels.value.length && (!Array.isArray(result.model_series) ||
               result.model_series.length !== trendModels.value.length || !result.model_series.every(hasSeries))))
             throw new Error("缓存趋势响应不完整，请重试");
           trend.value = result;
@@ -1728,17 +1708,23 @@
       const trendTime = seconds => new Date(seconds * 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
       const trendOptions = computed(() => {
         const options = (data.value?.models || []).map(row => ({ label: row.model, value: row.model }));
+        if (props.dashboard) options.unshift({ label: "全部模型", value: "" });
         for (const model of trendModels.value)
           if (!options.some(option => option.value === model)) options.push({ label: model, value: model });
         return options;
       });
-      const trendCaption = computed(() => trendModels.value.length ? "对比 " + trendModels.value.length + " 个模型" : "全部模型汇总");
+      const trendCaption = computed(() => props.dashboard ? (trendModels.value[0] || "全部模型") :
+        trendModels.value.length ? "对比 " + trendModels.value.length + " 个模型" : "全部模型汇总");
       const metricDefs = [
         { key: "input_tokens", label: "输入", color: "var(--console-graph-blue)" },
         { key: "output_tokens", label: "输出", color: "var(--console-graph-teal)" },
-        { key: "cache_write_tokens", label: "缓存写", color: "var(--console-graph-gold)", coverage: "cache_write_rows" },
-        { key: "cache_read_tokens", label: "缓存读", color: "var(--console-signal-cyan)", coverage: "cache_read_rows" },
-        { key: "cache_hit_rate", label: "缓存命中率", color: "var(--console-graph-purple)", coverage: "cache_read_rows", percent: true },
+        { key: "cache_write_tokens", label: props.dashboard ? "缓存写入" : "缓存写",
+          color: props.dashboard ? "var(--console-graph-purple)" : "var(--console-graph-gold)", coverage: "cache_write_rows" },
+        { key: "cache_read_tokens", label: props.dashboard ? "缓存读取" : "缓存读",
+          color: props.dashboard ? "var(--console-graph-gold)" : "var(--console-signal-cyan)", coverage: "cache_read_rows" },
+        props.dashboard
+          ? { key: "cache_rate", label: "缓存率", color: "var(--console-ink)", coverage: "cache_rows", percent: true }
+          : { key: "cache_hit_rate", label: "缓存命中率", color: "var(--console-graph-purple)", coverage: "cache_read_rows", percent: true },
       ];
       const hiddenMetrics = ref([]);
       const toggleMetric = key => {
@@ -1757,7 +1743,11 @@
         return series.map(item => ({ ...item, dash: dashFor(item.model), label: item.model ?? "全部模型汇总",
           byDate: new Map(item.series.map(row => [row.date, row])) }));
       });
-      const trendRows = computed(() => trend.value?.series || []);
+      const trendRows = computed(() => {
+        const rows = trend.value?.series || [];
+        return props.dashboard ? rows.slice(-7) : rows;
+      });
+      const hasCalls = computed(() => trendRows.value.some(row => row.requests > 0));
       const focusedDay = computed(() => trendRows.value.find(row => row.date === activeDate.value) ||
         trendRows.value[trendRows.value.length - 1] || null);
       const focusedModels = computed(() => chartSeries.value.map(item => ({ ...item, row: item.byDate.get(focusedDay.value?.date) })));
@@ -1768,8 +1758,8 @@
         activeDate.value = rows[Math.max(0, Math.min(rows.length - 1, index + delta))].date;
       };
       const metricValue = (row, metric) => {
-        if (!row?.requests) return null;
-        if (metric.percent) return row.cache_read_tokens == null || row.cache_tokens == null || !row.total_input_tokens
+        if (!row?.requests) return props.dashboard && row?.requests === 0 && !metric.percent ? 0 : null;
+        if (metric.key === "cache_hit_rate") return row.cache_read_tokens == null || row.cache_tokens == null || !row.total_input_tokens
           || row.cache_read_tokens > row.total_input_tokens
           ? null : row.cache_read_tokens / row.total_input_tokens * 100;
         return row[metric.key] ?? null;
@@ -1787,9 +1777,27 @@
           ? metricDefs.map(metric => metric.label + " " + metricText(daily, metric, true)).join("；") +
             "；Actual " + money(daily.actual_cost) + "；Standard " + money(daily.cost) : "当天无请求");
       })].join("\n");
+      // 等距日期间用单调曲线，峰谷处斜率归零，缺失值两边分别绘制。
+      const smoothPath = points => {
+        const slopes = points.map(({ y }, i) => {
+          const before = y - points[i-1]?.y, after = points[i+1]?.y - y;
+          if (!i) return after;
+          if (i === points.length - 1) return before;
+          return before * after > 0 ? 2 * before * after / (before + after) : 0;
+        });
+        let path = "M" + points[0].x + "," + points[0].y;
+        for (let i = 1; i < points.length; i++) {
+          const a = points[i-1], b = points[i], delta = (b.x-a.x)/3;
+          path += " C" + [a.x+delta, a.y+slopes[i-1]/3, b.x-delta, b.y-slopes[i]/3, b.x, b.y].join(" ");
+        }
+        return path;
+      };
       const plot = computed(() => {
         const rows = trendRows.value, items = [], ticks = [];
-        const width = chartWidth.value, left = 64, right = width - 64, top = 22, bottom = 220;
+        const width = chartWidth.value, compact = props.dashboard && width < 560;
+        const left = props.dashboard ? (compact ? 42 : 54) : 64;
+        const right = width - (props.dashboard ? (compact ? 38 : 48) : 64);
+        const top = props.dashboard ? 26 : 22, bottom = props.dashboard ? 228 : 220;
         const step = rows.length > 1 ? (right-left) / (rows.length - 1) : right-left;
         const tickStep = Math.max(1, Math.ceil((rows.length - 1) / Math.max(2, Math.floor((right-left) / 120))));
         rows.forEach((row, index) => {
@@ -1797,35 +1805,51 @@
           items.push({ row, x, hitX: Math.max(left, x-step/2),
             hitWidth: rows.length === 1 ? right-left : Math.min(right, x+step/2)-Math.max(left, x-step/2) });
           if (index===0 || index===rows.length-1 || index%tickStep===0 && index+tickStep*.65<rows.length-1)
-            ticks.push({ x, text: row.date, anchor: index === 0 ? "start" : index === rows.length-1 ? "end" : "middle" });
+            ticks.push({ x, text: compact ? row.date.slice(5) : row.date, anchor: index === 0 ? "start" : index === rows.length-1 ? "end" : "middle" });
         });
         const visible = metricDefs.filter(metric => !hiddenMetrics.value.includes(metric.key));
         let maximum = 0;
-        for (const item of chartSeries.value) for (const row of item.series) for (const metric of visible)
-          if (!metric.percent) maximum = Math.max(maximum, metricValue(row, metric) ?? 0);
-        const rawStep = Math.max(1, maximum / 6), magnitude = 10 ** Math.floor(Math.log10(rawStep));
-        const unit = ([1, 2, 2.5, 5, 10].find(value => value >= rawStep / magnitude) || 10) * magnitude;
-        const tokenMax = Math.max(6, unit * 6);
+        for (const item of chartSeries.value) for (const row of rows) for (const metric of visible)
+          if (!metric.percent) maximum = Math.max(maximum, metricValue(item.byDate.get(row.date), metric) ?? 0);
+        const intervals = props.dashboard ? 4 : 6;
+        const rawStep = Math.max(1, maximum / intervals), magnitude = 10 ** Math.floor(Math.log10(rawStep));
+        const steps = props.dashboard ? [1, 1.25, 2, 2.5, 5, 10] : [1, 2, 2.5, 5, 10];
+        const stepSize = (steps.find(value => value >= rawStep / magnitude) || 10) * magnitude;
+        const unit = props.dashboard ? Math.ceil(stepSize) : stepSize;
+        const tokenMax = unit * intervals;
         const lines = chartSeries.value.flatMap(item => visible.map(metric => {
-          const paths = [], points = [];
+          const paths = [], points = [], areas = [];
           let segment = [];
+          const finish = () => {
+            if (!segment.length) return;
+            const d = props.dashboard && !metric.percent && segment.length > 1
+              ? smoothPath(segment) : "M" + segment.map(p => p.x + "," + p.y).join(" L");
+            paths.push(d);
+            if (props.dashboard && !metric.percent && segment.length > 1)
+              areas.push(d + " L" + segment.at(-1).x + "," + bottom + " H" + segment[0].x + " Z");
+            segment = [];
+          };
           items.forEach(point => {
             const row = item.byDate.get(point.row.date), value = metricValue(row, metric);
-            const y = value == null ? null : bottom - value / (metric.percent ? 100 : tokenMax) * (bottom-top);
-            if (y == null) { if (segment.length) paths.push(segment.join(" ")); segment = []; }
-            else { segment.push((segment.length ? "L" : "M") + point.x + "," + y); points.push({ date: point.row.date, x: point.x, y }); }
+            if (value == null) { finish(); return; }
+            const y = bottom - value / (metric.percent ? 100 : tokenMax) * (bottom-top);
+            const sample = { date: point.row.date, x: point.x, y };
+            points.push(sample);
+            segment.push(sample);
           });
-          if (segment.length) paths.push(segment.join(" "));
-          return { key: String(item.model) + ":" + metric.key, color: metric.color, dash: item.dash, paths, points };
+          finish();
+          return { key: String(item.model) + ":" + metric.key, color: metric.color,
+            dash: props.dashboard && metric.percent ? "5 4" : item.dash, paths, areas, points };
         }));
         return { items, lines, hasPoints: lines.some(line => line.points.length), ticks, width, left, right, top, bottom,
-          tokenTicks: Array.from({ length: 7 }, (_, index) => ({ value: unit * index, y: bottom - index / 6 * (bottom-top) })),
-          rateTicks: [0,20,40,60,80,100].map(value => ({ value, y: bottom - value / 100 * (bottom-top) })) };
+          tokenTicks: Array.from({ length: intervals+1 }, (_, index) => ({ value: unit * index, y: bottom - index / intervals * (bottom-top) })),
+          rateTicks: (props.dashboard ? [0,25,50,75,100] : [0,20,40,60,80,100])
+            .map(value => ({ value, y: bottom - value / 100 * (bottom-top) })) };
       });
       const focusedPoint = computed(() => plot.value.items.find(point => point.row.date === focusedDay.value?.date));
       // The same measured samples drive both the common axes and the tracks.
       // Each track spans all selected models; absent counters break the path.
-      const layout=ref("tracks"), pinned=ref(false);
+      const layout=ref(props.dashboard ? "overlay" : "tracks"), pinned=ref(false);
       watch([trend,layout],()=>{pinned.value=false;});
       const dayIndex=computed(()=>trendRows.value.indexOf(focusedDay.value));
       const trackX=(i,n)=>n<2?50:2+i/(n-1)*96;
@@ -1909,7 +1933,7 @@
             h("small", null, row.cache_rows === row.requests ? "全部记录" : row.cache_rows + "/" + row.requests + " 条缓存可算"),
           ]) },
       ];
-      return { range, search, models, summary, loading, error, label, load, columns, rate, nf, kf,
+      return { range, search, models, summary, cumulative, hasCalls, loading, error, label, load, columns, rate, nf, kf,
         trendModels, trend, trendError, trendLoading, trendRoot, trendOptions, trendCaption, chartSeries, focusedModels, focusedDay, focusedPoint,
         activeDate, plot, moveDay, dayTip, loadTrend, trendTime, pagination, trendRows,
         layout, tracks, dates, cursorX, dayIndex, pinned, inspectDay, resetCursor,
@@ -1917,7 +1941,7 @@
     },
     template: `
 <n-card class="model-cache-panel console-table-card" size="small" :title="dashboard ? 'Token 使用趋势' : '模型缓存使用'">
-  <template #header-extra>
+  <template v-if="!dashboard" #header-extra>
     <n-space :size="8" align="center" wrap>
       <n-radio-group v-model:value="range" size="small" aria-label="缓存统计时间范围">
         <n-radio-button value="day">今天</n-radio-button><n-radio-button value="week">7 天</n-radio-button>
@@ -1928,28 +1952,36 @@
   </template>
 
   <section ref="trendRoot" class="model-cache-trend">
-    <div class="model-cache-trend-heading">
-      <div><h3 v-if="!dashboard">Token 使用趋势</h3><p class="console-section-note">北京时间 · {{ trendCaption }}<template v-if="trend"> · 截至 {{ trendTime(trend.as_of) }}</template></p></div>
+    <div v-if="dashboard" class="token-week-heading">
+      <span title="所选模型全部历史的缓存读写合计占总输入的比例">累计缓存率 <strong>{{rate(cumulative)}}</strong></span>
+      <div>模型
+        <n-select :value="trendModels[0] || ''" :options="trendOptions" :disabled="loading"
+          @update:value="model => trendModels = model ? [model] : []" aria-label="趋势模型"/>
+      </div>
+    </div>
+    <div v-else class="model-cache-trend-heading">
+      <div><h3>Token 使用趋势</h3><p class="console-section-note">北京时间 · {{ trendCaption }}<template v-if="trend"> · 截至 {{ trendTime(trend.as_of) }}</template></p></div>
       <n-select v-model:value="trendModels" class="model-cache-trend-select" :options="trendOptions" multiple :max-tag-count="2"
         filterable clearable :disabled="loading" placeholder="选择模型对比" aria-label="选择 Token 使用趋势对比模型"/>
     </div>
     <n-alert v-if="error" type="error" :show-icon="false">{{ error }} <n-button text @click="load">重试</n-button></n-alert>
     <div v-else-if="loading || trendLoading" class="model-cache-trend-loading"><n-spin size="small"/>正在读取按天趋势</div>
     <n-alert v-else-if="trendError" type="error" :show-icon="false">{{ trendError }} <n-button text @click="loadTrend">重试趋势</n-button></n-alert>
-    <template v-else-if="trend && trend.summary.requests">
-      <div class="cache-view">
+    <template v-else-if="trend && hasCalls">
+      <div v-if="!dashboard" class="cache-view">
         <div class="rubber-segment" role="group" aria-label="缓存趋势视图">
           <button type="button" :aria-pressed="layout==='tracks'" @click="layout='tracks'">
-            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h4l2-2 3 4 3-2h4M2 10h2l2-2 3 4 3-2h6M2 16h7l2-2 3 4 2-2h2"/></svg>分轨
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4l2-2 3 4 2-2h7M3 12h7l2-2 3 4 2-2h4M3 18h3l2-2 3 4 2-2h8"/></svg>分轨
           </button>
           <button type="button" :aria-pressed="layout==='overlay'" @click="layout='overlay'">
-            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 16 6-8 4 3 6-9M2 5l5 5 5-6 6 11"/></svg>叠加
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19l6-9 5 3 7-10M3 6l6 8 5-6 7 11"/></svg>叠加
           </button>
         </div>
         <span v-if="layout==='tracks'">各轨独立刻度，命中率按 0–100% 显示</span>
         <span v-else>左轴 Token，右轴命中率</span>
       </div>
-      <div v-if="layout==='overlay'" class="model-cache-trend-legend" aria-label="Token 使用趋势图例">
+      <div v-if="layout==='overlay'" class="model-cache-trend-legend" role="group" aria-label="Token 使用趋势图例">
+        <span v-if="dashboard">指标 · 可多选</span>
         <button v-for="metric in metricDefs" :key="metric.key" type="button" :style="{'--metric-color':metric.color}"
           :aria-pressed="!hiddenMetrics.includes(metric.key)" :class="{'is-hidden':hiddenMetrics.includes(metric.key)}" @click="toggleMetric(metric.key)">
           <i></i>{{ metric.label }}
@@ -2010,27 +2042,47 @@
       <div v-else-if="plot.hasPoints" class="model-cache-trend-scroll">
         <div class="model-cache-trend-canvas">
           <svg :viewBox="'0 0 '+plot.width+' 264'" class="model-cache-trend-svg" role="img" tabindex="0"
-            :aria-label="label + trendCaption + 'Token 使用趋势，左轴 Token，右轴命中率；左右方向键逐日查看。' + (focusedDay ? dayTip(focusedDay) : '')"
-            @focus="activeDate=focusedDay?.date" @keydown.esc="resetCursor"
+            :aria-label="label + trendCaption + ' Token 使用趋势，左轴 Token，右轴' + (dashboard?'缓存率':'命中率') + '。左右方向键逐日查看。' + (focusedDay ? dayTip(focusedDay) : '')"
+            @focus="activeDate=focusedDay?.date" @keydown.esc="resetCursor" @blur="dashboard && resetCursor()"
+            @pointerleave="e=>{if(dashboard && e.pointerType==='mouse') resetCursor()}"
+            @keydown.home.prevent="activeDate=trendRows[0].date" @keydown.end.prevent="activeDate=trendRows.at(-1).date"
             @keydown.left.prevent="moveDay(-1)" @keydown.right.prevent="moveDay(1)">
+            <g v-if="dashboard">
+              <text :x="plot.left" y="13" class="model-cache-trend-axis">Token</text>
+              <line v-for="p in plot.items" :key="p.row.date" :x1="p.x" :x2="p.x" :y1="plot.top" :y2="plot.bottom" class="token-week-grid"/>
+              <g v-for="line in plot.lines" :key="line.key" :fill="line.color" fill-opacity=".09">
+                <path v-for="(d,i) in line.areas" :key="i" :d="d"/>
+              </g>
+            </g>
             <g v-for="tick in plot.tokenTicks" :key="tick.value">
               <line :x1="plot.left" :x2="plot.right" :y1="tick.y" :y2="tick.y" class="model-cache-trend-grid"/>
-              <text x="54" :y="tick.y+4" text-anchor="end" class="model-cache-trend-axis">{{ kf(tick.value) }}</text>
+              <text :x="plot.left-8" :y="tick.y+4" text-anchor="end" class="model-cache-trend-axis">{{ kf(tick.value) }}</text>
             </g>
-              <text v-for="tick in plot.rateTicks" :key="tick.value" :x="plot.right+12" :y="tick.y+4" class="model-cache-trend-axis model-cache-trend-rate-axis">{{ tick.value }}%</text>
+            <text v-for="tick in plot.rateTicks" :key="tick.value" :x="plot.right+8" :y="tick.y+4" class="model-cache-trend-axis model-cache-trend-rate-axis">{{ tick.value }}%</text>
             <g v-for="line in plot.lines" :key="line.key">
               <path v-for="(path,index) in line.paths" :key="index" :d="path" class="model-cache-trend-line" :stroke="line.color" :stroke-dasharray="line.dash"/>
-              <circle v-for="point in line.points" :key="point.date" :cx="point.x" :cy="point.y" r="3.5" class="model-cache-trend-dot" :stroke="line.color"/>
+              <circle v-for="point in line.points" :key="point.date" :cx="point.x" :cy="point.y" :r="dashboard ? (point.date===activeDate ? 4 : 2.5) : 3.5" class="model-cache-trend-dot" :stroke="line.color"/>
             </g>
-            <line v-if="focusedPoint" :x1="focusedPoint.x" :x2="focusedPoint.x" :y1="plot.top" :y2="plot.bottom" class="model-cache-trend-cursor"/>
+            <line v-if="focusedPoint && (!dashboard || activeDate)" :x1="focusedPoint.x" :x2="focusedPoint.x" :y1="plot.top" :y2="plot.bottom" class="model-cache-trend-cursor"/>
             <rect v-for="point in plot.items" :key="point.row.date" :x="point.hitX" :y="plot.top" :width="point.hitWidth" :height="plot.bottom-plot.top" fill="transparent"
               :aria-label="dayTip(point.row)" @mouseenter="activeDate=point.row.date" @click="activeDate=point.row.date"/>
-            <text v-for="tick in plot.ticks" :key="tick.text" :x="tick.x" y="248" :text-anchor="tick.anchor" class="model-cache-trend-axis">{{ tick.text }}</text>
+            <text v-for="tick in plot.ticks" :key="tick.text" :x="tick.x" :y="plot.bottom+26" :text-anchor="tick.anchor" class="model-cache-trend-axis">{{ tick.text }}</text>
           </svg>
+          <div v-if="dashboard && activeDate && focusedPoint" class="token-week-tip" aria-hidden="true"
+            :style="focusedPoint.x > plot.width/2 ? {right:plot.width-focusedPoint.x+12+'px'} : {left:focusedPoint.x+12+'px'}">
+            <strong>{{focusedDay.date}}</strong>
+            <template v-if="focusedDay.requests">
+              <template v-for="m in metricDefs" :key="m.key">
+                <div v-if="!hiddenMetrics.includes(m.key)"><i :style="{background:m.color}"></i>{{m.label}} <b>{{metricText(focusedDay,m,true)}}</b></div>
+              </template>
+              <small v-if="metricDefs.some(m=>m.coverage && focusedDay[m.key]!=null && focusedDay[m.coverage]<focusedDay.requests)">* 仅部分请求有记录</small>
+            </template>
+            <div v-else>当天无请求</div>
+          </div>
         </div>
       </div>
       <n-empty v-else description="当前指标没有可显示的数值，请切换图例" size="small"/>
-      <div class="cache-readout">
+      <div v-if="!dashboard" class="cache-readout">
         <div class="cache-transport">
           <button type="button" :disabled="dayIndex===0" @click="moveDay(-1)" aria-label="上一个统计日">‹</button>
           <time>{{focusedDay.date}}</time>
@@ -2056,7 +2108,7 @@
           </table>
         </div>
       </div>
-      <p class="console-section-note model-cache-trend-note"><template v-if="layout==='tracks'">点选日期可锁定，</template>方向键逐日查看，点击指标可隐藏。命中率按缓存读取 ÷ 总输入计算，* 表示部分请求有记录。<template v-if="chartSeries.length>1">各模型共用同一指标刻度，汇总值仅包含已选模型。</template></p>
+      <p v-if="!dashboard" class="console-section-note model-cache-trend-note"><template v-if="layout==='tracks'">点选日期可锁定，</template>方向键逐日查看，点击指标可隐藏。命中率按缓存读取 ÷ 总输入计算，* 表示部分请求有记录。<template v-if="chartSeries.length>1">各模型共用同一指标刻度，汇总值仅包含已选模型。</template></p>
     </template>
     <div v-else-if="trend && !loading" class="overview-empty">
       <svg width="62" height="46" viewBox="0 0 62 46" aria-hidden="true" fill="none">
@@ -2064,12 +2116,17 @@
         <path d="m11 32 13-12 10 5L51 9" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.2"/>
         <circle cx="51" cy="9" r="4" fill="var(--console-surface)" stroke="currentColor" stroke-width="2"/>
       </svg>
-      <strong>{{trendModels.length?'所选模型在此范围内没有调用记录':'此时段暂无调用记录'}}</strong>
+      <strong>{{(trendModels.length?'所选模型':'')+(dashboard?'近 7 天':'此时段')+'暂无调用记录'}}</strong>
       <a v-if="dashboard && $site.features.playground!==false && !trendModels.length" class="console-text-link" href="#/playground">在线体验</a>
       <n-button v-if="trendModels.length" text type="primary" @click="trendModels=[]">查看全部模型</n-button>
     </div>
+    <p v-if="dashboard && trend" class="token-week-footer">
+      <span v-if="meterMissing>0" title="当前账户所有模型待核对的调用">用量待记录 {{nf(meterMissing)}} 次 · </span>
+      <span v-else-if="meterPending">账户用量待核对 · </span>
+      <span title="北京时间">更新于 {{trendTime(trend.as_of)}}</span>
+    </p>
   </section>
-  <details v-if="!error" class="overview-cache-detail" :open="!dashboard">
+  <details v-if="!dashboard && !error" class="overview-cache-detail" open>
     <summary>模型缓存明细 <span v-if="summary">{{nf(summary.requests)}} 次请求 · 缓存率 {{ rate(summary) }}</span></summary>
     <p class="console-section-note">{{ label }}已调用模型 · 缓存率 = 缓存读写合计 ÷ 总输入，不含输出。缺失字段显示“未提供”，* 表示仅有部分记录。</p>
   <div class="model-cache-toolbar">

@@ -578,7 +578,7 @@
         </div>
       </div>
       <div class="admin-related"><a href="#/admin?tab=governance&section=publish">站点资料</a>
-        <a href="#/admin?tab=monitor">模型监测</a>
+        <a href="#/admin?tab=monitor">模型检测</a>
         <a href="#/admin?tab=settings&section=rewards">签到奖励</a>
         <a href="#/admin?tab=settings&section=payment">支付与充值</a>
         <a href="#/admin?tab=referrals">邀请返利</a>
@@ -1015,7 +1015,7 @@
   const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, user_rates:{}, key_access:"assigned",key_user_ids:[],account_ids:[],
     billing_policy: "free", concurrency_limit: 0, daily_limit: 0, weekly_limit: 0,
     monthly_limit: 0, limit_unit: "requests", is_default: 0,
-    listed: 0, price: 0, duration_hours: 24, notes: "" });
+    listed: 0, price: 0, duration_hours: 24, notes: "", plaza_notice: "" });
 
   async function adminGroups() {
     const { groups } = await api("GET", "/admin/groups");
@@ -1191,6 +1191,7 @@
           price: row.price || 0,
           duration_hours: row.duration_hours || 0,
           notes: row.notes || "",
+          plaza_notice: row.plaza_notice || "",
         });
         copiedFrom.value="";
         editing.value = row;
@@ -1230,6 +1231,7 @@
           price: Number(g.price) || 0,
           duration_hours: Number(g.duration_hours) || 0,
           notes: (g.notes || "").trim(),
+          plaza_notice: g.plaza_notice.trim(),
         };
         if (!editing.value && !g.name.trim()) return msg.warning("请填写分组名");
         /* 服务端也拦这一条(0 元套餐上架等于白送一个计费档),这里先拦一次是
@@ -1272,7 +1274,7 @@
         { key: "listed", placeholder: "上架状态", options: [{label:"已上架",value:1},{label:"未上架",value:0}],
           read: r => r.listed ? 1 : 0 },
       ];
-      const searchText = r => [r.name, "#" + r.id, r.notes, ...Object.keys(r.account_channels||{})].join(" ");
+      const searchText = r => [r.name, "#" + r.id, r.notes, r.plaza_notice, ...Object.keys(r.account_channels||{})].join(" ");
       const accountSummary = r => {
         const list=Object.entries(r.account_channels||{});
         const count=list.reduce((total,[,n])=>total+n,0);
@@ -1334,12 +1336,18 @@
   <n-alert v-if="conflict" type="warning" :show-icon="false" role="alert">
     {{conflict}} <n-button text type="primary" :disabled="busy" @click="reloadEditor">放弃修改并重新读取</n-button>
   </n-alert>
-  <n-alert v-if="copiedFrom" type="info" :show-icon="false">已复制「{{copiedFrom}}」的计费、限额和售卖参数。请填写新名称并重新选择账号与访问范围。专属价格、授权、默认与上架状态不会复制。</n-alert>
+  <n-alert v-if="copiedFrom" type="info" :show-icon="false">已复制「{{copiedFrom}}」的计费、限额和售卖参数。请填写新名称并重新选择账号与访问范围。模型广场提示、专属价格、授权、默认与上架状态不会复制。</n-alert>
   <section class="ae-block">
     <h3>基本信息</h3>
     <div class="ae-grid">
       <label>分组名<n-input v-model:value="g.name" :disabled="!!editing" placeholder="创建后不可修改"/></label>
       <label>计费策略<n-select v-model:value="g.billing_policy" :options="POLICY_OPTS"/></label>
+      <label class="ae-full">模型广场提示
+        <n-input v-model:value="g.plaza_notice" type="textarea" :rows="2" :maxlength="500" show-count
+          :count-graphemes="text => Array.from(text).length" :input-props="{'aria-label':'模型广场提示'}"
+          placeholder="选填，可说明适用模型、峰值并发或使用建议"/>
+        <small>在模型广场的分组名称下方显示，仅本组用户可见。清空后保存即可移除。</small>
+      </label>
       <label class="ae-full">密钥访问方式
         <n-select v-model:value="g.key_access" aria-label="密钥访问方式" :options="modes.map(o=>({...o,disabled:g.listed && o.value!=='assigned'||!!g.is_default && o.value==='exclusive'}))"/>
         <small v-if="g.key_access==='assigned'">沿用用户分配和套餐规则，创建密钥时不能主动切换到该组。</small>
@@ -3390,11 +3398,15 @@
       const userSort=[["oldest","最早注册"],["last","最近调用"],["balance","余额从高到低"],["spent","消费从高到低"]].map(([value,label])=>({value,label}));
       const scopes=[[null,"全部用户"],["personal","个人用户"],["team","团队用户"],["created","期间新增"],["used","期间有调用"]];
       const roles = [{label:"管理员",value:"admin"},{label:"普通用户",value:"user"}];
-      const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"}];
+      const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"},{label:"已删除",value:"deleted"}];
       const pageSize = ref(saved.pageSize||PAGE), admins = ref(0), actor = ref(null), cur = ref(null);
       const userTasks={profile:"基本资料",groups:"专属分组",keys:"个人密钥",usage:"余额与用量",referrals:"邀请与奖励",balance:"调整余额",security:"账号安全"};
       const taskOf=key=>key==="trace"||Object.hasOwn(userTasks,key)?key:"profile";
-      const userTask = ref(taskOf(saved.view||params.get("view")));
+      const requestedTask = ref(taskOf(saved.view||params.get("view")));
+      const userTask = computed({
+        get:()=>cur.value?.status==="deleted"?"trace":requestedTask.value,
+        set:task=>{requestedTask.value=taskOf(task);},
+      });
       const pw = ref(""), busy = reactive({pw:false,grant:false,rate:false});
       const policies=ref([]),reading=ref(false),grantError=ref("");
       const exclusive=computed(()=>policies.value.filter(g=>g.key_access==="exclusive"));
@@ -3590,12 +3602,12 @@
         });
       };
       const displayDate = time => time ? absTime(time).replaceAll("-","/") : "—";
-      const maskedEmail = email => (email || "").replace(/^(.{1,2})[^@]*@/, "$1***@");
-      const nameOf = r => r.display_name || r.email.split("@")[0];
+      const maskedEmail = r => r.status==="deleted" ? "—" : (r.email || "").replace(/^(.{1,2})[^@]*@/, "$1***@");
+      const nameOf = r => r.status==="deleted" ? "已删除用户" : r.display_name || r.email.split("@")[0];
       const groupOf = r => gname(r.activity?.effective_group_id ?? r.group_id);
       const callsLink = r => adminLink("logs",{user_id:r.id,hours:days.value*24});
       const referralLink = r => adminLink("referrals",{section:"users",user_id:r.id});
-      const stateOf = r => r.status==="active" ? "正常" : "已封禁";
+      const stateOf = r => states.find(s=>s.value===r.status)?.label || "—";
       const operation = (key, icon, title, danger=false, disabled=false) => {
         const color = danger && !disabled ? "var(--console-negative)" : undefined;
         return {key,disabled,icon:()=>ic(icon,16,color),label:()=>h("span",{style:{color}},title)};
@@ -3624,6 +3636,8 @@
         setup(props) {
           return () => {
             const r=props.row;
+            if(r.status==="deleted")return h("button",{type:"button",class:"console-text-link",
+              onClick:()=>openUser(r,"trace")},[ic("link",16),"关联记录"]);
             return h("div",{class:"user-row-actions"},[
               h("button",{type:"button","aria-label":nameOf(r)+" 编辑",onClick:()=>openUser(r)},[ic("pencil",16),"编辑"]),
               h(naive.NDropdown,{trigger:"click",options:operations(r),placement:"bottom-end",
@@ -3636,7 +3650,7 @@
       const openUser = (u,task = "profile") => {
         selectedId.value = String(u.id);
         cur.value = u;
-        userTask.value = taskOf(task);
+        userTask.value = task;
         pw.value = "";
         remember();
       };
@@ -3682,7 +3696,7 @@
       const cols = [
         {title:"用户名",key:"name",width:124,fixed:"left",render:r=>h("button",{type:"button",
           class:"user-name-link directory-value",title:nameOf(r)+" #"+r.id,onClick:()=>openUser(r)},nameOf(r))},
-        {title:"邮箱",key:"email",width:164,render:r=>clipped(maskedEmail(r.email))},
+        {title:"邮箱",key:"email",width:164,render:r=>clipped(maskedEmail(r))},
         {title:"最近登录 IP",key:"ip",width:140,render:r=>clipped(r.activity?.login_network||"—")},
         {title:"类型",key:"type",width:72,render:r=>r.activity?.teams?badge("团队","team"):badge("个人","personal")},
         {title:"所属团队",key:"team",width:120,render:r=>clipped(r.activity?.teams||"—")},
@@ -3788,7 +3802,7 @@
     <div v-if="compact && rows.length" class="admin-mobile-list">
       <article v-for="u in rows" :key="u.id">
         <div class="admin-split">
-          <div><button class="admin-identity" @click="openUser(u)">{{nameOf(u)}}</button><small>{{maskedEmail(u.email)}}</small></div>
+          <div><button class="admin-identity" @click="openUser(u)">{{nameOf(u)}}</button><small v-if="u.status!=='deleted'">{{maskedEmail(u)}}</small></div>
           <component :is="UserActions" :row="u"/>
         </div>
         <div class="user-mobile-values">
@@ -3823,11 +3837,11 @@
     <n-space v-else vertical :size="16">
       <div class="admin-split">
         <div class="admin-user-title"><i>{{nameOf(cur).slice(0,1).toUpperCase()}}</i>
-          <span><b>{{nameOf(cur)}} <small>#{{cur.id}}</small></b><span>{{cur.email}}</span></span></div>
+          <span><b>{{nameOf(cur)}} <small>#{{cur.id}}</small></b><span v-if="cur.status!=='deleted'">{{cur.email}}</span></span></div>
         <div class="record-actions">
           <a v-if="userTask!=='trace'" class="console-text-link" :href="adminLink('users',{user_id:cur.id,view:'trace'})"
             target="_blank" rel="noopener noreferrer" title="在新标签页查看此用户的关联记录">关联记录</a>
-          <button v-else type="button" class="admin-identity" @click="userTask='profile'">返回用户详情</button>
+          <button v-else-if="cur.status!=='deleted'" type="button" class="admin-identity" @click="userTask='profile'">返回用户详情</button>
           <a class="console-text-link" :href="callsLink(cur)">调用记录</a>
           <a class="console-text-link" :href="adminLink('ledger',{user_id:cur.id})">余额流水</a>
           <button type="button" class="admin-identity" @click="closeDetails(false)">返回列表</button>
@@ -4508,7 +4522,7 @@
           </div>
           <div class="meter-transport">
             <button type="button" class="meter-play" :disabled="n<2" :aria-label="playing?'暂停播放':'逐日播放'" @click="play">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path :d="playing?'M6 4h4v16H6zM14 4h4v16h-4z':'M6 3.5 21 12 6 20.5Z'"/></svg>
+              <Ic :name="playing?'pause':'play'" :size="16"/>
             </button>
             <button type="button" :disabled="!index" aria-label="前一天" @click="seek(index-1)"><Ic name="chevronRight" :size="16"/></button>
             <time>{{selected.date}}</time>
@@ -4715,7 +4729,7 @@
   </a>
   <a class="desk-radar" href="#/admin?tab=monitor">
     <Ic name="pulse" :size="18"/>
-    <div><b>模型监测</b><span>查看监测配置</span></div>
+    <div><b>模型检测</b><span>查看检测配置</span></div>
   </a>
 </nav>
 <div class="console-workspace-grid admin-trend-pair">
@@ -9174,19 +9188,71 @@
       });
       const choices = computed(()=>targets.value.map(row=>({label:row.model,value:row.model})));
       const selectedNames = computed(()=>new Set(selected.value.map(row=>row.model)));
+      const pairCount = computed(()=>selected.value.reduce((sum,row)=>sum+row.channels.length,0));
+      const modelSearch = ref(""), modelFilter = ref("all"), modelPage = ref(1), batchMinutes = ref("");
+      const modelFilters = [
+        {label:"全部模型",value:"all"},{label:"已选择",value:"selected"},
+        {label:"未选择",value:"off"},{label:"单独间隔",value:"custom"},
+      ];
+      const intervalMap = computed(()=>new Map(customIntervals.value.map(item=>[item.model,item])));
+      const staleModels = computed(()=>{
+        const known = new Set(targets.value.map(r=>r.model));
+        return [...new Set([...(config.value?.models||[]),...intervalMap.value.keys()])].filter(m=>!known.has(m));
+      });
+      const matched = computed(()=>{
+        const q=modelSearch.value.trim().toLowerCase(), filter=modelFilter.value;
+        return targets.value.filter(row=>{
+          if (filter==="custom" && !intervalMap.value.has(row.model)) return false;
+          if (filter==="selected" && !selectedNames.value.has(row.model)) return false;
+          if (filter==="off" && selectedNames.value.has(row.model)) return false;
+          return !q || row.model.toLowerCase().includes(q) || row.channels.some(ch=>ch.toLowerCase().includes(q));
+        });
+      });
+      const activeMatches = computed(()=>matched.value.filter(r=>selectedNames.value.has(r.model)));
+      const modelRows = computed(()=>matched.value.slice((modelPage.value-1)*10,modelPage.value*10)
+        .map(r=>({...r,checked:selectedNames.value.has(r.model),override:intervalMap.value.get(r.model)})));
+      watch([modelSearch,modelFilter],()=>{ modelPage.value=1; }, {flush:"sync"});
+      watch(()=>matched.value.length,n=>{ modelPage.value=Math.min(modelPage.value,Math.max(1,Math.ceil(n/10))); });
+      const setModels = (checked,rows=matched.value) => {
+        if (config.value.models == null) return;
+        const models = new Set(config.value.models);
+        for (const {model} of rows) checked ? models.add(model) : models.delete(model);
+        config.value.models = [...models];
+      };
+      const clearStale = () => {
+        const removed = new Set(staleModels.value);
+        if (config.value.models) config.value.models=config.value.models.filter(m=>!removed.has(m));
+        customIntervals.value=customIntervals.value.filter(r=>!removed.has(r.model));
+      };
       const intervalOptions = computed(()=>{
         const used = new Set(customIntervals.value.map(row=>row.model));
         return choices.value.filter(option=>selectedNames.value.has(option.value) && !used.has(option.value));
       });
-      const addInterval = model => {
-        if (!intervalOptions.value.some(o=>o.value===model)) return;
+      const addInterval = (model, locate=false) => {
+        if (!selectedNames.value.has(model) || intervalMap.value.has(model)) return;
         customIntervals.value.push({model,minutes:String(Math.ceil(config.value.interval / 60))});
+        if (locate) locateInterval(model);
       };
       const removeInterval = model => {
         customIntervals.value = customIntervals.value.filter(row=>row.model!==model);
       };
       const validMinutes = row => row.minutes === null && row.seconds != null ||
         /^\d+$/.test(row.minutes) && +row.minutes >= 5 && +row.minutes <= 1440;
+      const batchValid = computed(()=>validMinutes({minutes:batchMinutes.value}));
+      const applyBatch = () => {
+        if (!batchValid.value || !activeMatches.value.length) return;
+        const updates = new Map(intervalMap.value);
+        for (const {model} of activeMatches.value) updates.set(model,{model,minutes:batchMinutes.value});
+        customIntervals.value=[...updates.values()];
+        msg.success("已调整 "+activeMatches.value.length+" 个模型的间隔，请保存设置");
+      };
+      const invalidInterval = computed(()=>customIntervals.value.find(row=>
+        !selectedNames.value.has(row.model) || !validMinutes(row)));
+      const locateInterval = model => {
+        modelSearch.value="";
+        modelFilter.value="custom";
+        modelPage.value=Math.floor(matched.value.findIndex(r=>r.model===model)/10)+1;
+      };
       const changeScope = value => {
         config.value.models = value === "default" ? null : selected.value.map(r=>r.model);
       };
@@ -9213,7 +9279,7 @@
           const data = await api("PUT","/admin/model-status/settings",{...config.value,model_intervals});
           acceptSettings(data.settings, snapshot() === submitted);
           window.dispatchEvent(new Event("bitapi:site-changed"));
-          msg.success("监测设置已保存");
+          msg.success(dirty.value ? "已保存提交的设置，还有新的改动待保存" : "检测设置已保存");
           await results();
         } catch(e) {error.value=e.message;}
         finally {busy.value=false;}
@@ -9245,11 +9311,13 @@
       const intervals=[5,10,15,30,60,120,360,720,1440].map(n=>({value:n*60,label:n<60?n+" 分钟":n/60+" 小时"}));
       const periods=[7,14,30,60,90].map(n=>({value:n,label:"近 "+n+" 天"}));
       return {editingCategories,config,dirty,busy,running,issue,problem:error,save,run,changeScope,selected,choices,intervals,
-        intervalLabel,customIntervals,intervalOptions,addInterval,removeInterval,selectedNames,validMinutes,
+        intervalLabel,customIntervals,intervalOptions,addInterval,removeInterval,validMinutes,
+        modelSearch,modelFilter,modelFilters,modelPage,modelRows,matched,activeMatches,pairCount,setModels,
+        batchMinutes,batchValid,applyBatch,staleModels,clearStale,invalidInterval,locateInterval,
         periods,rows,search,page,absTime,...state};
     },
     template:`
-<AdminIntro title="模型监测" note="配置自动检测和模型广场的可用率展示。">
+<AdminIntro title="模型检测" note="配置自动检测和模型广场的可用率展示。">
   <n-button @click="editingCategories=true">渠道状态分类</n-button>
   <a class="admin-link-btn" href="#/plaza?view=health">查看广场监测</a>
   <n-popconfirm @positive-click="run" positive-text="开始检测">
@@ -9271,30 +9339,7 @@
           <label>输出上限（Token）<n-input-number v-model:value="config.max_tokens" :min="1" :max="1024" :precision="0"/></label>
         </div>
         <label>检测提示词<n-input v-model:value="config.prompt" type="textarea" :rows="3" :maxlength="1000" show-count placeholder="请输入简短的测试提示词"/></label>
-        <div><b>监测范围</b>　<n-radio-group size="small" :value="config.models===null?'default':'pick'" @update:value="changeScope">
-          <n-radio-button value="default">渠道默认</n-radio-button><n-radio-button value="pick">指定模型</n-radio-button>
-        </n-radio-group></div>
-        <n-select v-if="config.models!==null" v-model:value="config.models" multiple filterable clearable :max-tag-count="4" placeholder="搜索并选择模型" :options="choices"/>
-        <p>已选 {{selected.length}} 个模型。检测会消耗上游额度。对话使用上方提示词，向量使用固定短文本，跳过图片、视频和语音生成。</p>
-        <div class="monitor-overrides">
-          <b>单独设置检测间隔</b>
-          <p>填写 5 到 1440 之间的整数分钟。同一模型的所有渠道共用此间隔，其他模型跟随默认值。</p>
-          <n-select :value="null" filterable :disabled="!intervalOptions.length" :options="intervalOptions"
-            :placeholder="!selected.length?'请先选择监测模型':intervalOptions.length?'选择模型，添加单独间隔':'已为所选模型全部设置间隔'"
-            @update:value="addInterval"/>
-          <div class="monitor-override" v-for="item in customIntervals" :key="item.model">
-            <span>{{item.model}}<small v-if="!selectedNames.has(item.model)">不在监测范围内</small></span>
-            <div v-if="item.minutes===null">{{intervalLabel(item.seconds)}}
-              <n-button size="small" text @click="item.minutes=String(Math.ceil(item.seconds/60))">改为整分钟</n-button>
-            </div>
-            <n-input v-else v-model:value="item.minutes" :status="validMinutes(item)?undefined:'error'" placeholder="5–1440"
-              :input-props="{inputmode:'numeric','aria-label':item.model+' 检测间隔（分钟）'}">
-              <template #suffix>分钟</template>
-            </n-input>
-            <n-button size="small" secondary :aria-label="item.model+' '+(selectedNames.has(item.model)?'恢复默认':'移除设置')"
-              @click="removeInterval(item.model)">{{selectedNames.has(item.model)?'恢复默认':'移除设置'}}</n-button>
-          </div>
-        </div>
+        <p>检测会消耗上游额度。对话使用上方提示词，向量使用固定短文本，跳过图片、视频和语音生成。</p>
       </section>
       <section class="console-panel monitor-settings">
         <h2>广场展示</h2>
@@ -9306,6 +9351,83 @@
         <p v-if="!config.enabled">已暂停检测，已保存的历史记录仍按展示设置可见。</p>
       </section>
     </div>
+    <section class="console-panel monitor-settings monitor-models">
+      <header class="admin-split">
+        <h2>检测范围与间隔</h2>
+        <n-radio-group aria-label="检测范围" :value="config.models==null?'default':'pick'" @update:value="changeScope">
+          <n-radio-button value="default">渠道默认</n-radio-button><n-radio-button value="pick">指定模型</n-radio-button>
+        </n-radio-group>
+      </header>
+      <p>{{config.models==null?'自动跟随渠道的可检测模型，切换到「指定模型」可手动勾选。':'只检测勾选的模型，最多 1000 个。'}}
+        同一模型的所有渠道共用间隔，可填 5 到 1440 的整数分钟。</p>
+      <n-select v-if="config.models!=null" v-model:value="config.models" multiple filterable clearable :max-tag-count="4"
+        aria-label="指定检测模型" placeholder="搜索并选择模型" :options="choices"/>
+      <n-alert v-if="staleModels.length" type="warning">
+        已下线 {{staleModels.join('、')}} <n-button size="small" secondary @click="clearStale">移除已下线模型和对应间隔</n-button>
+      </n-alert>
+      <div class="monitor-filters">
+        <n-input clearable v-model:value="modelSearch" placeholder="输入模型或渠道名称" :input-props="{'aria-label':'筛选检测模型或渠道'}"/>
+        <n-select v-model:value="modelFilter" :options="modelFilters" aria-label="检测模型筛选"/>
+        <n-select :value="null" filterable :disabled="!intervalOptions.length" :options="intervalOptions"
+          :placeholder="!selected.length?'请先选择监测模型':intervalOptions.length?'选择模型，添加单独间隔':'已为所选模型全部设置间隔'"
+          @update:value="model=>addInterval(model,true)"/>
+      </div>
+      <div class="monitor-batch">
+        <span>匹配 {{matched.length}} 个，已选 {{activeMatches.length}} 个</span>
+        <template v-if="config.models!=null">
+          <n-button size="small" secondary :disabled="activeMatches.length===matched.length" @click="setModels(true)">选中全部匹配</n-button>
+          <n-button size="small" secondary :disabled="!activeMatches.length" @click="setModels(false)">取消匹配选择</n-button>
+        </template>
+        <div>
+          <n-input size="small" v-model:value="batchMinutes" placeholder="5–1440" :status="batchMinutes&&!batchValid?'error':undefined"
+            :input-props="{inputmode:'numeric','aria-label':'批量设置检测间隔（分钟）'}">
+            <template #suffix>分钟</template>
+          </n-input>
+          <n-button size="small" secondary :disabled="!activeMatches.length||!batchValid" @click="applyBatch">应用到匹配已选 ({{activeMatches.length}})</n-button>
+        </div>
+      </div>
+      <div class="monitor-list">
+        <div v-for="r in modelRows" :key="r.model" class="monitor-model">
+          <div>
+            <n-checkbox v-if="config.models!=null" :checked="r.checked" @update:checked="v=>setModels(v,[r])">{{r.model}}</n-checkbox>
+            <b v-else>{{r.model}}</b>
+            <small>{{r.channels.join(' · ')}}</small>
+          </div>
+          <div class="monitor-minutes">
+            <template v-if="r.override">
+              <n-text type="error" v-if="!r.checked">不在检测范围内</n-text>
+              <template v-else-if="r.override.minutes===null">
+                {{intervalLabel(r.override.seconds)}}
+                <n-button size="small" text @click="r.override.minutes=String(Math.ceil(r.override.seconds/60))">改为整分钟</n-button>
+              </template>
+              <n-input v-else v-model:value="r.override.minutes" size="small" :status="validMinutes(r.override)?undefined:'error'" placeholder="5–1440"
+                :input-props="{inputmode:'numeric','aria-label':r.model+' 检测间隔（分钟）'}">
+                <template #suffix>分钟</template>
+              </n-input>
+              <n-button size="small" secondary :aria-label="r.model+' '+(r.checked?'恢复默认':'移除设置')"
+                @click="removeInterval(r.model)">{{r.checked?'恢复默认':'移除设置'}}</n-button>
+            </template>
+            <template v-else-if="r.checked">
+              <span>默认 {{intervalLabel(config.interval)}}</span>
+              <n-button size="small" secondary :aria-label="r.model+' 设置间隔'" @click="addInterval(r.model)">设置间隔</n-button>
+            </template>
+            <span v-else>未选择</span>
+          </div>
+        </div>
+        <n-empty v-if="!modelRows.length" description="没有匹配的可检测模型"/>
+      </div>
+      <n-pagination v-if="matched.length>10" :page-size="10" :page-slot="5" :item-count="matched.length" v-model:page="modelPage"/>
+      <footer class="monitor-footer">
+        <div>
+          <b>已选 {{selected.length}} 个模型 · {{pairCount}} 个模型与渠道组合</b>
+          <p v-if="issue||problem"><n-text type="error">{{issue||problem}}</n-text>
+            <n-button v-if="invalidInterval&&!staleModels.length" text type="primary" @click="locateInterval(invalidInterval.model)">定位 {{invalidInterval.model}}</n-button>
+          </p>
+          <p v-else aria-live="polite">{{dirty?'有未保存的更改':'已保存'}} · {{customIntervals.length}} 个单独间隔</p>
+        </div>
+        <n-button type="primary" @click="save" :disabled="!dirty||!!issue" :loading="busy">保存设置</n-button>
+      </footer>
+    </section>
     <section class="console-panel monitor-report">
       <header class="admin-split"><h2>检测结果</h2><n-input clearable v-model:value="search" placeholder="筛选模型或渠道" style="width:min(260px,100%)"/></header>
       <div class="monitor-scroll"><table class="maas-table"><thead><tr><th>模型</th><th>渠道</th><th>检测状态</th><th>已保存间隔</th><th>最近检测</th><th>首字</th><th>耗时</th></tr></thead>
@@ -9557,7 +9679,7 @@
         const [,scope,id]=path.replace(/^\/(?:api\/)?(?:admin|ops)/,"").split("/");
         const name=({settings:"站点设置",users:"用户管理",staff:"团队成员",orders:"订单核对",codes:r.code_id?"作废凭证":"凭证管理",
           checkout:path.endsWith("/referrals/consumption")?"消费分成设置":path.includes("/referrals")?"邀请返利":"订单履约",desk:"售后案件",plugins:"插件管理",
-          "model-status":"模型监测","proxy-pool":"代理池",channels:"渠道管理",models:"模型管理",groups:"用户分组",pricing:"价格配置",requests:"操作复核",
+          "model-status":"模型检测","proxy-pool":"代理池",channels:"渠道管理",models:"模型管理",groups:"用户分组",pricing:"价格配置",requests:"操作复核",
           announcements:"公告",funds:"资金操作",pool:"号池管理",governance:"站点治理"})[scope];
         return (name||"管理操作")+(r.code_id?" #"+r.code_id:/^\d+$/.test(id)?" #"+id:"");
       };

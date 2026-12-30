@@ -114,6 +114,17 @@ impl Db {
                 for (table, columns) in [
                     ("channels", &[("param_override", "TEXT")][..]),
                     (
+                        "user_preferences",
+                        &[
+                            ("balance_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                            ("balance_threshold", "DOUBLE PRECISION"),
+                            ("balance_email", "TEXT"),
+                            ("balance_verification", "TEXT"),
+                            ("balance_sent", "INTEGER NOT NULL DEFAULT 0"),
+                            ("balance_retry_at", "BIGINT NOT NULL DEFAULT 0"),
+                        ][..],
+                    ),
+                    (
                         "groups",
                         &[
                             ("key_access", "TEXT NOT NULL DEFAULT 'assigned'"),
@@ -130,6 +141,10 @@ impl Db {
                                 "INTEGER REFERENCES groups(id)"
                             },
                         )][..],
+                    ),
+                    (
+                        "personal_sessions",
+                        &[("login_method", "TEXT"), ("last_active_at", "BIGINT")][..],
                     ),
                 ] {
                     let sql = if tx.is_postgres() {
@@ -430,8 +445,11 @@ pub fn event(c: &Connection, uid: i64, action: &str, item: &str) -> Result<()> {
 pub(crate) fn user_rates(c: &Connection, gid: i64) -> Result<Value> {
     setting(c, &format!("group_user_rates:{gid}"), json!({}))
 }
+pub(crate) fn plaza_notice(c: &Connection, gid: i64) -> Result<Value> {
+    setting(c, &format!("group_plaza_notice:{gid}"), json!(""))
+}
 
-// Only the resolved multiplier may leave the admin API. An override does not
+// Never expose the per-user override map. An override does not
 // grant a user access to a group, and never compounds the base multiplier.
 pub(crate) fn apply_user_rate(c: &Connection, g: &mut Value, uid: i64) -> Result<()> {
     if let Some(rate) = user_rates(c, int(&g["id"]))?.get(uid.to_string()) {

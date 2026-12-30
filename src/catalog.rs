@@ -185,8 +185,14 @@ fn customer_catalog(
     let gid = int(&effective["id"]);
     let access = price_access(flags, guest);
     let mut inv = inventory(c, gid, false)?;
+    if access == "visible" {
+        inv["group"]["base_rate_multiplier"] = inv["group"]["rate_multiplier"].clone();
+    }
     if !effective.is_null() {
         inv["group"]["rate_multiplier"] = effective["rate_multiplier"].clone();
+        if !guest && effective["status"] == "active" {
+            inv["group"]["plaza_notice"] = plaza_notice(c, gid)?;
+        }
         // Only active plans already offered to this customer have public copy.
         if !guest
             && access == "visible"
@@ -304,11 +310,13 @@ pub fn public(
         })
         .and_then(|m| m["replacement"].as_str())
         .filter(|candidate| data.iter().any(|m| m["model"] == *candidate));
-    Ok(
-        json!({"data":data,"replacement":replacement,"guest":guest,"price_access":access,"show_status":show,"status_days":options["days"],
+    let mut page = json!({"data":data,"replacement":replacement,"guest":guest,"price_access":access,"show_status":show,"status_days":options["days"],
         "status_through":reports::date(at),"group":g["name"],"group_description":g["description"],
-        "price_as_of":at,"policy":g["policy"],"rate_multiplier":g["rate_multiplier"]}),
-    )
+        "plaza_notice":g["plaza_notice"],"price_as_of":at,"policy":g["policy"],"rate_multiplier":g["rate_multiplier"]});
+    if access == "visible" {
+        page["base_rate_multiplier"] = g["base_rate_multiplier"].clone();
+    }
+    Ok(page)
 }
 
 pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {

@@ -274,7 +274,8 @@ CREATE TABLE personal_events (
 
 CREATE TABLE personal_sessions (
     sid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, device TEXT NOT NULL, issued_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL, revoked_at INTEGER, login_network TEXT);
+    expires_at INTEGER NOT NULL, revoked_at INTEGER, login_network TEXT,
+    login_method TEXT, last_active_at INTEGER);
 
 CREATE TABLE pool_proxies (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
@@ -492,7 +493,10 @@ CREATE TABLE usage_logs (
 , upstream_account_id INTEGER, account_cost REAL);
 
 CREATE TABLE user_preferences (
-    user_id INTEGER PRIMARY KEY, login_email INTEGER NOT NULL DEFAULT 0);
+    user_id INTEGER PRIMARY KEY, login_email INTEGER NOT NULL DEFAULT 0,
+    balance_enabled INTEGER NOT NULL DEFAULT 0, balance_threshold REAL,
+    balance_email TEXT, balance_verification TEXT,
+    balance_sent INTEGER NOT NULL DEFAULT 0, balance_retry_at INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE users (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,

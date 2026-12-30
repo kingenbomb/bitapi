@@ -147,16 +147,28 @@ fn count(c: &Connection, uid: i64) -> Result<Value> {
         [uid],
     )
 }
-fn items(c: &Connection, uid: Option<i64>, limit: i64) -> Result<Vec<Value>> {
+fn owner_sql(c: &Connection) -> &'static str {
     // Compare and display the same spelling. json_extract alone turns true
     // into user 1 and SQLite rounds integers outside the signed 64-bit range.
-    let owner = if c.is_postgres() {
+    if c.is_postgres() {
         "meta::json->>'shared_by'"
     } else {
         "CASE json_type(meta,'$.shared_by')
             WHEN 'text' THEN json_extract(meta,'$.shared_by')
             WHEN 'null' THEN NULL ELSE meta->'$.shared_by' END"
-    };
+    }
+}
+pub(crate) fn has_live_contribution(c: &Connection, uid: i64) -> Result<bool> {
+    let owner = owner_sql(c);
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM accounts
+         WHERE status IN ('active','cooldown','unchecked') AND coalesce(secret,'')<>''
+         AND CASE WHEN json_valid(meta) THEN {owner} END=CAST(? AS TEXT))"
+    );
+    Ok(scalar(c, &sql, [uid])? != 0)
+}
+fn items(c: &Connection, uid: Option<i64>, limit: i64) -> Result<Vec<Value>> {
+    let owner = owner_sql(c);
     let sql = format!(
         "SELECT channel,identity,status,shared_by,
             coalesce(json_extract(meta,'$.shared_at'),created_at) shared_at,

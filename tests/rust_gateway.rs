@@ -152,6 +152,13 @@ mod postgres;
 use postgres::test_database;
 #[path = "support/indexes.rs"]
 mod indexes;
+#[path = "support/balance_notice.rs"]
+mod balance_notice;
+#[path = "support/profile_sessions.rs"]
+mod profile_sessions;
+#[path = "support/ticket_feed.rs"]
+mod ticket_feed;
+include!("support/close_account.rs");
 
 fn long_injected_id() -> String {
     // A repeated character would compress into a PostgreSQL B-tree entry.
@@ -3159,8 +3166,21 @@ async fn email_binding_is_single_use_and_login_notice_requires_opt_in() {
     assert_eq!(verify("xxxxxx").await.unwrap().status(), 400);
     assert!(verify(proof).await.unwrap().status().is_success());
     assert_eq!(verify(proof).await.unwrap().status(), 400);
-    assert_eq!(s.get("me/security").await["can_email"], true);
+    let profile = s.get("me").await;
+    assert_eq!(profile["can_email"], true);
+    assert_eq!(profile["login_email"], false);
+    assert_eq!(
+        s.client
+            .get(url("me/security"))
+            .bearer_auth(&s.admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     value(pref().send().await.unwrap()).await;
+    assert_eq!(s.get("me").await["login_email"], true);
     value(
         s.client
             .post(url("login"))
@@ -4388,6 +4408,106 @@ async fn multipart_transcription_and_price_visibility() {
 }
 
 #[tokio::test]
+async fn catalog_plaza_notice_is_scoped_versioned_and_independent_of_prices() {
+    let s = TestSite::new().await;
+    let create = s
+        .post(
+            "admin/groups",
+            json!({"name":"separate","plaza_notice":"Not this group"}),
+        )
+        .await;
+    let groups = s.get("admin/groups").await;
+    let list = groups["groups"].as_array().unwrap();
+    let own = list.iter().find(|g| g["id"] == 1).unwrap();
+    assert_eq!(own["plaza_notice"], "");
+    assert_eq!(
+        list.iter().find(|g| g["id"] == create["id"]).unwrap()["plaza_notice"],
+        "Not this group"
+    );
+    let patch = |body: Value| {
+        s.client
+            .patch(format!("{}/api/admin/groups/1", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+    };
+    let saved = value(
+        patch(json!({
+            "expected_config_version":own["config_version"],
+            "plaza_notice":"  仅本组\n纯文本 <b>  ",
+            "rate_multiplier":0.75,"user_rates":{"1":0.0}
+        }))
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    let stored = &s.get("admin/groups").await["groups"][0];
+    assert_eq!(stored["config_version"], saved["config_version"]);
+    assert_eq!(stored["plaza_notice"], "仅本组\n纯文本 <b>");
+    let page = s.get("models").await;
+    assert_eq!(page["plaza_notice"], stored["plaza_notice"]);
+    assert!(page["group_description"].is_null());
+    close(&page["base_rate_multiplier"], 0.75);
+    close(&page["rate_multiplier"], 0.);
+    let guest = value(
+        s.client
+            .get(format!("{}/api/models", s.root))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(guest["plaza_notice"].is_null());
+    close(&guest["base_rate_multiplier"], 0.75);
+    close(&guest["rate_multiplier"], 0.75);
+    let mut site = s.get("admin/site").await["current"].clone();
+    site["features"]["model_prices"] = json!(false);
+    value(
+        s.client
+            .put(format!("{}/api/admin/site", s.root))
+            .bearer_auth(&s.admin)
+            .json(&site)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let hidden = s.get("models").await;
+    assert_eq!(hidden["price_access"], "hidden");
+    assert!(hidden.get("base_rate_multiplier").is_none());
+    assert_eq!(hidden["plaza_notice"], stored["plaza_notice"]);
+    for invalid in [json!(false), json!("字".repeat(501))] {
+        let response = patch(json!({"plaza_notice":invalid,"rate_multiplier":9}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let update = |notice: &str| {
+        patch(json!({"expected_config_version":saved["config_version"],"plaza_notice":notice}))
+    };
+    let edited = value(update(&"字".repeat(500)).send().await.unwrap()).await;
+    assert_ne!(saved["config_version"], edited["config_version"]);
+    assert_eq!(
+        update("stale").send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(s.get("models").await["plaza_notice"], "字".repeat(500));
+    value(
+        patch(json!({"expected_config_version":edited["config_version"],"plaza_notice":"  "}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.get("models").await["plaza_notice"], "");
+    close(
+        &s.get("admin/groups").await["groups"][0]["rate_multiplier"],
+        0.75,
+    );
+}
+
+#[tokio::test]
 async fn catalog_snapshots_public_plan_and_window_without_prebilling() {
     let s = TestSite::new().await;
     s.app
@@ -4407,6 +4527,7 @@ async fn catalog_snapshots_public_plan_and_window_without_prebilling() {
         .unwrap();
     let page = s.get("models").await;
     assert_eq!(page["group_description"], "Plan details");
+    close(&page["base_rate_multiplier"], 0.25);
     close(&page["rate_multiplier"], 0.25);
     let model = &page["data"][0];
     close(&model["input_price"], 1000.);

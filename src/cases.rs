@@ -9,7 +9,13 @@ use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 const PERSONAL: [&str; 4] = ["ticket", "refund", "dispute", "invoice"];
-const TOPICS: [&str; 7] = [
+const TOPICS: &[&str] = &[
+    "quota",
+    "platform",
+    "ui",
+    "api",
+    "refund",
+    "account",
     "payment",
     "subscription",
     "model",
@@ -19,7 +25,7 @@ const TOPICS: [&str; 7] = [
     "other",
 ];
 const CHAT: [&str; 5] = ["open", "working", "waiting", "answered", "resolved"];
-const FINISHED: [&str; 9] = [
+pub(crate) const FINISHED: [&str; 9] = [
     "closed",
     "rejected",
     "refunded",
@@ -30,6 +36,18 @@ const FINISHED: [&str; 9] = [
     "lost",
     "explained",
 ];
+// Customer-facing groups leave the original workflow states and actions intact.
+// A customer accepting a resolution is different from withdrawing an open request.
+const CUSTOMER_STATUS: &str = "CASE
+    WHEN s.state='closed' AND EXISTS(SELECT 1 FROM case_events e
+        WHERE e.case_id=s.id AND e.action='close' AND e.staff=0 AND e.previous<>'resolved')
+        THEN 'withdrawn'
+    WHEN s.state IN ('waiting','answered') THEN 'reply'
+    WHEN s.state IN ('resolved','closed','rejected','refunded','issued','red','corrected','won','lost','explained') THEN 'done'
+    ELSE 'processing' END";
+const UNREAD: &str = "EXISTS(SELECT 1 FROM case_events e WHERE e.case_id=s.id
+    AND (?3=1 OR e.private=0) AND e.actor<>?2 AND e.id>
+    coalesce((SELECT last_event FROM case_views v WHERE v.case_id=s.id AND v.user_id=?2 AND v.staff=?3),0))";
 fn denied() -> Error {
     Error::forbidden("没有访问此记录的权限")
 }
@@ -100,7 +118,11 @@ impl Access {
         })
     }
     fn visible(&self, c: &Connection, cid: i64) -> Result<Value> {
-        let item = one(c, "SELECT * FROM service_cases WHERE id=?", [cid])?;
+        let item = one(
+            c,
+            &format!("SELECT s.*,{CUSTOMER_STATUS} status FROM service_cases s WHERE s.id=?"),
+            [cid],
+        )?;
         if !self.kinds.contains(&text(&item["kind"]))
             || (int(&item["user_id"]) == self.actor) == self.staff
             || (int(&item["user_id"]) <= 0
@@ -246,10 +268,9 @@ fn checked<T>(
     }
     res
 }
-fn notify_address(c: &Connection, uid: i64) -> Result<Option<String>> {
-    let u = actor_row(c, uid)?;
+fn notify_address(c: &Connection, u: &Value) -> Result<Option<String>> {
     Ok(
-        if mail::can_notify(c, &u)? && !text(&mail::config(c)?["site_url"]).is_empty() {
+        if mail::can_notify(c, u)? && !text(&mail::config(c)?["site_url"]).is_empty() {
             Some(text(&u["email"]).into())
         } else {
             None
@@ -284,6 +305,26 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
         if !cx.query("org_id").is_empty() {
             clause.push_str(" AND 1=0");
         }
+    } else {
+        if yes(cx.query("exclude_invoice")) {
+            clause.push_str(" AND s.kind<>'invoice'");
+        }
+        let status = cx.query("status");
+        if !status.is_empty() && status != "all" {
+            if !matches!(status, "processing" | "reply" | "done" | "withdrawn") {
+                return Err(Error::bad("未知工单状态"));
+            }
+            clause.push_str(&format!(" AND ({CUSTOMER_STATUS})=?"));
+            args.push(json!(status));
+        }
+        let title = cx.query("title").trim();
+        if !title.is_empty() {
+            clause.push_str(" AND instr(lower(s.title),lower(?))>0");
+            args.push(json!(title));
+        }
+    }
+    if yes(cx.query("unread")) {
+        clause.push_str(&format!(" AND {UNREAD}"));
     }
     if !cx.query("batch").is_empty() {
         if !staff || !access.kinds.contains(&"difference") {
@@ -334,8 +375,7 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
         ""
     };
     let sql=format!("SELECT s.id,s.kind,s.title,s.category,s.order_no,s.request_id,{state} state,s.created_at,s.updated_at{extra},
-        EXISTS(SELECT 1 FROM case_events e WHERE e.case_id=s.id AND (?3=1 OR e.private=0) AND e.actor<>?2 AND e.id>
-        coalesce((SELECT last_event FROM case_views v WHERE v.case_id=s.id AND v.user_id=?2 AND v.staff=?3),0)) unread
+        {CUSTOMER_STATUS} status,{UNREAD} unread
         {clause} ORDER BY s.id DESC LIMIT 20 OFFSET ?");
     args.push(json!(cx.page().1));
     let mut items = rows(
@@ -353,10 +393,16 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
             );
         }
     }
-    let can_notify = !staff && notify_address(c, actor)?.is_some();
-    Ok(
-        json!({"total":total,"items":items,"kinds":access.kinds,"actor":actor,"permissions":access.rights,"can_notify":can_notify}),
-    )
+    let mut result = json!({"total":total,"items":items,"kinds":access.kinds,"actor":actor,
+        "permissions":access.rights,"can_notify":false});
+    if !staff {
+        let user = actor_row(c, actor)?;
+        if int(&user["email_verified_at"]) > 0 {
+            result["email"] = user["email"].clone();
+            result["can_notify"] = json!(notify_address(c, &user)?.is_some());
+        }
+    }
+    Ok(result)
 }
 fn team(c: &Connection, r: &Value) -> Result<Vec<i64>> {
     let mut ids = vec![];
@@ -390,23 +436,40 @@ fn detail(c: &Connection, a: &Access, mut item: Value) -> Result<Value> {
     let uid = int(&item["user_id"]);
     item["actions"] = json!(a.actions(c, &item)?);
     item["evidence"] = decode(&item["evidence"], json!({}));
-    let mut events=rows(c,"SELECT e.id,e.actor,e.staff,e.action,e.note,e.private,e.previous,e.state,e.details,e.created_at,f.name,f.size,f.digest
+    let history=rows(c,"SELECT e.id,e.actor,e.staff,e.action,e.note,e.private,e.previous,e.state,e.details,e.created_at,f.name,f.size,f.digest
         FROM case_events e LEFT JOIN case_files f ON e.id=f.event_id WHERE e.case_id=? AND (? OR e.private=0) ORDER BY e.id",params![cid,a.staff])?;
+    let mut events: Vec<Value> = Vec::with_capacity(history.len());
     let mut files = vec![];
-    for event in &mut events {
+    if let Some(last) = history.last() {
+        a.seen(c, cid, int(&last["id"]))?;
+    }
+    for mut event in history {
+        event["files"] = json!([]);
         if event["name"].is_string() {
             files.push(json!({"event_id":event["id"],"name":event["name"],"size":event["size"]}));
+            let file = json!({"id":event["id"],"name":event["name"],"size":event["size"]});
+            if event["action"] == "attachment" {
+                let parent = &decode(&event["details"], json!({}))["parent"];
+                let message = events
+                    .last_mut()
+                    .filter(|m| m["id"] == *parent)
+                    .ok_or_else(Error::internal)?;
+                message["files"].as_array_mut().unwrap().push(file);
+                continue;
+            }
+            event["files"] = json!([file]);
         }
         if a.staff {
             event["details"] = decode(&event["details"], json!({}));
         } else {
-            remove(event, &["actor", "details"]);
+            remove(&mut event, &["actor", "details"]);
             for k in ["state", "previous"] {
                 if event[k] == "draft" {
                     event[k] = json!("working");
                 }
             }
         }
+        events.push(event);
     }
     if a.staff {
         item["team"] = json!(team(c, &item)?);
@@ -475,13 +538,37 @@ fn detail(c: &Connection, a: &Access, mut item: Value) -> Result<Value> {
             item["decision"] = d;
         }
     }
-    if let Some(last) = events.last() {
-        a.seen(c, cid, int(&last["id"]))?;
-    }
     item["events"] = json!(events);
     item["files"] = json!(files);
     audit(c, a.actor, a.staff, cid, "view", "ok")?;
     Ok(item)
+}
+// Keep the original single-file request for legacy and staff workflows.
+fn attachments(b: &Value, images_allowed: bool) -> Result<&Value> {
+    if !b["file"].is_null() && !b["file"].is_object() {
+        return Err(Error::bad("附件格式无效"));
+    }
+    if b["files"].is_null() {
+        return Ok(&b["file"]);
+    }
+    let files = b["files"]
+        .as_array()
+        .ok_or_else(|| Error::bad("附件列表无效"))?;
+    if files.is_empty() {
+        return Ok(&b["file"]);
+    }
+    if !images_allowed || !b["file"].is_null() || files.len() > 5 {
+        return Err(Error::bad("此操作不支持附件或图片超过 5 张"));
+    }
+    for file in files {
+        let ext = required(file, "name")?
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp")) {
+            return Err(Error::bad("请上传 PNG、JPG 或 WebP 图片"));
+        }
+    }
+    Ok(&b["files"])
 }
 fn upload(c: &Connection, eid: i64, v: &Value, limit: u64) -> Result<()> {
     let name = required(v, "name")?;
@@ -505,6 +592,7 @@ fn upload(c: &Connection, eid: i64, v: &Value, limit: u64) -> Result<()> {
     {
         Some("jpg" | "jpeg") => bytes.starts_with(&[255, 216, 255]),
         Some("png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        Some("webp") => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
         Some("pdf") => bytes.starts_with(b"%PDF-"),
         Some("txt") => std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0),
         _ => false,
@@ -574,18 +662,29 @@ fn emit(c: &Connection, access: &Access, r: &Value, m: Message<'_>) -> Result<i6
     c.execute("INSERT INTO case_events(case_id,actor,staff,private,action,note,previous,state,details,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
         params![cid,access.actor,access.staff,m.private,m.action,m.note,text(&r["state"]),m.state,m.details.to_string(),at])?;
     let eid = c.last_insert_rowid();
+    let mut last = eid;
     if !m.file.is_null() {
-        upload(
-            c,
-            eid,
-            m.file,
-            disk::budget("CASE_FILES", 2 * 1024 * 1024 * 1024),
-        )?;
+        let limit = disk::budget("CASE_FILES", 2 * 1024 * 1024 * 1024);
+        let files = match m.file {
+            Value::Array(files) => files.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        for (index, file) in files.iter().enumerate() {
+            // Files are keyed by event ID. Sibling records share the message's visibility
+            // and commit together, without changing its revision or old download URLs.
+            if index > 0 {
+                c.execute("INSERT INTO case_events(case_id,actor,staff,private,action,note,previous,state,details,created_at)
+                    VALUES(?,?,?,?,'attachment','',?,?,?,?)",
+                    params![cid,access.actor,access.staff,m.private,m.state,m.state,json!({"parent":eid}).to_string(),at])?;
+                last = c.last_insert_rowid();
+            }
+            upload(c, last, file, limit)?;
+        }
     }
     if m.action != "create" {
         c.execute("UPDATE service_cases SET state=?,revision=revision+1,updated_at=CASE WHEN ? THEN updated_at ELSE ? END WHERE id=?",params![m.state,m.private,at,cid])?;
     }
-    access.seen(c, cid, eid)?;
+    access.seen(c, cid, last)?;
     audit(c, access.actor, access.staff, cid, m.action, "ok")?;
     Ok(eid)
 }
@@ -660,6 +759,7 @@ fn submit(c: &Connection, uid: i64, b: &Value, ops: bool) -> Result<Value> {
     let a = Access::get(c, uid, ops)?;
     let token = field(b, "submission", 80)?;
     let kind = required(b, "kind")?;
+    let files = attachments(b, !ops && kind != "invoice")?;
     if token.chars().count() < 8
         || (!ops && !b["uid"].is_null())
         || (ops && !matches!(kind, "invoice" | "difference" | "complaint" | "chargeback"))
@@ -750,11 +850,11 @@ fn submit(c: &Connection, uid: i64, b: &Value, ops: bool) -> Result<Value> {
             state: "open",
             private: false,
             details: json!({}),
-            file: &b["file"],
+            file: files,
         },
     )?;
     if b["notify"] == true {
-        let email = notify_address(c, uid)?
+        let email = notify_address(c, &actor_row(c, uid)?)?
             .ok_or_else(|| Error::conflict("请先验证邮箱并确认已配置邮件服务"))?;
         c.execute(
             "INSERT INTO case_notices VALUES(?,?)",
@@ -771,6 +871,7 @@ fn submit(c: &Connection, uid: i64, b: &Value, ops: bool) -> Result<Value> {
 fn change(c: &Connection, a: &Access, r: &Value, b: &Value) -> Result<Value> {
     let cid = int(&r["id"]);
     let action = required(b, "action")?;
+    let files = attachments(b, !a.staff && action == "reply" && r["kind"] != "invoice")?;
     if a.staff && b["revision"] != r["revision"] {
         return Err(Error::conflict("案件有变更，请刷新后核对"));
     }
@@ -883,7 +984,7 @@ fn change(c: &Connection, a: &Access, r: &Value, b: &Value) -> Result<Value> {
             state: next,
             private,
             details,
-            file: &b["file"],
+            file: files,
         },
     )?;
     Ok(json!({"id":cid}))
@@ -895,7 +996,7 @@ fn notify_reply(c: &Connection, cid: i64) -> Result<()> {
         [cid],
     )?;
     if let Some(uid) = v["user_id"].as_i64()
-        && let Some(email) = notify_address(c, uid)?
+        && let Some(email) = notify_address(c, &actor_row(c, uid)?)?
         && digest(email.as_bytes()) == v["address_hash"]
         && mail::preferences(c)?["reminders"]["ticket"] == true
     {

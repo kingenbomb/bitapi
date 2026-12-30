@@ -75,7 +75,7 @@
   const NAV = [
     routeEntry("dashboard", "工作台", "概览", "grid", "余额、请求量与今日消费一眼看全", userScreen("Dashboard"), null),
     routeEntry("plaza", "模型与渠道", "模型广场", "cube", "搜索线路、分组或模型，比较不同计费方式的价格", userScreen("Plaza"), null),
-    routeEntry("status", "模型与渠道", "渠道状态", "server", "查看渠道可用率、对话延迟和最近的检测记录", userScreen("ChannelStatus")),
+    routeEntry("status", "模型与渠道", "渠道状态", "pulse", "查看渠道可用率、对话延迟和最近的检测记录", userScreen("ChannelStatus")),
     routeEntry("playground", "工作台", "在线体验", "chat", "选择模型开始对话，调用按当前计费方式结算", userScreen("Playground"), ["model", "api_key_id"]),
     routeEntry("media", "工作台", "生图游乐场", "image", "多媒体生成，选择图片、视频或语音模型，生成结果并核对调用记录", userScreen("Media"), ["kind", "model"]),
     routeEntry("keys", "开发与集成", "API 密钥", "key", "管理应用凭据、访问范围与消费限额", userScreen("Keys"), ["model"]),
@@ -85,12 +85,13 @@
       screen("pages", () => window.BitTeams?.Center), ["team", "invite"]),
     routeEntry("share", "开发与集成", "共享 Key", "share", "向已有渠道添加 Key，或用自己的端点创建共享渠道", userScreen("Share")),
     routeEntry("wallet", "费用管理", "钱包", "wallet", "查看可用资金、调用结算和余额流水，管理充值与兑换", userScreen("Wallet"), ["view", "query"]),
-    routeEntry("subscriptions", "费用管理", "订阅套餐", "ticket", "选购模型套餐，管理密钥绑定、额度和续费授权", commerce("Subscriptions")),
+    routeEntry("subscriptions", "费用管理", "订阅套餐", "subscription", "选购模型套餐，管理密钥绑定、额度和续费授权", commerce("Subscriptions")),
     routeEntry("invite", "费用管理", "邀请返利", "gift", "分享邀请链接，查看奖励到账和邀请记录", userScreen("Invite")),
     routeEntry("profile", "账户与安全", "个人资料", "user", "昵称头像、登录绑定与密码", userScreen("Profile"), ["files"]),
-    routeEntry("security", "账户与安全", "会话与安全", "shield", "查看登录设备、个人操作和已同意的协议", userScreen("Security")),
-    routeEntry("support", "帮助与服务", "工单与售后", "headset", "提交问题、申请退款和开票，跟踪每次处理结果",
-      screen("pages", () => window.BitService?.Center), ["id", "kind", "create", "request_id", "order_no", "q"]),
+    routeEntry("support", "帮助与服务", "工单与售后", "headset", "提交问题、申请退款，跟踪每次处理结果",
+      screen("pages", () => window.BitService?.Center), ["id", "kind", "create", "request_id", "order_no", "q", "title", "status", "unread", "offset"]),
+    routeEntry("invoice", "费用管理", "申请开票", "invoice", "申请发票，查看开票进度和历史记录",
+      screen("pages", () => window.BitService?.Center), ["id", "create", "order_no", "q", "title", "status", "unread", "offset"]),
   ];
   const pagesByKey = new Map(NAV.map(n => [n.key, n]));
   // 这里只定义顶栏顺序，标题和访问条件都从当前工作区的可见页面继承。
@@ -954,8 +955,7 @@ ${Ext.callbackView || ''}
     <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
     <span v-if="!collapsed" :title="$site.name">{{ $site.name }}<small v-if="admin">{{canManage?'管理后台':'团队协作'}}</small></span>
   </a>
-  <span v-if="admin && !collapsed" class="management-caption">模型服务运营</span>
-  <div v-else-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
+  <div v-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
     <button type="button" :aria-pressed="!admin" :class="{active:!admin}" @click="$emit('nav','dashboard')">控制台</button>
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
@@ -1146,6 +1146,11 @@ ${Ext.callbackView || ''}
           return;
         }
         authed.value = has;
+        if (r.path === "support" && r.query.get("kind") === "invoice") {
+          r.path = "invoice";
+          r.query.delete("kind");
+          history.replaceState(null, "", "#/invoice" + (r.query.size ? "?" + r.query : ""));
+        }
         // 兼容已发送的下载邮件，仅跳到个人资料的临时文件区。
         if (r.path === "data") {
           r.path = "profile";
@@ -1273,13 +1278,15 @@ ${Ext.callbackView || ''}
       Vue.provide("privateLogFilters",privateLogFilters);
       Vue.provide("managementHeader", true);
       const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(["desk","funds"].includes(opsTab.value)?{manage:canManage.value}:{}) }
+        : path.value === "invoice" ? { invoice: true }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
       const routeKey = computed(() => {
         const query = route.value.query;
         if (isOps.value) return query.toString() + "|" + permissions.value.join(",");
         if (isAdmin.value) return adminViewKey(query);
-        return ["usage","subscriptions","keys","playground","media","support","wallet","orgs","profile"].includes(path.value)
+        if (["support","invoice"].includes(path.value)) return path.value + "|" + query.toString();
+        return ["usage","subscriptions","keys","playground","media","wallet","orgs","profile"].includes(path.value)
           ? query.toString() : path.value;
       });
       // 同一会话内沿用各路由的草稿复用规则。换号后销毁所有旧页面，包括已展开密钥的页面。

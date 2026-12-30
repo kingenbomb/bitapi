@@ -134,6 +134,8 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 
 升级模型广场和渠道状态时同步发布程序、`portal.html`、`portal-app.js` 与完整 `static` 目录。分类与独立探测间隔沿用现有设置存储，无需建表。未设置时按供应商自动归类，沿用原检测间隔。登录后核对 `/portal#/plaza` 的线路价格和 `/portal#/status` 的历史样本。不要用生产「立即检测」做发布自检。
 
+个人资料升级会给已有 `personal_sessions` 和 `user_preferences` 补充登录方式、活跃时间与余额提醒字段，保留旧会话及登录提醒偏好。个人余额提醒默认关闭。站点的余额提醒开关默认开启，投递前核对 SMTP 与「余额不足提醒」模板。用临时账号和模拟邮箱验证收件地址，勿向真实用户试发。
+
 管理后台沿用现有入口和会话。将同一版本的服务、页面和完整静态目录一起发布，确保 `static/studio/console.css`、`static/theme-init.js` 和所有按需加载脚本都可用。更新后从「调用与用量 → 调用记录 → 模型调用分析」查一项已有模型并回查明细，确认服务返回 `by_model`，再用受限岗位核对查找功能和导航范围。无需另起管理站点或导入其他平台的数据。
 
 服务器资源监控随网关启动，无需新增端口、数据库表或特权挂载。将锁定依赖编译的服务与 `portal.html`、`portal-app.js` 和整个 `static/` 一起更新，包含按需加载的 `static/portal-resources.js` 和 `static/ui/resources.css`。确保 `BITAPI_DB` 所在目录可写且持久保存，升级时保留同目录下的[资源历史文件](operations.md#存储容量与清理)。以管理员身份打开「服务器资源」，切换 5M、1H、24H，核对两轮采样时间及当前工作目录所在卷的可用空间。首次启用持久化后开始积累历史。后续重启时，切到 24H 核对重启前保存的读数。
@@ -187,7 +189,7 @@ sudo nginx -t
 
 在获准的配置切换后发起站点请求，用 `sudo journalctl --namespace=bit-api-proxy -t bitapi_access -t bitapi_error` 检查收集结果。Nginx 主进程及其他站点的日志仍走宿主配置。
 
-[反代样板](../deploy/nginx.conf.example) 放在 `http` 上下文内，替换域名、证书与端口。保留 WebSocket 升级头、长超时和 `proxy_buffering off`。检查 `/pay/notify/` 路径可由支付平台访问。请求体上限默认 12 MiB，音频转录和图片编辑的 multipart 表单默认 26 MiB，可分别配置 `BITAPI_MAX_REQUEST_BYTES` 和 `BITAPI_MAX_AUDIO_BYTES`。反代也需允许对应大小。
+[反代样板](../deploy/nginx.conf.example) 放在 `http` 上下文内，替换域名、证书与端口。保留 WebSocket 升级头、长超时和 `proxy_buffering off`。检查 `/pay/notify/` 路径可由支付平台访问。普通请求体上限默认 12 MiB，个人工单创建和操作接口默认 14 MiB，以容纳五张图片的 Base64 数据。显式设置 `BITAPI_MAX_REQUEST_BYTES` 时两者均用该值。音频转录和图片编辑的 multipart 表单默认 26 MiB，使用 `BITAPI_MAX_AUDIO_BYTES` 调整。反代也需允许对应大小。
 
 服务默认使用直连 IP。仅当源站只能被可信反代访问、反代覆盖来源请求头时启用 `BITAPI_TRUST_PROXY_HEADERS=true`。服务取 `X-Forwarded-For` 最后一跳，未提供时读取 `X-Real-IP`。
 

@@ -56,6 +56,11 @@ fn me(c: &Connection, u: &Value) -> Result<Value> {
     let g = group(c, u)?;
     let uid = int(&u["id"]);
     let permissions = staff::permissions(c, u)?;
+    let login_email = scalar(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM user_preferences WHERE user_id=? AND login_email=1)",
+        [uid],
+    )? == 1;
     let code = one(
         c,
         "SELECT code FROM referral_codes WHERE owner=? AND active=1",
@@ -63,6 +68,7 @@ fn me(c: &Connection, u: &Value) -> Result<Value> {
     )?;
     let mut profile = json!({"id":uid,"email":u["email"],"status":u["status"],"role":u["role"],"project":project(uid),
         "staff_permissions":permissions,"email_verified":int(&u["email_verified_at"])>0,"email_verified_at":u["email_verified_at"],
+        "login_email":login_email,"can_email":mail::can_notify(c, u)?,
         "display_name":text(&u["display_name"]),"avatar":text(&u["avatar"]),"aff_code":code.get("code").unwrap_or(&u["aff_code"]),
         "created_at":u["created_at"],"balance":u["balance"],"total_spent":u["total_spent"],"group":g["name"],
         "concurrency_limit":g["concurrency_limit"],"has_password":!matches!(text(&u["password_hash"]),""|"oauth-only"),"totp_enabled":!text(&u["totp_secret"]).is_empty(),
@@ -118,6 +124,10 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("POST", ["email", "bind"]) => registration::bind(app, c, cx, uid),
         ("POST", ["email", "verify"]) => registration::verify_binding(c, &cx.body, uid),
         ("PUT", ["me", "login-email"]) => mail::login_preference(c, u, &cx.body),
+        (_, ["me", "balance-notice", tail @ ..]) => {
+            crate::balance_notice::handle(app, c, cx, uid, tail)
+        }
+        ("POST", ["me", "close"]) => crate::close_account::close(app, c, u, &cx.body),
         ("GET", ["registration-policy"]) => registration::policy(c),
         ("POST", ["register"] | ["register", "code"] | ["password", "forgot" | "reset"]) => {
             registration::handle(app, c, cx)
@@ -152,6 +162,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         }
         ("GET", ["share", "keys"]) => read_snapshot(c, |tx| sharing::summary(tx, uid)),
         ("GET", ["invite"]) => read_snapshot(c, |tx| referrals::invite(tx, u)),
+        ("GET", ["invitees"]) => read_snapshot(c, |tx| referrals::invitees(tx, uid, cx.page())),
         ("GET", ["referrals"]) => read_snapshot(c, |tx| referrals::account(tx, uid)),
         ("POST", ["referrals", id, "transfer"]) => {
             referrals::transfer(c, uid, id.parse().map_err(|_| Error::missing())?)
@@ -215,7 +226,10 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["admin", "pool", tail @ ..]) => pool::handle(app, c, cx, tail, uid),
         ("GET", ["ops", "desk", "sources"]) => admin::sources(c, cx, u),
         (_, ["service", tail @ ..] | ["ops", "desk", tail @ ..]) => {
-            if cx.method == "POST" && !cx.body["file"].is_null() {
+            if cx.method == "POST"
+                && (!cx.body["file"].is_null()
+                    || cx.body["files"].as_array().is_some_and(|files| !files.is_empty()))
+            {
                 app.admit_growth()?;
             }
             cases::handle(c, cx, uid, cx.path.starts_with("/api/ops/"), tail)

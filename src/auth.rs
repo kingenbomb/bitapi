@@ -184,13 +184,23 @@ fn user_for(c: &Connection, payload: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(Error::unauthorized)?;
-    if scalar(
-        c,
-        "SELECT COUNT(*) FROM personal_sessions WHERE sid=? AND user_id=? AND expires_at=? AND revoked_at IS NULL",
-        params![sid, uid, int(&payload["exp"])],
-    )? == 0
-    {
-        return Err(Error::unauthorized());
+    let active: i64 = c
+        .query_optional(
+            "SELECT coalesce(last_active_at,issued_at) FROM personal_sessions
+             WHERE sid=? AND user_id=? AND expires_at=? AND revoked_at IS NULL",
+            params![sid, uid, int(&payload["exp"])],
+            |r| r.get(0),
+        )?
+        .ok_or_else(Error::unauthorized)?;
+    let at = now();
+    if active <= at - 60 {
+        // Activity is approximate. A read-only database must still permit
+        // authentication, and concurrent reads must not overwrite a newer touch.
+        let _ = c.execute(
+            "UPDATE personal_sessions SET last_active_at=?
+             WHERE sid=? AND user_id=? AND revoked_at IS NULL AND coalesce(last_active_at,issued_at)<=?",
+            params![at, sid, uid, at - 60],
+        );
     }
     Ok(user)
 }
@@ -226,13 +236,16 @@ fn same_origin(cx: &Call) -> bool {
                     .eq_ignore_ascii_case(cx.header("host"))
         })
 }
-pub(crate) fn authorize(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
-    let cookie = cx.header("authorization").is_empty();
-    let token = if cookie {
+fn session_token(cx: &Call) -> &str {
+    if cx.header("authorization").is_empty() {
         cx.cookie("bitapi_session")
     } else {
         cx.bearer()
-    };
+    }
+}
+pub(crate) fn authorize(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
+    let cookie = cx.header("authorization").is_empty();
+    let token = session_token(cx);
     let payload = decode_token(app, token).filter(|v| v.get("scope").is_none());
     if !matches!(cx.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
         if !same_origin(cx) {
@@ -327,6 +340,37 @@ pub(crate) fn verify_totp(secret: &str, code: &str, last: i64) -> Result<i64> {
     }
     Err(Error::unauthorized())
 }
+fn device_name(agent: &str) -> String {
+    let browser = [
+        ("Edg/", "Edge"),
+        ("EdgA/", "Edge"),
+        ("EdgiOS/", "Edge"),
+        ("OPR/", "Opera"),
+        ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("CriOS/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]
+    .into_iter()
+    .find(|(key, _)| agent.contains(key))
+    .map_or("客户端", |(_, name)| name);
+    let platform = [
+        ("Android", "Android"),
+        ("iPhone", "iOS"),
+        ("iPad", "iPadOS"),
+        ("Windows", "Windows"),
+        ("Macintosh", "macOS"),
+        ("CrOS", "ChromeOS"),
+        ("Linux", "Linux"),
+    ]
+    .into_iter()
+    .find(|(key, _)| agent.contains(key));
+    match platform {
+        Some((_, os)) => format!("{browser} · {os}"),
+        None => browser.to_owned(),
+    }
+}
 pub(crate) fn issue(
     app: &App,
     c: &Connection,
@@ -338,17 +382,14 @@ pub(crate) fn issue(
     let at = now();
     let expires = at + app.cfg.ttl;
     let uid = int(&u["id"]);
-    let agent = cx.header("user-agent");
-    let device = [
-        ("Edg/", "Edge"),
-        ("Firefox/", "Firefox"),
-        ("Chrome/", "Chrome"),
-        ("Safari/", "Safari"),
-    ]
-    .iter()
-    .find(|p| agent.contains(p.0))
-    .map(|p| p.1)
-    .unwrap_or("客户端");
+    let device = device_name(cx.header("user-agent"));
+    let method = match cx.path.as_str() {
+        "/api/login" => Some("密码"),
+        "/api/login/totp" => Some("双因素认证"),
+        "/api/register" => Some("注册"),
+        path if crate::edition::login_path(path) => Some("第三方登录"),
+        _ => None,
+    };
     write(c, |tx| {
         let fresh = one(
             tx,
@@ -367,8 +408,12 @@ pub(crate) fn issue(
         {
             return Err(Error::unauthorized());
         }
-        tx.execute("INSERT INTO personal_sessions(sid,user_id,device,issued_at,expires_at) VALUES(?,?,?,?,?)",params![sid,uid,device,at,expires])?;
-        event(tx, uid, "登录", device)
+        tx.execute(
+            "INSERT INTO personal_sessions(sid,user_id,device,issued_at,expires_at,login_network,login_method,last_active_at)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![sid,uid,device,at,expires,cx.ip.to_string(),method,at],
+        )?;
+        event(tx, uid, "登录", &device)
     })?;
     let token = encode(
         app,
@@ -476,6 +521,80 @@ pub fn complete(
     });
     Ok(session)
 }
+fn session_id(app: &App, cx: &Call) -> Result<String> {
+    let claims = decode_token(app, session_token(cx)).ok_or_else(Error::unauthorized)?;
+    claims["sid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(Error::unauthorized)
+}
+fn sessions(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+    let sid = session_id(app, cx)?;
+    let at = now();
+    let mut sessions = rows(
+        c,
+        "SELECT sid,device,login_network AS ip,login_method,last_active_at,issued_at,expires_at
+         FROM personal_sessions WHERE user_id=? AND revoked_at IS NULL AND expires_at>? AND issued_at>=?
+         ORDER BY CASE WHEN sid=? THEN 0 ELSE 1 END,coalesce(last_active_at,issued_at) DESC,sid",
+        params![int(&u["id"]), at, int(&u["password_changed_at"]), sid],
+    )?;
+    if sessions.first().is_none_or(|s| s["sid"] != sid) {
+        return Err(Error::unauthorized());
+    }
+    for s in &mut sessions {
+        let current = s["sid"] == sid;
+        s["current"] = json!(current);
+        if current {
+            s["last_active_at"] = json!(at);
+        }
+    }
+    Ok(json!({"sessions":sessions}))
+}
+fn revoke_session(app: &App, c: &Connection, cx: &Call, u: &Value, target: &str) -> Result<Value> {
+    let sid = session_id(app, cx)?;
+    if target == sid {
+        return Err(Error::bad("请通过退出登录结束当前会话"));
+    }
+    let uid = int(&u["id"]);
+    write(c, |tx| {
+        let at = now();
+        if scalar(
+            tx,
+            "SELECT COUNT(*) FROM personal_sessions WHERE sid=? AND user_id=? AND revoked_at IS NULL AND expires_at>?",
+            params![sid, uid, at],
+        )? == 0
+        {
+            return Err(Error::unauthorized());
+        }
+        let count = tx.execute(
+            "UPDATE personal_sessions SET revoked_at=?
+             WHERE user_id=? AND revoked_at IS NULL AND expires_at>? AND issued_at>=?
+               AND sid<>? AND (?='others' OR sid=?)",
+            params![
+                at,
+                uid,
+                at,
+                int(&u["password_changed_at"]),
+                sid,
+                target,
+                target
+            ],
+        )?;
+        if count == 0 && target != "others" {
+            return Err(Error::missing());
+        }
+        if count > 0 {
+            let action = if target == "others" {
+                "退出其他会话"
+            } else {
+                "退出设备"
+            };
+            event(tx, uid, action, "")?;
+        }
+        Ok(json!({"ok":true,"revoked":count}))
+    })
+}
 pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     let b = &cx.body;
     let uid = int(&u["id"]);
@@ -560,56 +679,18 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
                 Ok(json!({"ok":true}))
             })
         }
-        ("GET", "/api/me/security") => {
-            let raw = if cx.bearer().is_empty() {
-                cx.cookie("bitapi_session")
-            } else {
-                cx.bearer()
-            };
-            let sid = decode_token(app, raw).unwrap_or_default()["sid"].clone();
-            let mut sessions = rows(
-                c,
-                "SELECT sid,device,issued_at,expires_at FROM personal_sessions WHERE user_id=? AND revoked_at IS NULL AND expires_at>? AND issued_at>=? ORDER BY issued_at DESC",
-                params![uid, now(), int(&u["password_changed_at"])],
-            )?;
-            for s in &mut sessions {
-                s["current"] = json!(s["sid"] == sid);
-            }
-            let mut events = rows(
-                c,
-                "SELECT id,actor_id,action,item,at FROM personal_events WHERE user_id=? AND at>=? AND id<? ORDER BY id DESC LIMIT 51",
-                params![uid, cx.n("since", 0), cx.n("before", i64::MAX)],
-            )?;
-            let more = events.len() > 50;
-            events.truncate(50);
-            let terms = rows(
-                c,
-                "SELECT t.id,t.title,t.content,t.language,a.accepted_at FROM terms_consent a JOIN portal_terms t ON t.id=a.terms_id WHERE a.user_id=? ORDER BY a.accepted_at DESC",
-                [uid],
-            )?;
-            let email = scalar(
-                c,
-                "SELECT EXISTS(SELECT 1 FROM user_preferences WHERE user_id=? AND login_email=1)",
-                [uid],
-            )? == 1;
-            Ok(
-                json!({"sessions":sessions,"events":events,"more":more,"legacy":sid.is_null(),"terms":terms,"login_email":email,"can_email":crate::mail::can_notify(c,u)?}),
-            )
-        }
-        ("DELETE", path) if path.starts_with("/api/me/sessions/") => write(c, |tx| {
-            let sid = path.strip_prefix("/api/me/sessions/").unwrap();
-            if tx.execute("UPDATE personal_sessions SET revoked_at=? WHERE sid=? AND user_id=? AND revoked_at IS NULL",params![now(),sid,uid])?!=1{return Err(Error::missing())}
-            event(tx, uid, "退出设备", "")?;
-            Ok(json!({"ok":true}))
-        }),
+        ("GET", "/api/me/sessions") => sessions(app, c, cx, u),
+        ("DELETE", path) => revoke_session(
+            app,
+            c,
+            cx,
+            u,
+            path.strip_prefix("/api/me/sessions/")
+                .ok_or_else(Error::missing)?,
+        ),
         ("POST", "/api/logout") => {
-            let raw = if cx.bearer().is_empty() {
-                cx.cookie("bitapi_session")
-            } else {
-                cx.bearer()
-            };
             if !u.is_null()
-                && let Some(p) = decode_token(app, raw)
+                && let Some(p) = decode_token(app, session_token(cx))
             {
                 c.execute(
                     "UPDATE personal_sessions SET revoked_at=? WHERE sid=? AND user_id=?",
@@ -630,15 +711,23 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
             {
                 return Err(Error::bad("昵称或头像不合法"));
             }
-            c.execute(
-                "UPDATE users SET display_name=?,avatar=? WHERE id=?",
-                params![text(name), text(avatar), uid],
-            )?;
-            Ok(json!({"ok":true,"display_name":name,"avatar":avatar}))
+            write(c, |tx| {
+                if tx.execute(
+                    "UPDATE users SET display_name=coalesce(?,display_name),avatar=coalesce(?,avatar)
+                     WHERE id=? AND status='active'",
+                    params![b.get("display_name").map(text), b.get("avatar").map(text), uid],
+                )? != 1
+                {
+                    return Err(Error::unauthorized());
+                }
+                let mut saved = one(tx, "SELECT display_name,avatar FROM users WHERE id=?", [uid])?;
+                saved["ok"] = json!(true);
+                Ok(saved)
+            })
         }
         ("POST", "/api/me/password") => {
             let pw = text(&b["new_password"]);
-            if !(6..=128).contains(&pw.chars().count())
+            if !(8..=128).contains(&pw.chars().count())
                 || !verify(text(&b["old_password"]), text(&u["password_hash"]))
             {
                 return Err(Error::bad("原密码错误或新密码长度无效"));
@@ -682,7 +771,12 @@ pub fn response(app: &App, cx: &Call, mut out: Value) -> Result<Response> {
         out["authenticated"] = json!(true);
     }
     let mut r = no_store(Json(out));
-    if token.is_some() || cx.path == "/api/logout" {
+    if token.is_some()
+        || matches!(
+            (cx.method.as_str(), cx.path.as_str()),
+            ("POST", "/api/logout" | "/api/me/close" | "/api/me/password")
+        )
+    {
         let value = token.as_ref().and_then(Value::as_str).unwrap_or("");
         let csrf = if value.is_empty() {
             String::new()

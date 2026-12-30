@@ -224,6 +224,20 @@ pub fn invite(c: &Connection, u: &Value) -> Result<Value> {
     info["registration_policy"] = policy;
     Ok(info)
 }
+pub fn invitees(c: &Connection, uid: i64, (limit, offset): (i64, i64)) -> Result<Value> {
+    let total = scalar(c, "SELECT count(*) FROM users WHERE inviter_id=?", [uid])?;
+    // Registration establishes the relationship even when no fixed reward was offered.
+    let items = rows(
+        c,
+        "SELECT CASE WHEN u.status='deleted' THEN '已删除用户'
+            ELSE substr(coalesce(nullif(trim(u.display_name),''),u.email),1,1)||'***' END name,
+            u.created_at,t.result
+         FROM users u LEFT JOIN referral_tasks t ON t.invitee=u.id AND t.owner=u.inviter_id
+         WHERE u.inviter_id=? ORDER BY u.id DESC LIMIT ? OFFSET ?",
+        params![uid, limit, offset],
+    )?;
+    Ok(json!({"items":items,"total":total}))
+}
 pub fn account(c: &Connection, uid: i64) -> Result<Value> {
     let personal = terms(c, uid)?;
     let mut tasks = rows(
@@ -245,8 +259,17 @@ pub fn account(c: &Connection, uid: i64) -> Result<Value> {
             .filter(|r| int(&r["ledger_id"]) == 0 && int(&r["reversed_at"]) == 0)
             .map(|r| num(&r["amount"])),
     );
+    // A transfer moves value from available to the ledger. Count it only once,
+    // and include recoveries of rebates already transferred to the wallet.
+    let credited = one(
+        c,
+        "SELECT coalesce(sum(amount),0) amount FROM credit_ledger
+         WHERE user_id=? AND reason IN ('affiliate','rebate_reversal')",
+        [uid],
+    )?;
     Ok(
         json!({"tasks":tasks,"rebates":rebates,"available":available,"rule":rule(c,uid,&personal)?,
+        "historical":available+num(&credited["amount"]),
         "recharge_default":recharge_default(),"consumption":payout(&consumption(c,&personal)?)}),
     )
 }
@@ -545,4 +568,46 @@ pub fn handle(c: &Connection, cx: &Call, actor: i64, tail: &[&str]) -> Result<Va
         }),
         _ => Err(Error::missing()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invitees_include_unrewarded_users_and_mask_their_identity() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(
+        "INSERT INTO users(id,email,password_hash,aff_code,inviter_id,created_at) VALUES
+         (1,'owner@example.org','test','a',NULL,1),
+         (2,'alice@example.org','test','b',1,2),
+         (3,'bob@example.org','test','c',1,3),
+         (4,'other@example.org','test','d',2,4);
+         INSERT INTO referral_tasks(invitee,owner,revision,spec,trigger,created_at)
+         VALUES(2,1,1,'{}','first_call',2);
+         INSERT INTO order_rebates(order_id,owner,revision,amount,rate,created_at)
+         VALUES(1,1,1,2,10,3);
+         INSERT INTO rebate_recoveries(order_id,case_id,amount) VALUES(1,1,0.5);",
+    )?;
+    assert_eq!(
+        invitees(&c, 1, (1, 0))?,
+        json!({"total":2,"items":[{"name":"b***","created_at":3,"result":null}]})
+    );
+    assert_eq!(
+        invitees(&c, 1, (1, 1))?,
+        json!({"total":2,"items":[{"name":"a***","created_at":2,"result":"waiting"}]})
+    );
+    assert_eq!(account(&c, 1)?["historical"], 1.5);
+    transfer(&c, 1, 1)?;
+    assert_eq!(account(&c, 1)?["historical"], 1.5);
+    write(&c, |tx| {
+        wallet::credit(
+            tx,
+            1,
+            -0.5,
+            "rebate_reversal",
+            "test:reversal",
+            json!({"order_id":1}),
+        )
+    })?;
+    assert_eq!(account(&c, 1)?["historical"], 1.);
+    Ok(())
 }

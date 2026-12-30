@@ -138,11 +138,23 @@ fn same_members(expected: &Value, stored: &Value) -> bool {
 // The list decodes supported_models, whereas the write snapshot reads the
 // stored JSON. Hash the same configuration on both paths before adding any
 // presentation fields or live inventory counts.
-fn group_version(group: &Value, rates: &Value) -> String {
+fn group_version(group: &Value, rates: &Value, notice: &Value) -> String {
     let mut config = group.clone();
     config["supported_models"] = decode(&group["supported_models"], json!([]));
     config["user_rates"] = rates.clone();
+    if !text(notice).is_empty() {
+        config["plaza_notice"] = notice.clone();
+    }
     privacy::digest(&config.to_string())
+}
+
+fn stored_group_version(c: &Connection, group: &Value) -> Result<String> {
+    let id = int(&group["id"]);
+    Ok(group_version(
+        group,
+        &user_rates(c, id)?,
+        &plaza_notice(c, id)?,
+    ))
 }
 
 fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
@@ -150,14 +162,21 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
         let mut groups = catalog::groups(c)?;
         let rules = channels::policies(c)?;
         let mut rates = BTreeMap::new();
+        let mut notices = BTreeMap::new();
         for setting in rows(
             c,
-            "SELECT g.id,s.value FROM groups g JOIN settings s ON s.key='group_user_rates:'||g.id",
+            "SELECT g.id,s.key,s.value FROM groups g JOIN settings s
+             ON s.key IN ('group_user_rates:'||g.id,'group_plaza_notice:'||g.id)",
             [],
         )? {
             let value =
                 serde_json::from_str(text(&setting["value"])).map_err(|_| Error::internal())?;
-            rates.insert(int(&setting["id"]), value);
+            let map = if text(&setting["key"]).starts_with("group_plaza_notice:") {
+                &mut notices
+            } else {
+                &mut rates
+            };
+            map.insert(int(&setting["id"]), value);
         }
         let mut counts = BTreeMap::<i64, BTreeMap<String, i64>>::new();
         for row in rows(
@@ -182,7 +201,9 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
         for g in &mut groups {
             let gid = int(&g["id"]);
             let overrides = rates.remove(&gid).unwrap_or_else(|| json!({}));
-            g["config_version"] = json!(group_version(g, &overrides));
+            let notice = notices.remove(&gid).unwrap_or_else(|| json!(""));
+            g["config_version"] = json!(group_version(g, &overrides, &notice));
+            g["plaza_notice"] = notice;
             g["account_channels"] = json!(counts.remove(&gid).unwrap_or_default());
             g["user_rates"] = overrides;
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
@@ -266,7 +287,7 @@ pub(crate) fn groups(
                     return Err(Error::missing());
                 }
                 if let Some(expected) = cx.body.get("expected_config_version")
-                    && expected != &group_version(&g, &user_rates(tx, int(&g["id"]))?)
+                    && expected != &stored_group_version(tx, &g)?
                 {
                     return Err(Error::conflict("分组配置已变化，请刷新后再试"));
                 }
@@ -301,9 +322,13 @@ pub(crate) fn groups(
                         return Err(Error::conflict(format!("请先从渠道「{name}」移除此分组")));
                     }
                     tx.execute("DELETE FROM model_pricing WHERE group_id=?", [*id])?;
+                    let gid = int(&g["id"]);
                     tx.execute(
-                        "DELETE FROM settings WHERE key=?",
-                        [format!("group_user_rates:{}", int(&g["id"]))],
+                        "DELETE FROM settings WHERE key IN (?,?)",
+                        [
+                            format!("group_user_rates:{gid}"),
+                            format!("group_plaza_notice:{gid}"),
+                        ],
                     )?;
                     tx.execute("DELETE FROM groups WHERE id=?", [*id])?;
                     return Ok(json!({"ok":true}));
@@ -463,11 +488,26 @@ pub(crate) fn groups(
         };
         bind_accounts(tx, id, &cx.body)?;
         set_rates(tx, id, &cx.body)?;
+        if let Some(notice) = cx.body.get("plaza_notice") {
+            let notice = notice
+                .as_str()
+                .ok_or_else(|| Error::bad("模型广场提示须为文本"))?
+                .trim();
+            if notice.chars().count() > 500 {
+                return Err(Error::bad("模型广场提示最多 500 个字符"));
+            }
+            let key = format!("group_plaza_notice:{id}");
+            if notice.is_empty() {
+                tx.execute("DELETE FROM settings WHERE key=?", [key])?;
+            } else {
+                put_setting(tx, &key, &json!(notice))?;
+            }
+        }
         let mut result = json!({"ok":true,"id":id});
         if cx.body.get("expected_config_version").is_some() {
             // The user drawer may make another change without reopening.
             let stored = one(tx, "SELECT * FROM groups WHERE id=?", [id])?;
-            result["config_version"] = json!(group_version(&stored, &user_rates(tx, id)?));
+            result["config_version"] = json!(stored_group_version(tx, &stored)?);
         }
         Ok(result)
     })
@@ -622,6 +662,9 @@ pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Res
         )?;
         if u.is_null() {
             return Err(Error::missing());
+        }
+        if u["status"] == "deleted" {
+            return Err(Error::conflict("账户已删除"));
         }
         match (cx.method.as_str(), path) {
             ("PATCH", [_]) => {

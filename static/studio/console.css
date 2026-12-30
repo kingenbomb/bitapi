@@ -101,9 +101,9 @@ html:not(.dark) :is(.management-shell,.management-sidebar) {
 .management-sidebar:not(.is-collapsed) .brand {
   display:flex; height:72px; align-items:center; padding:16px 24px; gap:12px; border:0;
 }
-.management-sidebar .brand small,.management-caption { display:block; color:var(--console-muted); font:400 12px/16px var(--console-font); }
+.management-sidebar .brand small { display:block; color:var(--console-muted); font:400 12px/16px var(--console-font); }
 .management-sidebar .brandmark { width:36px; height:36px; }
-.management-caption { margin:12px 24px 8px; }
+.management-sidebar .console-workspace-switch { margin-bottom:8px; }
 .management-sidebar:not(.is-collapsed) .console-navigation { padding:0 6px 16px 16px; }
 .management-group + .management-group { margin-top:4px; }
 .management-toggle,.management-items .console-nav-row,.management-return {

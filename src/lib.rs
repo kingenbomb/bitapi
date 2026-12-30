@@ -16,10 +16,12 @@ mod audio;
 mod audit;
 mod auth;
 mod backup;
+pub mod balance_notice;
 mod cases;
 mod catalog;
 mod channels;
 mod checkout;
+mod close_account;
 pub mod edition;
 mod server;
 pub use server::serve;
@@ -327,6 +329,7 @@ pub struct App {
     cfg: Arc<Config>,
     trust_proxy_headers: bool,
     max_request_bytes: usize,
+    max_ticket_bytes: usize,
     setup: Arc<Mutex<Option<String>>>,
     throttle: Arc<Mutex<HashMap<String, Vec<i64>>>>,
     recovery: Arc<Mutex<wallet::PendingRecovery>>,
@@ -521,6 +524,10 @@ impl App {
                 "true" | "yes" | "on" | "1"
             ),
             max_request_bytes: opt("MAX_REQUEST_BYTES", "12582912")
+                .parse::<usize>()?
+                .max(1),
+            // Five 2 MiB images expand to 13.34 MiB in JSON. Respect an explicit site cap.
+            max_ticket_bytes: opt("MAX_REQUEST_BYTES", "14680064")
                 .parse::<usize>()?
                 .max(1),
             setup: Arc::new(Mutex::new(code)),
@@ -720,7 +727,19 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             Err(e) => gateway::reject_input(&app, call, e).await,
         };
     }
-    let mut raw = match to_bytes(body, app.max_request_bytes).await {
+    let ticket = call.method == "POST"
+        && (call.path == "/api/service/cases"
+            || call
+                .path
+                .strip_prefix("/api/service/cases/")
+                .and_then(|p| p.strip_suffix("/actions"))
+                .is_some_and(|id| id.parse::<i64>().is_ok()));
+    let limit = if ticket {
+        app.max_ticket_bytes
+    } else {
+        app.max_request_bytes
+    };
+    let mut raw = match to_bytes(body, limit).await {
         Ok(bytes) => Some(bytes),
         Err(_) => {
             let e = Error::new(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大".into());
