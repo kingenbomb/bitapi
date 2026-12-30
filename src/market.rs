@@ -93,10 +93,22 @@ fn root(app: &App, item: &Value) -> Result<PathBuf> {
     }
     Ok(path)
 }
+/// Records written before the marketplace rewrite stored only version,
+/// integrity, bundle, digest and enabled. Restore the package identity so the
+/// page shows up in the installed list and can be disabled or reinstalled.
+pub(super) fn page_record(mut v: Value) -> Value {
+    if !v["package"].is_string() && v["bundle"].is_string() {
+        v["package"] = json!(FINGERPRINT);
+        v["kind"] = json!("page");
+        v["name"] = json!("模型指纹检测");
+        v["summary"] = json!("检测模型指纹，查看检测记录、信任看板和趋势。");
+    }
+    v
+}
 fn prior(c: &Connection, pkg: &str) -> Result<Value> {
     lifecycle::check(c, &format!("package:{pkg}"))?;
     if pkg == FINGERPRINT {
-        return setting(c, PAGE, json!({}));
+        return Ok(page_record(setting(c, PAGE, json!({}))?));
     }
     for k in [PACKAGES, EXTENSIONS] {
         if let Some(item) = setting(c, k, json!({}))?.get(pkg) {
@@ -279,7 +291,7 @@ pub fn plugins(app: &App, c: &Connection, uid: i64) -> Result<Value> {
             .map(|v| describe_extension(app, c, v.clone()))
             .collect::<Result<Vec<_>>>()?
     );
-    let mut page = extension(app, setting(c, PAGE, json!({}))?);
+    let mut page = extension(app, page_record(setting(c, PAGE, json!({}))?));
     if !page.is_null() {
         page["running"] = json!(pages::running(app));
     }
@@ -465,6 +477,24 @@ pub(crate) mod tests {
         assert!(rows[..3].iter().all(|r| r["connection"] == false));
         assert_eq!(rows[3]["connection"], true);
         assert_eq!(rows[3]["models"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_fingerprint_record_is_identified_for_the_marketplace() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)")?;
+        let legacy = json!({"version":"0.1.4","integrity":"sha512-old","bundle":"0123456789abcdef0123456789abcdef","digest":"abc","enabled":true});
+        put_setting(&c, PAGE, &legacy)?;
+        let prev = prior(&c, FINGERPRINT)?;
+        assert_eq!(prev["enabled"], true);
+        assert_eq!(prev["package"], FINGERPRINT);
+        assert_eq!(prev["kind"], "page");
+        assert_eq!(prev["name"], "模型指纹检测");
+        assert_eq!(prev["bundle"], legacy["bundle"]);
+        // An empty record stays empty and is not turned into an installed page.
+        put_setting(&c, PAGE, &json!({}))?;
+        assert_eq!(prior(&c, FINGERPRINT)?, json!({}));
         Ok(())
     }
 

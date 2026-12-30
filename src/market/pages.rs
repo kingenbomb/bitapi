@@ -277,7 +277,7 @@ pub(super) async fn change(app: &App, b: &Value) -> Result<Value> {
     if !reuse {
         *guard = next;
     }
-    let mut result = extension(app, item);
+    let mut result = extension(app, page_record(item));
     if result.is_object() {
         result["running"] = json!(guard.is_some())
     }
