@@ -262,7 +262,7 @@ fn list(c: &Connection, u: &Value, team_id: Option<i64>) -> Result<Value> {
     let mut active = 0;
     let mut total = 0.;
     let mut cost_today = 0.;
-    let start = crate::reports::today();
+    let start = crate::calendar::today();
     for (since, dest) in [(0, &mut usage), (start, &mut today)] {
         for v in rows(
             c,

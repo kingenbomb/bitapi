@@ -409,7 +409,7 @@ fn catalog_page(
         .and_then(|m| m["replacement"].as_str())
         .filter(|candidate| data.iter().any(|m| m["model"] == *candidate));
     let mut page = json!({"data":data,"replacement":replacement,"guest":guest,"price_access":access,"show_status":show,"status_days":options["days"],
-        "status_through":reports::date(at),"group":g["name"],"group_description":g["description"],
+        "status_through":calendar::date(at),"group":g["name"],"group_description":g["description"],
         "plaza_notice":g["plaza_notice"],"price_as_of":at,"policy":g["policy"],"rate_multiplier":g["rate_multiplier"]});
     if access == "visible" {
         page["base_rate_multiplier"] = g["base_rate_multiplier"].clone();

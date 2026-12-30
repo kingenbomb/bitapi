@@ -175,7 +175,7 @@ fn join(c: &Connection, b: &Value, uid: i64, preview: bool) -> Result<Value> {
     Ok(json!({"id":tid}))
 }
 fn usage(c: &Connection, cx: &Call, m: &Value) -> Result<Value> {
-    let since = reports::today() - (cx.n("days", 7).clamp(1, 90) - 1) * 86400;
+    let since = calendar::today() - (cx.n("days", 7).clamp(1, 90) - 1) * calendar::DAY;
     let exclude = matches!(cx.query("exclude_owner"), "1" | "true");
     let member = (m["owner_id"] != m["user_id"]).then_some(int(&m["member_id"]));
     let data=rows(c,"SELECT date(a.at,'unixepoch','+8 hours') AS day,l.model,m.id,count(*) requests,sum(l.input_tokens) input_tokens,sum(l.output_tokens) output_tokens,sum(l.actual_cost) cost

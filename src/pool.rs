@@ -781,7 +781,7 @@ const FIELDS: [&str; 17] = [
 type QuotaWindow = (&'static str, fn(i64) -> i64);
 const QUOTA_WINDOWS: [QuotaWindow; 4] = [
     ("quota_limit", |_| 0),
-    ("quota_daily_limit", reports::day_start),
+    ("quota_daily_limit", calendar::day_start),
     ("quota_weekly_limit", |at| at - 7 * 86400),
     ("window_cost_limit", |at| at - 18000),
 ];
@@ -1068,7 +1068,7 @@ fn unassigned_today(c: &Connection, at: i64) -> Result<i64> {
              AND coalesce(billing_mode,'')<>'unmetered'",
             *UNASSIGNED
         ),
-        [reports::day_start(at)],
+        [calendar::day_start(at)],
     )
 }
 
@@ -2000,7 +2000,7 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
     let ids = rows.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
     let at = view.at;
     let mut costs = [
-        ("today", windows(c, &ids, reports::day_start(at))?),
+        ("today", windows(c, &ids, calendar::day_start(at))?),
         ("week", windows(c, &ids, at - 604800)?),
         ("total_usage", windows(c, &ids, 0)?),
     ];

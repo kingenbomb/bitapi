@@ -2,7 +2,7 @@
 use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
-use time::{Date, Month, OffsetDateTime, UtcOffset};
+use time::{Date, Month, OffsetDateTime};
 
 pub(super) const CURRENT:&str="SELECT s.id,s.user_id,s.family,s.auto_renew,s.overage,s.current_period,
     p.starts_at,p.ends_at,p.origin,p.paid,p.anchor,p.version_id,v.spec,v.name,v.code
@@ -10,10 +10,7 @@ pub(super) const CURRENT:&str="SELECT s.id,s.user_id,s.family,s.auto_renew,s.ove
     JOIN sales_versions v ON v.id=p.version_id";
 
 fn local(t: i64) -> Result<OffsetDateTime> {
-    OffsetDateTime::from_unix_timestamp(t)
-        .ok()
-        .and_then(|dt| dt.checked_to_offset(UtcOffset::from_hms(8, 0, 0).unwrap()))
-        .ok_or_else(|| Error::conflict("订阅日期超出范围"))
+    calendar::local(t).ok_or_else(|| Error::conflict("订阅日期超出范围"))
 }
 pub(super) fn boundary(anchor: i64, months: i64) -> Result<i64> {
     let dt = local(anchor)?;

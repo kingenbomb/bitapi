@@ -1,5 +1,5 @@
 use crate::storage::Connection;
-use crate::{Call, Error, Result, db::*, int, now, num, required, text};
+use crate::{Call, Error, Result, calendar, db::*, int, now, num, required, text};
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -801,11 +801,11 @@ pub fn freeze(mut p: Value, b: &Value, at: i64, endpoint: &str) -> Value {
             dims["image_price"] = rules["image"][resolution].clone();
         }
     }
-    let minute = (at + 28800).rem_euclid(86400) / 60;
+    let minute = (at + calendar::OFFSET).rem_euclid(calendar::DAY) / 60;
     let clock = format!("{:02}:{:02}", minute / 60, minute % 60);
     for w in rules["windows"].as_array().into_iter().flatten() {
         if w["calendar"] == "cn_weekday"
-            && !OffsetDateTime::from_unix_timestamp(at + 28800)
+            && !OffsetDateTime::from_unix_timestamp(at + calendar::OFFSET)
                 .is_ok_and(|local| cn_weekday(local.date()))
         {
             continue;
@@ -1344,9 +1344,6 @@ fn removal(c: &Connection, book: &PriceBook, b: &Value) -> Result<(BTreeSet<i64>
 
 pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     let b = &cx.body;
-    if path == ["cache-switch-subsidy"] {
-        return crate::wallet::subsidy::admin(c, cx, uid);
-    }
     if let ["official", tail @ ..] = path {
         if cx.method == "GET" {
             return read_snapshot(c, |tx| official::handle(tx, cx, uid, tail));

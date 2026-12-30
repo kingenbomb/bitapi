@@ -82,7 +82,7 @@ fn spent(s: &Value, day: i64) -> i64 {
 }
 
 fn view(s: &Value, at: i64) -> Result<Value> {
-    let day = reports::day_start(at);
+    let day = calendar::day_start(at);
     let used = spent(s, day);
     let daily = int(&s["daily"]);
     let p = Policy::read(s);
@@ -247,7 +247,7 @@ pub(super) fn apply(
     let Some(protected) = profit_limit(cash, cost, margin, share) else {
         return Ok(());
     };
-    let day = reports::day_start(at);
+    let day = calendar::day_start(at);
     let used = spent(&s, day);
     let amount = int(&quote["limit"])
         .min(policy.cap)

@@ -1,38 +1,10 @@
+use crate::calendar::{DAY, date, day_start, periods, today};
 use crate::pool::{INJECTED_ID, INJECTED_PREFIX, UNASSIGNED, injected_index_key};
 use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
-use time::{OffsetDateTime, UtcOffset};
 pub(crate) mod daily;
-const DAY: i64 = 86400;
-pub fn today() -> i64 {
-    day_start(now())
-}
-pub(crate) fn day_start(at: i64) -> i64 {
-    (at + 28800) / DAY * DAY - 28800
-}
-fn local(epoch: i64) -> Option<OffsetDateTime> {
-    OffsetDateTime::from_unix_timestamp(epoch)
-        .ok()?
-        .checked_to_offset(UtcOffset::from_hms(8, 0, 0).unwrap())
-}
-pub fn date(epoch: i64) -> String {
-    local(epoch)
-        .map(|dt| dt.date().to_string())
-        .unwrap_or_default()
-}
-pub fn periods() -> [(&'static str, i64); 3] {
-    let d = today();
-    let t = local(d).expect("current day must fit the calendar");
-    [
-        ("daily_limit", d),
-        (
-            "weekly_limit",
-            d - i64::from(t.weekday().number_days_from_monday()) * DAY,
-        ),
-        ("monthly_limit", d - (t.day() as i64 - 1) * DAY),
-    ]
-}
+
 pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
     read_snapshot(c, |tx| billing_summary(tx, u))
 }
@@ -51,7 +23,7 @@ fn billing_summary(c: &Connection, u: &Value) -> Result<Value> {
     value["group"] = g["name"].clone();
     value["policy"] = g["billing_policy"].clone();
     value["group_status"] = g["status"].clone();
-    for (field, start) in periods() {
+    for (field, start) in periods(now()) {
         if int(&g[field]) > 0 {
             let used = wallet::quota_usage(c, uid, start, text(&g["limit_unit"]))?;
             value[field] = g[field].clone();
@@ -1152,7 +1124,7 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
             let v = match *k {
                 "time" => log["created_at"]
                     .as_i64()
-                    .and_then(local)
+                    .and_then(calendar::local)
                     .and_then(|at| at.format(stamp).ok())
                     .unwrap_or_default(),
                 "cache_tokens" => snap["total_ctx"]

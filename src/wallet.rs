@@ -418,7 +418,7 @@ impl Identity {
         } else {
             1
         };
-        let limits = reports::periods().map(|(k, start)| (int(&g[k]), start));
+        let limits = calendar::periods(now()).map(|(k, start)| (int(&g[k]), start));
         if limits.iter().all(|(limit, _)| *limit <= 0) {
             return Ok(());
         }
@@ -749,7 +749,9 @@ impl Ticket {
         let group_token_limit = owner.plan.is_null()
             && policy == "quota"
             && g["limit_unit"] == "tokens"
-            && reports::periods().iter().any(|(k, _)| int(&g[*k]) > 0);
+            && calendar::periods(now())
+                .iter()
+                .any(|(k, _)| int(&g[*k]) > 0);
         if owner.plan.is_null() {
             check_inflight(
                 c,
@@ -1982,7 +1984,7 @@ mod tests {
                 ..Default::default()
             };
             owner.group["limit_unit"] = json!(unit);
-            for (key, _) in reports::periods() {
+            for (key, _) in calendar::periods(now()) {
                 owner.group[key] = json!(held);
                 assert_eq!(
                     owner.check_quota(&c, &usage).unwrap_err().0,

@@ -21,7 +21,7 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
         "SELECT sum(pay_amount) FILTER(WHERE pay_amount_cny IS NOT NULL) cny,sum(pay_amount) FILTER(WHERE pay_amount_mao IS NOT NULL) mao FROM orders WHERE user_id=? AND status='completed'",
         [uid],
     )?;
-    let start = reports::today() - 6 * 86400;
+    let start = calendar::today() - 6 * calendar::DAY;
     let mut trend: Vec<Value> = (0..7_i64)
         .map(|i| json!({"day":start+i*86400,"net":0,"reserved":0,"paid":0,"released":0}))
         .collect();

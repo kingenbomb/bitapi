@@ -19,6 +19,7 @@ mod audit;
 mod auth;
 mod backup;
 pub mod balance_notice;
+mod calendar;
 mod cases;
 mod catalog;
 mod channels;

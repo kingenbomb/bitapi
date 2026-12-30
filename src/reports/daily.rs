@@ -145,7 +145,8 @@ fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: boo
     let owner = uid
         .map(|id| format!(" AND user_id={id}"))
         .unwrap_or_default();
-    let day = |t: i64| (t as i128 + 28800).div_euclid(DAY as i128) * DAY as i128 - 28800;
+    let offset = i128::from(calendar::OFFSET);
+    let day = |t: i64| (t as i128 + offset).div_euclid(DAY as i128) * DAY as i128 - offset;
     let mut days = String::from("1=1");
     let mut edges = Vec::new();
     if since > 0 {

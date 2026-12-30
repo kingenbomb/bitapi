@@ -16,7 +16,7 @@ pub fn status(c: &Connection, uid: i64, claim: bool) -> Result<Value> {
     if claim && site::published(c)?["features"]["checkin"] != true {
         return Err(Error::forbidden("站点已关闭签到"));
     }
-    let date = reports::date(now());
+    let date = calendar::date(now());
     let (lo, hi) = range(c)?;
     let range = json!({"min":lo as f64/10000.,"max":hi as f64/10000.});
     let idem = format!("checkin:{uid}:{date}");

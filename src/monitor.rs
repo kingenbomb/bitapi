@@ -457,8 +457,8 @@ fn rank(grade: i64) -> i64 {
     }
 }
 fn bars(points: &[(i64, i64)], at: i64, hour: bool, best: bool) -> Value {
-    let size = if hour { 3600 } else { 86400 };
-    let period = |t: i64| (t + 28800) / size * size - 28800;
+    let size = if hour { 3600 } else { calendar::DAY };
+    let period = |t: i64| calendar::slot_start(t, size);
     let mut data = HashMap::<i64, i64>::new();
     for &(t, grade) in points {
         data.entry(period(t))
@@ -472,11 +472,11 @@ fn bars(points: &[(i64, i64)], at: i64, hour: bool, best: bool) -> Value {
     let mut out = vec![];
     for n in (0..if hour { 24 } else { 7 }).rev() {
         let slot = period(at) - n * size;
-        let date = reports::date(slot);
+        let date = calendar::date(slot);
         let grade = data.get(&slot);
         if hour {
-            let mut label = format!("{:02}:00", ((slot + 28800) / 3600) % 24);
-            if date != reports::date(at) {
+            let mut label = format!("{:02}:00", ((slot + calendar::OFFSET) / 3600) % 24);
+            if date != calendar::date(at) {
                 label = format!("{} {label}", &date[5..]);
             }
             out.push(json!({"grade":grade,"label":label,"slot":slot}));
@@ -578,7 +578,7 @@ fn market_samples(
     {
         return Ok(val.clone());
     }
-    let since = ((at + 28800) / 86400 + 1 - days) * 86400 - 28800;
+    let since = calendar::day_start(at) - (days - 1) * calendar::DAY;
     let mut current = latest_samples(c, &pairs, at)?;
     let mut out = json!({});
     let mut models = BTreeMap::<String, Vec<Pair>>::new();
@@ -622,7 +622,7 @@ fn market_samples(
         }
         let mut result = latest(best, &points, at, true);
         result["days"] = json!(days);
-        result["through"] = json!(reports::date(at));
+        result["through"] = json!(calendar::date(at));
         if !samples.is_empty() {
             let count = samples.len();
             let mut daily = BTreeMap::<String, [usize; 3]>::new();
@@ -631,7 +631,7 @@ fn market_samples(
                 if grade != 0 {
                     good += 1
                 }
-                daily.entry(reports::date(minute * 60)).or_default()[grade] += 1;
+                daily.entry(calendar::date(minute * 60)).or_default()[grade] += 1;
             }
             result["availability"] = json!((10000. * good as f64 / count as f64).round() / 100.);
             result["daily"] = json!(daily);

@@ -172,6 +172,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["checkout", tail @ ..]) => checkout::handle(c, cx, uid, tail),
         (_, ["keys", tail @ ..]) => keys::handle(c, cx, u, tail),
         (_, ["admin", "channels", tail @ ..]) => channels::handle(c, cx, tail, uid),
+        (_, ["admin", "pricing", "cache-switch-subsidy"]) => wallet::subsidy::admin(c, cx, uid),
         (_, ["admin", "pricing", tail @ ..]) => pricing::handle(c, cx, uid, tail),
         (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail, uid),
         (_, ["admin", "users", user, "keys", tail @ ..]) => {

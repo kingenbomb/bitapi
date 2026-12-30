@@ -95,7 +95,7 @@ fn package_digest(root: &Path) -> Result<String> {
 fn summary(c: &Connection) -> Result<Value> {
     let mut out = json!({});
     for (key, days) in [("today", 0), ("7d", 6), ("30d", 29)] {
-        let since = (now() + 28800) / 86400 * 86400 - 28800 - days * 86400;
+        let since = calendar::today() - days * calendar::DAY;
         let models = rows(
             c,
             "SELECT model,sum(requests) calls,sum(CASE WHEN reason<>'done' THEN requests ELSE 0 END) errors,
@@ -106,7 +106,7 @@ fn summary(c: &Connection) -> Result<Value> {
         )?;
         let stamp = time::OffsetDateTime::from_unix_timestamp(since)
             .map_err(|_| invalid())?
-            .to_offset(time::UtcOffset::from_hms(8, 0, 0).unwrap())
+            .to_offset(calendar::ZONE)
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| invalid())?;
         let mut x = json!({"models":models,"since":stamp});
