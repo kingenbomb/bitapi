@@ -248,6 +248,16 @@ impl ProbeOptions<'_> {
     }
 }
 
+// Keep only measured upstream counts. Chat includes reads and writes in its
+// prompt, while Messages can report them separately from ordinary input.
+fn monitor_usage(usage: &Value) -> Option<Value> {
+    pricing::Usage::input_count(usage)?;
+    let meter = pricing::Usage::upstream(usage, 1);
+    let reads = meter.reported_read?;
+    let total = meter.input.checked_add(reads)?.checked_add(meter.write)?;
+    (total > 0).then(|| json!({"input_tokens":total, "cache_read_tokens":reads}))
+}
+
 async fn probe(
     app: &App,
     r: &Route,
@@ -355,6 +365,11 @@ async fn probe(
             .is_some_and(|choices| choices.iter().any(|choice| check_choice(choice).is_err()))
     {
         return Ok(json!({"ok":false,"error":"上游响应无有效内容"}));
+    }
+    if options.target.is_none() {
+        // The monitor records counters only. Account tests keep the redacted
+        // reply and the existing, separate diagnostic usage contract below.
+        return Ok(json!({"ok":true, "usage":monitor_usage(&data["usage"])}));
     }
     if !r.secret.is_empty() {
         reply = reply.replace(&r.secret, "***");
@@ -1863,6 +1878,36 @@ pub(crate) async fn health_check_all(app: &App) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_usage_requires_measured_reads_and_total_input() {
+        for raw in [
+            json!({"prompt_tokens":100, "prompt_tokens_details":{"cached_tokens":40}}),
+            json!({"input_tokens":100, "input_tokens_details":{"cached_tokens":40}}),
+            json!({"input_tokens":50,"cache_read_input_tokens":40,"cache_creation_input_tokens":10}),
+            json!({"prompt_tokens":100,"prompt_cache_hit_tokens":40,"prompt_cache_miss_tokens":60}),
+        ] {
+            assert_eq!(
+                monitor_usage(&raw),
+                Some(json!({"input_tokens":100,"cache_read_tokens":40}))
+            );
+        }
+        assert_eq!(
+            monitor_usage(
+                &json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":0}})
+            ),
+            Some(json!({"input_tokens":100,"cache_read_tokens":0}))
+        );
+        for raw in [
+            json!({"prompt_tokens":100}),
+            json!({"total_tokens":100,"prompt_tokens_details":{"cached_tokens":30}}),
+            json!({"prompt_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}),
+            json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":101}}),
+            json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":-1}}),
+        ] {
+            assert!(monitor_usage(&raw).is_none());
+        }
+    }
 
     #[tokio::test]
     async fn streaming_probe_collects_text_parts_and_reasoning_alias() {

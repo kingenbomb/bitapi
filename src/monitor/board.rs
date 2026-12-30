@@ -94,38 +94,14 @@ fn percent(n: i64, d: i64) -> Option<f64> {
     (d > 0).then(|| (n as f64 / d as f64 * 10000.).round() / 100.)
 }
 
-// The 90-minute slice uses idx_usage_user_time. Match the upstream cache
-// report's denominator, excluding unmeasured reads rather than using zero.
-type Reads = HashMap<(Pair, Option<i64>), (i64, i64)>;
-fn reads(c: &Connection, uid: i64, at: i64, grouped: bool) -> Result<Reads> {
-    let mut stmt = c.prepare_cached(
-        "WITH calls AS (
-            SELECT channel,model,CASE WHEN json_valid(pricing_snapshot) THEN pricing_snapshot ELSE '{}' END snap
-            FROM usage_logs WHERE user_id=? AND created_at>=? AND created_at<=? AND token_source='upstream'
-              AND channel IS NOT NULL AND model IS NOT NULL
-         ), measured AS (
-            SELECT channel,model,json_extract(snap,'$.group_id') gid,json_extract(snap,'$.cache_read_tokens') rd,json_extract(snap,'$.total_ctx') inputs
-            FROM calls WHERE coalesce(json_extract(snap,'$.end_reason'),'done')='done'
-         )
-         SELECT channel,model,gid,sum(rd),sum(inputs) FROM measured
-         WHERE inputs>0 AND rd BETWEEN 0 AND inputs GROUP BY channel,model,gid"
-    )?;
-    let mut data = stmt.query(params![uid, at - 5400, at])?;
-    let mut out = HashMap::new();
-    while let Some(row) = data.next_row()? {
-        let pair: Pair = (row.get(0)?, row.get(1)?);
-        let gid = if grouped { row.get(2)? } else { None };
-        let value = out.entry((pair, gid)).or_insert((0, 0));
-        value.0 += row.get::<i64>(3)?;
-        value.1 += row.get::<i64>(4)?;
-    }
-    Ok(out)
-}
-
 #[derive(Default)]
 pub(super) struct Stats {
     windows: [(i64, i64); 3],
     latency: (i64, i64),
+    successful_probes: i64,
+    cache_probes: i64,
+    cache_reads: i64,
+    cache_input: i64,
     recent: Vec<Value>,
 }
 
@@ -137,6 +113,10 @@ impl Stats {
         }
         self.latency.0 += other.latency.0;
         self.latency.1 += other.latency.1;
+        self.successful_probes += other.successful_probes;
+        self.cache_probes += other.cache_probes;
+        self.cache_reads += other.cache_reads;
+        self.cache_input += other.cache_input;
         self.recent.extend_from_slice(&other.recent);
     }
     fn report(mut self, channel: &str, model: &str, provider: &str) -> Value {
@@ -157,6 +137,9 @@ impl Stats {
             "latency_ms":last["latency_ms"],"recent":recent,
             "availability_7d":percent(s7,n7),"availability_15d":percent(s15,n15),
             "availability_30d":percent(s30,n30),
+            "successful_probes_90m":self.successful_probes,
+            "cache_probes_90m":self.cache_probes,
+            "cache_hit_rate_90m":percent(self.cache_reads,self.cache_input),
             "avg_latency_7d_ms":(n>0).then(||(ms as f64/n as f64).round() as i64)
         })
     }
@@ -183,13 +166,19 @@ fn probes(
     // denominators independent from the card's 60-observation strip.
     let mut counts = c.prepare_cached(
         "WITH points AS (
-           SELECT checked_at,ok,CASE WHEN ttft_ms>0 THEN ttft_ms ELSE latency_ms END ms
+           SELECT checked_at,ok,CASE WHEN ttft_ms>0 THEN ttft_ms ELSE latency_ms END ms,
+                  input_tokens,cache_read_tokens,
+                  ok=1 AND checked_at>=?7 AND input_tokens>0
+                    AND cache_read_tokens BETWEEN 0 AND input_tokens AS measured
            FROM model_status WHERE channel=?1 AND model=?2 AND checked_at>=?3 AND checked_at<=?4
          ) SELECT count(*) FILTER(WHERE ok=1 AND checked_at>=?5),count(*) FILTER(WHERE checked_at>=?5),
                   count(*) FILTER(WHERE ok=1 AND checked_at>=?6),count(*) FILTER(WHERE checked_at>=?6),
                   count(*) FILTER(WHERE ok=1),count(*),
                   coalesce(sum(ms) FILTER(WHERE ok=1 AND ms>0 AND checked_at>=?5),0),
-                  count(*) FILTER(WHERE ok=1 AND ms>0 AND checked_at>=?5) FROM points"
+                  count(*) FILTER(WHERE ok=1 AND ms>0 AND checked_at>=?5),
+                  count(*) FILTER(WHERE ok=1 AND checked_at>=?7),count(*) FILTER(WHERE measured),
+                  coalesce(sum(cache_read_tokens) FILTER(WHERE measured),0),
+                  coalesce(sum(input_tokens) FILTER(WHERE measured),0) FROM points"
     )?;
     let mut recent = c.prepare_cached(
         "SELECT id,checked_at,ok,CASE WHEN ttft_ms>0 THEN ttft_ms ELSE latency_ms END latency_ms
@@ -206,7 +195,8 @@ fn probes(
                 at - 30 * DAY,
                 at,
                 at - 7 * DAY,
-                at - 15 * DAY
+                at - 15 * DAY,
+                at - 90 * 60
             ],
             |r| {
                 for (i, window) in stats.windows.iter_mut().enumerate() {
@@ -215,6 +205,10 @@ fn probes(
                 }
                 stats.latency.0 += r.get::<i64>(6)?;
                 stats.latency.1 += r.get::<i64>(7)?;
+                stats.successful_probes = r.get(8)?;
+                stats.cache_probes = r.get(9)?;
+                stats.cache_reads = r.get(10)?;
+                stats.cache_input = r.get(11)?;
                 Ok(())
             },
         )?;
@@ -240,25 +234,18 @@ pub(crate) fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
         let at = now();
         let board = routes(tx, u, &cfg)?;
         let mut rows = Vec::new();
-        if let Some(first) = board.first() {
+        if !board.is_empty() {
             let pairs = board
                 .iter()
                 .flat_map(|row| row.pairs.iter())
                 .filter(|pair| included(&cfg, &pair.1))
                 .collect();
             let shared = probes(&app.monitor, tx, pairs, at)?;
-            let cache = reads(tx, int(&u["id"]), at, first.selection.is_some())?;
             for route in board {
-                let gid = route.selection.as_ref().map(|(_, id, _)| *id);
                 let mut stats = Stats::default();
-                let (mut reads, mut inputs) = (0, 0);
                 for pair in &route.pairs {
                     if let Some(samples) = shared.get(pair) {
                         stats.add(samples);
-                    }
-                    if let Some((rd, total)) = cache.get(&(pair.clone(), gid)) {
-                        reads += rd;
-                        inputs += total;
                     }
                 }
                 let (channel, model) = &route.pairs[0];
@@ -267,7 +254,6 @@ pub(crate) fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
                     item["category"] = json!(category);
                     item["group"] = json!(name);
                 }
-                item["cache_hit_rate_90m"] = json!(percent(reads, inputs));
                 annotate_interval(&mut item, &cfg, model, at);
                 rows.push(item);
             }
@@ -361,28 +347,48 @@ mod tests {
     }
 
     #[test]
-    fn board_cache_reads_only_count_personal_completed_measured_requests() -> Result<()> {
+    fn board_cache_weights_measured_probes_independently_of_users_and_history_strip() -> Result<()>
+    {
         let c = Connection::open_in_memory()?;
         c.execute_batch(include_str!("../schema.sql"))?;
         c.execute_batch(r#"INSERT INTO usage_logs(user_id,channel,model,created_at,token_source,pricing_snapshot)
-            VALUES (1,'a','chat',4600,'upstream','{"group_id":1,"cache_read_tokens":5,"total_ctx":10}'),
-             (1,'a','chat',9999,'upstream','{"group_id":1,"cache_read_tokens":0,"total_ctx":10}'),
-             (1,'a','chat',9999,'upstream','{"group_id":2,"cache_read_tokens":10,"total_ctx":10}'),
-             (2,'a','chat',9999,'upstream','{"group_id":1,"cache_read_tokens":2,"total_ctx":3}'),
-             (1,'a','chat',4599,'upstream','{"group_id":1,"cache_read_tokens":4,"total_ctx":4}'),
-             (1,'a','chat',10001,'upstream','{"group_id":1,"cache_read_tokens":4,"total_ctx":4}'),
-             (1,'a','chat',9999,'upstream','{"cache_read_tokens":80,"total_ctx":40}'),
-             (1,'a','chat',9999,'upstream','{"cache_read_tokens":20,"total_ctx":40,"end_reason":"error"}'),
-             (1,'b','chat',9999,'upstream','{"total_ctx":10}'),
-             (1,'b','chat',9999,'estimate','{"cache_read_tokens":2,"total_ctx":10}')"#)?;
-        let combined = reads(&c, 1, 10000, false)?;
-        let key = |group| (("a".to_string(), "chat".to_string()), group);
-        assert_eq!(combined.len(), 1);
-        assert_eq!(combined[&key(None)], (15, 30));
-        let grouped = reads(&c, 1, 10000, true)?;
-        assert_eq!(grouped.len(), 2);
-        assert_eq!(grouped[&key(Some(1))], (5, 20));
-        assert_eq!(grouped[&key(Some(2))], (10, 10));
+            VALUES (1,'a','chat',9999,'upstream','{"group_id":1,"cache_read_tokens":100,"total_ctx":100}'),
+                   (2,'a','chat',9999,'upstream','{"group_id":1,"cache_read_tokens":0,"total_ctx":2000}');
+            INSERT INTO model_status(channel,model,checked_at,ok,input_tokens,cache_read_tokens) VALUES
+              ('a','chat',4600,1,100,90),('a','chat',10000,1,300,0),
+              ('a','chat',4599,1,100,100),('a','chat',10001,1,100,100),
+              ('a','chat',9900,0,100,90),('a','chat',9900,-1,100,90),
+              ('a','chat',9900,1,0,0),('a','chat',9900,1,10,11),
+              ('a','chat',9900,1,100,NULL),('a','chat',9900,1,20,-1),
+              ('a','other',9900,1,100,100),('b','chat',9900,1,50,0),
+              ('c','chat',9900,1,NULL,NULL),('d','chat',9900,0,NULL,NULL);"#)?;
+        for t in 9000..9060 {
+            c.execute(
+                "INSERT INTO model_status(channel,model,checked_at,ok) VALUES('a','chat',?,1)",
+                [t],
+            )?;
+        }
+        let pairs = ["a", "b", "c", "d"].map(|name| (name.to_owned(), "chat".to_owned()));
+        let data = probes(&Monitor::default(), &c, pairs.iter().collect(), 10000)?;
+        let report = |indices: &[usize]| {
+            let mut stats = Stats::default();
+            for &idx in indices {
+                stats.add(&data[&pairs[idx]]);
+            }
+            stats.report("public", "chat", "")
+        };
+        let a = report(&[0]);
+        assert_eq!(a["cache_hit_rate_90m"], 22.5);
+        assert_eq!(a["successful_probes_90m"], 66);
+        assert_eq!(a["cache_probes_90m"], 2);
+        assert_eq!(a["recent"].as_array().unwrap().len(), 60);
+        assert!(a["recent"][59].get("cache_read_tokens").is_none());
+        assert_eq!(report(&[0, 1])["cache_hit_rate_90m"], 20.0);
+        assert_eq!(report(&[1])["cache_hit_rate_90m"], 0.0);
+        assert!(report(&[2])["cache_hit_rate_90m"].is_null());
+        assert_eq!(report(&[2])["successful_probes_90m"], 1);
+        assert!(report(&[3])["cache_hit_rate_90m"].is_null());
+        assert_eq!(report(&[3])["successful_probes_90m"], 0);
         Ok(())
     }
 }

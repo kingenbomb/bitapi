@@ -41,6 +41,10 @@ pub(crate) fn legacy_columns(postgres: bool) -> impl Iterator<Item = (&'static s
     [
         ("channels", &[("param_override", "TEXT")][..]),
         (
+            "model_status",
+            &[("input_tokens", "BIGINT"), ("cache_read_tokens", "BIGINT")][..],
+        ),
+        (
             "user_preferences",
             &[
                 ("balance_enabled", "INTEGER NOT NULL DEFAULT 0"),

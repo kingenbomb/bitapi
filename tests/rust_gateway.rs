@@ -4710,6 +4710,9 @@ async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
     assert_eq!(row["model"], "local");
     assert_eq!(row["interval"], 420);
     assert_eq!(row["recent"][0]["grade"], 1);
+    // The probe reports 100 cached tokens out of 250 prompt tokens.
+    // The user has made no requests and has no usage logs.
+    close(&row["cache_hit_rate_90m"], 40.);
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
     b["public"] = json!(true);
     value(save(&b).send().await.unwrap()).await;

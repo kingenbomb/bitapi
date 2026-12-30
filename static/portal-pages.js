@@ -3029,6 +3029,14 @@ ${meterNotice}
       const periods = [7, 15, 30];
       const automatic = ref(true), remaining = ref(60);
       const percent = n => n == null ? "—" : n.toFixed(2) + "%";
+      const cacheLabel = row => row.cache_hit_rate_90m != null ? percent(row.cache_hit_rate_90m)
+        : row.successful_probes_90m === 0 ? "暂无成功探测" : "未上报";
+      const cacheHint = row => {
+        const scope = "近 90 分钟该渠道和模型的定时和手动探测";
+        if (row.successful_probes_90m === 0) return scope + "没有成功记录";
+        if (row.cache_hit_rate_90m == null) return scope + "缺少有效的上游缓存读取或输入 Token 数据";
+        return scope + "中，" + row.cache_probes_90m + " 次有实测数据。累计缓存读取 Token ÷ 累计输入 Token，不含用户调用";
+      };
       const latency = ms => ms == null ? "—" : Math.round(ms);
       const grade = row => row.stale ? null : row.grade;
       const label = row => row.stale ? "已过期" : ["异常", "正常", "偏慢"][row.grade] || "待检测";
@@ -3124,7 +3132,7 @@ ${meterNotice}
         window.removeEventListener("resize", hideProbe);
       });
       return { ...state, reload, board, groups, selected, detail, days, periods, summary, remaining,
-        automatic, toggleAuto, percent, latency, grade, label, hovered, showProbe, when };
+        automatic, toggleAuto, percent, cacheLabel, cacheHint, latency, grade, label, hovered, showProbe, when };
     },
     template:`
 <Teleport to="#channel-status-tools">
@@ -3147,7 +3155,7 @@ ${meterNotice}
       <section v-for="g in groups" :key="g.name" v-memo="[g,days]" class="channel-board-group" :style="{'--channel-count':g.cards.length}">
         <h2>{{g.name}} <span>{{g.cards.length}}</span></h2>
         <button v-for="c in g.cards" :key="c.key" type="button" class="channel-board-card"
-          aria-haspopup="dialog" :aria-label="c.sample.model+'，'+c.route+'，'+label(c.sample)+'，'+days+' 天可用性 '+percent(c.sample['availability_'+days+'d'])+'，查看全部模型详情'"
+          aria-haspopup="dialog" :aria-label="c.sample.model+'，'+c.route+'，'+label(c.sample)+'，'+days+' 天可用性 '+percent(c.sample['availability_'+days+'d'])+'，近 90 分钟探测缓存命中率 '+cacheLabel(c.sample)+'，查看全部模型详情'"
           @click="selected=c.key">
           <span class="channel-board-name" :style="{'--brand':c.icon.c}">
             <span class="channel-board-logo" aria-hidden="true" :data-icon="c.icon.i"><PIcon :model="c.icon" :size="19"/></span>
@@ -3161,9 +3169,10 @@ ${meterNotice}
               <span><Ic name="bolt" :size="13"/>对话延迟</span>
               <b>{{latency(c.sample.latency_ms)}}<small v-if="c.sample.latency_ms!=null"> ms</small></b>
             </span>
-            <span title="仅统计你近 90 分钟有实测缓存数据的成功调用，缓存读取 Token 占总输入的比例">
-              <span><Ic name="database" :size="13"/>缓存命中率 <small>(90min)</small></span>
-              <b>{{percent(c.sample.cache_hit_rate_90m).replace('%','')}}<small v-if="c.sample.cache_hit_rate_90m!=null"> %</small></b>
+            <span :title="cacheHint(c.sample)">
+              <span><Ic name="database" :size="13"/>探测缓存命中率 <small>(90min)</small></span>
+              <b v-if="c.sample.cache_hit_rate_90m!=null">{{c.sample.cache_hit_rate_90m.toFixed(2)}}<small> %</small></b>
+              <b v-else><small>{{cacheLabel(c.sample)}}</small></b>
             </span>
           </span>
           <span class="channel-board-rate" title="所选周期内成功检测次数占全部检测次数的比例">

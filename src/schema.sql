@@ -195,7 +195,9 @@ CREATE TABLE model_status (
     latency_ms  INTEGER DEFAULT 0,
     ttft_ms     INTEGER,
     error       TEXT,
-    checked_at  INTEGER NOT NULL
+    checked_at  INTEGER NOT NULL,
+    input_tokens INTEGER,
+    cache_read_tokens INTEGER
 );
 
 CREATE TABLE order_rebates(

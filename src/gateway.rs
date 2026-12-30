@@ -3917,7 +3917,7 @@ impl Unavailable {
         {
             return Ok(None);
         }
-        let event = store_sample(tx, channel, model, -1, 0, self.reason)?;
+        let event = store_sample(tx, channel, model, -1, 0, self.reason, &Value::Null)?;
         Ok(Some(MonitorOutcome::Recorded(event)))
     }
 }
@@ -3982,9 +3982,16 @@ fn store_sample(
     ok: i64,
     elapsed: i64,
     message: &str,
+    usage: &Value,
 ) -> Result<Option<i64>> {
-    tx.execute("INSERT INTO model_status(channel,model,ok,latency_ms,error,checked_at) VALUES(?,?,?,?,?,?)",
-        params![channel,model,ok,elapsed,(!message.is_empty()).then_some(message),now()])?;
+    tx.execute(
+        "INSERT INTO model_status(channel,model,ok,latency_ms,error,checked_at,input_tokens,cache_read_tokens)
+         VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            channel, model, ok, elapsed, (!message.is_empty()).then_some(message), now(),
+            usage["input_tokens"].as_i64(), usage["cache_read_tokens"].as_i64()
+        ],
+    )?;
     monitor::incidents::observe(tx, tx.last_insert_rowid())
 }
 
@@ -4089,7 +4096,15 @@ pub(crate) async fn probe(
                                 diagnostics::update_failure(tx, &route, 429, until)?;
                             }
                         }
-                        store_sample(tx, &channel, &model, ok, elapsed, &message)
+                        store_sample(
+                            tx,
+                            &channel,
+                            &model,
+                            ok,
+                            elapsed,
+                            &message,
+                            &report["usage"],
+                        )
                     })?;
                     if let Some(until) = injected_until {
                         scheduler.cool_injected(&route, until);
