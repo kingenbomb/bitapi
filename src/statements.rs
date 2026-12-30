@@ -1,5 +1,6 @@
 //! Account statements never expose a raw quote, payment URL, API key or metering payload.
 use crate::storage::Connection;
+use crate::wallet::observation;
 use crate::{db::*, *};
 use rusqlite::params;
 
@@ -75,7 +76,8 @@ fn native_progress(raw: &Value) -> Option<Value> {
         out["at"] = v["at"].clone();
     }
     for key in ["channel", "upstream_request_id", "response_id"] {
-        if v[key].is_string() && (key == "channel" || gateway::valid_upstream_id(text(&v[key]))) {
+        if v[key].is_string() && (key == "channel" || observation::valid_upstream_id(text(&v[key])))
+        {
             out[key] = v[key].clone();
         }
     }
@@ -89,13 +91,10 @@ fn native_progress(raw: &Value) -> Option<Value> {
             json!(id)
         };
     }
-    if matches!(
-        text(&v["phase"]),
-        "started" | "partial" | "terminal" | "failed" | "conflict"
-    ) {
+    if observation::valid_phase(text(&v["phase"])) {
         out["phase"] = v["phase"].clone();
     }
-    if let Some(usage) = gateway::native_progress_usage(&v["usage"]) {
+    if let Some(usage) = observation::native_progress_usage(&v["usage"]) {
         out["usage"] = usage;
     }
     (!out.as_object()?.is_empty()).then_some(out)

@@ -4,7 +4,7 @@ mod codex;
 pub(crate) mod cooldown;
 pub(crate) mod diagnostics;
 mod progress;
-pub(crate) use progress::native_progress_usage;
+use crate::wallet::observation::valid_upstream_id;
 pub(crate) mod responses;
 pub(crate) mod scheduler;
 
@@ -2490,14 +2490,6 @@ struct UpstreamTrace {
     retry_usage: Option<usage::Trace>,
     cache_writes: usage::CacheWrites,
 }
-pub(crate) fn valid_upstream_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 160
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-        && !s.to_ascii_lowercase().contains("sk-")
-}
-
 impl UpstreamTrace {
     fn from_response(res: &reqwest::Response) -> Self {
         if let Some(trace) = res.extensions().get::<Self>() {

@@ -2,29 +2,6 @@
 //! can authorize a debit. No payload, message, or estimated token count here.
 use super::*;
 
-pub(crate) fn native_progress_usage(raw: &Value) -> Option<Value> {
-    let count = |v: &Value| v.as_i64().filter(|n| *n >= 0);
-    let mut out = json!({});
-    for (key, alias, detail) in [
-        ("input_tokens", "prompt_tokens", "cached_tokens"),
-        ("output_tokens", "completion_tokens", "reasoning_tokens"),
-    ] {
-        if let Some(n) = count(&raw[key]).or_else(|| count(&raw[alias])) {
-            out[key] = json!(n);
-        }
-        let details = format!("{key}_details");
-        if let Some(n) = count(&raw[&details][detail])
-            .or_else(|| count(&raw[format!("{alias}_details")][detail]))
-        {
-            out[details][detail] = json!(n);
-        }
-    }
-    if let Some(n) = count(&raw["total_tokens"]) {
-        out["total_tokens"] = json!(n);
-    }
-    (!out.as_object()?.is_empty()).then_some(out)
-}
-
 struct Binding {
     hold: i64,
     payer: i64,
@@ -138,7 +115,7 @@ impl Recorder {
     }
 
     pub(super) async fn observe(&mut self, id: Option<&str>, raw: &Value, phase: &'static str) {
-        let usage = native_progress_usage(raw);
+        let usage = wallet::observation::native_progress_usage(raw);
         let id = id.filter(|s| valid_upstream_id(s));
         // A bare error may be followed by usage or a terminal event. It
         // still ends the call as a failure even if the tail looks successful.

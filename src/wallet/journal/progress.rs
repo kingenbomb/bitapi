@@ -1,6 +1,7 @@
 //! Incomplete observations are for manual reconciliation only. Never expose
 //! them to delivery replay, pending admission, or settlement.
 use super::*;
+use crate::wallet::observation;
 use std::{
     sync::TryLockError,
     time::{Duration, Instant},
@@ -52,15 +53,13 @@ fn valid(value: &Value, seq: i64) -> bool {
         && !text(&value["channel"]).is_empty()
         && int(&value["account_id"]) > 0
         && (value["at"].is_null() || value["at"].is_u64())
-        && matches!(
-            text(&value["phase"]),
-            "started" | "partial" | "terminal" | "failed" | "conflict"
-        )
+        && observation::valid_phase(text(&value["phase"]))
         && ["upstream_request_id", "response_id"]
             .into_iter()
-            .all(|k| value[k].is_null() || gateway::valid_upstream_id(text(&value[k])))
+            .all(|k| value[k].is_null() || observation::valid_upstream_id(text(&value[k])))
         && (value["usage"].is_null()
-            || gateway::native_progress_usage(&value["usage"]).as_ref() == Some(&value["usage"]))
+            || observation::native_progress_usage(&value["usage"]).as_ref()
+                == Some(&value["usage"]))
         && value.as_object().is_some_and(|fields| {
             fields.keys().all(|k| {
                 matches!(

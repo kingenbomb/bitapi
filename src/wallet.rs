@@ -4,6 +4,7 @@ use crate::{db::*, pricing::Usage, *};
 use rusqlite::params;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 mod journal;
+pub(crate) mod observation;
 pub(crate) mod reconcile;
 pub(crate) mod subsidy;
 pub(crate) use journal::{Journal, Remote};
