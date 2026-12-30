@@ -1155,7 +1155,8 @@ test('failover rechecks disabled channels before dispatch and uses one hold', as
   await api('/v1/chat/completions',{model,messages:[{role:'user',content:'again'}]},key,
     200,'POST',{'X-Request-ID':'no-switch'});
   const switched=await api('/api/admin/usage?failover=1',null,token);
-  assert.deepEqual([switched.total,switched.totals.requests,switched.logs[0].request_id],[1,1,'switch-route']);
+  // Both schema variants expose the request ID in the normalized pricing snapshot.
+  assert.deepEqual([switched.total,switched.totals.requests,switched.logs[0].pricing_snapshot.request_id],[1,1,'switch-route']);
   const source=await api('/api/admin/usage?switched_from=1',null,token);
   assert.deepEqual([source.total,source.totals.requests,source.logs[0].upstream_account_id],[1,1,3]);
   assert.equal((await api('/api/admin/usage?switched_from=3',null,token)).total,0);
@@ -1165,6 +1166,9 @@ test('failover rechecks disabled channels before dispatch and uses one hold', as
   assert.doesNotMatch(csv,/no-switch/);
   const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
   try {
+    if (db.prepare('PRAGMA table_info(usage_logs)').all().some(c=>c.name==='request_id')) {
+      assert.equal(switched.logs[0].request_id,'switch-route');
+    }
     assert.equal(db.prepare('SELECT count(*) n FROM wallet_holds WHERE request_id=?').get('switch-route').n,1);
     assert.ok(db.prepare('SELECT upstream_until FROM accounts WHERE channel=?').get('first').upstream_until>Date.now()/1000+3500);
   } finally {db.close();}

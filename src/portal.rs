@@ -222,6 +222,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         }
         ("GET", ["admin", "audit"]) => audit::list(c, cx, false),
         ("GET", ["ops", "audit"]) if u["role"] == "admin" => audit::list(c, cx, true),
+        ("GET", ["model-status"]) if cx.query("view") == "channels" => {
+            monitor::board::user(app, c, u)
+        }
         ("GET", ["model-status"]) => monitor::user(app, c, u),
         (_, ["admin", "model-status", tail @ ..]) => monitor::handle(app, c, cx, uid, tail),
         ("GET", ["admin", "models"]) => catalog::inventory(c, cx.n("group_id", 0), true),

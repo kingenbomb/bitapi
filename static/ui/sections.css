@@ -1,3 +1,33 @@
+/* 模型监测页的渠道状态分类抽屉。 */
+.status-categories,.status-category { display:grid; gap:16px; grid-template-columns:minmax(0,1fr); }
+.status-categories p { margin:0; line-height:1.7; color:var(--console-secondary); }
+.status-category-bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.status-category-bar > :last-child { margin-left:auto; }
+.status-category-bar > .n-input { flex:1 1 180px; min-width:0; }
+.status-category { border:1px solid var(--console-line); border-radius:12px; padding:16px; }
+.status-category-row {
+  display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr) auto; align-items:start;
+  gap:8px 12px; border-top:1px solid var(--console-rule); padding-top:12px;
+}
+.status-category-row label {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:6px; min-width:0;
+  font-size:13px; color:var(--console-secondary);
+}
+.status-category-row .n-tag__content { overflow:hidden; text-overflow:ellipsis; }
+.status-category-row > .n-space { margin-top:26px; }
+.status-category-row small,.status-category-footer [role=alert] {
+  grid-column:1/-1; font-size:13px; color:var(--console-negative); overflow-wrap:anywhere;
+}
+.status-category-footer { width:100%; display:grid; gap:10px; min-width:0; }
+.status-category-footer [role=alert] { max-height:18vh; overflow:auto; }
+.status-categories :focus-visible { outline:2px solid var(--console-accent); outline-offset:2px; }
+@media (max-width:680px) {
+  .status-category { padding:12px; }
+  .status-category-row { grid-template-columns:minmax(0,1fr); }
+  .status-category-row > .n-space { margin-top:0; justify-self:end; }
+  .status-categories button,.status-category-footer button { min-height:44px; }
+}
+
 /* 账户、运营与资源列表使用同一排可选指标。 */
 .metric-section { min-width:0; container:summary / inline-size; }
 .console-content .metric-section .overview-metrics { grid-template-columns:repeat(var(--metric-count),minmax(0,1fr)); }

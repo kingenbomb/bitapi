@@ -74,7 +74,8 @@
     ({ key, group, label, icon, description, component, fields });
   const NAV = [
     routeEntry("dashboard", "工作台", "概览", "grid", "余额、请求量与今日消费一眼看全", userScreen("Dashboard"), null),
-    routeEntry("plaza", "工作台", "模型广场", "cube", "按供应商、模型能力和价格筛选，比较调用费用", userScreen("Plaza"), null),
+    routeEntry("plaza", "模型与渠道", "模型广场", "cube", "搜索线路、分组或模型，比较不同计费方式的价格", userScreen("Plaza"), null),
+    routeEntry("status", "模型与渠道", "渠道状态", "server", "查看渠道可用率、对话延迟和最近的检测记录", userScreen("ChannelStatus")),
     routeEntry("playground", "工作台", "在线体验", "chat", "选择模型开始对话，调用按当前计费方式结算", userScreen("Playground"), ["model", "api_key_id"]),
     routeEntry("media", "工作台", "生图游乐场", "image", "多媒体生成，选择图片、视频或语音模型，生成结果并核对调用记录", userScreen("Media"), ["kind", "model"]),
     routeEntry("keys", "开发与集成", "API 密钥", "key", "管理应用凭据、访问范围与消费限额", userScreen("Keys"), ["model"]),
@@ -895,7 +896,7 @@ ${Ext.callbackView || ''}
 
   const ConsoleSidebar = {
     components: { Ic: P.Ic },
-    props: ["options", "active", "collapsed", "admin", "canManage", "staff"],
+    props: ["options", "active", "collapsed", "admin", "canManage", "staff", "bill", "catalog"],
     emits: ["nav"],
     setup(props, {emit}) {
       const navRoot = ref(null), copied = ref(false), copying = ref(false);
@@ -945,10 +946,11 @@ ${Ext.callbackView || ''}
         resetCopy = setTimeout(() => { copied.value = false; }, 1800);
       };
       onUnmounted(() => { disposed = true; clearTimeout(resetCopy); });
-      return { navRoot, entries, expanded, isOpen, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
+      const dollars = value => value == null ? "—" : P.usageAmount(value).replace(/(\.\d{2}\d*?)0+$/, "$1");
+      return { navRoot, entries, expanded, isOpen, nodeProps, copied, copying, copyEndpoint, dollars, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
     },
     template: `
-<div class="console-sidebar" :class="{'is-collapsed': collapsed, 'management-sidebar':admin}">
+<div class="console-sidebar" :class="{'is-collapsed': collapsed, 'management-sidebar':admin, 'catalog-sidebar':catalog}">
   <a class="brand" :href="$site.features.home===false ? '#/dashboard' : '/'" :aria-label="$site.name+' 首页'">
     <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
     <span v-if="!collapsed" :title="$site.name">{{ $site.name }}<small v-if="admin">{{canManage?'管理后台':'团队协作'}}</small></span>
@@ -960,6 +962,14 @@ ${Ext.callbackView || ''}
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
   <nav ref="navRoot" class="console-navigation" aria-label="主导航">
+    <div v-if="catalog && bill && !collapsed" class="catalog-wallet">
+      <div>可用余额<strong :class="bill.available < 0 ? 'negative' : 'positive'">{{dollars(bill.available)}}</strong></div>
+      <div title="今日计量费用含免费与套餐内用量，实际扣款以钱包流水为准">今日已用<strong>{{dollars(bill.today?.actual_cost)}}</strong></div>
+      <div class="catalog-shortcuts">
+        <button type="button" @click="$emit('nav','wallet')"><Ic name="wallet" :size="14"/>{{$site.features.recharge===false?'查看钱包':'购买额度'}}</button>
+        <button type="button" @click="$emit('nav','usage')"><Ic name="bars" :size="14"/>使用记录</button>
+      </div>
+    </div>
     <n-menu v-if="collapsed" :value="active" :options="entries" collapsed
       :node-props="nodeProps" :collapsed-width="72" :collapsed-icon-size="18" @update:value="$emit('nav', $event)"/>
     <template v-else-if="admin">
@@ -1152,9 +1162,9 @@ ${Ext.callbackView || ''}
           r.query = new URLSearchParams({files:"1"});
           history.replaceState(null, "", "#/profile?files=1");
         }
-        if (["status","modelstatus"].includes(r.path)) {
-          r.path = "plaza";
-          if (allowed(r.path, has)) history.replaceState(null, "", "#/plaza");
+        if (r.path === "modelstatus") {
+          r.path = "status";
+          history.replaceState(null, "", "#/status");
         }
         const home = has
           ? authDestination(AUTHONLY[r.path] && r.query.get("next"), r.query)
@@ -1174,6 +1184,7 @@ ${Ext.callbackView || ''}
       window.addEventListener("hashchange", guard);
 
       const path = computed(() => route.value.path);
+      const catalog = computed(() => path.value === "plaza" || path.value === "status");
       const viewport = ref(null);
       watch(() => [path.value,route.value.query.get("tab"),route.value.query.get("section"),route.value.query.get("team")].join("/"),
         () => nextTick(() => viewport.value?.scrollTo({top:0,left:0})));
@@ -1314,7 +1325,7 @@ ${Ext.callbackView || ''}
           }
         }).catch(() => { if (current === identityLoad) me.value = null; })
           .finally(() => { if (current === identityLoad) checkingIdentity.value = false; });
-        const billing = api("GET", "/billing", undefined, options).then(r => {
+        const billing = api("GET", catalog.value ? "/overview" : "/billing", undefined, options).then(r => {
           if (token() && current === identityLoad && ownsIdentity()) bill.value = r;
         }).catch(() => {});
         Promise.all([identity, billing]).finally(() => {
@@ -1616,11 +1627,11 @@ ${Ext.callbackView || ''}
         }
         if (authPage || !token()) return;
         const entering = !wasLoggedIn || wasAuthPage || version !== prior;
-        if (entering || ["dashboard", "wallet", "admin", "ops"].includes(view)) loadMe();
+        if (entering || catalog.value || ["dashboard", "wallet", "admin", "ops"].includes(view)) loadMe();
         if (entering) loadAnn();
       }, { immediate: true });
 
-      return { route, path, isAuth, page, pageKey, meta, me, bill, anns, annUnread,
+      return { route, path, catalog, isAuth, page, pageKey, meta, me, bill, anns, annUnread,
         popup, collapsed, dark, authed, narrow, drawer, setSider, viewport, staffPages,
         theme, themeOverrides, navOptions, topOptions, compactTop, topBar, logout, POLICY, denied, loadAnn,
         markRead, closePopup, canManage, checkingIdentity, loadingSite, isOps, isAdmin, adminTab, activeNav, workspace, activeSection, switchSection, pageProps, authDestination,
@@ -1642,7 +1653,7 @@ ${Ext.callbackView || ''}
     :token="route.query.get('token') || ''"/>
   <Auth v-else :key="path" :mode="path" :ref0="route.query.get('ref') || ''" :next="authDestination(route.query.get('next'), route.query)"/>
 </AuthFrame>
-<n-layout v-else class="console-shell" :class="{'management-shell':isAdmin || isOps}" has-sider position="absolute">
+<n-layout v-else class="console-shell" :class="{'management-shell':isAdmin || isOps,'catalog-shell':catalog}" has-sider position="absolute">
   <a v-if="workspace" href="#management-main" class="management-skip"
     @click.prevent="$refs.managementMain.focus()">跳到页面内容</a>
   <!-- 桌面保留折叠图标栏；手机以独立抽屉呈现同一套导航。 -->
@@ -1650,7 +1661,7 @@ ${Ext.callbackView || ''}
     :collapsed-width="72" :width="isAdmin || isOps ? 240 : 248" :collapsed="collapsed"
     :native-scrollbar="false"
     @collapse="setSider(true)" @expand="setSider(false)">
-    <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed"
+    <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed" :bill="bill" :catalog="catalog"
       :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @nav="nav"/>
   </n-layout-sider>
   <div v-if="!narrow" class="console-fold-anchor">
@@ -1663,7 +1674,7 @@ ${Ext.callbackView || ''}
   <!-- 抽屉负责焦点约束、Esc/遮罩关闭与关闭后归还焦点。 -->
   <n-drawer v-if="narrow" v-model:show="drawer" placement="left" width="min(312px, 92vw)">
     <n-drawer-content title="导航" closable body-content-style="padding:0">
-      <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="false"
+      <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="false" :bill="bill" :catalog="catalog"
         :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @nav="nav"/>
     </n-drawer-content>
   </n-drawer>
@@ -1675,12 +1686,14 @@ ${Ext.callbackView || ''}
           aria-label="打开导航" @click="setSider(false)">
           <Ic name="menu" :size="19"/>
         </n-button>
-        <div class="console-breadcrumb" aria-label="当前位置">
+        <h1 v-if="catalog" class="catalog-title">{{meta.title}}</h1>
+        <div v-else class="console-breadcrumb" aria-label="当前位置">
           <span>{{ workspace?.group || (isOps ? '团队协作' : '控制台') }}</span>
           <i v-if="workspace" aria-hidden="true">/</i><Ic v-else name="chevronRight" :size="13"/>
           <strong aria-current="page">{{ meta.title }}</strong>
         </div>
       </div>
+      <div v-if="path==='status'" id="channel-status-tools"></div>
       <nav v-if="topOptions.length" class="console-primary-nav" :aria-label="isAdmin || isOps ? '后台常用功能' : '控制台常用功能'">
         <a v-for="item in topOptions" :key="item.key" :href="'#/'+item.key"
           :aria-label="item.label" :aria-current="activeNav===item.key?'page':null">
@@ -1704,7 +1717,7 @@ ${Ext.callbackView || ''}
           {{ dark ? '切到亮色主题' : '切到暗色主题' }}
         </n-tooltip>
         <QuotaMini v-if="bill && !workspace" :bill="bill" @nav="nav"/>
-        <Balance v-if="showBalance && !workspace" :bill="bill" @nav="nav"/>
+        <Balance v-if="showBalance && !workspace && (!catalog || collapsed || narrow)" :bill="bill" @nav="nav"/>
         <n-dropdown v-if="authed" trigger="click" :options="userMenu"
           placement="bottom-end" @select="onUserMenu">
           <button type="button" class="usertrig" aria-label="账户菜单">
@@ -1742,7 +1755,7 @@ ${Ext.callbackView || ''}
           </div>
         </div>
       </template>
-      <div v-else-if="!isAdmin && !isOps && !['dashboard','playground','plaza','leaderboard','media','orgs'].includes(path)" class="console-page-heading">
+      <div v-else-if="!isAdmin && !isOps && !catalog && !['dashboard','playground','leaderboard','media','orgs'].includes(path)" class="console-page-heading">
         <h1><PageTitle :text="meta.title" :key="path + (pageProps.tab || '')"/></h1>
       </div>
     <n-spin v-if="loadingSite || ((isOps || path === 'admin' || path === 'share') && !me && authed && checkingIdentity)"/>

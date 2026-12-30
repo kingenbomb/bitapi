@@ -3,6 +3,8 @@ use crate::{db::*, *};
 use futures_util::StreamExt;
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) mod board;
+mod categories;
 pub(crate) mod incidents;
 
 type Pair = (String, String);
@@ -127,11 +129,13 @@ pub(crate) fn install_inventory(c: &Connection) -> Result<()> {
 pub(crate) struct Monitor {
     state: Mutex<State>,
     pub cache: Mutex<Option<(String, Arc<Value>)>>,
+    board: Mutex<board::Cache>,
 }
 #[derive(Default)]
 struct State {
     running: bool,
     next: i64,
+    last: HashMap<Pair, i64>,
 }
 struct Round(Arc<Monitor>);
 impl Drop for Round {
@@ -143,13 +147,14 @@ pub fn config(c: &Connection) -> Result<Value> {
     let flags = &portal::site(c)?["features"];
     let mut v = json!({"enabled":flags["probes"],"public":flags["public_status"],"visible":true,"days":90,
         "interval":opt("MODEL_STATUS_INTERVAL","3600").parse::<i64>().unwrap_or(3600).clamp(300,86400),
-        "models":null,"max_tokens":32,"prompt":"Reply with the single word: pong"});
+        "models":null,"model_intervals":{},"max_tokens":32,"prompt":"Reply with the single word: pong"});
     let s = setting(c, "plaza_monitor", Value::Null)?;
     for k in [
         "visible",
         "days",
         "models",
         "interval",
+        "model_intervals",
         "max_tokens",
         "prompt",
     ] {
@@ -193,6 +198,24 @@ fn targets(c: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
 }
 fn included(cfg: &Value, model: &str) -> bool {
     cfg["models"].is_null() || channels::has(&cfg["models"], model)
+}
+fn interval_for(cfg: &Value, model: &str) -> i64 {
+    cfg["model_intervals"][model]
+        .as_i64()
+        .unwrap_or_else(|| int(&cfg["interval"]))
+        .clamp(300, 86400)
+}
+pub(super) fn annotate_interval(sample: &mut Value, cfg: &Value, model: &str, at: i64) {
+    if !sample.is_object() {
+        return;
+    }
+    let interval = interval_for(cfg, model);
+    sample["interval"] = json!(interval);
+    sample["stale"] = json!(
+        sample["checked_at"]
+            .as_i64()
+            .is_some_and(|t| at - t > 2 * interval)
+    );
 }
 pub(crate) fn tracks(c: &Connection, model: &str) -> Result<bool> {
     // Selection and commit both recheck these settings per sample. Match
@@ -240,17 +263,43 @@ fn save(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         return Err(Error::bad("监测参数无效"));
     }
     let mut spec = json!({"interval":b["interval"],"prompt":s,"max_tokens":b["max_tokens"],"visible":b["visible"],"days":b["days"],"models":null});
+    let known = targets(c)?;
     if !b["models"].is_null() {
         let models = b["models"]
             .as_array()
             .filter(|a| (1..=1000).contains(&a.len()))
             .ok_or_else(|| Error::bad("请选择监测模型"))?;
-        let known = targets(c)?;
         if models.iter().any(|v| !known.contains_key(text(v))) {
             return Err(Error::bad("所选模型已不可用，请重新选择"));
         }
         spec["models"] = json!(models.iter().map(text).collect::<BTreeSet<_>>());
     }
+    // Clients predating per-model intervals omit this field. Preserve their
+    // remaining overrides without carrying removed targets into the new scope.
+    let mut intervals = if let Some(input) = b.get("model_intervals") {
+        input
+            .as_object()
+            .ok_or_else(|| Error::bad("模型检测间隔格式无效"))?
+            .clone()
+    } else {
+        config(c)?["model_intervals"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let selected_model = |name: &str| known.contains_key(name) && included(&spec, name);
+    if b.get("model_intervals").is_none() {
+        intervals.retain(|name, _| selected_model(name));
+    }
+    for (name, seconds) in &intervals {
+        if !selected_model(name) {
+            return Err(Error::bad("单独设置间隔的模型须在当前监测范围内"));
+        }
+        if !matches!(seconds.as_i64(), Some(300..=86400)) {
+            return Err(Error::bad("模型检测间隔须为 300 到 86400 之间的整数秒"));
+        }
+    }
+    spec["model_intervals"] = Value::Object(intervals);
     let mut site = settings::current(c)?;
     if site["features"]["probes"] != b["enabled"]
         || site["features"]["public_status"] != b["public"]
@@ -261,6 +310,55 @@ fn save(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
     }
     put_setting(c, "plaza_monitor", &spec)?;
     Ok(json!({"settings":config(c)?}))
+}
+impl State {
+    fn due(
+        &mut self,
+        c: &Connection,
+        cfg: &Value,
+        pairs: Vec<Pair>,
+        at: i64,
+        manual: bool,
+    ) -> Result<Vec<Pair>> {
+        // A deployment or settings edit must not charge for an extra round.
+        // Seed unknown pairs from their own latest sample, never a sibling route.
+        let unseen = pairs
+            .iter()
+            .filter(|p| !manual && !self.last.contains_key(*p))
+            .cloned()
+            .collect::<Vec<_>>();
+        let recent = if unseen.is_empty() {
+            HashMap::new()
+        } else {
+            latest_samples(c, &unseen, at)?
+        };
+        let mut last = HashMap::with_capacity(pairs.len());
+        let mut due = Vec::new();
+        self.next = if pairs.is_empty() {
+            at + int(&cfg["interval"])
+        } else {
+            i64::MAX
+        };
+        for pair in pairs {
+            let interval = interval_for(cfg, &pair.1);
+            let previous = self
+                .last
+                .get(&pair)
+                .copied()
+                .or_else(|| recent.get(&pair)?.get("checked_at")?.as_i64());
+            let start = match previous {
+                Some(t) if !manual && t + interval > at => t,
+                _ => {
+                    due.push(pair.clone());
+                    at
+                }
+            };
+            self.next = self.next.min(start + interval);
+            last.insert(pair, start);
+        }
+        self.last = last;
+        Ok(due)
+    }
 }
 pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
     if let Err(e) = app.admit_growth() {
@@ -283,11 +381,14 @@ pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
                 return Ok(None);
             }
             let mut s = m.state.lock().unwrap();
-            if s.running || (!manual && s.next > now()) {
+            let at = now();
+            if s.running || (!manual && s.next > at) {
                 return Ok(None);
             }
-            let pairs = selected(c, &cfg)?;
-            s.next = now() + int(&cfg["interval"]).max(300);
+            let pairs = s.due(c, &cfg, selected(c, &cfg)?, at, manual)?;
+            if pairs.is_empty() && !manual {
+                return Ok(None);
+            }
             s.running = true;
             drop(s);
             Ok(Some((Round(m), pairs, cfg)))
@@ -530,28 +631,40 @@ fn market_samples(
     Ok(shared)
 }
 pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
-    let (cfg, labels, g, access, data) = read_snapshot(c, |tx| {
+    let (cfg, labels, data) = read_snapshot(c, |tx| {
         let cfg = config(tx)?;
-        let data = market(app, tx, &cfg)?;
-        Ok((
-            cfg,
-            targets(tx)?,
-            group(tx, u)?,
-            pool::ModelAccess::snapshot(tx)?.1,
-            data,
-        ))
+        let mut labels = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut pairs = BTreeSet::new();
+        for (channel, model) in board::routes(tx, u, &cfg)?
+            .into_iter()
+            .flat_map(|r| r.pairs)
+        {
+            if !included(&cfg, &model) {
+                continue;
+            }
+            labels
+                .entry(model.clone())
+                .or_default()
+                .insert(board::label(&channel).to_owned());
+            pairs.insert((channel, model));
+        }
+        let data = market_samples(
+            &app.monitor,
+            tx,
+            pairs.into_iter().collect(),
+            int(&cfg["days"]).clamp(1, 90),
+            now(),
+        )?;
+        Ok((cfg, labels, data))
     })?;
     let mut summary = json!({"ok":0,"slow":0,"fail":0,"pending":0});
     let mut items = vec![];
-    for (name, mut channels) in labels {
-        channels.retain(|ch| access.allows(&g, ch, &name));
-        if channels.is_empty() || data[&name].is_null() {
-            continue;
-        }
+    for (name, channels) in labels {
         let mut r = data[&name].clone();
+        annotate_interval(&mut r, &cfg, &name, now());
         r["model"] = json!(name);
         r["channels"] = json!(channels);
-        let bucket = if r["ok"].is_null() {
+        let bucket = if r["ok"].is_null() || r["stale"] == true {
             "pending"
         } else {
             match grade(&r) {
@@ -574,6 +687,8 @@ pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
 pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     let running = app.monitor.state.lock().unwrap().running;
     match (cx.method.as_str(), path) {
+        ("GET", ["categories"]) => categories::get(c),
+        ("PUT", ["categories"]) => categories::save(c, &cx.body),
         ("GET", ["settings"]) => read_snapshot(c, |c| {
             let cfg = config(c)?;
             let list = targets(c)?
@@ -603,6 +718,7 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
                 let mut row = latest(sample.unwrap_or_default(), &points, at, false);
                 row["channel"] = json!(pair.0);
                 row["model"] = json!(pair.1);
+                row["interval"] = json!(interval_for(&cfg, &pair.1));
                 row["error"] = match row["ok"].as_i64() {
                     Some(0) => json!("上游请求失败"),
                     Some(-1) => json!("暂无可用账号"),
@@ -619,6 +735,39 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_intervals_keep_manual_runs_and_restarts_from_repeating_probes() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO model_status(channel,model,ok,latency_ms,checked_at) VALUES
+             ('east','fast',1,10,900),('west','fast',0,12,700),('east','normal',1,10,800);",
+        )?;
+        let mut state = State::default();
+        let mut cfg = json!({"interval":3600,"model_intervals":{"fast":300}});
+        let pairs = vec![
+            ("east".to_owned(), "fast".to_owned()),
+            ("west".to_owned(), "fast".to_owned()),
+            ("east".to_owned(), "normal".to_owned()),
+        ];
+        assert_eq!(
+            state.due(&c, &cfg, pairs.clone(), 1000, false)?,
+            pairs[1..2]
+        );
+        assert_eq!(state.next, 1200);
+        assert_eq!(state.due(&c, &cfg, pairs.clone(), 1200, false)?, pairs[..1]);
+        assert_eq!(state.next, 1300);
+        assert!(state.due(&c, &cfg, pairs.clone(), 1200, false)?.is_empty());
+        assert_eq!(state.due(&c, &cfg, pairs.clone(), 1250, true)?, pairs);
+        cfg["model_intervals"] = json!({"fast":7200});
+        assert!(state.due(&c, &cfg, pairs.clone(), 1550, false)?.is_empty());
+        assert_eq!(state.next, 4850);
+        assert_eq!(state.due(&c, &cfg, pairs.clone(), 4850, false)?, pairs[2..]);
+        cfg["model_intervals"] = json!({});
+        assert_eq!(state.due(&c, &cfg, pairs.clone(), 4851, false)?, pairs[..2]);
+        Ok(())
+    }
 
     #[test]
     fn market_keeps_latest_minute_and_its_best_response_together() -> Result<()> {

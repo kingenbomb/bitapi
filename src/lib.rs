@@ -1098,6 +1098,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                 (
                     "GET",
                     "/api/wallet"
+                    | "/api/model-status"
                     | "/api/admin/ledger/records"
                     | "/api/admin/audit"
                     | "/api/ops/audit"

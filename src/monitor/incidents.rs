@@ -167,7 +167,7 @@ fn change(c: &Connection, id: i64, u: &Value, b: &Value) -> Result<Value> {
             note = format!("#{assignee} {note}");
         }
         "resolve" if state == "verifying" && !note.is_empty() => {
-            if now() - int(&row["last_at"]) > (int(&config(c)?["interval"]) * 2).max(300) {
+            if now() - int(&row["last_at"]) > 2 * interval_for(&config(c)?, text(&row["model"])) {
                 return Err(Error::conflict("恢复检测已过期"));
             }
             state = "closed";
@@ -360,14 +360,13 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
             let pair = (name.to_string(), model.to_string());
             let monitored = pairs.contains(&pair);
             let v = samples.get(&pair).unwrap_or(&Value::Null);
-            let state = if v["checked_at"].is_i64()
-                && at - int(&v["checked_at"]) > int(&cfg["interval"]) * 2
-            {
+            let interval = interval_for(&cfg, model);
+            let state = if v["checked_at"].is_i64() && at - int(&v["checked_at"]) > interval * 2 {
                 "stale"
             } else {
                 signal(v)
             };
-            items.push(json!({"channel":name,"model":model,"monitored":monitored,"state":state,"checked_at":v["checked_at"],"latency_ms":v["latency_ms"],"ttft_ms":v["ttft_ms"],"accounts":accounts.len(),"active":active,"inflight":inflight,"limit":int(&ch["key_concurrency"])}))
+            items.push(json!({"channel":name,"model":model,"monitored":monitored,"interval":interval,"state":state,"checked_at":v["checked_at"],"latency_ms":v["latency_ms"],"ttft_ms":v["ttft_ms"],"accounts":accounts.len(),"active":active,"inflight":inflight,"limit":int(&ch["key_concurrency"])}))
         }
     }
     let running = app
@@ -399,10 +398,11 @@ fn public_in(app: &App, c: &Connection) -> Result<Value> {
     let pairs = selected(c, &cfg)?;
     let mut ratings: BTreeMap<String, (i64, BTreeSet<&str>)> = BTreeMap::new();
     for ((_, model), v) in latest_samples(c, &pairs, as_of)? {
+        let interval = interval_for(&cfg, &model);
         let r = ratings.entry(model).or_default();
         let at = int(&v["checked_at"]);
         r.0 = r.0.max(at);
-        if as_of - at <= 2 * int(&cfg["interval"]) {
+        if as_of - at <= 2 * interval {
             r.1.insert(signal(&v));
         }
     }
@@ -523,6 +523,39 @@ pub(crate) async fn trigger(app: &App, u: &Value, path: &str) -> Result<Value> {
         }
     }
     Ok(json!({"started":true}))
+}
+
+#[cfg(test)]
+#[test]
+fn incident_recovery_uses_each_models_probe_interval() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("../schema.sql"))?;
+    put_setting(
+        &c,
+        "plaza_monitor",
+        &json!({"interval":3600,"model_intervals":{"fast":300,"slow":7200}}),
+    )?;
+    let admin = json!({"id":1,"role":"admin"});
+    let resolve = json!({"action":"resolve","revision":1,"note":"verified"});
+    let at = now();
+    for (id, model, age, fresh) in [
+        (1, "fast", 700, false),
+        (2, "slow", 8000, true),
+        (3, "default", 8000, false),
+    ] {
+        c.execute(
+            "INSERT INTO service_incidents(id,channel,model,state,signal,started_at,last_at,last_probe,occurrences,revision)
+             VALUES(?,'east',?,'verifying','ok',1,?,1,1,1)",
+            params![id, model, at - age],
+        )?;
+        let result = change(&c, id, &admin, &resolve);
+        if fresh {
+            assert_eq!(result?["ok"], true);
+        } else {
+            assert_eq!(result.unwrap_err().0, StatusCode::CONFLICT);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

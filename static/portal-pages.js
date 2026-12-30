@@ -3414,6 +3414,184 @@ ${meterNotice}
   };
 
 
+  const ChannelStatus = {
+    components: { Load, Ic, PIcon },
+    setup() {
+      const board = ref(null), selected = ref(null), days = ref(7);
+      const periods = [7, 15, 30];
+      const automatic = ref(true), remaining = ref(60);
+      const percent = n => n == null ? "—" : n.toFixed(2) + "%";
+      const latency = ms => ms == null ? "—" : Math.round(ms);
+      const grade = row => row.stale ? null : row.grade;
+      const label = row => row.stale ? "已过期" : ["异常", "正常", "偏慢"][row.grade] || "待检测";
+      const hovered = ref(null);
+      function showProbe(event, point) {
+        const age = Math.max(0, Math.floor(Date.now() / 1000) - point.checked_at);
+        const time = age < 60 ? "刚刚" : age < 3600 ? Math.floor(age / 60) + " 分钟前"
+          : age < 86400 ? Math.floor(age / 3600) + " 小时前" : Math.floor(age / 86400) + " 天前";
+        const ms = point.latency_ms == null ? "耗时未记录" : latency(point.latency_ms) + "ms";
+        const rect = event.currentTarget.getBoundingClientRect();
+        hovered.value = {
+          text: [time, label(point), ms].join(" · "),
+          style: {
+            left: Math.max(6, Math.min(rect.right + 5, window.innerWidth - 226)) + "px",
+            top: (rect.bottom + 42 < window.innerHeight ? rect.bottom + 6 : rect.top - 35) + "px",
+          },
+        };
+      }
+      const domestic = new Set(["Qwen", "DeepSeek", "Zhipu", "Moonshot", "MiniMax", "StepFun", "Alibaba", "ByteDance", "Kling"]);
+      const rows = computed(() => board.value?.rows || []);
+      // 显式分组保持管理员排序。组内异常、偏慢和缺少近期样本的模型优先，卡上各项均取同一模型。
+      const severity = row => ({0:3, 2:2, 1:0})[grade(row)] ?? 1;
+      const channels = computed(() => {
+        const byChannel = new Map();
+        for (const row of rows.value) {
+          const key = JSON.stringify(row.category ? [row.category, row.group] : [row.channel]);
+          if (!byChannel.has(key))
+            byChannel.set(key, {key, name:row.group || row.channel, category:row.category, rows:[], sample:row});
+          const channel = byChannel.get(key);
+          channel.rows.push(row);
+          if (severity(row) > severity(channel.sample)) channel.sample = row;
+        }
+        for (const c of byChannel.values()) {
+          const brand = prov(c.sample.model);
+          c.icon = !brand.i && c.sample.provider ? prov(c.sample.provider) : brand;
+          c.provider = c.sample.provider || c.icon.n;
+        }
+        return byChannel;
+      });
+      const groups = computed(() => {
+        const byProvider = new Map();
+        for (const channel of channels.value.values()) {
+          const brand = channel.icon.n;
+          const name = channel.category || (domestic.has(brand) ? "国产模型" : brand === "自建" ? channel.provider : brand);
+          if (!byProvider.has(name)) byProvider.set(name, {name, channels:[]});
+          byProvider.get(name).channels.push(channel);
+        }
+        return Array.from(byProvider.values());
+      });
+      const detail = computed(() => channels.value.get(selected.value) || null);
+      const state = useFetch(() => api("GET", "/model-status?view=channels"), data => {
+        if (!Array.isArray(data.rows)) throw new Error("渠道检测数据不完整，请重试");
+        hovered.value = null;
+        board.value = data;
+        if (!detail.value) selected.value = null;
+      }, false);
+      const summary = computed(() => {
+        if (state.error.value) return {text:"刷新失败", grade:0};
+        if (!rows.value.length) return {text:state.loading.value ? "加载中" : "暂无数据", grade:null};
+        if (rows.value.some(r => grade(r) === 0)) return {text:"部分异常", grade:0};
+        if (rows.value.some(r => grade(r) === 2)) return {text:"部分偏慢", grade:2};
+        if (rows.value.some(r => r.stale)) return {text:"数据过期", grade:null};
+        if (rows.value.some(r => grade(r) == null)) return {text:"待检测", grade:null};
+        return {text:"全部正常", grade:1};
+      });
+      let timer, due;
+      const reset = () => { due = Date.now() + 60000; remaining.value = 60; };
+      const reload = async () => {
+        await state.reload();
+        if (state.error.value) selected.value = null;
+        reset();
+      };
+      const toggleAuto = () => { automatic.value = !automatic.value; reset(); };
+      function tick() {
+        if (!automatic.value || document.hidden || state.loading.value) return;
+        remaining.value = Math.max(0, Math.ceil((due - Date.now()) / 1000));
+        if (!remaining.value) reload();
+      }
+      onMounted(() => {
+        reload();
+        timer = setInterval(tick, 1000);
+        document.addEventListener("visibilitychange", tick);
+      });
+      onUnmounted(() => {
+        clearInterval(timer);
+        document.removeEventListener("visibilitychange", tick);
+      });
+      return { ...state, reload, board, groups, selected, detail, days, periods, summary, remaining,
+        automatic, toggleAuto, percent, latency, grade, label, hovered, showProbe, when };
+    },
+    template:`
+<Teleport to="#channel-status-tools">
+  <div class="channel-board-tools">
+    <span class="channel-board-period">单选</span>
+    <div class="rubber-segment" role="group" aria-label="可用性统计周期，单选">
+      <button v-for="n in periods" type="button" :key="n" :aria-pressed="days===n" @click="days=n">{{n}} 天</button>
+    </div>
+    <span class="channel-board-state" :data-grade="summary.grade" role="status">{{summary.text}}</span>
+    <button type="button" class="channel-board-refresh" aria-label="刷新渠道状态" title="刷新渠道状态" :disabled="loading" @click="reload"><Ic name="refresh" :size="20"/></button>
+    <button type="button" class="channel-board-auto" :aria-pressed="automatic" :aria-label="automatic?'暂停自动刷新':'启用自动刷新'" @click="toggleAuto">
+      <Ic name="refresh" :size="14"/>自动刷新{{automatic ? (loading ? "中" : " " + remaining + "s") : "已暂停"}}
+    </button>
+  </div>
+</Teleport>
+<Load :loading="loading" :error="error" :on-retry="reload">
+  <n-empty v-if="!groups.length" class="channel-board-empty"
+    :description="board?.enabled===false ? '渠道检测尚未启用' : board?.visible===false ? '暂未开放渠道状态' : '暂无可查看的渠道检测记录'"/>
+  <div v-else class="channel-board">
+    <div class="channel-board-grid">
+      <section v-for="g in groups" :key="g.name" v-memo="[g,days]" class="channel-board-group" :style="{'--channel-count':g.channels.length}">
+        <h2>{{g.name}} <span>{{g.channels.length}}</span></h2>
+        <button v-for="c in g.channels" :key="c.key" type="button" class="channel-board-card"
+          aria-haspopup="dialog" :aria-label="c.name+'，'+(c.category ? c.sample.channel+'，' : '')+c.sample.model+'，'+label(c.sample)+'，'+days+' 天可用性 '+percent(c.sample['availability_'+days+'d'])+'，查看全部模型详情'"
+          @click="selected=c.key">
+          <span class="channel-board-name" :style="{'--brand':c.icon.c}">
+            <span class="channel-board-logo" aria-hidden="true" :data-icon="c.icon.i"><PIcon :model="c.icon" :size="19"/></span>
+            <strong :title="c.name">{{c.name}}</strong>
+            <span class="channel-board-vendor">{{c.provider}}</span>
+            <span class="channel-board-model" :title="c.sample.model">{{c.sample.model}}</span>
+            <small v-if="c.rows.length>1">共 {{c.rows.length}} 项</small>
+            <span class="channel-board-state" :data-grade="grade(c.sample)" :title="'最近检测 '+when(c.sample.checked_at)">{{label(c.sample)}}</span>
+            <span v-if="c.category" class="channel-board-route" :title="c.sample.channel">渠道 · {{c.sample.channel}}</span>
+          </span>
+          <span class="channel-board-metrics">
+            <span title="最近检测的首字延迟，缺少首字时间时显示完整响应耗时">
+              <span><Ic name="bolt" :size="13"/>对话延迟</span>
+              <b>{{latency(c.sample.latency_ms)}}<small v-if="c.sample.latency_ms!=null"> ms</small></b>
+            </span>
+            <span title="仅统计你近 90 分钟有实测缓存数据的成功调用，缓存读取 Token 占总输入的比例">
+              <span><Ic name="database" :size="13"/>缓存命中率 <small>(90min)</small></span>
+              <b>{{percent(c.sample.cache_hit_rate_90m).replace('%','')}}<small v-if="c.sample.cache_hit_rate_90m!=null"> %</small></b>
+            </span>
+          </span>
+          <span class="channel-board-rate" title="所选周期内成功检测次数占全部检测次数的比例">
+            可用性 · {{days}} 天
+            <b v-if="c.sample['availability_'+days+'d']!=null" :data-level="c.sample['availability_'+days+'d']>=99 ? 'good' : c.sample['availability_'+days+'d']>=95 ? 'warn' : 'low'">{{c.sample['availability_'+days+'d'].toFixed(2)}}<small>%</small></b>
+            <b v-else>—</b>
+          </span>
+          <span class="channel-board-history">
+            <span>{{c.sample.recent.length ? '近 '+c.sample.recent.length+' 次记录' : '暂无检测记录'}}</span>
+            <span class="channel-board-bars" aria-hidden="true">
+              <i v-for="(point,i) in c.sample.recent" :key="i" :data-grade="point.grade"
+                @pointerenter="showProbe($event,point)" @pointerleave="hovered=null" @pointerdown="hovered=null"></i>
+            </span>
+            <span class="channel-board-axis"><span>较早</span><span>现在</span></span>
+          </span>
+        </button>
+      </section>
+    </div>
+    <span v-if="hovered" role="tooltip" class="channel-board-tip" :style="hovered.style">{{hovered.text}}</span>
+  </div>
+</Load>
+<n-modal :show="!!detail" preset="card" class="channel-board-dialog" :title="detail?.name"
+  @update:show="open=>{ if(!open) selected=null }">
+  <div v-if="detail" class="channel-board-scroll">
+    <table>
+      <thead><tr><th>模型</th><th v-if="detail.category">渠道</th><th>最新状态</th><th>最新延迟（ms）</th><th v-for="n in periods" :key="n">{{n}} 天可用率</th><th>7 天平均延迟（ms）</th></tr></thead>
+      <tbody><tr v-for="row in detail.rows" :key="JSON.stringify([row.channel,row.model])">
+        <th scope="row">{{row.model}}</th>
+        <td v-if="detail.category" data-label="渠道">{{row.channel}}</td>
+        <td data-label="最新状态"><span class="channel-board-state" :data-grade="grade(row)" :title="'最近检测 '+when(row.checked_at)">{{label(row)}}</span></td>
+        <td data-label="最新延迟（ms）">{{latency(row.latency_ms)}}</td>
+        <td v-for="n in periods" :key="n" :data-label="n+' 天可用率'">{{percent(row['availability_'+n+'d'])}}</td>
+        <td data-label="7 天平均延迟（ms）">{{latency(row.avg_latency_7d_ms)}}</td>
+      </tr></tbody>
+    </table>
+  </div>
+  <template #footer><n-button @click="selected=null">关闭</n-button></template>
+</n-modal>`,
+  };
+
   const Plaza = {
     components: { TokenRates, Load, SectionHead, Ic, PIcon, ModelStatus },
     props: { requestedView: String },
@@ -3443,8 +3621,8 @@ ${meterNotice}
       const q = ref(""), sort = ref("featured"), detail = ref(null);
       const view = computed({
         get: () => props.requestedView === "health" && d.value.show_status ? "health"
-          : props.requestedView === "table" ? "table" : "card",
-        set: next => { location.hash = next === "card" ? "#/plaza" : "#/plaza?view=" + next; },
+          : ["table","card"].includes(props.requestedView) ? props.requestedView : "routes",
+        set: next => { location.hash = next === "routes" ? "#/plaza" : "#/plaza?view=" + next; },
       });
       const filters = reactive({channel:[], vendor:[], kind:[], mode:[], health:[]});
       const expanded = ref(false);
@@ -3456,9 +3634,10 @@ ${meterNotice}
         const p = prov(r.model);
         if (r.provider) p.n = r.provider;
         const kinds = new Set(Object.values(r.media || {}));
+        if (kindNames[r.kind]) kinds.add(r.kind);
         if (r.chat) kinds.add("chat");
         if (!kinds.size) kinds.add("other");
-        const health = r.service?.status || (!r.chat ? "none" : r.status?.ok == null ? "unknown"
+        const health = r.service?.status || (!r.chat ? "none" : r.status?.stale ? "stale" : r.status?.ok == null ? "unknown"
           : r.status.ok === -1 ? "empty" : r.status.ok !== 1 ? "failed"
           : (r.status.ttft_ms || r.status.latency_ms || 0) > 10000 ? "slow" : "ok");
         const channels = r.channels || [];
@@ -3469,6 +3648,86 @@ ${meterNotice}
       }));
       const query = computed(()=>q.value.trim().toLowerCase());
       const pathMatches = (r,c) => (c+"/"+r.model).toLowerCase().includes(query.value);
+
+      // 只展开后端公开的线路名。分组和结算倍率由当前身份决定，浏览线路不改变调用路由。
+      const routeKey = ref(null);
+      const routes = computed(() => {
+        const byKey = new Map();
+        const groupHit = (d.value.group || "").toLowerCase().includes(query.value);
+        for (const r of rows.value) {
+          for (const name of r.info.channel.length ? r.info.channel : [r.p.n]) {
+            const key = (r.info.channel.length ? "channel:" : "provider:") + name;
+            if (!byKey.has(key)) byKey.set(key, {key, name, p:r.p, models:[], kinds:new Set()});
+            const route = byKey.get(key);
+            if (route.p && route.p.n !== r.p.n) route.p = null;
+            if (!groupHit && !r.words.includes(query.value) && !pathMatches(r,name)) continue;
+            for (const kind of r.info.kind) route.kinds.add(kindNames[kind] || kind);
+            for (const model of r.variants.length ? r.variants : [r]) {
+              route.models.push({ ...model, source:r, kind:r.media?.[model.model] || model.kind || r.kind });
+            }
+          }
+        }
+        return [...byKey.values()].filter(route=>route.models.length);
+      });
+      const activeRoute = computed(() => routes.value.find(r=>r.key===routeKey.value) || routes.value[0]);
+      const multiplier = computed(() => d.value.rate_multiplier ?? 1);
+      const ratio = value => Number(value).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:10})+"×";
+      const ratePrice = (value,row) => value == null || !showPrices.value ? "—"
+        : unitPrice(value * multiplier.value * (row?.time_multiplier ?? 1));
+
+      // 合并同线路各型号的分档边界。每个区间的左端点即可确定该行应使用的价格。
+      const contextOptions = computed(() => {
+        const starts = new Set([0]);
+        for (const r of activeRoute.value?.models || []) {
+          if (!showPrices.value || r.billing_mode !== "token") continue;
+          const tiers = r.price_rules?.tiers;
+          if (tiers?.length) {
+            for (const t of tiers) {
+              starts.add(t.minimum);
+              if (t.maximum != null) starts.add(t.maximum + 1);
+            }
+          } else if (r.long_threshold > 0) starts.add(r.long_threshold + 1);
+        }
+        const size = n => n >= 1000 && n % 1000 === 0 ? n / 1000 + "K" : n.toLocaleString("en-US");
+        return [...starts].sort((a,b)=>a-b).map((value,i,all) => ({
+          value, label: i === 0 ? (all.length === 1 ? "不限" : size(all[1]-1)+" 以内")
+            : i === all.length-1 ? "超过 "+size(value-1) : size(value)+" – "+size(all[i+1]-1)
+        }));
+      });
+      const contextSize = ref(0);
+      watch(()=>activeRoute.value?.key, ()=>contextSize.value=0, {flush:"sync"});
+      watch(contextOptions, options=>{
+        if (!options.some(o=>o.value===contextSize.value)) contextSize.value=0;
+      }, {flush:"sync"});
+      const tokenRate = (r,key) => {
+        const tiers = r.price_rules?.tiers;
+        const range = tiers?.find(t=>contextSize.value>=t.minimum && (t.maximum==null || contextSize.value<=t.maximum));
+        const long = !tiers?.length && r.long_threshold>0 && contextSize.value>r.long_threshold;
+        return (long ? r["long_"+key] : range?.[key]) ?? r[key];
+      };
+      const rateBlocks = computed(() => {
+        const blocks = new Map();
+        for (const r of activeRoute.value?.models || []) {
+          const key = !showPrices.value ? "hidden" : r.billing_mode==="per_request" && r.kind==="image" ? "image" : r.billing_mode;
+          if (!blocks.has(key)) blocks.set(key,{key,rows:[],timed:false,unit:{token:"百万 Token",image:"张",per_request:"次"}[key]});
+          const block = blocks.get(key);
+          if (r.price_rules?.windows?.length) block.timed = true;
+          block.rows.push(r);
+        }
+        return [...blocks.values()];
+      });
+      const tokenColumns = [["input_price","输入"],["output_price","输出"],["cache_read_price","缓存读取"],["cache_write_price","缓存写入"]];
+      const viewOptions = computed(()=>[
+        {key:"card",label:"卡片与筛选"}, {key:"table",label:"表格视图"},
+        ...(canShowHealth.value ? [{key:"health",label:"监测视图"}] : []),
+        ...(showPrices.value ? [{key:"compare",label:"对比费用",disabled:!rows.value.length}] : []),
+        {key:"keys",label:"获取密钥"}
+      ]);
+      const selectView = key => {
+        if (key==="compare") compareWith(null);
+        else if (key==="keys") go(d.value.guest ? "#/login?next=keys" : "#/keys");
+        else view.value=key;
+      };
       const channelFor = r => {
         const channels = r.info.channel.filter(c => !filters.channel.length || filters.channel.includes(c));
         return channels.find(c=>pathMatches(r,c)) || channels[0];
@@ -3623,6 +3882,8 @@ ${meterNotice}
         &&(showPrices.value||c.key!=="price")&&(hasVariants.value||c.key!=="variants")));
       const tableWidth=computed(()=>visibleCols.value.reduce((sum,c)=>sum+(c.width||c.minWidth),0));
       return Object.assign({ d, q, view, sort, detail, list, reset, expanded, filters, facets, filterCount, toggle,
+        routes, routeKey, activeRoute, query, multiplier, ratio, ratePrice, rateBlocks, tokenColumns, tokenRate,
+        contextOptions, contextSize, viewOptions, selectView,
         healthText, timing, noticeText, kindNames, canShowHealth, absTime, visibleCols, tableWidth,
         compare, compareWith, usage, fields, choices, images, hourlyWrite, selection, estimate, estimates, amount, pending,
         showPrices,unitPrice,priceRows, callable, rowProps, tryModel, guideLink, channelFor, modelPath,
@@ -3632,10 +3893,105 @@ ${meterNotice}
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
-<div class="market">
+<div v-if="view==='routes'" class="plaza-routes">
+  <div class="plaza-tools">
+    <n-input v-model:value="q" clearable placeholder="搜索线路、分组或模型" :input-props="{'aria-label':'搜索线路、分组或模型'}">
+      <template #prefix><Ic name="search" :size="17"/></template>
+    </n-input>
+    <n-dropdown placement="bottom-end" trigger="click" :options="viewOptions" @select="selectView">
+      <button type="button" class="plaza-tool" aria-haspopup="menu" title="切换视图、筛选与更多操作" aria-label="切换视图、筛选与更多操作"><Ic name="sliders" :size="17"/></button>
+    </n-dropdown>
+    <button type="button" class="plaza-tool" :disabled="loading" title="刷新模型和价格" aria-label="刷新模型和价格" @click="reload"><Ic name="refresh" :size="17"/></button>
+  </div>
+  <n-empty v-if="!activeRoute" :description="query ? '没有符合条件的线路、分组或模型' : '当前分组暂无可用模型'">
+    <template #extra><n-button v-if="query" secondary @click="reset">清空搜索</n-button></template>
+  </n-empty>
+  <div v-else class="plaza-layout">
+    <aside class="plaza-lines" aria-label="线路">
+      <div class="plaza-label">线路</div>
+      <div class="plaza-list">
+        <button v-for="line in routes" :key="line.key" type="button" class="plaza-line"
+          :aria-pressed="activeRoute.key===line.key" @click="routeKey=line.key">
+          <span class="plaza-mark" :style="{'--brand':line.p?.c}" aria-hidden="true">
+            <PIcon v-if="line.p" :model="line.p" :size="16"/><Ic v-else name="cube" :size="16"/>
+          </span>
+          <span>{{line.name}}</span><small v-if="showPrices">{{ratio(multiplier)}}</small>
+        </button>
+      </div>
+    </aside>
+    <section class="plaza-sheet" :aria-label="activeRoute.name">
+      <header class="plaza-identity">
+        <span class="plaza-mark" :style="{'--brand':activeRoute.p?.c}" aria-hidden="true">
+          <PIcon v-if="activeRoute.p" :model="activeRoute.p" :size="24"/><Ic v-else name="cube" :size="24"/>
+        </span>
+        <div>
+          <h2>{{activeRoute.name}}</h2>
+          <p><template v-if="activeRoute.p && activeRoute.p.n!==activeRoute.name">{{activeRoute.p.n}} · </template>{{[...activeRoute.kinds].join(' / ')}} · {{activeRoute.models.length}} 个模型</p>
+        </div>
+      </header>
+      <div class="plaza-group">
+        <div class="plaza-label">分组</div>
+        <div class="plaza-current"><span>{{d.group || (d.guest ? '默认分组' : '未分配')}}</span><span v-if="showPrices">{{ratio(multiplier)}}</span></div>
+        <div class="plaza-description"><Ic name="info" :size="14"/><span>
+          {{d.group_description || (d.guest ? '登录后按你的分组显示可用模型和价格。' : '线路仅用于查看模型，调用时由网关自动选择。')}}
+          <template v-if="showPrices && d.policy==='free'">分组免费，单价仅供参考。</template>
+          <template v-else-if="showPrices && d.policy==='quota'">按分组额度结算。</template>
+        </span></div>
+      </div>
+      <section class="plaza-price" v-for="block in rateBlocks" :key="block.key">
+        <div class="plaza-price-title">
+          <span>{{block.key==='hidden' ? '模型' : '价格'}}</span>
+          <template v-if="block.key==='token' && contextOptions.length>1">
+            <span>上下文（单选）</span>
+            <div class="rubber-segment" role="group" aria-label="上下文（单选）">
+              <button v-for="o in contextOptions" :key="o.value" type="button" :aria-pressed="contextSize===o.value" @click="contextSize=o.value">{{o.label}}</button>
+            </div>
+          </template>
+          <span v-if="block.unit" class="plaza-caption">美元额度 / {{block.unit}} · 已按 {{ratio(multiplier)}} 折算</span>
+          <a v-else-if="d.price_access==='login'" href="#/login?next=plaza" class="console-text-link plaza-caption">登录查看价格</a>
+        </div>
+        <p v-if="block.timed" class="plaza-snapshot">含时段倍率，以{{d.price_as_of ? ' '+absTime(d.price_as_of)+' ' : '刷新时'}}的价格为准</p>
+        <table class="plaza-table">
+          <thead><tr>
+            <th scope="col"><span class="console-sr-only">模型</span></th>
+            <template v-if="block.key==='token'">
+              <th v-for="[key,label] in tokenColumns" :key="key" scope="col">{{label}}</th>
+            </template>
+            <th v-else-if="block.key!=='hidden'" scope="col">{{block.key==='image' ? '每张' : block.key==='per_request' ? '每次' : '计费方式'}}</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="r in block.rows" :key="r.model">
+              <th scope="row">
+                <div class="plaza-model">
+                  <button type="button" class="plaza-id" :aria-label="'查看 '+r.model+' 详情'" @click="detail=r.source">{{r.model}}</button>
+                  <button type="button" class="plaza-copy" title="复制模型 ID" :aria-label="'复制模型 ID '+r.model" @click="copy(r.model,'已复制模型 ID')"><Ic name="copy" :size="14"/></button>
+                </div>
+                <small v-if="showPrices && r.time_window">时段 {{r.time_window}} · {{ratio(r.time_multiplier)}}</small>
+              </th>
+              <template v-if="block.key==='token'">
+                <td v-for="[key,label] in tokenColumns" :key="key" :data-label="label">
+                  {{ratePrice(tokenRate(r,key),r)}}
+                  <small v-if="key==='cache_write_price' && r.price_rules?.cache_write_1h_price!=null">1 小时 {{ratePrice(r.price_rules.cache_write_1h_price,r)}}</small>
+                  <small v-if="r.price_rules?.image_tokens?.[key]!=null">图片 {{ratePrice(r.price_rules.image_tokens[key],r)}}</small>
+                </td>
+              </template>
+              <td v-else-if="block.unit" :data-label="block.key==='image'?'每张':'每次'">
+                {{ratePrice(r.per_request_price,r)}}
+                <small v-if="block.key==='image'" v-for="(price,size) in r.price_rules?.image" :key="size">{{size}} {{ratePrice(price,r)}}</small>
+              </td>
+              <td v-else-if="block.key!=='hidden'" data-label="计费方式">{{priceBrief(r)}}</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </section>
+  </div>
+</div>
+<div v-else class="market">
   <header class="market-title">
     <div><h1>模型广场</h1><span><MetricValue :value="total + ' 项模型'" animate/></span></div>
     <div class="market-actions">
+      <n-button secondary @click="view='routes'"><template #icon><Ic name="cube" :size="16"/></template>线路视图</n-button>
       <n-button secondary @click="go(d.guest ? '#/login?next=keys' : '#/keys')"><template #icon><Ic name="key" :size="16"/></template>获取密钥</n-button>
       <a v-if="d.price_access==='login'" class="console-text-link" href="#/login?next=plaza">登录查看价格</a>
       <n-button v-if="showPrices" type="primary" @click="compareWith(null)" :disabled="!total"><template #icon><Ic name="bars" :size="16"/></template>对比费用{{selection.length?' · '+selection.length:''}}</n-button>
@@ -4487,7 +4843,7 @@ ${meterNotice}
   window.BitPortalPages = { Load, useFetch, Security, Media, usdDetail,
     Dashboard: Dashboard, Keys: Keys, Usage: Usage, Wallet: Wallet, Funds, settlementLink,
     Billing: Billing, Invite: Invite, Share: Share, Leaderboard: Leaderboard,
-    Profile: Profile, Plaza: Plaza,
+    Profile: Profile, Plaza: Plaza, ChannelStatus,
     Playground: Playground };
 })();
 

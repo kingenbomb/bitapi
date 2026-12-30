@@ -1,4 +1,60 @@
 /* 控制台的基础控件与表单。页面布局由 ui/console.css 管理。 */
+html:not(.dark) :is(.catalog-shell,.catalog-sidebar) {
+  --console-ink:#19191d; --console-secondary:#45454d; --console-muted:#70717d;
+  --console-line:#e4e4e8; --console-rule:#ededf0; --console-soft:#f3f3f5;
+  --console-canvas:#f7f7f8; --console-positive:#008764;
+}
+.console-shell.catalog-shell .console-main { background:var(--console-surface); }
+.catalog-shell .console-main .console-content { max-width:none; }
+.catalog-shell .console-topbar { gap:14px; flex-wrap:wrap; }
+.catalog-shell .catalog-title { margin:0; white-space:nowrap; font-size:16px; line-height:24px; font-weight:600; }
+.catalog-shell .console-topbar .headright { margin-left:auto; }
+.catalog-shell .console-search-trigger { padding:6px; border:0; background:transparent; color:var(--console-secondary); }
+.catalog-shell .console-search-trigger:hover { background:var(--console-soft); }
+.catalog-shell .console-search-trigger :is(span,kbd) { display:none; }
+#channel-status-tools { flex:1; min-width:0; padding-left:14px; border-left:1px solid var(--console-line); }
+.console-sidebar.catalog-sidebar { background:var(--console-canvas); }
+.catalog-sidebar .brand { background:transparent; border-bottom:0; }
+.catalog-sidebar .console-nav-group h2 { font-weight:600; font-size:13px; margin-bottom:4px; }
+.catalog-sidebar .console-nav-row { min-height:39px; padding:8px 12px; gap:12px; color:var(--console-secondary); }
+.catalog-sidebar .console-nav-row > svg { color:var(--console-muted); width:16px; height:16px; }
+.catalog-sidebar .console-nav-row.console-nav-marker {
+  position:relative; background:var(--console-surface); color:var(--console-ink);
+  box-shadow:0 1px 2px rgb(0 0 0 / 9%), inset 0 0 0 1px var(--console-line); border-radius:11px;
+}
+.catalog-sidebar .console-nav-row.console-nav-marker::before {
+  content:""; position:absolute; left:0; width:3px; height:18px; background:currentColor; border-radius:0 3px 3px 0;
+}
+.catalog-wallet {
+  margin-bottom:20px; background:var(--console-surface); padding:12px; border:1px solid var(--console-line);
+  border-radius:12px; box-shadow:0 1px 2px rgb(0 0 0 / 7%); color:var(--console-muted); font-size:13px;
+}
+.catalog-wallet > div { display:flex; align-items:baseline; justify-content:space-between; gap:6px; }
+.catalog-wallet > div + div { margin-top:4px; }
+.catalog-wallet strong { color:var(--console-ink); font-variant-numeric:tabular-nums; font-size:15px; font-weight:500; overflow-wrap:anywhere; }
+.catalog-wallet strong.positive { color:var(--console-positive); }
+.catalog-wallet strong.negative { color:var(--console-negative); }
+.catalog-wallet .catalog-shortcuts { margin-top:10px; }
+.catalog-shortcuts button {
+  display:flex; justify-content:center; align-items:center; flex:1; gap:5px; font-size:12px; font-weight:600;
+  color:var(--console-ink); background:var(--console-surface); border:1px solid var(--console-line);
+  border-radius:8px; cursor:pointer; padding:0 4px; min-height:34px; box-shadow:0 1px 2px rgb(0 0 0 / 6%);
+}
+.catalog-shortcuts button:first-child { color:var(--console-surface); background:var(--console-ink); border-color:transparent; }
+.catalog-shortcuts button:hover { opacity:.8; }
+@media (max-width:1250px) {
+  #channel-status-tools { flex-basis:100%; order:3; padding:0 0 4px; border:0; }
+  .console-shell.catalog-shell .console-topbar { row-gap:6px; }
+}
+@media (max-width:720px) {
+  .console-shell.catalog-shell .console-topbar { column-gap:4px; }
+  .catalog-shell .console-topbar .headleft { container-type:normal; flex:auto; }
+  .catalog-shell .catalog-title { font-size:15px; }
+  .catalog-shell .console-topbar .console-balance-trigger { display:none; }
+}
+@media (max-width:420px) {
+  .catalog-shell .console-topbar .console-search-trigger { display:none; }
+}
 html{background:var(--console-canvas)}
 body{font:400 14px/1.55 var(--console-font);background:var(--console-canvas);color:var(--console-ink)}
 #app{background:var(--console-canvas)}

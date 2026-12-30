@@ -187,6 +187,15 @@ fn customer_catalog(
     let mut inv = inventory(c, gid, false)?;
     if !effective.is_null() {
         inv["group"]["rate_multiplier"] = effective["rate_multiplier"].clone();
+        // Only active plans already offered to this customer have public copy.
+        if !guest
+            && access == "visible"
+            && flags["purchases"] == true
+            && effective["listed"] == 1
+            && effective["status"] == "active"
+        {
+            inv["group"]["description"] = effective["notes"].clone();
+        }
     }
     Ok((inv, access))
 }
@@ -209,6 +218,7 @@ pub fn public(
         Ok((inv, access, options, state))
     })?;
     let show = state.is_some();
+    let at = now();
     let mut data = vec![];
     for m in inv["models"].as_array().unwrap() {
         if m["state"] != "listed" {
@@ -237,6 +247,7 @@ pub fn public(
         });
         if let Some(v) = &state {
             d["status"] = v[text(&m["model"])].clone();
+            monitor::annotate_interval(&mut d["status"], &options, text(&m["model"]), at);
         }
         for k in [
             "title",
@@ -265,6 +276,17 @@ pub fn public(
                 d[k] = m["price"][k].clone();
             }
             d["price_source"] = m["price"]["source"].clone();
+            if d["price_rules"]["windows"]
+                .as_array()
+                .is_some_and(|windows| !windows.is_empty())
+            {
+                // Keep list prices unchanged for existing callers. Use the same
+                // calendar, cutoffs and timezone as a request made at this instant.
+                let frozen = pricing::freeze(m["price"].clone(), &Value::Null, at, "");
+                let dims = &frozen["_dimensions"];
+                d["time_multiplier"] = json!(dims["time_multiplier"].as_f64().unwrap_or(1.));
+                d["time_window"] = dims["time_window"].clone();
+            }
         }
         data.push(d);
     }
@@ -284,7 +306,8 @@ pub fn public(
         .filter(|candidate| data.iter().any(|m| m["model"] == *candidate));
     Ok(
         json!({"data":data,"replacement":replacement,"guest":guest,"price_access":access,"show_status":show,"status_days":options["days"],
-        "status_through":reports::date(now()),"group":g["name"],"policy":g["policy"],"rate_multiplier":g["rate_multiplier"]}),
+        "status_through":reports::date(at),"group":g["name"],"group_description":g["description"],
+        "price_as_of":at,"policy":g["policy"],"rate_multiplier":g["rate_multiplier"]}),
     )
 }
 

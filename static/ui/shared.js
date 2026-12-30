@@ -38,8 +38,9 @@
   function groupNavigation(routes) {
     const groups = [
       ["工作空间", "dashboard", "keys", "usage"],
+      ["模型与渠道", "plaza", "status"],
       ["费用与套餐", "wallet", "subscriptions", "invite"],
-      ["开发与集成", "plaza", "playground", "media", "leaderboard", "orgs", "share"],
+      ["开发与集成", "playground", "media", "leaderboard", "orgs", "share"],
       ["账户", "profile", "security", "support"],
     ];
     const positions = new Map();

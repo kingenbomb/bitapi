@@ -8950,11 +8950,198 @@
 </n-modal>`,
   };
 
+  const ChannelCategories = {
+    components: { Load, Ic: P.Ic },
+    emits: ["close"],
+    setup(_, {emit}) {
+      const path = "/admin/model-status/categories";
+      const auto = ref(true), categories = ref([]), options = ref([]);
+      const version = ref(null), original = ref("null");
+      const saving = ref(false), conflict = ref(false), problem = ref("");
+      const apply = data => {
+        auto.value = data.categories === null;
+        categories.value = data.categories || [];
+        options.value = data.options;
+        version.value = data.version;
+        original.value = JSON.stringify(data.categories);
+        conflict.value = false;
+        problem.value = "";
+      };
+      const {loading, error, reload} = useFetch(() => api("GET", path), apply);
+      const payload = computed(() => auto.value ? null : categories.value);
+      const dirty = computed(() => JSON.stringify(payload.value) !== original.value);
+      const busy = computed(() => loading.value || saving.value);
+      P.useAdminDraftGuard(dirty);
+      const close = () => {
+        if (!saving.value && (!dirty.value || window.confirm("关闭后将丢失未保存的分类修改。确定关闭吗？"))) emit("close");
+      };
+      const refresh = () => {
+        if (!busy.value && (!dirty.value || window.confirm("重新读取将放弃未保存的分类修改。确定继续吗？"))) reload();
+      };
+      const byId = computed(() => new Map(options.value.map(item => [item.group_id,item])));
+      const groupChoices = (category, current) => options.value.map(item => ({
+        label:item.name, value:item.group_id,
+        disabled:!item.models.length || category.groups.some(g => g !== current && g.group_id === item.group_id),
+      }));
+      const modelChoices = group => (byId.value.get(group.group_id)?.models || []).map(model => ({label:model,value:model}));
+      const groupIssue = group => {
+        if (!group.group_id) return "请选择分组";
+        const item = byId.value.get(group.group_id);
+        if (!item) return "分组已失效，请重新选择或移除";
+        if (!group.models.length) return "请至少选择一个模型";
+        const missing = group.models.filter(model => !item.models.includes(model));
+        return missing.length ? "请移除已不可用的模型 " + missing.join("、") : "";
+      };
+      const issue = computed(() => {
+        if (auto.value) return "";
+        const names = new Set();
+        let count = 0;
+        for (const [i,category] of categories.value.entries()) {
+          const name = category.name.trim();
+          if (!name) return "请填写第 " + (i+1) + " 个分类的名称";
+          if (names.has(name.toLowerCase())) return "分类名称重复，请修改「" + name + "」";
+          names.add(name.toLowerCase());
+          if (!category.groups.length) return "请为「" + name + "」添加分组";
+          for (const group of category.groups) {
+            const why = groupIssue(group);
+            if (why) return "「" + name + "」" + why;
+            count += group.models.length;
+            if (count > 1000) return "所有分类合计最多选择 1000 个模型";
+          }
+        }
+        return "";
+      });
+      // 重排时保持选择框、焦点和确认弹层归属，不把临时标识传给后端。
+      const keys = new WeakMap();
+      let sequence = 0;
+      const itemKey = item => {
+        if (!keys.has(item)) keys.set(item,++sequence);
+        return keys.get(item);
+      };
+      const emptyGroup = () => ({group_id:null,models:[]});
+      const addCategory = () => {
+        categories.value.push({name:"",groups:[emptyGroup()]});
+        Vue.nextTick(() => document.querySelector(".status-category:last-child input")?.focus());
+      };
+      const addGroup = category => category.groups.push(emptyGroup());
+      const chooseGroup = (group, id) => {
+        if (group.group_id === id) return;
+        group.group_id = id;
+        group.models = [];
+      };
+      const move = (list,index,delta) => {
+        const to = index + delta;
+        if (to >= 0 && to < list.length) list.splice(to,0,list.splice(index,1)[0]);
+      };
+      const remove = (list,index) => { list.splice(index,1); };
+      const save = async () => {
+        if (busy.value || conflict.value || !dirty.value || issue.value) return;
+        saving.value = true; problem.value = "";
+        try {
+          apply(await api("PUT", path, {categories:payload.value,version:version.value}));
+          msg.success("渠道状态分类已保存");
+        } catch (e) {
+          conflict.value = e.status === 409;
+          problem.value = conflict.value ? "分类已被其他管理员修改。草稿已保留，请核对后重新读取。" : e.message;
+        } finally { saving.value = false; }
+      };
+      return {auto,categories,options,dirty,busy,loading,error,version,problem,conflict,saving,issue,groupIssue,
+        groupChoices,modelChoices,itemKey,addCategory,addGroup,chooseGroup,move,remove,close,refresh,reload,save};
+    },
+    template:`
+<n-drawer :show="true" width="min(800px,100vw)" :mask-closable="!saving" :close-on-esc="!saving" @update:show="v=>{if(!v)close()}">
+  <n-drawer-content title="渠道状态分类" :closable="!saving">
+    <Load :loading="loading" :error="version===null ? error : ''" :on-retry="reload">
+      <div class="status-categories" v-if="version!==null">
+        <div class="status-category-bar">
+          <b>分类方式 · 单选</b>
+          <div class="admin-segments rubber-segment" role="group" aria-label="分类方式（单选）">
+            <button type="button" :disabled="busy" :aria-pressed="auto" @click="auto=true">自动归类</button>
+            <button type="button" :disabled="busy" :aria-pressed="!auto" @click="auto=false">自定义</button>
+          </div>
+          <a href="#/status" target="_blank" rel="noopener" class="console-text-link">查看渠道状态 ↗</a>
+        </div>
+        <p v-if="auto">按供应商自动归类。{{dirty?'保存后会清除自定义分类。':''}}</p>
+        <template v-else>
+          <p>登录用户仅能看到自己可访问的渠道和模型，以及此处选定的分组名称。分类只调整展示，不会启动检测。检测范围请在「检测策略」中设置。</p>
+          <n-alert v-if="!options.length" type="warning">没有可选分组，请先为启用的分组配置可监测模型。</n-alert>
+          <div class="status-category-bar">
+            <b>分类（{{categories.length}}）</b>
+            <n-button secondary type="primary" :disabled="busy||!options.length" @click="addCategory">新增分类</n-button>
+          </div>
+          <n-alert v-if="!categories.length" type="warning">当前没有分类。保存后渠道状态页将不展示任何渠道。</n-alert>
+          <section class="status-category" v-for="(category,i) in categories" :key="itemKey(category)" :aria-label="category.name||'新分类'">
+            <div class="status-category-bar">
+              <b>{{i+1}}</b>
+              <n-input v-model:value="category.name" :maxlength="60" :disabled="busy" placeholder="分类名称，例如 OpenAI" :input-props="{'aria-label':'分类名称 '+(i+1)}"/>
+              <n-space align="center" :size="6">
+                <n-button quaternary :disabled="busy||!i" @click="move(categories,i,-1)" title="上移分类" :aria-label="'上移分类 '+(i+1)"><Ic name="arrowUp" :size="16"/></n-button>
+                <n-button quaternary :disabled="busy||i===categories.length-1" @click="move(categories,i,1)" title="下移分类" :aria-label="'下移分类 '+(i+1)"><Ic name="arrowDown" :size="16"/></n-button>
+                <n-popconfirm @positive-click="remove(categories,i)" positive-text="删除分类" negative-text="取消">
+                  <template #trigger><n-button quaternary type="error" :disabled="busy">删除分类</n-button></template>
+                  删除「{{category.name||'未命名分类'}}」及其展示配置？不会删除分组、模型或检测记录。
+                </n-popconfirm>
+              </n-space>
+            </div>
+            <div v-for="(group,j) in category.groups" :key="itemKey(group)" class="status-category-row">
+              <label>分组 · 单选
+                <n-select :value="group.group_id" :options="groupChoices(category,group)" :disabled="busy" filterable
+                  placeholder="搜索分组" @update:value="id=>chooseGroup(group,id)"/>
+              </label>
+              <label>模型 · 可多选
+                <n-select v-model:value="group.models" :options="modelChoices(group)" multiple filterable clearable
+                  :disabled="busy||!group.group_id" placeholder="选择该分组中的模型"/>
+              </label>
+              <n-space :size="2">
+                <n-button quaternary :disabled="busy||!j" @click="move(category.groups,j,-1)" title="上移分组" aria-label="上移分组"><Ic name="arrowUp" :size="15"/></n-button>
+                <n-button quaternary :disabled="busy||j===category.groups.length-1" @click="move(category.groups,j,1)" title="下移分组" aria-label="下移分组"><Ic name="arrowDown" :size="15"/></n-button>
+                <n-popconfirm @positive-click="remove(category.groups,j)" positive-text="移除" negative-text="取消">
+                  <template #trigger><n-button quaternary type="error" :disabled="busy">移除</n-button></template>
+                  从该分类移除此分组和关联模型？
+                </n-popconfirm>
+              </n-space>
+              <small v-if="groupIssue(group)">{{groupIssue(group)}}</small>
+            </div>
+            <n-button dashed :disabled="busy||!options.length||category.groups.length>=options.length" @click="addGroup(category)">添加分组</n-button>
+          </section>
+        </template>
+      </div>
+    </Load>
+    <template #footer>
+      <div class="status-category-footer">
+        <div v-if="error||problem||issue" role="alert">{{error||problem||issue}}</div>
+        <n-space justify="end">
+          <n-button :disabled="busy" @click="refresh">重新读取</n-button>
+          <n-button :disabled="saving" @click="close">关闭</n-button>
+          <n-button type="primary" :loading="saving" :disabled="busy||conflict||!dirty||!!issue" @click="save">保存分类</n-button>
+        </n-space>
+      </div>
+    </template>
+  </n-drawer-content>
+</n-drawer>`,
+  };
+
   const ModelMonitor = {
-    components: { Load, AdminIntro, Ic: P.Ic },
+    components: { Load, AdminIntro, ChannelCategories, Ic: P.Ic },
     setup() {
+      const editingCategories = ref(false);
       const config = ref(null), targets = ref([]), latest = ref([]), original = ref("");
       const busy = ref(false), running = ref(false), error = ref(""), search = ref(""), page = ref(1);
+      // 可编辑行不把任意模型名用作响应式对象的属性。旧接口写入的非整分钟值原样保留。
+      const customIntervals = ref([]);
+      const snapshot = () => JSON.stringify([config.value,customIntervals.value]);
+      const acceptSettings = ({model_intervals = {}, ...settings}, replace) => {
+        const entries = Object.entries(model_intervals).map(([model,seconds]) =>
+          seconds % 60 ? {model,seconds,minutes:null} : {model,minutes:String(seconds / 60)});
+        if (replace) {
+          config.value = settings;
+          customIntervals.value = entries;
+        }
+        original.value = JSON.stringify([settings,entries]);
+      };
+      const intervalLabel = seconds => seconds % 60
+        ? Math.floor(seconds / 60) + " 分 " + seconds % 60 + " 秒"
+        : seconds / 60 + " 分钟";
       let timer, revision = 0, disposed = false;
       const invalidate = () => { clearTimeout(timer); return ++revision; };
       const results = async () => {
@@ -8972,14 +9159,13 @@
         }
       };
       const state = useFetch(() => api("GET","/admin/model-status/settings"), data => {
-        config.value = data.settings;
-        original.value = JSON.stringify(data.settings);
+        acceptSettings(data.settings,true);
         targets.value = data.targets;
         running.value = data.running;
         results();
       });
       Vue.onUnmounted(()=>{ disposed=true; invalidate(); });
-      const dirty = computed(()=>JSON.stringify(config.value)!==original.value);
+      const dirty = computed(()=>snapshot()!==original.value);
       const selected = computed(()=>{
         const models = config.value?.models;
         if (models == null) return targets.value.filter(row=>row.default);
@@ -8987,6 +9173,20 @@
         return targets.value.filter(row=>chosen.has(row.model));
       });
       const choices = computed(()=>targets.value.map(row=>({label:row.model,value:row.model})));
+      const selectedNames = computed(()=>new Set(selected.value.map(row=>row.model)));
+      const intervalOptions = computed(()=>{
+        const used = new Set(customIntervals.value.map(row=>row.model));
+        return choices.value.filter(option=>selectedNames.value.has(option.value) && !used.has(option.value));
+      });
+      const addInterval = model => {
+        if (!intervalOptions.value.some(o=>o.value===model)) return;
+        customIntervals.value.push({model,minutes:String(Math.ceil(config.value.interval / 60))});
+      };
+      const removeInterval = model => {
+        customIntervals.value = customIntervals.value.filter(row=>row.model!==model);
+      };
+      const validMinutes = row => row.minutes === null && row.seconds != null ||
+        /^\d+$/.test(row.minutes) && +row.minutes >= 5 && +row.minutes <= 1440;
       const changeScope = value => {
         config.value.models = value === "default" ? null : selected.value.map(r=>r.model);
       };
@@ -8998,16 +9198,20 @@
         if(c.models && !c.models.length) return "请至少选择一个模型";
         if(c.models?.length>1000) return "最多可指定 1000 个监测模型";
         if(c.models && c.models.length!==selected.value.length) return "有已下线的模型，请移除后保存";
+        if(customIntervals.value.some(row=>!selectedNames.value.has(row.model)))
+          return "单独设置间隔的模型已不在监测范围内，请重新选择该模型或移除对应设置";
+        if(customIntervals.value.some(row=>!validMinutes(row))) return "单独检测间隔请填写 5 到 1440 之间的整数分钟";
         return "";
       });
       const save = async () => {
         if(busy.value || issue.value) return;
-        const submitted = JSON.stringify(config.value);
+        const submitted = snapshot();
+        const model_intervals = Object.fromEntries(customIntervals.value.map(row =>
+          [row.model,row.minutes === null ? row.seconds : Number(row.minutes) * 60]));
         busy.value=true;error.value="";
         try {
-          const data = await api("PUT","/admin/model-status/settings",config.value);
-          if (JSON.stringify(config.value) === submitted) config.value=data.settings;
-          original.value=JSON.stringify(data.settings);
+          const data = await api("PUT","/admin/model-status/settings",{...config.value,model_intervals});
+          acceptSettings(data.settings, snapshot() === submitted);
           window.dispatchEvent(new Event("bitapi:site-changed"));
           msg.success("监测设置已保存");
           await results();
@@ -9040,11 +9244,13 @@
       watch(search,()=>{ page.value=1; });
       const intervals=[5,10,15,30,60,120,360,720,1440].map(n=>({value:n*60,label:n<60?n+" 分钟":n/60+" 小时"}));
       const periods=[7,14,30,60,90].map(n=>({value:n,label:"近 "+n+" 天"}));
-      return {config,dirty,busy,running,issue,problem:error,save,run,changeScope,selected,choices,intervals,
+      return {editingCategories,config,dirty,busy,running,issue,problem:error,save,run,changeScope,selected,choices,intervals,
+        intervalLabel,customIntervals,intervalOptions,addInterval,removeInterval,selectedNames,validMinutes,
         periods,rows,search,page,absTime,...state};
     },
     template:`
 <AdminIntro title="模型监测" note="配置自动检测和模型广场的可用率展示。">
+  <n-button @click="editingCategories=true">渠道状态分类</n-button>
   <a class="admin-link-btn" href="#/plaza?view=health">查看广场监测</a>
   <n-popconfirm @positive-click="run" positive-text="开始检测">
     <template #trigger><n-button secondary :loading="running" :disabled="dirty||!config?.enabled||!selected.length||busy">立即检测</n-button></template>
@@ -9052,6 +9258,7 @@
   </n-popconfirm>
   <n-button type="primary" @click="save" :disabled="!dirty||!!issue" :loading="busy">保存设置</n-button>
 </AdminIntro>
+<ChannelCategories v-if="editingCategories" @close="editingCategories=false"/>
 <Load :loading="loading" :error="error" :on-retry="reload">
   <div class="console-page-stack" v-if="config">
     <n-alert v-if="problem||issue" type="error">{{problem||issue}}</n-alert>
@@ -9060,7 +9267,7 @@
         <h2>检测策略</h2>
         <label class="monitor-toggle">启用监测<n-switch aria-label="启用监测" v-model:value="config.enabled"/></label>
         <div class="monitor-fields">
-          <label>检测间隔<n-select v-model:value="config.interval" :options="intervals"/></label>
+          <label>默认检测间隔<n-select v-model:value="config.interval" :options="intervals"/></label>
           <label>输出上限（Token）<n-input-number v-model:value="config.max_tokens" :min="1" :max="1024" :precision="0"/></label>
         </div>
         <label>检测提示词<n-input v-model:value="config.prompt" type="textarea" :rows="3" :maxlength="1000" show-count placeholder="请输入简短的测试提示词"/></label>
@@ -9069,6 +9276,25 @@
         </n-radio-group></div>
         <n-select v-if="config.models!==null" v-model:value="config.models" multiple filterable clearable :max-tag-count="4" placeholder="搜索并选择模型" :options="choices"/>
         <p>已选 {{selected.length}} 个模型。检测会消耗上游额度。对话使用上方提示词，向量使用固定短文本，跳过图片、视频和语音生成。</p>
+        <div class="monitor-overrides">
+          <b>单独设置检测间隔</b>
+          <p>填写 5 到 1440 之间的整数分钟。同一模型的所有渠道共用此间隔，其他模型跟随默认值。</p>
+          <n-select :value="null" filterable :disabled="!intervalOptions.length" :options="intervalOptions"
+            :placeholder="!selected.length?'请先选择监测模型':intervalOptions.length?'选择模型，添加单独间隔':'已为所选模型全部设置间隔'"
+            @update:value="addInterval"/>
+          <div class="monitor-override" v-for="item in customIntervals" :key="item.model">
+            <span>{{item.model}}<small v-if="!selectedNames.has(item.model)">不在监测范围内</small></span>
+            <div v-if="item.minutes===null">{{intervalLabel(item.seconds)}}
+              <n-button size="small" text @click="item.minutes=String(Math.ceil(item.seconds/60))">改为整分钟</n-button>
+            </div>
+            <n-input v-else v-model:value="item.minutes" :status="validMinutes(item)?undefined:'error'" placeholder="5–1440"
+              :input-props="{inputmode:'numeric','aria-label':item.model+' 检测间隔（分钟）'}">
+              <template #suffix>分钟</template>
+            </n-input>
+            <n-button size="small" secondary :aria-label="item.model+' '+(selectedNames.has(item.model)?'恢复默认':'移除设置')"
+              @click="removeInterval(item.model)">{{selectedNames.has(item.model)?'恢复默认':'移除设置'}}</n-button>
+          </div>
+        </div>
       </section>
       <section class="console-panel monitor-settings">
         <h2>广场展示</h2>
@@ -9082,10 +9308,11 @@
     </div>
     <section class="console-panel monitor-report">
       <header class="admin-split"><h2>检测结果</h2><n-input clearable v-model:value="search" placeholder="筛选模型或渠道" style="width:min(260px,100%)"/></header>
-      <div class="monitor-scroll"><table class="maas-table"><thead><tr><th>模型</th><th>渠道</th><th>检测状态</th><th>最近检测</th><th>首字</th><th>耗时</th></tr></thead>
+      <div class="monitor-scroll"><table class="maas-table"><thead><tr><th>模型</th><th>渠道</th><th>检测状态</th><th>已保存间隔</th><th>最近检测</th><th>首字</th><th>耗时</th></tr></thead>
       <tbody><tr v-for="r in rows.slice((page-1)*20,page*20)" :key="r.key">
         <td>{{r.model}}</td><td>{{r.channel}}</td>
         <td><n-tag size="small" :bordered="false" :type="!r.enabled||!config.enabled||r.ok==null?'default':r.ok===1?'success':'warning'">{{!r.enabled?'未选择':!config.enabled?'已暂停':r.ok==null?'待检测':r.ok===1?'正常':r.ok===-1?'无可用账号':'失败'}}</n-tag></td>
+        <td>{{r.interval?intervalLabel(r.interval):'—'}}</td>
         <td>{{r.checked_at?absTime(r.checked_at):'—'}}</td><td>{{r.ttft_ms!=null?r.ttft_ms+' ms':'—'}}</td><td>{{r.checked_at?r.latency_ms+' ms':'—'}}</td>
       </tr></tbody></table></div>
       <n-empty v-if="!rows.length" :description="search?'没有匹配的模型':'暂无可检测模型'"/>

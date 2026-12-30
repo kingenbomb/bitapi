@@ -4077,7 +4077,27 @@ async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
     b["enabled"] = json!(true);
     b["days"] = json!(10);
     b["public"] = json!(false);
+    for invalid in [
+        json!({"local":299}),
+        json!({"local":300.5}),
+        json!({"other":300}),
+    ] {
+        b["model_intervals"] = invalid;
+        assert_eq!(
+            save(&b).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    b["model_intervals"] = json!({"local":420});
     value(save(&b).send().await.unwrap()).await;
+    assert_eq!(
+        s.get("admin/model-status/settings").await["settings"]["model_intervals"]["local"],
+        420
+    );
+    assert_eq!(
+        s.get("admin/model-status").await["rows"][0]["interval"],
+        420
+    );
     assert_eq!(value(manual().send().await.unwrap()).await["started"], true);
     tokio::time::timeout(std::time::Duration::from_secs(5), s.mock.inside.notified())
         .await
@@ -4107,6 +4127,34 @@ async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
     assert_eq!(signed["show_status"], true);
     assert_eq!(signed["status_days"], 10);
     close(&signed["data"][0]["status"]["availability"], 100.);
+    let categories = s.get("admin/model-status/categories").await;
+    let group = categories["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == signed["group"])
+        .unwrap();
+    let selection =
+        json!([{"name":"Display","groups":[{"group_id":group["group_id"],"models":["local"]}]}]);
+    let saved = value(
+        s.client
+            .put(format!("{}/api/admin/model-status/categories", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"version":categories["version"], "categories":selection}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(saved["categories"], selection);
+    let channels = s.get("model-status?view=channels").await;
+    let row = &channels["rows"][0];
+    assert_eq!(row["category"], "Display");
+    assert_eq!(row["group"], signed["group"]);
+    assert_eq!(row["model"], "local");
+    assert_eq!(row["interval"], 420);
+    assert_eq!(row["recent"][0]["grade"], 1);
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
     b["public"] = json!(true);
     value(save(&b).send().await.unwrap()).await;
     let public = value(guest().send().await.unwrap()).await;
@@ -4337,6 +4385,58 @@ async fn multipart_transcription_and_price_visibility() {
         seed().bearer_auth(&s.admin).send().await.unwrap().status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn catalog_snapshots_public_plan_and_window_without_prebilling() {
+    let s = TestSite::new().await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute(
+                "UPDATE groups SET listed=1,notes='Plan details',rate_multiplier=0.25 WHERE id=1",
+                [],
+            )?;
+            c.execute(
+                "UPDATE model_pricing SET price_rules=? WHERE model_pattern='local'",
+                [json!({"windows":[{"start":"00:00","end":"24:00","multiplier":2}]}).to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let page = s.get("models").await;
+    assert_eq!(page["group_description"], "Plan details");
+    close(&page["rate_multiplier"], 0.25);
+    let model = &page["data"][0];
+    close(&model["input_price"], 1000.);
+    close(&model["time_multiplier"], 2.);
+    assert_eq!(model["time_window"], "00:00–24:00");
+    let preview = s
+        .post(
+            "models/estimate",
+            json!({"models":["local"],"in_tok":1000,"out_tok":0}),
+        )
+        .await;
+    close(&preview["results"][0]["amount"], 0.5);
+    let guest = value(
+        s.client
+            .get(format!("{}/api/models", s.root))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(guest["group_description"].is_null());
+    s.app
+        .db
+        .run(|c| {
+            c.execute("UPDATE groups SET listed=0 WHERE id=1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(s.get("models").await["group_description"].is_null());
 }
 
 #[tokio::test]
