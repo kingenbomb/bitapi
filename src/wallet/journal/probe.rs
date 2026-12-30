@@ -51,7 +51,7 @@ impl Journal {
             // A plain INSERT cannot replace an existing receipt. The exact
             // DELETE verifies the inserted values. Reject trigger side effects
             // (including a restored probe) before committing either change.
-            let nonce = auth::random_hex::<16>();
+            let nonce = crate::identifiers::random_hex::<16>();
             let values = params![i64::MAX, 1, nonce, r#"{"probe":true}"#];
             let before = tx.total_changes();
             if tx.execute(

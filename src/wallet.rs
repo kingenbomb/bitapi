@@ -901,7 +901,7 @@ impl Ticket {
                 ));
             }
         }
-        let meter_id = auth::random_hex::<16>();
+        let meter_id = crate::identifiers::random_hex::<16>();
         let mut quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team,
             "meter_id":meter_id,"journal_id":journal.id,"rescue_id":journal.rescue_id,
             "stream":b["stream"]==true,"group_name":frozen_group["name"],"limit_unit":frozen_group["limit_unit"]});

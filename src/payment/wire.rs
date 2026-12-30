@@ -442,7 +442,7 @@ pub(crate) async fn call(
                 )
             };
             let ts = now();
-            let nonce = auth::random_hex::<16>();
+            let nonce = crate::identifiers::random_hex::<16>();
             let sig = sign(
                 required(d, "wechat_private_key")?,
                 format!("{method}\n{path}\n{ts}\n{nonce}\n{body}\n").as_bytes(),

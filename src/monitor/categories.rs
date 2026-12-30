@@ -187,7 +187,7 @@ pub(super) fn save(c: &Connection, body: &Value) -> Result<Value> {
         Choices::new()
     };
     let categories = checked(update, &available)?;
-    let saved = json!({"categories":categories,"version":auth::random_hex::<16>()});
+    let saved = json!({"categories":categories,"version":crate::identifiers::random_hex::<16>()});
     put_setting(&tx, KEY, &saved)?;
     tx.commit()?;
     Ok(if full {

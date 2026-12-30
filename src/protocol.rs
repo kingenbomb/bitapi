@@ -385,9 +385,9 @@ pub struct Bridge {
 impl Bridge {
     pub fn new(wire: Wire, body: &Value, model: &str) -> Self {
         let mut base = if wire == Wire::Messages {
-            json!({"id":format!("msg_{}",auth::random_hex::<12>()),"type":"message","model":model,"role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}})
+            json!({"id":format!("msg_{}",crate::identifiers::random_hex::<12>()),"type":"message","model":model,"role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}})
         } else {
-            json!({"id":format!("resp_{}",auth::random_hex::<12>()),"object":"response","created_at":now(),"model":model,"status":"in_progress",
+            json!({"id":format!("resp_{}",crate::identifiers::random_hex::<12>()),"object":"response","created_at":now(),"model":model,"status":"in_progress",
                 "output":[],"usage":null,"error":null,"incomplete_details":null,"store":false,"tools":[],"metadata":{},"tool_choice":"auto","parallel_tool_calls":true})
         };
         if wire == Wire::Responses {
@@ -490,13 +490,13 @@ impl Bridge {
                     "thinking" => "rs",
                     _ => "msg",
                 },
-                auth::random_hex::<12>()
+                crate::identifiers::random_hex::<12>()
             );
             let item = if let Some(t) = call {
                 let cid = t["id"]
                     .as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("call_{}", auth::random_hex::<12>()));
+                    .unwrap_or_else(|| format!("call_{}", crate::identifiers::random_hex::<12>()));
                 let name = required(&t["function"], "name")
                     .map_err(|_| Error::upstream("缺少工具名称"))?;
                 let item = if self.wire == Wire::Messages {

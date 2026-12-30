@@ -1,3 +1,4 @@
+use crate::identifiers::{random, random_hex};
 use crate::storage::Connection;
 use crate::{App, Call, Config, Error, Result, db::*, int, now, required, text};
 use axum::{
@@ -16,16 +17,6 @@ use subtle::ConstantTimeEq;
 
 mod activity;
 
-pub fn random(n: usize) -> String {
-    let mut bytes = vec![0u8; n];
-    OsRng.fill_bytes(&mut bytes);
-    B64.encode(bytes)
-}
-pub fn random_hex<const N: usize>() -> String {
-    let mut bytes = [0u8; N];
-    OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
 pub fn equal(a: &str, b: &str) -> bool {
     !a.is_empty() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }

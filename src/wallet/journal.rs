@@ -240,7 +240,10 @@ impl Journal {
                 CREATE TABLE deliveries(hold INTEGER PRIMARY KEY,payer INTEGER NOT NULL,
                     nonce TEXT UNIQUE NOT NULL,payload TEXT NOT NULL);",
             )?;
-            tx.execute("INSERT INTO journal VALUES(?)", [auth::random_hex::<16>()])?;
+            tx.execute(
+                "INSERT INTO journal VALUES(?)",
+                [crate::identifiers::random_hex::<16>()],
+            )?;
         }
         let id = Self::disk_id(&tx)?;
         tx.execute_batch(

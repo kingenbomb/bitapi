@@ -193,7 +193,12 @@ impl Store {
         if max_pages == 0 || pages > max_pages {
             return Err(capacity_error());
         }
-        let name = format!("{}{}-{}.db", self.prefix, now(), auth::random_hex::<8>());
+        let name = format!(
+            "{}{}-{}.db",
+            self.prefix,
+            now(),
+            crate::identifiers::random_hex::<8>()
+        );
         let path = self.dir.join(&name);
         let temp = path.with_extension("partial");
         let mut opts = fs::OpenOptions::new();

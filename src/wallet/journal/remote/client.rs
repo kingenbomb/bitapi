@@ -224,7 +224,7 @@ impl Client {
 
     pub(super) async fn probe(&self, journal: &str) -> Result<()> {
         // Legacy stores reject query parameters instead of saving a probe as a receipt.
-        let url = self.record(journal, &crate::auth::random_hex::<16>())?;
+        let url = self.record(journal, &crate::identifiers::random_hex::<16>())?;
         let request = self
             .http
             .put(url)

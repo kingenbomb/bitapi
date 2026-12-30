@@ -278,7 +278,7 @@ async fn detect(app: &App, id: i64, preview: bool) -> Result<Value> {
             // The revision distinguishes overlapping detections, including
             // identical lists in the same second. Manual chat probes ignore it.
             let mut value = json!({"allow_custom":false,"source":"upstream",
-                                  "checked_at":now(),"revision":auth::random_hex::<16>()});
+                                  "checked_at":now(),"revision":crate::identifiers::random_hex::<16>()});
             value["models"] = Value::Array(available);
             let stored = value.to_string();
             value.as_object_mut().unwrap().remove("revision");

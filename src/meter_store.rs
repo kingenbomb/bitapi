@@ -772,7 +772,7 @@ mod tests {
             assert!(!collision.headers().contains_key("x-bitapi-meter"));
             assert!(!collision.headers().contains_key(header::ETAG));
         }
-        let probe = format!("{list}/{}?probe=1", crate::auth::random_hex::<16>());
+        let probe = format!("{list}/{}?probe=1", crate::identifiers::random_hex::<16>());
         let (a, page, b) = tokio::join!(
             send(&app, req("PUT", &probe), PROBE_BODY),
             send(&app, req("GET", &list), Body::empty()),

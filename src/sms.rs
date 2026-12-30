@@ -1,6 +1,6 @@
 //! Registration challenge delivery. Previews construct a signed request locally
 //! but never execute it or return the credential to the browser.
-use crate::{Error, Result, auth, int, outbound, required, text};
+use crate::{Error, Result, int, outbound, required, text};
 use axum::http::header;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -113,7 +113,7 @@ fn build(
                     "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
                 ))
                 .map_err(|_| Error::internal())?;
-            let nonce = auth::random_hex::<16>();
+            let nonce = crate::identifiers::random_hex::<16>();
             let headers = [
                 ("host", host),
                 ("x-acs-action", action),

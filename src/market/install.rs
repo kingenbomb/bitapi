@@ -357,7 +357,7 @@ pub(super) async fn prepare(app: &App, rel: Release, data: Vec<u8>) -> Result<Va
     let result = app
         .db
         .run(move |c| {
-            let bundle = auth::random_hex::<16>();
+            let bundle = crate::identifiers::random_hex::<16>();
             let dest = parent.join(&bundle);
             meta["bundle"] = json!(bundle);
             write(c, |tx| {

@@ -133,7 +133,7 @@ fn invite(c: &Connection, b: &Value, tid: i64, uid: i64) -> Result<Value> {
         }
         _ => return Err(Error::bad("请检查邀请类型和收件人")),
     };
-    let token = auth::random(32);
+    let token = crate::identifiers::random(32);
     let expires = now() + days * 86400;
     let digest = crate::sha256_hex(token.as_bytes());
     c.execute("INSERT INTO team_invitations(team_id,digest,recipient,registration_floor,created,expires) VALUES(?,?,?,?,?,?)",params![tid,digest,recipient,floor,now(),expires])?;

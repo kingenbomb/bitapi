@@ -153,7 +153,7 @@ pub(super) fn rotate(c: &Connection, uid: i64, actor: i64, rec: &Value) -> Resul
     }
     binding(c, uid, &rec["route_group_id"])?;
     let id = int(&rec["id"]);
-    let key = format!("sk-{}", auth::random_hex::<32>());
+    let key = format!("sk-{}", crate::identifiers::random_hex::<32>());
     // Keep the ID and all billing, usage, status and subscription fields intact.
     if c.execute(
         "UPDATE api_keys SET key=? WHERE id=? AND user_id=?",

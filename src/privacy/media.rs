@@ -98,7 +98,7 @@ fn store(app: &App, owner: &str, data: &[u8], ttl: i64, limit: u64) -> Result<St
     if size > limit {
         return Err(Error::missing());
     }
-    let name = format!("g7_{}.{ext}", auth::random(20));
+    let name = format!("g7_{}.{ext}", crate::identifiers::random(20));
     let file = media_file(app, &name)?;
     let parent = file.parent().ok_or_else(Error::internal)?;
     std::fs::create_dir_all(parent).map_err(|_| Error::internal())?;

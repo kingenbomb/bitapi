@@ -108,7 +108,7 @@ fn delete(tx: &Connection, owner: &str, input: &Value) -> Result<Value> {
             &format!("SELECT count(*) n,coalesce(max(id),0) high FROM guard_events{sql}"),
             params_from_iter(args.iter()),
         )?;
-        let token = auth::random(24);
+        let token = crate::identifiers::random(24);
         let expires = now() + 300;
         privacy::store_approval(
             tx,

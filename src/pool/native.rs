@@ -275,7 +275,14 @@ fn save(
     })?;
     // A new import or manual authorization invalidates in-flight diagnostics.
     // Keep this revision on automatic refresh, including absent legacy values.
-    store(app, c, &actual, aid, &v, Some(&auth::random_hex::<16>()))?;
+    store(
+        app,
+        c,
+        &actual,
+        aid,
+        &v,
+        Some(&crate::identifiers::random_hex::<16>()),
+    )?;
     if let Some(f) = flow {
         proxy(c, f.proxy)?;
         c.execute(
@@ -380,10 +387,10 @@ pub(crate) fn start(app: &App, c: &Connection, b: &Value, actor: i64) -> Result<
     }
     let pid = selected_proxy(b)?.or(previous["proxy_id"].as_i64());
     proxy(c, pid)?;
-    let state = auth::random(32);
-    let verifier = auth::random(48);
+    let state = crate::identifiers::random(32);
+    let verifier = crate::identifiers::random(48);
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
-    let sid = auth::random(32);
+    let sid = crate::identifiers::random(32);
     let mut url = endpoint(&opt(
         "GPT_AUTHORIZE_URL",
         "https://auth.openai.com/oauth/authorize",
@@ -558,7 +565,7 @@ async fn authorize(app: &App, id: i64, force: bool) -> Result<(Value, String)> {
                 }
                 // Explicit refresh supersedes probes that used the old credential.
                 // A request's own automatic renewal belongs to its original revision.
-                let explicit = force.then(auth::random_hex::<16>);
+                let explicit = force.then(crate::identifiers::random_hex::<16>);
                 let secret = decode(&row["secret"], Value::Null);
                 store(
                     &worker,
@@ -703,7 +710,7 @@ pub(super) async fn sync(app: &App, id: i64, action: &str, cx: &Call) -> Result<
             return Ok(json!({"upstream_models":ids,"source":"upstream"}));
         };
         // Two detections can finish in the same second, with identical lists.
-        let keep = json!({"models":ids,"checked_at":now(),"revision":auth::random_hex::<16>()});
+        let keep = json!({"models":ids,"checked_at":now(),"revision":crate::identifiers::random_hex::<16>()});
         let result = app
             .db
             .run(move |c| {

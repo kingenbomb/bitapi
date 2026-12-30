@@ -732,7 +732,10 @@ pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Res
                 if amount < 0. && -amount > num(&wallet::funds(tx, id)?["available"]) + 1e-12 {
                     return Err(Error::bad("可用余额不足"));
                 }
-                let key = format!("admin:{actor}:{id}:{}", auth::random_hex::<16>());
+                let key = format!(
+                    "admin:{actor}:{id}:{}",
+                    crate::identifiers::random_hex::<16>()
+                );
                 wallet::credit(
                     tx,
                     id,

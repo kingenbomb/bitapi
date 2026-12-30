@@ -127,7 +127,7 @@ fn set_provider_state(
     put_setting(
         c,
         &state_key(id),
-        &json!({"version":version,"enabled":enabled,"activation_revision":auth::random_hex::<16>()}),
+        &json!({"version":version,"enabled":enabled,"activation_revision":crate::identifiers::random_hex::<16>()}),
     )
 }
 fn provider_definitions(c: &Connection, only: Option<&str>) -> Result<Vec<Value>> {

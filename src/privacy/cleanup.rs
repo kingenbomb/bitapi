@@ -57,7 +57,7 @@ pub(super) fn preview(tx: &Connection, user: &Value, input: &Value, op: &str) ->
     let owner = identity(user);
     let targets = targets(tx, &owner, &scope)?;
     let counts = counts(&targets)?;
-    let token = auth::random(24);
+    let token = crate::identifiers::random(24);
     let expires = now() + 600;
     store_approval(
         tx,

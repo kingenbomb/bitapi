@@ -225,7 +225,10 @@ impl Db {
         tx.execute(
             "UPDATE api_keys SET status='revoked', key=? || ':' || CAST(id AS TEXT) || ':' ||
              CASE WHEN length(key)>14 THEN substr(key,length(key)-3,4) ELSE '****' END",
-            [format!("revoked:{}", crate::auth::random_hex::<16>())],
+            [format!(
+                "revoked:{}",
+                crate::identifiers::random_hex::<16>()
+            )],
         )?;
         Ok(())
     }

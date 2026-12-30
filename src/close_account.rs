@@ -116,7 +116,7 @@ pub(crate) fn close(app: &App, c: &Connection, user: &Value, body: &Value) -> Re
         }
         let at = now();
         check_dependencies(tx, &fresh, at)?;
-        let identity = auth::random_hex::<16>();
+        let identity = crate::identifiers::random_hex::<16>();
         if tx.execute(
             "UPDATE users SET status='deleted',email=?,email_verified_at=0,display_name=NULL,avatar=NULL,
              password_hash='',password_changed_at=?,totp_secret=NULL,totp_pending=NULL,totp_last_step=0,

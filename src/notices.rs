@@ -269,7 +269,7 @@ pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<
                 }
                 (
                     "create",
-                    json!({"id":auth::random_hex::<6>(),"level":"info","pinned":false,"active":true,"audience":"members","group_id":null,
+                    json!({"id":crate::identifiers::random_hex::<6>(),"level":"info","pinned":false,"active":true,"audience":"members","group_id":null,
                     "link":"","priority":0,"notify_mode":"silent","starts_at":0,"ends_at":0,"created_at":at,"by":user["email"]}),
                 )
             }

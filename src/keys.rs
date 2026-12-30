@@ -1,5 +1,5 @@
 use crate::storage::Connection;
-use crate::{Call, Error, Result, api_fields, auth, db::*, int, now, num, site, text};
+use crate::{Call, Error, Result, api_fields, db::*, int, now, num, site, text};
 use ipnet::IpNet;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -350,14 +350,14 @@ fn issue(
     for i in 0..count {
         let base = text(&v["name"]).trim();
         let name = if i > 0 && !base.is_empty() {
-            let suffix = format!("-{}", auth::random_hex::<3>());
+            let suffix = format!("-{}", crate::identifiers::random_hex::<3>());
             let prefix: String = base.chars().take(NAME_LIMIT - suffix.len()).collect();
             prefix + &suffix
         } else {
             base.to_owned()
         };
         let prefix = if member.is_some() { "sk-team-" } else { "sk-" };
-        let key = format!("{prefix}{}", auth::random_hex::<32>());
+        let key = format!("{prefix}{}", crate::identifiers::random_hex::<32>());
         c.execute("INSERT INTO api_keys(user_id,key,name,quota,expires_at,allowed_models,allowed_ips,created_at,route_group_id) VALUES(?,?,?,?,?,?,?,?,?)",
             params![uid,key,name,num(&v["quota"]),expires,v["allowed_models"].to_string(),v["allowed_ips"].to_string(),now(),group])?;
         let id = c.last_insert_rowid();

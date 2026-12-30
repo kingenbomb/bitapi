@@ -214,7 +214,7 @@ fn forgot(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
         .unwrap_or(1800)
         .clamp(60, 86400);
     if let Some(uid) = user["id"].as_i64() {
-        let token = auth::random(32);
+        let token = crate::identifiers::random(32);
         let digest = crate::sha256_hex(token.as_bytes());
         let link = format!(
             "{}/portal#/reset?token={token}",
@@ -405,7 +405,7 @@ pub fn create(
     if let Some(fields) = group.as_object_mut() {
         fields.remove("id");
     }
-    let aff = auth::random_hex::<4>().to_uppercase();
+    let aff = crate::identifiers::random_hex::<4>().to_uppercase();
     tx.execute("INSERT INTO users(email,password_hash,role,group_id,inviter_id,aff_code,created_at,email_verified_at) VALUES(?,?,'user',?,?,?,?,?)",
             params![mail,hashed,gid,owner,aff,at,at])?;
     let uid = tx.last_insert_rowid();

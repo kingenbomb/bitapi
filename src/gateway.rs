@@ -3645,7 +3645,7 @@ pub(crate) async fn reject_input(app: &App, mut cx: Call, error: Error) -> Resul
 
 async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<Response> {
     let rid = match cx.header("x-request-id") {
-        "" => auth::random_hex::<16>(),
+        "" => crate::identifiers::random_hex::<16>(),
         s if s.len() <= 128
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) =>
@@ -3656,7 +3656,7 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
             if kind.is_ok() {
                 kind = Err(Error::bad("无效的请求编号"));
             }
-            auth::random_hex::<16>()
+            crate::identifiers::random_hex::<16>()
         }
     };
     // Subscribe before checking the gate. A racing shutdown must either see

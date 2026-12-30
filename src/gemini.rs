@@ -397,7 +397,7 @@ impl Decoder {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(invalid)?
                 .to_owned(),
-            None => format!("call_{}", auth::random_hex::<12>()),
+            None => format!("call_{}", crate::identifiers::random_hex::<12>()),
         };
         let args = match f.get("args") {
             None => "{}".to_owned(),
@@ -516,7 +516,7 @@ impl Decoder {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("chatcmpl-{}", auth::random_hex::<12>()));
+                .unwrap_or_else(|| format!("chatcmpl-{}", crate::identifiers::random_hex::<12>()));
         }
         let metadata = &v["usageMetadata"];
         if !metadata.is_null() {

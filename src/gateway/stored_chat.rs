@@ -118,7 +118,7 @@ impl Recovery {
             }
             return Ok(None);
         }
-        let nonce = auth::random_hex::<16>();
+        let nonce = crate::identifiers::random_hex::<16>();
         let proof = json!({"nonce":nonce,"channel":route.name,"account":route.aid,
             "model":route.mapped,"multiplier":route.multiplier,
             "sent":now(),"timeout":route.timeout,

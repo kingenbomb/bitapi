@@ -321,9 +321,9 @@ pub(crate) fn preview(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
     let t = terms(c, uid, b, at)?;
     let p = &t.product;
     let amount = num(&p["spec"]["price"]);
-    let token = auth::random(24);
+    let token = crate::identifiers::random(24);
     let pay = payment::quote(c, b, amount)?;
-    let details = json!({"name":p["name"],"amount":amount,"provider":b["provider"],"number":format!("B{at}{}",auth::random_hex::<8>()),
+    let details = json!({"name":p["name"],"amount":amount,"provider":b["provider"],"number":format!("B{at}{}",crate::identifiers::random_hex::<8>()),
         "revision":p["revision"],"rules":t.policy["revision"],"stamp":stamp(c)?,"seat_member_id":t.seat,"seat_user_id":t.seat.map(|_|t.beneficiary),
         "unit":pay["unit"],"pay":pay["pay"],"merchant":pay["merchant"],"title":t.policy["title"]});
     c.execute("INSERT INTO checkout_quotes(token,user_id,kind,version_id,subscription_id,previous,terms,created_at,expires_at)

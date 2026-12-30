@@ -38,6 +38,8 @@ mod funds;
 mod gateway;
 mod gemini;
 mod guard;
+mod identifiers;
+pub use identifiers::sha256_hex;
 mod image_edit;
 mod keys;
 mod mail;
@@ -97,13 +99,6 @@ use tower_http::{
     services::{ServeDir, ServeFile},
     set_header::SetResponseHeaderLayer,
 };
-
-/// Lowercase SHA-256 of the exact bytes supplied by the caller.
-/// Protocol-specific serialization and truncation stay with each format.
-pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(bytes))
-}
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -258,7 +253,7 @@ impl App {
             }
             None
         } else if fresh {
-            let code = auth::random(18);
+            let code = crate::identifiers::random(18);
             println!("[bitapi] 打开 /setup 初始化管理员。setup code: {code}");
             Some(code)
         } else {

@@ -247,7 +247,7 @@ pub fn deliver(c: &Connection, to: &str, kind: &str, vars: &Value) -> Result<()>
         id
     } else {
         c.execute("INSERT INTO delivery_log(kind,recipient,ref,state,attempts,updated_at,target_id) VALUES(?,?,?,'sending',1,?,?)",
-           params![kind,recipient,auth::random(16),now(),vars["target_id"].as_i64()])?;
+           params![kind,recipient,crate::identifiers::random(16),now(),vars["target_id"].as_i64()])?;
         c.last_insert_rowid()
     };
     let res = send(&cfg, to, &subject, body);

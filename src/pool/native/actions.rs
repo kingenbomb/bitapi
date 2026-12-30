@@ -374,7 +374,7 @@ fn available(c: &Connection, id: i64, action: &str) -> Result<()> {
 fn preview(c: &Connection, id: i64, uid: i64, action: &str, mut v: Value) -> Result<Value> {
     parent(c, id)?;
     available(c, id, action)?;
-    let key = auth::random_hex::<16>();
+    let key = crate::identifiers::random_hex::<16>();
     let request = format!(
         "{}-{}-4{}-8{}-{}",
         &key[..8],

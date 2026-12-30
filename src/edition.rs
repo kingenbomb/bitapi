@@ -16,7 +16,8 @@ pub use crate::outbound::read_response;
 pub use crate::proxies::client as proxy_client;
 pub use crate::verification::cipher;
 pub mod identity {
-    pub use crate::auth::{complete, equal, random, random_hex, response};
+    pub use crate::auth::{complete, equal, response};
+    pub use crate::identifiers::{random, random_hex};
     pub use crate::registration::{create, email, inviter, policy};
 }
 pub mod channel {

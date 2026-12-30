@@ -98,7 +98,7 @@ pub(crate) fn agent(raw: &str) -> String {
 }
 pub fn start(c: &Connection, cx: &Call, u: &Value) -> Result<i64> {
     let path = safe(&cx.path);
-    let key = auth::random_hex::<16>();
+    let key = crate::identifiers::random_hex::<16>();
     let fields: Vec<_> = cx
         .body
         .as_object()

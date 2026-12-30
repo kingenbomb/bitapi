@@ -69,7 +69,7 @@ fn save(app: &App, c: &Connection, s: Login, models: Vec<String>) -> Result<Valu
         return Err(Error::conflict("插件已变更或授权已失效"));
     }
     let channel = if s.channel.is_empty() {
-        format!("mp-{}", auth::random_hex::<8>())
+        format!("mp-{}", crate::identifiers::random_hex::<8>())
     } else {
         s.channel.clone()
     };
@@ -157,7 +157,7 @@ pub(super) async fn connect(app: &App, cx: &Call, uid: i64) -> Result<Value> {
     let first = cx.method == "POST" && cx.path.ends_with("/connect");
     let poll = cx.method == "GET" && cx.path.ends_with("/connect");
     let token = if first {
-        auth::random(32)
+        crate::identifiers::random(32)
     } else if poll {
         cx.header("x-magpie-login").to_owned()
     } else {
