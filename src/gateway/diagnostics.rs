@@ -329,8 +329,8 @@ async fn probe(
     } else if stream {
         chat_events(response).await?
     } else {
-        serde_json::from_slice::<Value>(&read_response_limit(response, PROBE_LIMIT).await?)
-            .unwrap_or_default()
+        let bytes = outbound::read_response_limit(response, PROBE_LIMIT).await?;
+        serde_json::from_slice::<Value>(&bytes).unwrap_or_default()
     };
     let msg = &data["choices"][0]["message"];
     let mut reply = if let Some(parts) = msg["content"].as_array() {

@@ -1105,7 +1105,7 @@ async fn collect_measured(
     usage: &mut StreamUsage,
 ) -> Result<Value> {
     if !is_event_stream(&res) {
-        let r: Value = serde_json::from_slice(&super::read_response_limit(res, limit).await?)
+        let r: Value = serde_json::from_slice(&outbound::read_response_limit(res, limit).await?)
             .map_err(|_| invalid())?;
         let result = validate_result(&r);
         usage.observe_result(&r, result.is_ok()).await;

@@ -65,7 +65,7 @@ impl Client {
             )));
         }
         let v: Value =
-            serde_json::from_slice(&gateway::read_response(r).await?).map_err(|_| bad())?;
+            serde_json::from_slice(&outbound::read_response(r).await?).map_err(|_| bad())?;
         if v["account_id"].is_string()
             && !text(&self.auth["account_id"]).is_empty()
             && self.auth["account_id"] != v["account_id"]
@@ -500,7 +500,7 @@ async fn submit(client: &Client, record: &Value, posted: &mut bool) -> Result<Va
         )));
     }
     let v: Value =
-        serde_json::from_slice(&gateway::read_response(res).await?).map_err(|_| bad())?;
+        serde_json::from_slice(&outbound::read_response(res).await?).map_err(|_| bad())?;
     if !v["error"].is_null() || v["success"] == false {
         return Err(bad());
     }

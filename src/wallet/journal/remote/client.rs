@@ -129,7 +129,7 @@ impl Client {
         headers.insert(header::AUTHORIZATION, auth);
         // The common client disables redirects and environment proxies.
         // The total request timeout includes reading the response body.
-        let http = crate::http_client()
+        let http = crate::outbound::http_client()
             .default_headers(headers)
             .connect_timeout(TIMEOUT)
             .timeout(TIMEOUT)

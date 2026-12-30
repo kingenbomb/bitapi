@@ -139,7 +139,7 @@ async fn scan_one(app: &App, key: &str) -> Option<f64> {
         req = req.header("mcp-session-id", s)
     }
     let res = req.send().await.ok()?.error_for_status().ok()?;
-    let bytes = gateway::read_response(res).await.ok()?;
+    let bytes = outbound::read_response(res).await.ok()?;
     let raw = std::str::from_utf8(&bytes).ok()?;
     wallet_reply(raw)
 }
@@ -459,7 +459,7 @@ mod tests {
         let (url, peer) = mock_tool(b"").await;
         let pool = Mutex::new(Pool::default());
         pool.lock().unwrap().replace(vec!["a".into(), "b".into()]);
-        let client = http_client().build().unwrap();
+        let client = outbound::http_client().build().unwrap();
         let result = relay(&pool, (1, String::new()), "POST", true, |key| {
             assert_eq!(key, "a");
             Ok(client.post(&url).body(r#"{"method":"tools/call"}"#))
@@ -476,7 +476,7 @@ mod tests {
             mock_tool(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await;
         let pool = Mutex::new(Pool::default());
         pool.lock().unwrap().replace(vec!["a".into(), "b".into()]);
-        let client = http_client().build().unwrap();
+        let client = outbound::http_client().build().unwrap();
         let result = relay(&pool, (1, String::new()), "POST", true, |key| {
             if key == "b" {
                 return Err(Error::new(StatusCode::INSUFFICIENT_STORAGE, "full".into()));

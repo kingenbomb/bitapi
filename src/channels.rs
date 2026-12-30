@@ -456,7 +456,7 @@ pub async fn public_client(url: &Url) -> Result<reqwest::Client> {
     if resolved.is_empty() || resolved.iter().any(|v| !public(v.ip())) {
         return Err(Error::bad("请使用公网 HTTPS 地址"));
     }
-    crate::http_client()
+    crate::outbound::http_client()
         .resolve_to_addrs(host, &resolved)
         .timeout(Duration::from_secs(10))
         .build()

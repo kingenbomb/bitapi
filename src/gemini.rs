@@ -550,7 +550,7 @@ pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<
     let response = axum::http::Response::builder();
     let mut decoder = Decoder::default();
     if !stream {
-        let raw = gateway::read_response(r).await?;
+        let raw = outbound::read_response(r).await?;
         let v = serde_json::from_slice(&raw).map_err(|_| invalid())?;
         let result = decoder.event(&v, model, false)?;
         return Ok(response

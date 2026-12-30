@@ -2059,21 +2059,6 @@ async fn choose_probe(
     *pending = rest;
     Ok((route, slot, token, lookup))
 }
-pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut stream = res.bytes_stream();
-    while let Some(value) = stream.next().await {
-        let chunk = value.map_err(|_| Error::upstream("上游响应中断"))?;
-        if bytes.len() + chunk.len() > limit {
-            return Err(Error::upstream("上游响应过大"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-pub async fn read_response(res: reqwest::Response) -> Result<Vec<u8>> {
-    read_response_limit(res, 64 * 1024 * 1024).await
-}
 
 // Only translate known provider codes. A free-form message may echo the
 // prompt, credentials or account details, even in an otherwise valid reply.
@@ -2124,7 +2109,7 @@ pub async fn http_failure(res: reqwest::Response, error: Error) -> Error {
     }
     let Ok(Ok(raw)) = tokio::time::timeout(
         Duration::from_millis(200),
-        read_response_limit(res, 32 * 1024),
+        outbound::read_response_limit(res, 32 * 1024),
     )
     .await
     else {
@@ -2403,7 +2388,7 @@ async fn compatible_request<F: Future<Output = Result<bool>>, C: Future<Output =
     let raw = tokio::select! {
         biased;
         _ = disconnected => Vec::new(),
-        body = read_response_limit(res, 64 * 1024) => body.unwrap_or_default(),
+        body = outbound::read_response_limit(res, 64 * 1024) => body.unwrap_or_default(),
     };
     if !stream_required(status.as_u16(), &raw) || !recheck.await? {
         // The original response is gone. Preserve the upstream status
@@ -3463,7 +3448,7 @@ async fn forward(
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let raw = match read_response(res).await {
+        let raw = match outbound::read_response(res).await {
             Ok(raw) => raw,
             Err(e) => {
                 ctx.upstream_failure = true;

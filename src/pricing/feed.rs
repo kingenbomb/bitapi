@@ -1,7 +1,7 @@
 //! Optional single-worker LiteLLM fallback. Replace the in-memory snapshot
 //! only after a complete catalog has parsed and the cache has been persisted.
 use super::*;
-use crate::{App, gateway, opt};
+use crate::{App, opt, outbound};
 use std::{
     collections::HashMap,
     io::Write,
@@ -167,7 +167,7 @@ async fn fetch(app: &App, url: &str, path: PathBuf) -> anyhow::Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    let bytes = gateway::read_response(res)
+    let bytes = outbound::read_response(res)
         .await
         .map_err(|_| anyhow::anyhow!("catalog read failed"))?;
     tokio::task::spawn_blocking(move || save(&path, &bytes)).await?

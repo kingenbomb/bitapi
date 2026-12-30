@@ -152,7 +152,7 @@ async fn fetch(raw: &str) -> Result<Vec<u8>> {
     if !response.status().is_success() || response.content_length().is_some_and(|n| n > 64 << 20) {
         return Err(Error::missing());
     }
-    gateway::read_response(response).await
+    outbound::read_response(response).await
 }
 pub(crate) async fn publish(app: &App, uid: i64, reply: &mut Value, want_base64: bool) {
     let Some(items) = reply["data"].as_array_mut() else {

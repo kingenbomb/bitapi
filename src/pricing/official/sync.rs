@@ -2,7 +2,7 @@
 //! Fetch and parse before acquiring the write transaction, then read the latest
 //! edits, tombstones and bindings from the same database as the portal.
 use super::*;
-use crate::{App, gateway, opt};
+use crate::{App, opt, outbound};
 use sources::Feed;
 use std::time::Duration;
 
@@ -62,7 +62,7 @@ async fn fetch(
         .send()
         .await?
         .error_for_status()?;
-    let bytes = gateway::read_response_limit(res, 32 * 1024 * 1024)
+    let bytes = outbound::read_response_limit(res, 32 * 1024 * 1024)
         .await
         .map_err(|_| anyhow::anyhow!("read"))?;
     tokio::task::spawn_blocking(move || {

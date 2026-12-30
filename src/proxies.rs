@@ -339,7 +339,7 @@ pub fn client(app: &App, url: &str) -> Result<reqwest::Client> {
         return Ok(c.clone());
     }
     let proxy = reqwest::Proxy::all(url).map_err(|_| Error::upstream("无效的代理地址"))?;
-    let client = http_client()
+    let client = outbound::http_client()
         .proxy(proxy)
         .build()
         .map_err(|_| Error::internal())?;

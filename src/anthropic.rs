@@ -363,7 +363,7 @@ pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<
         }
     }
     if !stream {
-        let raw = gateway::read_response(r).await?;
+        let raw = outbound::read_response(r).await?;
         let v = completion(
             &serde_json::from_slice(&raw).map_err(|_| invalid())?,
             model,

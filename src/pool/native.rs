@@ -457,7 +457,7 @@ async fn exchange(app: &App, p: &str, form: &[(&str, &str)]) -> Result<Value> {
             res.status().as_u16()
         )));
     }
-    let raw = gateway::read_response(res).await?;
+    let raw = outbound::read_response(res).await?;
     serde_json::from_slice(&raw).map_err(|_| Error::upstream("授权服务响应无效"))
 }
 pub(crate) async fn finish(app: &App, cx: &Call, actor: i64) -> Result<Value> {
@@ -683,7 +683,7 @@ pub(super) async fn sync(app: &App, id: i64, action: &str, cx: &Call) -> Result<
                 res.status().as_u16()
             )));
         }
-        let v: Value = serde_json::from_slice(&gateway::read_response(res).await?)
+        let v: Value = serde_json::from_slice(&outbound::read_response(res).await?)
             .map_err(|_| Error::upstream("模型列表无效"))?;
         let ids: std::collections::BTreeSet<_> = v
             .get("models")
@@ -1058,7 +1058,7 @@ pub(crate) async fn pat(app: &App, b: &Value) -> Result<Value> {
     if !res.status().is_success() {
         return Err(Error::bad("未能验证账号身份"));
     }
-    let who: Value = serde_json::from_slice(&gateway::read_response(res).await?)
+    let who: Value = serde_json::from_slice(&outbound::read_response(res).await?)
         .map_err(|_| Error::upstream("账号身份响应无效"))?;
     let mut data = json!({"auth_mode":"personal_access_token"});
     for (key, name) in [

@@ -41,6 +41,7 @@ mod mcp;
 mod meter_store;
 mod monitor;
 mod notices;
+mod outbound;
 mod payment;
 mod pool;
 mod portal;
@@ -478,7 +479,7 @@ impl App {
             backup_lock: Default::default(),
             official_sync: Default::default(),
             alerts: Arc::new(alerts::Alerts::configured()),
-            client: http_client().build()?,
+            client: outbound::http_client().build()?,
             proxy_clients: Default::default(),
             monitor: Default::default(),
             resources: Default::default(),
@@ -499,13 +500,6 @@ impl App {
     fn pending(&self) -> bool {
         self.setup.lock().expect("setup lock").is_some()
     }
-}
-fn http_client() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(75))
 }
 #[derive(Clone)]
 pub struct Call {

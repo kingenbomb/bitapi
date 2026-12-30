@@ -258,7 +258,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let result = models(
             "anthropic-messages",
-            crate::http_client().build().unwrap(),
+            crate::outbound::http_client().build().unwrap(),
             &base,
             "test-secret",
             &json!({"x-extra":"header"}),

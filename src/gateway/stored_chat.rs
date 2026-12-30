@@ -308,7 +308,7 @@ async fn lookup(
     if res.status() != StatusCode::OK {
         return Err(Error::upstream("上游未接受查询，请检查账号权限与存储设置"));
     }
-    let bytes = read_response_limit(res, 4 * 1024 * 1024).await?;
+    let bytes = outbound::read_response_limit(res, 4 * 1024 * 1024).await?;
     let list =
         serde_json::from_slice(&bytes).map_err(|_| Error::upstream("上游查询结果格式无效"))?;
     let verified = receipt(&list, &proof)?;
