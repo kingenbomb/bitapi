@@ -2137,7 +2137,7 @@ mod tests {
             "UPDATE wallet_holds SET released_at=NULL,state='pending'",
             "UPDATE wallet_holds SET state='released',released_at=1,released=reserved,release_reason='restart'",
         ] {
-            db.run(move |c| Ok(c.execute(change, [])?)).await?;
+            db.run(move |c| c.execute(change, [])).await?;
             assert_eq!(
                 ticket.release_before_dispatch(&db).await.unwrap_err().0,
                 StatusCode::CONFLICT
@@ -2331,7 +2331,7 @@ mod tests {
         write(&primary, |tx| {
             credit(tx, 1, 20., "admin", "fixture", json!({}))
         })?;
-        let local = Connection::open(&dir.path().join("ack.db.meter.sqlite3"))?;
+        let local = Connection::open(dir.path().join("ack.db.meter.sqlite3"))?;
         // Stop the primary until the receipt is durable, then stall only
         // the local DELETE. The next primary reservation must still run.
         primary.execute_batch("BEGIN IMMEDIATE")?;

@@ -150,13 +150,13 @@ async fn dropped_websocket_tail_finishes_fallback_without_shortening_other_turns
 #[cfg(test)]
 #[tokio::test]
 async fn websocket_upgrade_preserves_retry_after() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0; 2048];
-        stream.read(&mut request).await.unwrap();
+        let mut headers = BufReader::new(&mut stream).lines();
+        while !headers.next_line().await.unwrap().unwrap().is_empty() {}
         stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 61\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
     });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
