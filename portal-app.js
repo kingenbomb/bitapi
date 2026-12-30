@@ -211,8 +211,42 @@
     return route.query.size ? "?" + route.query : "";
   }
 
+  // 动画期间使用可单独移动的三笔，结束后换回站点原有的图标。
+  const PortalBrand = {
+    props: { intro:Boolean, collapsed:Boolean },
+    setup(props) {
+      const playing = ref(false);
+      watch(() => props.intro, intro => {
+        playing.value = intro && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      }, { immediate:true });
+      watch(() => props.collapsed, () => { playing.value = false; });
+      return { playing };
+    },
+    template: `
+<div class="portal-brand" :class="{'brand-lockup':playing}">
+  <img v-show="!playing" class="brandmark" src="/static/bit-api-icon-180.png" alt="">
+  <svg v-if="playing" class="brandmark logo" viewBox="-4 -4 48 48" aria-hidden="true"
+    @animationend.self="playing=false" @animationcancel.self="playing=false">
+    <defs>
+      <linearGradient id="brand-blue" x1="12" y1="8" x2="24" y2="37" gradientUnits="userSpaceOnUse">
+        <stop stop-color="#6293ff"/>
+        <stop offset=".55" stop-color="#315fff"/>
+        <stop offset="1" stop-color="#173ee2"/>
+      </linearGradient>
+    </defs>
+    <g transform="translate(7 0) skewX(-19)" fill="url(#brand-blue)">
+      <rect x="5" y="10" width="8.5" height="26" rx="3.4"/>
+      <rect x="16" y="3" width="8.5" height="26" rx="3.4"/>
+      <rect x="27" y="10" width="8.5" height="26" rx="3.4"/>
+    </g>
+  </svg>
+  <span v-if="!collapsed" :title="$site.name">{{ $site.name }}<slot/></span>
+</div>`,
+  };
+
   const AuthFrame = {
-    components: { Ic:P.Ic },
+    components: { Ic:P.Ic, PortalBrand },
+    props: { login:Boolean },
     setup() {
       const mark = ref(null), models = ref([]);
       let art;
@@ -235,8 +269,7 @@
 <main class="authwrap">
   <aside class="auth-scene">
     <a class="authbrand" :href="$site.features.home===false ? undefined : '/'">
-      <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
-      <span>{{ $site.name }}</span>
+      <PortalBrand :intro="login"/>
     </a>
     <div class="auth-illustration">
       <div class="auth-particle-stage" aria-hidden="true"><canvas ref="mark"></canvas></div>
@@ -911,10 +944,11 @@ ${Ext.callbackView || ''}
   }
 
   const ConsoleSidebar = {
-    components: { Ic: P.Ic },
+    components: { Ic: P.Ic, PortalBrand },
     props: ["options", "active", "collapsed", "admin", "canManage", "staff"],
     emits: ["nav"],
     setup(props, {emit}) {
+      const brandIntro = Vue.inject("takeSidebarIntro")();
       const navRoot = ref(null), copied = ref(false), copying = ref(false);
       let resetCopy = 0, disposed = false;
       const entries = computed(() => props.options.flatMap(group => group.children));
@@ -962,13 +996,14 @@ ${Ext.callbackView || ''}
         resetCopy = setTimeout(() => { copied.value = false; }, 1800);
       };
       onUnmounted(() => { disposed = true; clearTimeout(resetCopy); });
-      return { navRoot, entries, expanded, isOpen, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
+      return { brandIntro, navRoot, entries, expanded, isOpen, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
     },
     template: `
 <div class="console-sidebar" :class="{'is-collapsed': collapsed, 'management-sidebar':admin}">
   <a class="brand" :href="$site.features.home===false ? '#/dashboard' : '/'" :aria-label="$site.name+' 首页'">
-    <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
-    <span v-if="!collapsed" :title="$site.name">{{ $site.name }}<small v-if="admin">{{canManage?'管理后台':'团队协作'}}</small></span>
+    <PortalBrand :intro="brandIntro" :collapsed="collapsed">
+      <small v-if="admin">{{canManage?'管理后台':'团队协作'}}</small>
+    </PortalBrand>
   </a>
   <div v-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
     <button type="button" :aria-pressed="!admin" :class="{active:!admin}" @click="$emit('nav','dashboard')">控制台</button>
@@ -1223,6 +1258,14 @@ ${Ext.callbackView || ''}
       watch(() => [path.value,route.value.query.get("tab"),route.value.query.get("section"),route.value.query.get("team")].join("/"),
         () => nextTick(() => viewport.value?.scrollTo({top:0,left:0})));
       const isAuth = computed(() => !!AUTHONLY[path.value] || !!AUTHFLOW[path.value]);
+      // 侧栏和手机抽屉可能反复挂载，只有离开控制台再进入才重新播放。
+      let sidebarIntroPending = true;
+      watch(isAuth, auth => { if (auth) sidebarIntroPending = true; });
+      Vue.provide("takeSidebarIntro", () => {
+        const play = sidebarIntroPending;
+        sidebarIntroPending = false;
+        return play;
+      });
       const page = computed(() => {
         if (path.value === "admin") {
           if (adminTab.value === "resources") return resources;
@@ -1700,7 +1743,7 @@ ${Ext.callbackView || ''}
 <n-config-provider :theme="theme" :theme-overrides="themeOverrides"
   :locale="zhCN" :date-locale="dateZhCN">
 <n-global-style/>
-<AuthFrame v-if="isAuth">
+<AuthFrame v-if="isAuth" :login="path === 'login'">
   <!-- key 按路径:forgot → reset 是同一个组件换 mode,不重建的话表单里的
        邮箱框和上一步的报错会原地留下来。 -->
   <Recover v-if="path === 'forgot' || path === 'reset'" :key="path" :mode="path"

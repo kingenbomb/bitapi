@@ -180,7 +180,16 @@ html.dark body { background:var(--console-canvas); }
   flex:none; height:var(--ui-bar,60px); border-bottom:1px solid var(--console-line); padding:0 20px; gap:10px; color:var(--console-ink);
   font-size:18px; font-weight:600; text-decoration:none;
 }
-.console-sidebar .brand > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.console-sidebar .brand, .authbrand { overflow-x:clip; }
+.portal-brand { --brand-half:16px; display:flex; align-items:center; gap:inherit; min-width:0; }
+.management-sidebar .portal-brand { --brand-half:18px; }
+.portal-brand .logo { background:#fff; }
+.portal-brand > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* 下压时让三笔一起上移，保持在原图标的白底内。 */
+@media (prefers-reduced-motion:no-preference) {
+  .portal-brand .logo g { animation:brand-balance 440ms ease-in-out 340ms backwards; }
+}
+@keyframes brand-balance { from { translate:0 -6px; } }
 .console-sidebar .brandmark { width:32px; height:32px; border-radius:8px; }
 .console-workspace-switch { margin:12px 12px 0; }
 .console-workspace-switch button { flex:1; min-width:0; }
@@ -925,7 +934,6 @@ html.dark .model-cache-trend-rate-axis { fill:#b798ff; }
   color:inherit; font-size:18px; font-weight:600; line-height:1.35;
 }
 .authbrand .brandmark { width:32px; height:32px; border-radius:0; }
-.authbrand span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .auth-illustration {
   display:grid; grid-template-columns:minmax(0,1fr); place-items:center; align-content:center;
   gap:20px; padding-bottom:40px;
@@ -1583,7 +1591,6 @@ html.dark .model-cache-trend-rate-axis { fill:#b798ff; }
 .governance .rich-lines {white-space:pre-line}
 .governance .n-date-picker {min-width:0}
 .governance .ops-row .n-switch {flex-shrink:0}
-.brand > span[title] {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media(max-width:640px){
   .governance .ops-panel {padding:16px}
   .governance .ops-row:has(.n-switch) {flex-wrap:nowrap}
