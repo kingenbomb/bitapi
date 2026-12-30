@@ -38,7 +38,7 @@ pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
 }
 fn billing_summary(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
-    let g = group(c, u)?;
+    let g = keys::effective_group(c, u)?;
     let mut value = wallet::funds(c, uid)?;
     value["supported_models"] = json!(keys::priced_models(c)?(&g)?);
     for k in ["concurrency_limit", "limit_unit", "rate_multiplier"] {
@@ -164,14 +164,96 @@ fn latest_call_detail(c: &Connection, uid: Option<i64>, at: &Value) -> Result<Va
 pub fn overview(c: &Connection, u: &Value) -> Result<Value> {
     read_snapshot(c, |tx| overview_summary(tx, u))
 }
+
+// Match /keys without reading secrets, loading models or querying each key.
+fn key_counts(c: &Connection, uid: i64) -> Result<Value> {
+    let counts = rows(
+        c,
+        "SELECT k.route_group_id,m.team_id,count(*) total,
+            count(CASE WHEN k.status='active' AND (k.expires_at=0 OR k.expires_at>?)
+                AND (k.quota=0 OR k.used_quota<k.quota)
+                AND (x.key_id IS NULL OR m.team_id IS NOT NULL) THEN 1 END) active
+         FROM api_keys k LEFT JOIN team_keys x ON x.key_id=k.id
+         LEFT JOIN team_members m ON m.id=x.member_id AND m.user_id=k.user_id AND m.ended IS NULL
+         WHERE k.user_id=? GROUP BY k.route_group_id,m.team_id",
+        params![now(), uid],
+    )?;
+    let total: i64 = counts.iter().map(|r| int(&r["total"])).sum();
+    if counts.iter().all(|r| int(&r["active"]) == 0) {
+        return Ok(json!({"total":total,"active":0}));
+    }
+    let mut teams = HashMap::new();
+    if counts
+        .iter()
+        .any(|r| r["team_id"].is_i64() && int(&r["active"]) > 0)
+        && portal::site(c)?["features"]["teams"] == true
+    {
+        for payer in keys::team_payers(c, uid, 0, 0)? {
+            teams.insert(
+                int(&payer["team_id"]),
+                (int(&payer["id"]), payer["group_id"].as_i64()),
+            );
+        }
+    }
+    let groups = rows(
+        c,
+        "SELECT id,status,key_access,key_user_ids FROM groups WHERE status='active' ORDER BY id",
+        [],
+    )?;
+    let mut active = 0;
+    for row in counts {
+        let Some(gid) = row["route_group_id"].as_i64() else {
+            continue;
+        };
+        let eligible = if let Some(team) = row["team_id"].as_i64() {
+            let Some(&(owner, preferred)) = teams.get(&team) else {
+                continue;
+            };
+            let selected = groups
+                .iter()
+                .filter(|g| keys::selectable(g, owner))
+                .min_by_key(|g| (g["id"].as_i64() != preferred, g["key_access"] != "public"));
+            selected.is_some_and(|g| g["id"] == gid)
+        } else {
+            groups
+                .iter()
+                .any(|g| g["id"] == gid && keys::selectable(g, uid))
+        };
+        if eligible {
+            active += int(&row["active"]);
+        }
+    }
+    Ok(json!({"total":total,"active":active}))
+}
+
+#[test]
+fn overview_counts_current_key_grants_and_checks_team_payer_separately() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(
+        "INSERT INTO groups(id,name,key_access,key_user_ids) VALUES
+            (1,'open','public','[]'),(2,'private','exclusive','[2]');
+         INSERT INTO users(id,email,aff_code,password_hash,group_id) VALUES
+            (1,'member','M','-',1),(2,'owner','O','-',2);
+         INSERT INTO teams(id,name,owner_id,created) VALUES (1,'team',2,0);
+         INSERT INTO team_members(id,team_id,user_id,joined) VALUES (1,1,1,0);
+         INSERT INTO api_keys(id,user_id,key,status,route_group_id) VALUES
+            (1,1,'a','active',1),(2,1,'b','active',2),(3,1,'c','active',2),
+            (4,1,'d','revoked',1),(5,1,'e','active',NULL);
+         INSERT INTO team_keys(key_id,member_id) VALUES (3,1);",
+    )?;
+    assert_eq!(key_counts(&c, 1)?, json!({"total":5,"active":2}));
+    c.execute("UPDATE groups SET key_user_ids='[]' WHERE id=2", [])?;
+    assert_eq!(key_counts(&c, 1)?["active"], 1);
+    c.execute("UPDATE groups SET status='disabled' WHERE id=1", [])?;
+    assert_eq!(key_counts(&c, 1)?, json!({"total":5,"active":0}));
+    Ok(())
+}
+
 fn overview_summary(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
     let mut out = billing_summary(c, u)?;
-    let keys = one(
-        c,
-        "SELECT count(*) total,coalesce(sum(status='active' AND (expires_at=0 OR expires_at>?) AND (quota=0 OR used_quota<quota)),0) active FROM api_keys WHERE user_id=?",
-        params![now(), uid],
-    )?;
+    let keys = key_counts(c, uid)?;
     out["today"] = aggregate(c, &daily::window(Some(uid), today(), None), &[])?;
     out["total"] = aggregate(c, "usage_totals WHERE user_id=?", &[json!(uid)])?;
     let t = &out["total"];

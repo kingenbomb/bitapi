@@ -198,21 +198,23 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
         "s.group_id signup_group,s.limits signup_limits,g.id effective_id,g.concurrency_limit,
          (SELECT max(id) FROM staff_requests WHERE target_id=p.id AND state='approved') prior"
     };
-    let joins = if staff {
-        ""
+    let (effective, joins) = if staff {
+        (String::new(), "")
     } else {
-        "LEFT JOIN signup_defaults s ON s.user_id=p.id LEFT JOIN groups g ON g.id=p.effective_group"
+        (
+            format!(", {}", keys::EFFECTIVE_GROUPS),
+            "LEFT JOIN signup_defaults s ON s.user_id=p.id LEFT JOIN effective e ON e.id=p.id LEFT JOIN groups g ON g.id=e.gid",
+        )
     };
     let list = rows(
         &tx,
         &format!(
-            "WITH page AS (SELECT u.id,email,status,role,group_id,CASE WHEN plan_group_id IS NOT NULL
-             AND (coalesce(plan_expires_at,0)=0 OR plan_expires_at>?4) THEN plan_group_id ELSE group_id END effective_group
-             {filter} ORDER BY u.id DESC LIMIT 30 OFFSET ?3)
+            "WITH page AS (SELECT u.id,email,status,role,group_id
+             {filter} ORDER BY u.id DESC LIMIT 30 OFFSET ?3){effective}
              SELECT p.*,a.profiles,coalesce(a.revision,0) revision,{fields}
              FROM page p LEFT JOIN staff_access a ON a.user_id=p.id {joins} ORDER BY p.id DESC"
         ),
-        params![q, team, cx.page().1,now()],
+        params![q, team, cx.page().1],
     )?;
     let mut by_owner = HashMap::<i64, Vec<Value>>::new();
     let source = if staff {
@@ -245,9 +247,6 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
             let version = version_of(&u, &source, &keys);
             let mail = text(&u["email"]);
             let (local, domain) = mail.split_once('@').unwrap_or(("", ""));
-            if u["effective_id"].is_null() {
-                return Err(Error::forbidden("用户分组不存在"));
-            }
             let mut item = json!({"id":uid,"email":format!("{}***@{}",local.chars().take(2).collect::<String>(),domain),
                 "concurrency":u["concurrency_limit"],"group_id":u["effective_id"],"status":u["status"],"keys":keys,
                 "signup_group":u["signup_group"],"signup_limits":decode(&u["signup_limits"],Value::Null),
@@ -267,7 +266,10 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
     Ok(data)
 }
 fn validate(c: &Connection, uid: i64, actor: i64, action: &str, expected: &str) -> Result<()> {
-    if !matches!(action, "issue_key" | "restore" | "freeze") {
+    if action == "issue_key" {
+        return Err(Error::bad("请用户在 API 密钥页自行选择分组并创建密钥"));
+    }
+    if !matches!(action, "restore" | "freeze") {
         return Err(Error::bad("无效操作"));
     }
     if uid == actor || version(c, uid, actor)? != expected {
@@ -285,11 +287,6 @@ fn validate(c: &Connection, uid: i64, actor: i64, action: &str, expected: &str) 
         }
     {
         return Err(Error::conflict("账号状态与申请动作不匹配"));
-    }
-    if action == "issue_key"
-        && scalar(c, "SELECT count(*) FROM api_keys WHERE user_id=?", [uid])? > 0
-    {
-        return Err(Error::conflict("仅支持首次签发"));
     }
     Ok(())
 }
@@ -334,22 +331,19 @@ fn decide(c: &Connection, reviewer: i64, id: i64, b: &Value) -> Result<Value> {
         }
         let action = text(&request["action"]);
         validate(c, uid, actor, action, text(&request["version"]))?;
-        let label = if action == "issue_key" {
-            c.execute("INSERT INTO api_keys(user_id,key,name,status,expires_at,created_at) VALUES(?,?,'首次签发','active',0,?)",
-                params![uid,format!("sk-{}",auth::random_hex::<32>()),now()])?;
-            "首次签发密钥"
-        } else {
-            let freeze = action == "freeze";
+        let freeze = action == "freeze";
+        c.execute(
+            "UPDATE users SET status=? WHERE id=?",
+            params![if freeze { "disabled" } else { "active" }, uid],
+        )?;
+        let label = if freeze {
             c.execute(
-                "UPDATE users SET status=? WHERE id=?",
-                params![if freeze { "disabled" } else { "active" }, uid],
+                "UPDATE personal_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
+                params![now(), uid],
             )?;
-            if freeze {
-                c.execute("UPDATE personal_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",params![now(),uid])?;
-                "冻结账号"
-            } else {
-                "恢复账号"
-            }
+            "冻结账号"
+        } else {
+            "恢复账号"
         };
         c.execute(
             "INSERT INTO personal_events(user_id,actor_id,action,item,at) VALUES(?,?,?,?,?)",

@@ -23,6 +23,7 @@ const DB_SLOTS: usize = 8;
 const REPORT_SLOTS: usize = 3;
 const REPORT_CAPACITY: usize = 128;
 const BOOKING_CAPACITY: usize = 128;
+const KEY_GROUP_CUTOVER: &str = "api_key_group_cutover_v1";
 
 #[derive(Clone)]
 pub struct Db {
@@ -88,7 +89,8 @@ impl Db {
                     tx.execute_batch(INDEXED_USAGE)?;
                     tx.execute_batch(crate::edition::current().schema)?;
                 }
-                tx.execute("INSERT INTO groups(name,supported_models,billing_policy,concurrency_limit,is_default,created_at) VALUES(?,'[\"*\"]','free',20,1,?)",params![group,now()])?;
+                tx.execute("INSERT INTO groups(name,supported_models,key_access,billing_policy,concurrency_limit,is_default,created_at) VALUES(?,'[\"*\"]','public','free',20,1,?)",params![group,now()])?;
+                put_setting(tx, KEY_GROUP_CUTOVER, &json!(true))?;
                 put_setting(tx, "pool_usage_tracking_since", &json!(now()))?;
                 Self::install_reports(tx)
             })?;
@@ -110,7 +112,6 @@ impl Db {
                 c.prepare(sql)?;
             }
             write(&c, |tx| {
-                // Existing groups remain assignment-only and existing keys follow their owner.
                 for (table, columns) in [
                     ("channels", &[("param_override", "TEXT")][..]),
                     (
@@ -127,7 +128,7 @@ impl Db {
                     (
                         "groups",
                         &[
-                            ("key_access", "TEXT NOT NULL DEFAULT 'assigned'"),
+                            ("key_access", "TEXT NOT NULL DEFAULT 'exclusive'"),
                             ("key_user_ids", "TEXT NOT NULL DEFAULT '[]'"),
                         ][..],
                     ),
@@ -190,6 +191,51 @@ impl Db {
             bookings: Arc::new(Semaphore::new(writers)),
             booking_queue: Arc::new(Semaphore::new(BOOKING_CAPACITY)),
         })
+    }
+    // The marker travels with settings during a database import. Claim it and
+    // retire the old credentials in the same transaction, before serving traffic.
+    pub(crate) fn upgrade_key_groups(tx: &Connection) -> Result<()> {
+        if tx.execute(
+            "INSERT INTO settings(key,value) VALUES(?,'true') ON CONFLICT(key) DO NOTHING",
+            [KEY_GROUP_CUTOVER],
+        )? == 0
+        {
+            return Ok(());
+        }
+        if tx.is_postgres() {
+            tx.execute_batch("ALTER TABLE groups ALTER COLUMN key_access SET DEFAULT 'exclusive'")?;
+        } else if scalar(
+            tx,
+            "SELECT count(*) FROM pragma_table_info('groups') WHERE name='key_access' AND dflt_value=?",
+            ["'assigned'"],
+        )? != 0
+        {
+            // SQLite cannot change a column default in place. Keep the table,
+            // including all group IDs referenced by historical rows.
+            tx.execute_batch(
+                "ALTER TABLE groups RENAME COLUMN key_access TO legacy_key_access;
+                 ALTER TABLE groups ADD COLUMN key_access TEXT NOT NULL DEFAULT 'exclusive';
+                 UPDATE groups SET key_access=legacy_key_access;
+                 ALTER TABLE groups DROP COLUMN legacy_key_access;",
+            )?;
+        }
+        // Old assignment-only groups had no individual grants. Never turn a
+        // stale list from an inactive access mode into a new entitlement.
+        tx.execute(
+            "UPDATE groups SET key_access='exclusive',key_user_ids='[]' WHERE key_access='assigned'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE groups SET listed=0 WHERE listed<>0 OR listed IS NULL",
+            [],
+        )?;
+        // Keep IDs, bindings and quota history. Only a display suffix survives.
+        tx.execute(
+            "UPDATE api_keys SET status='revoked', key=? || ':' || CAST(id AS TEXT) || ':' ||
+             CASE WHEN length(key)>14 THEN substr(key,length(key)-3,4) ELSE '****' END",
+            [format!("revoked:{}", crate::auth::random_hex::<16>())],
+        )?;
+        Ok(())
     }
     pub(crate) fn install_reports(c: &Connection) -> Result<()> {
         c.execute_batch(&crate::storage::indexes::definitions(c.is_postgres()))?;
@@ -458,23 +504,6 @@ pub(crate) fn apply_user_rate(c: &Connection, g: &mut Value, uid: i64) -> Result
     Ok(())
 }
 
-pub fn group(c: &Connection, u: &Value) -> Result<Value> {
-    let expiry = u["plan_expires_at"].as_i64().unwrap_or(0);
-    let gid = if (expiry == 0 || expiry > now()) && u["plan_group_id"].is_i64() {
-        &u["plan_group_id"]
-    } else {
-        &u["group_id"]
-    };
-    let mut g = one(c, "SELECT * FROM groups WHERE id=?", [gid.as_i64()])?;
-    if g.is_null() {
-        return Err(Error::forbidden("用户分组不存在"));
-    }
-    g.as_object_mut().unwrap().remove("key_user_ids");
-    g.as_object_mut().unwrap().remove("supported_models");
-    apply_user_rate(c, &mut g, int(&u["id"]))?;
-    Ok(g)
-}
-
 // JSON strings in dynamic filters are SQL text, not quoted JSON documents.
 pub fn bind(v: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
@@ -493,6 +522,105 @@ pub fn bind(v: &Value) -> rusqlite::types::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_cutover_revokes_legacy_keys_once_and_preserves_history() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("groups.db");
+        let db = Db::open(&path, "seed")?;
+        db.startup(|c| {
+            assert_eq!(setting(c, KEY_GROUP_CUTOVER, Value::Null)?, true);
+            assert_eq!(one(c, "SELECT key_access FROM groups", [])?["key_access"], "public");
+            c.execute("INSERT INTO groups(name) VALUES('new')", [])?;
+            assert_eq!(one(c, "SELECT key_access FROM groups WHERE id=2", [])?["key_access"], "exclusive");
+            // Recreate the previous column default and an unmarked database.
+            c.execute("DELETE FROM settings WHERE key=?", [KEY_GROUP_CUTOVER])?;
+            c.execute_batch(
+                "ALTER TABLE groups DROP COLUMN key_access;
+                 ALTER TABLE groups ADD COLUMN key_access TEXT NOT NULL DEFAULT 'assigned';
+                 UPDATE groups SET key_user_ids='[1]',listed=1,price=9,duration_hours=24 WHERE id=1;
+                 UPDATE groups SET key_access='exclusive',key_user_ids='[1]',rate_multiplier=0.25 WHERE id=2;
+                 INSERT INTO groups(name,key_access,listed) VALUES('open','public',1);
+                 INSERT INTO users(id,email,password_hash,aff_code,group_id) VALUES(1,'test@example.invalid','mock','abc',1);
+                 INSERT INTO api_keys(id,user_id,key,status,route_group_id,used_quota) VALUES
+                   (1,1,'sk-legacy-personal-1234','active',2,0.5),
+                   (2,1,'short','disabled',NULL,0),
+                   (3,1,'sk-legacy-team-1234','active',NULL,0);
+                 INSERT INTO teams(id,name,owner_id,created) VALUES(1,'team',1,1);
+                 INSERT INTO team_members(id,team_id,user_id,joined) VALUES(1,1,1,1);
+                 INSERT INTO team_keys(key_id,member_id) VALUES(3,1);
+                 INSERT INTO subscription_keys(key_id,user_id,subscription_id) VALUES(1,1,7);
+                 INSERT INTO usage_logs(user_id,api_key_id,actual_cost,created_at) VALUES(1,1,0.5,1);
+                 CREATE TRIGGER interrupt_cutover BEFORE UPDATE OF key ON api_keys
+                 BEGIN SELECT RAISE(ABORT,'simulated failure'); END;",
+            )?;
+            put_setting(c, "group_user_rates:2", &json!({"1":0.125}))
+        })?;
+        drop(db);
+
+        // Opening the DB for startup checks must not perform the cutover.
+        let db = Db::open(&path, "seed")?;
+        db.startup(|c| {
+            assert_eq!(setting(c, KEY_GROUP_CUTOVER, Value::Null)?, Value::Null);
+            assert_eq!(
+                scalar(c, "SELECT count(*) FROM api_keys WHERE status='active'", [])?,
+                2
+            );
+            Ok(())
+        })?;
+        assert!(db.startup(|c| write(c, Db::upgrade_key_groups)).is_err());
+        drop(db);
+        let c = Connection::open(&path)?;
+        assert_eq!(setting(&c, KEY_GROUP_CUTOVER, Value::Null)?, Value::Null);
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM groups WHERE listed=1", [])?,
+            2
+        );
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM groups WHERE key_access='assigned'",
+                []
+            )?,
+            1
+        );
+        c.execute_batch("DROP TRIGGER interrupt_cutover")?;
+        drop(c);
+
+        let db = Db::open(&path, "seed")?;
+        let retired = db.startup(|c| {
+            write(c, Db::upgrade_key_groups)?;
+            let keys = rows(c, "SELECT id,key,status FROM api_keys ORDER BY id", [])?;
+            assert_eq!(keys.len(), 3);
+            for (k, suffix) in keys.iter().zip(["1234", "****", "1234"]) {
+                assert_eq!(k["status"], "revoked");
+                let key = k["key"].as_str().unwrap();
+                assert!(key.starts_with("revoked:") && key.ends_with(suffix));
+                assert!(!key.contains("legacy") && !key.contains("short"));
+            }
+            assert_eq!(scalar(c, "SELECT count(*) FROM api_keys k
+                JOIN usage_logs u ON u.api_key_id=k.id
+                JOIN subscription_keys s ON s.key_id=k.id
+                WHERE k.id=1 AND k.route_group_id=2 AND k.used_quota=0.5 AND u.actual_cost=0.5 AND s.subscription_id=7", [])?, 1);
+            assert_eq!(scalar(c, "SELECT member_id FROM team_keys WHERE key_id=3", [])?, 1);
+            assert_eq!(scalar(c, "SELECT count(*) FROM groups WHERE listed<>0", [])?, 0);
+            assert_eq!(scalar(c, "SELECT count(*) FROM groups WHERE id=1 AND key_access='exclusive' AND key_user_ids='[]' AND price=9 AND duration_hours=24", [])?, 1);
+            assert_eq!(scalar(c, "SELECT count(*) FROM groups WHERE id=2 AND key_access='exclusive' AND key_user_ids='[1]' AND rate_multiplier=0.25", [])?, 1);
+            assert_eq!(user_rates(c, 2)?, json!({"1":0.125}));
+            assert_eq!(one(c, "SELECT key_access FROM groups WHERE id=3", [])?["key_access"], "public");
+            c.execute("INSERT INTO groups(name) VALUES('after')", [])?;
+            assert_eq!(one(c, "SELECT key_access FROM groups WHERE id=4", [])?["key_access"], "exclusive");
+            c.execute("INSERT INTO api_keys(user_id,key,route_group_id) VALUES(1,'sk-new',3)", [])?;
+            Ok(keys)
+        })?;
+        drop(db);
+        Db::open(&path, "seed")?.startup(|c| {
+            write(c, Db::upgrade_key_groups)?;
+            assert_eq!(rows(c, "SELECT id,key,status FROM api_keys WHERE id<=3 ORDER BY id", [])?, retired);
+            assert_eq!(scalar(c, "SELECT count(*) FROM api_keys WHERE key='sk-new' AND status='active' AND route_group_id=3", [])?, 1);
+            Ok(())
+        })
+    }
 
     #[tokio::test]
     async fn reports_share_only_in_flight_work_and_cannot_starve_settlement() -> Result<()> {

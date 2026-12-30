@@ -370,7 +370,7 @@ impl TestSite {
             .await;
         assert!((preview["impacts"][0]["after"]["amount"].as_f64().unwrap() - 0.30).abs() < 1e-9);
         s.post("admin/pricing", rule).await;
-        let key=s.post("keys",json!({"name":"demo-user","allowed_models":["local"],"allowed_ips":["127.0.0.1/32"]})).await;
+        let key=s.post("keys",json!({"name":"demo-user","route_group_id":1,"allowed_models":["local"],"allowed_ips":["127.0.0.1/32"]})).await;
         s.key = key["key"].as_str().unwrap().to_owned();
         s.app.db.run(|c|{
             db::write(c,|tx|{
@@ -415,6 +415,213 @@ fn close(v: &Value, n: f64) {
 }
 
 #[tokio::test]
+async fn personal_keys_require_an_explicit_live_grant_even_with_an_account_group() {
+    let s = TestSite::new().await;
+    let post = |path: &str, body: Value| {
+        s.client
+            .post(format!("{}/api/{path}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+    };
+    let patch = |path: &str, body: Value| {
+        s.client
+            .patch(format!("{}/api/{path}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+    };
+    let old = json!({"name":"old","key_access":"assigned"});
+    assert_eq!(
+        post("admin/groups", old).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let private = s
+        .post(
+            "admin/groups",
+            json!({
+                "name":"private","key_access":"exclusive","status":"active"
+            }),
+        )
+        .await;
+    let id = private["id"].as_i64().unwrap();
+    let group = format!("admin/groups/{id}");
+    let bind = json!({"route_group_id":id});
+    let page = s.get("keys").await;
+    assert_eq!(page["route_groups"].as_array().unwrap().len(), 1);
+    assert_eq!(page["route_groups"][0]["key_access"], "public");
+    for body in [json!({"count":2}), json!({"route_group_id":null})] {
+        assert_eq!(
+            post("keys", body).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        post("keys", bind.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        patch("keys/1", bind.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        patch("keys/1", json!({"route_group_id":null}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let page = s.get("keys").await;
+    assert_eq!(page["stats"]["total"], 1);
+    assert_eq!(page["keys"][0]["route_group_id"], 1);
+    value(
+        patch(
+            &group,
+            json!({"expected_key_user_ids":[],"key_user_ids":[1]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(
+        s.get("keys").await["route_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == id && g["key_access"] == "exclusive")
+    );
+    value(patch("keys/1", bind.clone()).await.unwrap()).await;
+    let new_key = s.post("keys", bind).await;
+    assert_eq!(new_key["id"], 2);
+    value(
+        patch(
+            &group,
+            json!({"expected_key_user_ids":[1],"key_user_ids":[]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let page = s.get("keys").await;
+    assert_eq!(page["stats"]["active"], 0);
+    assert!(
+        page["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k["route_group_id"] == id && k["group_revoked"] == true)
+    );
+    assert_eq!(
+        s.call("grant-removed", "hi", false, 10)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    let replace = json!({"status":"disabled","route_group_id":id});
+    assert_eq!(
+        patch("keys/2", replace).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    value(patch("keys/2", json!({"status":"disabled"})).await.unwrap()).await;
+    assert_eq!(
+        patch("keys/2", json!({"status":"active"}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    value(
+        patch(
+            &group,
+            json!({"expected_key_user_ids":[],"key_user_ids":[1]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let page = s.get("keys").await;
+    assert_eq!(page["stats"]["active"], 1);
+    assert_eq!(page["keys"][0]["id"], 2);
+    assert_eq!(page["keys"][0]["status"], "disabled");
+    assert_eq!(page["keys"][0]["route_group_id"], id);
+    // An inactive legacy assignment cannot block the explicitly selected public route.
+    s.app
+        .db
+        .run(move |c| {
+            db::write(c, |tx| {
+                tx.execute("UPDATE groups SET status='disabled' WHERE id=?", [id])?;
+                tx.execute("UPDATE users SET group_id=? WHERE id=1", [id])?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    value(patch("keys/1", json!({"route_group_id":1})).await.unwrap()).await;
+    value(
+        s.call("public-route", "hi", false, 10)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    close(&s.get("billing").await["balance"], 0.7);
+}
+
+#[tokio::test]
+async fn revoked_keys_keep_usage_but_require_a_new_key() {
+    let mut s = TestSite::new().await;
+    value(
+        s.call("before-revoke", "hi", false, 10)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    s.app
+        .db
+        .run(|c| c.execute("UPDATE api_keys SET status='revoked' WHERE id=1", []))
+        .await
+        .unwrap();
+    let page = s.get("keys").await;
+    assert_eq!(page["stats"]["active"], 0);
+    assert_eq!(page["keys"][0]["status"], "revoked");
+    assert_eq!(page["keys"][0]["usage"]["requests"], 1);
+    close(&page["keys"][0]["used_quota"], 0.3);
+    assert!(!page.to_string().contains(&s.key));
+    for req in [
+        s.client.get(format!("{}/api/keys/1/reveal", s.root)),
+        s.client
+            .patch(format!("{}/api/keys/1", s.root))
+            .json(&json!({"status":"active","route_group_id":1})),
+    ] {
+        let response = req.bearer_auth(&s.admin).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.text().await.unwrap().contains(&s.key));
+    }
+    let key = s.post("keys", json!({"route_group_id":1})).await;
+    assert_ne!(key["key"], s.key);
+    assert_eq!(
+        s.call("old-revoked", "hi", false, 10)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    s.key = key["key"].as_str().unwrap().to_owned();
+    value(s.call("new-key", "hi", false, 10).send().await.unwrap()).await;
+    let page = s.get("keys").await;
+    assert_eq!(page["stats"]["active"], 1);
+    assert_eq!(page["keys"][1]["status"], "revoked");
+    close(&s.get("billing").await["balance"], 0.4);
+}
+
+#[tokio::test]
 async fn usage_and_keys_preserve_adjacent_large_ids_without_exposing_private_ids() {
     const FIRST: i64 = 1 << 53;
     let s = TestSite::new().await;
@@ -424,7 +631,7 @@ async fn usage_and_keys_preserve_adjacent_large_ids_without_exposing_private_ids
             db::write(c, |tx| {
                 for id in [FIRST - 1, FIRST, FIRST + 1] {
                     tx.execute(
-                        "INSERT INTO api_keys(id,user_id,key,name,created_at) VALUES(?,1,?,'fixture',?)",
+                        "INSERT INTO api_keys(id,user_id,key,name,created_at,route_group_id) VALUES(?,1,?,'fixture',?,1)",
                         rusqlite::params![id, format!("fixture-{id}"), bit_api::now()],
                     )?;
                     tx.execute(
@@ -536,7 +743,9 @@ async fn usage_and_keys_preserve_adjacent_large_ids_without_exposing_private_ids
         s.get(&format!("usage?api_key_id={FIRST}")).await["total"],
         1
     );
-    let created = s.post("keys", json!({"name":"batch","count":2})).await;
+    let created = s
+        .post("keys", json!({"name":"batch","count":2,"route_group_id":1}))
+        .await;
     assert_eq!(created["id"], FIRST + 2);
     assert_eq!(created["id_str"], (FIRST + 2).to_string());
     assert_eq!(created["key"], created["keys"][0]["key"]);
@@ -754,6 +963,91 @@ async fn admin_memberships_preserve_adjacent_ids_and_reject_stale_edits() {
     let bindings = s.get(&format!("admin/groups/{id}/bindings")).await;
     assert_eq!(bindings["users"].as_array().unwrap().len(), 1);
     assert_eq!(bindings["users"][0]["id"], a);
+}
+
+#[tokio::test]
+async fn exclusive_grants_check_additions_against_final_status() {
+    let s = adjacent_users().await;
+    let a = LARGE_USER - 1;
+    let b = LARGE_USER;
+    s.app
+        .db
+        .run(move |c| {
+            db::write(c, |tx| {
+                if tx.is_postgres() {
+                    tx.execute_batch(&format!(
+                        "SELECT setval(pg_get_serial_sequence('groups','id'),{a})"
+                    ))?;
+                } else {
+                    tx.execute("UPDATE sqlite_sequence SET seq=? WHERE name='groups'", [a])?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    let mut body = json!({"name":"disabled-group","key_access":"exclusive",
+        "status":"disabled","key_user_ids":[a.to_string()]});
+    let invalid = s
+        .client
+        .post(format!("{}/api/admin/groups", s.root))
+        .bearer_auth(&s.admin)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    body["key_user_ids"] = json!([]);
+    let group = s.post("admin/groups", body).await;
+    assert_eq!(group["id"], b);
+    assert_eq!(group["id_str"], b.to_string());
+    let patch = |body: Value| {
+        s.client
+            .patch(format!("{}/api/admin/groups/{b}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&body)
+            .send()
+    };
+    let first = json!([a.to_string()]);
+    let second = json!([b.to_string()]);
+    let initial = json!({"status":"active","expected_key_user_ids":[],"key_user_ids":first});
+    value(patch(initial).await.unwrap()).await;
+    s.app
+        .db
+        .run(move |c| {
+            db::write(c, |tx| {
+                tx.execute("UPDATE users SET status='deleted' WHERE id=?", [a])?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    // A form re-sends unchanged grants, including an account closed since authorization.
+    value(
+        patch(json!({"status":"disabled","key_user_ids":first}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let swapped = json!({"expected_key_user_ids":first,"key_user_ids":second});
+    assert_eq!(
+        patch(swapped).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let revoke = json!({"expected_key_user_ids":first,"key_user_ids":[]});
+    value(patch(revoke).await.unwrap()).await;
+    let stale = json!({"status":"active","expected_key_user_ids":first,"key_user_ids":second});
+    assert_eq!(patch(stale).await.unwrap().status(), StatusCode::CONFLICT);
+    let deleted = json!({"status":"active","expected_key_user_ids":[],"key_user_ids":first});
+    assert_eq!(
+        patch(deleted).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let enabled = json!({"status":"active","expected_key_user_ids":[],"key_user_ids":second});
+    value(patch(enabled).await.unwrap()).await;
+    let bindings = s.get(&format!("admin/groups/{b}/bindings")).await;
+    assert_eq!(bindings["users"].as_array().unwrap().len(), 1);
+    assert_eq!(bindings["users"][0]["id_str"], b.to_string());
 }
 
 #[tokio::test]
@@ -1546,9 +1840,9 @@ async fn exercise_local_meter_recovery(restart: bool, postgres: Option<url::Url>
                     "UPDATE groups SET billing_policy='balance';
                      INSERT INTO users(id,email,password_hash,group_id,aff_code,created_at)
                      VALUES(2,'other@example.org','-',1,'OTHER',unixepoch());
-                     INSERT INTO api_keys(user_id,key,name,created_at)
-                     VALUES(1,'sk-fixture-primary','primary',unixepoch()),
-                           (2,'sk-fixture-other','other',unixepoch());",
+                     INSERT INTO api_keys(user_id,key,name,created_at,route_group_id)
+                     VALUES(1,'sk-fixture-primary','primary',unixepoch(),1),
+                           (2,'sk-fixture-other','other',unixepoch(),1);",
                 )?;
                 tx.execute_batch(if tx.is_postgres() {
                     // Fail at commit, after the UPDATE has found its hold.
@@ -2461,6 +2755,94 @@ async fn team_member_fixture() -> (TestSite, String) {
     .await;
     s.key = team_key["key"].as_str().unwrap().to_owned();
     (s, token.to_owned())
+}
+
+#[tokio::test]
+async fn team_key_activation_requires_owner_and_current_payer_access() {
+    let (mut s, member_token) = team_member_fixture().await;
+    let vid = publish_plan(&s).await;
+    let quote = s
+        .post(
+            "checkout/quotes",
+            json!({
+                "kind":"purchase","version_id":vid,"provider":"balance","seat_member_id":2
+            }),
+        )
+        .await;
+    let path = format!(
+        "checkout/quotes/{}/confirm",
+        quote["quote_id"].as_str().unwrap()
+    );
+    assert_eq!(s.post(&path, json!({})).await["seat_user_id"], 2);
+    s.admin = member_token;
+    let change = |status: &str| {
+        s.client
+            .patch(format!("{}/api/keys/2", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"status":status}))
+            .send()
+    };
+    let create = || {
+        s.client
+            .post(format!("{}/api/teams/1/keys", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"name":"another"}))
+            .send()
+    };
+    // An active seat makes the member the payer. It cannot revive a team
+    // whose owner is disabled.
+    s.app
+        .db
+        .run(|c| c.execute("UPDATE users SET status='disabled' WHERE id=1", []))
+        .await
+        .unwrap();
+    let page = s.get("keys").await;
+    assert_eq!(page["keys"][0]["group_revoked"], true);
+    assert_eq!(page["stats"]["active"], 0);
+    assert_eq!(s.get("overview").await["keys"]["active"], 0);
+    assert_eq!(create().await.unwrap().status(), StatusCode::FORBIDDEN);
+    value(change("disabled").await.unwrap()).await;
+    assert_eq!(
+        change("active").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    s.app
+        .db
+        .run(|c| {
+            db::write(c, |tx| {
+                tx.execute("UPDATE users SET status='active' WHERE id=1", [])?;
+                tx.execute(
+                    "UPDATE groups SET key_access='exclusive',key_user_ids='[1]' WHERE id=1",
+                    [],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    // With a valid seat the grant must now belong to the member, not the owner.
+    assert_eq!(create().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        change("active").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.get("keys").await["keys"][0]["status"], "disabled");
+    s.app
+        .db
+        .run(|c| c.execute("UPDATE groups SET key_user_ids='[2]' WHERE id=1", []))
+        .await
+        .unwrap();
+    value(change("active").await.unwrap()).await;
+    assert_eq!(s.get("overview").await["keys"]["active"], 1);
+    value(
+        s.call("seat-restored", "hi", false, 30)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let plans = s.get("subscriptions").await;
+    assert_eq!(plans["items"][0]["records"][0]["source"], "subscription");
 }
 
 #[tokio::test]
@@ -3609,60 +3991,84 @@ async fn personal_code_and_commissions_obey_global_switch() {
 }
 
 #[tokio::test]
-async fn permanent_plan_cannot_be_purchased_twice() {
+async fn retired_group_cards_cannot_charge_or_grant_key_access() {
     let s = TestSite::new().await;
-    s.app.db.run(|c| {
-        c.execute("INSERT INTO groups(name,listed,price,duration_hours,created_at) VALUES('permanent',1,0.4,0,?)",[bit_api::now()])?;
-        Ok(())
-    }).await.unwrap();
-    let plan = json!({"group_id":2});
-    let result = s.post("plans/purchase", plan.clone()).await;
-    assert_eq!(result["expires_at"], 0);
-    let again = s
-        .client
-        .post(format!("{}/api/plans/purchase", s.root))
-        .bearer_auth(&s.admin)
-        .json(&plan)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(again.status(), StatusCode::CONFLICT);
-    close(&s.get("billing").await["balance"], 0.6);
-    assert_eq!(s.get("ledger?reason=plan").await["total"], 1);
+    // Fixtures represent existing purchases. Neither permanent nor time-limited
+    // cards may be bought, renewed or used to claim an exclusive group.
+    for (name, hours, paid) in [("permanent", 0_i64, 1), ("hourly", 24, 2)] {
+        let expiry = if hours == 0 {
+            0
+        } else {
+            bit_api::now() + hours * 3600 * paid
+        };
+        let gid = s
+            .app
+            .db
+            .run(move |c| {
+                db::write(c, |tx| {
+                    tx.execute(
+                        "INSERT INTO groups(name,listed,price,duration_hours,created_at,key_access)
+                 VALUES(?,1,0.25,?,?,'exclusive')",
+                        rusqlite::params![name, hours, bit_api::now()],
+                    )?;
+                    Ok(tx.last_insert_rowid())
+                })
+            })
+            .await
+            .unwrap();
+        let buy = || {
+            s.client
+                .post(format!("{}/api/plans/purchase", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({"group_id":gid}))
+                .send()
+        };
+        assert_eq!(buy().await.unwrap().status(), StatusCode::FORBIDDEN);
+        s.app.db.run(move |c| db::write(c, |tx| {
+            for index in 0..paid {
+                tx.execute(
+                    "INSERT INTO credit_ledger(user_id,amount,reason,idem_key,balance_after,created_at)
+                     SELECT 1,-0.25,'plan',?,sum(amount)-0.25,? FROM credit_ledger WHERE user_id=1",
+                    rusqlite::params![format!("legacy-{gid}-{index}"),bit_api::now()],
+                )?;
+            }
+            tx.execute(
+                "UPDATE users SET plan_group_id=?,plan_expires_at=?,
+                 balance=(SELECT sum(amount) FROM credit_ledger WHERE user_id=1) WHERE id=1",
+                [gid, expiry],
+            )?;
+            Ok(())
+        })).await.unwrap();
+        assert_eq!(buy().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let plans = s.get("plans").await;
+        assert_eq!(plans["plans"], json!([]));
+        assert_eq!(plans["current"]["active"], true);
+        assert_eq!(plans["current"]["name"], name);
+        assert_eq!(plans["current"]["expires_at"], expiry);
+        let page = s.get("keys").await;
+        assert_eq!(page["route_groups"].as_array().unwrap().len(), 1);
+        assert_eq!(page["route_groups"][0]["id"], 1);
+        assert_eq!(
+            s.client
+                .post(format!("{}/api/keys", s.root))
+                .bearer_auth(&s.admin)
+                .json(&json!({"route_group_id":gid}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    close(&s.get("billing").await["balance"], 0.25);
+    let entry = s.get("ledger?reason=plan").await;
+    assert_eq!(entry["total"], 3);
+    assert_eq!(entry["entries"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]
-async fn duration_cards_and_redacted_audit() {
+async fn redacted_code_audit() {
     let s = TestSite::new().await;
-    s.app.db.run(|c|{
-        c.execute("INSERT INTO groups(name,listed,price,duration_hours,created_at) VALUES('hourly',1,0.4,24,?)",[bit_api::now()])?;
-        Ok(())
-    }).await.unwrap();
-    let plans = s.get("plans").await;
-    assert!(plans["current"].is_null());
-    assert_eq!(plans["plans"][0]["name"], "hourly");
-    let buy = || s.post("plans/purchase", json!({"group_id":2}));
-    let result = buy().await;
-    close(&result["balance"], 0.6);
-    let expiry = result["expires_at"].as_i64().unwrap();
-    assert_eq!(s.get("plans").await["current"]["active"], true);
-    s.app
-        .db
-        .run(|c| {
-            c.execute(
-                "UPDATE credit_ledger SET idem_key='prior' WHERE reason='plan'",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let renew = buy().await;
-    close(&renew["balance"], 0.2);
-    assert_eq!(renew["expires_at"], expiry + 86400);
-    let entry = s.get("ledger?reason=plan").await;
-    assert_eq!(entry["total"], 2);
-    assert_eq!(entry["entries"].as_array().unwrap().len(), 2);
     let code = s
         .post("admin/codes", json!({"type":"balance","value":1,"count":1}))
         .await["codes"][0]
@@ -4340,7 +4746,10 @@ async fn multipart_transcription_and_price_visibility() {
     )
     .await;
     s.key = s
-        .post("keys", json!({"name":"audio","allowed_models":["asr"]}))
+        .post(
+            "keys",
+            json!({"name":"audio","route_group_id":1,"allowed_models":["asr"]}),
+        )
         .await["key"]
         .as_str()
         .unwrap()
@@ -4508,7 +4917,7 @@ async fn catalog_plaza_notice_is_scoped_versioned_and_independent_of_prices() {
 }
 
 #[tokio::test]
-async fn catalog_snapshots_public_plan_and_window_without_prebilling() {
+async fn catalog_snapshots_group_notice_and_window_without_exposing_old_plan_copy() {
     let s = TestSite::new().await;
     s.app
         .db
@@ -4516,6 +4925,10 @@ async fn catalog_snapshots_public_plan_and_window_without_prebilling() {
             c.execute(
                 "UPDATE groups SET listed=1,notes='Plan details',rate_multiplier=0.25 WHERE id=1",
                 [],
+            )?;
+            c.execute(
+                "INSERT INTO settings(key,value) VALUES('group_plaza_notice:1',?)",
+                [json!("Group notice").to_string()],
             )?;
             c.execute(
                 "UPDATE model_pricing SET price_rules=? WHERE model_pattern='local'",
@@ -4526,7 +4939,8 @@ async fn catalog_snapshots_public_plan_and_window_without_prebilling() {
         .await
         .unwrap();
     let page = s.get("models").await;
-    assert_eq!(page["group_description"], "Plan details");
+    assert!(page["group_description"].is_null());
+    assert_eq!(page["plaza_notice"], "Group notice");
     close(&page["base_rate_multiplier"], 0.25);
     close(&page["rate_multiplier"], 0.25);
     let model = &page["data"][0];
@@ -4549,15 +4963,19 @@ async fn catalog_snapshots_public_plan_and_window_without_prebilling() {
     )
     .await;
     assert!(guest["group_description"].is_null());
+    assert!(guest["plaza_notice"].is_null());
     s.app
         .db
         .run(|c| {
             c.execute("UPDATE groups SET listed=0 WHERE id=1", [])?;
+            c.execute("DELETE FROM settings WHERE key='group_plaza_notice:1'", [])?;
             Ok(())
         })
         .await
         .unwrap();
-    assert!(s.get("models").await["group_description"].is_null());
+    let cleared = s.get("models").await;
+    assert!(cleared["group_description"].is_null());
+    assert_eq!(cleared["plaza_notice"], "");
 }
 
 #[tokio::test]
@@ -4626,6 +5044,15 @@ async fn staff_approval_rechecks_assignment_and_target() {
     let entry = value(read("customers?q=customer").send().await.unwrap()).await;
     assert_eq!(entry["items"][0]["email"], "cu***@example.org");
     let version = &entry["items"][0]["version"];
+    let issue = s
+        .client
+        .post(format!("{}/api/ops/requests", s.root))
+        .bearer_auth(&agent)
+        .json(&json!({"target_id":3,"version":version,"action":"issue_key","note":"test"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issue.status(), StatusCode::BAD_REQUEST);
     assert_eq!(value(apply(version).send().await.unwrap()).await["id"], 1);
     assert_eq!(
         apply(version).send().await.unwrap().status(),
@@ -5577,7 +6004,9 @@ async fn ordinary_channel_probes_respect_each_contributions_verified_models() {
         json!({"model_pattern":"other","billing_mode":"per_request","per_request_price":0.01}),
     )
     .await;
-    let key = s.post("keys", json!({"name":"check-donations"})).await;
+    let key = s
+        .post("keys", json!({"name":"check-donations","route_group_id":1}))
+        .await;
     let key = key["key"].as_str().unwrap();
     let other = || {
         s.client
@@ -6611,7 +7040,7 @@ async fn native_authorization_single_use_and_streaming() {
     let other = s
         .post(
             "keys",
-            json!({"name":"separate","allowed_models":["local"]}),
+            json!({"name":"separate","route_group_id":1,"allowed_models":["local"]}),
         )
         .await;
     for key in [
@@ -7661,7 +8090,10 @@ async fn response_session_websocket_follows_key_scope_and_billing() {
     .unwrap();
     socket.close(None).await.unwrap();
     let second = s
-        .post("keys", json!({"name":"second","allowed_models":["local"]}))
+        .post(
+            "keys",
+            json!({"name":"second","route_group_id":1,"allowed_models":["local"]}),
+        )
         .await;
     let follow = |key: &str| {
         s.client.post(format!("{}/v1/responses",s.root)).bearer_auth(key).json(&json!({"model":"local","input":"next","previous_response_id":id,"max_output_tokens":2}))
@@ -8087,7 +8519,7 @@ async fn mcp_external_process_uses_only_test_pool_and_sticky_session() {
         client
             .post(format!("{root}/api/keys"))
             .bearer_auth(login["token"].as_str().unwrap())
-            .json(&json!({"name":"test-mcp"}))
+            .json(&json!({"name":"test-mcp","route_group_id":1}))
             .send()
             .await
             .unwrap(),

@@ -30,7 +30,7 @@ CREATE TABLE announcement_reads (
 CREATE TABLE api_keys (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id       INTEGER NOT NULL,
-    key           TEXT NOT NULL UNIQUE,   -- sk- 前缀明文
+    key           TEXT NOT NULL UNIQUE,   -- sk- 前缀密钥，吊销后仅保留不可用的占位值
     name          TEXT,
     status        TEXT DEFAULT 'active',
     expires_at    INTEGER DEFAULT 0,      -- 0=永不过期
@@ -39,7 +39,7 @@ CREATE TABLE api_keys (
     used_quota    REAL DEFAULT 0,         -- 已消费(结算时累加,只增不减)
     allowed_models TEXT,                  -- JSON:密钥级模型白名单,空=跟随分组
     allowed_ips   TEXT,                   -- JSON:IP/CIDR 白名单,空=不限
-    route_group_id INTEGER REFERENCES groups(id), -- NULL follows the account or plan
+    route_group_id INTEGER REFERENCES groups(id), -- 旧密钥可能没有绑定分组
     created_at    INTEGER,
     FOREIGN KEY(user_id) REFERENCES users(id)
 );
@@ -144,7 +144,7 @@ CREATE TABLE groups (
     name              TEXT NOT NULL UNIQUE,
     rate_multiplier   REAL DEFAULT 1.0,
     supported_models  TEXT,            -- JSON: ["kg-*","xxx-yyy",...] 支持前缀通配
-    key_access        TEXT NOT NULL DEFAULT 'assigned',
+    key_access        TEXT NOT NULL DEFAULT 'exclusive',
     key_user_ids      TEXT NOT NULL DEFAULT '[]',
     billing_policy    TEXT DEFAULT 'free',  -- balance | quota | free
     concurrency_limit INTEGER DEFAULT 0,   -- 每用户同时处理的请求上限,0=不限
@@ -154,9 +154,8 @@ CREATE TABLE groups (
     limit_unit        TEXT DEFAULT 'requests',  -- requests | tokens
     is_default        INTEGER DEFAULT 0,
     status            TEXT DEFAULT 'active',
-    -- 订阅套餐(时长卡)。listed=0 的分组只是管理员分配用的内部档位,
-    -- 不出现在用户端可购列表里;duration_hours=0 表示不限时(买了永久有效)。
-    listed            INTEGER DEFAULT 0,   -- 是否上架售卖
+    -- 历史时长卡字段，分组不再上架售卖。
+    listed            INTEGER DEFAULT 0,
     price             REAL DEFAULT 0,      -- 售价(美元)
     duration_hours    INTEGER DEFAULT 0,   -- 有效时长(小时):1=小时卡 24=天卡 720=月卡
     notes             TEXT,                -- 卖点文案,展示在用户端套餐卡上
@@ -504,7 +503,7 @@ CREATE TABLE users (
     password_hash     TEXT NOT NULL,     -- pbkdf2 格式串
     role              TEXT DEFAULT 'user',   -- user | admin
     status            TEXT DEFAULT 'active',
-    group_id          INTEGER,               -- 当前套餐组
+    group_id          INTEGER,               -- 账户参考分组，不能单独授予访问权
     balance           REAL DEFAULT 0,        -- 账面余额(美元),credit_ledger 的投影
     total_spent       REAL DEFAULT 0,        -- 累计消费(美元)
     email_verified_at INTEGER DEFAULT 0,
@@ -512,10 +511,8 @@ CREATE TABLE users (
     avatar            TEXT,                  -- data URI,上限 20KB(前端压,后端硬校验)
     inviter_id        INTEGER,               -- 邀请人(一次性终身绑定)
     aff_code          TEXT NOT NULL UNIQUE,  -- 专属永久返佣码,不作为邀请制通行证
-    -- 当前订阅。为空 = 没买套餐,走 group_id(默认分组)按量计费。
-    -- 到期不靠定时任务改库,读的时候判断(见 effective_group_id):定时任务
-    -- 漏跑一次,用户就白用过期套餐,而且漏跑本身没人会发现。
-    plan_group_id     INTEGER,               -- 订阅的套餐组
+    -- 旧时长套餐仅保留历史关联，不再用于分组授权或密钥路由。
+    plan_group_id     INTEGER,               -- 历史套餐组
     plan_expires_at   INTEGER DEFAULT 0,     -- 到期 unix 秒,0=不限时
     created_at        INTEGER, password_changed_at INTEGER DEFAULT 0, totp_secret TEXT, totp_pending TEXT, totp_last_step INTEGER DEFAULT 0,
     FOREIGN KEY(group_id) REFERENCES groups(id),

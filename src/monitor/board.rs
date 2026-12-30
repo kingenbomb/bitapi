@@ -22,11 +22,24 @@ pub(super) fn routes(c: &Connection, u: &Value, cfg: &Value) -> Result<Vec<Route
     if cfg["visible"] != true || cfg["enabled"] != true {
         return Ok(vec![]);
     }
-    let viewer = int(&group(c, u)?["id"]);
+    let Some(viewer) = keys::effective_group(c, u)?["id"].as_i64() else {
+        return Ok(vec![]);
+    };
     let configured = categories::configured(c)?;
     let mut ids = BTreeSet::from([viewer]);
-    for (_, groups) in configured.iter().flatten() {
-        ids.extend(groups.iter().map(|(id, _)| *id));
+    // Configured categories expose the chosen group's name. A shared model
+    // or channel alone does not make that group visible to the viewer.
+    if let Some(entries) = &configured {
+        let requested: BTreeSet<_> = entries
+            .iter()
+            .flat_map(|(_, groups)| groups.iter().map(|(id, _)| *id))
+            .collect();
+        for g in catalog::groups(c)? {
+            let id = int(&g["id"]);
+            if requested.contains(&id) && keys::selectable(&g, int(&u["id"])) {
+                ids.insert(id);
+            }
+        }
     }
     let groups = categories::eligible(c, &ids)?;
     let Some((_, allowed)) = groups.get(&viewer) else {
@@ -268,6 +281,34 @@ pub(crate) fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_channel_does_not_make_an_exclusive_category_public() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("../schema.sql"))?;
+        c.execute_batch(
+            r#"INSERT INTO groups(id,name,key_access) VALUES (1,'One','public'),(2,'Two','exclusive');
+               INSERT INTO channels(name,base_url,models) VALUES ('left','https://example.invalid','["common"]');
+               INSERT INTO accounts(channel,identity,status,group_ids) VALUES ('left','a','active','[1,2]');
+               INSERT INTO model_pricing(model_pattern) VALUES ('common');"#,
+        )?;
+        categories::save(
+            &c,
+            &json!({"version":"0","categories":[{"name":"Custom","groups":[
+                {"group_id":"1","models":["common"]},{"group_id":"2","models":["common"]}
+            ]}]}),
+        )?;
+        let cfg = json!({"visible":true,"enabled":true});
+        let u = json!({"id":42,"group_id":2});
+        let visible = routes(&c, &u, &cfg)?;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].selection.as_ref().unwrap().1, 1);
+        c.execute("UPDATE groups SET key_user_ids='[42]' WHERE id=2", [])?;
+        assert_eq!(routes(&c, &u, &cfg)?.len(), 2);
+        c.execute("UPDATE groups SET key_user_ids='[]',status='disabled'", [])?;
+        assert!(routes(&c, &u, &cfg)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn channel_windows_and_history_do_not_mix_routes_or_count_future_probes() -> Result<()> {

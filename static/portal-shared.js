@@ -379,36 +379,6 @@
     return absTime(ts).slice(0, 10);
   }
 
-  /* 时长卡的三种文案。管理台与用户端都要用,放在共用层免得两边各写一套、
-     哪天改了口径只改一边。duration_hours=0 一律是「不限时」。 */
-  const planDur = (hours) => {
-    const n = Number(hours) || 0;
-    if (!n) return "不限时";
-    if (n % 720 === 0) return (n / 720) + " 个月";
-    if (n % 168 === 0) return (n / 168) + " 周";
-    if (n % 24 === 0) return (n / 24) + " 天";
-    return n + " 小时";
-  };
-  /* 卡种。按「一张卡管多久」分档,72 小时算天卡、240 小时算周卡。 */
-  const planKind = (hours) => {
-    const n = Number(hours) || 0;
-    if (!n) return "不限时卡";
-    if (n < 24) return "小时卡";
-    if (n < 168) return "天卡";
-    if (n < 720) return "周卡";
-    return "月卡";
-  };
-  /* 剩余时长。到期时间为 0 表示不限时;已过期给「已到期」而不是负数。 */
-  const planLeft = (expiresAt) => {
-    if (!expiresAt) return "不限时";
-    const s = expiresAt - Math.floor(Date.now() / 1000);
-    if (s <= 0) return "已到期";
-    if (s < 3600) return Math.ceil(s / 60) + " 分钟";
-    if (s < 86400) return Math.floor(s / 3600) + " 小时 " +
-      Math.floor((s % 3600) / 60) + " 分钟";
-    return Math.floor(s / 86400) + " 天 " + Math.floor((s % 86400) / 3600) + " 小时";
-  };
-
   const ST = {
     active: ["success", "启用"], disabled: ["error", "已禁用"],
     expired: ["warning", "已过期"], completed: ["success", "已完成"],
@@ -1301,7 +1271,7 @@
     ["registration", "注册登录设置", "user", "账号安全", "注册开关、邮箱注册、邀请码、登录与验证"],
     ["gateway", "网关服务", "server", "业务配置", "未指定输出上限时，每份回答在途预占的默认输出 Token 数"],
     ["endpoints", "API 端点", "network", "业务配置", "接入地址、默认端点与备用端点"],
-    ["defaults", "默认配置", "grid", "用户与权益", "新用户初始余额、默认分组、并发、RPM"],
+    ["defaults", "默认配置", "grid", "用户与权益", "新用户初始余额、并发、RPM"],
     ["verification", "验证码与人机验证", "shield", "账号安全", "Cloudflare CF Turnstile 登录、注册、发送验证码、找回密码、有效期、冷却和错误次数"],
     ["sms", "短信服务", "chat", "账号安全", "注册手机验证、阿里云短信、号码认证、腾讯云、Twilio、HTTPS 网关"],
     ["mail", "邮件与通知", "mail", "业务配置", "SMTP、客户提醒、邮件模板、测试发信、告警与记录"],
@@ -1435,7 +1405,7 @@
   }
   const OPS_NAV = [
     ["proxies", "代理池", "network", "运行管理", "管理代理地址、有效期和连通性，核对账号绑定"],
-    ["customers", "客户与密钥", "user", "业务处理", "查询客户状态，申请冻结、恢复或首次签发密钥"],
+    ["customers", "客户与密钥", "user", "业务处理", "查询客户与密钥状态，申请冻结或恢复账号"],
     ["requests", "操作复核", "doc", "业务处理", "跟踪申请结果，敏感操作需要另一名管理员确认"],
     ["funds", "钱包与结算", "wallet", "业务处理", "按账户或请求核对资金，查看预占、结算及资金申请"],
     ["desk", "工单与售后", "doc", "业务处理", "按职责查看待办、核实客户诉求和处理凭据"],
@@ -2201,7 +2171,6 @@
     msg: msg, dlg: dlg, copy: copy,
     nf: nf, usd: usd, kf: kf, fmt: fmt, MONO: MONO, SUBSTY: SUBSTY,
     absTime: absTime, dayTime: dayTime, relTime: relTime,
-    planDur: planDur, planKind: planKind, planLeft: planLeft,
     ST: ST, st: st, POLICY: POLICY, MODE: MODE, tag: tag, money: money,
     ANN_LEVEL: ANN_LEVEL, ANN_MODE: ANN_MODE,
     REASON: REASON, reasonOf: reasonOf,

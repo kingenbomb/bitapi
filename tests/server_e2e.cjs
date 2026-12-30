@@ -125,7 +125,7 @@ test('empty replies never settle as delivered, including finish-only SSE and nat
   const login={email:'delivery@example.org',password:'local-fixture-token'};
   const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:20,notes:'fixture'},token);
   for (const [model,chat_path] of [['chat','/chat/completions'],['native','/responses']]) {
@@ -133,7 +133,7 @@ test('empty replies never settle as delivered, including finish-only SSE and nat
       base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-'+model,account:{group_ids:[group.id]}},token);
     await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
   }
-  const {key}=await api('/api/keys',{name:'client',quota:20},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'client',quota:20},token);
   const send=async (id,model,stream,valid,native=false)=>{
     const body=native?{model,input:id,stream}:{model,messages:[{role:'user',content:id}],stream};
     const answer=await api(native?'/v1/responses':'/v1/chat/completions',body,key,
@@ -239,14 +239,14 @@ test('Chat meters missing dimensions independently and settles late usage once a
   const login={email:'chat-meter@example.org',password:'local-fixture-password'};
   const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
   await api('/api/admin/channels',{name:'chat-meter',models:['tokens'],base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'fixture',account:{group_ids:[group.id]}},token);
   await api('/api/admin/pricing',{model_pattern:'tokens',billing_mode:'token',
     input_price:3,output_price:10,cache_read_price:1},token);
-  const {key}=await api('/api/keys',{name:'chat-client',quota:10},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'chat-client',quota:10},token);
   const logs=async id=>(await api('/api/admin/usage?request_id='+id,null,token)).logs;
   const body={model:'tokens',messages:[{role:'user',content:'hello'}],max_tokens:12};
   for(const [id,counters] of [['input-only',input],['output-only',{completion_tokens:7}],['total-only',{total_tokens:10000}]]){
@@ -410,7 +410,7 @@ test('native Responses retain measured usage across cumulative events, errors an
   const login={email:'responses-usage@example.org',password:'local-fixture-token'};
   const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
   await api('/api/admin/channels',{name:'responses-provider',models:['tokens','once'],chat_path:'/responses',timeout:3,
@@ -418,7 +418,7 @@ test('native Responses retain measured usage across cumulative events, errors an
   await api('/api/admin/pricing',{model_pattern:'tokens',billing_mode:'token',
     input_price:3,output_price:10,cache_read_price:1},token);
   await api('/api/admin/pricing',{model_pattern:'once',billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'responses-client',quota:10},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'responses-client',quota:10},token);
   const logs=async id=>(await api('/api/admin/usage?request_id='+id,null,token)).logs;
   const send=async (id,stream,native)=>{
     mode=id;
@@ -577,7 +577,7 @@ test('in-band provider errors override partial Chat, translation, stream-require
   const login={email:'inband@example.org',password:'local-fixture-token'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
   for (const [model,chat_path] of [['chat','/chat/completions'],['native','/responses']]) {
@@ -585,7 +585,7 @@ test('in-band provider errors override partial Chat, translation, stream-require
       base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-'+model,account:{group_ids:[group.id]}},token);
     await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
   }
-  const {key}=await api('/api/keys',{name:'inband',quota:10},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'inband',quota:10},token);
   const send=async (id,endpoint,stream,error,model='chat',retryOutput=null)=>{
     const retry=retryOutput!==null;
     failure=error;
@@ -664,7 +664,7 @@ test('503 failover counts each rejected attempt once and backs off a failed half
     await api(channels+'/'+name+'/routing',{priority,weight:1},token,200,'PATCH');
   }
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'retry'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'retry'},token);
   const send=async (id,status=200)=>{
     await api('/v1/chat/completions',{model,messages:[{role:'user',content:id}]},key,
       status,'POST',{'X-Request-ID':id});
@@ -731,7 +731,7 @@ test('disconnect before upstream rejection settles the original attempt without 
     await api(channels+'/'+name+'/routing',{priority,weight:1},token,200,'PATCH');
   }
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'disconnect',quota:10},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'disconnect',quota:10},token);
   const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
   const pause=ms=>new Promise(r=>setTimeout(r,ms));
   try {
@@ -791,7 +791,7 @@ test('disconnect during a stalled 400 or 422 body frees the pinned account for i
     api_key:'fixture',account:{group_ids:[1]}},token);
   await api('/api/admin/pool/accounts/1',{concurrency:1,base_rpm:5},token,200,'PATCH');
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'waiter',quota:10},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'waiter',quota:10},token);
   const body=id=>({model,messages:[{role:'user',content:id}]});
   const headers=id=>({'x-session-id':'pinned','x-request-id':id});
   const send=id=>api(chat,body(id),key,200,'POST',headers(id));
@@ -863,7 +863,7 @@ test('stream-required retry rechecks the original account without spending a sec
     await api(channels+'/'+name+'/routing',{priority,weight:1},token,200,'PATCH');
   }
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'retry',quota:10},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'retry',quota:10},token);
   const edit=body=>api('/api/admin/pool/accounts/1',body,token,200,'PATCH');
   const send=(id,status)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:id}]},
     key,status,'POST',{'X-Request-ID':'retry-'+id});
@@ -926,7 +926,7 @@ test('half-open failover can reuse the channel and only a primary 503 preserves 
   assert.deepEqual(account_ids,[2,3]);
   for(const id of account_ids) await api('/api/admin/pool/accounts/'+id,account,token,200,'PATCH');
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'chain'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'chain'},token);
   const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
   try {
     const send=async (id,...statuses)=>{
@@ -985,18 +985,18 @@ test('missing output caps reserve each choice across keys and freeze the estimat
   const login={email:'reserve@example.org',password:'local-fixture-token'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,concurrency_limit:4},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1,concurrency_limit:4},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
   const model='reserve-chat',messages=[{role:'user',content:'x'}];
   await api('/api/admin/channels',{name:'reserve',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'fixture',account:{group_ids:[group.id],concurrency:4}},token);
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:100},token);
-  const {key:first}=await api('/api/keys',{name:'first',quota:1.7},token);
-  const {key:second}=await api('/api/keys',{name:'second'},token);
+  const {key:first}=await api('/api/keys',{route_group_id:group.id,name:'first',quota:1.7},token);
+  const {key:second}=await api('/api/keys',{route_group_id:group.id,name:'second'},token);
   const chat=(id,key,options={},code=200)=>api('/v1/chat/completions',{model,messages,...options},key,code,'POST',{'X-Request-ID':id});
   const bill=async id=>(await api('/api/wallet?query='+id,null,token)).items[0];
-  const {key:small}=await api('/api/keys',{name:'small',quota:0.01},token);
+  const {key:small}=await api('/api/keys',{route_group_id:group.id,name:'small',quota:0.01},token);
   await chat('first-short',second,{n:3},402);
   await chat('small-short',small,{},402);
   assert.equal(seen.length,0);
@@ -1069,7 +1069,7 @@ test('multi-output billing reserves the full limit and settles only delivered un
   const login={email:'multi@example.org',password:'local-fixture-token'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:24,notes:'fixture'},token);
   await api('/api/admin/channels',{name:'multi',models:['gpt-image-2','chat','tokens'],
@@ -1080,7 +1080,7 @@ test('multi-output billing reserves the full limit and settles only delivered un
     await api('/api/admin/pricing',{model_pattern,billing_mode:'per_request',per_request_price:2},token);
   }
   await api('/api/admin/pricing',{model_pattern:'tokens',billing_mode:'token',input_price:0,output_price:100},token);
-  const {key}=await api('/api/keys',{name:'user',quota:23},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'user',quota:23},token);
   const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
   const messages=[{role:'user',content:'hello'}];
   const costs=[];
@@ -1134,7 +1134,7 @@ test('failover rechecks disabled channels before dispatch and uses one hold', as
     await api('/api/admin/channels/'+name+'/routing',{priority,weight:1},token,200,'PATCH');
   }
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'retry'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'retry'},token);
   const request=api('/v1/chat/completions',{model,messages:[{role:'user',content:'hello'}]},key,
     200,'POST',{'X-Request-ID':'switch-route'});
   try {
@@ -1210,7 +1210,7 @@ test('failover rechecks busy original accounts across retries without replaying 
   await add('offline',2);
   await add('limited',1);
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'retry'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'retry'},token);
   const send=id=>api('/v1/chat/completions',{model,messages:[{role:'user',content:id}]},key,
     200,'POST',{'X-Request-ID':id,'X-Session-ID':id});
   const hold=send('hold');
@@ -1294,13 +1294,13 @@ async function meterRestart(t, {missing=false,lookup}={}) {
   const login={email:'meter@example.org',password:'local-meter-test'};
   const original=await start({...options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await original.api('/api/login',login);
-  const group=await original.api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await original.api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await original.api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await original.api('/api/admin/users/1/balance',{amount:1,notes:'fixture'},token);
   await original.api('/api/admin/channels',{name:'meter-provider',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'fixture',account:{group_ids:[group.id]}},token);
   await original.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
-  const {key}=await original.api('/api/keys',{name:'payer',quota:3},token);
+  const {key}=await original.api('/api/keys',{route_group_id:group.id,name:'payer',quota:3},token);
   const send=(api,credential,rid,status=200)=>api('/v1/chat/completions',{model,max_tokens:125,stream:true,
     ...(lookup?{store:true,metadata}:{}),
     messages:[{role:'user',content:credential===key?'private-payer':'private-other'}]},
@@ -1408,7 +1408,7 @@ async function meterRestart(t, {missing=false,lookup}={}) {
       await send(api,key,'blocked-'+boot,503);
       if(!boot){
         otherToken=await secondPayer(api);
-        const other=(await api('/api/keys',{name:'other'},otherToken)).key;
+        const other=(await api('/api/keys',{route_group_id:group.id,name:'other'},otherToken)).key;
         assert.match(await send(api,other,id),/\[DONE\]/);
       }
       const other=await api('/api/wallet?view=missing',null,otherToken);
@@ -1506,13 +1506,13 @@ for(const only of ['primary','local','rescue','remote']){
     const login={email:'admission@example.org',password:'local-admission-fixture'},model='admission-model';
     const {api}=await start({...options,...remote?.options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
     const {token}=await api('/api/login',login);
-    const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,concurrency_limit:8},token);
+    const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1,concurrency_limit:8},token);
     await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
     await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
     await api('/api/admin/channels',{name:'admission',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
       api_key:'fixture',account:{group_ids:[group.id],concurrency:8}},token);
     await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-    const {key}=await api('/api/keys',{name:'meter-admission',quota:5},token);
+    const {key}=await api('/api/keys',{route_group_id:group.id,name:'meter-admission',quota:5},token);
     const send=(rid,status=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:rid}]},
       key,status,'POST',{'X-Request-ID':rid});
     const journal=withDb(local,db=>db.prepare('SELECT id FROM journal').get().id);
@@ -1607,7 +1607,7 @@ async function meterRetryAdmission(t,limitedRemote=false){
   const login={email:'meter-retry@example.org',password:'local-retry-fixture'};
   const {api}=await start({...options,...remote?.options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
   const accounts=[];
@@ -1621,7 +1621,7 @@ async function meterRetryAdmission(t,limitedRemote=false){
     accounts.push(path);
   }
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'meter-retry',quota:5},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'meter-retry',quota:5},token);
   for(const [index,status] of (limitedRemote?[429]:[400,422,429]).entries()){
     const id='meter-retry-'+status;
     arrived=Promise.withResolvers();
@@ -1712,7 +1712,7 @@ test('meter lookup requires caller consent and rebinds on 429 failover', async t
   for(const model of new Set(routes.map(([,model])=>model))){
     await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
   }
-  const {key}=await api('/api/keys',{name:'marker'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'marker'},token);
   const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'),{readOnly:true});
   const hold=db.prepare('SELECT id,state,quote FROM wallet_holds WHERE user_id=1 AND request_id=?');
   const account=db.prepare('SELECT id FROM accounts WHERE channel=?');
@@ -1786,7 +1786,7 @@ test('storage admission blocks new usage without dropping billing data or writin
   await original.api('/api/admin/channels', {name:'storage-local', models:['demo'], base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'local-fixture',account:{group_ids:[1]}}, token);
   await original.api('/api/admin/pricing', {model_pattern:'demo',billing_mode:'token',input_price:1,output_price:2}, token);
-  const key = (await original.api('/api/keys', {name:'test'}, token)).key;
+  const key = (await original.api('/api/keys', {route_group_id:1,name:'test'}, token)).key;
   const body = {model:'demo',messages:[{role:'user',content:'fixture'}]};
   await original.api('/v1/chat/completions', body, key, 200, 'POST', {'X-Request-ID':'before'});
   const prior = (await original.api('/api/admin/usage?request_id=before', null, token)).logs;
@@ -1849,7 +1849,7 @@ test('upstream cache affinity, read accounting and measured coverage survive fai
   for(const id of imported.account_ids)await api('/api/admin/pool/accounts/'+id,account,token,200,'PATCH');
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0.3,output_price:1.2,
     cache_read_price:0.03,cache_write_price:0.3},token);
-  const key=(await api('/api/keys',{name:'fixture'},token)).key;
+  const key=(await api('/api/keys',{route_group_id:1,name:'fixture'},token)).key;
   const send=async (id,fields,stream=false)=>{
     report=fields;
     const answer=await api('/v1/chat/completions',{model,messages:[{role:'user',content:'fixed prefix '+id}],
@@ -1942,7 +1942,7 @@ test('upstream cache affinity binds both levels, queues before billing and obser
     await priority(name,1);
   }
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:1,output_price:2},token);
-  const key=(await api('/api/keys',{name:'conversation'},token)).key;
+  const key=(await api('/api/keys',{route_group_id:1,name:'conversation'},token)).key;
   const pathChat='/v1/chat/completions';
   const body=id=>({model,messages:[{role:'user',content:id}],max_tokens:16});
   const send=(id,thread='shared')=>api(pathChat,body(id),key,200,'POST',{'x-request-id':id,'x-session-id':thread});
@@ -2120,7 +2120,7 @@ test('cache switch subsidy preserves real usage, caps the net debit and survives
   const get=()=>api(config,null,token);
   const save=(revision,per_request_usd,daily_budget_usd,status=200,protection={})=>api(config,
     {revision,per_request_usd,daily_budget_usd,...protection},token,status,'PUT');
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:0.5,concurrency_limit:12},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:0.5,concurrency_limit:12},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
   const account={group_ids:[group.id],concurrency:8};
@@ -2130,7 +2130,7 @@ test('cache switch subsidy preserves real usage, caps the net debit and survives
   await api('/api/admin/pool/accounts/'+account_ids[0],account,token,200,'PATCH');
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:3,
     output_price:2,cache_read_price:1},token);
-  const {key}=await api('/api/keys',{name:'subsidy',quota:4},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'subsidy',quota:4},token);
   const log=async id=>(await api('/api/admin/usage?request_id='+id,null,token)).logs[0];
   const send=async(thread,id,read,reject=0,{prefix=thread,stream=false,status=200}={})=>{
     const messages=[{role:'user',content:'private-'+prefix}];
@@ -2473,7 +2473,7 @@ test('channel groups apply to new keys, bound individual edits and replace overr
   for(const route of ['/import/preview','/import'])assert.equal((await post(pool+route,file)).failed,1);
   assert.deepEqual((await row(a)).group_ids,[extra]);
   await post('/api/admin/pricing',{model_pattern:'alpha',billing_mode:'token',input_price:1,output_price:2});
-  const {key}=await post('/api/keys',{name:'consumer'});
+  const {key}=await post('/api/keys',{route_group_id:1,name:'consumer'});
   const chat=code=>api('/v1/chat/completions',{model:'alpha',messages:[{role:'user',content:'test'}]},key,code);
   await chat(503);
   await patch(west+'/routing',{priority:1,weight:2});
@@ -2578,7 +2578,7 @@ test('channel models bound every key and editing the channel resets only its own
   for(const model_pattern of ['alpha','beta','extra','new-model']) {
     await api('/api/admin/pricing',{model_pattern,billing_mode:'token',input_price:1,output_price:2},token);
   }
-  const {key}=await api('/api/keys',{name:'consumer'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'consumer'},token);
   const list=async()=>(await api('/v1/models',null,key)).data.map(m=>m.id);
   const chat=(model,status=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:'check'}]},key,status);
   assert.deepEqual(await list(),['alpha']);
@@ -3976,7 +3976,7 @@ async function nativeMeterRestart(t,stream,loseFinal=false,remoteMode) {
     BITAPI_GPT_TOKEN_URL:mock+'/token',BITAPI_GPT_MODELS:model};
   const site=await start({...options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await site.api('/api/login',login);
-  const group=await site.api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await site.api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await site.api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await site.api('/api/admin/users/1/balance',{amount:1,notes:'fixture'},token);
   const oauth='/api/admin/pool/oauth/gpt/';
@@ -3987,7 +3987,7 @@ async function nativeMeterRestart(t,stream,loseFinal=false,remoteMode) {
   const {account}=await site.api(oauth+'finish',{session_id,callback_url:callback.href},token);
   await site.api('/api/admin/pool/accounts/'+account.id,{group_ids:[group.id]},token,200,'PATCH');
   await site.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
-  const {key}=await site.api('/api/keys',{name:'native-meter',quota:remote?3:1},token);
+  const {key}=await site.api('/api/keys',{route_group_id:group.id,name:'native-meter',quota:remote?3:1},token);
   const request={model,stream,input:'private-prompt',max_output_tokens:125};
   const send=(api,rid,code=200)=>api('/v1/responses',request,key,code,'POST',{'X-Request-ID':rid});
   function read(file,sql,...args){
@@ -4361,7 +4361,7 @@ test('native GPT preserves HTTP caps and isolates unbounded usage from other wal
     BITAPI_GPT_BASE_URL:mock,BITAPI_GPT_BACKEND_URL:mock,BITAPI_GPT_AUTHORIZE_URL:mock+'/auth',
     BITAPI_GPT_TOKEN_URL:mock+'/token',BITAPI_GPT_MODELS:model});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,concurrency_limit:6},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1,concurrency_limit:6},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:1,notes:'fixture'},token);
   const oauth='/api/admin/pool/oauth/gpt/';
@@ -4372,8 +4372,8 @@ test('native GPT preserves HTTP caps and isolates unbounded usage from other wal
   const {account}=await api(oauth+'finish',{session_id,callback_url:callback.href},token);
   await api('/api/admin/pool/accounts/'+account.id,{group_ids:[group.id],concurrency:6},token,200,'PATCH');
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
-  const {key:a}=await api('/api/keys',{name:'a'},token);
-  const {key:b}=await api('/api/keys',{name:'b'},token);
+  const {key:a}=await api('/api/keys',{route_group_id:group.id,name:'a'},token);
+  const {key:b}=await api('/api/keys',{route_group_id:group.id,name:'b'},token);
   const send=(id,key,options={},code=200,compact=false)=>api('/v1/responses'+(compact?'/compact':''),
     {model,input:id,...options},key,code,'POST',{'X-Request-ID':id});
   const wallet=id=>api('/api/wallet?query='+id,null,token);
@@ -4429,7 +4429,7 @@ test('native GPT preserves HTTP caps and isolates unbounded usage from other wal
     await send('group-allowed-alternate-bounded',alternate,{max_tokens:10});
   });
   await api(groupPath,{limit_unit:'requests'},token,200,'PATCH');
-  const {key:limited}=await api('/api/keys',{name:'limited',quota:1},token);
+  const {key:limited}=await api('/api/keys',{route_group_id:group.id,name:'limited',quota:1},token);
   await block(2,()=>send('limited-open',limited),async()=>{
     await send('same-key',limited,{max_tokens:10},429);
     await send('other-key',b,{max_tokens:10});
@@ -4614,7 +4614,7 @@ test('paused models narrow scheduling without rewriting inherited or explicit se
   const account=pool+'/accounts/'+id;
   const select=model_routes=>api(account,{model_routes,group_ids:[1]},token,200,'PATCH');
   const policy=(model,paused)=>setModelAvailability(api,token,model,{disabled_channels:paused?['west']:[]});
-  const {key}=await api('/api/keys',{name:'visible'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'visible'},token);
   for(const model_pattern of ['alpha','beta'])
     await api('/api/admin/pricing',{model_pattern,billing_mode:'token',input_price:1,output_price:2},token);
   const check=async(routes,expected)=>{
@@ -4692,7 +4692,7 @@ test('legacy key selections survive reads, copies and catalog-only changes witho
   const account=async id=>(await api(pool+id,null,token)).account;
   const copy=async id=>(await api(pool+id+'/duplicate',{identity:'copy-'+id,pool_kind:'key'},token)).account;
   const bind=(id,group_ids)=>api(pool+id,{group_ids},token,200,'PATCH');
-  const {key}=await api('/api/keys',{name:'fixture'},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'fixture'},token);
   for(const model_pattern of config.models)
     await api('/api/admin/pricing',{model_pattern,billing_mode:'token',input_price:1,output_price:2},token);
   const chat=(model,code=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:'call '+calls.length}]},key,code);
@@ -5128,7 +5128,7 @@ test('model CRUD keeps explicit Key routes, grants, prices and past usage consis
   await post(create,'POST',409);
   await price(source);
   await price('other');
-  const key=(await api('/api/keys',{name:'consumer'},token)).key;
+  const key=(await api('/api/keys',{route_group_id:gid,name:'consumer'},token)).key;
   const list=async()=> (await api('/v1/models',null,key)).data.map(m=>m.id);
   const chat=(model,status=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:'hello'}]},key,status);
   assert.deepEqual(await list(),[source,'other']);
@@ -5345,7 +5345,7 @@ test('account groups follow explicit bindings and per-user rates override rather
   const groups=async()=>(await api(base,null,token)).groups;
   const {id:gid}=(await groups())[0];
   const listing=async key=>(await api('/v1/models',null,key)).data.map(m=>m.id);
-  const {key}=await api('/api/keys',{name:'base'},token);
+  const {key}=await api('/api/keys',{route_group_id:gid,name:'base'},token);
   const first={name:'west',base_url:'http://127.0.0.1:'+port+'/v1',models:['dynamic'],api_key:'fixture-0'};
   await api(adminPath,first,token);
   await api(adminPath+'/west/keys',{keys:Array.from({length:41},(_,i)=>'fixture-'+(i+1))},token);
@@ -5380,7 +5380,8 @@ test('account groups follow explicit bindings and per-user rates override rather
   const personal=await api('/api/keys',{name:'personal',route_group_id:id},token);
   assert.deepEqual(await listing(personal.key),['dynamic']);
   const summary=await api('/api/keys',null,token);
-  assert.equal(summary.route_groups[0].rate_multiplier,0.25);
+  assert.deepEqual(summary.route_groups.map(g=>[g.id,g.key_access,g.rate_multiplier]),
+    [[gid,'public',0.5],[id,'exclusive',0.25]]);
   assert.doesNotMatch(JSON.stringify(summary),/user_rates|key_user_ids/);
   assert.equal((await api('/api/models?api_key_id='+personal.id,null,token)).rate_multiplier,0.25);
   await api('/api/admin/users/1/balance',{amount:10,notes:'fixture'},token);
@@ -5506,7 +5507,7 @@ test('official pricing updates bound models only, preserves previous bills and r
   assert.equal(restored.state,'listed');
   assert.equal(restored.price.price_rules.official_model,name);
   assert.equal((await preview()).deleted[model],undefined);
-  const {key}=await api('/api/keys',{name:'demo'},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'demo'},token);
   const chat=content=>api('/v1/chat/completions',{model,messages:[{role:'user',content}]},key);
   const logs=async()=> (await api('/api/admin/usage',null,token)).logs;
   await chat('first');
@@ -5564,10 +5565,10 @@ test('reasoning effort in the frozen price matches dispatch across aliases and o
   const login={email:'effort@example.org',password:'fixture-efforts'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'effort',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'effort',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
-  const {key}=await api('/api/keys',{name:'effort',quota:2},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'effort',quota:2},token);
   for(const [model,chat_path,param_override] of [
     ['flat','/chat/completions',{}],['nested','/responses',{}],
     ['flat-over','/chat/completions',{reasoning:{effort:'high'}}],
@@ -5613,13 +5614,13 @@ test('Messages counts and reserves tool history once and replays a skipped usage
   const login={email:'tools@example.org',password:'local-tool-fixture'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'tools',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'tools',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
   await api('/api/admin/channels',{name:'tools',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'fixture',account:{group_ids:[group.id]}},token);
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:1000,output_price:2000},token);
-  const {key}=await api('/api/keys',{name:'meter-tools',quota:5},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'meter-tools',quota:5},token);
   const request={model,max_tokens:10,system:'answer the question',messages:[
     {role:'user',content:'what is it?'},
     {role:'assistant',content:[{type:'tool_use',id:'call_test',name:'lookup',input:{text:'long input '.repeat(120)}}]},
@@ -5693,10 +5694,10 @@ test('header-only cache writes bill the same prompt once through Chat and Messag
   const login={email:'cache-headers@example.org',password:'cache-header-fixture'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'cache',billing_policy:'balance',rate_multiplier:1},token);
+  const group=await api('/api/admin/groups',{name:'cache',key_access:'public',billing_policy:'balance',rate_multiplier:1},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
-  const {key}=await api('/api/keys',{name:'cache',quota:2},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'cache',quota:2},token);
   for(const action of ['install','enable']) await api('/api/admin/plugins/providers/anthropic-messages',{action},token);
   for(const model of ['chat-cache','messages-cache']){
     await api('/api/admin/channels',{name:model+'-provider',models:[model],api_key:'fixture',base_url:'http://127.0.0.1:'+port+'/v1',
@@ -5765,14 +5766,14 @@ test('official pricing bills Kimi Flash 1h writes once, with measured TTLs overr
     cache_write:2000,cache_write_1h:4000},token);
   const close=(a,b)=>assert.ok(Math.abs(a-b)<1e-12,a+' vs '+b);
   close(preview.cache_write_sample,0.007212);
-  const group=await api('/api/admin/groups',{name:'flash',billing_policy:'balance',rate_multiplier:0.5},token);
+  const group=await api('/api/admin/groups',{name:'flash',key_access:'public',billing_policy:'balance',rate_multiplier:0.5},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
   await api('/api/admin/channels',{name:'kimi-local',base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture',
     models:[model,plain],model_map:{[model]:source},account:{group_ids:[group.id]}},token);
   await api(path,{model_pattern:model,price_rules:{official_model:source,official_revision:rule.revision}},token);
   await api(path,{model_pattern:plain,billing_mode:'token',input_price:0.3,output_price:1.2,cache_read_price:0.006,cache_write_price:0.3},token);
-  const {key}=await api('/api/keys',{name:'flash-ttl',quota:1},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'flash-ttl',quota:1},token);
   let balance=2;
   // Prompt totals already include all reads and writes. The last three
   // cases have no chargeable 1h writes despite an explicit 1h request.
@@ -5974,7 +5975,7 @@ test('linked pricing follows changes by group without renaming the upstream mode
   assert.equal(option.pricing_model,'price-b');
   assert.equal(option.price.input_price,3);
   assert.equal(option.own_price.input_price,9);
-  const {key}=await api('/api/keys',{name:'demo'},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'demo'},token);
   const chat=content=>api('/v1/chat/completions',{model:'public-a',messages:[{role:'user',content}]},key);
   const logs=async()=> (await api('/api/admin/usage',null,token)).logs;
   await chat('first');
@@ -6253,7 +6254,7 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
     email, verification_code: verification[1], password: 'buyer-password', invite_code: me.aff_code,
   });
   assert.ok(id > me.id);
-  const group = await api('/api/admin/groups', {name: 'paid', billing_policy: 'balance', rate_multiplier: 1,
+  const group = await api('/api/admin/groups', {name: 'paid', key_access: 'public', billing_policy: 'balance', rate_multiplier: 1,
     supported_models: ['*'], concurrency_limit: 0}, admin);
   const user = '/api/admin/users/' + id;
   await api(user, {group_id: group.id}, admin, 200, 'PATCH');
@@ -6294,7 +6295,7 @@ test('first boot, registration, recharge replay, redemption, quotas, request ded
   await api('/api/admin/channels', {name: 'demo', type: 'openai', base_url: 'http://127.0.0.1:' + upstream + '/v1',
     api_key: 'fixture-key', account:{group_ids:[group.id]}, models: ['local']}, admin);
   await api('/api/admin/pricing', {model_pattern: 'local', billing_mode: 'per_request', per_request_price: 1}, admin);
-  const key = async quota => (await api('/api/keys', { name: 'local-' + quota, quota, allowed_models: ['local'] }, buyer)).key;
+  const key = async quota => (await api('/api/keys', { route_group_id: group.id, name: 'local-' + quota, quota, allowed_models: ['local'] }, buyer)).key;
   const send = (credential, rid, status) => api('/v1/chat/completions',
     {model: 'local', messages: [{role: 'user', content: 'hi'}], max_tokens: 20},
     credential, status, 'POST', {'X-Request-ID': rid, 'User-Agent':'fixture-client/1.0'});
@@ -6434,7 +6435,7 @@ test('shared keys discover aliases, probe one model without rewards and only rou
   assert.equal(summary.earned,state.policy.amount);
   assert.deepEqual(summary.items[0].shared_models,posted.shared_models);
   assert(!JSON.stringify(summary).includes("fixture-share"));
-  const {key}=await api("/api/keys",{name:"consumer"},token);
+  const {key}=await api("/api/keys",{route_group_id:1,name:"consumer"},token);
   const chat=(model,status)=>api("/v1/chat/completions",{model,messages:[{role:"user",content:"check"}]},key,status);
   const before=calls.length;
   await chat("second",503);
@@ -6550,13 +6551,13 @@ test('official pricing charges actual image tokens and preserves modality rates 
   const preview=await api(official+'/preview',{version,rule,...sample},token);
   assert.equal(preview.image_sample,original);
   await api(official+'/preview',{version,rule:{...rule,price_rules:{image_tokens:{input_price:4}}}},token,400);
-  const group=await api('/api/admin/groups',{name:'images',billing_policy:'balance',rate_multiplier:0.5},token);
+  const group=await api('/api/admin/groups',{name:'images',key_access:'public',billing_policy:'balance',rate_multiplier:0.5},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
   await api('/api/admin/channels',{name:'image-price',type:'openai',api_key:'local-test',base_url:base+'/v1',
     models:[model],model_map:{[model]:id},account:{group_ids:[group.id]}},token);
   await api(path,{model_pattern:model,price_rules:{official_model:id,official_revision:rule.revision}},token);
-  const {key}=await api('/api/keys',{name:'image-test',quota:1,allowed_models:[model]},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'image-test',quota:1,allowed_models:[model]},token);
   const call=(rid,status=200)=>api('/v1/images/generations',{model,prompt:'fixture',n:2},key,status,'POST',{'X-Request-ID':rid});
   const log=async rid=>(await api('/api/usage?request_id='+rid,null,token)).recent[0];
   await call('original');
@@ -6611,7 +6612,7 @@ test('image edits preserve files, charge once and never fall back to generation 
   const {root,api} = await start({AUTO_SETUP:'true', ADMIN_EMAIL:login.email, ADMIN_PASSWORD:login.password,
     BITAPI_PAYMENT_PROVIDERS:'mock', BITAPI_MEDIA_TTL:'0'});
   const {token} = await api('/api/login',login);
-  const group = await api('/api/admin/groups',{name:'images',billing_policy:'balance',rate_multiplier:1,
+  const group = await api('/api/admin/groups',{name:'images',key_access:'public',billing_policy:'balance',rate_multiplier:1,
     supported_models:['*'],concurrency_limit:0},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
@@ -6619,7 +6620,7 @@ test('image edits preserve files, charge once and never fall back to generation 
   await api('/api/admin/channels',{name:'test-edits',type:'image',api_key:'test-key',account:{group_ids:[group.id]},
     base_url:'http://127.0.0.1:'+upstream+'/v1',models:[model]},token);
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key} = await api('/api/keys',{name:'image-test',quota:2,allowed_models:[model]},token);
+  const {key} = await api('/api/keys',{route_group_id:group.id,name:'image-test',quota:2,allowed_models:[model]},token);
   const request = () => {
     const body = new FormData();
     body.append('prompt','masked');
@@ -6673,7 +6674,7 @@ test('adding a missing Key checks the groups retained on a historical account', 
     await api(pool+'/accounts/1',{...update,group_ids:[50000]},auth,200,'PATCH');
     assert.equal(row().group_ids,'[50000]');
     await api('/api/admin/pricing',{model_pattern:'alpha',billing_mode:'token',input_price:1,output_price:2},auth);
-    const {key}=await api('/api/keys',{name:'original group'},auth);
+    const {key}=await api('/api/keys',{route_group_id:1,name:'original group'},auth);
     assert.deepEqual((await api('/v1/models',null,key)).data,[]);
   } finally {db.close();}
 });
@@ -6792,7 +6793,7 @@ test('donated Keys stop serving after an ordinary channel changes protocol',asyn
     await api('/api/share/keys',{channel:'west',key:'mock-share',models:['beta'],model:'beta'},token);
     const shared=(await api(pool+'?channel=west',null,token)).accounts.find(a=>a.shared_key);
     await api('/api/admin/groups/1',{account_ids:[shared.id],expected_account_ids:[]},token,200,'PATCH');
-    const {key}=await api('/api/keys',{name:'consumer'},token);
+    const {key}=await api('/api/keys',{route_group_id:1,name:'consumer'},token);
     const chat=code=>api('/v1/chat/completions',{model:'beta',messages:[{role:'user',content:'mock'}]},key,code);
     const stock=async()=>(await api(ch,null,token)).channels.find(c=>c.name==='west');
     const listed=async()=>(await api('/v1/models',null,key)).data.some(m=>m.id==='beta');
@@ -6838,6 +6839,10 @@ test('group edits reject stale billing, deletion and competing default changes',
   const a=await create('group-a',{is_default:1,billing_policy:'balance',rate_multiplier:1});
   const b=await create('group-b'), c=await create('group-c');
   const before=await read(), version=id=>before.get(id).config_version;
+  assert.equal(before.get(a).key_access,'exclusive');
+  assert.deepEqual((await api('/api/keys',null,token)).route_groups.map(g=>g.id),[1]);
+  await api(path,{name:'legacy',key_access:'assigned'},token,400);
+  await patch(c,{listed:1,price:20,duration_hours:24},400);
   assert.ok(version(a));
   const updated=await patch(a,{expected_config_version:version(a),rate_multiplier:2});
   await patch(a,{expected_config_version:version(a),rate_multiplier:1,notes:'stale'},409);
@@ -6888,14 +6893,14 @@ test('group quota admits only fitting token reservations across keys and counts 
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
   const model='group-chat';
-  const group=await api('/api/admin/groups',{name:'limited',billing_policy:'quota',limit_unit:'tokens',
+  const group=await api('/api/admin/groups',{name:'limited',key_access:'public',billing_policy:'quota',limit_unit:'tokens',
     daily_limit:10,concurrency_limit:4},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/channels',{name:'limited',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'fixture',account:{group_ids:[group.id],concurrency:4},param_override:{max_tokens:5}},token);
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:1,output_price:1},token);
-  const {key:first}=await api('/api/keys',{name:'first'},token);
-  const {key:second}=await api('/api/keys',{name:'second'},token);
+  const {key:first}=await api('/api/keys',{route_group_id:group.id,name:'first'},token);
+  const {key:second}=await api('/api/keys',{route_group_id:group.id,name:'second'},token);
   const send=(key,content,n,max_tokens,status=200)=>api('/v1/chat/completions',
     {model,messages:[{role:'user',content}],n,max_tokens},key,status,'POST',{'X-Request-ID':'quota-'+content});
   const used=async()=>(await api('/api/billing',null,token)).daily_used;
@@ -6951,7 +6956,7 @@ test('translated Chat bills only delivered output and preserves refusal parts ac
   await api('/api/admin/channels',{name:'translated',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
     api_key:'local',account:{group_ids:[1]}},token);
   await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
-  const {key}=await api('/api/keys',{name:'client',quota:10},token);
+  const {key}=await api('/api/keys',{route_group_id:1,name:'client',quota:10},token);
   for (const wire of ['messages','responses']) for (const stream of [false,true]) {
     for (const content of ['refuse','audio']) {
       const valid=content==='refuse', id=[wire,stream,content].join('-');
@@ -6992,7 +6997,7 @@ test('token quota settles unreported text usage independently of free and per-re
   const login={email:'estimate-quota@example.org',password:'local-fixture-token'};
   const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'estimated',billing_policy:'quota',limit_unit:'tokens',
+  const group=await api('/api/admin/groups',{name:'estimated',key_access:'public',billing_policy:'quota',limit_unit:'tokens',
     daily_limit:8193},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   const models=['fixed-chat','free-chat','gpt-image-2'];
@@ -7002,7 +7007,7 @@ test('token quota settles unreported text usage independently of free and per-re
     const price=model_pattern==='free-chat'?{billing_mode:'free'}:{billing_mode:'per_request',per_request_price:0.5};
     await api('/api/admin/pricing',{model_pattern,...price},token);
   }
-  const {key}=await api('/api/keys',{name:'client'},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'client'},token);
   const used=async()=>(await api('/api/billing',null,token)).daily_used;
   const messages=[{role:'user',content:'A'}];
   const send=async(id,route,body,expected)=>{

@@ -10,7 +10,6 @@
     subline, stack, box, modelChip, Pills, StatCard,
     prov, provIcon, Avatar, shrinkAvatar,
     tpsOf, normUsage, usageColumns, END_TEXT, EXPIRY_PRESETS,
-    planDur, planKind, planLeft,
     CCSWITCH_APPS, ccServerAddress, buildCCSwitchURL, ccLoadModels, go,
     BASE, token, qs, download } = P;
 
@@ -112,7 +111,6 @@
         byModel.value = usage.summary.by_model;
         recent.value = usage.recent.map(row => normUsage(row));
       });
-      const policy = computed(() => o.value.policy || "free");
       const today = computed(() => o.value.today || {});
       const total = computed(() => o.value.total || {});
       const perf = computed(() => o.value.perf || {});
@@ -156,7 +154,7 @@
             unit:speed.samples ? "s" : "", sub:speed.samples ? nf(speed.samples) + " 次有效记录" : "暂无耗时样本" },
         ];
       });
-      return Object.assign({ policyName: computed(() => POLICY[policy.value] || policy.value),
+      return Object.assign({ policyName: computed(() => POLICY[o.value.policy] || o.value.policy),
         metrics, updated, trendPanel, refreshAll:()=>{s.reload(); trendPanel.value?.load();},
         recent, absTime, END_TEXT, byModel, o, last: computed(() => o.value.latest_call_detail),
         usageLink, usageAmount: P.usageAmount, checkin, checkingIn, doCheckin, fmt }, s);
@@ -165,7 +163,7 @@
 <Load :loading="loading" :error="error" :on-retry="reload">
 <div class="console-page-stack workspace-dash">
   <header class="dash-heading">
-    <div><h1>工作台概览</h1><p>{{o.group||'未分配分组'}} · {{policyName}}　北京时间 {{updated}} 更新</p></div>
+    <div><h1>工作台概览</h1><p>{{o.group?'参考分组 · '+o.group:'暂无可用分组'}}<template v-if="policyName"> · {{policyName}}</template>　北京时间 {{updated}} 更新</p></div>
     <div class="dash-actions">
       <a href="#/keys" class="dash-link">管理 API 密钥</a>
       <n-tooltip v-if="$site.features.checkin!==false">
@@ -284,11 +282,10 @@
       const rows = ref([]);
       const requested = routeParams().get("model");
       const owner = ref("");
-      const grp = reactive({ name: "", models: [] }), scopes=ref({});
+      const scopes=ref({});
       const routeGroups=ref([]);
-      const scopeFor=r=>r?.team?(scopes.value[r.team_id]||{name:"—",models:[]}):
-        r?.route_group_id?(routeGroups.value.find(g=>g.id===r.route_group_id)||{name:"分组不可用",models:[]}):grp;
-      const groupName = row => scopeFor(row).name || "未分配";
+      const scopeFor=r=>r.team?(r.group_revoked || r.status==="revoked" ? null : scopes.value[r.team_id]):routeGroups.value.find(g=>g.id===r.route_group_id);
+      const groupName = row => scopeFor(row)?.name || (row.team||row.route_group_id?"分组不可用":"未绑定");
       const fgroup = ref("");
       const groupFilters = computed(() => [
         { label:"全部分组", value:"" },
@@ -297,15 +294,13 @@
       watch(groupFilters, options => {
         if (!options.some(o => o.value === fgroup.value)) fgroup.value = "";
       });
-      const groupOpts=computed(()=>[{label:"跟随账号 · "+grp.name,value:0},...routeGroups.value.map(g=>({
+      const groupOpts=computed(()=>routeGroups.value.map(g=>({
         label:g.name+" · "+(g.key_access==="exclusive"?"专属":"公开")+" · "+(POLICY[g.policy]||g.policy)+" ×"+g.rate_multiplier,value:g.id
-      }))]);
-      const setGroup=id=>{
-        dr.gid=id;
-        const target=scopeFor({route_group_id:id});
-        dr.scopeName=target.name;
-        dr.opts=target.models.map(value=>({label:value,value}));
-      };
+      })));
+      const revoked = computed(()=>rows.value.filter(row=>row.status==="revoked"));
+      const locked = row => row.status==="revoked" || row.status==="compromised";
+      const lockedIds = computed(()=>new Set(rows.value.filter(locked).map(row=>row.id)));
+      const unavailable = row => locked(row) || lockedIds.value.has(row.id);
       const stats = ref({ total: 0, active: 0, cost_today: 0, cost_all: 0 });
       const full = new Map(), modelLists = new Map(), inflight = new Map();
       const { signal, currentSession } = P.usePageSession(() => {
@@ -322,35 +317,45 @@
       const s = useFetch(guarded(() => P.loadKeys(signal, props.teamId)), guarded(r => {
         rows.value = P.keyRecords(r);
         scopes.value=r.team_scopes||{};
-        routeGroups.value=r.route_groups||[];
+        routeGroups.value=(r.route_groups||[]).filter(g=>g.key_access==="public" || g.key_access==="exclusive");
         owner.value = r.owner;
-        grp.name = r.group || "";
-        grp.models = r.available_models || [];
         stats.value = r.stats || stats.value;
+        for (const id of lockedIds.value) {
+          full.delete(id);
+          modelLists.delete(id);
+        }
+        if (created.value?.some(unavailable)) created.value = null;
+        if (lockedIds.value.has(cc.id)) cc.show = false;
+        if (lockedIds.value.has(dr.id)) dr.show = false;
+        if (dr.gid && !selectedGroup.value) dr.gid = null;
       }));
       const created = ref(null);
       /* 创建与编辑共用一个抽屉:字段完全相同,拆两套只会让「新建能配的项
          编辑里没有」这类偏差慢慢长出来。mode 决定标题、按钮字与是否显示数量。 */
-      const dr = reactive({ show: false, mode: "create", id: 0,
-        name: "", count: 1, exp: null, unlimited: true, quota: 0,
-        models: [], ipText: "", adv: false,
-        opts: [], loading: false, saving: false });
-      const cc = reactive({ show: false, app: "claude", name: "bit-api",
+      const resetFields = () => ({ id: 0, gid:null, team:false, teamId:null, previousGroup:"", name: "", count: 1,
+        exp: null, unlimited: true, quota: 0, models: [], ipText: "", adv: false, saving: false });
+      const dr = reactive({ show: false, mode: "create", ...resetFields() });
+      const personal = computed(()=>!dr.team && !props.teamId);
+      const selectedGroup = computed(()=>personal.value ? routeGroups.value.find(g=>g.id===dr.gid) : scopes.value[dr.teamId||props.teamId]);
+      const keyModelOpts = computed(()=>(selectedGroup.value?.models||[]).map(value=>({label:value,value})));
+      const setGroup=id=>{ dr.gid = routeGroups.value.some(g=>g.id===id) ? id : null; };
+      const cc = reactive({ id:0, show: false, app: "claude", name: "bit-api",
         key: "", models: {}, options: [], loading: false });
 
-      const patch = guarded((row, body, okText) =>
+      const patch = guarded((row, body, okText) => !unavailable(row) &&
         api("PATCH", "/keys/" + row.id, body)
           .then(guarded(() => { msg.success(okText); return s.reload(); }))
           .catch(failed));
 
       /* 完整密钥不进列表响应,要用时按 id 单取,取到后本地缓存;
          并发点同一行只发一次请求。 */
-      const hasKey = item => typeof item?.key === "string" && item.key.trim().length > 0;
+      const hasKey = item => typeof item?.key === "string" && item.key.trim().length > 0 && !unavailable(item);
       function reveal(id) {
         if (full.has(id)) return Promise.resolve(full.get(id));
         if (!inflight.has(id)) {
           inflight.set(id, api("GET", "/keys/" + id + "/reveal", undefined, { signal })
             .then(guarded(r => {
+              if (lockedIds.value.has(id)) return;
               if (!hasKey(r)) throw new Error("密钥响应不完整，请重试");
               full.set(id, r.key);
               return r.key;
@@ -362,43 +367,39 @@
       /* 复制成功的那一行短暂换成对勾:连点几行时挨个弹 toast 比不给反馈更烦。 */
       const copied = reactive({});
       function copyKey(row) {
-        if (!currentSession()) return;
+        if (!currentSession() || unavailable(row)) return;
         return reveal(row.id).then(guarded(async k => {
+          if (!k || unavailable(row)) return;
           if (!await copyHere(k, "已复制完整密钥")) return;
           copied[row.id] = true;
           setTimeout(() => { delete copied[row.id]; }, 1600);
         })).catch(failed);
       }
 
-      const RESET = { id: 0, gid:0,team:false,name: "", count: 1, exp: null, unlimited: true,
-        quota: 0, models: [], ipText: "", adv: false, opts: [],
-        loading: false, saving: false };
-      const keyModelOpts = row => scopeFor(row).models.map((m) => ({ label: m, value: m }));
-      /* 新建与编辑都使用账户当前分组展开后的模型清单。不能用待编辑密钥去查:
-         它只能看见自己已经收紧后的范围,会导致用户无法重新放宽限制。 */
       function openCreate() {
-        Object.assign(dr, RESET, { show: true, mode: "create", scopeName:grp.name,
-          opts: keyModelOpts() });
+        Object.assign(dr, resetFields(), { show: true, mode: "create" });
       }
       function openEdit(row) {
+        if (unavailable(row)) return;
         const q = row.quota || 0;
-        Object.assign(dr, RESET, { show: true, mode: "edit", id: row.id,
-          name: row.name || "",gid:row.route_group_id || 0,team:!!row.team,
+        Object.assign(dr, resetFields(), { show: true, mode: "edit", id: row.id,
+          name: row.name || "", previousGroup:groupName(row), team:!!row.team, teamId:row.team_id,
+          gid:row.team?null:scopeFor(row)?.id??null,
           exp: row.expires_at ? row.expires_at * 1000 : null,
           unlimited: !q, quota: q,
           models: (row.allowed_models || []).slice(),
           ipText: (row.allowed_ips || []).join("\n"),
           adv: !!((row.allowed_models || []).length ||
-            (row.allowed_ips || []).length),
-          opts: keyModelOpts(row),scopeName:scopeFor(row).name });
+            (row.allowed_ips || []).length) });
       }
       function save() {
-        if (!currentSession()) return;
+        if (!currentSession() || dr.saving || lockedIds.value.has(dr.id)) return;
+        if (personal.value && !selectedGroup.value) return msg.warning("请先选择可用的密钥分组");
+        if (!personal.value && !selectedGroup.value?.name) return msg.warning("团队计费分组不可用，请联系管理员");
         const ips = dr.ipText.split(/[\n,;，；\s]+/)
           .map((x) => x.trim()).filter(Boolean);
-        if(dr.gid && !routeGroups.value.some(g=>g.id===dr.gid))return msg.warning("请重新选择密钥分组");
         const body = { name: dr.name,
-          ...(!props.teamId&&!dr.team?{route_group_id:dr.gid||null}:{}),
+          ...(personal.value?{route_group_id:dr.gid}:{}),
           quota: dr.unlimited ? 0 : (Number(dr.quota) || 0),
           allowed_models: dr.models, allowed_ips: ips };
         dr.saving = true;
@@ -444,7 +445,8 @@
       function remove(row) {
         dlg.warning({
           title: "删除密钥", positiveText: "删除", negativeText: "取消",
-          content: "使用「" + (row.name || row.key_masked) +
+          content: locked(row) ? "确定删除已失效的密钥「" + (row.name || row.key_masked) + "」？" :
+            "使用「" + (row.name || row.key_masked) +
             "」的应用会立即失效,且无法恢复。",
           onPositiveClick: guarded(() => api("DELETE", "/keys/" + row.id)
             .then(guarded(() => { full.delete(row.id); modelLists.delete(row.id); msg.success("已删除"); return s.reload(); }))
@@ -473,10 +475,11 @@
       }
       watch(() => cc.show, show => { if (!show) cancelImport(); }, { flush: "sync" });
       async function openCC(row) {
-        if (!currentSession()) return;
+        if (!currentSession() || unavailable(row)) return;
         cancelImport();
         const request = modelRequest = new AbortController();
-        const current = () => !request.signal.aborted && currentSession();
+        const current = () => !request.signal.aborted && currentSession() && !unavailable(row);
+        cc.id = row.id;
         cc.app = "claude";
         cc.models = {};
         cc.name = CCSWITCH_APPS.claude.defaultName;
@@ -524,8 +527,8 @@
          优先级 人工禁用 → 过期 → 额度耗尽 —— 禁用是用户自己的动作,最该先
          告诉他;其余两种是被动失效。两边各写一套的话,一把既禁用又额度耗尽的
          密钥列里写「已禁用」、筛「额度耗尽」却搜得出来,用户会以为筛错了。 */
-      const effStatus = (r) => (r.status === "compromised" ? "compromised" : r.status !== "active" ? "disabled"
-        : r.group_revoked ? "revoked" : r.expired ? "expired" : r.quota_exhausted ? "exhausted" : "active");
+      const effStatus = (r) => (locked(r) ? r.status : r.status !== "active" ? "disabled"
+        : r.group_revoked ? "group_revoked" : r.expired ? "expired" : r.quota_exhausted ? "exhausted" : "active");
 
       const cols = [
         { title: "名称", key: "name", width: 112, fixed: "left",
@@ -536,18 +539,19 @@
             h(naive.NSpace, { size: 2, wrap: false, align: "center" }, () => [
               h("code", { style: Object.assign({ fontSize: "12px",
                 whiteSpace: "nowrap", color: "var(--console-secondary)" }, MONO) }, r.key_masked),
-              wrapTip(h(naive.NButton, { size: "tiny", quaternary: true,
-                disabled: r.status === "compromised", onClick: () => copyKey(r), "aria-label": "复制完整密钥" },
+              locked(r) ? null : wrapTip(h(naive.NButton, { size: "tiny", quaternary: true,
+                onClick: () => copyKey(r), "aria-label": "复制完整密钥" },
                 () => ic(copied[r.id] ? "check" : "copy", 13,
                   copied[r.id] ? "var(--console-positive)" : undefined)),
                 [copied[r.id] ? "已复制" : "复制完整密钥"], "top"),
             ]) },
         { title: "分组", key: "group", width: 110, ellipsis: { tooltip:true },
-          render: r => scopeFor(r).name ? tag("info", groupName(r)) : muted("未分配") },
+          render: r => scopeFor(r) ? tag("info", groupName(r)) : muted(groupName(r)) },
         { title: "状态", key: "status", width: 86, render: (r) => {
             if (r.status === "compromised") return tag("error","已失陷");
             const k = effStatus(r);
-            return k === "revoked" ? tag("error","未授权") : k === "exhausted" ? tag("warning", "额度耗尽")
+            if (k === "revoked") return tag("error","已吊销");
+            return k === "group_revoked" ? tag("error","分组未授权") : k === "exhausted" ? tag("warning", "额度耗尽")
               : tag(st(k)[0], st(k)[1]); } },
         /* 表头写「剩余 / 总额度」而不是「剩余额度 / 总额度」:后者在 126px 下
            会折成两行,把整行表头顶高。 */
@@ -555,10 +559,10 @@
         { title: "计费", key: "subscription_id", width: 98, render: r =>
             r.team && window.BitSite.features.teams===false ? "团队 · "+r.team :
             r.team&&!r.team_id ? "已退出 · "+r.team :
-            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"原分组") },
+            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"未绑定") },
         { title: "可用模型", key: "allowed_models", width: 94, render: (r) =>
             tagList(r.allowed_models, "跟随分组", "74px",
-              (scopeFor(r).models.length ? scopeFor(r).models : ["无"]).map(
+              (scopeFor(r)?.models?.length ? scopeFor(r).models : ["无"]).map(
                 (m) => h("div", { style: MONO }, m))) },
         { title: "IP 限制", key: "allowed_ips", width: 90, render: (r) =>
             tagList(r.allowed_ips, "无限制", "70px") },
@@ -586,7 +590,7 @@
                 "aria-label": tip }, () => ic(icon, 14, color)), [tip], "top");
             return h(naive.NSpace, { size: 0, wrap: false, justify: "center" },
               () => [
-                ...(r.status === "compromised" ? [] : [
+                ...(locked(r) ? [] : [
                 off && !r.group_revoked && !r.expired && !r.quota_exhausted && window.BitSite.features.playground!==false &&
                   (!r.team || window.BitSite.features.teams!==false)
                   ? btn("bolt", "用这把密钥试调", undefined, () => go(tryModel(requested, r.id))) : null,
@@ -617,7 +621,8 @@
       const statusOpts = [{ label: "全部状态", value: "" },
         { label: "启用", value: "active" }, { label: "已禁用", value: "disabled" },
         { label: "已过期", value: "expired" },
-        {label:"分组未授权",value:"revoked"},{ label: "额度耗尽", value: "exhausted" }, { label:"已失陷", value:"compromised" }];
+        {label:"已吊销",value:"revoked"}, {label:"分组未授权",value:"group_revoked"},
+        { label: "额度耗尽", value: "exhausted" }, { label:"已失陷", value:"compromised" }];
       const EXP_QUICK = [["永不", 0], ["1 小时", 3600], ["1 天", 86400],
         ["1 个月", 30 * 86400], ["1 年", 365 * 86400]];
 
@@ -641,7 +646,8 @@
       return Object.assign({ rows, view, created, dr, narrow:P.narrow, stacked:P.UI.stackedColumns(cols),
         ...P.UI.responsiveColumns("keys", cols, ["name","status","key_masked","act"],
           ["created_at","last_used_at","expires_at","allowed_ips","allowed_models","subscription_id","quota"]), save, openCreate, owner, requested, tryModel,
-        cc, ccFields, fireCC, copy:copyHere, groupOpts, setGroup, q, fstatus, statusOpts, cards,
+        cc, ccFields, fireCC, copy:copyHere, groupOpts, setGroup, personal, selectedGroup, keyModelOpts, revoked,
+        q, fstatus, statusOpts, cards,
         setExp, EXP_QUICK, MONO, endpoint, endpointChoice, endpointOptions:P.endpointOptions,
         endpointLabel, filterEndpoint, addresses, fgroup, groupFilters,
         copyEndpoint: (item=addresses.value[0]) => copyHere(item.url, "已复制 "+item.label),
@@ -654,8 +660,20 @@
     template: `
 <div class="console-page-stack console-keys" :class="{'personal-keys':!teamId}">
 <MetricGrid v-if="!teamId" :items="cards" label="密钥统计"/>
+<n-alert v-if="revoked.length" type="warning" :bordered="false">
+  {{revoked.length}} 把旧密钥已吊销，无法恢复。
+  <template v-if="revoked.some(k=>!k.team)">请点击「创建密钥」，手动选择分组并创建新密钥。</template>
+  <template v-if="revoked.some(k=>k.team)">请在对应团队中重新创建团队密钥。</template>
+  请将客户端中的旧密钥替换为新密钥。
+</n-alert>
+<n-alert v-if="!teamId && !loading && !error && !groupOpts.length" type="warning" :bordered="false">
+  暂无可用分组，请联系管理员启用公开分组或授权专属分组。
+</n-alert>
+<n-alert v-if="rows.some(k=>k.team && k.group_revoked && k.status!=='revoked')" type="warning" :bordered="false">
+  团队计费分组已变更或不可用。请先核对团队付款人的分组权限，再到对应团队重新创建密钥。
+</n-alert>
 <RecordPanel ref="records" :title="teamId?'团队密钥':'我的密钥'"
-  :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人钱包计费。':'可单独限制额度、模型和 IP。可选公开或已授权的专属分组，模型留空时跟随分组。密钥只显示首尾片段，复制时获取完整值。'">
+  :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人钱包计费。':'个人密钥必须选择公开或已授权的专属分组。可单独限制额度、模型和 IP。列表仅显示密钥首尾片段。'">
   <template #tools>
     <div class="key-filters">
       <n-input v-model:value="q" clearable placeholder="搜索名称或密钥尾号…" :input-props="{'aria-label':'搜索名称或密钥尾号'}">
@@ -668,7 +686,7 @@
       <span v-if="q || fgroup || fstatus" class="key-count" role="status">{{view.length}} 条匹配</span>
       <ColumnPicker :options="columnOptions" @select="toggleColumn"/>
       <RefreshButton :loading="loading" @refresh="reload"/>
-      <n-button type="primary" @click="openCreate">
+      <n-button type="primary" :disabled="loading || !!error" @click="openCreate">
         <template #icon><Ic name="key" :size="16"/></template>{{teamId?"创建团队密钥":"创建密钥"}}
       </n-button>
     </div>
@@ -708,7 +726,7 @@
     <div class="key-fields">
   <SectionHead icon="key" title="基本信息" color="#415bb8">
     <template #extra>
-      <n-tag size="small" :bordered="false">分组 · {{dr.scopeName}}</n-tag>
+      <n-tag v-if="selectedGroup" size="small" :bordered="false">分组 · {{selectedGroup.name}}</n-tag>
     </template>
   </SectionHead>
   <div class="key-identity">
@@ -720,10 +738,13 @@
     </FilterField>
   </div>
   <span v-if="dr.mode==='create' && dr.count>1">将批量创建 {{dr.count}} 把密钥，名称自动添加随机后缀。</span>
-  <FilterField v-if="!teamId && !dr.team && (groupOpts.length>1 || dr.gid)" label="密钥分组">
-    <n-select :value="dr.gid" filterable :options="groupOpts" aria-label="密钥分组" @update:value="setGroup"/>
-    <span v-if="dr.gid && !groupOpts.some(o=>o.value===dr.gid)">原分组已停用或授权已撤销，请重新选择。</span>
-    <span v-else>可选 {{dr.opts.length}} 个模型。切换分组会保留这把密钥的模型限制。</span>
+  <n-alert v-if="!personal && !selectedGroup?.name" type="warning" :bordered="false">团队计费分组不可用，请联系管理员授权。</n-alert>
+  <FilterField v-if="personal" label="密钥分组（必选）">
+    <n-select :value="dr.gid" filterable :options="groupOpts" aria-label="密钥分组" aria-required="true"
+      :disabled="!groupOpts.length" placeholder="请选择公开或已授权的专属分组" @update:value="setGroup"/>
+    <span v-if="!groupOpts.length">暂无可用分组，请联系管理员启用公开分组或授权专属分组。</span>
+    <span v-else-if="selectedGroup">可选 {{keyModelOpts.length}} 个模型。切换分组会保留这把密钥的模型限制。</span>
+    <span v-else-if="dr.previousGroup">原分组为「{{dr.previousGroup}}」，请重新选择分组后保存。</span>
   </FilterField>
   <FilterField label="过期时间">
     <n-date-picker v-model:value="dr.exp" type="datetime" clearable placeholder="永不过期"/>
@@ -750,7 +771,7 @@
   </button>
   <template v-if="dr.adv">
     <FilterField label="模型限制">
-      <n-select v-model:value="dr.models" multiple filterable tag clearable :loading="dr.loading" :options="dr.opts"
+      <n-select v-model:value="dr.models" multiple filterable tag clearable :disabled="personal ? !selectedGroup : !selectedGroup?.name" :options="keyModelOpts"
         placeholder="留空使用分组允许的全部模型" :max-tag-count="3"/>
     </FilterField>
     <FilterField label="IP 白名单（支持 CIDR）">
@@ -762,7 +783,7 @@
 <template #footer>
       <n-space justify="end">
         <n-button @click="dr.show = false">关闭</n-button>
-        <n-button type="primary" :loading="dr.saving" @click="save">
+        <n-button type="primary" :loading="dr.saving" :disabled="personal ? !selectedGroup : !selectedGroup?.name" @click="save">
           {{ dr.mode === 'create' ? '创建密钥' : '保存更改' }}</n-button>
       </n-space>
     </template>
@@ -1958,16 +1979,25 @@ ${meterNotice}
 </svg>`
   };
 
+  const RankTokens = ({ value, label = "", cache }, { slots }) => {
+    const exact = label + nf(value) + " Tokens";
+    const note = cache && cache + "，不计入总量";
+    return P.usageHint(note ? exact + "，" + note : exact, [kf(value), slots.default?.()], {
+      class: note ? "rank-sum" : "rank-amount",
+      tip: note && [h("span", exact), h("span", note)],
+    });
+  };
+
   const Leaderboard = {
-    components: { Load, Ic, RankMedal },
+    components: { Load, Ic, RankMedal, RankTokens },
     setup() {
       const result = ref({ rows: [], me: null });
       const metric = ref("total_tokens"), range = ref("30d"), page = ref(1), pageSize = 10;
-      const metrics = [{label:"请求数",key:"requests"},{label:"输入 Tokens",key:"input_tokens"},
-        {label:"输出 Tokens",key:"output_tokens"},{label:"总 Tokens",key:"total_tokens"}];
+      const metrics = [{label:"请求数",name:"请求数",key:"requests"},{label:"输入 Tokens",name:"输入",key:"input_tokens"},
+        {label:"输出 Tokens",name:"输出",key:"output_tokens"},{label:"总 Tokens",name:"总量",key:"total_tokens"}];
       const ranges = [{label:"近 7 天",key:"7d"},{label:"近 30 天",key:"30d"},{label:"累计",key:"all"}];
       const period = computed(()=>ranges.find(r=>r.key===range.value).label);
-      const criterion = computed(()=>metric.value==="total_tokens" ? "输入与输出 Token 总量" : metrics.find(m=>m.key===metric.value).label);
+      const criterion = computed(()=>metrics.find(m=>m.key===metric.value));
       const unit = computed(()=>metric.value==="requests" ? "次请求" : "Tokens");
       const loading = ref(true), error = ref("");
       const clock = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",
@@ -2010,24 +2040,27 @@ ${meterNotice}
     <div>
       <div class="heading-line">
         <h1 id="rank-title">用户用量排行榜</h1>
-        <InfoTip label="排名说明" text="仅统计有用量的启用账号，用户名已脱敏。相同用量并列，总量不含缓存。悬停或聚焦总量可查看缓存明细。"/>
+        <InfoTip label="排名说明" text="仅统计有用量的启用账号，用户名已脱敏。相同用量并列，总量不含缓存。悬停或聚焦 Token 数可查看精确值，总量另附缓存明细。"/>
       </div>
       <div class="rank-caption">
-        <n-dropdown trigger="click" :options="ranges" :value="range" @select="setRange">
-          <button aria-label="排行榜统计范围" type="button">{{period}}<Ic name="chevronDown" :size="14"/></button>
-        </n-dropdown>
-        <n-dropdown trigger="click" :options="metrics" :value="metric" @select="sort">
-          <button aria-label="排序指标" type="button">{{criterion}}<Ic name="chevronDown" :size="14"/></button>
-        </n-dropdown>
-        <span>{{page===1?'前 10 名':'第 '+page+' 页'}}</span>
+        <span>{{page===1?'前 '+pageSize+' 名':'第 '+page+' 页'}}</span>
+        <span v-if="updated" aria-live="polite">北京时间 {{updated}} 更新</span>
       </div>
     </div>
-    <div class="rank-updated">
-      <span v-if="updated" aria-live="polite">北京时间 {{updated}} 更新</span>
-      <n-button :loading="loading" :disabled="loading" @click="reload">
-        <template #icon><Ic name="refresh" :size="18"/></template>刷新
-      </n-button>
+    <div class="rank-filters">
+      <div class="rubber-segment" role="group" aria-label="排行榜统计范围">
+        <button v-for="r in ranges" :key="r.key" type="button" :aria-pressed="range===r.key"
+          @click="setRange(r.key)">{{r.label}}</button>
+      </div>
+      <n-dropdown trigger="click" :options="metrics" :value="metric" @select="sort">
+        <n-button class="rank-sort" :aria-label="'排序指标，按'+criterion.name+'降序排列'" aria-haspopup="menu">
+          按{{criterion.name}}排序<Ic name="chevronDown" :size="15"/>
+        </n-button>
+      </n-dropdown>
     </div>
+    <n-button class="rank-refresh" aria-label="刷新排行榜" title="刷新排行榜" :loading="loading" :disabled="loading" @click="reload">
+      <template #icon><Ic name="refresh" :size="17"/></template>
+    </n-button>
   </header>
   <Load :loading="loading" :error="error" :on-retry="reload">
     <div class="rank-view">
@@ -2038,14 +2071,19 @@ ${meterNotice}
           </svg>
           <div class="rank-copy">
             <b><span class="console-sr-only">第 {{r.rank}} 名 </span>{{r.empty?'虚位以待':r.name}}<small v-if="r.is_me">我</small></b>
-            <div><strong :class="{'is-long':nf(r[metric]).length>13}">{{r.empty?'—':nf(r[metric])}}</strong><span>{{unit}}</span></div>
+            <div>
+              <strong v-if="r.empty">—</strong>
+              <strong v-else-if="metric==='requests'" :class="{'is-long':nf(r.requests).length>13}">{{nf(r.requests)}}</strong>
+              <strong v-else><RankTokens :value="r[metric]" :label="criterion.name+' '"/></strong>
+              <span :aria-hidden="!r.empty && metric!=='requests'">{{unit}}</span>
+            </div>
           </div>
           <RankMedal :place="r.rank" :slot-id="i"/>
         </article>
       </div>
       <div class="rank-sheet">
         <table class="rank-list">
-          <caption class="console-sr-only">{{period}}用户用量排行，按{{criterion}}降序</caption>
+          <caption class="console-sr-only">{{period}}用户用量排行，按{{criterion.label}}降序</caption>
           <thead><tr>
             <th scope="col">排名</th><th scope="col">用户</th>
             <th v-for="m in metrics" :key="m.key" scope="col" :aria-sort="m.key===metric?'descending':null">
@@ -2059,29 +2097,23 @@ ${meterNotice}
             <tr v-for="r in result.rows" :key="r.position">
               <td><span class="rank-place" :data-rank="r.rank">{{r.rank?'#'+r.rank:'—'}}</span></td>
               <td><b>{{r.name}}</b><small v-if="r.is_me">我</small></td>
-              <td><span class="rank-mobile-label">请求数</span>{{nf(r.requests)}}</td>
-              <td><span class="rank-mobile-label"><i class="input_tokens"></i>输入</span>{{nf(r.input_tokens)}}</td>
-              <td><span class="rank-mobile-label"><i class="output_tokens"></i>输出</span>{{nf(r.output_tokens)}}</td>
+              <td><span class="rank-mobile-label">请求数</span><span class="rank-requests">{{nf(r.requests)}}</span></td>
+              <td><span class="rank-mobile-label"><i class="input_tokens"></i>输入</span><RankTokens label="输入 " :value="r.input_tokens"/></td>
+              <td><span class="rank-mobile-label"><i class="output_tokens"></i>输出</span><RankTokens label="输出 " :value="r.output_tokens"/></td>
               <td>
-                <n-tooltip trigger="hover" :delay="160">
-                  <template #trigger>
-                    <button class="rank-sum" type="button" :aria-label="'总计 '+nf(r.total_tokens)+' Tokens，'+cache(r)">
-                      {{nf(r.total_tokens)}}
-                      <span class="rank-distribution" :class="{'is-zero':!r.total_tokens}" aria-hidden="true">
-                        <i :style="{width:(r.total_tokens?100*r.input_tokens/r.total_tokens:0)+'%'}"></i>
-                      </span>
-                    </button>
-                  </template>
-                  {{cache(r)}}，不计入总量
-                </n-tooltip>
+                <RankTokens label="总计 " :value="r.total_tokens" :cache="cache(r)">
+                  <span class="rank-distribution" :class="{'is-zero':!r.total_tokens}">
+                    <i :style="{width:(r.total_tokens?100*r.input_tokens/r.total_tokens:0)+'%'}"></i>
+                  </span>
+                </RankTokens>
               </td>
             </tr>
           </tbody>
         </table>
         <div class="rank-summary">
           <span v-if="result.me">我的排名 <b>{{result.me.rank?'#'+nf(result.me.rank):'暂无排名'}}</b> ·
-            {{nf(result.me.total_tokens)}} Tokens <a href="#/usage">调用日志</a></span>
-          <span>共 {{nf(result.total_users)}} 位用户 · 合计 {{nf(result.total_tokens)}} Tokens</span>
+            <RankTokens label="我的用量 " :value="result.me.total_tokens"/> <span aria-hidden="true">Tokens</span> <a href="#/usage">调用日志</a></span>
+          <span>共 {{nf(result.total_users)}} 位用户 · 合计 <RankTokens :value="result.total_tokens"/> <span aria-hidden="true">Tokens</span></span>
           <n-pagination v-if="result.total_users>pageSize" v-model:page="page" :page-size="pageSize"
             :item-count="result.total_users" :page-slot="5"/>
         </div>
@@ -2902,94 +2934,11 @@ ${meterNotice}
 
   const Billing = {
     components: { Load, StatCard },
-    props:{duration:Boolean},
     setup() {
       const b = ref({});
-      const p = ref({ plans: [], current: null });
-      const buying = ref(0);
-      /* 剩余时长要走字:一张两小时的卡,页面开着不动就一直显示买下那一刻的数。
-         30 秒一跳足够,离开这一页就收掉计时器。 */
-      const tick = ref(0);
-      let timer = setInterval(() => { tick.value += 1; }, 30000);
-      onUnmounted(() => { if (timer) { clearInterval(timer); timer = null; } });
-
-      const s = useFetch(() => Promise.all([
-        api("GET", "/billing"), api("GET", "/plans"),
-      ]), ([billing, cards]) => {
-        P.restoreRowIds(cards.plans, ["id"]);
-        if (cards.current) P.restoreRecordIds(cards.current, ["group_id"]);
-        b.value = billing;
-        p.value = cards;
-      });
-
-      const policy = computed(() => b.value.policy || "free");
-      const plans = computed(() => p.value.plans || []);
-      const cur = computed(() => p.value.current || null);
-      const bal = computed(() => p.value.available || 0);
-      /* 到期后 current 仍在(要能告诉用户「已回落」),active 才代表生效中。 */
-      const onPlan = computed(() => !!(cur.value && cur.value.active));
-      const left = computed(() => (cur.value
-        ? (tick.value, planLeft(cur.value.expires_at)) : ""));
-      // 到期时由服务端重新确认分组和计费策略，避免仅倒计时变化而保留旧权益。
-      watch(() => {
-        tick.value;
-        return onPlan.value && cur.value.expires_at > 0 && cur.value.expires_at <= Date.now() / 1000;
-      }, expired => { if (expired) s.reload(); });
-      const isCur = (pl) => !!(onPlan.value && cur.value.group_id === pl.id);
-      const isPermanent = pl => isCur(pl) && cur.value.expires_at === 0;
-      const btnText = (pl) => (isCur(pl) ? "续费"
-        : onPlan.value ? "换成这张" : "购买");
-      /* 卡面规格。只列这张卡真正决定的东西:额度只有「额度限额」策略才有,
-         倍率等于 1 不占一行 —— 写 ×1 等于没说。 */
-      const specOf = (pl) => {
-        const rows = [["计费", POLICY[pl.billing_policy] || pl.billing_policy]];
-        if (pl.billing_policy === "quota") {
-          const unit = pl.limit_unit === "tokens" ? " Token" : " 次";
-          const lim = [["日", pl.daily_limit], ["周", pl.weekly_limit],
-            ["月", pl.monthly_limit]].filter((x) => x[1] > 0)
-            .map((x) => x[0] + " " + nf(x[1]) + unit);
-          rows.push(["额度", lim.length ? lim.join(" · ") : "未设上限"]);
-        }
-        rows.push(["并发", pl.concurrency_limit ? pl.concurrency_limit + " 个请求" : "不限"]);
-        if (Number(pl.rate_multiplier) !== 1)
-          rows.push(["倍率", "×" + pl.rate_multiplier]);
-        const ms = pl.supported_models || [];
-        rows.push(["模型", ms.indexOf("*") >= 0 ? "全部"
-          : ms.length ? ms.slice(0, 3).join("、")
-            + (ms.length > 3 ? " +" + (ms.length - 3) : "")
-          : "未配置"]);
-        return rows;
-      };
-
-      const buy = (pl) => {
-        if (isPermanent(pl)) return;
-        const renew = isCur(pl);
-        dlg.warning({
-          title: (renew ? "续费「" : "购买「") + pl.name + "」",
-          content: (renew
-            ? "从当前到期时间往后加 " + planDur(pl.duration_hours)
-              + ",不吞掉你已经付过的那段。"
-            : "立即生效 " + planDur(pl.duration_hours) + "。"
-              + (onPlan.value
-                ? "当前套餐即刻失效,剩余时长不折算、不退款。" : ""))
-            + "从余额扣 " + usd(pl.price) + "。",
-          positiveText: renew ? "续费" : "购买",
-          negativeText: "取消",
-          onPositiveClick: () => {
-            buying.value = pl.id;
-            return api("POST", "/plans/purchase", { group_id: pl.id })
-              .then((r) => {
-                msg.success("已生效:" + r.plan);
-                /* 顶栏那三个 tag(余额/分组/计费方式)是外壳那层拉的,
-                   不发这个事件它们会停在买卡之前的口径。 */
-                window.dispatchEvent(new Event("bitapi:me-changed"));
-                return s.reload();
-              }).catch((e) => msg.error(e.message))
-              .then(() => { buying.value = 0; });
-          },
-        });
-      };
-
+      const s = useFetch(() => api("GET", "/billing"), billing => { b.value = billing; });
+      const policy = computed(() => b.value.policy);
+      const bal = computed(() => b.value.available || 0);
       const quota = computed(() => {
         const u = b.value.usage || {};
         return [["日", u.daily], ["周", u.weekly], ["月", u.monthly]]
@@ -3005,107 +2954,24 @@ ${meterNotice}
       const prices = computed(() => (b.value.pricing||[]).filter(r=>(r.model_pattern||r.model||"").toLowerCase().includes(keyword.value.toLowerCase().trim())));
       const models = computed(() => b.value.supported_models || []);
       const hasLong = computed(() => prices.value.some((r) => r.long_threshold));
-      return Object.assign({ keyword,b, p, policy, quota, prices, models, hasLong,
-        plans, cur, bal, onPlan, left, isCur, isPermanent, btnText, specOf, buy, buying,
-        cols: priceCols(), pxCell, nf, fmt, usd, MONO, POLICY, go, absTime,
-        planDur, planKind,
+      return Object.assign({ keyword, b, policy, quota, prices, models, hasLong, bal,
+        cols: priceCols(), pxCell, nf, fmt, usd, MONO, POLICY, go,
         unitText: computed(() => (b.value.limit_unit === "tokens"
           ? "Token" : "请求次数")) }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
 <div class="console-page-stack">
-<n-alert v-if="!b.group" type="warning" :bordered="false"
-  style="font-size:12.5px;margin-bottom:14px">
-  当前未分配计费分组，请联系管理员或选择适用的分组时长卡。
-</n-alert>
-
-
 <MetricSection label="计费与分组" :items="[
-  {label:'生效分组',icon:'users',value:b.group || '未分配',sub:POLICY[policy] || policy},
+  {label:'参考分组',icon:'users',value:b.group || '暂无可用分组',sub:POLICY[policy] || policy},
   {label:'可用余额',icon:'wallet',value:usd(bal),href:'#/wallet',sub:'查看钱包'},
-  {label:'累计消费',icon:'coins',value:usd(b.total_spent),sub:'请求与套餐合计'},
-  {label:'分组时长卡',icon:'ticket',value:onPlan?cur.name:'未开通',sub:onPlan?'剩余 '+left:'使用默认分组'}
+  {label:'累计消费',icon:'coins',value:usd(b.total_spent),sub:'请求与套餐合计'}
 ]"/>
-<n-card v-if="duration" class="console-panel" size="small" title="分组时长卡">
-  <template #header-extra><n-space :size="10" align="center">
-    <n-text depth="3" style="font-size:11.5px">余额 \${{ fmt(bal, 2) }}</n-text>
-    <n-button size="tiny" secondary @click="go('#/wallet')">{{$site.features.recharge===false?'钱包':'充值'}}</n-button>
-  </n-space></template>
-
-  <n-alert v-if="cur && !onPlan" type="default" :bordered="false"
-    :show-icon="false" style="font-size:12.5px;margin-bottom:12px">
-    上次买的「{{ cur.name }}」已在 {{ absTime(cur.expires_at) }} 到期,
-    现在按量计费。{{ $site.features.purchases===false?'站点已暂停购买。':'再买一张会立刻生效。' }}
-  </n-alert>
-
-  <n-grid :cols="'1 560:2 1080:3'" :x-gap="12" :y-gap="12" responsive="self">
-    <!-- 按量计费不是一张卡,是没买卡时的默认档,所以摆在第一格并标「默认」。 -->
-    <n-gi><div class="plan" :class="{on: !onPlan}">
-      <n-space :size="6" align="center">
-        <span class="planname">按量计费</span>
-        <n-tag v-if="!onPlan" size="tiny" round :bordered="false"
-          type="primary">当前</n-tag>
-        <n-tag size="tiny" round :bordered="false">默认</n-tag>
-      </n-space>
-      <div><span class="planprice">\$0</span>
-        <span class="planunit"> / 无需购买</span></div>
-      <div class="plannote">按每次请求的真实用量从余额扣,用多少算多少。
-        没买套餐、或套餐到期后都自动落在这一档。</div>
-      <div class="planrow" v-if="p.base_group">
-        <span class="plank">分组</span>
-        <span class="planv">{{ p.base_group }}</span></div>
-      <div class="planfoot">
-        <n-button v-if="!onPlan" block size="small" secondary disabled>
-          当前生效</n-button>
-        <n-text v-else depth="3" style="font-size:11.5px">
-          套餐到期后自动回到这一档</n-text>
-      </div>
-    </div></n-gi>
-
-    <n-gi v-for="pl in ($site.features.purchases===false?[]:plans)" :key="pl.id">
-      <div class="plan" :class="{on: isCur(pl)}">
-        <n-space :size="6" align="center">
-          <span class="planname">{{ pl.name }}</span>
-          <n-tag v-if="isCur(pl)" size="tiny" round :bordered="false"
-            type="primary">当前</n-tag>
-          <n-tag size="tiny" round :bordered="false" type="info">
-            {{ planKind(pl.duration_hours) }}</n-tag>
-        </n-space>
-        <div><span class="planprice">\${{ fmt(pl.price, 2) }}</span>
-          <span class="planunit"> / {{ planDur(pl.duration_hours) }}</span></div>
-        <div class="plannote" v-if="pl.notes">{{ pl.notes }}</div>
-        <div>
-          <div class="planrow" v-for="r in specOf(pl)" :key="r[0]">
-            <span class="plank">{{ r[0] }}</span>
-            <span class="planv">{{ r[1] }}</span>
-          </div>
-        </div>
-        <div class="planfoot">
-          <n-button v-if="isPermanent(pl)" block size="small" secondary disabled>已永久生效</n-button>
-          <n-button v-else-if="pl.price > bal" block size="small" secondary
-            @click="go('#/wallet')">{{$site.features.recharge===false?'余额不足 · 查看钱包':'余额不足 · 去充值'}}</n-button>
-          <n-button v-else block size="small" :secondary="isCur(pl)"
-            :type="isCur(pl) ? 'default' : 'primary'"
-            :loading="buying === pl.id" @click="buy(pl)">
-            {{ btnText(pl) }}</n-button>
-        </div>
-      </div>
-    </n-gi>
-  </n-grid>
-
-  <n-text v-if="!plans.length" depth="3"
-    style="font-size:12px;display:block;margin-top:12px">
-    暂无可购时长卡。
-  </n-text>
-  <n-text v-else depth="3" style="font-size:11.5px;display:block;margin-top:12px">
-    时长卡从余额扣费，只调整分组权益，到期后恢复原分组。同卡续费会延长有效期。换卡立即生效，原卡剩余时长不折算、不退款。
-  </n-text>
-</n-card>
-
-<template v-else-if="b.group">
+<p class="console-section-note" v-if="b.group">以下为参考分组的计费信息。个人密钥按各自绑定的分组和订阅计费，可在<a class="console-text-link" href="#/keys">密钥管理</a>中查看或修改分组。</p>
+<p class="console-section-note" v-else>请联系管理员启用公开分组或授权专属分组。</p>
+<template v-if="b.group">
   <n-grid :cols="'1 1000:2'" :x-gap="14" :y-gap="14" responsive="self">
-    <n-gi><n-card size="small" title="套餐详情">
+    <n-gi><n-card size="small" title="分组详情">
       <template #header-extra><n-tag size="small" round :bordered="false"
         type="primary">{{ b.group }}</n-tag></template>
       <n-descriptions :column="1" label-placement="left" size="small"
@@ -3114,11 +2980,6 @@ ${meterNotice}
           <n-tag size="small" round :bordered="false"
             :type="policy === 'balance' ? 'info' : policy === 'quota' ? 'warning' : 'success'">
             {{ POLICY[policy] || policy }}</n-tag>
-        </n-descriptions-item>
-        <n-descriptions-item v-if="onPlan" label="有效期">
-          {{ left }}<n-text v-if="cur.expires_at" depth="3"
-            style="font-size:11.5px"> · {{ absTime(cur.expires_at) }} 到期
-          </n-text>
         </n-descriptions-item>
         <n-descriptions-item label="倍率">
           <span :style="MONO">×{{ b.rate_multiplier }}</span>
@@ -3929,7 +3790,7 @@ ${meterNotice}
       <div class="plaza-group">
         <div class="plaza-label">分组</div>
         <div class="plaza-current">
-          <span>{{d.group || (d.guest ? '默认分组' : '未分配')}}</span>
+          <span>{{d.group || (d.guest ? '公开分组' : '未分配')}}</span>
           <PlazaRate v-if="showPrices" :rate="activeRoute.rate.mixed ? rateLabel() : activeRoute.rate"/>
         </div>
         <div v-if="d.plaza_notice && !d.guest" class="plaza-description"><Ic name="info" :size="14"/><span class="plaza-notice">{{d.plaza_notice}}</span></div>
@@ -4024,7 +3885,7 @@ ${meterNotice}
     </aside>
     <section class="market-results">
       <div class="market-toolbar">
-        <div><strong>{{list.length}} 个结果</strong><span>{{d.guest?'默认分组':'当前分组'}} · {{d.group||'未分配'}}</span></div>
+        <div><strong>{{list.length}} 个结果</strong><span>{{d.guest?'公开分组':'当前分组'}} · {{d.group||'未分配'}}</span></div>
         <n-select v-model:value="sort" :options="showPrices?SORT_OPTS:SORT_OPTS.slice(0,2)" size="small" style="width:130px" aria-label="排序"/>
         <div class="dash-segments rubber-segment" role="group" aria-label="模型展示方式">
           <button v-if="canShowHealth" type="button" class="market-health-tab" aria-label="监测视图" title="监测视图" :aria-pressed="view==='health'" @click="view='health'"><Ic name="pulse" :size="16"/><span>监测</span></button>
@@ -4965,7 +4826,7 @@ ${meterNotice}
     components:{Load,Checkout,PlanRecord,PlanInfo,Billing:window.BitPortalPages.Billing},
     setup(){
       const requested=new URLSearchParams(location.hash.split("?")[1]).get("tab");
-      const tab=["billing","duration"].includes(requested)?requested:"plans";
+      const tab=requested==="billing"?"billing":"plans";
       const d=ref({}),keys=ref([]),channel=ref(null),cashier=ref(null),keyId=ref(null),target=ref(0);
       const modal=ref(null), busy=ref(false);
       const seat=ref(0);
@@ -4975,14 +4836,15 @@ ${meterNotice}
       }))]);
       const active=computed(()=>(d.value.items||[]).filter(s=>s.state==="active"));
       const key=computed(()=>keys.value.find(k=>k.id===keyId.value));
-      const keyOpts=computed(()=>keys.value.map(k=>({value:k.id,label:(k.name||k.key_masked)+" · "+(k.subscription_id?"订阅 #"+k.subscription_id:"原分组计费")})));
-      const options=computed(()=>[{label:"解除绑定 · 恢复原分组计费",value:0},...active.value.map(s=>({label:s.name+" · #"+s.id,value:s.id}))]);
+      const keyOpts=computed(()=>keys.value.map(k=>({value:k.id,label:(k.name||k.key_masked)+" · "+(k.subscription_id?"订阅 #"+k.subscription_id:"密钥分组计费")})));
+      const canBind=computed(()=>key.value?.status==="active" && !key.value.expired && !key.value.group_revoked && !!key.value.route_group_id);
+      const options=computed(()=>[{label:"解除绑定 · 恢复密钥分组计费",value:0},...active.value.map(s=>({label:s.name+" · #"+s.id,value:s.id,disabled:!canBind.value}))]);
       const reset=()=>{target.value=key.value?.subscription_id||0;};
       watch(keyId,reset);
       const fetch=useFetch(()=>Promise.all([
         api("GET","/subscriptions?team_options=true",undefined,{timeout:20000,timeoutMessage:"套餐列表加载超时，请重试"}),loadKeys()
       ]),([info,list])=>{
-        const personal=keyRecords(list).filter(k=>!k.team);
+        const personal=keyRecords(list).filter(k=>!k.team && k.status!=="revoked" && k.status!=="compromised");
         seat.value=0;
         d.value=info; keys.value=personal;
         if(!key.value) keyId.value=keys.value.find(k=>k.status==="active")?.id||keys.value[0]?.id||null;
@@ -5003,7 +4865,7 @@ ${meterNotice}
         {kind:family(p)?"upgrade":"purchase",subscription_id:family(p)?.id,
         version_id:p.id,provider:channel.value});
       const change=async()=>{
-        if(busy.value) return;
+        if(busy.value || (!modal.value && (!key.value || (target.value && !canBind.value)))) return;
         busy.value=true;
         try{
           const s=modal.value;
@@ -5014,16 +4876,16 @@ ${meterNotice}
           await fetch.reload();
         }catch(e){msg.error(e.message);}finally{busy.value=false;}
       };
-      return {tab,d,channel,cashier,keys,key,keyId,keyOpts,target,options,modal,active,busy,change,offer,buy,seat,recipients,
+      return {tab,d,channel,cashier,keys,key,keyId,keyOpts,canBind,target,options,modal,active,busy,change,offer,buy,seat,recipients,
         configure:s=>{modal.value={...s,auto_renew:!!s.auto_renew,overage:!!s.overage};},
         money,absTime,names,status,...fetch};
     },
     template:`<div class="console-page-stack">
     <nav class="maas-tabs" aria-label="套餐与计费">
-      <a v-for="item in [['plans','订阅套餐'],['billing','计费与单价'],['duration','分组时长卡']]" :key="item[0]"
+      <a v-for="item in [['plans','订阅套餐'],['billing','计费与单价']]" :key="item[0]"
         :aria-current="tab===item[0]?'page':null" :href="'#/subscriptions?tab='+item[0]">{{item[1]}}</a>
     </nav>
-    <Billing v-if="tab!=='plans'" :duration="tab==='duration'"/>
+    <Billing v-if="tab==='billing'"/>
     <Load v-else :loading="loading" :error="error" :on-retry="reload">
     <div class="ops-stack" v-if="d.items">
       <section class="console-panel ops-panel">
@@ -5043,11 +4905,12 @@ ${meterNotice}
       <section v-if="active.length || keys.some(k=>k.subscription_id)" class="console-panel ops-panel">
         <div class="ops-line"><h3>密钥计费方式</h3><a class="console-text-link" href="#/keys">管理密钥</a>
           <a v-if="$site.features.playground!==false" class="console-text-link" href="#/playground">在线体验</a></div>
-        <p class="console-section-note">只变更选中的密钥。绑定后仍受密钥额度和模型权限限制，套餐到期将停止调用，解除绑定后恢复原计费。</p>
+        <p class="console-section-note">绑定订阅只改变计费方式，密钥仍受所选分组和自身额度、模型权限限制。套餐到期将停止调用，解除绑定后恢复密钥分组计费。</p>
+        <p v-if="key && !canBind" class="console-section-note">请选择已启用、未过期且分组可用的密钥绑定订阅。</p>
         <div class="ops-line sale-bind" v-if="keys.length">
           <n-select v-model:value="keyId" :options="keyOpts" filterable placeholder="选择密钥"/>
           <n-select v-model:value="target" :options="options" :fallback-option="false" placeholder="原订阅不可用，请重新选择"/>
-          <n-button type="primary" :disabled="!key || (key.subscription_id||0)===target" :loading="busy" @click="change">{{target?'绑定所选套餐':'确认解除绑定'}}</n-button>
+          <n-button type="primary" :disabled="!key || (key.subscription_id||0)===target || (!!target && !canBind)" :loading="busy" @click="change">{{target?'绑定所选套餐':'确认解除绑定'}}</n-button>
         </div>
         <n-button v-else tag="a" href="#/keys">创建密钥</n-button>
       </section>

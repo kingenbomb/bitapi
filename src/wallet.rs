@@ -204,6 +204,27 @@ struct Principal {
     user: Value,
 }
 impl Principal {
+    fn routing_group(&self, c: &Connection) -> Result<Value> {
+        let group = if !self.team.is_null() {
+            let group = keys::effective_group(c, &self.user)?;
+            if self.key["route_group_id"] != group["id"] {
+                return Err(Error::forbidden("团队计费分组已变更，请重新创建团队密钥"));
+            }
+            group
+        } else if int(&self.key["id"]) != 0 {
+            let gid = self.key["route_group_id"]
+                .as_i64()
+                .ok_or_else(|| Error::forbidden("密钥未选择分组，请重新创建密钥"))?;
+            keys::selected_group(c, int(&self.user["id"]), gid)?
+        } else {
+            keys::effective_group(c, &self.user)?
+        };
+        if group.is_null() {
+            return Err(Error::forbidden("没有可用分组，请联系管理员授权"));
+        }
+        Ok(group)
+    }
+
     fn authenticate(c: &Connection, cx: &Call, app: &App) -> Result<Option<Self>> {
         const KEY: &str = "SELECT k.*, t.key_id AS team_key, s.subscription_id AS selected_plan
             FROM api_keys k LEFT JOIN team_keys t ON t.key_id=k.id
@@ -307,12 +328,7 @@ pub(crate) fn quota_usage(c: &Connection, uid: i64, start: i64, unit: &str) -> R
 
 impl Identity {
     pub fn load(c: &Connection, cx: &Call, app: &App) -> Result<Self> {
-        let Some(Principal {
-            mut key,
-            team,
-            user,
-        }) = Principal::authenticate(c, cx, app)?
-        else {
+        let Some(principal) = Principal::authenticate(c, cx, app)? else {
             return Ok(Self {
                 uid: 0,
                 kid: 0,
@@ -324,9 +340,14 @@ impl Identity {
                 plan: Value::Null,
             });
         };
+        let group = principal.routing_group(c)?;
+        let Principal {
+            mut key,
+            team,
+            user,
+        } = principal;
         let uid = int(&user["id"]);
         let kid = int(&key["id"]);
-        let holder = int(&key["user_id"]);
         let selected = if !team.is_null() {
             team["seat_id"].as_i64()
         } else if kid != 0 {
@@ -342,18 +363,6 @@ impl Identity {
             subscriptions::current(c, uid, sid, now())?
         } else {
             Value::Null
-        };
-        let group = group(c, &user)?;
-        if group["status"] != "active" {
-            return Err(Error::forbidden("用户分组已停用"));
-        }
-        let group = if let Some(gid) = key["route_group_id"].as_i64() {
-            if !team.is_null() {
-                return Err(Error::forbidden("团队密钥不可切换分组"));
-            }
-            keys::selected_group(c, holder, gid)?
-        } else {
-            group
         };
         for field in ["allowed_models", "allowed_ips"] {
             let v = &key[field];
@@ -503,11 +512,7 @@ pub(crate) fn record_rejection(
             snap[k] = team[k].clone();
         }
     }
-    let group = match principal.key["route_group_id"].as_i64() {
-        Some(gid) if team.is_null() => keys::selected_group(c, uid, gid),
-        _ => group(c, &principal.user),
-    };
-    if let Ok(g) = group {
+    if let Ok(g) = principal.routing_group(c) {
         snap["group_id"] = g["id"].clone();
         snap["group_name"] = g["name"].clone();
     }
@@ -1867,6 +1872,63 @@ pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_keys_and_team_payers_do_not_fall_back_to_another_route() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO groups(id,name,key_access,key_user_ids,status) VALUES
+                (1,'private','exclusive','[2]','active'),
+                (2,'old','public','[]','disabled'),
+                (3,'open','public','[]','active'),
+                (4,'permitted','exclusive','[1]','active');",
+        )?;
+        let mut principal = Principal {
+            user: json!({"id":1,"group_id":2,"plan_group_id":1}),
+            key: json!({"id":12,"route_group_id":4}),
+            team: Value::Null,
+        };
+        let selected = principal.routing_group(&c)?;
+        assert_eq!(selected["id"], 4);
+        assert!(selected.get("key_user_ids").is_none());
+        for gid in [json!(1), json!(2), Value::Null] {
+            principal.key["route_group_id"] = gid;
+            assert_eq!(
+                principal.routing_group(&c).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        principal.team = json!({"owner_id":1});
+        assert_eq!(
+            principal.routing_group(&c).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        principal.key["route_group_id"] = json!(3);
+        assert_eq!(principal.routing_group(&c)?["id"], 3);
+        principal.user["plan_group_id"] = Value::Null;
+        principal.user["group_id"] = Value::Null;
+        assert_eq!(principal.routing_group(&c)?["id"], 3);
+        principal.user["group_id"] = json!(4);
+        assert_eq!(
+            principal.routing_group(&c).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        principal.team = Value::Null;
+        principal.key = json!({"id":0});
+        principal.user["group_id"] = json!(4);
+        assert_eq!(principal.routing_group(&c)?["id"], 4);
+        principal.user["group_id"] = json!(1);
+        assert_eq!(principal.routing_group(&c)?["id"], 3);
+        c.execute("UPDATE groups SET status='disabled' WHERE id=3", [])?;
+        assert_eq!(principal.routing_group(&c)?["id"], 4);
+        c.execute("UPDATE groups SET key_user_ids='[]' WHERE id=4", [])?;
+        assert_eq!(
+            principal.routing_group(&c).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        Ok(())
+    }
 
     #[test]
     fn outstanding_holds_protect_cash_gifts_and_current_quota_windows() -> Result<()> {

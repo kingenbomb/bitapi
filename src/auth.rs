@@ -128,11 +128,11 @@ pub fn setup(c: &Connection, email: &str, password: &str) -> Result<Value> {
         }
         let gid = scalar(
             tx,
-            "SELECT id FROM groups WHERE status='active' AND key_access<>'exclusive' ORDER BY is_default DESC,id LIMIT 1",
+            "SELECT coalesce(min(id),0) FROM groups WHERE status='active' AND key_access='public'",
             [],
         )?;
         tx.execute("INSERT INTO users(email,password_hash,role,group_id,aff_code,created_at) VALUES(?,?,'admin',?,?,?)",
-        params![mail,digest,gid,random_hex::<4>().to_uppercase(),now()])?;
+        params![mail,digest,(gid!=0).then_some(gid),random_hex::<4>().to_uppercase(),now()])?;
         event(tx, tx.last_insert_rowid(), "初始化管理员", "")?;
         put_setting(tx, "setup_completed", &json!(true))?;
         Ok(json!({"email":mail,"generated_password":generated}))

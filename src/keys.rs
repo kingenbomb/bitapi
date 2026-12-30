@@ -75,9 +75,8 @@ pub fn network(s: &str) -> Result<IpNet> {
         .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
         .map_err(|_| Error::bad("无效的 IP 或 CIDR"))
 }
-fn selectable(g: &Value, uid: i64) -> bool {
+pub(crate) fn selectable(g: &Value, uid: i64) -> bool {
     g["status"] == "active"
-        && g["listed"] != 1
         && (g["key_access"] == "public"
             || g["key_access"] == "exclusive"
                 && decode(&g["key_user_ids"], Value::Null)
@@ -85,29 +84,75 @@ fn selectable(g: &Value, uid: i64) -> bool {
                     .is_some_and(|a| a.contains(&json!(uid))))
 }
 
-pub(crate) fn selected_group(c: &Connection, uid: i64, gid: i64) -> Result<Value> {
-    let mut g = one(c, "SELECT * FROM groups WHERE id=?", [gid])?;
-    if !selectable(&g, uid) {
-        return Err(Error::forbidden(
-            "密钥所属分组已停用或未授权，请重新选择分组",
-        ));
-    }
+fn for_user(c: &Connection, uid: i64, mut g: Value) -> Result<Value> {
     g.as_object_mut().unwrap().remove("key_user_ids");
     g.as_object_mut().unwrap().remove("supported_models");
     apply_user_rate(c, &mut g, uid)?;
     Ok(g)
 }
 
-fn binding(c: &Connection, uid: i64, v: &Value, team: bool) -> Result<Option<i64>> {
-    if v.is_null() {
-        return Ok(None);
+pub(crate) fn selected_group(c: &Connection, uid: i64, gid: i64) -> Result<Value> {
+    let g = one(c, "SELECT * FROM groups WHERE id=?", [gid])?;
+    if !selectable(&g, uid) {
+        return Err(Error::forbidden(
+            "密钥所属分组已停用或未授权，请重新选择分组",
+        ));
     }
-    if team {
-        return Err(Error::bad("团队密钥跟随团队计费分组"));
+    for_user(c, uid, g)
+}
+
+// Batch equivalent of effective_group. The caller scopes page(id, group_id)
+// before resolving grants, including accounts which have no selectable group.
+pub(crate) const EFFECTIVE_GROUPS: &str = "
+    public_groups AS (SELECT id FROM groups WHERE status='active' AND key_access='public'),
+    grants_by_user AS MATERIALIZED (
+        SELECT CAST(m.value AS BIGINT) uid,g.id gid
+        FROM groups g,json_each(CASE WHEN json_valid(g.key_user_ids) THEN g.key_user_ids ELSE '[]' END) m
+        WHERE g.status='active' AND g.key_access='exclusive'
+    ),
+    effective(id,gid) AS (
+        SELECT p.id,coalesce(a.id,max(CASE WHEN g.gid=p.group_id THEN g.gid END),
+               (SELECT min(id) FROM public_groups),min(g.gid))
+        FROM page p LEFT JOIN public_groups a ON a.id=p.group_id
+        LEFT JOIN grants_by_user g ON g.uid=p.id GROUP BY p.id,a.id
+    )";
+
+// The keyless playground and its model picker must resolve the same group.
+// An explicit key selection must never fall back to another group.
+pub(crate) fn effective_group(c: &Connection, u: &Value) -> Result<Value> {
+    let uid = int(&u["id"]);
+    let current = one(
+        c,
+        "SELECT * FROM groups WHERE id=?",
+        [u["group_id"].as_i64()],
+    )?;
+    if selectable(&current, uid) {
+        return for_user(c, uid, current);
     }
+    let public = one(
+        c,
+        "SELECT * FROM groups WHERE status='active' AND key_access='public' ORDER BY id LIMIT 1",
+        [],
+    )?;
+    if !public.is_null() {
+        return for_user(c, uid, public);
+    }
+    for g in rows(
+        c,
+        "SELECT * FROM groups WHERE status='active' AND key_access='exclusive' ORDER BY id",
+        [],
+    )? {
+        if selectable(&g, uid) {
+            return for_user(c, uid, g);
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn binding(c: &Connection, uid: i64, v: &Value) -> Result<i64> {
     let gid = portal::record_id(v).ok_or_else(|| Error::bad("请选择有效的分组"))?;
     selected_group(c, uid, gid)?;
-    Ok(Some(gid))
+    Ok(gid)
 }
 fn fields(b: &Value, rec: &Value) -> Result<Value> {
     let val = |k: &str| {
@@ -148,21 +193,43 @@ pub(crate) fn priced_models(c: &Connection) -> Result<impl Fn(&Value) -> Result<
         Ok(names)
     })
 }
+pub(crate) fn team_payers(c: &Connection, uid: i64, team: i64, member: i64) -> Result<Vec<Value>> {
+    rows(c,"SELECT m.team_id,u.id,u.group_id
+        FROM team_members m JOIN teams t ON t.id=m.team_id
+        JOIN users o ON o.id=t.owner_id AND o.status='active'
+        JOIN users h ON h.id=m.user_id AND h.status='active'
+        JOIN users u ON u.id=CASE WHEN EXISTS(
+        SELECT 1 FROM team_seats x JOIN customer_subscriptions s ON x.subscription_id=s.id JOIN subscription_periods p ON p.id=s.current_period
+        WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1) THEN h.id ELSE o.id END
+        WHERE m.user_id=?2 AND m.ended IS NULL AND t.dissolved IS NULL
+        AND (CAST(?3 AS BIGINT)=0 OR t.id=?3) AND (CAST(?4 AS BIGINT)=0 OR m.id=?4)",
+        params![now(),uid,team,member])
+}
+// Pin the payer's authorized group at issuance. A member may neither choose a
+// different route nor fall through to a different price after a grant changes.
+fn require_team_group(c: &Connection, uid: i64, mid: i64) -> Result<i64> {
+    let payers = team_payers(c, uid, 0, mid)?;
+    let [payer] = payers.as_slice() else {
+        return Err(Error::forbidden("团队不可用"));
+    };
+    effective_group(c, payer)?["id"]
+        .as_i64()
+        .ok_or_else(|| Error::forbidden("团队计费分组已停用或未授权，请联系管理员"))
+}
 fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
-    let mut g = group(c, u)?;
+    let mut g = effective_group(c, u)?;
     let team = cx.n("team_id", 0);
     let mut scopes = json!({});
     let models = priced_models(c)?;
     if portal::site(c)?["features"]["teams"] == true {
-        for payer in rows(c,"SELECT m.team_id,u.id,u.group_id,u.plan_group_id,u.plan_expires_at
-           FROM team_members m JOIN teams t ON t.id=m.team_id JOIN users u ON u.id=CASE WHEN EXISTS(
-           SELECT 1 FROM team_seats x JOIN customer_subscriptions s ON x.subscription_id=s.id JOIN subscription_periods p ON p.id=s.current_period
-           WHERE x.member_id=m.id AND p.starts_at<=?1 AND p.ends_at>?1) THEN m.user_id ELSE t.owner_id END
-           WHERE m.user_id=?2 AND m.ended IS NULL AND t.dissolved IS NULL AND u.status='active' AND (CAST(?3 AS BIGINT)=0 OR t.id=?3)",params![now(),uid,team])?{
-            let grp=group(c,&payer)?;
-            scopes[payer["team_id"].to_string()]=json!({"name":grp["name"],"models":models(&grp)?});
-            if team==int(&payer["team_id"]){g=grp;}
+        for payer in team_payers(c, uid, team, 0)? {
+            let grp = effective_group(c, &payer)?;
+            scopes[payer["team_id"].to_string()] =
+                json!({"id":grp["id"],"name":grp["name"],"models":models(&grp)?});
+            if team == int(&payer["team_id"]) {
+                g = grp;
+            }
         }
     }
     if cx.q.contains_key("team_id") && scopes.get(team.to_string()).is_none() {
@@ -207,7 +274,10 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     for mut k in keys {
         let key = k.as_object_mut().unwrap().remove("key").unwrap();
         let raw = text(&key);
-        k["key_masked"] = json!(if raw.is_ascii() && raw.len() > 14 {
+        let revoked = k["status"] == "revoked";
+        k["key_masked"] = json!(if revoked && raw.is_ascii() && raw.len() > 14 {
+            format!("****…{}", &raw[raw.len() - 4..])
+        } else if raw.is_ascii() && raw.len() > 14 {
             format!("{}…{}", &raw[..10], &raw[raw.len() - 4..])
         } else {
             "****".to_owned()
@@ -221,8 +291,13 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         k["quota_exhausted"] =
             json!(num(&k["quota"]) > 0. && num(&k["used_quota"]) >= num(&k["quota"]));
         k["group_revoked"] = json!(
-            !k["route_group_id"].is_null()
-                && !choices.iter().any(|v| v["id"] == k["route_group_id"])
+            !revoked
+                && if k["team"].is_null() {
+                    !choices.iter().any(|v| v["id"] == k["route_group_id"])
+                } else {
+                    k["route_group_id"].is_null()
+                        || scopes[k["team_id"].to_string()]["id"] != k["route_group_id"]
+                }
         );
         if k["status"] == "active"
             && k["expired"] == false
@@ -251,7 +326,14 @@ pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Resul
         int(&b["count"])
     };
     let v = fields(b, &Value::Null)?;
-    let group = binding(c, uid, &b["route_group_id"], member.is_some())?;
+    let group = if let Some(mid) = member {
+        if !b["route_group_id"].is_null() {
+            return Err(Error::bad("团队密钥跟随团队计费分组"));
+        }
+        require_team_group(c, uid, mid)?
+    } else {
+        binding(c, uid, &b["route_group_id"])?
+    };
     let expires = int(&v["expires_at"]);
     if !(1..=50).contains(&count) || expires != 0 && expires <= now() {
         return Err(Error::bad("数量或有效期不正确"));
@@ -326,21 +408,15 @@ pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Res
                 )?;
                 event(tx, uid, "删除密钥", &id.to_string())?;
             }
+            _ if rec["status"] == "revoked" => {
+                return Err(Error::conflict("旧密钥已吊销，请选择分组并重新创建密钥"));
+            }
             _ if rec["status"] == "compromised" => return Err(Error::conflict("密钥已失效")),
             ("GET", [_, "reveal"]) => {
                 event(tx, uid, "查看密钥", &id.to_string())?;
                 return Ok(json!({"id":id,"key":rec["key"]}));
             }
             ("PATCH", [_]) => {
-                if text(&rec["key"]).starts_with("sk-team-")
-                    && scalar(
-                        tx,
-                        "SELECT count(*) FROM team_keys x JOIN team_members m ON x.member_id=m.id WHERE x.key_id=? AND m.user_id=? AND m.ended IS NULL",
-                        params![id, uid],
-                    )? != 1
-                {
-                    return Err(Error::forbidden("团队成员资格已失效"));
-                }
                 for key in ["allowed_ips", "allowed_models"] {
                     rec[key] = decode(&rec[key], json!([]));
                 }
@@ -349,9 +425,42 @@ pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Res
                 if !matches!(text(status), "active" | "disabled") {
                     return Err(Error::bad("密钥状态无效"));
                 }
-                let group = match cx.body.get("route_group_id") {
-                    Some(gid) => binding(tx, uid, gid, text(&rec["key"]).starts_with("sk-team-"))?,
-                    None => rec["route_group_id"].as_i64(),
+                let team = text(&rec["key"]).starts_with("sk-team-");
+                if team {
+                    if !cx.body["route_group_id"].is_null() {
+                        return Err(Error::bad("团队密钥不可切换分组"));
+                    }
+                    let member = one(
+                        tx,
+                        "SELECT m.id FROM team_keys x JOIN team_members m ON x.member_id=m.id WHERE x.key_id=? AND m.user_id=? AND m.ended IS NULL",
+                        params![id, uid],
+                    )?;
+                    let mid = member["id"]
+                        .as_i64()
+                        .ok_or_else(|| Error::forbidden("团队成员资格已失效"))?;
+                    if status == "active" {
+                        if portal::site(tx)?["features"]["teams"] != true {
+                            return Err(Error::forbidden("团队功能已关闭"));
+                        }
+                        if rec["route_group_id"] != require_team_group(tx, uid, mid)? {
+                            return Err(Error::forbidden("团队计费分组已变更，请重新创建团队密钥"));
+                        }
+                    }
+                }
+                // Losing a grant must never prevent the owner from disabling the
+                // key before the grant is restored. Always validate route edits.
+                let group = if team
+                    || cx.body["status"] == "disabled" && cx.body.get("route_group_id").is_none()
+                {
+                    rec["route_group_id"].as_i64()
+                } else {
+                    Some(binding(
+                        tx,
+                        uid,
+                        cx.body
+                            .get("route_group_id")
+                            .unwrap_or(&rec["route_group_id"]),
+                    )?)
                 };
                 tx.execute("UPDATE api_keys SET name=?,status=?,expires_at=?,quota=?,allowed_models=?,allowed_ips=?,route_group_id=? WHERE id=? AND user_id=?",
                     params![text(&v["name"]),text(status),int(&v["expires_at"]),num(&v["quota"]),v["allowed_models"].to_string(),v["allowed_ips"].to_string(),group,id,uid])?;
@@ -369,11 +478,25 @@ fn batch_names_remain_editable_and_invalid_batches_create_nothing() -> Result<()
     let c = Connection::open_in_memory()?;
     c.execute_batch(include_str!("schema.sql"))?;
     c.execute("INSERT INTO users(email,password_hash,aff_code) VALUES('keys@example.org','fixture','test')", [])?;
-    for invalid in [json!({"count":1.5}), json!({"expires_at":now()})] {
+    c.execute(
+        "INSERT INTO groups(id,name,key_access) VALUES(1,'public','public')",
+        [],
+    )?;
+    for invalid in [
+        json!({}),
+        json!({"route_group_id":null}),
+        json!({"count":1.5,"route_group_id":1}),
+        json!({"expires_at":now(),"route_group_id":1}),
+    ] {
         assert!(create(&c, &invalid, 1, None).is_err());
     }
     let base = "密".repeat(NAME_LIMIT);
-    let batch = create(&c, &json!({"count":2,"name":base}), 1, None)?;
+    let batch = create(
+        &c,
+        &json!({"count":2,"name":base,"route_group_id":1}),
+        1,
+        None,
+    )?;
     assert_eq!(batch["keys"][0]["name"], base);
     let next = &batch["keys"][1]["name"];
     assert_eq!(text(next).chars().count(), NAME_LIMIT);

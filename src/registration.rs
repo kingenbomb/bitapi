@@ -377,7 +377,7 @@ pub fn verify_binding(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
 }
 
 pub fn create(
-    app: &App,
+    _app: &App,
     tx: &Connection,
     mail: &str,
     hashed: &str,
@@ -394,17 +394,16 @@ pub fn create(
     } else {
         "email"
     };
-    let group_name = setting(tx, "default_group", json!(app.cfg.group))?;
+    // An exclusive-only site can enroll users before granting them any API access.
     let mut group = one(
         tx,
-        "SELECT id,concurrency_limit,daily_limit,weekly_limit,monthly_limit,limit_unit FROM groups WHERE name=? AND status='active' AND key_access<>'exclusive'",
-        [text(&group_name)],
+        "SELECT id,concurrency_limit,daily_limit,weekly_limit,monthly_limit,limit_unit FROM groups WHERE key_access='public' AND status='active' ORDER BY id LIMIT 1",
+        [],
     )?;
-    if group.is_null() {
-        return Err(Error::conflict("默认分组不可用"));
+    let gid = group["id"].as_i64();
+    if let Some(fields) = group.as_object_mut() {
+        fields.remove("id");
     }
-    let gid = int(&group["id"]);
-    group.as_object_mut().unwrap().remove("id");
     let aff = auth::random_hex::<4>().to_uppercase();
     tx.execute("INSERT INTO users(email,password_hash,role,group_id,inviter_id,aff_code,created_at,email_verified_at) VALUES(?,?,'user',?,?,?,?,?)",
             params![mail,hashed,gid,owner,aff,at,at])?;

@@ -1,5 +1,7 @@
 # 部署 bit-api
 
+> **已有站点请先阅读[升级与恢复](#升级与恢复)。** 首次升级会吊销全部旧用户 API 密钥。
+
 Rust 进程通过 Axum 提供控制台、管理后台与 API。主库支持 PostgreSQL 16 及以上版本，也保留 SQLite。账号调度、限流和后台任务仍由单个服务进程负责。下表列出默认 SQLite 配置。
 
 | 运行方式 | 默认访问地址 | 数据库 | 初始管理员 |
@@ -164,7 +166,7 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 
 [官方定价同步](pricing.md#官方定价)使用现有 `settings` 保存周期和最近结果。单实例启动后每分钟检查是否到期，重启沿用上次时间。默认读取 `raw.githubusercontent.com` 的 LiteLLM 厂商直供价，`xingdu.site/api/v1/model-plaza` 仅作型号核对。可用 `BITAPI_OFFICIAL_LITELLM_URL` 和 `BITAPI_OFFICIAL_XINGDU_URL` 分别指定相同格式的 HTTPS 源，关闭厂商源会停止同步，关闭星渡只停止覆盖对照。图片 Token 规则随服务、价目表与门户脚本一起发布，旧服务不能按图文拆分计费。若 `BITAPI_PRICING_URL` 显式为空，两者默认也关闭。离线使用内置报价和已保存的变更。在临时库运行 `node --test --test-name-pattern="official pricing" tests/server_e2e.cjs`，使用回环模拟源检查并发、异常响应、保留手动编辑、更新绑定及重启。
 
-启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。旧组保留按用户或套餐分配的方式，旧密钥继续跟随用户分组。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。渠道分组保存在现有 `settings` 表，无需迁移，升级时不改写已有账号。首次保存旧渠道前请核对所选分组。保存将覆盖该渠道普通 Key 的分组和模型选择，分组留空会撤销这些 Key 的分组绑定。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。控制台按 `channel_type` 区分普通渠道和原生 GPT，编辑账号和渠道时依赖服务端的 `model_version` 和 `key_version`，模型资料与改名使用 `details_version` 和 `rename_locked`。渠道可用数及号池全选分别依赖 `pool.available` 和 `ids_only`。管理仪表盘通过 `view=stock` 读取渠道库存，手填模型重试依赖错误码 `provider_models_invalid`。导入 Key 时管理页通过 `expected_import_version` 核对渠道配置。同步更新私有程序与静态资源，在测试实例中确认旧窗口追加 Key 返回 409，新窗口可以正常导入。定时测试的并发保存校验依赖服务端识别 `expected_plan`，升级后用两个窗口确认旧表单保存返回 409。号池整页和分页请求分别使用 `view=dashboard` 和 `view=page`，升级后检查翻页时列表与汇总一致。同步更新 `portal.html`、`static/portal-shared.js`、`static/portal-admin.js` 和 `static/portal-pool.js`，渠道、模型绑定和删除确认采用新的版本摘要，包含跟随渠道的 Key。升级前打开的表单保存或确认时可能返回 409。更新后刷新控制台并重新打开旧编辑窗口。
+启动时按需补充 `groups.key_access`、`groups.key_user_ids` 和 `api_keys.route_group_id`。升级无需迁移模型数据。旧 Key 超出渠道清单或上游 ID 不匹配的映射不再参与调度。渠道分组保存在现有 `settings` 表，无需迁移，升级时不改写已有账号。首次保存旧渠道前请核对所选分组。保存将覆盖该渠道普通 Key 的分组和模型选择，分组留空会撤销这些 Key 的分组绑定。用隔离副本确认旧密钥、GPT 新账号待检、模型映射和专属组授权撤销，并核对管理仪表盘各页的渠道消耗合计一致。控制台按 `channel_type` 区分普通渠道和原生 GPT，编辑账号和渠道时依赖服务端的 `model_version` 和 `key_version`，模型资料与改名使用 `details_version` 和 `rename_locked`。渠道可用数及号池全选分别依赖 `pool.available` 和 `ids_only`。管理仪表盘通过 `view=stock` 读取渠道库存，手填模型重试依赖错误码 `provider_models_invalid`。导入 Key 时管理页通过 `expected_import_version` 核对渠道配置。同步更新私有程序与静态资源，在测试实例中确认旧窗口追加 Key 返回 409，新窗口可以正常导入。定时测试的并发保存校验依赖服务端识别 `expected_plan`，升级后用两个窗口确认旧表单保存返回 409。号池整页和分页请求分别使用 `view=dashboard` 和 `view=page`，升级后检查翻页时列表与汇总一致。同步更新 `portal.html`、`static/portal-shared.js`、`static/portal-admin.js` 和 `static/portal-pool.js`，渠道、模型绑定和删除确认采用新的版本摘要，包含跟随渠道的 Key。升级前打开的表单保存或确认时可能返回 409。更新后刷新控制台并重新打开旧编辑窗口。
 
 ## 喜鹊插件运行环境
 
@@ -212,6 +214,12 @@ Compose 使用 `json-file`，每个容器单档 10 MiB，最多 3 档，新配�
 3. 核对插件运行环境、密钥文件权限和备份目录。匿名入口与访问控制见[运维手册](operations.md)。
 
 ## 升级与恢复
+
+**升级前请通知所有用户，安排维护窗口并完成备份。** 首次升级会将 `api_keys` 中所有旧密钥（含团队和停用密钥）一次性设为 `revoked`，清除原密钥明文，保留记录、用量及账务。后续重启不会吊销新建密钥。切换发生在实例配置校验完成、服务开始接收请求之前。旧数据通过 `--import-sqlite` 导入 PostgreSQL 时，切换在目标库导入事务中完成。切换提交后，即使监听端口或健康检查失败，也不会自动恢复旧密钥。
+
+原 `assigned` 组转为 `exclusive`，不自动授权用户。原公开组和专属组保留原可见范围。旧时长分组停止上架销售，独立订阅照常生效。
+
+升级后，管理员先在「分组管理」核对模型和计费，启用公开组或向指定用户授权专属组。用户须自行重建密钥并更新客户端。个人密钥必须选择一个分组，团队密钥请先核对团队付款人的分组权限。
 
 - [提示词审计](operations.md#留存清理和审批)需同步更新服务和控制台。升级后，已开启的审计及旧版加密队列中的有效任务都使用本地规则。旧节点配置原样保留，不再启用或回显。
 - 原有分类动作、分组和审计模式不变。「破甲与越狱」沿用原「越狱」（`jailbreak`）设置，启用同步阻止的分组请核对扩展后的匹配范围。旧策略缺少的「网络安全风险」（`cyber_abuse`）默认设为标记。更早的九类策略还会将新增的「敏感凭据」（`credential`）设为标记。

@@ -17,7 +17,7 @@ fn all(c: &Connection) -> Result<Vec<Value>> {
     });
     Ok(items)
 }
-fn visible(c: &Connection, group: Option<i64>) -> Result<Vec<Value>> {
+fn visible(c: &Connection, member: bool, group: Option<i64>) -> Result<Vec<Value>> {
     let at = now();
     Ok(all(c)?
         .into_iter()
@@ -28,14 +28,14 @@ fn visible(c: &Connection, group: Option<i64>) -> Result<Vec<Value>> {
                 && match text(&a["audience"]) {
                     "public" => true,
                     "group" => group.is_some() && group == a["group_id"].as_i64(),
-                    "" | "members" => group.is_some(),
+                    "" | "members" => member,
                     _ => false,
                 }
         })
         .collect())
 }
 pub fn public(c: &Connection) -> Result<Value> {
-    let mut list = visible(c, None)?;
+    let mut list = visible(c, false, None)?;
     for item in &mut list {
         item.as_object_mut().unwrap().retain(|k, _| {
             matches!(
@@ -62,7 +62,8 @@ pub fn members(c: &Connection, u: &Value, mark: Option<&Value>) -> Result<Value>
             Ok(json!({"announcements":[],"unread":0}))
         };
     }
-    let mut list = visible(c, Some(int(&group(c, u)?["id"])))?;
+    let group = keys::effective_group(c, u)?;
+    let mut list = visible(c, true, group["id"].as_i64())?;
     if let Some(body) = mark {
         let ids = keys::list_values(&body["ids"])?;
         // Versioned reads refer to exactly one displayed notice. Legacy ids
@@ -206,20 +207,9 @@ fn edit_version(c: &Connection, item: &Value, at: i64) -> Result<i64> {
 }
 
 fn overview(c: &Connection) -> Result<Value> {
+    use keys::EFFECTIVE_GROUPS;
     let mut items = all(c)?;
     if !items.is_empty() {
-        let at = now();
-        let group = "CASE WHEN u.plan_group_id IS NOT NULL AND
-            (coalesce(u.plan_expires_at,0)=0 OR u.plan_expires_at>?) THEN u.plan_group_id ELSE u.group_id END";
-        // Count eligible members once, including those without a read marker.
-        let sizes = rows(
-            c,
-            &format!(
-                "SELECT {group} gid,count(*) n FROM users u WHERE u.status='active' GROUP BY 1"
-            ),
-            [at],
-        )?;
-        let total = sizes.iter().map(|s| int(&s["n"])).sum::<i64>();
         let versions: Vec<_> = items
             .iter()
             .map(|item| {
@@ -229,35 +219,35 @@ fn overview(c: &Connection) -> Result<Value> {
                 })
             })
             .collect();
-        let reads = rows(
+        let counts = rows(
             c,
             &format!(
-                "WITH targets AS (SELECT json_extract(value,'$.notice') notice,
+                "WITH page AS (SELECT id,group_id FROM users WHERE status='active'),
+             {EFFECTIVE_GROUPS},
+             targets AS (SELECT json_extract(value,'$.notice') notice,
                 CAST(json_extract(value,'$.version') AS BIGINT) version,
-                json_extract(value,'$.group_id') target FROM json_each(?))
-             SELECT x.announcement_id,count(*) n FROM targets t
-             JOIN announcement_reads x ON x.announcement_id=t.notice AND x.read_at>=t.version
-             JOIN users u ON x.user_id=u.id AND u.status='active'
-             WHERE t.target IS NULL OR {group}=t.target GROUP BY x.announcement_id"
+                json_extract(value,'$.group_id') target FROM json_each(?)),
+             sizes AS (SELECT gid,count(*) n FROM effective GROUP BY gid),
+             reads AS (
+                 SELECT x.announcement_id,count(*) n FROM targets t
+                 JOIN announcement_reads x ON x.announcement_id=t.notice AND x.read_at>=t.version
+                 JOIN effective e ON e.id=x.user_id
+                 WHERE t.target IS NULL OR e.gid=t.target GROUP BY x.announcement_id
+             )
+             SELECT t.notice,CASE WHEN t.target IS NULL THEN (SELECT count(*) FROM effective)
+                 ELSE coalesce(s.n,0) END user_count,coalesce(r.n,0) read_count
+             FROM targets t LEFT JOIN sizes s ON t.target=s.gid
+             LEFT JOIN reads r ON t.notice=r.announcement_id"
             ),
-            params![json!(versions).to_string(), at],
+            [json!(versions).to_string()],
         )?;
         for item in &mut items {
-            let users = if item["audience"] == "group" {
-                sizes
-                    .iter()
-                    .find(|s| s["gid"] == item["group_id"])
-                    .map_or(0, |s| int(&s["n"]))
-            } else {
-                total
-            };
-            item["user_count"] = json!(users);
-            item["read_count"] = json!(
-                reads
-                    .iter()
-                    .find(|r| r["announcement_id"] == item["id"])
-                    .map_or(0, |r| int(&r["n"]))
-            );
+            let count = counts
+                .iter()
+                .find(|r| r["notice"] == item["id"])
+                .ok_or_else(Error::internal)?;
+            item["user_count"] = count["user_count"].clone();
+            item["read_count"] = count["read_count"].clone();
             portal::preserve_large_ids(item, &["group_id"]);
         }
     }
@@ -361,10 +351,11 @@ fn overview_counts_active_members_in_current_groups_and_current_reads() -> Resul
     let c = Connection::open_in_memory()?;
     c.execute_batch(include_str!("schema.sql"))?;
     c.execute_batch(
-        "INSERT INTO groups(id,name) VALUES(1,'base'),(9007199254740993,'plan');
+        "INSERT INTO groups(id,name,key_access,key_user_ids) VALUES
+         (1,'base','public','[]'),(9007199254740993,'plan','exclusive','[1,3]');
          INSERT INTO users(id,email,password_hash,aff_code,status,group_id,plan_group_id,plan_expires_at) VALUES
-         (1,'a','-','A','active',1,9007199254740993,0),
-         (2,'b','-','B','active',1,9007199254740993,1),
+         (1,'a','-','A','active',9007199254740993,1,0),
+         (2,'b','-','B','active',9007199254740993,9007199254740993,0),
          (3,'c','-','C','disabled',9007199254740993,NULL,0),
          (4,'d','-','D','active',1,NULL,0);
          INSERT INTO announcement_reads(announcement_id,user_id,read_at) VALUES
@@ -374,8 +365,9 @@ fn overview_counts_active_members_in_current_groups_and_current_reads() -> Resul
         &c,
         "announcements",
         &json!([
-            {"id":"plan","audience":"group","group_id":9007199254740993_i64,"created_at":10},
-            {"id":"all","audience":"members","created_at":7,"updated_at":9}
+            {"id":"plan","audience":"group","group_id":9007199254740993_i64,"created_at":10,"active":true},
+            {"id":"all","audience":"members","created_at":7,"updated_at":9,"active":true},
+            {"id":"base","audience":"group","group_id":1,"created_at":5,"active":true}
         ]),
     )?;
     let result = read_snapshot(&c, overview)?;
@@ -385,5 +377,18 @@ fn overview_counts_active_members_in_current_groups_and_current_reads() -> Resul
     assert_eq!(items[0]["read_count"], 1);
     assert_eq!(items[1]["user_count"], 3);
     assert_eq!(items[1]["read_count"], 1);
+    assert_eq!(items[2]["user_count"], 2);
+    let user = one(&c, "SELECT * FROM users WHERE id=2", [])?;
+    let inbox = members(&c, &user, None)?;
+    assert_eq!(inbox["announcements"][0]["id"], "all");
+    assert_eq!(inbox["announcements"][1]["id"], "base");
+    c.execute("UPDATE groups SET status='disabled' WHERE id=1", [])?;
+    let inbox = members(&c, &user, None)?;
+    assert_eq!(inbox["announcements"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["announcements"][0]["id"], "all");
+    let counts = overview(&c)?;
+    assert_eq!(counts["announcements"][1]["user_count"], 3);
+    assert_eq!(counts["announcements"][1]["read_count"], 1);
+    assert_eq!(counts["announcements"][2]["user_count"], 0);
     Ok(())
 }

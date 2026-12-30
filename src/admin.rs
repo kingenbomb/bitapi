@@ -265,20 +265,14 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
     Err(Error::missing())
 }
 
-pub(crate) fn groups(
-    c: &Connection,
-    cx: &Call,
-    path: &[&str],
-    default_group: &str,
-    actor: i64,
-) -> Result<Value> {
+pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Result<Value> {
     if cx.method == "GET" {
         return read_snapshot(c, |tx| group_inventory(tx, cx, path));
     }
     write(c, |tx| {
         let mut g = match (cx.method.as_str(), path) {
             ("POST", []) => {
-                json!({"rate_multiplier":1.0,"billing_policy":"free","status":"active","limit_unit":"requests","supported_models":[],"key_access":"assigned","key_user_ids":[],
+                json!({"rate_multiplier":1.0,"billing_policy":"free","status":"active","limit_unit":"requests","supported_models":[],"key_access":"exclusive","key_user_ids":[],
                     "concurrency_limit":0,"daily_limit":0,"weekly_limit":0,"monthly_limit":0,"price":0.0,"duration_hours":0})
             }
             ("DELETE" | "PATCH", [id]) => {
@@ -361,8 +355,9 @@ pub(crate) fn groups(
         {
             return Err(Error::conflict("分组的模型授权已变化，请刷新后再试"));
         }
+        let previous_members = decode(&g["key_user_ids"], json!([]));
         if let Some(expected) = cx.body.get("expected_key_user_ids")
-            && !same_members(expected, &decode(&g["key_user_ids"], json!([])))
+            && !same_members(expected, &previous_members)
         {
             return Err(Error::conflict("专属用户已变化，请刷新后再试"));
         }
@@ -391,28 +386,13 @@ pub(crate) fn groups(
         {
             return Err(Error::bad("请检查分组策略、倍率和用量限制"));
         }
-        if yes(&g["listed"]) && num(&g["price"]) <= 0. {
-            return Err(Error::bad("上架套餐价格必须大于零"));
+        if yes(&g["listed"]) {
+            return Err(Error::bad("分组不再单独上架，请使用订阅套餐"));
         }
-        if !matches!(text(&g["key_access"]), "assigned" | "public" | "exclusive") {
-            return Err(Error::bad("无效的密钥访问方式"));
-        }
-        if g["key_access"] != "assigned" && yes(&g["listed"]) {
-            return Err(Error::bad("上架套餐仅允许按用户或套餐分配"));
+        if !matches!(text(&g["key_access"]), "public" | "exclusive") {
+            return Err(Error::bad("分组可见范围只能选择公开或专属"));
         }
         if g["key_access"] == "exclusive" {
-            if yes(&g["is_default"])
-                || setting(tx, "default_group", json!(default_group))? == name
-                || scalar(
-                    tx,
-                    "SELECT count(*) FROM users WHERE group_id=?1 OR plan_group_id=?1",
-                    [int(&g["id"])],
-                )? > 0
-            {
-                return Err(Error::conflict(
-                    "默认分组或已分配给用户、套餐的分组不能设为专属",
-                ));
-            }
             if let Some(ids) = cx.body.get("key_user_ids") {
                 let members = ids
                     .as_array()
@@ -422,13 +402,31 @@ pub(crate) fn groups(
                     .map(|id| portal::record_id(id).ok_or_else(|| Error::bad("专属用户格式错误")))
                     .collect::<Result<Vec<_>>>()?;
                 let encoded = serde_json::to_string(&ids).map_err(|_| Error::internal())?;
-                if scalar(
+                let users = rows(
                     tx,
-                    "SELECT count(*) FROM users WHERE id IN (SELECT value FROM json_each(?))",
+                    "SELECT id,status FROM users WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
                     [&encoded],
-                )? != members.len() as i64
-                {
+                )?;
+                if users.len() != members.len() {
                     return Err(Error::bad("专属用户重复或不存在"));
+                }
+                // A full edit re-sends retained grants. Only additions need fresh eligibility.
+                let previous: BTreeSet<_> = previous_members
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_i64)
+                    .collect();
+                for user in users {
+                    if previous.contains(&int(&user["id"])) {
+                        continue;
+                    }
+                    if g["status"] == "disabled" {
+                        return Err(Error::bad("停用的专属分组不能新增授权，请先启用分组"));
+                    }
+                    if user["status"] == "deleted" {
+                        return Err(Error::bad("不能为已删除的账户新增专属分组授权"));
+                    }
                 }
                 g["key_user_ids"] = Value::String(encoded);
             }
@@ -446,7 +444,7 @@ pub(crate) fn groups(
         if cx.method == "PATCH" && cx.body.get("supported_models").is_some() {
             catalog::admin::sync_group(tx, &g, actor)?;
         }
-        if g["is_default"] == 1 {
+        if g["is_default"] == 1 && cx.body.get("is_default").is_some() {
             if let Some(expected) = cx.body.get("expected_default_group_id") {
                 let current = one(
                     tx,
@@ -504,6 +502,7 @@ pub(crate) fn groups(
             }
         }
         let mut result = json!({"ok":true,"id":id});
+        portal::preserve_large_ids(&mut result, &["id"]);
         if cx.body.get("expected_config_version").is_some() {
             // The user drawer may make another change without reopening.
             let stored = one(tx, "SELECT * FROM groups WHERE id=?", [id])?;
@@ -524,7 +523,10 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         ("role", "role=?"),
         ("status", "status=?"),
         ("user_id", "id=?"),
-        ("group_id", "group_id=?"),
+        (
+            "group_id",
+            "EXISTS (SELECT 1 FROM groups g WHERE g.id=? AND g.status='active' AND (g.key_access='public' OR (g.key_access='exclusive' AND users.id IN (SELECT CAST(value AS BIGINT) FROM json_each(g.key_user_ids)))))",
+        ),
     ] {
         if !cx.query(k).is_empty() {
             filters.push(sql);
@@ -591,7 +593,8 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     if activity {
         let ids = users.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
         let source = reports::daily::window(None, since, None);
-        for mut row in rows(&tx,&format!("WITH page AS (SELECT * FROM users WHERE id IN (SELECT value FROM json_each(?1))),
+        let effective_groups = keys::EFFECTIVE_GROUPS;
+        for mut row in rows(&tx,&format!("WITH page AS (SELECT * FROM users WHERE id IN (SELECT value FROM json_each(?1))), {effective_groups},
          activity AS (SELECT user_id,sum(requests) requests,
          sum(requests) FILTER (WHERE reason='done') succeeded,
          sum(input_tokens) input,sum(output_tokens) output,sum(actual_cost) cost FROM {source} WHERE user_id IN (SELECT id FROM page) GROUP BY user_id)
@@ -605,8 +608,8 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
          (SELECT last_at FROM usage_totals WHERE user_id=u.id AND reason='done') last_success
          FROM page u LEFT JOIN activity l ON u.id=l.user_id LEFT JOIN signup_limits lim ON u.id=lim.user_id
          LEFT JOIN personal_sessions s ON s.sid=(SELECT sid FROM personal_sessions WHERE user_id=u.id ORDER BY issued_at DESC,rowid DESC LIMIT 1)
-         LEFT JOIN groups g ON g.id=CASE WHEN u.plan_group_id IS NOT NULL AND (coalesce(u.plan_expires_at,0)=0 OR u.plan_expires_at>?2) THEN u.plan_group_id ELSE u.group_id END"),
-         params![json!(ids).to_string(),at])?{
+         LEFT JOIN effective e ON e.id=u.id LEFT JOIN groups g ON g.id=e.gid"),
+         params![json!(ids).to_string()])?{
             let id=row["id"].to_string();
             row["concurrency"]=json!([int(&row["concurrent"]),int(&row["concurrency_limit"])].into_iter().filter(|n|*n>0).min().unwrap_or(0));
             details[id]=row;
@@ -622,7 +625,7 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     }
     let mut result = json!({"users":users,"total":total,"limit":limit,"offset":offset});
     if matches!(cx.query("include_context"), "1" | "true") {
-        result["context"] = json!({"groups":rows(&tx,"SELECT id,name FROM groups WHERE key_access<>'exclusive' ORDER BY id",[])?,"actor_id":actor,"active_admins":scalar(&tx,"SELECT count(*) FROM users WHERE role='admin' AND status='active'",[])?});
+        result["context"] = json!({"groups":rows(&tx,"SELECT id,name,key_access FROM groups WHERE status='active' ORDER BY id",[])?,"actor_id":actor,"active_admins":scalar(&tx,"SELECT count(*) FROM users WHERE role='admin' AND status='active'",[])?});
         portal::preserve_large_ids(&mut result["context"], &["actor_id"]);
         for group in result["context"]["groups"].as_array_mut().unwrap() {
             portal::preserve_large_ids(group, &["id"]);
@@ -684,18 +687,21 @@ pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Res
                 {
                     return Err(Error::bad("不能停用或降级最后一名管理员"));
                 }
-                let gid = match b.get("group_id") {
-                    Some(id) => portal::record_id(id).ok_or_else(|| Error::bad("分组编号无效"))?,
-                    None => int(&u["group_id"]),
+                // Role and status edits must also work for accounts created before the cutover.
+                let gid = if let Some(id) = b.get("group_id") {
+                    let gid = portal::record_id(id).ok_or_else(|| Error::bad("分组编号无效"))?;
+                    if scalar(
+                        tx,
+                        "SELECT count(*) FROM groups WHERE id=? AND status='active' AND key_access='public'",
+                        [gid],
+                    )? == 0
+                    {
+                        return Err(Error::bad("请选择已启用的公开分组，专属分组需单独授权"));
+                    }
+                    Some(gid)
+                } else {
+                    u["group_id"].as_i64()
                 };
-                if scalar(
-                    tx,
-                    "SELECT count(*) FROM groups WHERE id=? AND key_access<>'exclusive'",
-                    [gid],
-                )? == 0
-                {
-                    return Err(Error::bad("请选择普通分组，专属分组需单独授权"));
-                }
                 tx.execute(
                     "UPDATE users SET role=?,status=?,group_id=? WHERE id=?",
                     params![role, status, gid, id],
@@ -818,7 +824,7 @@ mod tests {
         c.execute_batch(include_str!("schema.sql"))?;
         write(&c, reports::daily::install)?;
         c.execute_batch(
-            "INSERT INTO groups(id,name) VALUES (1,'free'),(2,'plan');
+            "INSERT INTO groups(id,name,key_user_ids) VALUES (1,'free','[4]'),(2,'plan','[2]');
              INSERT INTO users(id,email,password_hash,aff_code,email_verified_at,group_id,plan_group_id,plan_expires_at,created_at)
              VALUES (1,'a@example.org','mock','a',0,1,NULL,NULL,200),
                     (2,'b@example.org','mock','b',NULL,1,2,NULL,100),
@@ -844,7 +850,14 @@ mod tests {
         call.q.insert("offset".into(), "2".into());
         let second = list_users(&c, &call, 1)?;
         assert_eq!(second["users"][0]["id"], 1);
+        assert!(second["users"][0]["activity"]["effective_group_id"].is_null());
         assert_eq!(second["users"][1]["id"], 5);
+        call.q.remove("offset");
+        call.q.remove("verified");
+        call.q.insert("group_id".into(), "2".into());
+        let granted = list_users(&c, &call, 1)?;
+        assert_eq!(granted["total"], 1);
+        assert_eq!(granted["users"][0]["id"], 2);
         Ok(())
     }
 
@@ -858,11 +871,11 @@ mod tests {
         )?;
         put_setting(&c, "group_user_rates:2", &json!({"1":0}))?;
         let call = get("/api/admin/groups", &[]);
-        let list = groups(&c, &call, &[], "one", 1)?;
+        let list = groups(&c, &call, &[], 1)?;
         assert_eq!(list["groups"][0]["account_channels"]["demo"], 1);
         assert_eq!(list["groups"][0]["user_rates"], json!({}));
         assert_eq!(list["groups"][1]["user_rates"], json!({"1":0}));
-        let missing = groups(&c, &call, &["3", "bindings"], "one", 1).unwrap_err();
+        let missing = groups(&c, &call, &["3", "bindings"], 1).unwrap_err();
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
         Ok(())
     }

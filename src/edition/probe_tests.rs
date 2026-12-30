@@ -1171,10 +1171,10 @@ async fn check_shared_access(app: &App, site: &Legacy, hits: &AtomicUsize) -> Re
     app.db
         .run(|c| {
             c.execute_batch(
-                "INSERT INTO groups(id,name,billing_policy) VALUES(57,'catalog','free');
+                "INSERT INTO groups(id,name,billing_policy,key_access) VALUES(57,'catalog','free','public');
                  INSERT INTO users(id,email,password_hash,aff_code,group_id)
                     VALUES(57,'catalog@example.org','mock','mockcatalog',57);
-                 INSERT INTO api_keys(user_id,key) VALUES(57,'sk-mock-catalog');
+                 INSERT INTO api_keys(user_id,key,route_group_id) VALUES(57,'sk-mock-catalog',57);
                  INSERT INTO model_pricing(model_pattern,group_id,billing_mode)
                     VALUES('A',57,'free'),('B',57,'free');
                  UPDATE accounts SET group_ids='[57]' WHERE id=4",

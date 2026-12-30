@@ -15,7 +15,7 @@ function seed(db, n, single) {
     ${series(1000)}
     INSERT INTO users(email,password_hash,aff_code,group_id,created_at)
     SELECT 'sample'||i||'@example.org','-', 'SAMPLE'||i,1,unixepoch() FROM seq;
-    INSERT INTO api_keys(user_id,key,name,created_at) SELECT id,'fake-'||id,'demo',unixepoch() FROM users WHERE id>1;
+    INSERT INTO api_keys(user_id,key,name,route_group_id,created_at) SELECT id,'fake-'||id,'demo',1,unixepoch() FROM users WHERE id>1;
     ${series(50000)}
     INSERT INTO staff_requests(actor_id,target_id,action,note,version,created_at,state)
     SELECT 2+i%40,2+i%1000,'freeze','test','v',unixepoch()-i,
@@ -69,12 +69,12 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
   const {token} = await api('/api/login',{email:options.ADMIN_EMAIL,password:options.ADMIN_PASSWORD});
   const get = route => api('/api/'+route,null,token);
   const post = (route,b,method) => api('/api/'+route,b,token,200,method);
-  const group = await post('admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,supported_models:['*'],concurrency_limit:0});
+  const group = await post('admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1,supported_models:['*'],concurrency_limit:0});
   await post('admin/users/1',{group_id:group.id},'PATCH');
   await post('admin/users/1/balance',{amount:500,notes:'fixture'});
   await post('admin/channels',{name:'demo',type:'openai',base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture-key',models:['local'],account:{group_ids:[group.id]}});
   await post('admin/pricing',{model_pattern:'local',billing_mode:'per_request',per_request_price:1});
-  const {key} = await post('keys',{name:'metered',quota:500,allowed_models:['local']});
+  const {key} = await post('keys',{route_group_id:group.id,name:'metered',quota:500,allowed_models:['local']});
   const send = (id,status=200) => api('/v1/chat/completions',
     {model:'local',messages:[{role:'user',content:'hi'}],max_tokens:20},key,status,'POST',{'X-Request-ID':id});
   const measurements = new Map();
@@ -132,7 +132,7 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
   assert.equal((await get('billing')).balance,466);
   assert.equal((await get('admin/usage')).total,n+34);
   assert.equal((await get('admin/stats')).total_usage.requests,n+34);
-  const {key:small} = await post('keys',{name:'limited',quota:5,allowed_models:['local']});
+  const {key:small} = await post('keys',{route_group_id:group.id,name:'limited',quota:5,allowed_models:['local']});
   const hit = async (credential,rid) => {
     const r = await fetch(root+'/v1/chat/completions',{
       method:'POST', signal:AbortSignal.timeout(15000), headers:{Authorization:'Bearer '+credential,
@@ -221,12 +221,12 @@ async function lateUsage(t,outage) {
   const login={email:'parallel@example.org',password:'local-fixture-password'};
   const {api,root}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await api('/api/login',login);
-  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,supported_models:['*'],concurrency_limit:0},token);
+  const group=await api('/api/admin/groups',{name:'paid',key_access:'public',billing_policy:'balance',rate_multiplier:1,supported_models:['*'],concurrency_limit:0},token);
   await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
   await api('/api/admin/users/1/balance',{amount:50,notes:'fixture'},token);
   await api('/api/admin/channels',{name:'demo',type:'openai',models:['local'],base_url:'http://127.0.0.1:'+port+'/v1',api_key:'fixture',account:{group_ids:[group.id]}},token);
   await api('/api/admin/pricing',{model_pattern:'local',billing_mode:'token',input_price:10,output_price:1000},token);
-  const {key}=await api('/api/keys',{name:'fixture',quota:50},token);
+  const {key}=await api('/api/keys',{route_group_id:group.id,name:'fixture',quota:50},token);
   const ids=Array.from({length:n},(_,i)=>'late-'+i);
   const call=id=>fetch(root+'/v1/chat/completions',{
     method:'POST',signal:AbortSignal.timeout(5000),

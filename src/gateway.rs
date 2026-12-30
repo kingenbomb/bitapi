@@ -4226,10 +4226,10 @@ mod tests {
         app.db
             .run(move |c| {
                 c.execute_batch(
-                    r#"INSERT INTO groups(id,name,billing_policy) VALUES(57,'drain','free');
+                    r#"INSERT INTO groups(id,name,billing_policy,key_access) VALUES(57,'drain','free','public');
                        INSERT INTO users(id,email,password_hash,aff_code,group_id)
                        VALUES(57,'drain@example.org','mock','drain',57);
-                       INSERT INTO api_keys(user_id,key) VALUES(57,'sk-mock-drain');
+                       INSERT INTO api_keys(user_id,key,route_group_id) VALUES(57,'sk-mock-drain',57);
                        INSERT INTO model_pricing(model_pattern,group_id,billing_mode)
                        VALUES('alpha',57,'free');
                        INSERT INTO accounts(channel,identity,secret,status,group_ids)

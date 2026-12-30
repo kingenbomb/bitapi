@@ -178,30 +178,26 @@ fn customer_catalog(
     let effective = if let Some(id) = team {
         id.group.clone()
     } else if guest {
-        Value::Null
+        one(
+            c,
+            "SELECT id,rate_multiplier FROM groups WHERE status='active' AND key_access='public' ORDER BY is_default DESC,id LIMIT 1",
+            [],
+        )?
     } else {
-        group(c, u)?
+        keys::effective_group(c, u)?
     };
-    let gid = int(&effective["id"]);
     let access = price_access(flags, guest);
+    // A missing group must not use inventory's administrator default.
+    let Some(gid) = effective["id"].as_i64() else {
+        return Ok((json!({"models":[],"group":null}), access));
+    };
     let mut inv = inventory(c, gid, false)?;
     if access == "visible" {
         inv["group"]["base_rate_multiplier"] = inv["group"]["rate_multiplier"].clone();
     }
-    if !effective.is_null() {
-        inv["group"]["rate_multiplier"] = effective["rate_multiplier"].clone();
-        if !guest && effective["status"] == "active" {
-            inv["group"]["plaza_notice"] = plaza_notice(c, gid)?;
-        }
-        // Only active plans already offered to this customer have public copy.
-        if !guest
-            && access == "visible"
-            && flags["purchases"] == true
-            && effective["listed"] == 1
-            && effective["status"] == "active"
-        {
-            inv["group"]["description"] = effective["notes"].clone();
-        }
+    inv["group"]["rate_multiplier"] = effective["rate_multiplier"].clone();
+    if !guest && effective["status"] == "active" {
+        inv["group"]["plaza_notice"] = plaza_notice(c, gid)?;
     }
     Ok((inv, access))
 }
@@ -326,9 +322,12 @@ fn media_in(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     if portal::site(c)?["features"]["media"] != true {
         return Err(Error::forbidden("媒体体验已关闭"));
     }
-    let g = group(c, u)?;
+    let g = keys::effective_group(c, u)?;
+    let Some(gid) = g["id"].as_i64() else {
+        return Ok(vec![]);
+    };
     let (chs, access) = pool::ModelAccess::snapshot(c)?;
-    let inv = inventory_in(c, int(&g["id"]), false, &chs, &access)?;
+    let inv = inventory_in(c, gid, false, &chs, &access)?;
     let specs_by_channel: BTreeMap<_, _> = chs
         .iter()
         .map(|ch| (text(&ch["name"]), &ch["video_specs"]))
@@ -403,4 +402,32 @@ pub fn estimate(_app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Valu
         results.push(json!({"model":name,"tier":snap["tier"],"mode":snap["mode"],"cost":cost,"amount":amount,"debit":if g["policy"]=="balance"{amount}else{0.}}));
     }
     Ok(json!({"results":results,"policy":g["policy"],"group":g["name"]}))
+}
+
+#[test]
+fn catalog_and_estimates_never_fall_back_to_a_private_default() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(
+        "INSERT INTO groups(id,name,key_access,is_default,rate_multiplier,key_user_ids)
+         VALUES (1,'private','exclusive',1,9,'[3]'),(2,'open','public',0,2,'[]');",
+    )?;
+    let guest = Value::Null;
+    let user = json!({"id":2,"group_id":1,"plan_group_id":1});
+    let granted = json!({"id":3,"group_id":1});
+    for viewer in [&guest, &user] {
+        let (inv, _) = customer_catalog(&c, viewer, None)?;
+        assert_eq!(inv["group"]["name"], "open");
+        assert_eq!(num(&inv["group"]["rate_multiplier"]), 2.);
+    }
+    let (inv, _) = customer_catalog(&c, &granted, None)?;
+    assert_eq!(inv["group"]["name"], "private");
+    c.execute("UPDATE groups SET status='disabled' WHERE id=2", [])?;
+    for viewer in [&guest, &user] {
+        let (inv, _) = customer_catalog(&c, viewer, None)?;
+        assert_eq!(inv["models"], json!([]));
+        assert!(inv["group"].is_null());
+    }
+    assert!(media(&c, &user)?.is_empty());
+    Ok(())
 }

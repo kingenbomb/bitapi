@@ -504,7 +504,7 @@ impl App {
             remote,
         )?;
         db.meters = Some(meters.clone());
-        Ok(Self {
+        let app = Self {
             vault,
             meters,
             meter_recovery: Default::default(),
@@ -547,7 +547,12 @@ impl App {
             mcp: Default::default(),
             native: Default::default(),
             market: Arc::new(market),
-        })
+        };
+        // Opening the database alone must not retire user credentials. Wait
+        // until the instance secrets, vault, meters and configuration are valid.
+        app.db
+            .startup(|c| db::write(c, db::Db::upgrade_key_groups))?;
+        Ok(app)
     }
     fn pending(&self) -> bool {
         self.setup.lock().expect("setup lock").is_some()

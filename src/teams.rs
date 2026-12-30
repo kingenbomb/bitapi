@@ -44,7 +44,7 @@ fn roster(c: &Connection, mut info: Value, u: &Value) -> Result<Value> {
     for p in &mut people {
         p["seat"] = decode(&p["seat"], Value::Null);
     }
-    info["keys"]=json!(rows(c,"SELECT k.id,k.name,k.status,k.expires_at,k.last_used_at,k.quota,k.used_quota,substr(k.key,1,10)||'…'||substr(k.key,-4) masked
+    info["keys"]=json!(rows(c,"SELECT k.id,k.name,k.status,k.expires_at,k.last_used_at,k.quota,k.used_quota,CASE WHEN k.status='revoked' THEN '****' ELSE substr(k.key,1,10) END||'…'||substr(k.key,-4) masked
             FROM team_keys x JOIN api_keys k ON k.id=x.key_id WHERE x.member_id=? ORDER BY k.id DESC",[mid])?);
     info["owner"] = json!(owner);
     info["has_totp"] = json!(!text(&u["totp_secret"]).is_empty());

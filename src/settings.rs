@@ -110,12 +110,12 @@ fn endpoints(c: &Connection, b: &Value) -> Result<Value> {
     put_setting(c, "api_endpoints", &json!(out))?;
     Ok(json!({"api_endpoints":out}))
 }
-fn defaults(app: &App) -> Value {
+fn defaults() -> Value {
     let mut defaults = json!({"invite_rewards":referrals::fixed_defaults(),"share_rewards":sharing::defaults(),
         "site_url":opt("SITE_URL","http://127.0.0.1:8181"),"mail_enabled":!matches!(opt("MAIL_ENABLED","true").to_lowercase().as_str(),"0"|"false"|"off"),
         "signup_bonus":0,"signup_concurrency":0,"signup_rpm":0,"email_domains":["qq.com","gmail.com"],"registration_closed":false,
         "default_output_tokens":crate::wallet::DEFAULT_OUTPUT_TOKENS,
-        "default_group":app.cfg.group,"require_invite":true,"disabled_channels":[],"checkin_min":0.01,"checkin_max":0.1,
+        "require_invite":true,"disabled_channels":[],"checkin_min":0.01,"checkin_max":0.1,
         "channel_routing":{},"site_name":"bit-api","backup_interval":86400,"backup_keep":7});
     if let Some(login) = edition::current().login {
         login.settings(&mut defaults);
@@ -147,7 +147,7 @@ fn with_overrides(c: &Connection, defaults: Value) -> Result<Value> {
     Ok(v)
 }
 fn get(app: &App, c: &Connection) -> Result<Value> {
-    let mut v = with_overrides(c, defaults(app))?;
+    let mut v = with_overrides(c, defaults())?;
     v["site"] = current(c)?;
     v["api_endpoints"] = setting(c, "api_endpoints", json!([]))?;
     v["pricing_catalog"] = pricing::status();
@@ -227,13 +227,6 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
                     return Err(Error::bad("无效的渠道"));
                 }
             }
-            "default_group"
-                if val.is_string()
-                    && scalar(
-                        c,
-                        "SELECT count(*) FROM groups WHERE status='active' AND name=? AND key_access<>'exclusive'",
-                        [text(val)],
-                    )? == 1 => {}
             "signup_rpm" | "signup_concurrency" if val.is_u64() && val.is_i64() => {}
             "default_output_tokens" => {
                 validate_output_tokens(val)?;
@@ -311,7 +304,6 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
                 "checkin_min"
                     | "checkin_max"
                     | "disabled_channels"
-                    | "default_group"
                     | "default_output_tokens"
                     | "signup_rpm"
                     | "signup_concurrency"

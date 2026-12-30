@@ -228,6 +228,9 @@ pub(crate) fn run(path: &Path, url: &str, privacy: bool) -> anyhow::Result<()> {
         println!("已核验并导入 {} 张隐私表，共 {total} 行", names.len());
         return Ok(());
     }
+    // Only upgrade after the source rows have been verified verbatim. A
+    // previously upgraded source already includes the marker in settings.
+    Db::upgrade_key_groups(&tx)?;
     Db::install_reports(&tx)?;
     for name in names
         .iter()

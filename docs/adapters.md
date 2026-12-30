@@ -99,11 +99,13 @@ GPT 原生请求维持 `store:false`。OpenAI 的 [请求 ID](https://developers
 - `POST /api/admin/models/options` 传 `group_id`、`models`，查看所选组的授权、发布状态和有效定价。返回 `version`、各项的 `price` 和绑定来源 `pricing_model`。已绑定的型号还返回 `own_price`。对外模型可以选择已有定价的型号或手填 ID，定价可以单独选择或新建。
 - 映射编辑器打开时从 `/api/admin/models/options` 的 `deleted` 读取已删除的型号和修订号。手填或选择这些 ID 后，保存时提交 `restore_models`，以本次映射的对外 ID 为键、删除修订号为值。仅在映射保存成功后重新收录。版本过期或映射不符时不会恢复。导入 Key 不会恢复已删除型号。既有定价和历史记录保留，主动下架的模型仍保持下架。
 - 创建或修改渠道、号池账号时，可传 `pricing_links` 数组。每项含本次映射的 `model`、`pricing_model`、预览的 `group_id` 和 `version`。来源填已有定价的型号或通配规则，填 `null` 恢复自身定价，未提交的绑定保持原样。同一个对外 ID 在各渠道共用绑定，按实际分组持续跟价。无效来源、循环绑定或版本冲突会使整次映射保存失败。
-- 「分组管理」用 `key_access` 选择按用户或套餐分配（`assigned`）、公开（`public`）或专属（`exclusive`）。管理端从 `GET /api/admin/groups/{id}/bindings` 读账号和用户，保存分组时用 `account_ids`、`key_user_ids` 设置关联。专属组必须明确绑定账号和授权用户。
+- 「分组管理」的 `key_access` 只接受公开（`public`）或专属（`exclusive`）。公开组启用后所有登录用户可选，专属组仅授权用户可选。直接调用 `POST /api/admin/groups` 时，省略的 `key_access`、`status`、`billing_policy` 分别默认为 `exclusive`、`active`、`free`。控制台新建表单默认专属、停用、余额扣费。分组不再支持 `listed=true`，销售请使用订阅套餐。
+- 管理端从 `GET /api/admin/groups/{id}/bindings` 读账号和用户，保存分组时用 `account_ids`、`key_user_ids` 设置关联。编辑时提交 `expected_account_ids` 和 `expected_key_user_ids` 核验原绑定。停用的专属组不能新增授权。
 - 所有分组只使用明确绑定的上游账号。未绑定账号的组没有模型，未分组账号不向用户组提供模型。账号的模型映射变更后自动生效。旧的 `groups.supported_models` 保留用于兼容，不参与访问判断。模型的分组开关、密钥自身限制、上架状态及有效定价仍须满足。从分组中移除最后一个绑定会暂停该账号。
 - 「分组管理」可按渠道批量选择，也可以逐个搜索账号。`GET /api/admin/groups/accounts` 返回渠道及账号数，传 `channel` 读取该渠道当前的全部账号摘要。保存 `account_ids` 时带上原始 `expected_account_ids`，按渠道选择不会自动绑定今后新增的账号。账号编辑器可用 `expected_group_ids` 校验原绑定。
 - 「分组管理」或「用户列表」可按用户设置专属倍率。创建或修改分组时，`user_rates` 用十进制用户编号作键，非负倍率作值。修改时提交完整映射和原值 `expected_user_rates`，省略 `user_rates` 保持不变，移除对应编号后恢复分组倍率。倍率不授予权限，专属组另通过 `key_user_ids` 授权。账号绑定、授权与倍率在同一次分组保存中生效，版本冲突返回 409。
-- `GET /api/keys` 的 `route_groups` 给出个人密钥可选分组，创建或编辑密钥时传 `route_group_id`，置空恢复跟随用户。停用或撤销授权后已绑定密钥会停止访问。按密钥查看可用模型和价格用 `GET /api/models?api_key_id=…`。团队密钥仍跟随团队。
+- 登录后 `GET /api/keys` 的 `route_groups` 给出个人密钥可选组及模型。`POST /api/keys` 单把或批量创建均须指定一个 `route_group_id`。`PATCH /api/keys/{id}` 省略该字段保留原组，传 `null` 无效。账户分组和套餐不授予个人密钥权限。团队密钥跟随团队付款人的计费分组并复核其权限，不可改选。
+- 停用分组或撤销授权后，绑定密钥标记为 `group_revoked`，新请求被拒绝。升级时吊销的旧密钥状态为 `revoked`，无法查看原文或重新启用。用 `GET /api/models?api_key_id=…` 查询有效密钥的模型及价格。
 
 ## 渠道批量测试与测活
 

@@ -53,7 +53,7 @@ pub fn site(c: &Connection) -> Result<Value> {
     Ok(s)
 }
 fn me(c: &Connection, u: &Value) -> Result<Value> {
-    let g = group(c, u)?;
+    let g = keys::effective_group(c, u)?;
     let uid = int(&u["id"]);
     let permissions = staff::permissions(c, u)?;
     let login_email = scalar(
@@ -219,7 +219,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["keys", tail @ ..]) => keys::handle(c, cx, u, tail),
         (_, ["admin", "channels", tail @ ..]) => channels::handle(c, cx, tail, uid),
         (_, ["admin", "pricing", tail @ ..]) => pricing::handle(c, cx, uid, tail),
-        (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail, &app.cfg.group, uid),
+        (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail, uid),
         (_, ["admin", "users", tail @ ..]) => admin::users(c, cx, tail, uid),
         (_, ["admin", "proxy-pool", tail @ ..]) => proxies::handle(c, cx, tail),
 

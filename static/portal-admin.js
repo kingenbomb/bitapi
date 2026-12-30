@@ -9,8 +9,7 @@
   const { api, qs, msg, dlg, copy, nf, kf, usd, fmt, MONO, absTime,
     relTime, st, POLICY, MODE, tag, money, reasonOf, modelChip, StatCard, Pills,
     C, CT, stack, box, ic, tipRow, wrapTip,
-    tpsOf, normUsage, usageColumns, END_TEXT, prov, BASE,
-    planDur, planKind } = P;
+    tpsOf, normUsage, usageColumns, END_TEXT, prov, BASE } = P;
   const { Load, useFetch } = window.BitPortal;
 
   const MONO_ATTR = { style: MONO };
@@ -135,7 +134,7 @@
     detail ? h("div", { class: "al-detail", title: detail }, detail) : null,
   ]);
   const statusDot = (label, tone) => h("span", { class: ["al-status", tone] }, label);
-  const rowActions = (label, edit, items) => {
+  const rowActions = (label, edit, items, shortcuts=[]) => {
     const actions = items.filter(Boolean);
     const options = actions.map(({ label, icon, danger }, key) => ({
       key, label, icon: () => ic(icon, 16, danger ? "var(--console-negative)" : undefined),
@@ -143,6 +142,7 @@
     }));
     return h("div", { class: "al-actions" }, [
       h("button", { type: "button", "aria-label": "编辑 " + label, onClick: edit }, [ic("pencil", 15), "编辑"]),
+      ...shortcuts.filter(Boolean).map(item=>h("button",{type:"button","aria-label":item.label+" "+label,title:item.label,onClick:item.run},item.short||item.label)),
       h(naive.NDropdown, { trigger: "click", placement: "bottom-end", options,
         onSelect: key => actions[key].run() },
         { default: () => h("button", { type: "button", title: "更多操作", "aria-haspopup": "menu",
@@ -196,7 +196,7 @@
           (n.label + n.key + n.description + n.group).toLowerCase().includes(q)));
       });
       const selectFirst = () => { if (matches.value.length) location.hash = "#/" + matches.value[0].target; };
-      const cfg = ref({}), groups = ref([]), chans = ref([]), backup = ref({});
+      const cfg = ref({}), chans = ref([]), backup = ref({});
       const form = reactive({}), pay = reactive({}), checkinForm = reactive({}), mail = reactive({});
       const defaults = reactive({});
       const endpoints=reactive({}), gateway=reactive({});
@@ -233,7 +233,7 @@
         sms_url:"网关地址", sms_text:"短信正文", sms_include_minutes:"模板包含有效期",
         signup_bonus:"新用户注册赠额", mail_enabled:"邮件发送", backup_interval:"备份间隔", backup_keep:"保留份数",
         registration_closed: "关闭注册", require_invite: "邮箱注册需要邀请码", email_domains: "邮箱域名白名单",
-        default_group: "默认分组", signup_concurrency: "默认并发数", signup_rpm: "默认用户 RPM", min: "最低奖励", max: "最高奖励",
+        signup_concurrency: "默认并发数", signup_rpm: "默认用户 RPM", min: "最低奖励", max: "最高奖励",
         enabled: "每日签到", amount: "每人奖励", max_invitees: "奖励人数上限",
         payment_providers: "支付渠道", min_topup: "最低充值", site_url: "公网地址",
         epay_api_url: "易支付地址", epay_pid: "易支付商户", epay_usd_rate: "人民币汇率", epay_key: "易支付密钥",
@@ -257,7 +257,7 @@
         gateway: { default_output_tokens:c.default_output_tokens },
         registration: {...Ext.registrationFields?.(c), require_invite: !!c.require_invite, registration_closed: !!c.registration_closed,
           email_domains: c.email_domains||["qq.com","gmail.com"]},
-        defaults: {signup_bonus:c.signup_bonus??0, default_group:c.default_group,signup_rpm:c.signup_rpm??0,signup_concurrency:c.signup_concurrency??0},
+        defaults: {signup_bonus:c.signup_bonus??0,signup_rpm:c.signup_rpm??0,signup_concurrency:c.signup_concurrency??0},
         payment: { ...Ext.paymentFields?.(c), payment_providers: c.payment_providers || [], min_topup: c.min_topup,
           site_url: c.site_url || "", epay_api_url: c.epay_api_url || "", epay_pid: c.epay_pid || "",
           epay_key:"", epay_usd_rate:c.epay_usd_rate, payment_enabled:c.payment_enabled??true,
@@ -288,7 +288,7 @@
         }
         cfg.value = c;
       };
-      const extra = { groups, channels: chans, backup };
+      const extra = { channels: chans, backup };
       const loadExtra = async key => {
         pending[key] = true;
         try {
@@ -306,7 +306,6 @@
       };
       const s = useFetch(() => getSettings().then(c => sync(c)));
       Vue.onMounted(() => Object.keys(extra).forEach(loadExtra));
-      const gopts = computed(() => groups.value.filter(g=>g.key_access!=="exclusive").map(g => ({ label: g.name, value: g.name })));
       const merchant=ref("");
       const paymentChannels=[
         {id:"alipay",name:"支付宝",note:"当面付 · RSA2 扫码支付",fields:["alipay_app_id","alipay_seller_id","alipay_private_key","alipay_public_key"]},
@@ -368,9 +367,6 @@
         if (a === "system" && system.backup_interval && system.backup_interval<600)
           return "最短自动备份间隔为 600 秒";
         if (a === "rewards" && checkinForm.min > checkinForm.max) return "签到最低额度不能高于最高额度";
-        if (a === "defaults" && pending.groups) return "正在读取分组";
-        if (a === "defaults" && edits.value.defaults.includes("default_group") &&
-            !gopts.value.some(g => g.value === defaults.default_group)) return "请选择有效的默认分组";
         return "";
       });
       const describe = (k,v,after) => {
@@ -403,7 +399,7 @@
         if (a === "registration") return form.registration_closed?"停止新用户注册，已有账号仍可登录。":
           (!inviteEnabled(cfg.value)?"邮箱注册已停用。":form.require_invite?"新用户须使用一次性邀请码。":"开放邮箱注册。")+
           (form.email_domains.length?"仅允许所列邮箱域名。":"允许所有邮箱域名。");
-        if (a === "defaults") return "仅影响新注册账号，保留老用户的分组、余额和限额。";
+        if (a === "defaults") return "仅影响新注册账号，保留老用户的余额和限额。";
         if (a === "rewards") return !checkinForm.enabled?"关闭签到入口和领取接口，已发放的奖励不变。":"保存后按新区间发放签到奖励，已入账金额保持不变。";
         if (a === "payment") return (pay.payment_enabled&&pay.payment_providers.length ? "新订单使用当前配置，已提交的订单保留原报价。" :
           "关闭在线充值。") + "请确认回调地址和商户信息。";
@@ -512,7 +508,7 @@
           verification: [!c.sms_providers ? "等待服务更新" : scenes.filter(([k])=>c[k]).length+" / 4 个场景", "Cloudflare Turnstile · 验证码规则"],
           sms: [!c.sms_providers ? "等待服务更新" : c.sms_enabled ? "注册时验证" : "未开启", c.sms_providers?.[c.sms_provider] || "设置短信服务商"],
           registration: [c.registration_closed?"已关闭":!inviteEnabled(c)?"邮箱注册已停用":c.require_invite?"需邀请码":"开放注册","邮箱验证与登录安全"],
-          defaults:[c.default_group||"未指定","注册赠额 $"+(c.signup_bonus||0),false,"groups"],
+          defaults:["注册赠额 $"+(c.signup_bonus||0),"并发 "+(c.signup_concurrency||"不限")],
           rewards: [c.site?.features.checkin===false ? "签到已关闭" : "$" + c.checkin_min + " – $" + c.checkin_max, "每日签到奖励区间"],
           payment: [!c.payment_enabled?"已关闭":missing ? "配置不完整" : providers.join("、") || "未开启", missing ? "检查回调地址与商户凭据" :
             providers.length ? "单笔最低 $" + c.min_topup : "未启用正式支付渠道", missing],
@@ -529,8 +525,8 @@
           return {...n,value,note,warn};
         });
       });
-      const dependency = computed(() => ({defaults:"groups",channels:"channels",system:"backup"})[section.value]);
-      return { section, area, sections, matches, selectFirst, search, cfg, form, pay, checkinForm, gopts, popts, cat,
+      const dependency = computed(() => ({channels:"channels",system:"backup"})[section.value]);
+      return { section, area, sections, matches, selectFirst, search, cfg, form, pay, checkinForm, popts, cat,
         features, featureGroups, flags, scenes, codeRules, verify, sms, system, periodText,
         providerOptions, templateSms, hasSmsKey, hasCfKey, testDraft, testing,
         paymentChannels,inviteEnabled,merchant,labels,secret,toggleProvider,
@@ -709,9 +705,6 @@
     <n-card size="small" title="默认配置">
       <p class="config-note">以下设置仅在新账号注册时生效。</p>
       <div class="config-fields">
-        <n-form-item label="新用户默认分组" label-placement="top">
-          <n-select v-model:value="defaults.default_group" :options="gopts" :loading="pending.groups" :disabled="!!errors.groups" placeholder="选择分组"/>
-        </n-form-item>
         <n-form-item label="新用户初始余额（美元）" label-placement="top">
           <n-input-number v-model:value="defaults.signup_bonus" :min="0" :max="1000" :precision="4"/>
         </n-form-item>
@@ -1005,17 +998,11 @@
 </Load>`,
   };
 
-  /* ---------------- tab 2 套餐分组 ---------------- */
+  /* ---------------- 分组管理 ---------------- */
 
-  /* 时长预设。存库只存小时数,0 = 不限时(买了永久有效)。
-     预设之外的时长直接填小时数,两个控件绑同一个字段。 */
-  const DUR_PRESETS = [["小时卡", 1], ["6 小时", 6], ["天卡", 24], ["3 天", 72],
-    ["周卡", 168], ["月卡", 720], ["不限时", 0]];
-
-  const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, user_rates:{}, key_access:"assigned",key_user_ids:[],account_ids:[],
-    billing_policy: "free", concurrency_limit: 0, daily_limit: 0, weekly_limit: 0,
-    monthly_limit: 0, limit_unit: "requests", is_default: 0,
-    listed: 0, price: 0, duration_hours: 24, notes: "", plaza_notice: "" });
+  const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, user_rates:{}, key_access:"exclusive", key_user_ids:[], account_ids:[],
+    status: "disabled", billing_policy: "balance", concurrency_limit: 0, daily_limit: 0, weekly_limit: 0,
+    monthly_limit: 0, limit_unit: "requests", notes: "", plaza_notice: "" });
 
   async function adminGroups() {
     const { groups } = await api("GET", "/admin/groups");
@@ -1033,14 +1020,14 @@
       const show = ref(false);
       const busy = ref(false);
       const g = reactive(NEW_GROUP());
-      const modes=[{label:"按用户或套餐分配",value:"assigned"},{label:"公开分组",value:"public"},{label:"专属分组",value:"exclusive"}];
+      const modes=[{label:"公开",value:"public"},{label:"专属",value:"exclusive"}];
+      const states=[{label:"已启用",value:"active"},{label:"已停用",value:"disabled"}];
+      const panel=ref("edit"), grantPage=ref(1), grantSearch=ref("");
       const params=adminParams(), focus=P.userIdValue(params.get("account")), target=P.userIdValue(params.get("user"));
       let initial=true, revision=0;
       const bound=ref([]), linking=ref(false), readError=ref("");
       const original=ref(null), copiedFrom=ref("");
-      const currentDefault=()=>rows.value.find(r=>r.is_default)?.id ?? null;
       const conflict=ref("");
-      let defaultAtOpen;
       const dirty=computed(()=>show.value && JSON.stringify(g)!==JSON.stringify(original.value));
       P.useAdminDraftGuard(dirty);
       const close=()=>{
@@ -1056,8 +1043,8 @@
           const map=new Map(options.value.filter(o=>keep.has(o.value) || (kind==="users" && Object.hasOwn(g.user_rates,o.value))).map(o=>[o.value,o]));
           for(const row of items) {
             if(typeof row.id!=="string")P.restoreRecordIds(row, ["id"]);
-            const blocked=kind==="accounts" && !canBindAccount(row);
-            map.set(row.id,{value:row.id,label:label(row)+(blocked?" · 渠道未开放此组":""),disabled:blocked});
+            const blocked=kind==="accounts" ? !canBindAccount(row) : row.status==="deleted";
+            map.set(row.id,{value:row.id,label:label(row)+(blocked?(kind==="accounts"?" · 渠道未开放此组":" · 已注销"):""),disabled:blocked});
           }
           for(const value of g[field])if(!map.has(value))map.set(value,{value,label:"#"+value});
           options.value=[...map.values()];
@@ -1076,7 +1063,29 @@
         return reactive({options,loading,search,merge,reset:items=>{++seq;loading.value=false;options.value=[];merge(items);}});
       };
       const accounts=lookup("account_ids","/admin/pool","accounts",a=>(a.name||a.identity)+" · "+a.channel+" #"+a.id);
-      const users=lookup("key_user_ids","/admin/users","users",u=>u.email+" #"+u.id);
+      const users=lookup("key_user_ids","/admin/users","users",u=>(u.email || u.display_name || "用户")+" #"+u.id);
+      const grantOptions=computed(()=>{
+        const selected=new Set(g.key_user_ids);
+        return users.options.filter(o=>!selected.has(o.value));
+      });
+      const members=computed(()=>{
+        const labels=new Map(users.options.map(o=>[o.value,o.label]));
+        const query=grantSearch.value.trim().toLowerCase();
+        return g.key_user_ids.map(id=>({id,label:labels.get(id)||"#"+id}))
+          .filter(row=>row.label.toLowerCase().includes(query));
+      });
+      const grantSize=10;
+      const visibleMembers=computed(()=>members.value.slice((grantPage.value-1)*grantSize,grantPage.value*grantSize));
+      watch(grantSearch,()=>{grantPage.value=1;});
+      const addUser=id=>{
+        if(id==null || g.status!=="active" || g.key_user_ids.includes(id))return;
+        g.key_user_ids.unshift(id);
+        grantSearch.value="";grantPage.value=1;
+      };
+      const revokeUser=id=>{
+        g.key_user_ids=g.key_user_ids.filter(v=>v!==id);
+        grantPage.value=Math.min(grantPage.value, Math.ceil(members.value.length/grantSize)||1);
+      };
       const channel=ref(null), selecting=ref(false);
       const allowsGroup=c=>!c?.group_ids || c.group_ids.includes(editing.value?.id);
       const canBindAccount=row=>!(row.managed || row.can_map_models && row.channel_type!=="gpt") ||
@@ -1126,8 +1135,8 @@
           g.account_ids=[...new Set([...bound.value,...(focus && !row && !copiedFrom.value?[focus]:[])])];
           if(original.value)original.value.account_ids=[...g.account_ids];
           accounts.reset(r.accounts);users.reset(r.users);
-          void accounts.search(focus?String(focus):"");
-          void users.search(target?"#"+target:"");
+          if(panel.value==="edit")void accounts.search(focus?String(focus):"");
+          if(panel.value!=="edit" || target && !row)void users.search(target?"#"+target:"");
         }catch(e){if(token===revision)readError.value=e.message;}
         finally{if(token===revision)linking.value=false;}
       };
@@ -1147,37 +1156,40 @@
         }
       }));
 
-      const expected=(row,fields,priorDefault)=>({
-        expected_config_version:row?.config_version,
-        ...(fields.is_default && !row?.is_default ? {expected_default_group_id:priorDefault} : {}),
-      });
+      const editorTitle=computed(()=>panel.value==="access"?"用户授权 · "+g.name:
+        panel.value==="rates"?"专属倍率 · "+g.name:
+        editing.value?"编辑分组 · "+editing.value.name:focus&&!copiedFrom.value?"新建分组并绑定账号 #"+focus:"新建分组");
+      const willAuthorize=computed(()=>panel.value==="edit" && g.status==="active" && g.key_access==="exclusive" &&
+        !g.key_user_ids.length && (!editing.value || editing.value.key_access==="public" || editing.value.status!=="active"));
+      const saveLabel=computed(()=>panel.value==="access"?"保存授权":panel.value==="rates"?"保存倍率":
+        willAuthorize.value?"保存并授权用户":editing.value?"保存修改":g.status==="active" && g.key_access==="exclusive" && g.key_user_ids.length?"创建并授权此用户":"创建分组");
       const patch = (row, fields, okText) =>
-        api("PATCH", "/admin/groups/" + row.id, {...fields,...expected(row,fields,currentDefault())})
+        api("PATCH", "/admin/groups/" + row.id, {...fields,expected_config_version:row.config_version})
           .then(() => { msg.success(okText || "已更新"); return s.reload(); })
           .catch((e) => { msg.error(e.message); return s.reload(); });
 
       const openNew = (source=null) => {
         Object.assign(g, NEW_GROUP());
         conflict.value="";
-        defaultAtOpen=currentDefault();
+        panel.value="edit";
         copiedFrom.value=source?.name || "";
         if(source) {
-          // Copy service settings only. Permissions, memberships and publication require explicit choices.
+          g.name=Array.from(source.name).slice(0,61).join("")+" 副本";
           for(const field of ["billing_policy","rate_multiplier","concurrency_limit","daily_limit","weekly_limit",
-            "monthly_limit","limit_unit","price","duration_hours","notes"])g[field]=source[field]??g[field];
+            "monthly_limit","limit_unit","key_access","notes"])g[field]=source[field]??g[field];
         }
-        if(target && !source){g.key_access="exclusive";g.key_user_ids=[target];}
+        if(target && !source){g.status="active";g.key_user_ids=[target];}
         editing.value = null;
         original.value={...g,key_user_ids:[...g.key_user_ids],user_rates:{...g.user_rates}};
         show.value = true;
         void readBindings(null);
       };
-      const openEdit = (row) => {
+      const openEdit = (row, mode="edit") => {
         conflict.value="";
-        defaultAtOpen=currentDefault();
+        panel.value=mode;grantPage.value=1;grantSearch.value="";
         Object.assign(g, NEW_GROUP(), {
           name: row.name,
-          key_access:row.key_access, key_user_ids:[...row.key_user_ids],
+          status:row.status, key_access:row.key_access, key_user_ids:[...row.key_user_ids],
           rate_multiplier: row.rate_multiplier ?? 1,
           user_rates:{...row.user_rates},
           billing_policy: row.billing_policy || "free",
@@ -1186,10 +1198,6 @@
           weekly_limit: row.weekly_limit || 0,
           monthly_limit: row.monthly_limit || 0,
           limit_unit: row.limit_unit || "requests",
-          is_default: row.is_default || 0,
-          listed: row.listed || 0,
-          price: row.price || 0,
-          duration_hours: row.duration_hours || 0,
           notes: row.notes || "",
           plaza_notice: row.plaza_notice || "",
         });
@@ -1208,59 +1216,56 @@
         if(s.error.value || show.value)return;
         if(id==null)return openNew();
         const latest=rows.value.find(r=>r.id===id);
-        if(latest)openEdit(latest);
+        if(latest)openEdit(latest,panel.value==="access" && latest.key_access!=="exclusive" ? "edit" : panel.value);
         else msg.warning("分组已不存在");
       };
-      const submit = () => {
+      const submit = async () => {
         if(linking.value || selecting.value || readError.value || busy.value)return;
-        const body = {
-          rate_multiplier: Number(g.rate_multiplier ?? 1),
-          key_access:g.key_access,key_user_ids:g.key_access==="exclusive"?g.key_user_ids:[],
-          expected_key_user_ids:editing.value?.key_user_ids||[],
-          account_ids:g.account_ids,expected_account_ids:bound.value,
-          user_rates:Object.fromEntries(Object.entries(g.user_rates).filter(([,v])=>v!=null)),
-          expected_user_rates:editing.value?.user_rates||{},
-          billing_policy: g.billing_policy,
-          concurrency_limit: Number(g.concurrency_limit) || 0,
-          daily_limit: Number(g.daily_limit) || 0,
-          weekly_limit: Number(g.weekly_limit) || 0,
-          monthly_limit: Number(g.monthly_limit) || 0,
-          limit_unit: g.limit_unit,
-          is_default: g.is_default ? 1 : 0,
-          listed: g.listed ? 1 : 0,
-          price: Number(g.price) || 0,
-          duration_hours: Number(g.duration_hours) || 0,
-          notes: (g.notes || "").trim(),
-          plaza_notice: g.plaza_notice.trim(),
-        };
-        if (!editing.value && !g.name.trim()) return msg.warning("请填写分组名");
-        /* 服务端也拦这一条(0 元套餐上架等于白送一个计费档),这里先拦一次是
-           为了让提示落在填价那个框边上,而不是提交后弹一句英文 detail。 */
-        if (body.listed && !(body.price > 0))
-          return msg.warning("上架的套餐必须填售价");
-        Object.assign(body,expected(editing.value,body,defaultAtOpen));
-        busy.value = true;
-        const done = editing.value
-          ? api("PATCH", "/admin/groups/" + editing.value.id, body)
-          : api("POST", "/admin/groups",
-                Object.assign({ name: g.name.trim() }, body));
-        return done.then(() => {
-          msg.success(editing.value ? "已保存" : "分组已创建");
-          show.value = false;
-          editing.value = null;
-          Object.assign(g, NEW_GROUP());
-          return s.reload();
-        }).catch((e) => {
+        const row=editing.value;
+        const body={expected_config_version:row?.config_version};
+        if(panel.value==="access"){
+          body.key_user_ids=g.key_user_ids;
+          body.expected_key_user_ids=row.key_user_ids;
+        }else if(panel.value==="rates"){
+          body.user_rates=Object.fromEntries(Object.entries(g.user_rates).filter(([,v])=>v!=null));
+          body.expected_user_rates=row.user_rates;
+        }else{
+          if(!g.name.trim())return msg.warning("请填写分组名");
+          Object.assign(body,{
+            name:g.name.trim(), status:g.status, key_access:g.key_access,
+            expected_key_user_ids:row?.key_user_ids||[],
+            account_ids:g.account_ids,expected_account_ids:bound.value,
+            rate_multiplier:Number(g.rate_multiplier??1),billing_policy:g.billing_policy,
+            concurrency_limit:Number(g.concurrency_limit)||0, daily_limit:Number(g.daily_limit)||0,
+            weekly_limit:Number(g.weekly_limit)||0, monthly_limit:Number(g.monthly_limit)||0,
+            limit_unit:g.limit_unit,notes:g.notes.trim(),plaza_notice:g.plaza_notice.trim(),
+          });
+          if(!row)body.key_user_ids=g.key_access==="exclusive" && g.status==="active"?g.key_user_ids:[];
+        }
+        const authorize=willAuthorize.value;
+        busy.value=true;
+        try {
+          const saved=row?await api("PATCH","/admin/groups/"+row.id,body):await api("POST","/admin/groups",body);
+          msg.success(row?"已保存":"分组已创建");
+          show.value=false;
+          editing.value=null;
+          const token=++revision;
+          await s.reload();
+          if(authorize && token===revision && !show.value){
+            P.restoreRecordIds(saved,["id"]);
+            const latest=rows.value.find(r=>r.id===(row?.id??saved.id));
+            if(!s.error.value && latest?.key_access==="exclusive" && latest.status==="active")openEdit(latest,"access");
+            else msg.warning("请刷新列表后从「用户授权」继续");
+          }
+        }catch(e){
           if(e.status===409)conflict.value=e.message;
           else msg.error(e.message);
-        })
-          .then(() => { busy.value = false; });
+        }finally{busy.value=false;}
       };
 
       const del = (row) => dlg.warning({
         title: "删除分组「" + row.name + "」",
-        content: "不可逆,而且会连带删掉这个分组的专属定价。"
-          + "只是想停止售卖就下架,想让它对现有用户失效就停用 —— 那两条都能撤回。",
+        content: "删除后无法恢复，分组专属定价也将一并删除。如需暂停访问，请停用分组。",
         positiveText: "删除", negativeText: "取消",
         onPositiveClick: () => api("DELETE", "/admin/groups/" + row.id, {expected_config_version:row.config_version})
           .then(() => { msg.success("分组已删除"); return s.reload(); })
@@ -1268,54 +1273,47 @@
       });
 
       const filters = [
-        { key:"status",placeholder:"启用状态",options:[{label:"已启用",value:"active"},{label:"已停用",value:"disabled"}] },
-        { key:"key_access",placeholder:"分组类型",options:modes,read:r=>r.key_access },
-        { key: "billing_policy", placeholder: "计费策略", options: POLICY_OPTS, read: r => r.billing_policy || "free" },
-        { key: "listed", placeholder: "上架状态", options: [{label:"已上架",value:1},{label:"未上架",value:0}],
-          read: r => r.listed ? 1 : 0 },
+        { key:"key_access",placeholder:"可见范围",options:modes,read:r=>r.key_access },
+        { key:"status",placeholder:"全部状态",options:states },
+        { key:"billing_policy",placeholder:"计费策略",options:POLICY_OPTS,read:r=>r.billing_policy || "free" },
       ];
-      const searchText = r => [r.name, "#" + r.id, r.notes, r.plaza_notice, ...Object.keys(r.account_channels||{})].join(" ");
-      const accountSummary = r => {
+      const searchText=r=>[r.name,"#"+r.id,r.notes,r.plaza_notice,...Object.keys(r.account_channels||{})].join(" ");
+      const accountSummary=r=>{
         const list=Object.entries(r.account_channels||{});
         const count=list.reduce((total,[,n])=>total+n,0);
-        return count?pair(count+" 个账号",list.map(([name,n])=>name+" ×"+n).join("、")):statusDot("未绑定账号","negative");
+        return count?pair(count+" 个",list.map(([name,n])=>name+" ×"+n).join("、")):statusDot("未绑定","negative");
       };
       const cols = [
-        { title: "分组", key: "name", cell: "al-main", render: r => pair([
-          h("strong", { title: r.name }, r.name),
-          r.is_default ? h("span", { class: "al-mark" }, "默认") : null,
-          r.key_access!=="assigned" ? h("span",{class:"al-mark"},r.key_access==="exclusive"?"专属 · "+r.key_user_ids.length+" 人":"公开") : null,
-          r.status !== "active" ? statusDot("停用", "negative") : null,
-        ], "#" + r.id + " · 倍率 ×" + r.rate_multiplier + (Object.keys(r.user_rates||{}).length?" · "+Object.keys(r.user_rates).length+" 人专属倍率":"")) },
-        { title: "计费策略", key: "billing_policy", width: "135px",
-          render: r => h(naive.NSelect, { size: "small", value: r.billing_policy || "free",
-            "aria-label": r.name + " 计费策略", options: POLICY_OPTS, consistentMenuWidth: false,
-            onUpdateValue: v => patch(r, { billing_policy: v }, "计费策略已改为 " + (POLICY[v] || v)) }) },
-        { title: "上架售卖", key: "listed", width: "17%",
-          render: r => h("div", { class: "al-sale" }, [
-            h(naive.NSwitch, { size: "small", value: !!r.listed, "aria-label": r.name + " 上架售卖",
-              disabled:r.key_access!=="assigned",onUpdateValue: v => patch(r, { listed: v ? 1 : 0 }, v ? "已上架，用户端可购" : "已下架") }),
-            r.listed ? pair("$" + Number(r.price || 0).toFixed(2), planKind(r.duration_hours) + " · " + planDur(r.duration_hours))
-              : h("span", { class: "al-subtle" }, "未上架"),
-          ]) },
-        { title: "限额（日 / 周 / 月）", key: "limits", width: "17%",
-          render: r => pair([r.daily_limit, r.weekly_limit, r.monthly_limit].map(n => n ? nf(n) : "∞").join(" / "),
-            r.limit_unit === "tokens" ? "Token" : "请求次数") },
-        { title: "并发上限", key: "concurrency_limit", width: "84px",
-          render: r => r.concurrency_limit ? nf(r.concurrency_limit) : "不限" },
-        { title: "绑定上游账号", key: "account_channels", width: "18%", render: accountSummary },
-        actionCol(r => rowActions(r.name, () => openEdit(r), [
-          { label:"复制分组设置",icon:"copy",run:()=>openNew(r) },
-          { label:"模型与分组价",icon:"tag",run:()=>{location.hash=adminLink("models",{group_id:r.id});} },
-          !r.is_default && r.key_access!=="exclusive" && { label: "设为默认", icon: "circleCheck", run: () => patch(r, { is_default: 1 }, "已设为默认分组") },
-          { label: r.status === "active" ? "停用" : "启用", icon: r.status === "active" ? "ban" : "check",
-            run: () => patch(r, { status: r.status === "active" ? "disabled" : "active" }) },
-          !r.is_default && { label: "删除", icon: "trash", danger: true, run: () => del(r) },
-        ])),
+        { title:"分组",key:"name",cell:"al-main",render:r=>pair(h("strong",{title:r.name},r.name),r.notes||"#"+r.id) },
+        { title:"可见范围",key:"key_access",width:"94px",render:r=>{
+          const exclusive=r.key_access==="exclusive";
+          return pair(h("span",{class:["group-scope",{exclusive}]},exclusive?"专属":"公开"),exclusive?r.key_user_ids.length+" 人授权":null);
+        }},
+        { title:"计费策略",key:"billing_policy",width:"127px",
+          render:r=>h(naive.NSelect,{size:"small",value:r.billing_policy||"free","aria-label":r.name+" 计费策略",
+            options:POLICY_OPTS,consistentMenuWidth:false,onUpdateValue:v=>patch(r,{billing_policy:v},"计费策略已改为 "+(POLICY[v]||v))}) },
+        { title:"倍率",key:"rate_multiplier",width:"10%",render:r=>{
+          const count=Object.keys(r.user_rates||{}).length;
+          return pair("×"+r.rate_multiplier,count?count+" 人专属":null);
+        }},
+        { title:"绑定账号",key:"account_channels",width:"15%",render:accountSummary },
+        { title:"并发上限",key:"concurrency_limit",width:"12%",render:r=>pair(r.concurrency_limit?nf(r.concurrency_limit):"不限",
+          r.billing_policy==="quota"?"日/周/月 "+[r.daily_limit,r.weekly_limit,r.monthly_limit].map(n=>n?nf(n):"∞").join("/")+(r.limit_unit==="tokens"?" Token":" 次"):null) },
+        { title:"状态",key:"status",width:"76px",render:r=>h(naive.NSwitch,{size:"small",value:r.status==="active",
+          "aria-label":"启用 "+r.name,onUpdateValue:v=>patch(r,{status:v?"active":"disabled"},v?"已启用":"已停用")}) },
+        { ...actionCol(r=>rowActions(r.name,()=>openEdit(r),[
+          {label:"模型与分组价",icon:"tag",run:()=>{location.hash=adminLink("models",{group_id:r.id});}},
+          !r.is_default && {label:"删除",icon:"trash",danger:true,run:()=>del(r)},
+        ],[
+          {label:"复制",run:()=>openNew(r)},
+          r.key_access==="exclusive" && {label:"用户授权",short:"授权",run:()=>openEdit(r,"access")},
+          {label:"专属倍率",short:"倍率",run:()=>openEdit(r,"rates")},
+        ])),width:"246px" },
       ];
       return Object.assign({ rows, cols, filters, searchText, show, busy, g, editing, submit,
         openNew, close, copiedFrom, conflict, reloadEditor, channel, channelOptions, selecting, pickChannel, unbinding, rateOptions, rateRows, addRate, removeRate,
-        DUR_PRESETS, POLICY_OPTS, planDur, planKind,modes,accounts,users,linking,readError,readBindings,bound,focus }, s);
+        panel, openEdit, editorTitle, saveLabel, target, states, grantOptions, grantPage, grantSearch, grantSize, visibleMembers, members,
+        addUser, revokeUser, POLICY_OPTS, modes,accounts,users,linking,readError,readBindings,bound,focus }, s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
@@ -1324,45 +1322,55 @@
   <n-button secondary :loading="loading" @click="reload">刷新</n-button>
   <n-button type="primary" @click="openNew()">＋ 新建分组</n-button>
 </AdminIntro>
-<AdminList title="当前分组" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
+<AdminList class="group-directory" title="全部分组" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
   placeholder="搜索名称、编号、说明或渠道" empty="暂无分组">
   <template #summary>
-    <span>已上架 <b>{{ rows.filter(r => r.listed).length }}</b></span>
-    <span>默认分组 <b>{{ rows.find(r => r.is_default)?.name || '—' }}</b></span>
+    <span>公开 <b>{{ rows.filter(r => r.key_access==='public').length }}</b></span>
+    <span>专属 <b>{{ rows.filter(r => r.key_access==='exclusive').length }}</b></span>
   </template>
 </AdminList>
-<AdminEditor :show="show" @update:show="v=>{if(!v)close()}" :wide="true" :title="editing ? '编辑分组 · '+editing.name : focus && !copiedFrom?'新建分组并绑定账号 #'+focus:'新建分组'"
-  :busy="busy" :disabled="selecting || linking || !!readError" :action="editing ? '保存修改' : '创建分组'" @submit="submit">
+<AdminEditor :show="show" @update:show="v=>{if(!v)close()}" :wide="panel==='edit'" :title="editorTitle"
+  :busy="busy" :disabled="selecting || linking || !!readError" :action="saveLabel" @submit="submit">
   <n-alert v-if="conflict" type="warning" :show-icon="false" role="alert">
     {{conflict}} <n-button text type="primary" :disabled="busy" @click="reloadEditor">放弃修改并重新读取</n-button>
   </n-alert>
-  <n-alert v-if="copiedFrom" type="info" :show-icon="false">已复制「{{copiedFrom}}」的计费、限额和售卖参数。请填写新名称并重新选择账号与访问范围。模型广场提示、专属价格、授权、默认与上架状态不会复制。</n-alert>
+  <p v-if="readError" class="channel-model-error">{{readError}} <button class="channel-action" @click="readBindings(editing)">重试</button></p>
+  <section v-if="panel==='access'" class="ae-block">
+    <h3>已授权 {{g.key_user_ids.length}} 人</h3>
+    <small v-if="g.status!=='active'" class="ae-warn">分组已停用，当前仅可撤销授权。</small>
+    <n-select v-else :value="null" @update:value="addUser" filterable remote :loading="users.loading || linking" :disabled="linking || !!readError"
+      :options="grantOptions" @search="users.search" aria-label="添加授权用户" placeholder="按邮箱、昵称或用户编号添加"/>
+    <small>保存后生效。撤销授权后，该用户绑定此组的密钥将停止访问。</small>
+    <n-input v-if="g.key_user_ids.length>grantSize || grantSearch" v-model:value="grantSearch" clearable placeholder="搜索已授权用户"/>
+    <div v-for="member in visibleMembers" :key="member.id" class="group-member">
+      <span>{{member.label}}</span>
+      <n-button text type="error" :disabled="linking" :aria-label="'撤销授权 '+member.id" @click="revokeUser(member.id)">撤销授权</n-button>
+    </div>
+    <n-empty v-if="!members.length && !linking && !readError" :description="grantSearch?'未找到匹配的用户':'尚未授权用户'"/>
+    <n-pagination v-if="members.length>grantSize" v-model:page="grantPage" simple :item-count="members.length" :page-size="grantSize"/>
+  </section>
+  <template v-if="panel==='edit'">
+  <n-alert v-if="copiedFrom" type="info" :show-icon="false">已复制「{{copiedFrom}}」的可见范围、计费策略和限额。副本默认停用，请重新绑定账号并设置授权、专属价格和广场提示。</n-alert>
   <section class="ae-block">
     <h3>基本信息</h3>
     <div class="ae-grid">
-      <label>分组名<n-input v-model:value="g.name" :disabled="!!editing" placeholder="创建后不可修改"/></label>
+      <label>分组名<n-input v-model:value="g.name" :maxlength="64" :disabled="!!editing" placeholder="创建后不可修改"/></label>
+      <label>可见范围<n-select v-model:value="g.key_access" :disabled="!!target && !editing && !copiedFrom" aria-label="可见范围" :options="modes"/></label>
       <label>计费策略<n-select v-model:value="g.billing_policy" :options="POLICY_OPTS"/></label>
+      <label>状态<n-select v-model:value="g.status" aria-label="分组状态" :options="states"/></label>
+      <small v-if="g.key_access==='public'" class="ae-warn ae-full">启用后所有用户均可选择此组。改为公开会清空原授权名单。</small>
+      <small v-else class="ae-full">仅已授权用户可选择此组。{{g.status==='disabled'?'启用分组后可以添加授权。':'撤销授权后，绑定此组的密钥将停止访问。'}}</small>
+      <div v-if="target && !editing && !copiedFrom && g.key_user_ids.length" class="ae-full group-member">
+        <span>{{g.status==='active'?'将授权给':'停用时不会授权给'}} {{users.options.find(o=>o.value===target)?.label || '#'+target}}</span>
+        <n-button text @click="revokeUser(target)">移除</n-button>
+      </div>
+      <label class="ae-full">分组说明<n-input v-model:value="g.notes" placeholder="选填，方便在后台区分不同用途"/></label>
       <label class="ae-full">模型广场提示
         <n-input v-model:value="g.plaza_notice" type="textarea" :rows="2" :maxlength="500" show-count
           :count-graphemes="text => Array.from(text).length" :input-props="{'aria-label':'模型广场提示'}"
           placeholder="选填，可说明适用模型、峰值并发或使用建议"/>
         <small>在模型广场的分组名称下方显示，仅本组用户可见。清空后保存即可移除。</small>
       </label>
-      <label class="ae-full">密钥访问方式
-        <n-select v-model:value="g.key_access" aria-label="密钥访问方式" :options="modes.map(o=>({...o,disabled:g.listed && o.value!=='assigned'||!!g.is_default && o.value==='exclusive'}))"/>
-        <small v-if="g.key_access==='assigned'">沿用用户分配和套餐规则，创建密钥时不能主动切换到该组。</small>
-        <small v-if="g.key_access==='public'" class="ae-warn">所有用户都能将个人密钥切换到此组，请核对计费策略和模型范围。</small>
-        <small v-if="g.key_access==='exclusive'">仅授权用户可以选择此组。撤销后，已绑定的密钥也会停止访问。</small>
-      </label>
-      <p v-if="readError" class="channel-model-error ae-full">{{readError}} <button class="channel-action" @click="readBindings(editing)">重试</button></p>
-      <label v-if="g.key_access==='exclusive'" class="ae-full">专属用户 · {{g.key_user_ids.length}} 人
-        <n-select v-model:value="g.key_user_ids" multiple clearable filterable remote :loading="users.loading || linking" :disabled="linking || !!readError"
-          :options="users.options" @search="users.search" aria-label="专属用户" placeholder="搜索邮箱、昵称或用户编号" max-tag-count="responsive"/>
-        <small v-if="!g.key_user_ids.length" class="ae-warn">尚未授权用户，当前无人可以选用。</small>
-      </label>
-      <n-checkbox class="ae-full" :disabled="g.key_access==='exclusive'" :checked="!!g.is_default" @update:checked="v => g.is_default = v ? 1 : 0">
-        设为默认分组<span class="ae-muted">（注册分组由站点设置指定）</span>
-      </n-checkbox>
     </div>
   </section>
   <section class="ae-block">
@@ -1376,19 +1384,6 @@
       :options="accounts.options" @search="accounts.search" aria-label="绑定上游账号" placeholder="搜索账号名称、标识或编号" max-tag-count="responsive"/>
     <small :class="{'ae-warn':!g.account_ids.length}">{{g.account_ids.length?'模型随所选账号的映射更新。批量选择只包含渠道当前允许绑定的账号。':'没有绑定账号，该组将没有可用模型。'}}</small>
     <small v-if="unbinding" class="ae-warn">移除账号最后一个分组会暂停该账号的调度。</small>
-  </section>
-  <section class="ae-block">
-    <h3>用户专属倍率 <small>分组默认 ×{{g.rate_multiplier ?? 1}}</small></h3>
-    <n-select filterable remote :loading="users.loading || linking" :disabled="linking || !!readError" :value="null"
-      :options="rateOptions" @search="users.search" aria-label="添加专属倍率用户" placeholder="搜索用户，为其单独设置倍率" @update:value="addRate"/>
-    <div class="group-rate-row" v-for="r in rateRows" :key="r.uid">
-      <span>{{r.label}}<small class="ae-warn" v-if="!r.authorized">尚未授权使用此组</small></span>
-      <n-input-number v-model:value="g.user_rates[r.uid]" :aria-label="'专属倍率 '+r.uid" :min="0" :show-button="false" placeholder="跟随分组">
-        <template #prefix>×</template>
-      </n-input-number>
-      <n-button text :aria-label="'移除专属倍率 '+r.uid" @click="removeRate(r.uid)">移除</n-button>
-    </div>
-    <small>专属倍率替代分组倍率，留空或移除后恢复默认。设置倍率不会自动授权。</small>
   </section>
   <section class="ae-block">
     <h3>用量限制 <small>上限填 0 表示不限</small></h3>
@@ -1405,24 +1400,19 @@
     </div>
     <small v-if="g.billing_policy!=='quota'">日、周、月限额仅在「额度限额」策略下生效。</small>
   </section>
-  <section class="ae-block">
-    <h3>上架售卖<n-switch aria-label="上架售卖" :disabled="g.key_access!=='assigned'" :value="!!g.listed" @update:value="v => g.listed = v ? 1 : 0"/></h3>
-    <template v-if="g.listed">
-      <div class="ae-grid">
-        <label>售价（美元）<n-input-number v-model:value="g.price" :min="0" :precision="2">
-          <template #prefix>$</template></n-input-number></label>
-        <label>有效时长 · {{ planKind(g.duration_hours) }} · {{ planDur(g.duration_hours) }}
-          <n-input-number v-model:value="g.duration_hours" :min="0"><template #suffix>小时</template></n-input-number>
-        </label>
-        <n-space class="ae-full" :size="6">
-          <n-button v-for="d in DUR_PRESETS" :key="d[1]" size="small" secondary
-            :type="g.duration_hours === d[1] ? 'primary' : 'default'" @click="g.duration_hours = d[1]">{{ d[0] }}</n-button>
-        </n-space>
-        <label class="ae-full">套餐说明<n-input v-model:value="g.notes" placeholder="显示在订阅套餐页"/></label>
-      </div>
-    </template>
-    <small v-else>下架后停止新购，现有用户仍可使用。</small>
-    <small v-if="editing">计费策略、模型与限额的修改将影响本组后续请求。</small>
+  </template>
+  <section v-if="panel==='rates'" class="ae-block">
+    <h3>用户专属倍率 <small>分组默认 ×{{g.rate_multiplier ?? 1}}</small></h3>
+    <n-select filterable remote :loading="users.loading || linking" :disabled="linking || !!readError" :value="null"
+      :options="rateOptions" @search="users.search" aria-label="添加专属倍率用户" placeholder="搜索用户，为其单独设置倍率" @update:value="addRate"/>
+    <div class="group-rate-row" v-for="r in rateRows" :key="r.uid">
+      <span>{{r.label}}<small class="ae-warn" v-if="!r.authorized">尚未授权使用此组</small></span>
+      <n-input-number v-model:value="g.user_rates[r.uid]" :aria-label="'专属倍率 '+r.uid" :min="0" :show-button="false" placeholder="跟随分组">
+        <template #prefix>×</template>
+      </n-input-number>
+      <n-button text :aria-label="'移除专属倍率 '+r.uid" @click="removeRate(r.uid)">移除</n-button>
+    </div>
+    <small>专属倍率替代分组倍率，留空或移除后恢复默认。设置倍率不会自动授权。</small>
   </section>
 </AdminEditor>
 </Load>`,
@@ -3232,7 +3222,7 @@
         customer.value=result;
         emit("loaded",result.keys.length);
       });
-      const statuses={"":"全部",active:"启用",disabled:"停用",expired:"已过期"};
+      const statuses={"":"全部",active:"启用",disabled:"停用",expired:"已过期",revoked:"已吊销",compromised:"已失陷"};
       const sorts=recordOptions({newest:"最新创建",oldest:"最早创建",expires:"即将到期"});
       const expiries=[1,7,30,90].map(value=>({value,label:value+" 天内到期"}));
       const state=row=>row.status==="active"&&row.expires_at>0&&row.expires_at<=now.value?"expired":row.status;
@@ -3263,9 +3253,8 @@
         cleanup(()=>clearTimeout(timer));
       });
       const logs=row=>adminLink("logs",{user_id:uid,api_key_id:row.id});
-      const customers="#/ops"+qs({tab:"customers",q:"#"+uid});
       return {...read,customer,filters,page,rows,count:computed(()=>matched.value.length),statuses,sorts,expiries,state,
-        recordTime,logs,customers,compact:useCompactList(),reset:()=>Object.assign(filters,defaults),
+        recordTime,logs,compact:useCompactList(),reset:()=>Object.assign(filters,defaults),
         allowId:value=>/^#?\d{0,19}$/.test(value)};
     },
     template:`<section aria-label="个人密钥清单">
@@ -3277,7 +3266,7 @@
         <p v-if="customer?.status==='disabled'" class="catalog-meta">用户已封禁，已启用的密钥也无法调用。</p>
         <div v-if="!customer?.keys.length" class="ops-line">
           <span>该用户暂无个人密钥</span>
-          <a v-if="customer?.eligible&&customer.status==='active'" class="console-text-link" :href="customers">前往客户与密钥申请首次签发</a>
+          <span class="catalog-meta">请用户在控制台的「API 密钥」中自行选择分组并创建。</span>
         </div>
         <template v-else>
           <div class="record-search">
@@ -3578,11 +3567,9 @@
       const patch = (u, fields, okText) => {
         const key = Object.keys(fields)[0], value = fields[key];
         if (value === u[key]) return;
-        const label = v => key === "group_id" ? gname(v) :
-          [...roles,...states].find(o => o.value === v)?.label || v;
-        const action = {role:"角色",status:"状态",group_id:"分组"}[key];
+        const label = v => [...roles,...states].find(o => o.value === v)?.label || v;
+        const action = {role:"角色",status:"状态"}[key];
         const hint = key === "role" ? (value === "admin" ? "管理员可管理全站用户、资金与系统设置。" : "该用户将失去管理员权限。") :
-          key === "group_id" ? "仅更改默认分组。尚在有效期内的订阅分组继续优先生效。" :
           value === "disabled" ? "该账号将无法继续登录和使用密钥。" : "恢复账号访问权限。";
         dlg.warning({
           title: "调整用户" + action, positiveText:"确认变更", negativeText:"取消",
@@ -3604,7 +3591,7 @@
       const displayDate = time => time ? absTime(time).replaceAll("-","/") : "—";
       const maskedEmail = r => r.status==="deleted" ? "—" : (r.email || "").replace(/^(.{1,2})[^@]*@/, "$1***@");
       const nameOf = r => r.status==="deleted" ? "已删除用户" : r.display_name || r.email.split("@")[0];
-      const groupOf = r => gname(r.activity?.effective_group_id ?? r.group_id);
+      const groupOf = r => gname(r.activity?.effective_group_id);
       const callsLink = r => adminLink("logs",{user_id:r.id,hours:days.value*24});
       const referralLink = r => adminLink("referrals",{section:"users",user_id:r.id});
       const stateOf = r => states.find(s=>s.value===r.status)?.label || "—";
@@ -3703,7 +3690,7 @@
         {title:"账号状态",key:"status",width:88,render:r=>badge(stateOf(r),r.status==="active"?"active":"off")},
         {title:"邮箱验证",key:"verified",width:88,render:r=>r.email_verified_at?"已验证":muted("未验证")},
         {title:"角色",key:"role",width:94,render:r=>r.role==="admin"?"管理员":"普通用户"},
-        {title:"分组",key:"group",width:85,render:r=>clipped(groupOf(r))},
+        {title:"参考分组",key:"group",width:85,render:r=>clipped(groupOf(r))},
         {title:"并发数",key:"concurrency",width:74,align:"right",render:r=>r.activity?r.activity.concurrency||"不限":"—"},
         {title:"RPM",key:"rpm",width:72,align:"right",render:r=>r.activity?r.activity.rpm||"不限":"—"},
         {title:"余额",key:"balance",width:100,align:"right",render:r=>h("button",{type:"button",
@@ -3791,7 +3778,7 @@
   </form>
   <div id="user-filters" v-show="advanced" class="maas-advanced">
     <n-select v-model:value="filters.role" clearable placeholder="全部角色" :options="roles"/>
-    <n-select v-model:value="filters.group_id" clearable filterable placeholder="默认分组" :options="gopts"/>
+    <n-select v-model:value="filters.group_id" clearable filterable placeholder="可用分组" :options="gopts"/>
     <n-select v-model:value="filters.totp" clearable placeholder="二次验证" :options="security"/>
   </div>
   <div class="admin-split admin-list-meta">
@@ -3883,9 +3870,7 @@
       <UserReferralHistory v-if="userTask==='referrals'" :key="cur.id" :user-id="cur.id"/>
       <UserKeys v-if="userTask==='keys'" :key="cur.id" :user-id="cur.id" @loaded="count=>{if(cur.activity)cur.activity.keys=count}"/>
       <div v-if="userTask==='groups'" class="admin-profile">
-        <div><span>默认分组</span><n-select style="width:min(210px,60%)" :options="gopts" :value="cur.group_id" @update:value="v=>patch(cur,{group_id:v})"/></div>
-        <div><span>生效分组</span><b>{{groupOf(cur)}}</b></div>
-        <div v-if="cur.plan_group_id"><span>订阅分组</span><b>{{gname(cur.plan_group_id)}} · {{cur.plan_expires_at?absTime(cur.plan_expires_at)+' 到期':'长期'}}</b></div>
+        <p class="catalog-meta">用户创建个人密钥时须选择一个已启用的公开分组或已授权的专属分组。</p>
         <section aria-label="用户专属分组">
           <h3>专属分组授权</h3>
           <p class="catalog-meta">授权后，用户可以在创建或编辑个人密钥时选择该组。撤销后，已绑定的密钥也会停止访问。</p>
@@ -3930,7 +3915,7 @@
       </div>
       <div v-if="userTask==='usage'" class="admin-profile">
         <template v-if="cur.activity">
-          <div><span>生效分组</span><button type="button" class="admin-identity" @click="userTask='groups'">{{groupOf(cur)}} · 查看倍率</button></div>
+          <div><span>参考分组</span><button type="button" class="admin-identity" @click="userTask='groups'">{{groupOf(cur)}} · 查看授权</button></div>
           <div><span>个人密钥数量</span><button type="button" class="admin-identity" @click="userTask='keys'">{{nf(cur.activity.keys)}} · 查看密钥</button></div>
           <div><span>最近调用</span><b>{{cur.activity.last_call?absTime(cur.activity.last_call):'尚无调用'}}</b></div>
           <div><span>近 {{days}} 天成功 / 总调用</span><a class="console-text-link" :href="callsLink(cur)">{{nf(cur.activity.succeeded)}} / {{nf(cur.activity.requests)}}</a></div>
@@ -9498,7 +9483,7 @@
     prepare_case:"登记与经办",review_case:"审核与裁决",execute_case:"执行退款与开票",
     treasury:"资金经办", funds:"查看钱包", fund_request:"申请资金变动", requests:"客户操作申请", services:"历史服务数据", incidents:"历史事件数据", publish:"发布状态", amounts:"查看金额",
     respond:"处理事件", probe:"发起巡检", proxies:"代理池", ok:"正常", empty:"无可用账号", slow:"响应慢",
-    failed:"失败", stale:"检测已过期", unknown:"未检测", active:"启用", disabled:"已停用", open:"待认领",
+    failed:"失败", stale:"检测已过期", unknown:"未检测", active:"启用", disabled:"已停用", revoked:"已吊销", open:"待认领",
     ack:"已认领", verifying:"待复核", closed:"已关闭", disruption:"服务受影响", degraded:"性能下降", restored:"已恢复",
     retry:"重试告警", assign:"分派", resolve:"复核关闭", note:"处理记录", sent:"已送达", sending:"发送中",
     paid:"已收款", recharging:"到账中", pending:"待处理", approved:"已通过", rejected:"已驳回", freeze:"冻结账号", restore:"恢复账号",
@@ -9746,7 +9731,7 @@
       const denyOpts = computed(() => [...new Set([...granted.value,...form.denied])].map(value => ({value,label:label(value)})));
       const profileText = r => r.role === "admin" ? "管理员" : labels(r.profiles);
       const open = (action,row={},event=null) => {
-        const titles = { staff:"设置团队岗位", freeze:"申请冻结账号", restore:"申请恢复账号", issue_key:"申请首次签发密钥",
+        const titles = { staff:"设置团队岗位", freeze:"申请冻结账号", restore:"申请恢复账号",
           approve:"通过并执行", reject:"驳回申请",
           terms:"发布协议新版本", withdraw:"停用当前协议", export:"导出代理绑定清单" };
         Object.assign(form, {profiles:[...(row.profiles || [])],denied:[...(row.denied || [])],note:"",
@@ -9754,7 +9739,7 @@
         dialog.value = {action,title:titles[action],row,event};
         failed.value = "";
       };
-      const needsNote = computed(() => ["staff","freeze","restore","issue_key","approve","reject"].includes(dialog.value?.action));
+      const needsNote = computed(() => ["staff","freeze","restore","approve","reject"].includes(dialog.value?.action));
       const disabled = computed(() => (needsNote.value && !form.note.trim()) ||
         (dialog.value?.action === "terms" && !(form.title.trim() && form.language.trim() && form.content.trim())));
       const preview = computed(() => rows.value.filter(r => selected.value.includes(r.id)));
@@ -9771,7 +9756,7 @@
         try {
           if (a === "staff") await api("PUT","/ops/staff/"+r.id, {profiles:form.profiles,
             denied:form.profiles.length ? form.denied : [],revision:r.revision,reason:note});
-          else if (["freeze","restore","issue_key"].includes(a)) await api("POST","/ops/requests",
+          else if (["freeze","restore"].includes(a)) await api("POST","/ops/requests",
             {target_id:r.id,version:r.version,action:a,note});
           else if (["approve","reject"].includes(a)) await api("POST","/ops/requests/"+r.id+"/decision",{approve:a==="approve",note});
           else if (["terms","withdraw"].includes(a)) await api("POST","/ops/terms",{previous:active.value?.id || 0,
@@ -9855,14 +9840,13 @@
         <p v-if="r.signup_limits" class="catalog-meta">开户时并发 {{ r.signup_limits.concurrency_limit || '不限' }} · 日 / 周 / 月上限
           {{ r.signup_limits.daily_limit || '不限' }} / {{ r.signup_limits.weekly_limit || '不限' }} / {{ r.signup_limits.monthly_limit || '不限' }}
           {{ r.signup_limits.limit_unit==='tokens'?'Token':'次' }}</p>
-        <p class="catalog-meta">用户分组并发 {{ r.concurrency || '未设上限' }} · 个人项目沿用用户分组，密钥另受自身额度、模型和 IP 范围约束。</p>
+        <p class="catalog-meta">个人密钥由用户自行创建，按所选分组计费，并受密钥额度、模型和 IP 范围约束。</p>
         <div v-for="key in r.keys" :key="key.id" class="ops-row">
           <div><strong>密钥 #{{ key.id }}</strong><p>{{ key.has_quota?'已设额度':'无单独额度' }} · {{ key.restrict_ips?'限定 IP':'不限 IP' }} · {{ key.restrict_models?'限定模型':'沿用分组' }}</p></div><span>{{ label(key.status) }}</span>
           <span>{{ key.expires_at ? when(key.expires_at)+' 到期' : '长期有效' }}</span>
         </div>
         <div class="ops-line">
           <template v-if="can('requests') && r.eligible">
-            <n-button v-if="!r.keys.length && r.status==='active'" size="small" type="primary" @click="open('issue_key',r)">申请首次签发</n-button>
             <n-button size="small" @click="open(r.status==='active'?'freeze':'restore',r)">{{ r.status==='active' ? '申请冻结' : '申请恢复' }}</n-button>
           </template>
         </div>
@@ -9876,7 +9860,7 @@
           <p v-if="r.reviewer">复核人 #{{ r.reviewer }} · {{ when(r.reviewed_at) }} · {{ r.result_note }}</p></div>
         <div v-if="r.state==='pending' && d.review && r.actor_id!==d.me" class="ops-line">
           <n-button size="small" @click="open('reject',r)">驳回</n-button>
-          <n-button size="small" type="primary" @click="open('approve',r)">复核</n-button>
+          <n-button v-if="r.action!=='issue_key'" size="small" type="primary" @click="open('approve',r)">复核</n-button>
         </div>
         <span v-else-if="r.state==='pending'" class="catalog-meta">等待其他管理员复核</span>
       </div>
@@ -9962,8 +9946,8 @@
       <div v-if="form.profiles.length" class="ops-inset">生效权限 · {{ labels(granted.filter(k=>!form.denied.includes(k))) }}</div>
       <n-alert v-else type="warning">未分配岗位，保存后该账号没有平台团队权限。</n-alert>
     </template>
-    <n-alert v-if="['freeze','restore','issue_key'].includes(dialog.action)" type="info">
-      {{ dialog.action==='issue_key' ? '密钥仅持有人可见。' : '冻结后该账号的会话与密钥都将停止访问。' }}须经另一名管理员复核。
+    <n-alert v-if="['freeze','restore'].includes(dialog.action)" type="info">
+      {{ dialog.action==='freeze' ? '冻结后该账号的会话与密钥都将停止访问。' : '恢复后用户可重新登录。' }}须经另一名管理员复核。
     </n-alert>
     <div v-if="['approve','reject'].includes(dialog.action)" class="ops-inset">
       申请 #{{ dialog.row.id }} · 为用户 #{{ dialog.row.target_id }} {{ label(dialog.row.action) }}<p>{{ dialog.row.note }}</p>
