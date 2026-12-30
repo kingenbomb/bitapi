@@ -300,7 +300,12 @@ async fn probe(
             &url,
             payload,
             None,
-            (!responses).then(|| (options.can_retry(app, r), std::future::pending())),
+            (!responses).then(|| {
+                (
+                    async { Ok(options.can_retry(app, r).await) },
+                    std::future::pending(),
+                )
+            }),
             PROBE_LIMIT,
         )
         .await?

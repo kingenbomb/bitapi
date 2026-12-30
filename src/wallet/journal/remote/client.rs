@@ -208,20 +208,30 @@ impl Client {
         Ok(Some((payload, tag)))
     }
 
-    pub(super) async fn confirm_absent(&self, journal: &str, nonce: &str) -> Result<()> {
-        let url = self.record(journal, nonce)?;
-        let res = self
-            .http
-            .post(url)
-            .send()
-            .await
-            .map_err(|_| unavailable())?;
-        if res.status() == StatusCode::NO_CONTENT && single_header(&res, METER) == Some("absent") {
+    async fn require_ack(request: reqwest::RequestBuilder, expected: &str) -> Result<()> {
+        let res = request.send().await.map_err(|_| unavailable())?;
+        if res.status() == StatusCode::NO_CONTENT && single_header(&res, METER) == Some(expected) {
             Ok(())
         } else {
-            // A concurrent PUT may have arrived since GET. Retry from GET.
             Err(unavailable())
         }
+    }
+
+    pub(super) async fn confirm_absent(&self, journal: &str, nonce: &str) -> Result<()> {
+        // A concurrent PUT may have arrived since GET. Retry from GET on conflict.
+        let url = self.record(journal, nonce)?;
+        Self::require_ack(self.http.post(url), "absent").await
+    }
+
+    pub(super) async fn probe(&self, journal: &str) -> Result<()> {
+        // Legacy stores reject query parameters instead of saving a probe as a receipt.
+        let url = self.record(journal, &crate::auth::random_hex::<16>())?;
+        let request = self
+            .http
+            .put(url)
+            .query(&[("probe", "1")])
+            .body(crate::meter_store::PROBE_BODY);
+        Self::require_ack(request, "writable").await
     }
 
     pub(super) async fn list(&self, journal: &str, after: &str) -> Result<Vec<String>> {
@@ -356,6 +366,74 @@ mod tests {
             .unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (client, task)
+    }
+
+    #[tokio::test]
+    async fn remote_probe_requires_authenticated_object_put_and_unique_writable_ack() {
+        let nonces = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let seen = nonces.clone();
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let seen = seen.clone();
+                async move {
+                    if uri.path() == "/redirected" {
+                        return (StatusCode::NO_CONTENT, [(METER, "writable")]).into_response();
+                    }
+                    assert_eq!(method, Method::PUT);
+                    assert_eq!(uri.query(), Some("probe=1"));
+                    let nonce = uri
+                        .path()
+                        .strip_prefix(&format!("/v1/meters/{JOURNAL}/"))
+                        .unwrap();
+                    assert!(lower_hex(nonce, 32));
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        let n = seen.len();
+                        assert!(seen.insert(nonce.to_owned()));
+                        n
+                    };
+                    assert_eq!(
+                        headers[header::AUTHORIZATION].to_str().unwrap(),
+                        format!("Bearer {TOKEN}")
+                    );
+                    assert_eq!(body.as_ref(), crate::meter_store::PROBE_BODY);
+                    let ok = StatusCode::NO_CONTENT;
+                    let marker = [(METER, "writable")];
+                    match n {
+                        0 => ok.into_response(),
+                        1 => (ok, [(METER, "absent")]).into_response(),
+                        2 => {
+                            let mut res = (ok, marker).into_response();
+                            res.headers_mut()
+                                .append(METER, header::HeaderValue::from_static("writable"));
+                            res
+                        }
+                        3 => (ok, [(METER, "writable, writable")]).into_response(),
+                        4 => (StatusCode::OK, marker).into_response(),
+                        5 => (StatusCode::UNAUTHORIZED, marker).into_response(),
+                        6 => (StatusCode::SERVICE_UNAVAILABLE, marker).into_response(),
+                        7 => (StatusCode::FORBIDDEN, marker).into_response(),
+                        8 => (StatusCode::CREATED, marker).into_response(),
+                        9 => axum::response::Redirect::temporary("/redirected").into_response(),
+                        _ => (ok, marker).into_response(),
+                    }
+                }
+            },
+        );
+        let (client, task) = fixture(app).await;
+        assert_eq!(
+            client.probe(&JOURNAL.to_uppercase()).await.unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                client.probe(JOURNAL).await.unwrap_err().0,
+                StatusCode::BAD_GATEWAY
+            );
+        }
+        client.probe(JOURNAL).await.unwrap();
+        assert_eq!(nonces.lock().unwrap().len(), 11);
+        task.abort();
     }
 
     #[tokio::test]

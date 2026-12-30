@@ -3306,8 +3306,71 @@
     </section>`,
   };
 
+  const UserTrace = {
+    props:{userId:{type:[Number,String],required:true},self:Boolean},components:{Load},
+    setup(props){
+      const uid=P.userIdValue(props.userId), {signal}=P.usePageSession();
+      if(uid==null)return {sections:[]};
+      // 工作台全文检索按业务编号匹配，用户编号可能恰好命中其他人的业务。逐项按主体查询。
+      const records=(title,href,path,describe,field="items")=>{
+        const data=ref({items:[],total:0});
+        const state=useFetch(async()=>{
+          const result=await api("GET",path,undefined,{signal});
+          const rows=result[field];
+          P.restoreRowIds(rows,["id","user_id"]);
+          if(rows.some(row=>row.user_id!==uid))throw new Error("返回的"+title+"不属于当前用户，请刷新后重试");
+          return {total:result.total,items:rows.slice(0,3).map(row=>({
+            id:row.id,time:recordTime(row.created_at),...describe(row),
+          }))};
+        },value=>{data.value=value;});
+        return reactive({title,href,data,...state});
+      };
+      const {status}=window.BitCommerce;
+      const sections=[
+        records("付款订单",adminLink("trade",{uid}),"/ops/commerce"+qs({view:"orders",uid}),row=>({
+          name:row.out_trade_no,summary:(status[row.display_status]||row.display_status)+" · "+recordMoney(row.amount),
+          href:adminLink("trade",{uid,number:row.out_trade_no}),
+        })),
+        records("余额流水",ledgerLink(null,uid),"/admin/ledger/records"+qs({user_id:uid}),row=>({
+          name:"流水 #"+row.id,summary:reasonOf(row.reason)[1]+" · "+recordAmount(row.amount),
+          href:ledgerLink(row.id,uid),
+        }),"entries"),
+      ];
+      // 工作人员不能从售后队列查看自己的案件。
+      if(!props.self)sections.push(records("工单与售后","#/ops"+qs({tab:"desk",uid}),
+        "/service/cases"+qs({staff:true,uid}),row=>({
+          name:"案件 #"+row.id,summary:row.title,
+          href:"#/ops"+qs({tab:"desk",uid,...(Number.isSafeInteger(row.id)?{id:row.id}:{q:row.id})}),
+        })));
+      return {sections,nf};
+    },
+    template:`<n-space vertical :size="16">
+      <n-alert v-if="!sections.length" type="error">用户编号无效，无法查询关联记录</n-alert>
+      <section v-for="s in sections" :key="s.title" :aria-label="s.title">
+        <div class="admin-split">
+          <b>{{s.title}}<span v-if="!s.loading&&!s.error"> · {{nf(s.data.total)}} 条</span></b>
+          <div class="record-actions">
+            <a class="console-text-link" :href="s.href">全部{{s.title}}</a>
+            <n-button size="small" secondary :aria-label="'刷新'+s.title" :loading="s.loading" @click="s.reload">刷新</n-button>
+          </div>
+        </div>
+        <Load :loading="s.loading" :error="s.error" :on-retry="s.reload">
+          <small v-if="s.data.total>s.data.items.length" class="catalog-meta">仅展示最近 {{s.data.items.length}} 条</small>
+          <div v-if="s.data.items.length" class="admin-mobile-list">
+            <article v-for="row in s.data.items" :key="row.id">
+              <div class="admin-split"><a class="console-text-link" :href="row.href">{{row.name}}</a><small>{{row.time}}</small></div>
+              <span>{{row.summary}}</span>
+            </article>
+          </div>
+          <p v-else class="catalog-meta">该用户暂无{{s.title}}</p>
+        </Load>
+      </section>
+      <a v-if="sections.length&&self" class="console-text-link" href="#/support">查看我自己的工单与售后</a>
+    </n-space>`,
+  };
+
   const Users = {
-    components: { Load, AdminIntro, Ledger, UserSubscriptions, UserReferralHistory, UserKeys },
+    components: { Load, AdminIntro, Ledger, UserSubscriptions, UserReferralHistory, UserKeys, UserTrace },
     setup() {
       const {saved,save}=recordPosition("userDirectory");
       const rows = ref([]);
@@ -3330,7 +3393,7 @@
       const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"}];
       const pageSize = ref(saved.pageSize||PAGE), admins = ref(0), actor = ref(null), cur = ref(null);
       const userTasks={profile:"基本资料",groups:"专属分组",keys:"个人密钥",usage:"余额与用量",referrals:"邀请与奖励",balance:"调整余额",security:"账号安全"};
-      const taskOf=key=>Object.hasOwn(userTasks,key)?key:"profile";
+      const taskOf=key=>key==="trace"||Object.hasOwn(userTasks,key)?key:"profile";
       const userTask = ref(taskOf(saved.view||params.get("view")));
       const pw = ref(""), busy = reactive({pw:false,grant:false,rate:false});
       const policies=ref([]),reading=ref(false),grantError=ref("");
@@ -3539,6 +3602,7 @@
       };
       const operations = r => [
         operation("usage","wallet","用量"),
+        operation("trace","link","关联记录"),
         operation("keys","key","个人密钥"),
         operation("groups","users","专属分组"),
         operation("grant","gift","赠额",false,actor.value===r.id),
@@ -3549,7 +3613,7 @@
         operation("deduct","minusCircle","扣款",true,actor.value===r.id),
       ];
       const operate = (u,key) => {
-        if (["usage","keys","groups","referrals"].includes(key)) openUser(u,key);
+        if (["usage","trace","keys","groups","referrals"].includes(key)) openUser(u,key);
         if (["grant","deduct"].includes(key) && actor.value!==u.id)
           location.hash="#/ops"+qs({tab:"funds",uid:u.id,action:key});
         if (key === "status" && !protectedAdmin(u))
@@ -3750,7 +3814,7 @@
 
 <n-drawer :show="!!selectedId && (!!cur || (!loading && !error))" width="min(820px, 100vw)" placement="right"
   @update:show="closeDetails">
-  <n-drawer-content title="用户详情" closable>
+  <n-drawer-content :title="userTask==='trace'?'用户关联记录':'用户详情'" closable>
     <div v-if="!cur">
       <p v-if="detail.loading" role="status">正在读取用户 #{{selectedId}} 的最新资料…</p>
       <n-alert v-else type="error">{{detail.error}} <n-button text @click="detail.reload">重试</n-button></n-alert>
@@ -3761,6 +3825,9 @@
         <div class="admin-user-title"><i>{{nameOf(cur).slice(0,1).toUpperCase()}}</i>
           <span><b>{{nameOf(cur)}} <small>#{{cur.id}}</small></b><span>{{cur.email}}</span></span></div>
         <div class="record-actions">
+          <a v-if="userTask!=='trace'" class="console-text-link" :href="adminLink('users',{user_id:cur.id,view:'trace'})"
+            target="_blank" rel="noopener noreferrer" title="在新标签页查看此用户的关联记录">关联记录</a>
+          <button v-else type="button" class="admin-identity" @click="userTask='profile'">返回用户详情</button>
           <a class="console-text-link" :href="callsLink(cur)">调用记录</a>
           <a class="console-text-link" :href="adminLink('ledger',{user_id:cur.id})">余额流水</a>
           <button type="button" class="admin-identity" @click="closeDetails(false)">返回列表</button>
@@ -3771,7 +3838,8 @@
         <div>累计消费<b>{{recordMoney(cur.total_spent)}}</b></div>
         <div>近 {{days}} 天请求<b>{{cur.activity?nf(cur.activity.requests):'—'}}</b></div>
       </div>
-      <div class="record-actions"><span>用户操作 · 单选</span>
+      <UserTrace v-if="userTask==='trace'" :key="cur.id" :user-id="cur.id" :self="actor===cur.id"/>
+      <div v-else class="record-actions"><span>用户操作 · 单选</span>
         <div class="admin-segments rubber-segment" role="group" aria-label="用户操作">
           <button type="button" v-for="(name,k) in userTasks" :key="k" :aria-pressed="userTask===k" @click="userTask=k">{{name}}</button>
         </div>

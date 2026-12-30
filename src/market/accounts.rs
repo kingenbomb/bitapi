@@ -472,7 +472,7 @@ pub(crate) struct Request<'a> {
 pub(crate) async fn send(
     app: &App,
     r: Request<'_>,
-    dispatched: impl FnOnce(),
+    route: &crate::gateway::Route,
 ) -> Result<reqwest::Response> {
     let id = r.id.to_string();
     let p = app.db.run(move |c| provider(c, &id)).await?;
@@ -532,8 +532,9 @@ pub(crate) async fn send(
         if tokio::time::Instant::now() >= ready_by {
             return Err(Error::upstream("插件超时"));
         }
+        route.check_dispatch().await?;
         w.grant_dispatch(|| {
-            dispatched();
+            route.mark_probe_dispatched();
             if let Some(renewal) = &cred.renewal {
                 renewal
                     .receipt

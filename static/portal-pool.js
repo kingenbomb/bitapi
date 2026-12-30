@@ -139,7 +139,9 @@
       const filters = reactive({ q: "", pool_kind: "account", channel: null, account_type: null, status: null,
         group_id: null, schedulable: null, privacy_mode: null, ...saved?.filters });
       const page = ref(saved?.page || 1), pageSize = ref(saved?.size || 20);
-      const sort = reactive({ key: "id", order: "desc", ...saved?.sort });
+      const defaultSort = { key: "id", order: "desc" };
+      const sort = reactive({ ...defaultSort, ...saved?.sort });
+      const hasSort = computed(() => sort.key !== defaultSort.key || sort.order !== defaultSort.order);
       const selected = ref([]), allResults = ref(false), loading = ref(true), error = ref(""), updatedAt = ref(0);
       const busy = reactive(new Set()), autoSecs = ref(readPreference("auto", 0)), countdown = ref(autoSecs.value);
       const defaultHidden = kind => ["id","week","groups","proxy","rate","created","note","last_used_at","priority",
@@ -813,7 +815,17 @@
         ]);
       };
       const changeColumn = (key, checked) => { hidden.value = checked ? hidden.value.filter((k) => k !== key) : hidden.value.concat(key); };
-      const updateSort = (s) => { sort.key = s && s.order ? s.columnKey : "id"; sort.order = s && s.order === "ascend" ? "asc" : "desc"; };
+      const updateSort = s => Object.assign(sort, s?.order
+        ? {key:s.columnKey, order:s.order === "ascend" ? "asc" : "desc"} : defaultSort);
+      const sortChoice = computed({
+        get: () => sort.key + "." + sort.order,
+        set: value => {
+          if (!value) return updateSort(null);
+          const [key, order] = value.split(".");
+          Object.assign(sort, {key, order});
+        },
+      });
+      const resetList = () => { resetFilters(); updateSort(null); };
       const selectionAction = ref("");
       const selectingAll = computed(() => !!selectionAction.value);
       let selectionSeq = 0;
@@ -1323,6 +1335,11 @@
       ]);
       const columns = computed(() => allColumns.value.filter((c) => c.key === "platform" || !hidden.value.includes(c.key)).map((c) => Object.assign({}, c,
         c.sorter ? { sortOrder: sort.key === c.key ? sort.order === "asc" ? "ascend" : "descend" : false } : {})));
+      // Sorting is server-side even when the current layout hides the column.
+      const sortOptions = computed(() => allColumns.value.filter(c => c.sorter).flatMap(({ key, title }) => {
+        const label = key === "concurrency" ? "并发上限" : key === "priority" ? "优先级数值" : key === "id" ? "ID " : title;
+        return [{ label:label+"升序", value:key+".asc" }, { label:label+"降序", value:key+".desc" }];
+      }));
       const columnOptions = computed(() => allColumns.value.filter((c) => !["select", "name", "platform", "actions"].includes(c.key)));
       const scrollWidth = computed(() => columns.value.reduce((n, c) => n + (c.width || 120), 0));
       const chartItems = computed(() => ((detail.stats || {}).series || []).map((r) => ({ label: r.day, value: r.requests })));
@@ -1367,7 +1384,7 @@
         capacity, atLimit, limitReason, accountCost, costCoverage,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
-        reload, clearSelection, selectAllResults, selectingAll, selectionAction, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, closeEditor, editorDirty, saveEditor,
+        reload, clearSelection, selectAllResults, selectingAll, selectionAction, setFilterStatus, resetFilters, resetList, changeColumn, updateSort, sortChoice, sortOptions, hasSort, openEditor, closeEditor, editorDirty, saveEditor,
         openBatch, runBatch, canRunBatch, openDetails, accountLogs, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
         saveProxy, testProxy, proxyTests, scheduleProps, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
@@ -1410,7 +1427,7 @@
       <n-input v-model:value="filters.q" clearable placeholder="搜索名称、账号、ID 或备注" aria-label="搜索账号"/>
       <n-select v-model:value="filters.channel" clearable filterable placeholder="全部渠道" :options="channelOptions"/>
       <n-button secondary :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起筛选':'更多筛选'}}</n-button>
-      <n-button quaternary :disabled="!hasFilters" @click="resetFilters">重置</n-button>
+      <n-button quaternary :disabled="!hasFilters && !hasSort" @click="resetList">重置</n-button>
       <template v-if="expanded">
       <n-select v-if="filters.pool_kind==='account'" v-model:value="filters.account_type" clearable placeholder="全部类型" :options="typeOptions"/>
       <n-select v-model:value="filters.status" clearable placeholder="全部状态" :options="Object.keys(STATUS).map(k=>({label:k==='active'?'正常':STATUS[k],value:k}))"/>
@@ -1432,6 +1449,7 @@
           :disabled="loading || !!error || selectingAll" :loading="selectionAction==='select'" @click="selectAllResults()">全选筛选结果</n-button>
       </n-space>
       <n-space :size="8" align="center">
+        <n-select v-model:value="sortChoice" :clearable="hasSort" aria-label="接入排序" :options="sortOptions" size="small" style="width:148px"/>
         <n-select v-model:value="autoSecs" size="small" style="width:142px" :options="[{label:'不自动刷新',value:0},...[5,10,15,30,60].map(n=>({label:n+' 秒自动刷新',value:n}))]"/>
         <n-text v-if="autoSecs" depth="3" style="font-size:11px">{{ countdown }}s</n-text>
         <div class="admin-segments rubber-segment"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button><button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
@@ -1469,6 +1487,8 @@
         <p>#{{r.id}} · {{r.channel}} · {{TYPE[r.account_type] || r.account_type}}</p>
         <div class="admin-split"><span>{{stateLabel(r)}}</span><b :class="r.schedulable?'':'admin-warning'">{{r.schedulable?'可调度':'不可调度'}}</b></div>
         <div class="admin-split"><span>调度开关</span><n-switch v-bind="scheduleProps(r)"/></div>
+        <div v-if="sort.key==='priority'" class="admin-split"><span>优先级（越小越优先）</span><b>{{r.priority}}</b></div>
+        <div v-if="sort.key==='account_expires_at'" class="admin-split"><span>到期时间</span><span>{{r.account_expires_at?clock(r.account_expires_at):'账号未设到期'}}</span></div>
         <div v-if="r.upstream_limited" class="admin-split admin-warning"><span>{{limitReason(r)}}</span><span>限流至 {{clock(r.upstream_until)}}</span></div>
         <div class="admin-split">
           <span :class="{'admin-warning':atLimit(r.inflight,r.concurrency)}">并发 {{capacity(r.inflight,r.concurrency)}}</span>

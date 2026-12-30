@@ -1237,12 +1237,10 @@ test('failover rechecks busy original accounts across retries without replaying 
   } finally {db.close();}
 });
 
-async function meterRestart(t, {missing=false,lookup}={}) {
-  const {start,listen,dir}=fixture(t);
+function meterDatabases(dir) {
   const {DatabaseSync}=require('node:sqlite');
   const options={BITAPI_METER_DIR:path.join(dir,'local'),BITAPI_METER_RESCUE_DIR:path.join(dir,'rescue')};
   for (const folder of Object.values(options)) fs.mkdirSync(folder);
-  if(lookup) options.BITAPI_STORED_CHAT_CHANNELS='other,meter-provider';
   const primary=path.join(dir,'fixture.db');
   const local=path.join(options.BITAPI_METER_DIR,'fixture.db.meter.sqlite3');
   const rescue=path.join(options.BITAPI_METER_RESCUE_DIR,'fixture.db.meter-rescue.sqlite3');
@@ -1252,6 +1250,14 @@ async function meterRestart(t, {missing=false,lookup}={}) {
     try {return run(db);} finally {db.close();}
   }
   const receipts=file=>withDb(file,db=>db.prepare('SELECT hold,payer,nonce,payload FROM deliveries').all());
+  return {options,primary,local,rescue,withDb,receipts};
+}
+
+async function meterRestart(t, {missing=false,lookup}={}) {
+  const {start,listen,dir}=fixture(t);
+  const {options,primary,local,rescue,withDb,receipts}=meterDatabases(dir);
+  if(lookup) options.BITAPI_STORED_CHAT_CHANNELS='other,meter-provider';
+  const arrived=Promise.withResolvers(),release=Promise.withResolvers();
   const id='meter-overrun', model='local-meter', calls=[], traffic=[];
   const metadata={project:'fixture-job'};
   let stored, ambiguous=lookup==='ambiguous';
@@ -1266,6 +1272,10 @@ async function meterRestart(t, {missing=false,lookup}={}) {
     }
     const body=JSON.parse(raw),content=body.messages[0].content;
     calls.push(content);
+    if(calls.length===1){
+      arrived.resolve();
+      await release.promise;
+    }
     if(lookup && !stored){
       stored={id:'chatcmpl-original',object:'chat.completion',model:body.model,created:Math.floor(Date.now()/1000),
         metadata:body.metadata,usage:{prompt_tokens:10,completion_tokens:1500,total_tokens:1510,prompt_tokens_details:{cached_tokens:0}},
@@ -1296,12 +1306,16 @@ async function meterRestart(t, {missing=false,lookup}={}) {
   // delivered response must still work. Keep the faults until the child dies.
   const faults=[primary,local];
   if(missing || lookup) faults.push(rescue);
-  for(const file of faults) {
-    const action=file===primary?"UPDATE OF state ON wallet_holds WHEN OLD.state='held' AND NEW.state='pending'":
-      'INSERT ON deliveries';
-    withDb(file,db=>db.exec("CREATE TRIGGER reject_meter BEFORE "+action+" BEGIN SELECT RAISE(ABORT,'fixture'); END"));
-  }
-  const reply=await send(original.api,key,id);
+  const request=send(original.api,key,id);
+  try {
+    await Promise.race([arrived.promise,request.then(()=>assert.fail('expected an active upstream request'))]);
+    for(const file of faults) {
+      const action=file===primary?"UPDATE OF state ON wallet_holds WHEN OLD.state='held' AND NEW.state='pending'":
+        'INSERT ON deliveries';
+      withDb(file,db=>db.exec("CREATE TRIGGER reject_meter BEFORE "+action+" BEGIN SELECT RAISE(ABORT,'fixture'); END"));
+    }
+  } finally {release.resolve();}
+  const reply=await request;
   assert.match(reply,/private-answer/);
   assert.match(reply,/"error"/);
   assert.doesNotMatch(reply,/\[DONE\]/);
@@ -1465,6 +1479,195 @@ test('meter rescue replays an overrun once across restarts', t=>meterRestart(t))
 test('meter missing preserves the payer hold across restarts', t=>meterRestart(t,{missing:true}));
 test('meter lookup recovers a stored Chat at its original price without replay', t=>meterRestart(t,{lookup:'auto'}));
 test('meter lookup leaves duplicate results for an authorized retry', t=>meterRestart(t,{lookup:'ambiguous'}));
+
+for(const only of ['primary','local','rescue','remote']){
+  test('meter admission rejects unwritable storage then accepts '+only+' alone', async t=>{
+    const {start,listen,dir}=fixture(t);
+    const {options,primary,local,rescue,withDb,receipts}=meterDatabases(dir);
+    const remote=only==='remote' && await meterStoreFixture(start,dir,listen,'admission');
+    const arrived=Promise.withResolvers(),release=Promise.withResolvers(),calls=[];
+    const port=await listen(http.createServer(async(req,res)=>{
+      let raw='';
+      for await(const chunk of req) raw+=chunk;
+      const rid=JSON.parse(raw).messages[0].content;
+      calls.push(rid);
+      if(rid==='recovered' && calls.length===1){
+        arrived.resolve();
+        await release.promise;
+      }
+      res.writeHead(200,{'content-type':'application/json'});
+      res.end(JSON.stringify({choices:[{index:0,message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+        usage:{prompt_tokens:3,completion_tokens:2,total_tokens:5}}));
+    }));
+    const login={email:'admission@example.org',password:'local-admission-fixture'},model='admission-model';
+    const {api}=await start({...options,...remote?.options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+    const {token}=await api('/api/login',login);
+    const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1,concurrency_limit:8},token);
+    await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+    await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
+    await api('/api/admin/channels',{name:'admission',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+      api_key:'fixture',account:{group_ids:[group.id],concurrency:8}},token);
+    await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+    const {key}=await api('/api/keys',{name:'meter-admission',quota:5},token);
+    const send=(rid,status=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:rid}]},
+      key,status,'POST',{'X-Request-ID':rid});
+    const journal=withDb(local,db=>db.prepare('SELECT id FROM journal').get().id);
+    const probes=()=>remote.history.filter(r=>r.method==='PUT' && r.probe &&
+      new RegExp('^/v1/meters/'+journal+'/[a-f0-9]{32}$').test(r.path));
+    const active=()=>withDb(primary,db=>db.prepare("SELECT request_id,state,payload FROM wallet_holds "+
+      "WHERE user_id=1 AND state IN ('held','pending') AND released_at IS NULL").all().map(r=>[r.request_id,r.state,r.payload]));
+    const financial=()=>withDb(primary,db=>{
+      const user=db.prepare('SELECT balance,total_spent FROM users WHERE id=1').get();
+      const key=db.prepare("SELECT used_quota FROM api_keys WHERE name='meter-admission'").get();
+      const ledger=db.prepare("SELECT amount FROM credit_ledger WHERE user_id=1 AND reason='usage'").all();
+      return [user.balance,user.total_spent,key.used_quota,ledger.map(r=>r.amount)];
+    });
+    // A reservation INSERT can still commit. The handoff to pending cannot.
+    for(const file of [primary,local,rescue]){
+      const operation=file===primary?'UPDATE OF payload ON wallet_holds':'INSERT ON deliveries';
+      withDb(file,db=>db.exec("CREATE TRIGGER deny_write BEFORE "+operation+" BEGIN SELECT RAISE(ABORT,'fixture'); END"));
+    }
+    const restore=file=>withDb(file,db=>db.exec('DROP TRIGGER deny_write'));
+    assert.equal((await send('unwritable',503)).code,'meter_unavailable');
+    assert.deepEqual(calls,[]);
+    assert.deepEqual(active(),[]);
+    assert.deepEqual(financial(),[5,0,0,[]]);
+    if(remote){
+      assert.ok(probes().some(r=>r.status===503));
+      assert.ok(remote.history.filter(r=>r.status===503).every(r=>r.method==='PUT'));
+      // The sole remaining store can disappear while booking is requeued.
+      // Do not reuse a prior success as authorization to send the request.
+      remote.enableProbe(1);
+      assert.equal((await send('lost-during-rebooking',503)).code,'meter_unavailable');
+      assert.deepEqual(probes().slice(-2).map(r=>r.status),[204,503]);
+      assert.deepEqual(calls,[]);
+      assert.deepEqual(active(),[]);
+      assert.deepEqual(financial(),[5,0,0,[]]);
+      remote.enableProbe();
+    } else restore({primary,local,rescue}[only]);
+
+    // Rejections retain their own ID. Race a new request against duplicates
+    // while the real response is pending and the probe writes are rolled back.
+    const request=send('recovered');
+    try {
+      await Promise.race([arrived.promise,request.then(()=>assert.fail('expected the recovered request upstream'))]);
+      await Promise.all(Array.from({length:6},()=>send('recovered',409)));
+      assert.deepEqual(calls,['recovered']);
+      assert.deepEqual(active(),[['recovered','held',null]]);
+      assert.deepEqual(financial(),[5,0,0,[]]);
+      assert.deepEqual([receipts(local),receipts(rescue)],[[],[]]);
+      if(remote){
+        const accepted=probes().find(r=>r.status===204 && r.marker==='writable');
+        assert.ok(accepted);
+        assert.notEqual(accepted.path,probes().find(r=>r.status===503).path);
+        assert.deepEqual(await remote.list(journal),[]);
+      }
+      if(only!=='primary') restore(primary);
+    } finally {release.resolve();}
+    assert.equal((await request).choices[0].message.content,'ok');
+    assert.deepEqual(active(),[]);
+    assert.deepEqual(financial(),[4,1,1,[-1]]);
+    assert.deepEqual([receipts(local),receipts(rescue)],[[],[]]);
+    const rows=(await api('/api/admin/usage?request_id=recovered',null,token)).logs;
+    assert.deepEqual(rows.map(r=>[r.actual_cost,r.pricing_snapshot.end_reason]),[[1,'done']]);
+    if(only!=='local'){
+      // A failed real local insert still pauses admissions until repair.
+      await send('repair-required',503);
+      assert.deepEqual(financial(),[4,1,1,[-1]]);
+    }
+    assert.deepEqual(calls,['recovered']);
+  });
+}
+
+async function meterRetryAdmission(t,limitedRemote=false){
+  const {start,listen,dir}=fixture(t);
+  const {options,primary,local,rescue,withDb,receipts}=meterDatabases(dir);
+  const remote=limitedRemote && await meterStoreFixture(start,dir,listen,'admission');
+  const calls=[],model='meter-retry';
+  let arrived,release;
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const body=JSON.parse(raw),id=body.messages[0].content,name=req.headers.authorization.slice('Bearer '.length);
+    calls.push([id,name,!!body.stream]);
+    if(name==='backup' || body.stream){
+      res.writeHead(200,{'content-type':'application/json'});
+      return res.end(JSON.stringify({choices:[{message:{content:'unexpected replay'},finish_reason:'stop'}]}));
+    }
+    const status=Number(id.split('-').at(-1));
+    arrived.resolve();
+    await release.promise;
+    res.writeHead(status,{'content-type':'application/json'});
+    res.end(JSON.stringify({error:status===429?{resets_in_seconds:600}:{code:'stream_required'}}));
+  }));
+  const login={email:'meter-retry@example.org',password:'local-retry-fixture'};
+  const {api}=await start({...options,...remote?.options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'paid',billing_policy:'balance',rate_multiplier:1},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
+  const accounts=[];
+  for(const [name,priority] of [['first',2],['backup',1]]){
+    await api('/api/admin/channels',{name,models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+      api_key:name,account:{group_ids:[group.id]}},token);
+    await api('/api/admin/channels/'+name+'/routing',{priority,weight:1},token,200,'PATCH');
+    const aid=withDb(primary,db=>db.prepare('SELECT id FROM accounts WHERE channel=?').get(name).id);
+    const path='/api/admin/pool/accounts/'+aid;
+    await api(path,{base_rpm:5},token,200,'PATCH');
+    accounts.push(path);
+  }
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'per_request',per_request_price:1},token);
+  const {key}=await api('/api/keys',{name:'meter-retry',quota:5},token);
+  for(const [index,status] of (limitedRemote?[429]:[400,422,429]).entries()){
+    const id='meter-retry-'+status;
+    arrived=Promise.withResolvers();
+    release=Promise.withResolvers();
+    const request=api('/v1/chat/completions',{model,messages:[{role:'user',content:id}]},key,503,'POST',{'X-Request-ID':id});
+    try {
+      await Promise.race([arrived.promise,request.then(()=>assert.fail('first attempt did not reach the provider'))]);
+      // The upstream rejected before delivery. Leave only the unused hold's
+      // release path writable, never a pending handoff or a zero-cost receipt.
+      for(const file of [primary,local,rescue]){
+        const transition=file===primary?
+          "UPDATE OF state,payload ON wallet_holds WHEN OLD.state='held' AND NEW.state='pending'":
+          'INSERT ON deliveries';
+        withDb(file,db=>db.exec("CREATE TRIGGER deny_replay BEFORE "+transition+
+          " BEGIN SELECT RAISE(ABORT,'fixture'); END"));
+      }
+      // Allow selection of the backup, then fail its final dispatch check.
+      if(remote) remote.enableProbe(1);
+    } finally {release.resolve();}
+    assert.equal((await request).code,'meter_unavailable');
+    if(remote){
+      const writes=remote.history.filter(r=>r.method==='PUT');
+      assert.deepEqual(writes.map(r=>[r.probe,r.status]),[[true,204],[true,503]]);
+      assert.equal(writes[0].marker,'writable');
+      assert.notEqual(writes[0].path,writes[1].path);
+    }
+    for(const file of [primary,local,rescue]) withDb(file,db=>db.exec('DROP TRIGGER deny_replay'));
+    assert.deepEqual(calls.splice(0),[[id,'first',false]]);
+    const current=await Promise.all(accounts.map(async route=>(await api(route,null,token)).account));
+    assert.deepEqual(current.map(a=>[a.current_rpm,a.inflight]),[[index+1,0],[0,0]]);
+    assert.deepEqual((await api('/api/admin/usage?request_id='+id,null,token)).logs,[]);
+    withDb(primary,db=>{
+      const holds=db.prepare('SELECT state,release_reason,reserved,released,released_at,paid,usage_id,payload '+
+        'FROM wallet_holds WHERE user_id=1 AND request_id=?').all(id);
+      assert.deepEqual(holds.map(h=>[h.state,h.release_reason,h.reserved,h.released,h.paid,h.usage_id,h.payload]),
+        [['released','no_usage',1,1,null,null,null]]);
+      assert.ok(holds[0].released_at>0);
+      assert.equal(db.prepare("SELECT count(*) n FROM credit_ledger WHERE reason='usage'").get().n,0);
+      assert.equal(db.prepare("SELECT used_quota FROM api_keys WHERE name='meter-retry'").get().used_quota,0);
+      const user=db.prepare('SELECT balance,total_spent FROM users WHERE id=1').get();
+      assert.deepEqual([user.balance,user.total_spent],[5,0]);
+    });
+    assert.deepEqual([receipts(local),receipts(rescue)],[[],[]]);
+  }
+  assert.equal((await api('/api/keys',null,token)).keys[0].used_quota,0);
+  assert.equal((await api('/api/billing',null,token)).balance,5);
+}
+
+test('meter admission rechecks storage before switching accounts or retrying as a stream', t=>meterRetryAdmission(t));
+test('meter admission blocks a 429 backup when remote writes fail after selection', t=>meterRetryAdmission(t,true));
 
 test('meter lookup requires caller consent and rebinds on 429 failover', async t=>{
   const {start,listen,dir}=fixture(t);
@@ -3652,8 +3855,8 @@ async function meterStoreFixture(start,dir,listen,mode) {
   await launch();
   const options={BITAPI_METER_REMOTE_URL:server.root,BITAPI_METER_REMOTE_TOKEN:token,BITAPI_METER_REMOTE_KEY:key};
   const history=[];
-  let heldUpload,recovering=false,allowSeal=false;
-  if(mode==='absent' || mode==='list-down'){
+  let heldUpload,recovering=false,allowSeal=false,probesLeft=0;
+  if(mode==='absent' || mode==='list-down' || mode==='admission'){
     // Only the gateway sees these faults. Assertions below always query the
     // real store directly, even when the gateway cannot list its receipts.
     const port=await listen(http.createServer(async(req,res)=>{
@@ -3664,14 +3867,22 @@ async function meterStoreFixture(start,dir,listen,mode) {
         res.writeHead(503);
         res.end();
       };
-      if(mode==='absent' && !recovering && req.method==='PUT'){
+      let upload;
+      if(req.method==='PUT' && (mode==='admission' || (mode==='absent' && !recovering))){
         const parts=[];
         for await(const part of req) parts.push(part);
-        heldUpload??=Buffer.concat(parts);
-        return unavailable();
+        upload=Buffer.concat(parts);
+        event.probe=req.url===event.path+'?probe=1' && upload.equals(Buffer.alloc(4096));
+        // A proxy can allow GET and POST but refuse every object PUT.
+        if(mode==='admission' && probesLeft--<=0) return unavailable();
+        if(mode==='absent' && !event.probe){
+          heldUpload??=upload;
+          return unavailable();
+        }
       }
-      if((mode==='absent' && req.method==='POST' && !allowSeal) ||
-          (mode==='list-down' && recovering && req.method==='GET' && /^\/v1\/meters\/[^/]+$/.test(event.path))){
+      const directory=/^\/v1\/meters\/[^/]+$/.test(event.path);
+      if((mode==='absent' && req.method==='POST' && !directory && !allowSeal) ||
+          (mode==='list-down' && recovering && req.method==='GET' && directory)){
         req.resume();
         return unavailable();
       }
@@ -3683,7 +3894,8 @@ async function meterStoreFixture(start,dir,listen,mode) {
         reply.pipe(res);
       });
       upstream.on('error',()=>{if(!res.headersSent) unavailable();});
-      req.pipe(upstream);
+      if(upload) upstream.end(upload);
+      else req.pipe(upstream);
     }));
     options.BITAPI_METER_REMOTE_URL='http://127.0.0.1:'+port;
   }
@@ -3711,7 +3923,7 @@ async function meterStoreFixture(start,dir,listen,mode) {
     for(const location of [file,file+'-wal']) if(fs.existsSync(location)) checkPrivate(fs.readFileSync(location));
   }
   return {options,stop,launch,list,get,checkPrivate,checkDisk,history,lateUpload,upload:()=>heldUpload,
-    beginRecovery(){recovering=true;history.length=0;},enableSeal(){allowSeal=true;}};
+    beginRecovery(){recovering=true;history.length=0;},enableSeal(){allowSeal=true;},enableProbe(n=Infinity){probesLeft=n;}};
 }
 
 async function nativeMeterRestart(t,stream,loseFinal=false,remoteMode) {

@@ -8,6 +8,14 @@ pub(crate) mod reconcile;
 pub(crate) mod subsidy;
 pub(crate) use journal::{Journal, Remote};
 
+pub(crate) fn meter_unavailable() -> Error {
+    Error::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "计量存储暂不可写，请稍后重试".into(),
+    )
+    .with_code("meter_unavailable")
+}
+
 // Keep the existing floating-point representation, but add ledger deltas as decimal values.
 // Binary tails such as 0.7 + 0.2 must not lose a unit when refunds round down.
 fn money(value: f64) -> Result<Decimal> {
@@ -900,8 +908,15 @@ impl Ticket {
                 quote["unbounded_balance"] = json!(1);
             }
         }
-        c.prepare_cached("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,input_estimate,output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'held')")?.execute(params![uid,rid,(kid>0).then_some(kid),name,policy,quote.to_string(),at,input,max,units,estimate,reserved,reserved-left,if kid>0{estimate}else{0.}])?;
+        let inserted = c.prepare_cached("INSERT INTO wallet_holds(user_id,request_id,key_id,model,policy,quote,created_at,input_estimate,output_limit,units,estimate,reserved,gift_reserved,key_reserved,state)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'held')")?.execute(params![uid,rid,(kid>0).then_some(kid),name,policy,quote.to_string(),at,input,max,units,estimate,reserved,reserved-left,if kid>0{estimate}else{0.}]);
+        // The other stores can preserve actual usage but cannot reserve funds.
+        if !matches!(inserted, Ok(1)) {
+            if request_exists(c, uid, &rid).unwrap_or(false) {
+                return Err(Error::duplicate_request());
+            }
+            return Err(meter_unavailable());
+        }
         let id = c.last_insert_rowid();
         if !subscription.is_null() {
             c.execute("INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source) VALUES(?,?,?,?,?)",
@@ -1153,6 +1168,55 @@ impl Ticket {
         journal::Delivery::acknowledge(accepted).await;
         paid
     }
+    // Exercise the same guarded UPDATE as final settlement, never commit a
+    // synthetic receipt. The surrounding booking is rolled back on any error.
+    pub(crate) fn probe_pending(&self, tx: &Connection) -> Result<()> {
+        if self.uid == 0 {
+            return Ok(());
+        }
+        if tx.is_autocommit() {
+            return Err(Error::internal());
+        }
+        tx.execute_batch("SAVEPOINT meter_probe")?;
+        let marker = format!(r#"{{"probe":"{}"}}"#, self.meter_id);
+        if self.persist_pending(tx, &marker)? != 1 {
+            return Err(meter_unavailable());
+        }
+        if tx.is_postgres() {
+            // A deferred constraint trigger must not remain untested until
+            // the first real bill. ROLLBACK TO also restores constraint mode.
+            tx.execute_batch("SET CONSTRAINTS ALL IMMEDIATE")?;
+        }
+        if scalar(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM wallet_holds WHERE id=? AND state='pending'
+            AND payload=? AND released_at IS NULL AND usage_id IS NULL)",
+            params![self.id, marker],
+        )? != 1
+        {
+            return Err(meter_unavailable());
+        }
+        tx.execute_batch("ROLLBACK TO meter_probe; RELEASE meter_probe")
+    }
+
+    pub(crate) async fn recheck_meter(&self, app: &App) -> Result<()> {
+        app.admit_growth()?;
+        if self.uid == 0 {
+            return Ok(());
+        }
+        let t = self.clone();
+        let payer = if self.team.is_null() { self.uid } else { 0 };
+        if app
+            .db
+            .run(move |c| wallet_write(c, payer, |tx| t.probe_pending(tx)))
+            .await
+            .is_err()
+        {
+            app.meters.probe_fallback().await?;
+        }
+        Ok(())
+    }
+
     fn persist_pending(&self, c: &Connection, payload: &str) -> Result<usize> {
         c.prepare_cached(
             "UPDATE wallet_holds SET state='pending',payload=?

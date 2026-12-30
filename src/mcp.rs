@@ -75,7 +75,9 @@ impl Pool {
     }
     fn cool_down(&mut self, source: &Arc<Vec<String>>, key: String, seconds: i64) {
         if self.current(source, &key) {
-            self.cool.insert(key, now() + seconds);
+            // A late transport failure cannot shorten an authorization cooldown.
+            let until = self.cool.entry(key).or_default();
+            *until = (*until).max(now() + seconds);
         }
     }
     fn next(&mut self, sticky: &(i64, String), tried: &HashSet<String>) -> Result<String> {
@@ -258,7 +260,6 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
         gateway::throttle(app, format!("mcp:{uid}"), rpm())?
     }
     let sticky = (kid, cx.header("mcp-session-id").to_owned());
-    let mut tried = HashSet::new();
     let mut forwarded = HeaderMap::new();
     for k in [
         "content-type",
@@ -271,52 +272,100 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
             forwarded.insert(k, h.clone());
         }
     }
-    let mut metered = false;
+    let (has_tool, name) = tool_request(&raw);
+    let metered = uid != 0 && name.is_some();
     if uid != 0
-        && let Ok(v) = serde_json::from_slice::<Value>(&raw)
-        && v["method"] == "tools/call"
+        && let Some(name) = name
     {
         app.admit_growth()?;
-        let name = v["params"]["name"]
-            .as_str()
-            .unwrap_or("mcp")
-            .chars()
-            .take(200)
-            .collect::<String>();
-        app.db.run(move|c|{c.execute("INSERT INTO usage_logs(user_id,api_key_id,channel,model,billing_mode,token_source,created_at) VALUES(?,?,'mcp',?,'free','estimate',?)",params![uid,kid,name,now()])?;Ok(())}).await?;
-        metered = true;
-    }
-    if metered {
+        let worker = app.clone();
+        app.db.run(move |c| {
+            worker.admit_growth()?;
+            let inserted = c.execute(
+                "INSERT INTO usage_logs(user_id,api_key_id,channel,model,billing_mode,token_source,created_at)
+                 VALUES(?,?,'mcp',?,'free','estimate',?)", params![uid,kid,name,now()],
+            );
+            if !matches!(inserted, Ok(1)) {
+                return Err(crate::wallet::meter_unavailable());
+            }
+            Ok(())
+        }).await?;
         lock()?.metered += 1
     }
-    for _ in 0..4 {
-        let (key, source) = {
-            let mut pool = lock()?;
-            (pool.next(&sticky, &tried)?, pool.keys.clone())
-        };
-        tried.insert(key.clone());
-        let res = app
+    relay(&app.mcp, sticky, &cx.method, has_tool, |key| {
+        let req = app
             .client
             .request(
                 cx.method.parse().map_err(|_| Error::bad("请求方法无效"))?,
                 upstream(),
             )
             .headers(forwarded.clone())
-            .bearer_auth(&key)
+            .bearer_auth(key)
             .body(raw.clone())
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await;
-        let Ok(res) = res else {
-            lock()?.cool_down(&source, key, 60);
-            continue;
+            .timeout(Duration::from_secs(300));
+        if metered {
+            app.admit_growth()?;
+        }
+        Ok(req)
+    })
+    .await
+}
+
+// Meter only the existing single-call form. Anonymous calls and batches
+// containing a tool can still have external side effects.
+fn tool_request(raw: &[u8]) -> (bool, Option<String>) {
+    let body = serde_json::from_slice::<Value>(raw).unwrap_or_default();
+    if let Some(batch) = body.as_array() {
+        return (
+            batch.iter().any(|call| call["method"] == "tools/call"),
+            None,
+        );
+    }
+    if body["method"] != "tools/call" {
+        return (false, None);
+    }
+    let name = body["params"]["name"]
+        .as_str()
+        .unwrap_or("mcp")
+        .chars()
+        .take(200)
+        .collect();
+    (true, Some(name))
+}
+
+async fn relay(
+    pool: &Mutex<Pool>,
+    sticky: (i64, String),
+    method: &str,
+    has_tool: bool,
+    prepare: impl Fn(&str) -> Result<reqwest::RequestBuilder>,
+) -> Result<Response> {
+    let lock = || pool.lock().map_err(|_| Error::internal());
+    let mut tried = HashSet::new();
+    for _ in 0..4 {
+        let (key, source) = {
+            let mut pool = lock()?;
+            (pool.next(&sticky, &tried)?, pool.keys.clone())
+        };
+        tried.insert(key.clone());
+        let res = match prepare(&key)?.send().await {
+            Ok(res) => res,
+            Err(error) => {
+                lock()?.cool_down(&source, key, 60);
+                // No redirects are followed. Once connected, losing the
+                // response cannot prove that the upstream did not run a tool.
+                if method == "POST" && has_tool && !error.is_connect() {
+                    return Err(Error::upstream("未收到 MCP 工具响应，请先核对执行结果"));
+                }
+                continue;
+            }
         };
         let status = res.status();
         if matches!(status.as_u16(), 401..=403) {
             lock()?.cool_down(&source, key, 600);
             continue;
         }
-        if cx.method == "DELETE" {
+        if method == "DELETE" {
             if !sticky.1.is_empty() {
                 lock()?.sessions.remove(&sticky);
             }
@@ -329,7 +378,7 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
             && pool.current(&source, &key)
         {
             let at = now();
-            let session = (kid, id.to_owned());
+            let session = (sticky.0, id.to_owned());
             if pool.sessions.len() >= 10_000 && !pool.sessions.contains_key(&session) {
                 pool.sessions.retain(|_, (_, ts)| *ts + 3600 > at);
                 pool.last_prune_at = at;
@@ -364,6 +413,83 @@ pub async fn handle(app: &App, mut cx: Call, raw: bytes::Bytes) -> Result<Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_replay_protection_also_covers_unmetered_batches() {
+        assert_eq!(tool_request(br#"{"method":"initialize"}"#), (false, None));
+        assert_eq!(
+            tool_request(br#"{"method":"tools/call","params":{"name":"sample"}}"#),
+            (true, Some("sample".into()))
+        );
+        assert_eq!(
+            tool_request(br#"[{"method":"tools/list"},{"method":"tools/call"}]"#),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn late_disconnect_preserves_longer_authorization_cooldown() {
+        let mut pool = Pool::default();
+        pool.replace(vec!["a".into()]);
+        let source = pool.keys.clone();
+        pool.cool_down(&source, "a".into(), 600);
+        let until = pool.cool["a"];
+        pool.cool_down(&source, "a".into(), 60);
+        assert_eq!(pool.cool["a"], until);
+    }
+
+    // Consume the complete POST, then either reply or close before headers.
+    async fn mock_tool(reply: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            while !received.ends_with(br#"{"method":"tools/call"}"#) {
+                assert!(stream.read_buf(&mut received).await.unwrap() > 0);
+            }
+            stream.write_all(reply).await.unwrap();
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn lost_tool_reply_is_not_replayed_on_another_key() {
+        let (url, peer) = mock_tool(b"").await;
+        let pool = Mutex::new(Pool::default());
+        pool.lock().unwrap().replace(vec!["a".into(), "b".into()]);
+        let client = http_client().build().unwrap();
+        let result = relay(&pool, (1, String::new()), "POST", true, |key| {
+            assert_eq!(key, "a");
+            Ok(client.post(&url).body(r#"{"method":"tools/call"}"#))
+        })
+        .await;
+        peer.await.unwrap();
+        assert_eq!(result.unwrap_err().0, StatusCode::BAD_GATEWAY);
+        assert_eq!(pool.lock().unwrap().cool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_tool_can_switch_keys_but_must_pass_admission_again() {
+        let (url, peer) =
+            mock_tool(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await;
+        let pool = Mutex::new(Pool::default());
+        pool.lock().unwrap().replace(vec!["a".into(), "b".into()]);
+        let client = http_client().build().unwrap();
+        let result = relay(&pool, (1, String::new()), "POST", true, |key| {
+            if key == "b" {
+                return Err(Error::new(StatusCode::INSUFFICIENT_STORAGE, "full".into()));
+            }
+            Ok(client.post(&url).body(r#"{"method":"tools/call"}"#))
+        })
+        .await;
+        peer.await.unwrap();
+        assert_eq!(result.unwrap_err().0, StatusCode::INSUFFICIENT_STORAGE);
+        let pool = pool.lock().unwrap();
+        assert!(pool.cool.contains_key("a"));
+        assert!(!pool.cool.contains_key("b"));
+    }
 
     #[test]
     fn wallet_event_survives_trailing_notifications_and_done() {

@@ -19,7 +19,7 @@ use crate::{
 };
 use axum::body::Body;
 use bytes::Bytes;
-use futures_util::{StreamExt, future::Either};
+use futures_util::StreamExt;
 use rusqlite::params;
 use std::{cmp::Reverse, sync::Once, time::Instant};
 use tokio::sync::mpsc;
@@ -130,6 +130,7 @@ pub struct Route {
     provider: String,
     policy: Value,
     probe_rpm: Option<Arc<ProbeRpm>>,
+    dispatch: Option<Arc<Dispatch>>,
     mounted_renewal: Option<Arc<std::sync::OnceLock<diagnostics::MountedRenewal>>>,
     pub base: String,
     sealed: bool,
@@ -154,6 +155,14 @@ pub struct Route {
     concurrency: i64,
     rpm: i64,
     multiplier: Option<f64>,
+}
+
+// A credential refresh, plugin handshake or session negotiation can outlast
+// the original booking check. Only live model calls carry a second check.
+struct Dispatch {
+    app: App,
+    ticket: Ticket,
+    client: tokio::sync::watch::Sender<()>,
 }
 
 // Inventory IDs are global. A mounted credential's ID belongs to one
@@ -188,6 +197,17 @@ impl<'a> AccountBucket<'a> {
 }
 
 impl Route {
+    pub async fn check_dispatch(&self) -> Result<()> {
+        let Some(dispatch) = &self.dispatch else {
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            _ = dispatch.client.closed() => Err(Error::bad("客户端已断开").with_code("dispatch_cancelled")),
+            result = dispatch.ticket.recheck_meter(&dispatch.app) => result,
+        }
+    }
+
     fn account_bucket(&self) -> AccountBucket<'_> {
         if self.injected {
             AccountBucket::Injected(&self.name, self.aid)
@@ -692,6 +712,7 @@ impl AccountRoute<'_> {
         Route {
             provider: provider.into(),
             probe_rpm: None,
+            dispatch: None,
             mounted_renewal: None,
             base: text(&ch["base_url"]).into(),
             sealed,
@@ -1930,6 +1951,7 @@ async fn choose_probe(
     if pending.is_empty() || request.client.is_closed() {
         return Err(no_route());
     }
+    ticket.recheck_meter(app).await?;
     let mut remaining = std::mem::take(pending);
     let worker = app.clone();
     let q = request.call.clone();
@@ -2001,7 +2023,6 @@ async fn choose_probe(
         return Err(Error::bad("客户端已断开"));
     }
     *pending = rest;
-    route.mark_probe_dispatched();
     Ok((route, slot, token, lookup))
 }
 pub(crate) async fn read_response_limit(res: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -2110,7 +2131,7 @@ async fn plugin(
             body,
             timeout: r.timeout,
         },
-        || r.mark_probe_dispatched(),
+        r,
     )
     .await
 }
@@ -2194,12 +2215,13 @@ struct LiveAttempt<'a> {
     request: &'a Invocation,
     ticket: &'a Ticket,
     probe_token: Option<&'a str>,
+    check_after_queue: bool,
 }
 
 impl LiveAttempt<'_> {
-    async fn can_retry(&self, app: &App, route: &Route) -> bool {
+    async fn can_retry(&self, app: &App, route: &Route) -> Result<bool> {
         if self.request.client.is_closed() {
-            return false;
+            return Ok(false);
         }
         let route = route.clone();
         let worker = app.clone();
@@ -2245,13 +2267,18 @@ impl LiveAttempt<'_> {
                 })
             })
             .await;
-        matches!(allowed, Ok(true)) && !self.request.client.is_closed()
+        if !matches!(allowed, Ok(true)) || self.request.client.is_closed() {
+            return Ok(false);
+        }
+        // The account eligibility read may itself have waited for a connection.
+        self.ticket.recheck_meter(app).await?;
+        Ok(!self.request.client.is_closed())
     }
 }
 
 // Share the exact transport and bounded stream-required retry with admin
 // probes. A different HTTP status is handled by the ordinary routing path.
-async fn compatible_request<F: Future<Output = bool>, C: Future<Output = ()>>(
+async fn compatible_request<F: Future<Output = Result<bool>>, C: Future<Output = ()>>(
     app: &App,
     route: &Route,
     url: &str,
@@ -2280,6 +2307,9 @@ async fn compatible_request<F: Future<Output = bool>, C: Future<Output = ()>>(
             "无法连接上游"
         })
     };
+    if route.shared {
+        route.check_dispatch().await?;
+    }
     let res = route
         .send_request(build(&payload)?)
         .await
@@ -2299,7 +2329,7 @@ async fn compatible_request<F: Future<Output = bool>, C: Future<Output = ()>>(
         _ = disconnected => Vec::new(),
         body = read_response_limit(res, 64 * 1024) => body.unwrap_or_default(),
     };
-    if !stream_required(status.as_u16(), &raw) || !recheck.await {
+    if !stream_required(status.as_u16(), &raw) || !recheck.await? {
         // The original response is gone. Preserve the upstream status
         // without retaining or reflecting any provider credentials.
         return Ok(axum::http::Response::builder()
@@ -2464,6 +2494,26 @@ async fn send_attempt(
     mut attempt: Value,
 ) -> Result<reqwest::Response> {
     let cx = &live.request.call;
+    app.admit_growth()?;
+    if route.shared
+        || route.provider == "gpt"
+        || route.provider.starts_with("site-")
+        || route.provider.starts_with("mp-")
+    {
+        route.dispatch = Some(Arc::new(Dispatch {
+            app: app.clone(),
+            ticket: live.ticket.clone(),
+            client: live.request.client.clone(),
+        }));
+    } else if live.check_after_queue {
+        // Rebooking and selecting a replacement account can both wait on
+        // the write lock after the last successful fallback probe.
+        tokio::select! {
+            biased;
+            _ = live.request.client.closed() => return Err(Error::bad("客户端已断开").with_code("dispatch_cancelled")),
+            result = live.ticket.recheck_meter(app) => result?,
+        }
+    }
     if route.provider.starts_with("site-") {
         if image_edit.is_some() {
             return Err(Error::bad("当前上游渠道不支持图生图"));
@@ -2635,6 +2685,19 @@ fn needs_tool_history(body: &Value) -> bool {
         })
 }
 
+enum Booking<T> {
+    Ready(T),
+    Wait(scheduler::Waiter),
+    CheckStorage,
+}
+
+fn dispatch_blocked(error: &Error) -> bool {
+    matches!(
+        error.2.as_ref().and_then(|info| info.code),
+        Some("meter_unavailable" | "storage_capacity" | "dispatch_cancelled")
+    )
+}
+
 async fn forward(
     app: App,
     request: &mut Invocation,
@@ -2749,15 +2812,18 @@ async fn forward(
             let check = guard::prepare(&worker, c, &who, &q, &rid)?;
             let payer = if who.team.is_null() { who.uid } else { 0 };
             let mut first = true;
-            let mut reserve = move |c: &Connection, may_wait: bool| {
+            let mut counted_user = None;
+            let mut reserve = move |c: &Connection, may_wait: bool, fallback: bool| {
                 connected()?;
                 if first {
                     who.renew_bound(c)?;
                     first = false;
                 }
                 let mut empty = false;
+                let mut check_storage = false;
                 let result = db::wallet_write(c, payer, |tx| {
                     connected()?;
+                    worker.admit_growth()?;
                     let who = Identity::load(tx, &q, &worker)?;
                     if tx.is_postgres() && payer > 0 && (payer != who.uid || !who.team.is_null()) {
                         return Err(Error::conflict("密钥所属账户已改变"));
@@ -2814,11 +2880,16 @@ async fn forward(
                         && may_wait
                         && let Some(waiter) = worker.scheduler.wait_if_busy(&worker, &choices[0])?
                     {
-                        return Ok(Either::Right(waiter));
+                        return Ok(Booking::Wait(waiter));
                     }
                     connected()?;
-                    throttle(&worker, format!("rpm:{}", who.uid), who.rpm)
-                        .map_err(|e| e.with_log_reason("已达到用户每分钟请求上限"))?;
+                    // The storage fallback re-enters admission for the same
+                    // logical request. It must not consume a second user hit.
+                    if counted_user != Some(who.uid) {
+                        throttle(&worker, format!("rpm:{}", who.uid), who.rpm)
+                            .map_err(|e| e.with_log_reason("已达到用户每分钟请求上限"))?;
+                        counted_user = Some(who.uid);
+                    }
                     // A busy candidate can become available during another
                     // attempt. Keep only original identities, never stale routes.
                     let mut pending = if kind == "chat" && choices.len() > 1 {
@@ -2865,6 +2936,10 @@ async fn forward(
                         unbounded_native(&route, &q, kind),
                         rid.clone(),
                     )?;
+                    if !fallback && t.probe_pending(tx).is_err() {
+                        check_storage = true;
+                        return Err(wallet::meter_unavailable());
+                    }
                     if let Some(s) = &mut session
                         && t.uid > 0
                         && t.group["billing_policy"] == "balance"
@@ -2882,8 +2957,9 @@ async fn forward(
                         None
                     };
                     connected()?;
-                    Ok(Either::Left((
+                    Ok(Booking::Ready((
                         t,
+                        fallback,
                         permit,
                         pending,
                         route,
@@ -2893,6 +2969,11 @@ async fn forward(
                         lookup,
                     )))
                 });
+                // A failed pending write invalidates this entire booking.
+                // Roll it back before probing either disk or awaiting HTTP.
+                if check_storage {
+                    return Ok(Booking::CheckStorage);
+                }
                 if empty && worker.alerts.target.is_some() {
                     let model = text(&q.body["model"]);
                     worker.alert(
@@ -2906,7 +2987,7 @@ async fn forward(
                 result
             };
             let next = if check.is_none() {
-                Some(reserve(c, true)?)
+                Some(reserve(c, true, false)?)
             } else {
                 None
             };
@@ -2922,8 +3003,10 @@ async fn forward(
     }
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + scheduler::WAIT;
+    let mut fallback = false;
     let (
         ticket,
+        rebooked,
         permit,
         mut pending,
         mut route,
@@ -2935,10 +3018,11 @@ async fn forward(
         let step = if let Some(step) = next.take() {
             step
         } else {
+            let checked = std::mem::take(&mut fallback);
             let (step, retry) = app
                 .db
                 .reserve(move |c| {
-                    let step = reserve(c, tokio::time::Instant::now() < deadline)?;
+                    let step = reserve(c, tokio::time::Instant::now() < deadline, checked)?;
                     Ok((step, reserve))
                 })
                 .await?;
@@ -2946,8 +3030,16 @@ async fn forward(
             step
         };
         match step {
-            Either::Left(ready) => break ready,
-            Either::Right(mut waiter) => tokio::select! {
+            Booking::Ready(ready) => break ready,
+            Booking::CheckStorage => {
+                tokio::select! {
+                    biased;
+                    _ = request.client.closed() => return Err(Error::bad("客户端已断开")),
+                    result = app.meters.probe_fallback() => result?,
+                }
+                fallback = true;
+            }
+            Booking::Wait(mut waiter) => tokio::select! {
                 biased;
                 _ = request.client.closed() => return Err(Error::bad("客户端已断开")),
                 _ = tokio::time::timeout_at(deadline, &mut waiter.rx) => {}
@@ -2964,9 +3056,6 @@ async fn forward(
         released?;
         return Err(Error::bad("客户端已断开"));
     }
-    // As on failover, count the selected account only after the transaction
-    // commits. Rejected claims and failed bookings drop their provisional hit.
-    route.mark_probe_dispatched();
     const MAX_ATTEMPTS: usize = 5;
     let mut attempts = Vec::new();
     let mut upstream_failure = false;
@@ -3012,6 +3101,7 @@ async fn forward(
                 request,
                 ticket: &ticket,
                 probe_token: probe_token.as_deref(),
+                check_after_queue: rebooked || !attempts.is_empty(),
             },
             image_edit.as_ref(),
             wire,
@@ -3019,6 +3109,15 @@ async fn forward(
             attempt,
         )
         .await;
+        if let Err(error) = &result
+            && dispatch_blocked(error)
+        {
+            // No model dispatch on this attempt. In particular a local 503
+            // must not open the provider circuit or trigger another attempt.
+            channels::release_probe(&app, route.name, probe_token).await;
+            ticket.release_before_dispatch(&app.db).await?;
+            return Err(error.clone());
+        }
         trace = result
             .as_ref()
             .map(UpstreamTrace::from_response)
@@ -3057,8 +3156,8 @@ async fn forward(
             // Let another Key compete for the half-open probe on this channel.
             channels::release_probe(&app, route.name.clone(), probe_token.take()).await;
         }
-        if retryable
-            && let Ok((other, acquired, token, next_lookup)) = choose_probe(
+        if retryable {
+            let next = choose_probe(
                 &app,
                 &mut pending,
                 &route,
@@ -3070,20 +3169,29 @@ async fn forward(
                         .as_ref()
                         .is_some_and(scheduler::Session::may_subsidize),
             )
-            .await
-        {
-            if !unavailable && let Some(s) = &mut session {
-                s.credential_rejected(&route);
+            .await;
+            if let Err(err) = &next
+                && dispatch_blocked(err)
+            {
+                // The previous upstream explicitly refused this attempt and
+                // we cannot dispatch a replacement. Its probe is already free.
+                ticket.release_before_dispatch(&app.db).await?;
+                return Err(err.clone());
             }
-            attempts.push(json!({
-                "channel":route.name, "status":status,
-                "id":route.aid.to_string(), "injected":route.injected
-            }));
-            route = other;
-            lookup = next_lookup;
-            slot = acquired;
-            probe_token = token;
-            continue;
+            if let Ok((other, acquired, token, next_lookup)) = next {
+                if !unavailable && let Some(s) = &mut session {
+                    s.credential_rejected(&route);
+                }
+                attempts.push(json!({
+                    "channel":route.name, "status":status,
+                    "id":route.aid.to_string(), "injected":route.injected
+                }));
+                route = other;
+                lookup = next_lookup;
+                slot = acquired;
+                probe_token = token;
+                continue;
+            }
         }
         upstream_failure = status >= 500 && !unavailable;
         break Err(match failed_response {
@@ -3484,6 +3592,7 @@ async fn invoke(app: &App, cx: Call, mut kind: Result<&'static str>) -> Result<R
         if !request.reserved
             && let Err(error) = &result
             && !error.is_duplicate_request()
+            && error.0 != StatusCode::INSUFFICIENT_STORAGE
         {
             let elapsed = started.elapsed().as_millis() as i64;
             let error = error.clone();

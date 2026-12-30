@@ -22,6 +22,8 @@ use tokio::sync::{Mutex, Semaphore};
 
 const LIMIT: usize = 2 * 1024 * 1024;
 const STORE_ID: i64 = 0x424d5354; // BMST
+// A reserved, non-Fernet body exercises the same PUT route as a real receipt.
+pub(crate) const PROBE_BODY: &[u8] = &[0; 4096];
 
 pub(crate) fn valid_token(s: &str) -> bool {
     (32..=256).contains(&s.len())
@@ -233,7 +235,7 @@ fn authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
 enum Command {
     List(String),
     Get(String),
-    Put(String),
+    Put { nonce: String, probe: bool },
     Confirm(String),
     Delete(String, Option<String>),
 }
@@ -247,13 +249,18 @@ fn parse(request: &Request) -> Result<(String, Command), StatusCode> {
         .strip_prefix("/v1/meters/")
         .ok_or(StatusCode::NOT_FOUND)?;
     let (journal, command) = if let Some((journal, nonce)) = key.split_once('/') {
-        if uri.query().is_some() || !valid_id(nonce) {
+        if !valid_id(nonce) {
             return Err(StatusCode::BAD_REQUEST);
         }
+        let probe = match uri.query() {
+            None => false,
+            Some("probe=1") if request.method() == Method::PUT => true,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
         let nonce = nonce.to_owned();
         let command = match *request.method() {
             Method::GET => Command::Get(nonce),
-            Method::PUT => Command::Put(nonce),
+            Method::PUT => Command::Put { nonce, probe },
             Method::POST => Command::Confirm(nonce),
             Method::DELETE => Command::Delete(
                 nonce,
@@ -299,13 +306,13 @@ async fn handle(State(store): State<Store>, request: Request) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let mut claim = None;
-    if let Command::Put(nonce) = &command {
+    if let Command::Put { nonce, .. } = &command {
         let Some(upload) = Claim::start(&store.active, &journal, nonce, Intent::Upload) else {
             return StatusCode::CONFLICT.into_response();
         };
         claim = Some(upload);
     }
-    let put = matches!(command, Command::Put(_));
+    let put = matches!(command, Command::Put { .. });
     let bytes = to_bytes(request.into_body(), if put { LIMIT } else { 0 });
     let payload = match tokio::time::timeout(Duration::from_secs(10), bytes).await {
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
@@ -313,6 +320,13 @@ async fn handle(State(store): State<Store>, request: Request) -> Response {
         Ok(Ok(bytes)) if bytes.is_empty() != put => bytes,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
+    // Older stores reject queries. If a proxy drops the query here, never
+    // persist the reserved body or treat a real payload as a probe.
+    if let Command::Put { probe, .. } = &command
+        && *probe != (&payload[..] == PROBE_BODY)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if let Command::Confirm(nonce) = &command {
         let Some(confirm) = Claim::start(&store.active, &journal, nonce, Intent::Confirm) else {
             return StatusCode::CONFLICT.into_response();
@@ -347,6 +361,14 @@ fn confirmed_absent(db: &Connection, journal: &str, nonce: &str) -> rusqlite::Re
     )
 }
 
+fn has_receipt(db: &Connection, journal: &str, nonce: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meter_objects WHERE journal=? AND nonce=?)",
+        params![journal, nonce],
+        |row| row.get(0),
+    )
+}
+
 fn execute(
     db: &mut Connection,
     journal: &str,
@@ -365,11 +387,7 @@ fn execute(
         }
         Command::Confirm(nonce) => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM meter_objects WHERE journal=? AND nonce=?)",
-                params![journal, nonce],
-                |row| row.get::<_, bool>(0),
-            )? {
+            if has_receipt(&tx, journal, &nonce)? {
                 return Ok(StatusCode::CONFLICT.into_response());
             }
             tx.execute(
@@ -383,9 +401,11 @@ fn execute(
             tx.commit()?;
             return Ok((StatusCode::NO_CONTENT, [("x-bitapi-meter", "absent")]).into_response());
         }
-        Command::Put(nonce) => {
+        Command::Put { nonce, probe } => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if confirmed_absent(&tx, journal, &nonce)? {
+            if confirmed_absent(&tx, journal, &nonce)?
+                || probe && has_receipt(&tx, journal, &nonce)?
+            {
                 return Ok(StatusCode::CONFLICT.into_response());
             }
             let added = tx.execute(
@@ -393,6 +413,23 @@ fn execute(
                  ON CONFLICT(journal,nonce) DO NOTHING",
                 params![journal, nonce, payload.as_ref()],
             )?;
+            // A probe must insert a new row, remove exactly that row and
+            // commit both operations. It can never acknowledge a receipt.
+            if probe {
+                if added != 1
+                    || tx.execute(
+                        "DELETE FROM meter_objects WHERE journal=? AND nonce=? AND payload=?",
+                        params![journal, nonce, PROBE_BODY],
+                    )? != 1
+                    || has_receipt(&tx, journal, &nonce)?
+                {
+                    return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                }
+                tx.commit()?;
+                return Ok(
+                    (StatusCode::NO_CONTENT, [("x-bitapi-meter", "writable")]).into_response()
+                );
+            }
             let status = if added == 1 {
                 StatusCode::CREATED
             } else if tx.query_row(
@@ -627,9 +664,11 @@ mod tests {
         let app = router(fresh(&dir.path().join("meter.db"))?, TOKEN);
         let list = format!("/v1/meters/{JOURNAL}");
         let key = format!("{list}/{NONCE}");
+        let probe = format!("{key}?probe=1");
         for (method, path) in [
             ("GET", &key),
             ("GET", &list),
+            ("PUT", &probe),
             ("PUT", &key),
             ("POST", &key),
             ("DELETE", &key),
@@ -673,6 +712,31 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
+            send(&app, req("POST", &list), Body::empty()).await.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        for path in [
+            key.clone(),
+            format!("{key}?probe=0"),
+            format!("{probe}&probe=1"),
+            format!("{probe}&other=value"),
+            format!("{list}/{}?probe=1", NONCE.to_uppercase()),
+        ] {
+            let invalid = send(&app, req("PUT", &path), PROBE_BODY).await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert!(!invalid.headers().contains_key("x-bitapi-meter"));
+        }
+        for method in ["GET", "POST", "DELETE"] {
+            let invalid = send(&app, req(method, &probe), Body::empty()).await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+        let mut other = PROBE_BODY.to_vec();
+        other[0] = 1;
+        for data in [other, vec![0; 4095], vec![0; 4097]] {
+            let invalid = send(&app, req("PUT", &probe), data).await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
             send(&app, req("PUT", &key), vec![0; LIMIT + 1])
                 .await
                 .status(),
@@ -682,6 +746,83 @@ mod tests {
             send(&app, req("PUT", &key), vec![0; LIMIT]).await.status(),
             StatusCode::CREATED
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writable_probe_isolated_from_receipts_markers_and_concurrent_lists()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("meter.db");
+        let db = fresh(&path)?;
+        db.execute(
+            "INSERT INTO meter_objects VALUES(?,?,?)",
+            params![JOURNAL, NONCE, NONCE.as_bytes()],
+        )?;
+        db.execute(
+            "INSERT INTO meter_absent VALUES(?,?)",
+            params![JOURNAL, JOURNAL],
+        )?;
+        let app = router(db, TOKEN);
+        let list = format!("/v1/meters/{JOURNAL}");
+        for occupied in [NONCE, JOURNAL] {
+            let key = format!("{list}/{occupied}?probe=1");
+            let collision = send(&app, req("PUT", &key), PROBE_BODY).await;
+            assert_eq!(collision.status(), StatusCode::CONFLICT);
+            assert!(!collision.headers().contains_key("x-bitapi-meter"));
+            assert!(!collision.headers().contains_key(header::ETAG));
+        }
+        let probe = format!("{list}/{}?probe=1", crate::auth::random_hex::<16>());
+        let (a, page, b) = tokio::join!(
+            send(&app, req("PUT", &probe), PROBE_BODY),
+            send(&app, req("GET", &list), Body::empty()),
+            send(&app, req("PUT", &probe), PROBE_BODY),
+        );
+        for response in [a, b] {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert_eq!(response.headers()["x-bitapi-meter"], "writable");
+            assert!(!response.headers().contains_key(header::ETAG));
+        }
+        let bytes = to_bytes(page.into_body(), 4096).await?;
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&bytes)?, [NONCE]);
+        drop(app);
+        let db = open(&path)?;
+        assert!(confirmed_absent(&db, JOURNAL, JOURNAL)?);
+        let mut stmt = db.prepare("SELECT nonce,payload FROM meter_objects")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows, [(NONCE.to_owned(), NONCE.as_bytes().to_vec())]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writable_probe_fails_closed_if_insert_or_cleanup_is_skipped() -> anyhow::Result<()> {
+        let list = format!("/v1/meters/{JOURNAL}");
+        let probe = format!("{list}/{NONCE}?probe=1");
+        for trigger in [
+            "BEFORE INSERT ON main.meter_objects BEGIN SELECT RAISE(ABORT,'full'); END;",
+            "BEFORE INSERT ON main.meter_objects BEGIN SELECT RAISE(IGNORE); END;",
+            "BEFORE DELETE ON main.meter_objects BEGIN SELECT RAISE(IGNORE); END;",
+            "AFTER DELETE ON main.meter_objects BEGIN
+                INSERT INTO meter_objects VALUES(OLD.journal,OLD.nonce,OLD.payload); END;",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let db = fresh(&dir.path().join("meter.db"))?;
+            db.execute_batch(&format!("CREATE TEMP TRIGGER block_probe {trigger}"))?;
+            let app = router(db, TOKEN);
+            let failed = send(&app, req("PUT", &probe), PROBE_BODY).await;
+            assert_eq!(
+                failed.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{trigger}"
+            );
+            assert!(!failed.headers().contains_key("x-bitapi-meter"));
+            let page = send(&app, req("GET", &list), Body::empty()).await;
+            assert_eq!(to_bytes(page.into_body(), 64).await?.as_ref(), b"[]");
+        }
         Ok(())
     }
 
@@ -707,6 +848,9 @@ mod tests {
         assert_eq!(get.status(), StatusCode::NOT_FOUND);
         assert_eq!(get.headers()["x-bitapi-meter"], "missing");
         let failed = send(&app, req("POST", &key), Body::empty()).await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!failed.headers().contains_key("x-bitapi-meter"));
+        let failed = send(&app, req("PUT", &format!("{key}?probe=1")), PROBE_BODY).await;
         assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!failed.headers().contains_key("x-bitapi-meter"));
         drop(app);

@@ -783,6 +783,7 @@ pub(super) async fn start(
         let req = pool::native::session_headers(req, &r.policy["header_overrides"], session_id)?
             .timeout(Duration::from_secs(r.timeout))
             .json(&payload);
+        r.check_dispatch().await?;
         r.send_request(req)
             .await
             .map_err(|_| Error::upstream("原生渠道请求失败"))?

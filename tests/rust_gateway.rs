@@ -7049,6 +7049,84 @@ fn response_turn(input: &str) -> tokio_tungstenite::tungstenite::Message {
     )
 }
 
+#[tokio::test]
+async fn meter_admission_blocks_stream_and_socket_before_dispatch() {
+    use futures_util::{SinkExt, StreamExt};
+
+    let s = TestSite::new().await;
+    for file in ["temp.db.meter.sqlite3", "temp.db.meter-rescue.sqlite3"] {
+        let db = rusqlite::Connection::open_with_flags(
+            s._dir.path().join(file),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_meter BEFORE INSERT ON deliveries
+            BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .unwrap();
+    }
+    s.app.db.run(|c| {
+        c.execute("UPDATE accounts SET base_rpm=1 WHERE id=1", [])?;
+        c.execute_batch(if c.is_postgres() {
+            "CREATE FUNCTION deny_meter() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'fixture: commit denied'; END $$;
+             CREATE CONSTRAINT TRIGGER deny_meter AFTER UPDATE ON wallet_holds
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+             WHEN (NEW.state='pending') EXECUTE FUNCTION deny_meter()"
+        } else {
+            "CREATE TRIGGER deny_meter AFTER UPDATE OF payload ON wallet_holds
+             WHEN NEW.state='pending' BEGIN UPDATE wallet_holds SET payload='{}' WHERE id=NEW.id; END"
+        })
+    }).await.unwrap();
+    let mut ws = response_socket(&s).await;
+    ws.send(response_turn("test")).await.unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(error["error"]["code"], 503, "{error}");
+    let res = s
+        .call("blocked-stream", "test", true, 10)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["code"],
+        "meter_unavailable"
+    );
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+    assert_eq!(s.mock.responses.load(Ordering::SeqCst), 0);
+    close(&s.get("billing").await["available"], 1.);
+    assert_eq!(s.get("wallet").await["total"], 0);
+    s.app
+        .db
+        .run(|c| {
+            c.execute_batch(if c.is_postgres() {
+                "DROP TRIGGER deny_meter ON wallet_holds; DROP FUNCTION deny_meter()"
+            } else {
+                "DROP TRIGGER deny_meter"
+            })
+        })
+        .await
+        .unwrap();
+    // Restoring only the primary must suffice. Neither rejection used up
+    // the account's single dispatch, including on an upgraded socket.
+    value(
+        s.call("storage-restored", "test", false, 10)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s.mock.count.load(Ordering::SeqCst), 1);
+    assert_eq!(s.get("ledger?reason=usage").await["total"], 1);
+}
+
 async fn expect_response_overload(socket: &mut ResponseSocket) {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
@@ -7824,6 +7902,34 @@ async fn mcp_external_process_uses_only_test_pool_and_sticky_session() {
     .await;
     assert_eq!(pool["total"], 2);
     assert!(!pool.to_string().contains("sk-tinyfish"));
+    // SQLite can explicitly ignore an INSERT without returning a SQL error.
+    // A tool call must not execute unless the metering row was written.
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            d.path().join("mcp.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_mcp BEFORE INSERT ON usage_logs
+            WHEN NEW.channel='mcp' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .unwrap();
+        let rejected = client
+            .post(&uri)
+            .bearer_auth(key)
+            .json(&json!({"method":"tools/call","params":{"name":"sample"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            rejected.json::<Value>().await.unwrap()["code"],
+            "meter_unavailable"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        db.execute_batch("DROP TRIGGER deny_mcp").unwrap();
+    }
     for method in ["initialize", "tools/call"] {
         let mut call = client
             .post(&uri)

@@ -12,6 +12,10 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    pub(super) async fn probe(&self, journal: &str) -> Result<()> {
+        self.client.probe(journal).await
+    }
+
     pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
         Ok(client::Client::from_env()?.map(|client| Self {
             client,

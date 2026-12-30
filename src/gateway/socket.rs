@@ -253,6 +253,8 @@ impl Session {
         };
         payload["type"] = json!("response.create");
         let outbound = Message::Text(payload.to_string().into());
+        route.check_dispatch().await?;
+        route.mark_probe_dispatched();
         timeout(Duration::from_secs(25), socket.send(outbound))
             .await
             .map_err(|_| failed())?

@@ -7,6 +7,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+mod probe;
 mod progress;
 mod remote;
 pub(crate) use remote::Remote;
