@@ -69,6 +69,11 @@ impl Policy {
                 .entry("credential".into())
                 .or_insert_with(|| "warn".into());
         }
+        // Both the original node policies and the first local policies predate
+        // this rule. Never introduce a new blocking decision on upgrade.
+        cfg.scanners
+            .entry("cyber_abuse".into())
+            .or_insert_with(|| "warn".into());
         Ok(cfg)
     }
 
