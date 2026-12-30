@@ -586,7 +586,7 @@ mod tests {
         let target = crate::test_postgres::test_database(&url).await;
         let c = Connection::postgres(target.as_str())?;
         crate::storage::schema::create(&c)?;
-        crate::monitor::install_inventory(&c)?;
+        crate::storage::inventory::install(&c)?;
         c.execute_batch(r#"INSERT INTO users(email,password_hash,aff_code)
             VALUES('fixture@example.org','mock','fixture');
             INSERT INTO accounts(channel,identity,secret) VALUES('fixture','fixture','{"magpie":"old"}')"#)?;

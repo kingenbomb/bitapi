@@ -1046,7 +1046,7 @@ fn injected_quota_windows_follow_the_same_clock_and_input_positions() -> Result<
 }
 
 fn windows(c: &Connection, ids: &[i64], start: i64) -> Result<HashMap<i64, Value>> {
-    let source = reports::daily::window(None, start, None);
+    let source = crate::storage::daily::window(None, start, None);
     let data = rows(
         c,
         &format!(
@@ -1076,7 +1076,7 @@ fn unassigned_today(c: &Connection, at: i64) -> Result<i64> {
 fn injected_usage_is_neither_inventory_nor_unassigned() -> Result<()> {
     let c = Connection::open_in_memory()?;
     c.execute_batch(include_str!("schema.sql"))?;
-    reports::daily::install(&c)?;
+    crate::storage::daily::install(&c)?;
     c.execute_batch(
         r#"INSERT INTO usage_logs(user_id,channel,created_at,upstream_account_id,account_cost,pricing_snapshot)
            VALUES (1,'east',57601,0,1,'{}'),
@@ -2558,7 +2558,7 @@ fn save_account(
 fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
     let at = now();
     let periods = |start| {
-        let source = reports::daily::window(None, start, None);
+        let source = crate::storage::daily::window(None, start, None);
         one(
             c,
             &format!("SELECT {USAGE} FROM {source} WHERE upstream_account_id=?"),
@@ -2566,7 +2566,7 @@ fn stats(c: &Connection, id: i64, days: i64) -> Result<Value> {
         )
     };
     let since = at - days * 86400;
-    let source = reports::daily::window(None, since, None);
+    let source = crate::storage::daily::window(None, since, None);
     let series = rows(
         c,
         &format!(

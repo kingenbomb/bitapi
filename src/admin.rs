@@ -608,7 +608,7 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
     let mut details = json!({});
     if activity {
         let ids = users.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
-        let source = reports::daily::window(None, since, None);
+        let source = crate::storage::daily::window(None, since, None);
         let effective_groups = keys::EFFECTIVE_GROUPS;
         for mut row in rows(&tx,&format!("WITH page AS (SELECT * FROM users WHERE id IN (SELECT value FROM json_each(?1))), {effective_groups},
          activity AS (SELECT user_id,sum(requests) requests,
@@ -790,7 +790,7 @@ mod tests {
     fn directory_pages_follow_registration_time_and_keep_unverified_legacy_users() -> Result<()> {
         let c = Connection::open_in_memory()?;
         c.execute_batch(include_str!("schema.sql"))?;
-        write(&c, reports::daily::install)?;
+        write(&c, crate::storage::daily::install)?;
         c.execute_batch(
             "INSERT INTO groups(id,name,key_user_ids) VALUES (1,'free','[4]'),(2,'plan','[2]');
              INSERT INTO users(id,email,password_hash,aff_code,email_verified_at,group_id,plan_group_id,plan_expires_at,created_at)

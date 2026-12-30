@@ -237,8 +237,8 @@ impl Db {
         Self::install_projections(c)
     }
     fn install_projections(c: &Connection) -> Result<()> {
-        crate::monitor::install_inventory(c)?;
-        crate::reports::daily::install(c)
+        crate::storage::inventory::install(c)?;
+        crate::storage::daily::install(c)
     }
     pub(crate) fn startup<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let pool = self.pool.lock().map_err(|_| Error::internal())?;

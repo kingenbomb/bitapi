@@ -7,9 +7,11 @@ use rusqlite::{
     types::{FromSql, ToSqlOutput, Value, ValueRef},
 };
 use std::{ops::Deref, path::Path, time::Duration};
+pub(crate) mod daily;
 pub(crate) mod dialect;
 pub(crate) mod import;
 pub(crate) mod indexes;
+pub(crate) mod inventory;
 mod postgres;
 pub(crate) mod schema;
 use postgres::Pg;

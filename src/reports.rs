@@ -3,7 +3,9 @@ use crate::pool::{INJECTED_ID, INJECTED_PREFIX, UNASSIGNED, injected_index_key};
 use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
-pub(crate) mod daily;
+
+#[cfg(test)]
+mod daily;
 
 pub fn billing(c: &Connection, u: &Value) -> Result<Value> {
     read_snapshot(c, |tx| billing_summary(tx, u))
@@ -73,7 +75,7 @@ fn split(
     key: &str,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let source = daily::breakdown(uid, start, None);
+    let source = crate::storage::daily::breakdown(uid, start, None);
     let extra = if key == "user_id" {
         ",(SELECT email FROM users WHERE id=l.user_id) email,(SELECT display_name FROM users WHERE id=l.user_id) display_name,(SELECT status FROM users WHERE id=l.user_id) status"
     } else {
@@ -86,7 +88,7 @@ fn split(
 }
 fn series(c: &Connection, uid: Option<i64>, days: i64) -> Result<Vec<Value>> {
     let start = today() - (days - 1) * DAY;
-    let source = daily::window(uid, start, None);
+    let source = crate::storage::daily::window(uid, start, None);
     let sql=format!("SELECT date(day,'unixepoch','+8 hours') date,sum(requests) requests,count(distinct user_id) users,sum(input_tokens) input_tokens,
         sum(output_tokens) output_tokens,sum(tokens) tokens,sum(actual_cost) cost,sum(actual_cost) actual_cost,
         coalesce(sum(cache),0) cache_tokens FROM {source} GROUP BY day");
@@ -230,7 +232,11 @@ fn overview_summary(c: &Connection, u: &Value) -> Result<Value> {
     let uid = int(&u["id"]);
     let mut out = billing_summary(c, u)?;
     let keys = key_counts(c, uid)?;
-    out["today"] = aggregate(c, &daily::window(Some(uid), today(), None), &[])?;
+    out["today"] = aggregate(
+        c,
+        &crate::storage::daily::window(Some(uid), today(), None),
+        &[],
+    )?;
     out["total"] = aggregate(c, "usage_totals WHERE user_id=?", &[json!(uid)])?;
     let t = &out["total"];
     let span = if int(&t["first_at"]) == 0 || int(&t["last_at"]) == 0 {
@@ -499,7 +505,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     let (source, filters) = if !analysis && since <= 0 && until <= 0 && w.len() == scope_len {
         (format!("usage_totals l WHERE {w}"), &p[..])
     } else if by_day {
-        let source = daily::window(uid, since, (until > 0).then_some(until));
+        let source = crate::storage::daily::window(uid, since, (until > 0).then_some(until));
         let filter = w[scope_len..].replace(&reason, "l.reason");
         (format!("{source} l WHERE 1=1{filter}"), &p[scope_params..])
     } else if tx.is_postgres() {
@@ -656,7 +662,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     } else {
         // Offer all models used in the selected time window, even when the
         // current page is narrowed to a specific model, key or request.
-        let source = daily::breakdown(uid, since, (until > 0).then_some(until));
+        let source = crate::storage::daily::breakdown(uid, since, (until > 0).then_some(until));
         let mut summary=one(&tx,&format!("SELECT coalesce(sum(requests),0) requests,coalesce(sum(input_tokens),0) input_tokens,
             coalesce(sum(output_tokens),0) output_tokens,coalesce(sum(cost),0) cost FROM {source} WHERE first_at>=0"),[])?;
         summary["by_model"] = json!(rows(
@@ -680,7 +686,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
 pub fn live(c: &Connection, uid: Option<i64>) -> Result<Value> {
     let at = now();
     let day = day_start(at);
-    let source = daily::window(uid, day, None);
+    let source = crate::storage::daily::window(uid, day, None);
     let (w, mut p) = scope(uid, at - 59);
     p.push(json!(at));
     let mut d = one(
@@ -710,7 +716,7 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         params![today(), week, month],
     )?;
     for (key, start) in [("today", today()), ("week", week), ("month", month)] {
-        let totals = aggregate(&tx, &daily::window(None, start, None), &[])?;
+        let totals = aggregate(&tx, &crate::storage::daily::window(None, start, None), &[])?;
         let mut ledger = json!({});
         let mut admin_credits = 0.;
         for mut r in rows(
@@ -790,7 +796,7 @@ pub(crate) fn ranking(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Val
     let at = now();
     let since = if days == 0 { 0 } else { at - days * DAY };
     let offset = (page - 1) * size;
-    let source = daily::window(None, since, Some(at + 1));
+    let source = crate::storage::daily::window(None, since, Some(at + 1));
     let sql=format!("WITH totals AS (
         SELECT user_id,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
         sum(cache_rows) cache_rows,sum(cache) cache_tokens,sum(requests) requests FROM {source}
@@ -912,7 +918,7 @@ pub(crate) fn cache(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         "day" => day_start(at),
         _ => return Err(Error::bad("时间范围无效")),
     };
-    let source = daily::window(uid, since, Some(at));
+    let source = crate::storage::daily::window(uid, since, Some(at));
     let mut w = String::from("1=1");
     let mut p = Vec::new();
     let model = cx.query("model");
