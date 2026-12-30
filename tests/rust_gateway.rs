@@ -5365,6 +5365,28 @@ async fn staff_approval_rechecks_assignment_and_target() {
         read("funds").send().await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+    // A finance role can read summaries. Only administrators can review
+    // changes or resolve metering, even before parsing a record ID.
+    for action in [
+        "changes/invalid/decision",
+        "retry/invalid",
+        "reconcile/invalid",
+    ] {
+        let request = |token: &str| {
+            s.client
+                .post(format!("{}/api/ops/funds/{action}", s.root))
+                .bearer_auth(token)
+                .json(&json!({}))
+        };
+        assert_eq!(
+            request(&agent).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(&s.admin).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 }
 
 #[tokio::test]

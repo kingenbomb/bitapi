@@ -364,31 +364,6 @@ fn decide(c: &Connection, reviewer: i64, id: i64, b: &Value) -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 
-fn finance(c: &Connection, cx: &Call) -> Result<Value> {
-    let since = cx.n("since", 0);
-    let until = cx.query("until").parse::<i64>().ok();
-    let tx = c.unchecked_transaction()?;
-    let filter = " FROM orders WHERE created_at>=?1 AND (?2 IS NULL OR created_at<?2)";
-    let total = scalar(
-        &tx,
-        &format!("SELECT count(*){filter}"),
-        params![since, until],
-    )?;
-    let mut items=rows(&tx,&format!("SELECT id,user_id,provider,amount,pay_amount,pay_amount_cny,pay_amount_mao,created_at,
-        out_trade_no,payment_trade_no,paid_at,completed_at,expires_at,
-        CASE WHEN status='pending' AND expires_at>0 AND expires_at<=?3 THEN 'expired' ELSE status END status,
-        coalesce((SELECT kind FROM checkout_quotes WHERE order_id=orders.id),'recharge') kind{filter}
-        ORDER BY id DESC LIMIT 30 OFFSET ?4"),params![since,until,now(),cx.page().1])?;
-    let completed=one(&tx,"SELECT count(*) count,coalesce(sum(amount),0) usd,coalesce(sum(pay_amount_cny),0) cny,
-        coalesce(sum(pay_amount_mao),0) mao,sum(pay_amount) FILTER(WHERE pay_amount_cny IS NOT NULL) received_cny,
-        sum(pay_amount) FILTER(WHERE pay_amount_mao IS NOT NULL) received_mao
-        FROM orders WHERE status='completed' AND completed_at>=?1 AND (?2 IS NULL OR completed_at<?2)",params![since,until])?;
-    tx.commit()?;
-    for item in &mut items {
-        api_fields::preserve_large_ids(item, &["id", "user_id"]);
-    }
-    Ok(json!({"total":total,"items":items,"completed":completed}))
-}
 pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Value> {
     let admin = u["role"] == "admin";
     let uid = int(&u["id"]);
@@ -443,40 +418,9 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
             }
             Ok(v)
         }
-        ("GET", ["finance"]) => {
-            require(c, u, &["finance", "amounts"])?;
-            finance(c, cx)
+        (_, ["staff", ..] | ["requests", _, "decision"] | ["audit"] | ["terms"]) if !admin => {
+            Err(Error::forbidden("仅限管理员"))
         }
-        ("GET", ["commerce"]) => {
-            require(c, u, &["finance", "amounts"])?;
-            statements::commerce(c, cx)
-        }
-        ("POST", ["funds", "changes"]) => {
-            let mut result = funds::submit(c, uid, b)?;
-            api_fields::preserve_large_ids(&mut result, &["id"]);
-            Ok(result)
-        }
-        ("POST", ["funds", "changes", id, "decision"]) if admin => {
-            funds::decide(c, uid, parse(id)?, b)
-        }
-        ("POST", ["funds", "changes", _, "decision"]) => Err(Error::forbidden("仅限管理员")),
-        ("GET", ["funds"]) => {
-            require(c, u, &["finance", "amounts", "funds"])?;
-            statements::queue(c, cx, uid)
-        }
-        ("GET", ["funds", target]) => {
-            require(c, u, &["finance", "amounts", "funds"])?;
-            statements::read(c, cx, parse(target)?, Some(uid))
-        }
-        (
-            _,
-            ["staff", ..]
-            | ["requests", _, "decision"]
-            | ["funds", "retry", _]
-            | ["funds", "reconcile", _]
-            | ["audit"]
-            | ["terms"],
-        ) if !admin => Err(Error::forbidden("仅限管理员")),
         _ => Err(Error::missing()),
     }
 }

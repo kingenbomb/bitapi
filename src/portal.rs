@@ -2,6 +2,8 @@ use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
 
+mod finance;
+
 fn me(c: &Connection, u: &Value) -> Result<Value> {
     let g = keys::effective_group(c, u)?;
     let uid = int(&u["id"]);
@@ -136,21 +138,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("PUT", ["admin", "site", "mail"]) => mail::save(c, &cx.body),
         ("POST", ["admin", "mail", "test"]) => mail::test(c, &cx.body),
         ("POST", ["admin", "backup"]) => backup::run(app, c, true),
-        ("POST", ["ops", "funds", "retry", id]) if u["role"] == "admin" => {
-            let mut result = wallet::retry(c, id.parse().map_err(|_| Error::missing())?, uid)?;
-            api_fields::preserve_large_ids(&mut result, &["usage_id"]);
-            Ok(result)
-        }
-        ("POST", ["ops", "funds", "reconcile", id]) if u["role"] == "admin" => {
-            let mut result = wallet::reconcile::resolve(
-                c,
-                id.parse().map_err(|_| Error::missing())?,
-                uid,
-                &cx.body,
-            )?;
-            api_fields::preserve_large_ids(&mut result, &["usage_id"]);
-            Ok(result)
-        }
+        (_, ["ops", "finance" | "commerce" | "funds", ..]) => finance::handle(c, cx, u, &path[1..]),
         ("GET", ["announcements"]) => read_snapshot(c, |tx| notices::members(tx, u, None)),
         ("POST", ["announcements", "read"]) => {
             write(c, |tx| notices::members(tx, u, Some(&cx.body)))
