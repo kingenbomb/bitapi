@@ -630,7 +630,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
             {
                 return Err(Error::conflict("已开启二次验证，请先关闭再重新绑定"));
             }
-            let issuer = crate::portal::site(c)?["name"].clone();
+            let issuer = crate::site::published(c)?["name"].clone();
             let escape = |s: &str| {
                 url::form_urlencoded::byte_serialize(s.as_bytes())
                     .collect::<String>()

@@ -174,7 +174,7 @@ pub fn set(app: &App, c: &Connection, k: &str, v: &Value) -> Result<()> {
     put_setting(c, k, v)
 }
 pub fn method_list(v: &Value) -> Result<Vec<String>> {
-    let names = keys::list_values(v)?;
+    let names = api_fields::list_values(v)?;
     if *v != json!(names)
         || names
             .iter()
@@ -211,7 +211,7 @@ pub fn validate(app: &App, c: &Connection) -> Result<()> {
 }
 pub fn channels(c: &Connection, kind: &str) -> Result<Vec<Value>> {
     let recharge = kind == "recharge";
-    if portal::site(c)?["features"][if recharge { "recharge" } else { "purchases" }] != true {
+    if site::published(c)?["features"][if recharge { "recharge" } else { "purchases" }] != true {
         return Ok(vec![]);
     }
     let mut all = vec![];
@@ -226,7 +226,7 @@ pub fn channels(c: &Connection, kind: &str) -> Result<Vec<Value>> {
         } else {
             "subscription_channels"
         }];
-        for n in keys::list_values(&d["payment_providers"])? {
+        for n in api_fields::list_values(&d["payment_providers"])? {
             if (edition::payment(&n).is_none() || edition::plugin_enabled(c, &n)?)
                 && (recharge || edition::payment(&n).is_none_or(|p| p.subscriptions()))
                 && ready(&d, &n)
@@ -499,7 +499,7 @@ pub fn manage(c: &Connection, cx: &Call, uid: i64, tail: &[&str]) -> Result<Valu
     let b = &cx.body;
     match (cx.method.as_str(), tail) {
         ("PUT", ["rules"]) => write(c, |tx| {
-            if portal::record_id(&b["revision"]) != checkout::rules(tx)?["revision"].as_i64() {
+            if api_fields::record_id(&b["revision"]) != checkout::rules(tx)?["revision"].as_i64() {
                 return Err(Error::conflict("收银设置已变化"));
             }
             let title = required(b, "title")?;

@@ -125,7 +125,7 @@ pub fn save(c: &Connection, b: &Value) -> Result<Value> {
         if b["revision"] != v["revision"] {
             return Err(Error::conflict("通知设置已变化"));
         }
-        let list = keys::list_values(&b["recipients"])?;
+        let list = api_fields::list_values(&b["recipients"])?;
         if list.len() > 50 {
             return Err(Error::bad("收件人过多"));
         }
@@ -350,7 +350,7 @@ pub fn retry(c: &Connection, id: i64) -> Result<Value> {
    let row=one(c,"SELECT u.email,n.address_hash FROM case_notices n JOIN service_cases s ON n.case_id=s.id JOIN users u ON s.user_id=u.id WHERE n.case_id=? AND u.email_verified_at>0 AND u.status='active'",[target])?;
    let s=text(&row["email"]);
    (matches(s)&&hex::encode(Sha256::digest(s.as_bytes()))==row["address_hash"]).then(||s.to_owned())
- }else{keys::list_values(&pref["recipients"])?.into_iter().find(|s|matches(s))}.ok_or_else(||Error::conflict("原收件人已变更或授权已撤销"))?;
+ }else{api_fields::list_values(&pref["recipients"])?.into_iter().find(|s|matches(s))}.ok_or_else(||Error::conflict("原收件人已变更或授权已撤销"))?;
     let url = format!(
         "{}/portal#/{}",
         text(&config(c)?["site_url"]).trim_end_matches('/'),

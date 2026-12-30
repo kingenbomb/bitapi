@@ -68,7 +68,7 @@ fn bind_accounts(c: &Connection, id: i64, b: &Value) -> Result<()> {
     let before: BTreeSet<_> = before.into_iter().collect();
     let selected = desired
         .iter()
-        .map(|v| portal::record_id(v).ok_or_else(|| Error::bad("账号编号无效")))
+        .map(|v| api_fields::record_id(v).ok_or_else(|| Error::bad("账号编号无效")))
         .collect::<Result<BTreeSet<_>>>()?;
     if selected.len() != desired.len() {
         return Err(Error::bad("上游账号重复"));
@@ -131,7 +131,7 @@ fn same_members(expected: &Value, stored: &Value) -> bool {
     };
     expected.len() == stored.len()
         && expected.iter().zip(stored).all(|(id, previous)| {
-            portal::record_id(id).is_some_and(|n| previous.as_i64() == Some(n))
+            api_fields::record_id(id).is_some_and(|n| previous.as_i64() == Some(n))
         })
 }
 
@@ -214,7 +214,7 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
             g["account_channels"] = json!(counts.remove(&gid).unwrap_or_default());
             g["user_rates"] = overrides;
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
-            portal::preserve_large_ids(g, &["id", "key_user_ids"]);
+            api_fields::preserve_large_ids(g, &["id", "key_user_ids"]);
             g["excluded_models"] = json!(catalog::admin::exceptions(&rules, g));
         }
         return Ok(json!({"groups":groups}));
@@ -228,7 +228,7 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
                 FROM accounts GROUP BY channel ORDER BY channel", [])?;
             for row in &mut options {
                 row["group_ids"] = limits[text(&row["channel"])].clone();
-                portal::preserve_large_ids(row, &["group_ids"]);
+                api_fields::preserve_large_ids(row, &["group_ids"]);
             }
             return Ok(json!({"channels":options}));
         }
@@ -238,7 +238,7 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
             [channel],
         )?;
         for account in &mut accounts {
-            portal::preserve_large_ids(account, &["id"]);
+            api_fields::preserve_large_ids(account, &["id"]);
         }
         return Ok(json!({"accounts":accounts}));
     }
@@ -261,11 +261,11 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
             params![text(&g["key_user_ids"]), json!(rate_ids).to_string()],
         )?;
         for user in &mut users {
-            portal::preserve_large_ids(user, &["id"]);
+            api_fields::preserve_large_ids(user, &["id"]);
         }
         let mut accounts = group_accounts(c, gid)?;
         for account in &mut accounts {
-            portal::preserve_large_ids(account, &["id"]);
+            api_fields::preserve_large_ids(account, &["id"]);
         }
         return Ok(json!({"users":users,"accounts":accounts}));
     }
@@ -407,7 +407,9 @@ pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Re
                     .ok_or_else(|| Error::bad("专属用户格式错误"))?;
                 let ids = members
                     .iter()
-                    .map(|id| portal::record_id(id).ok_or_else(|| Error::bad("专属用户格式错误")))
+                    .map(|id| {
+                        api_fields::record_id(id).ok_or_else(|| Error::bad("专属用户格式错误"))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let encoded = serde_json::to_string(&ids).map_err(|_| Error::internal())?;
                 let users = rows(
@@ -445,7 +447,7 @@ pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Re
         for k in ["is_default", "listed"] {
             g[k] = json!(i64::from(yes(&g[k])));
         }
-        g["supported_models"] = json!(keys::list_values(&decode(
+        g["supported_models"] = json!(api_fields::list_values(&decode(
             &g["supported_models"],
             json!([])
         ))?);
@@ -462,7 +464,7 @@ pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Re
                 let matches = if current.is_null() {
                     expected.is_null()
                 } else {
-                    portal::record_id(expected) == current["id"].as_i64()
+                    api_fields::record_id(expected) == current["id"].as_i64()
                 };
                 if !matches {
                     return Err(Error::conflict("默认分组已变化，请刷新后再试"));
@@ -516,7 +518,7 @@ pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Re
             }
         }
         let mut result = json!({"ok":true,"id":id});
-        portal::preserve_large_ids(&mut result, &["id"]);
+        api_fields::preserve_large_ids(&mut result, &["id"]);
         if cx.body.get("expected_config_version").is_some() {
             // The user drawer may make another change without reopening.
             let stored = one(tx, "SELECT * FROM groups WHERE id=?", [id])?;
@@ -630,19 +632,19 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         }
     }
     for u in &mut users {
-        portal::preserve_large_ids(u, &["id", "inviter_id", "group_id", "plan_group_id"]);
+        api_fields::preserve_large_ids(u, &["id", "inviter_id", "group_id", "plan_group_id"]);
         u["totp_enabled"] = json!(yes(&u["totp_enabled"]));
         if activity {
             u["activity"] = details[u["id"].to_string()].take();
-            portal::preserve_large_ids(&mut u["activity"], &["effective_group_id"]);
+            api_fields::preserve_large_ids(&mut u["activity"], &["effective_group_id"]);
         }
     }
     let mut result = json!({"users":users,"total":total,"limit":limit,"offset":offset});
     if matches!(cx.query("include_context"), "1" | "true") {
         result["context"] = json!({"groups":rows(&tx,"SELECT id,name,key_access FROM groups WHERE status='active' ORDER BY id",[])?,"actor_id":actor,"active_admins":scalar(&tx,"SELECT count(*) FROM users WHERE role='admin' AND status='active'",[])?});
-        portal::preserve_large_ids(&mut result["context"], &["actor_id"]);
+        api_fields::preserve_large_ids(&mut result["context"], &["actor_id"]);
         for group in result["context"]["groups"].as_array_mut().unwrap() {
-            portal::preserve_large_ids(group, &["id"]);
+            api_fields::preserve_large_ids(group, &["id"]);
         }
         if activity {
             result["overview"]=one(&tx,"SELECT count(*) total,count(CASE WHEN created_at>=?1 THEN 1 END) created,
@@ -703,7 +705,8 @@ pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Res
                 }
                 // Role and status edits must also work for accounts created before the cutover.
                 let gid = if let Some(id) = b.get("group_id") {
-                    let gid = portal::record_id(id).ok_or_else(|| Error::bad("分组编号无效"))?;
+                    let gid =
+                        api_fields::record_id(id).ok_or_else(|| Error::bad("分组编号无效"))?;
                     if scalar(
                         tx,
                         "SELECT count(*) FROM groups WHERE id=? AND status='active' AND key_access='public'",

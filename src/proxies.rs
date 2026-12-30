@@ -87,11 +87,11 @@ fn catalog_in(c: &Connection, refs_only: bool) -> Result<Vec<Value>> {
         if refs_only {
             r.as_object_mut().unwrap().remove("proxy_id");
         }
-        portal::preserve_large_ids(&mut r, &["id", "proxy_id"]);
+        api_fields::preserve_large_ids(&mut r, &["id", "proxy_id"]);
         refs.entry(pid).or_default().push(r);
     }
     for p in &mut items {
-        portal::preserve_large_ids(p, &["id"]);
+        api_fields::preserve_large_ids(p, &["id"]);
         p["references"] = json!(refs.remove(&int(&p["id"])).unwrap_or_default());
         if let Some(raw) = p.as_object_mut().unwrap().remove("url")
             && let Some(url) = parse(text(&raw))
@@ -139,7 +139,7 @@ pub fn references(c: &Connection, cx: &Call) -> Result<Value> {
     Ok(json!({"csv":csv}))
 }
 pub(crate) fn selected_id(value: &Value) -> Result<i64> {
-    portal::record_id(value)
+    api_fields::record_id(value)
         .filter(|id| *id > 0)
         .ok_or_else(|| Error::bad("代理编号无效"))
 }
@@ -191,7 +191,7 @@ fn batch(c: &Connection, b: &Value) -> Result<Value> {
     Ok(json!({"count":ids.len()}))
 }
 pub(crate) fn save(c: &Connection, b: &Value) -> Result<Value> {
-    let pid = portal::record_id(&b["id"]).unwrap_or_default();
+    let pid = api_fields::record_id(&b["id"]).unwrap_or_default();
     let old = if pid > 0 {
         let row = one(
             c,
@@ -268,7 +268,7 @@ pub(crate) fn save(c: &Connection, b: &Value) -> Result<Value> {
         ids.push(id);
     }
     let mut result = json!({"ids":ids});
-    portal::preserve_large_ids(&mut result, &["ids"]);
+    api_fields::preserve_large_ids(&mut result, &["ids"]);
     Ok(result)
 }
 pub(crate) fn legacy(c: &Connection, cx: &Call, tail: &[&str]) -> Result<Value> {

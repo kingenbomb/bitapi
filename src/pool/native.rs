@@ -346,7 +346,7 @@ pub(crate) fn import(app: &App, c: &Connection, b: &Value, preview: bool) -> Res
         }
         result[action] = json!(int(&result[action]) + 1);
         let mut item = json!({"index":i+1,"account_id":id,"action":action,"message":msg});
-        portal::preserve_large_ids(&mut item, &["account_id"]);
+        api_fields::preserve_large_ids(&mut item, &["account_id"]);
         items.push(item);
     }
     result["items"] = json!(items);
@@ -365,7 +365,7 @@ pub(crate) fn start(app: &App, c: &Connection, b: &Value, actor: i64) -> Result<
     let id = match &b["account_id"] {
         Value::Null => None,
         value => Some(
-            portal::record_id(value)
+            api_fields::record_id(value)
                 .filter(|id| *id > 0)
                 .ok_or_else(|| Error::bad("账号 ID 无效"))?,
         ),
@@ -1087,7 +1087,7 @@ pub(crate) async fn pat(app: &App, b: &Value) -> Result<Value> {
             rebuild(tx)?;
         }
         let mut item=json!({"account_id":id,"index":1,"action":action});
-        portal::preserve_large_ids(&mut item,&["account_id"]);
+        api_fields::preserve_large_ids(&mut item,&["account_id"]);
         Ok(json!({"items":[item],"total":1,"imported":i64::from(action=="imported"),"skipped":i64::from(action=="skipped"),"failed":0,"updated":0}))
     })).await
 }

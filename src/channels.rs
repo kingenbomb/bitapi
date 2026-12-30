@@ -48,7 +48,7 @@ pub(crate) fn submitted_models(value: &Value) -> Result<Vec<String>> {
     if len.is_some_and(|n| n > 1000) {
         return Err(Error::bad("每次最多选择 1000 个模型"));
     }
-    let entries = crate::keys::list_entries(value)?;
+    let entries = crate::api_fields::list_entries(value)?;
     if entries.is_empty() || len.is_some_and(|n| n != entries.len()) {
         return Err(Error::bad("模型名称不能为空"));
     }
@@ -1167,7 +1167,7 @@ pub(crate) fn group_ids(ids: &Value) -> Result<Value> {
     let ids = values
         .iter()
         .map(|v| {
-            crate::portal::record_id(v)
+            crate::api_fields::record_id(v)
                 .map(Value::from)
                 .ok_or_else(|| Error::bad("分组编号无效"))
         })
@@ -1430,8 +1430,8 @@ pub(crate) fn list_in(
             item["probe_models"] = probes;
         }
         item["config"]["group_ids"] = limits[name].clone();
-        crate::portal::preserve_large_ids(&mut item["config"], &["group_ids"]);
-        crate::portal::preserve_large_ids(&mut item, &["group_ids"]);
+        crate::api_fields::preserve_large_ids(&mut item["config"], &["group_ids"]);
+        crate::api_fields::preserve_large_ids(&mut item, &["group_ids"]);
         out.push(item);
     }
     let mut providers = market::providers(c)?;
@@ -1710,7 +1710,7 @@ pub(crate) fn save(c: &Connection, b: &Value, editing: Option<&str>) -> Result<V
         .ok_or_else(Error::missing)?;
     row["group_ids"] = limits[&name].clone();
     row["import_version"] = json!(import_version(&row, &limits[&name]));
-    crate::portal::preserve_large_ids(&mut row, &["group_ids"]);
+    crate::api_fields::preserve_large_ids(&mut row, &["group_ids"]);
     Ok(json!({"ok":true,"name":name,"channel":row}))
 }
 pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<String>> {
@@ -1723,7 +1723,8 @@ pub(crate) fn set_disabled(c: &Connection, name: &str, off: bool) -> Result<Vec<
     {
         market::lifecycle::check(c, &format!("channel.{name}"))?;
     }
-    let mut disabled = crate::keys::list_values(&setting(c, "disabled_channels", json!([]))?)?;
+    let mut disabled =
+        crate::api_fields::list_values(&setting(c, "disabled_channels", json!([]))?)?;
     disabled.retain(|n| n != name);
     if off {
         disabled.push(name.to_string());
@@ -1811,7 +1812,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                 }) {
                     return Err(Error::bad("导入只需填写 Key，其他设置请在导入后编辑"));
                 }
-                let keys = crate::keys::list_values(b.get("keys").unwrap_or(&b["key"]))?;
+                let keys = crate::api_fields::list_values(b.get("keys").unwrap_or(&b["key"]))?;
                 if keys.is_empty() {
                     return Err(Error::bad("请填写 API Key"));
                 }
@@ -1848,7 +1849,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, path: &[&str], uid: i64) -> Resu
                     [*name],
                 )?;
                 let mut result = json!({"ok":true,"channel":name,"imported":n,"account_ids":ids,"skipped":keys.len()-n,"total":keys.len(),"pool":pool});
-                crate::portal::preserve_large_ids(&mut result, &["account_ids"]);
+                crate::api_fields::preserve_large_ids(&mut result, &["account_ids"]);
                 Ok(result)
             }
             ("POST", [name, "circuit", "reset"]) => {

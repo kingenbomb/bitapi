@@ -130,7 +130,7 @@ async fn sources(app: &App) -> Result<Value> {
         .await
 }
 pub(super) async fn set(app: &App, b: &Value) -> Result<Value> {
-    let mut urls = keys::list_values(&b["urls"])?;
+    let mut urls = api_fields::list_values(&b["urls"])?;
     if urls.len() > 4 || !b["urls"].is_array() {
         return Err(Error::bad("最多添加四个目录"));
     }
@@ -155,7 +155,7 @@ pub(super) async fn set(app: &App, b: &Value) -> Result<Value> {
 async fn listed(app: &App, refresh: bool) -> Result<(BTreeMap<String, Value>, String, Value)> {
     let extra = sources(app).await?;
     let mut urls = vec![REGISTRY.to_owned()];
-    urls.extend(keys::list_values(&extra)?);
+    urls.extend(api_fields::list_values(&extra)?);
     urls.extend(
         opt("MAGPIE_MARKETS", "")
             .split(',')

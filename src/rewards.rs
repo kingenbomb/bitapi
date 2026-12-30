@@ -13,7 +13,7 @@ pub fn range(c: &Connection) -> Result<(i64, i64)> {
     Ok((min, max))
 }
 pub fn status(c: &Connection, uid: i64, claim: bool) -> Result<Value> {
-    if claim && portal::site(c)?["features"]["checkin"] != true {
+    if claim && site::published(c)?["features"]["checkin"] != true {
         return Err(Error::forbidden("站点已关闭签到"));
     }
     let date = reports::date(now());
@@ -68,7 +68,7 @@ pub fn redeem(app: &App, c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         }
     }
     let result = write(c, |tx| {
-        if portal::site(tx)?["features"]["redeem"] != true {
+        if site::published(tx)?["features"]["redeem"] != true {
             return Err(Error::forbidden("站点已关闭兑换"));
         }
         let updated=tx.execute("UPDATE redeem_codes SET status='used',used_at=?1,used_by=?2 WHERE code=?3 AND type='balance'
@@ -189,7 +189,7 @@ fn records(c: &Connection, cx: &Call) -> Result<Value> {
         ((NOT x.internal AND l.reason='redeem' AND l.idem_key='redeem:'||x.code) OR (x.out_trade_no IS NOT NULL AND l.reason='recharge' AND l.idem_key='recharge:'||x.out_trade_no))
         ORDER BY x.id DESC"),crate::storage::params_from_iter(args.iter()))?;
     for code in &mut codes {
-        portal::preserve_large_ids(code, &["id", "ledger_id", "used_by", "order_id"]);
+        api_fields::preserve_large_ids(code, &["id", "ledger_id", "used_by", "order_id"]);
     }
     result["codes"] = Value::Array(codes);
     tx.commit()?;

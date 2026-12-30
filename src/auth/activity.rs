@@ -117,7 +117,7 @@ pub(super) fn list(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
             let note = remark(key, action, text(&row["item"]));
             *row = json!({"id":row["id"],"created_at":row["created_at"],"type":key,
                           "action":action,"remark":note});
-            crate::portal::preserve_large_ids(row, &["id"]);
+            crate::api_fields::preserve_large_ids(row, &["id"]);
         }
         Ok(json!({"items":items,"total":total,"types":types}))
     })

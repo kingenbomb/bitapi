@@ -9,7 +9,7 @@ fn ids(raw: &Value, max: usize) -> Result<Vec<i64>> {
     let mut seen = HashSet::new();
     let mut selected = Vec::with_capacity(entries.len());
     for value in entries {
-        let id = portal::record_id(value)
+        let id = api_fields::record_id(value)
             .filter(|id| *id > 0)
             .ok_or_else(|| Error::bad("账号 ID 无效"))?;
         if seen.insert(id) {
@@ -139,7 +139,7 @@ fn filtered_ids(tx: &Connection, cx: &Call) -> Result<Value> {
         ids.push(r.get::<i64>(0)?);
     }
     let mut result = json!({"ids":ids,"count":ids.len()});
-    portal::preserve_large_ids(&mut result, &["ids"]);
+    api_fields::preserve_large_ids(&mut result, &["ids"]);
     Ok(result)
 }
 
@@ -267,7 +267,7 @@ pub(super) fn preview(c: &Connection, cx: &Call) -> Result<Value> {
                 json!([])
             };
         }
-        portal::preserve_large_ids(&mut target, &["id"]);
+        api_fields::preserve_large_ids(&mut target, &["id"]);
         targets.push(target);
     }
     // LIMIT and OFFSET apply after the join has excluded missing accounts.
@@ -734,7 +734,7 @@ pub(crate) async fn bulk(app: &App, call: Arc<Call>) -> Result<Value> {
         }
     }
     for result in &mut results {
-        portal::preserve_large_ids(result, &["id"]);
+        api_fields::preserve_large_ids(result, &["id"]);
     }
     let ok = results.iter().filter(|r| r["ok"] == true).count();
     Ok(json!({"ok":true,"action":action,"success":ok,"failed":results.len()-ok,"results":results}))

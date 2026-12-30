@@ -119,7 +119,7 @@ fn list_keys(c: &Connection, user: &Value) -> Result<Value> {
         if row["id"].is_i64() {
             row["status"] = json!("deleted");
             row["deleted_at"] = event["at"].clone();
-            portal::preserve_large_ids(&mut row, &["id", "route_group_id"]);
+            api_fields::preserve_large_ids(&mut row, &["id", "route_group_id"]);
             keys.push(row);
         }
     }
@@ -164,7 +164,7 @@ pub(super) fn rotate(c: &Connection, uid: i64, actor: i64, rec: &Value) -> Resul
     }
     record(c, uid, actor, "管理员更换密钥", &id.to_string())?;
     let mut result = json!({"ok":true, "id":id, "key":key});
-    portal::preserve_large_ids(&mut result, &["id"]);
+    api_fields::preserve_large_ids(&mut result, &["id"]);
     Ok(result)
 }
 

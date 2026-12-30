@@ -252,7 +252,7 @@ pub(super) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                 .iter()
                 .map(|r| {
                     let mut row = json!({"model":r["model_pattern"],"group_id":r["group_id"]});
-                    crate::portal::preserve_large_ids(&mut row, &["group_id"]);
+                    crate::api_fields::preserve_large_ids(&mut row, &["group_id"]);
                     row
                 })
                 .collect::<Vec<_>>();

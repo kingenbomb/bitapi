@@ -2,56 +2,6 @@ use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
 
-// 写接口继续接受 JSON 整数。只为超出浏览器安全范围的编号接受规范的十进制文本。
-pub(crate) fn record_id(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| {
-        let text = value.as_str()?;
-        let id = text.parse::<i64>().ok()?;
-        (id.unsigned_abs() >= 1 << 53 && id.to_string() == text).then_some(id)
-    })
-}
-
-// 保留原数字字段。浏览器不能精确表示的 SQLite 整数另带十进制文本。
-pub(crate) fn preserve_large_ids(row: &mut Value, fields: &[&str]) {
-    for &field in fields {
-        if let Some(id) = row[field].as_i64()
-            && id.unsigned_abs() >= 1 << 53
-        {
-            row[format!("{field}_str")] = Value::String(id.to_string());
-        } else if let Some(ids) = row[field].as_array()
-            && ids
-                .iter()
-                .any(|v| v.as_i64().is_some_and(|id| id.unsigned_abs() >= 1 << 53))
-        {
-            row[format!("{field}_str")] =
-                Value::Array(ids.iter().map(|v| Value::String(v.to_string())).collect());
-        }
-    }
-}
-
-pub fn project(uid: i64) -> Value {
-    json!({"id":format!("personal-{uid}"),"name":"默认项目","workspace":"个人空间","owner_id":uid})
-}
-pub fn site(c: &Connection) -> Result<Value> {
-    let stored = setting(c, "published_site", json!({}))?;
-    let prior_defaults = edition::current().site_defaults;
-    let mut s = json!({"intro":"","company":"","contact":"","mode":"standard","features":{
-        "home":true,"company":false,"public_models":true,"model_prices":true,"prices_login":false,"public_status":true,
-        "announcements":true,"leaderboard":true,"public_ranking":false,"probes":prior_defaults,"playground":true,"media":true,
-        "teams":true,"checkin":true,"recharge":prior_defaults,"redeem":true,"invoices":prior_defaults,"purchases":true},
-        "name":setting(c,"site_name",json!(opt("SITE_NAME","bit-api")))?,"revision":scalar(c,"SELECT coalesce(max(id),0) FROM site_versions WHERE domain='site'",[])?,"api_endpoints":setting(c,"api_endpoints",json!([]))?,"notices":[]});
-    for k in ["intro", "company", "contact", "mode"] {
-        if let Some(v) = stored.get(k) {
-            s[k] = v.clone();
-        }
-    }
-    for (k, v) in s["features"].as_object_mut().unwrap() {
-        if let Some(b) = stored["features"][k].as_bool() {
-            *v = json!(b);
-        }
-    }
-    Ok(s)
-}
 fn me(c: &Connection, u: &Value) -> Result<Value> {
     let g = keys::effective_group(c, u)?;
     let uid = int(&u["id"]);
@@ -70,7 +20,7 @@ fn me(c: &Connection, u: &Value) -> Result<Value> {
         "SELECT code FROM referral_codes WHERE owner=? AND active=1",
         [uid],
     )?;
-    let mut profile = json!({"id":uid,"email":u["email"],"status":u["status"],"role":u["role"],"project":project(uid),
+    let mut profile = json!({"id":uid,"email":u["email"],"status":u["status"],"role":u["role"],"project":site::personal_project(uid),
         "staff_permissions":permissions,"email_verified":int(&u["email_verified_at"])>0,"email_verified_at":u["email_verified_at"],
         "login_email":login_email,"can_email":mail::can_notify(c, u)?,
         "display_name":text(&u["display_name"]),"avatar":text(&u["avatar"]),"aff_code":code.get("code").unwrap_or(&u["aff_code"]),
@@ -144,11 +94,11 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("GET", ["admin", "site"]) => {
             let mut groups = rows(c, "SELECT id,name FROM groups ORDER BY id", [])?;
             for group in &mut groups {
-                preserve_large_ids(group, &["id"]);
+                api_fields::preserve_large_ids(group, &["id"]);
             }
-            Ok(json!({"current":settings::current(c)?,"groups":groups}))
+            Ok(json!({"current":site::current(c)?,"groups":groups}))
         }
-        ("PUT", ["admin", "site"]) => write(c, |tx| settings::publish(tx, &cx.body, uid)),
+        ("PUT", ["admin", "site"]) => write(c, |tx| site::publish(tx, &cx.body, uid)),
         (_, ["admin", "settings", tail @ ..]) => settings::handle(app, c, cx, uid, tail),
         (_, ["admin", "codes", tail @ ..]) => rewards::codes(c, cx, tail),
         (_, ["admin", "checkout", "referrals", tail @ ..]) => referrals::handle(c, cx, uid, tail),
@@ -188,7 +138,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("POST", ["admin", "backup"]) => backup::run(app, c, true),
         ("POST", ["ops", "funds", "retry", id]) if u["role"] == "admin" => {
             let mut result = wallet::retry(c, id.parse().map_err(|_| Error::missing())?, uid)?;
-            preserve_large_ids(&mut result, &["usage_id"]);
+            api_fields::preserve_large_ids(&mut result, &["usage_id"]);
             Ok(result)
         }
         ("POST", ["ops", "funds", "reconcile", id]) if u["role"] == "admin" => {
@@ -198,7 +148,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
                 uid,
                 &cx.body,
             )?;
-            preserve_large_ids(&mut result, &["usage_id"]);
+            api_fields::preserve_large_ids(&mut result, &["usage_id"]);
             Ok(result)
         }
         ("GET", ["announcements"]) => read_snapshot(c, |tx| notices::members(tx, u, None)),

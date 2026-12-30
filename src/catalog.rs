@@ -37,7 +37,7 @@ pub fn info(g: &Value) -> Value {
 }
 pub(crate) fn admin_info(g: &Value) -> Value {
     let mut row = info(g);
-    portal::preserve_large_ids(&mut row, &["id"]);
+    api_fields::preserve_large_ids(&mut row, &["id"]);
     row
 }
 // Reuse the same channel/account scope, publishing policies and price book
@@ -119,7 +119,7 @@ fn inventory_in(
         }
     }
     for ch in channels {
-        for name in keys::list_values(&ch["models"])? {
+        for name in api_fields::list_values(&ch["models"])? {
             let online = ch["disabled"] == false;
             let active = online
                 && !channels::has(&ch["paused_models"], &name)
@@ -186,8 +186,8 @@ fn inventory_in(
         }
         item["allowed_groups"] = json!(allowed);
         if admin {
-            portal::preserve_large_ids(&mut item, &["allowed_groups", "excluded_groups"]);
-            portal::preserve_large_ids(&mut item["price"], &["id", "group_id"]);
+            api_fields::preserve_large_ids(&mut item, &["allowed_groups", "excluded_groups"]);
+            api_fields::preserve_large_ids(&mut item["price"], &["id", "group_id"]);
         }
         models.push(item);
     }
@@ -209,7 +209,7 @@ fn policy(b: &Value) -> Result<Value> {
     {
         return Err(Error::bad("请检查发布参数"));
     }
-    let disabled = keys::list_values(&b["disabled_channels"])?;
+    let disabled = api_fields::list_values(&b["disabled_channels"])?;
     let mut next = json!({"published":b["published"],"replacement":b["replacement"],"featured":b["featured"]==true,"display_order":int(&b["display_order"]),"disabled_channels":disabled});
     for (k, n) in [("title", 100), ("provider", 60), ("description", 500)] {
         let s = text(&b[k]).trim();
@@ -230,7 +230,7 @@ pub fn price_access(flags: &Value, guest: bool) -> &'static str {
     }
 }
 fn catalog_access(c: &Connection, guest: bool) -> Result<&'static str> {
-    let flags = &portal::site(c)?["features"];
+    let flags = &site::published(c)?["features"];
     if guest && flags["public_models"] != true {
         return Err(Error::unauthorized());
     }
@@ -470,7 +470,7 @@ pub(crate) fn plaza(app: &App, c: &Connection, u: &Value) -> Result<Value> {
             let inv = public_inventory(tx, &data, &g, u, access)?;
             let mut page = catalog_page(&inv, &view, None, "")?;
             page["group_id"] = g["id"].clone();
-            portal::preserve_large_ids(&mut page, &["group_id"]);
+            api_fields::preserve_large_ids(&mut page, &["group_id"]);
             page["plaza_line"] = decode(&g["line_json"], json!(""));
             if access != "visible" {
                 page.as_object_mut().unwrap().remove("rate_multiplier");
@@ -488,7 +488,7 @@ pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     read_snapshot(c, |tx| media_in(tx, u))
 }
 fn media_in(c: &Connection, u: &Value) -> Result<Vec<Value>> {
-    if portal::site(c)?["features"]["media"] != true {
+    if site::published(c)?["features"]["media"] != true {
         return Err(Error::forbidden("媒体体验已关闭"));
     }
     let g = keys::effective_group(c, u)?;
@@ -518,7 +518,7 @@ fn media_in(c: &Connection, u: &Value) -> Result<Vec<Value>> {
             {
                 active = true;
                 if let Some(values) = specs_by_channel.get(text(&r["name"])) {
-                    specs.extend(keys::list_values(values)?);
+                    specs.extend(api_fields::list_values(values)?);
                 }
             }
             if !active {
@@ -548,7 +548,7 @@ pub fn estimate(_app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Valu
             return customer_catalog(tx, u, None);
         };
         let access = catalog_access(tx, u.is_null())?;
-        let id = portal::record_id(id)
+        let id = api_fields::record_id(id)
             .filter(|id| *id > 0)
             .ok_or_else(|| Error::bad("请选择有效的公开分组"))?;
         let group = public_groups(tx, u, Some(id))?
@@ -562,7 +562,7 @@ pub fn estimate(_app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Valu
     if access != "visible" {
         return Err(Error::forbidden("当前无法查看广场价格"));
     }
-    let names = keys::list_values(&b["models"])?;
+    let names = api_fields::list_values(&b["models"])?;
     if !(1..=3).contains(&names.len()) {
         return Err(Error::bad("请选择一至三个模型"));
     }

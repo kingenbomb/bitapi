@@ -3729,7 +3729,7 @@ async fn prepare_playground(app: &App, cx: &mut Call, user: Value) -> Result<()>
     if cx.path.ends_with("/chat") {
         if !app
             .db
-            .run(|c| Ok(portal::site(c)?["features"]["playground"] == true))
+            .run(|c| Ok(site::published(c)?["features"]["playground"] == true))
             .await?
         {
             return Err(Error::forbidden("在线体验已关闭"));

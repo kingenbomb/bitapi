@@ -238,12 +238,12 @@ impl Principal {
                 return Err(Error::bad("请单独选择订阅或密钥"));
             }
             if !cx.body["project_id"].is_null()
-                && cx.body["project_id"] != portal::project(uid)["id"]
+                && cx.body["project_id"] != site::personal_project(uid)["id"]
             {
                 return Err(Error::forbidden("无权使用此项目"));
             }
             if let Some(id) = cx.body.get("api_key_id").filter(|v| !v.is_null()) {
-                let id = portal::record_id(id).ok_or_else(|| Error::forbidden("密钥不可用"))?;
+                let id = api_fields::record_id(id).ok_or_else(|| Error::forbidden("密钥不可用"))?;
                 let k = one(
                     c,
                     &format!(
@@ -503,7 +503,7 @@ pub(crate) fn record_rejection(
         "user_agent":audit::agent(cx.header("user-agent")),
     });
     if team.is_null() {
-        snap["project_id"] = portal::project(uid)["id"].clone();
+        snap["project_id"] = site::personal_project(uid)["id"].clone();
     } else {
         for k in ["team_id", "member_id", "holder_id", "seat_id"] {
             snap[k] = team[k].clone();
@@ -1384,7 +1384,7 @@ impl Ticket {
         if let Some(team) = self.team.as_object() {
             snap.as_object_mut().unwrap().extend(team.clone());
         } else {
-            snap["project_id"] = portal::project(self.uid)["id"].clone();
+            snap["project_id"] = site::personal_project(self.uid)["id"].clone();
         }
         if !self.subscription.is_null() {
             snap["subscription"] = self.subscription.clone();

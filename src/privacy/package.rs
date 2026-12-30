@@ -87,7 +87,7 @@ fn contents(app: &App, c: &Connection, uid: i64, media: &[Value]) -> Result<(Vec
     entry(&mut zip, "project.jsonl")?;
     append(
         &mut zip,
-        format!("{}\n", portal::project(uid)).as_bytes(),
+        format!("{}\n", site::personal_project(uid)).as_bytes(),
         &mut size,
     )?;
     let tx = c.unchecked_transaction()?;

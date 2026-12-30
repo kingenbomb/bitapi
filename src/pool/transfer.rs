@@ -211,7 +211,7 @@ pub(super) fn import(c: &Connection, input: &Value, preview: bool) -> Result<Val
     } else {
         tx.commit()?;
         result["account_ids"] = json!(account_ids);
-        portal::preserve_large_ids(&mut result, &["account_ids"]);
+        api_fields::preserve_large_ids(&mut result, &["account_ids"]);
     }
     result["items"] = json!(items);
     Ok(result)
@@ -268,7 +268,7 @@ pub(super) fn export(c: &Connection, cx: &Call) -> Result<Value> {
             }
         }
         entry["group_ids"] = decode(&member["group_ids"], json!([]));
-        portal::preserve_large_ids(&mut entry, &["group_ids"]);
+        api_fields::preserve_large_ids(&mut entry, &["group_ids"]);
         let channel = by_name.get_key_value(text(&member["channel"]));
         if let Some(selection) = meta["model_routes"].as_object() {
             // Historical accounts can outlive their channel. No explicit

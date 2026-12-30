@@ -360,7 +360,7 @@ fn review(c: &Connection, id: i64, actor: Option<i64>, evidence: Evidence) -> Re
             "actual_cost":actual,"paid":paid,"input_tokens":int(&log["input_tokens"]),
             "output_tokens":int(&log["output_tokens"]),"units":units,"token_source":log["token_source"],
             "confirmed":confirm,"usage_id":null});
-        portal::preserve_large_ids(&mut result, &["id", "user_id"]);
+        api_fields::preserve_large_ids(&mut result, &["id", "user_id"]);
         if !confirm {
             return Ok(result);
         }
@@ -398,7 +398,7 @@ fn review(c: &Connection, id: i64, actor: Option<i64>, evidence: Evidence) -> Re
                 "SELECT usage_id FROM wallet_holds WHERE id=?",
                 [id]
             )?);
-            portal::preserve_large_ids(&mut result, &["usage_id"]);
+            api_fields::preserve_large_ids(&mut result, &["usage_id"]);
         }
         Ok(result)
     };

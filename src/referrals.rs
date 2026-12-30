@@ -251,7 +251,7 @@ pub fn account(c: &Connection, uid: i64) -> Result<Value> {
         [uid],
     )?;
     for item in tasks.iter_mut().chain(&mut rebates) {
-        portal::preserve_large_ids(item, &["id", "revision", "ledger_id"]);
+        api_fields::preserve_large_ids(item, &["id", "revision", "ledger_id"]);
     }
     let available = wallet::total(
         rebates
@@ -316,7 +316,7 @@ fn set_consumption(c: &Connection, b: &Value, actor: i64) -> Result<Value> {
         return Err(Error::bad("分成比例须大于 0"));
     }
     let current = consumption(c, &Value::Null)?;
-    if portal::record_id(&b["revision"]) != current["revision"].as_i64() {
+    if api_fields::record_id(&b["revision"]) != current["revision"].as_i64() {
         return Err(Error::conflict("消费分成已更新，请刷新"));
     }
     let revision = int(&current["revision"]);
@@ -348,7 +348,7 @@ fn save(c: &Connection, actor: i64, owner: i64, b: &Value, legacy: bool) -> Resu
         return Err(Error::missing());
     }
     let old = terms(c, owner)?;
-    if !legacy && portal::record_id(&b["revision"]) != old["revision"].as_i64() {
+    if !legacy && api_fields::record_id(&b["revision"]) != old["revision"].as_i64() {
         return Err(Error::conflict("规则已更新，请刷新"));
     }
     let mut spec = json!({});
@@ -475,12 +475,12 @@ fn users(c: &Connection, cx: &Call) -> Result<Value> {
     )?;
     for u in &mut items {
         let mut terms = decode_terms(u);
-        portal::preserve_large_ids(&mut terms, &["revision"]);
+        api_fields::preserve_large_ids(&mut terms, &["revision"]);
         let row = u.as_object_mut().unwrap();
         for key in ["revision", "trigger", "rate", "spec"] {
             row.remove(key);
         }
-        portal::preserve_large_ids(u, &["id"]);
+        api_fields::preserve_large_ids(u, &["id"]);
         u["terms"] = terms;
     }
     Ok(json!({"items":items,"total":total}))
@@ -511,7 +511,7 @@ fn history(c: &Connection, cx: &Call) -> Result<Value> {
         params![owner, cx.page().1],
     )?;
     for row in &mut items {
-        crate::portal::preserve_large_ids(
+        crate::api_fields::preserve_large_ids(
             row,
             &[
                 "id",
@@ -528,11 +528,11 @@ fn history(c: &Connection, cx: &Call) -> Result<Value> {
         }
     }
     let mut consumption = consumption(c, &Value::Null)?;
-    portal::preserve_large_ids(&mut consumption, &["revision", "actor"]);
+    api_fields::preserve_large_ids(&mut consumption, &["revision", "actor"]);
     let id = owner.unwrap_or(0);
     let personal = terms(c, id)?;
     let mut global_rule = terms(c, 0)?;
-    portal::preserve_large_ids(&mut global_rule, &["revision"]);
+    api_fields::preserve_large_ids(&mut global_rule, &["revision"]);
     Ok(
         json!({"total":total,"items":items,"global_rule":global_rule,"owner":owner,"rule":rule(c,id,&personal)?,
         "fixed":fixed(c,&personal)?,"defaults":defaults(c)?,"consumption":consumption}),

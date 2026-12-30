@@ -683,7 +683,7 @@ impl ModelAccess {
                     "pool_gpt_manifest":{"models":decode(&row["native_models"],Value::Null)},
                     "model_routes":channels::key_routes(&row["routes"])
                 });
-                let mut names = keys::list_values(&models.for_account(ch, &policy))?;
+                let mut names = api_fields::list_values(&models.for_account(ch, &policy))?;
                 if !row["model_lists"].is_null() {
                     let assigned = native::delegated_names(&row["model_lists"]);
                     names.retain(|model| !assigned.contains(model));
@@ -697,7 +697,7 @@ impl ModelAccess {
                         .map(|model| text(model).to_owned())
                         .collect()
                 } else {
-                    keys::list_values(&ch["models"])?
+                    api_fields::list_values(&ch["models"])?
                 }
             } else {
                 let mut routes = channels::key_routes(&row["routes"]);
@@ -1141,7 +1141,7 @@ fn options(c: &Connection) -> Result<Value> {
         }
     }
     for channel in channels.values_mut() {
-        portal::preserve_large_ids(channel, &["group_ids"]);
+        api_fields::preserve_large_ids(channel, &["group_ids"]);
     }
     let mut groups = rows(
         c,
@@ -1154,7 +1154,7 @@ fn options(c: &Connection) -> Result<Value> {
         [],
     )?;
     for row in groups.iter_mut().chain(&mut proxies) {
-        portal::preserve_large_ids(row, &["id"]);
+        api_fields::preserve_large_ids(row, &["id"]);
     }
     Ok(
         json!({"channels":channels.into_values().collect::<Vec<_>>(),"groups":groups,"proxies":proxies}),
@@ -2203,7 +2203,7 @@ fn list_in(app: &App, c: &Connection, cx: &Call, id: Option<i64>) -> Result<Valu
         for (key, map) in &mut costs {
             item[*key]=map.remove(&aid).unwrap_or(json!({"requests":0,"tokens":0,"cost":0,"user_cost":0,"standard_cost":0,"costed":0}));
         }
-        portal::preserve_large_ids(
+        api_fields::preserve_large_ids(
             &mut item,
             &["id", "parent_account_id", "group_ids", "proxy_id"],
         );

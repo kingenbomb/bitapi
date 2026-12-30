@@ -12,7 +12,7 @@ fn lines(c: &Connection, id: i64) -> Result<Vec<Value>> {
     )
 }
 fn make(c: &Connection, a: &Access, uid: i64, b: &Value, parent: Option<i64>) -> Result<Vec<i64>> {
-    if uid <= 0 || !b["file"].is_null() || portal::site(c)?["features"]["invoices"] != true {
+    if uid <= 0 || !b["file"].is_null() || site::published(c)?["features"]["invoices"] != true {
         return Err(Error::conflict("开票暂不可用或提交了附件"));
     }
     let buyer = required(b, "buyer")?;
@@ -138,7 +138,7 @@ pub(super) fn actions(c: &Connection, a: &Access, r: &Value) -> Result<Vec<&'sta
         "issued" if reviewer => vec!["red"],
         "red"
             if (!a.staff || channels::has(&a.rights, "prepare_case"))
-                && portal::site(c)?["features"]["invoices"] == true
+                && site::published(c)?["features"]["invoices"] == true
                 && scalar(
                     c,
                     "SELECT count(*) FROM service_cases WHERE parent_id=? AND kind='invoice' AND state<>'rejected'",

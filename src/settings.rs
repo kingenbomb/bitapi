@@ -2,63 +2,11 @@ use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
 
-pub fn current(c: &Connection) -> Result<Value> {
-    let mut value = read_snapshot(c, portal::site)?;
-    let obj = value.as_object_mut().unwrap();
-    obj.remove("api_endpoints");
-    obj.remove("notices");
-    Ok(value)
-}
-pub fn publish(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
-    let prev = current(c)?;
-    let flags = &b["features"];
-    if prev["revision"] != b["revision"] {
-        return Err(Error::conflict("站点已更新，请刷新"));
-    }
-    if flags.as_object().map(|v| v.len()) != prev["features"].as_object().map(|v| v.len())
-        || prev["features"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|k| !flags[k].is_boolean())
-    {
-        return Err(Error::conflict("开关列表已变化，请刷新"));
-    }
-    let name = required(b, "name")?;
-    if name.chars().count() > 64 || name.contains(['\r', '\n']) {
-        return Err(Error::bad("站点名称无效"));
-    }
-    let mode = b["mode"].as_str().unwrap_or("standard");
-    if !matches!(mode, "standard" | "compact") {
-        return Err(Error::bad("无效的显示方式"));
-    }
-    let mut data = json!({"features":flags,"mode":mode});
-    for (key, limit) in [("intro", 240), ("company", 140), ("contact", 180)] {
-        let s = text(&b[key]).trim();
-        if s.chars().count() > limit {
-            return Err(Error::bad("站点资料过长"));
-        }
-        data[key] = json!(s);
-    }
-    if flags["company"] == true && data["company"] == "" && data["contact"] == "" {
-        return Err(Error::conflict("请先填写主体或联系方式"));
-    }
-    if flags["public_ranking"] == true && flags["home"] != true {
-        return Err(Error::conflict("公开排行需要启用官网"));
-    }
-    put_setting(c, "site_name", &json!(name))?;
-    put_setting(c, "published_site", &data)?;
-    data["name"] = json!(name);
-    c.execute("INSERT INTO site_versions(domain,object_id,actor,at,action,snapshot) VALUES('site','main',?,?,'publish',?)",
-        params![uid,now(),data.to_string()])?;
-    data["revision"] = json!(c.last_insert_rowid());
-    Ok(data)
-}
 pub fn public(c: &Connection) -> Result<Value> {
     read_snapshot(c, public_in)
 }
 fn public_in(c: &Connection) -> Result<Value> {
-    let mut value = portal::site(c)?;
+    let mut value = site::published(c)?;
     if value["features"]["home"] == true && value["features"]["announcements"] == true {
         value["notices"] = notices::public(c)?;
     }
@@ -149,7 +97,7 @@ fn with_overrides(c: &Connection, defaults: Value) -> Result<Value> {
 }
 fn get(app: &App, c: &Connection) -> Result<Value> {
     let mut v = with_overrides(c, defaults())?;
-    v["site"] = current(c)?;
+    v["site"] = site::current(c)?;
     v["api_endpoints"] = setting(c, "api_endpoints", json!([]))?;
     v["pricing_catalog"] = pricing::status();
     v["referral_defaults"] = referrals::defaults(c)?;
@@ -194,7 +142,7 @@ fn check_output_tokens(tx: &Connection, body: &Value) -> Result<()> {
 
 fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
     let fields = b.as_object().ok_or_else(|| Error::bad("需要设置对象"))?;
-    let mut site = current(c)?;
+    let mut site = site::current(c)?;
     let mut changed = false;
     if fields.keys().any(|k| verification::accepts(k)) {
         put_setting(c, "verification_policy", &verification::merge(app, c, b)?)?;
@@ -218,7 +166,7 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
             "checkin_min" | "checkin_max"
                 if val.is_number() && (0.0001..=100.).contains(&num(val)) => {}
             "disabled_channels" => {
-                let names = keys::list_values(val)?;
+                let names = api_fields::list_values(val)?;
                 let loaded = channels::load(c)?;
                 if *val != json!(names)
                     || names
@@ -246,7 +194,7 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
             "require_invite" if val.is_boolean() => {}
             "registration_closed" if val.is_boolean() => {}
             "email_domains" => {
-                let list = keys::list_values(val)?
+                let list = api_fields::list_values(val)?
                     .into_iter()
                     .map(|x| x.to_ascii_lowercase())
                     .collect::<Vec<_>>();
@@ -275,7 +223,7 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         payment::validate(app, c)?;
     }
     if changed {
-        publish(c, &site, uid)?;
+        site::publish(c, &site, uid)?;
     }
     let updated = fields
         .keys()

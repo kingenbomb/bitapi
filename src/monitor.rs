@@ -157,7 +157,7 @@ impl Drop for Round {
     }
 }
 pub fn config(c: &Connection) -> Result<Value> {
-    let flags = &portal::site(c)?["features"];
+    let flags = &site::published(c)?["features"];
     let mut v = json!({"enabled":flags["probes"],"public":flags["public_status"],"visible":true,"days":90,
         "interval":opt("MODEL_STATUS_INTERVAL","3600").parse::<i64>().unwrap_or(3600).clamp(300,86400),
         "models":null,"model_intervals":{},"max_tokens":32,"prompt":"Reply with the single word: pong"});
@@ -231,13 +231,8 @@ pub(super) fn annotate_interval(sample: &mut Value, cfg: &Value, model: &str, at
     );
 }
 pub(crate) fn tracks(c: &Connection, model: &str) -> Result<bool> {
-    // Selection and commit both recheck these settings per sample. Match
-    // portal::site's boolean override without reading unrelated site data.
-    let published = setting(c, "published_site", Value::Null)?;
+    let enabled = site::probes_enabled(c)?;
     let monitor = setting(c, "plaza_monitor", Value::Null)?;
-    let enabled = published["features"]["probes"]
-        .as_bool()
-        .unwrap_or(edition::current().site_defaults);
     Ok(enabled && included(&monitor, model))
 }
 pub(crate) fn target(
@@ -313,13 +308,13 @@ fn save(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         }
     }
     spec["model_intervals"] = Value::Object(intervals);
-    let mut site = settings::current(c)?;
+    let mut site = site::current(c)?;
     if site["features"]["probes"] != b["enabled"]
         || site["features"]["public_status"] != b["public"]
     {
         site["features"]["probes"] = b["enabled"].clone();
         site["features"]["public_status"] = b["public"].clone();
-        settings::publish(c, &site, uid)?;
+        site::publish(c, &site, uid)?;
     }
     put_setting(c, "plaza_monitor", &spec)?;
     Ok(json!({"settings":config(c)?}))

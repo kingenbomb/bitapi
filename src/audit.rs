@@ -78,7 +78,7 @@ fn snapshot(c: &Connection, path: &str) -> Result<Value> {
             for key in POLICY {
                 v[*key] = setting(c, key, Value::Null)?;
             }
-            v["checkin_enabled"] = portal::site(c)?["features"]["checkin"].clone();
+            v["checkin_enabled"] = site::published(c)?["features"]["checkin"].clone();
             Ok(v)
         }
         _ => Ok(Value::Null),

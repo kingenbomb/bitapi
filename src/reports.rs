@@ -161,7 +161,7 @@ fn latest_call_detail(c: &Connection, uid: Option<i64>, at: &Value) -> Result<Va
         ),
         params_from_iter(args.iter().map(bind)),
     )?;
-    portal::preserve_large_ids(&mut detail, &["user_id"]);
+    api_fields::preserve_large_ids(&mut detail, &["user_id"]);
     Ok(detail)
 }
 
@@ -190,7 +190,7 @@ fn key_counts(c: &Connection, uid: i64) -> Result<Value> {
     if counts
         .iter()
         .any(|r| r["team_id"].is_i64() && int(&r["active"]) > 0)
-        && portal::site(c)?["features"]["teams"] == true
+        && site::published(c)?["features"]["teams"] == true
     {
         for payer in keys::team_payers(c, uid, 0, 0)? {
             teams.insert(
@@ -269,7 +269,7 @@ fn overview_summary(c: &Connection, u: &Value) -> Result<Value> {
     let per_minute = |n: f64| if span > 0. { n / span } else { 0. };
     out["perf"] = json!({"rpm":per_minute(num(&t["requests"])),"tpm":per_minute(num(&t["input_tokens"])+num(&t["output_tokens"])),"avg_ms":t["avg_ms"],"samples":t["duration_samples"],"span_minutes":span});
     out["keys"] = keys;
-    out["project"] = portal::project(uid);
+    out["project"] = site::personal_project(uid);
     out["checkin"] = rewards::status(c, uid, false)?;
     out["latest_call"] = out["total"]["last_at"].clone();
     out["latest_call_detail"] = latest_call_detail(c, Some(uid), &out["latest_call"])?;
@@ -505,7 +505,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         ORDER BY channel,requests DESC,upstream_account_id,injected_account_id");
         let mut items = rows(c, &sql, params_from_iter(p.iter().map(bind)))?;
         for row in &mut items {
-            portal::preserve_large_ids(row, &["upstream_account_id"]);
+            api_fields::preserve_large_ids(row, &["upstream_account_id"]);
         }
         return Ok(json!({"items":items, "since":since, "until":until}));
     }
@@ -614,7 +614,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
                 "email":row["email"], "display_name":row["display_name"],
                 "ledger_id":id, "ledger_amount":row["checkin_amount"]
             });
-            portal::preserve_large_ids(row, &["user_id", "ledger_id"]);
+            api_fields::preserve_large_ids(row, &["user_id", "ledger_id"]);
             continue;
         }
         if include_checkins {
@@ -649,8 +649,8 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
             }
         }
         if !exporting {
-            portal::preserve_large_ids(&mut snap, &["group_id"]);
-            portal::preserve_large_ids(
+            api_fields::preserve_large_ids(&mut snap, &["group_id"]);
+            api_fields::preserve_large_ids(
                 row,
                 &[
                     "id",
@@ -784,7 +784,7 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
     let latest = latest_call_detail(&tx, None, &total["last_at"])?;
     let mut top_users = split(&tx, None, week, "user_id", 10)?;
     for row in &mut top_users {
-        portal::preserve_large_ids(row, &["user_id"]);
+        api_fields::preserve_large_ids(row, &["user_id"]);
     }
     let out = json!({"generated_at":at,"windows":windows,"users":users,"latest_call":total["last_at"],"latest_call_detail":latest,"total_usage":total,"balances":balances,
         "series":series(&tx,None,days)?,"by_channel":split(&tx,None,week,"channel",20)?,"by_model":split(&tx,None,week,"model",12)?,"top_users":top_users});
@@ -792,7 +792,7 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
     Ok(out)
 }
 pub(crate) fn ranking(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
-    let flags = &portal::site(c)?["features"];
+    let flags = &site::published(c)?["features"];
     let public = uid.is_none();
     if (public && (flags["home"] != true || flags["public_ranking"] != true))
         || (!public && flags["leaderboard"] != true)

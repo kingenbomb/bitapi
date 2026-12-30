@@ -12,6 +12,8 @@ macro_rules! usage_id_sql {
 mod admin;
 mod alerts;
 mod anthropic;
+mod api_fields;
+pub use api_fields::{int, num, required, text};
 mod audio;
 mod audit;
 mod auth;
@@ -62,6 +64,7 @@ mod resources;
 mod rewards;
 mod settings;
 mod sharing;
+mod site;
 mod sms;
 mod staff;
 mod statements;
@@ -96,23 +99,6 @@ pub fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
-}
-pub fn int(v: &Value) -> i64 {
-    v.as_i64().unwrap_or(0)
-}
-pub fn num(v: &Value) -> f64 {
-    v.as_f64().unwrap_or(0.)
-}
-pub fn text(v: &Value) -> &str {
-    v.as_str().unwrap_or("")
-}
-pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
-    let value = text(&v[key]).trim();
-    if value.is_empty() {
-        Err(Error::bad(format!("缺少 {key}")))
-    } else {
-        Ok(value)
-    }
 }
 #[derive(Debug, Clone, Default)]
 struct ErrorInfo {
@@ -775,7 +761,12 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             let guest = user.is_null();
             let access = app
                 .db
-                .run(move |c| Ok(catalog::price_access(&portal::site(c)?["features"], guest)))
+                .run(move |c| {
+                    Ok(catalog::price_access(
+                        &site::published(c)?["features"],
+                        guest,
+                    ))
+                })
                 .await?;
             if access != "visible" {
                 return Err(Error::forbidden("当前无法查看价格"));

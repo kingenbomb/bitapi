@@ -97,7 +97,7 @@ fn save(app: &App, c: &Connection, s: Login, models: Vec<String>) -> Result<Valu
             &json!({"name":channel,"type":id,"base_url":s.base,"models":models}),
             None,
         )?;
-        let mut disabled = keys::list_values(&setting(c, "disabled_channels", json!([]))?)?;
+        let mut disabled = api_fields::list_values(&setting(c, "disabled_channels", json!([]))?)?;
         disabled.push(channel.clone());
         put_setting(c, "disabled_channels", &json!(disabled))?;
         c.execute("INSERT INTO accounts(channel,identity,account_type,status,secret,meta,created_at,updated_at) VALUES(?1,?1,?2,'active',?3,'{\"magpie\":true}',?4,?4)",params![channel,typ,secret,now()])?;
@@ -108,7 +108,7 @@ fn model_entries(list: &Value) -> Result<Vec<&str>> {
     if list.as_array().is_none_or(|a| a.len() > 1000) {
         return Err(Error::bad("请填写有效的模型列表"));
     }
-    Ok(keys::list_entries(list)?
+    Ok(api_fields::list_entries(list)?
         .into_iter()
         .filter(|s| channels::valid_model(s))
         .collect())

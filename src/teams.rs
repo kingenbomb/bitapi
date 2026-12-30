@@ -76,7 +76,7 @@ pub fn context(c: &Connection, kid: i64, holder: i64) -> Result<Value> {
         JOIN users u ON u.id=m.user_id JOIN users o ON o.id=t.owner_id JOIN api_keys k ON k.id=x.key_id AND k.user_id=m.user_id
         WHERE x.key_id=?2 AND m.user_id=?3 AND k.status='active' AND (k.expires_at=0 OR k.expires_at>?1)
         AND m.ended IS NULL AND t.dissolved IS NULL AND u.status='active' AND o.status='active'",params![now(),kid,holder])?;
-    if ctx.is_null() || portal::site(c)?["features"]["teams"] != true {
+    if ctx.is_null() || site::published(c)?["features"]["teams"] != true {
         return Err(Error::forbidden("团队密钥已停用或成员资格已结束"));
     }
     Ok(ctx)
@@ -229,7 +229,7 @@ pub(crate) fn handle(
     u: &Value,
     path: &[&str],
 ) -> Result<Value> {
-    if portal::site(c)?["features"]["teams"] != true {
+    if site::published(c)?["features"]["teams"] != true {
         return Err(Error::forbidden("团队功能已关闭"));
     }
     let uid = int(&u["id"]);

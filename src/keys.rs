@@ -1,40 +1,15 @@
 use crate::storage::Connection;
-use crate::{Call, Error, Result, auth, channels, db::*, int, now, num, portal, text};
+use crate::{Call, Error, Result, api_fields, auth, channels, db::*, int, now, num, site, text};
 use ipnet::IpNet;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 pub(crate) mod admin;
 
 const NAME_LIMIT: usize = 64;
 
-// Keep duplicates until the caller has decided whether to reject or merge them.
-pub(crate) fn list_entries(v: &Value) -> Result<Vec<&str>> {
-    let items = match v {
-        Value::Array(a) => a
-            .iter()
-            .map(|x| x.as_str().ok_or_else(|| Error::bad("需要字符串数组")))
-            .collect::<Result<Vec<_>>>()?,
-        Value::String(s) => s.split([',', '\n']).collect(),
-        Value::Null => vec![],
-        _ => return Err(Error::bad("需要列表")),
-    };
-    Ok(items
-        .into_iter()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect())
-}
-pub fn list_values(v: &Value) -> Result<Vec<String>> {
-    let mut seen = HashSet::new();
-    Ok(list_entries(v)?
-        .into_iter()
-        .filter(|s| seen.insert(*s))
-        .map(str::to_owned)
-        .collect())
-}
 pub fn matches_name(list: &Value, model: &str) -> bool {
     list.as_array().is_some_and(|arr| {
         arr.iter().any(|s| {
@@ -62,7 +37,7 @@ fn available_in(
         if ch["disabled"] == true {
             continue;
         }
-        for name in list_values(&ch["models"])? {
+        for name in api_fields::list_values(&ch["models"])? {
             if !channels::has(&ch["paused_models"], &name)
                 && access.allows(g, text(&ch["name"]), &name)
             {
@@ -171,7 +146,7 @@ pub(crate) fn effective_group(c: &Connection, u: &Value) -> Result<Value> {
 }
 
 fn binding(c: &Connection, uid: i64, v: &Value) -> Result<i64> {
-    let gid = portal::record_id(v).ok_or_else(|| Error::bad("请选择有效的分组"))?;
+    let gid = api_fields::record_id(v).ok_or_else(|| Error::bad("请选择有效的分组"))?;
     selected_group(c, uid, gid)?;
     Ok(gid)
 }
@@ -192,8 +167,8 @@ fn fields(b: &Value, rec: &Value) -> Result<Value> {
     {
         return Err(Error::bad("请检查名称、额度和有效期"));
     }
-    let models = list_values(&val("allowed_models"))?;
-    let ips = list_values(&val("allowed_ips"))?;
+    let models = api_fields::list_values(&val("allowed_models"))?;
+    let ips = api_fields::list_values(&val("allowed_ips"))?;
     for ip in &ips {
         network(ip)?;
     }
@@ -251,7 +226,7 @@ fn list(c: &Connection, u: &Value, team_id: Option<i64>) -> Result<Value> {
     let team = team_id.unwrap_or_default();
     let mut scopes = json!({});
     let models = priced_models(c)?;
-    if portal::site(c)?["features"]["teams"] == true {
+    if site::published(c)?["features"]["teams"] == true {
         for payer in team_payers(c, uid, team, 0)? {
             let grp = effective_group(c, &payer)?;
             scopes[payer["team_id"].to_string()] =
@@ -272,7 +247,7 @@ fn list(c: &Connection, u: &Value, team_id: Option<i64>) -> Result<Value> {
         {
             let mut item = crate::catalog::info(group);
             apply_user_rate(c, &mut item, uid)?;
-            portal::preserve_large_ids(&mut item, &["id"]);
+            api_fields::preserve_large_ids(&mut item, &["id"]);
             item["key_access"] = group["key_access"].clone();
             item["models"] = json!(models(group)?);
             choices.push(item);
@@ -332,14 +307,14 @@ fn list(c: &Connection, u: &Value, team_id: Option<i64>) -> Result<Value> {
         for field in ["allowed_ips", "allowed_models"] {
             k[field] = decode(&k[field], json!([]));
         }
-        portal::preserve_large_ids(&mut k, &["id", "route_group_id"]);
+        api_fields::preserve_large_ids(&mut k, &["id", "route_group_id"]);
         out.push(k);
     }
     let available = models(&g)?;
     Ok(
         json!({"stats":{"total":out.len(),"active":active,"cost_today":cost_today,"cost_all":total},"keys":out,
       "available_models":available,"group":g["name"],"group_models":available,"owner":u["email"],
-      "project":portal::project(uid),"team_scopes":scopes,"route_groups":choices}),
+      "project":site::personal_project(uid),"team_scopes":scopes,"route_groups":choices}),
     )
 }
 pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Result<Value> {
@@ -398,11 +373,11 @@ fn issue(
             event(c, uid, "创建密钥", &id.to_string())?;
         }
         let mut item = json!({"name":name,"key":key,"id":id});
-        portal::preserve_large_ids(&mut item, &["id"]);
+        api_fields::preserve_large_ids(&mut item, &["id"]);
         items.push(item);
     }
     let mut result = json!({"ok":true,"count":count,"id":items[0]["id"],"key":items[0]["key"]});
-    portal::preserve_large_ids(&mut result, &["id"]);
+    api_fields::preserve_large_ids(&mut result, &["id"]);
     result["keys"] = Value::Array(items);
     Ok(result)
 }
@@ -504,7 +479,7 @@ fn change(c: &Connection, cx: &Call, uid: i64, path: &[&str], actor: Option<i64>
                         .as_i64()
                         .ok_or_else(|| Error::forbidden("团队成员资格已失效"))?;
                     if status == "active" {
-                        if portal::site(tx)?["features"]["teams"] != true {
+                        if site::published(tx)?["features"]["teams"] != true {
                             return Err(Error::forbidden("团队功能已关闭"));
                         }
                         if rec["route_group_id"] != require_team_group(tx, uid, mid)? {

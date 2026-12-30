@@ -110,7 +110,7 @@ fn assign(c: &Connection, uid: i64, actor: i64, b: &Value) -> Result<Value> {
         return Err(Error::bad("只能向启用的普通账号分配岗位"));
     }
     let current = access(c, uid)?;
-    if current["revision"].as_i64() != portal::record_id(&b["revision"]) {
+    if current["revision"].as_i64() != api_fields::record_id(&b["revision"]) {
         return Err(Error::conflict("授权已变更，请刷新"));
     }
     let next = int(&current["revision"])
@@ -228,7 +228,7 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
                 [json!(ids).to_string()])? {
             let owner = int(&key["user_id"]);
             key.as_object_mut().unwrap().remove("user_id");
-            portal::preserve_large_ids(&mut key, &["id"]);
+            api_fields::preserve_large_ids(&mut key, &["id"]);
             by_owner.entry(owner).or_default().push(key);
         }
         reviewer(&tx, actor)?
@@ -241,7 +241,7 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
             for k in ["id", "email", "status", "role"] {
                 a[k] = u[k].clone();
             }
-            portal::preserve_large_ids(&mut a, &["id", "revision"]);
+            api_fields::preserve_large_ids(&mut a, &["id", "revision"]);
             items.push(a);
         } else {
             let keys = by_owner.remove(&uid).unwrap_or_default();
@@ -253,7 +253,7 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
                 "group_id":u["effective_id"],"status":u["status"],"keys":keys,
                 "signup_group":u["signup_group"],"signup_limits":decode(&u["signup_limits"],Value::Null),
                 "eligible":u["role"]=="user"&&decode(&u["profiles"],json!([]))==json!([])&&uid!=actor,"version":version});
-            portal::preserve_large_ids(&mut item, &["id", "group_id", "signup_group"]);
+            api_fields::preserve_large_ids(&mut item, &["id", "group_id", "signup_group"]);
             items.push(item);
         }
     }
@@ -294,7 +294,7 @@ fn validate(c: &Connection, uid: i64, actor: i64, action: &str, expected: &str) 
 }
 fn submit(c: &Connection, u: &Value, b: &Value) -> Result<Value> {
     require(c, u, &["requests", "customers"])?;
-    let uid = portal::record_id(&b["target_id"]).ok_or_else(Error::missing)?;
+    let uid = api_fields::record_id(&b["target_id"]).ok_or_else(Error::missing)?;
     let actor = int(&u["id"]);
     let action = required(b, "action")?;
     let key = required(b, "version")?;
@@ -386,7 +386,7 @@ fn finance(c: &Connection, cx: &Call) -> Result<Value> {
         FROM orders WHERE status='completed' AND completed_at>=?1 AND (?2 IS NULL OR completed_at<?2)",params![since,until])?;
     tx.commit()?;
     for item in &mut items {
-        portal::preserve_large_ids(item, &["id", "user_id"]);
+        api_fields::preserve_large_ids(item, &["id", "user_id"]);
     }
     Ok(json!({"total":total,"items":items,"completed":completed}))
 }
@@ -427,10 +427,10 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
             )?;
             tx.commit()?;
             for item in &mut items {
-                portal::preserve_large_ids(item, &["id", "actor_id", "target_id", "reviewer"]);
+                api_fields::preserve_large_ids(item, &["id", "actor_id", "target_id", "reviewer"]);
             }
             let mut page = json!({"items":items,"total":total,"review":admin,"me":uid});
-            portal::preserve_large_ids(&mut page, &["me"]);
+            api_fields::preserve_large_ids(&mut page, &["me"]);
             Ok(page)
         }
         ("POST", ["requests", id, "decision"]) if admin => {
@@ -454,7 +454,7 @@ pub fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Val
         }
         ("POST", ["funds", "changes"]) => {
             let mut result = funds::submit(c, uid, b)?;
-            portal::preserve_large_ids(&mut result, &["id"]);
+            api_fields::preserve_large_ids(&mut result, &["id"]);
             Ok(result)
         }
         ("POST", ["funds", "changes", id, "decision"]) if admin => {

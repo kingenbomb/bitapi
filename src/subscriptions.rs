@@ -223,7 +223,7 @@ pub fn preferences(c: &Connection, uid: i64, id: i64, b: &Value) -> Result<Value
         {
             return Err(Error::conflict("订阅或授权金额已变化，请刷新后确认"));
         }
-        if auto && sub["auto_renew"] != 1 && portal::site(tx)?["features"]["purchases"] != true {
+        if auto && sub["auto_renew"] != 1 && site::published(tx)?["features"]["purchases"] != true {
             return Err(Error::conflict("站点暂停续费授权"));
         }
         tx.execute(
@@ -255,7 +255,7 @@ fn renew(c: &Connection, id: i64, at: i64) -> Result<()> {
     let anchor = int(&sub["anchor"]);
     let end = boundary(anchor, months(anchor, start)? + int(&sub["spec"]["months"]))?;
     let price = num(&sub["spec"]["price"]);
-    let reason = if portal::site(c)?["features"]["purchases"] != true {
+    let reason = if site::published(c)?["features"]["purchases"] != true {
         Some("站点暂停购买和续费")
     } else if scalar(
         c,
@@ -366,7 +366,7 @@ pub fn plans(c: &Connection, u: &Value) -> Result<Value> {
         let exp = int(&u["plan_expires_at"]);
         json!({"name":plan["name"],"group_id":plan["group_id"],"expires_at":exp,"active":exp==0||exp>now()})
     };
-    portal::preserve_large_ids(&mut v["current"], &["group_id"]);
+    api_fields::preserve_large_ids(&mut v["current"], &["group_id"]);
     Ok(v)
 }
 pub fn purchase(_c: &Connection, _uid: i64, _b: &Value) -> Result<Value> {

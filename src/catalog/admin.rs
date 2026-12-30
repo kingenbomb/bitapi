@@ -24,7 +24,7 @@ pub(crate) fn history(c: &Connection, cx: &Call) -> Result<Value> {
         ],
     )?;
     for item in &mut changes {
-        portal::preserve_large_ids(item, &["id", "actor_id"]);
+        api_fields::preserve_large_ids(item, &["id", "actor_id"]);
         for k in ["before", "after"] {
             let raw = item
                 .as_object_mut()
@@ -32,7 +32,7 @@ pub(crate) fn history(c: &Connection, cx: &Call) -> Result<Value> {
                 .remove(&format!("{k}_json"))
                 .unwrap_or_default();
             item[k] = decode(&raw, Value::Null);
-            portal::preserve_large_ids(&mut item[k], &["group_id", "excluded_groups"]);
+            api_fields::preserve_large_ids(&mut item[k], &["group_id", "excluded_groups"]);
         }
     }
     Ok(json!({"changes":changes}))
@@ -232,7 +232,7 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
     hash.update(json!([options, prices, references, policies[model]["revision"]]).to_string());
     hash.update(details);
     for group in &mut groups {
-        portal::preserve_large_ids(group, &["id"]);
+        api_fields::preserve_large_ids(group, &["id"]);
     }
     Ok(
         json!({"channels":options,"groups":groups,"prices":prices.len(),"references":references,"rename_locked":rename_locked,
@@ -375,7 +375,7 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
             "SELECT models,model_map FROM channels WHERE name=?",
             [channel],
         )?;
-        let mut models = keys::list_values(&decode(&raw["models"], json!([])))?;
+        let mut models = api_fields::list_values(&decode(&raw["models"], json!([])))?;
         let mut mapping = decode(&raw["model_map"], json!({}));
         let map = mapping.as_object_mut().ok_or_else(Error::internal)?;
         match action {
@@ -567,7 +567,7 @@ fn grants(
 ) -> Result<(Vec<i64>, Vec<String>)> {
     let mut updates = BTreeMap::new();
     for edit in edits {
-        let id = portal::record_id(&edit["id"]).ok_or_else(|| Error::bad("请检查分组授权"))?;
+        let id = api_fields::record_id(&edit["id"]).ok_or_else(|| Error::bad("请检查分组授权"))?;
         let allow = edit["allowed"]
             .as_bool()
             .ok_or_else(|| Error::bad("请检查分组授权"))?;
@@ -580,7 +580,7 @@ fn grants(
     for group in groups(c)? {
         let id = int(&group["id"]);
         let current = &group["supported_models"];
-        let mut names = keys::list_values(current)?;
+        let mut names = api_fields::list_values(current)?;
         match action {
             Mapping::Remove(ids) => names.retain(|name| !ids.contains(name.as_str())),
             Mapping::Save(from, name) => {
@@ -670,7 +670,7 @@ fn move_prices(c: &Connection, from: &str, to: &str, uid: i64) -> Result<()> {
 
 pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
     let name = required(b, "model")?;
-    let aid = portal::record_id(&b["account_id"]).unwrap_or(0);
+    let aid = api_fields::record_id(&b["account_id"]).unwrap_or(0);
     let add = b["allowed"]
         .as_bool()
         .ok_or_else(|| Error::bad("请选择是否映射此模型"))?;
@@ -951,7 +951,7 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         }
         let id = record(tx, name, uid, old, Some(&next))?;
         let current = channels::load(tx)?;
-        if keys::list_values(&next["disabled_channels"])?
+        if api_fields::list_values(&next["disabled_channels"])?
             .iter()
             .any(|n| {
                 !current

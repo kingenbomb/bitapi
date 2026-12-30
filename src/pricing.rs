@@ -162,7 +162,7 @@ pub(crate) fn apply_links(c: &Connection, b: &Value, models: &Value, uid: i64) -
         let name = required(edit, "model")?;
         let source = book.links.get(name).map(String::as_str);
         if source.is_some() {
-            let gid = crate::portal::record_id(&edit["group_id"])
+            let gid = crate::api_fields::record_id(&edit["group_id"])
                 .filter(|id| groups.iter().any(|g| g["id"] == *id))
                 .ok_or_else(|| Error::bad("请选择有效分组"))?;
             if rate(c, &book, name, gid)?.is_null() {
@@ -211,7 +211,7 @@ fn targets_in(c: &Connection, b: &Value) -> Result<Value> {
     let policies = crate::channels::policies(c)?;
     let mut catalog = std::collections::BTreeSet::new();
     for ch in crate::channels::load(c)? {
-        catalog.extend(crate::keys::list_values(&ch["models"])?);
+        catalog.extend(crate::api_fields::list_values(&ch["models"])?);
     }
     catalog.extend(
         policies
@@ -243,7 +243,7 @@ fn targets_in(c: &Connection, b: &Value) -> Result<Value> {
             names.insert(text(&rule["model_pattern"]).to_owned());
         }
     }
-    let requested = crate::keys::list_values(&b["models"])?;
+    let requested = crate::api_fields::list_values(&b["models"])?;
     if requested.len() > 1000 {
         return Err(Error::bad("每次最多预览 1000 个模型"));
     }
@@ -1034,7 +1034,7 @@ fn validate_windows(windows: &Value) -> Result<()> {
 fn group_id(b: &Value) -> Result<Option<i64>> {
     b.get("group_id")
         .filter(|id| !id.is_null())
-        .map(|id| crate::portal::record_id(id).ok_or_else(|| Error::bad("请选择有效分组")))
+        .map(|id| crate::api_fields::record_id(id).ok_or_else(|| Error::bad("请选择有效分组")))
         .transpose()
 }
 
@@ -1313,7 +1313,7 @@ fn removal(c: &Connection, book: &PriceBook, b: &Value) -> Result<(BTreeSet<i64>
         .ok_or_else(|| Error::bad("请选择需要删除的定价"))?;
     let mut ids = BTreeSet::new();
     for entry in selection {
-        let id = crate::portal::record_id(entry)
+        let id = crate::api_fields::record_id(entry)
             .filter(|id| *id > 0)
             .ok_or_else(|| Error::bad("定价编号无效"))?;
         if !ids.insert(id) {
@@ -1365,7 +1365,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
             .filter(|x| gid == 0 || int(&x["group_id"]) == gid)
             .cloned()
             .map(|mut row| {
-                crate::portal::preserve_large_ids(&mut row, &["id", "group_id"]);
+                crate::api_fields::preserve_large_ids(&mut row, &["id", "group_id"]);
                 row
             })
             .collect::<Vec<_>>();
@@ -1387,7 +1387,7 @@ pub(crate) fn handle(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Resu
                     record_link(tx, uid, name, old.links.get(name).map(String::as_str), None)?;
                 }
                 let mut result = json!({"ok":true,"id":id,"version":list(tx)?.version()});
-                crate::portal::preserve_large_ids(&mut result, &["id"]);
+                crate::api_fields::preserve_large_ids(&mut result, &["id"]);
                 Ok(result)
             }
             ("DELETE", []) => {
@@ -1488,7 +1488,7 @@ fn preview(c: &Connection, b: &Value) -> Result<Value> {
         rule["group_id"].as_i64()
     };
     let impacts = price_impacts(c, b, &old, &new, scope)?;
-    crate::portal::preserve_large_ids(&mut prev, &["id", "group_id"]);
+    crate::api_fields::preserve_large_ids(&mut prev, &["id", "group_id"]);
     Ok(json!({"impacts":impacts,"version":old.version(),"previous":prev}))
 }
 
@@ -1502,7 +1502,7 @@ fn price_impacts(
     let mut names = BTreeSet::new();
     let (channels, access) = crate::pool::ModelAccess::snapshot(c)?;
     for ch in &channels {
-        names.extend(crate::keys::list_values(&ch["models"])?);
+        names.extend(crate::api_fields::list_values(&ch["models"])?);
     }
     let at = preview_time(b)?;
     let u = sample(b)?;

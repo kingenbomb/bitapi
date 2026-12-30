@@ -29,7 +29,8 @@ pub(crate) fn upgrade_native_messages(tx: &Connection) -> Result<()> {
     {
         return Ok(());
     }
-    let mut disabled = crate::keys::list_values(&setting(tx, "disabled_channels", json!([]))?)?;
+    let mut disabled =
+        crate::api_fields::list_values(&setting(tx, "disabled_channels", json!([]))?)?;
     for row in names {
         let name = required(&row, "name")?.to_owned();
         if !disabled.contains(&name) {

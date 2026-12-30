@@ -55,7 +55,7 @@ fn version(item: &Value) -> i64 {
 
 pub fn members(c: &Connection, u: &Value, mark: Option<&Value>) -> Result<Value> {
     let uid = int(&u["id"]);
-    if portal::site(c)?["features"]["announcements"] != true {
+    if site::published(c)?["features"]["announcements"] != true {
         return if mark.is_some() {
             Err(Error::forbidden("公告已关闭"))
         } else {
@@ -65,7 +65,7 @@ pub fn members(c: &Connection, u: &Value, mark: Option<&Value>) -> Result<Value>
     let group = keys::effective_group(c, u)?;
     let mut list = visible(c, true, group["id"].as_i64())?;
     if let Some(body) = mark {
-        let ids = keys::list_values(&body["ids"])?;
+        let ids = api_fields::list_values(&body["ids"])?;
         // Versioned reads refer to exactly one displayed notice. Legacy ids
         // and the explicit read-all action still target the current list.
         let expected = match body.get("version") {
@@ -248,7 +248,7 @@ fn overview(c: &Connection) -> Result<Value> {
                 .ok_or_else(Error::internal)?;
             item["user_count"] = count["user_count"].clone();
             item["read_count"] = count["read_count"].clone();
-            portal::preserve_large_ids(item, &["group_id"]);
+            api_fields::preserve_large_ids(item, &["group_id"]);
         }
     }
     Ok(json!({"announcements":items}))
@@ -324,7 +324,7 @@ pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<
                 item["group_id"] = Value::Null;
             } else {
                 item["group_id"] = json!(
-                    portal::record_id(&item["group_id"])
+                    api_fields::record_id(&item["group_id"])
                         .ok_or_else(|| Error::bad("目标分组无效"))?
                 );
             }
@@ -341,7 +341,7 @@ pub fn manage(c: &Connection, cx: &Call, user: &Value, path: &[&str]) -> Result<
         tx.execute("INSERT INTO site_versions(domain,object_id,actor,at,action,snapshot) VALUES('notice',?,?,?,?,?)",
             params![text(&item["id"]),uid,at,action,item.to_string()])?;
         put_setting(tx, "announcements", &json!(items))?;
-        portal::preserve_large_ids(&mut item, &["group_id"]);
+        api_fields::preserve_large_ids(&mut item, &["group_id"]);
         Ok(json!({"ok":true,"announcement":item}))
     })
 }

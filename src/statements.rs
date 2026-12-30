@@ -85,7 +85,7 @@ fn native_progress(raw: &Value) -> Option<Value> {
         .as_i64()
         .or_else(|| text(&v["account_id"]).parse().ok())
     {
-        out["account_id"] = if id.unsigned_abs() >= 1 << 53 {
+        out["account_id"] = if api_fields::needs_id_text(id) {
             json!(id.to_string())
         } else {
             json!(id)
@@ -274,7 +274,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         }
     }
     for row in &mut items {
-        portal::preserve_large_ids(
+        api_fields::preserve_large_ids(
             row,
             &[
                 "id",
@@ -289,7 +289,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         );
         if let Some(batches) = row.get_mut("batches").and_then(Value::as_array_mut) {
             for batch in batches {
-                portal::preserve_large_ids(batch, &["id"]);
+                api_fields::preserve_large_ids(batch, &["id"]);
             }
         }
     }
@@ -320,7 +320,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
                     }
                     if receipt["kind"] == "recharge" {
                         row["ledger_id"] = receipt["ledger_id"].clone();
-                        portal::preserve_large_ids(row, &["ledger_id"]);
+                        api_fields::preserve_large_ids(row, &["ledger_id"]);
                     }
                 }
             }
@@ -382,10 +382,10 @@ pub fn queue(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
         Ok((total, items))
     })?;
     for item in &mut items {
-        portal::preserve_large_ids(item, &["id"]);
+        api_fields::preserve_large_ids(item, &["id"]);
     }
     let mut result = json!({"actor":actor,"total":total,"items":items});
-    portal::preserve_large_ids(&mut result, &["actor"]);
+    api_fields::preserve_large_ids(&mut result, &["actor"]);
     Ok(result)
 }
 
@@ -520,8 +520,8 @@ pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {
         for k in ["meta", "idem_key", "redeemed_id", "linked"] {
             r.as_object_mut().unwrap().remove(k);
         }
-        portal::preserve_large_ids(r, &["id", "user_id"]);
-        portal::preserve_large_ids(
+        api_fields::preserve_large_ids(r, &["id", "user_id"]);
+        api_fields::preserve_large_ids(
             &mut refs,
             &[
                 "source_user_id",
@@ -652,10 +652,10 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
     for v in &mut items {
         if subs {
             *v = subscriptions::describe(&tx, v.take(), now)?;
-            portal::preserve_large_ids(&mut v["spec"], &["service_id"]);
+            api_fields::preserve_large_ids(&mut v["spec"], &["service_id"]);
             if let Some(periods) = v["periods"].as_array_mut() {
                 for period in periods {
-                    portal::preserve_large_ids(
+                    api_fields::preserve_large_ids(
                         period,
                         &["id", "subscription_id", "ledger_id", "version_id"],
                     );
@@ -663,11 +663,11 @@ pub fn commerce(c: &Connection, cx: &Call) -> Result<Value> {
             }
             if let Some(records) = v["records"].as_array_mut() {
                 for record in records {
-                    portal::preserve_large_ids(record, &["period_id"]);
+                    api_fields::preserve_large_ids(record, &["period_id"]);
                 }
             }
         }
-        portal::preserve_large_ids(
+        api_fields::preserve_large_ids(
             v,
             &[
                 "id",

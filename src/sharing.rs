@@ -190,7 +190,7 @@ fn items(c: &Connection, uid: Option<i64>, limit: i64) -> Result<Vec<Value>> {
             && id.to_string() == text(&r["shared_by"])
         {
             r["shared_by"] = json!(id);
-            portal::preserve_large_ids(r, &["shared_by"]);
+            api_fields::preserve_large_ids(r, &["shared_by"]);
         }
     }
     Ok(records)
