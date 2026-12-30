@@ -1,5 +1,5 @@
 use crate::storage::Connection;
-use crate::{Call, Error, Result, api_fields, auth, channels, db::*, int, now, num, site, text};
+use crate::{Call, Error, Result, api_fields, auth, db::*, int, now, num, site, text};
 use ipnet::IpNet;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ fn available_in(
             continue;
         }
         for name in api_fields::list_values(&ch["models"])? {
-            if !channels::has(&ch["paused_models"], &name)
+            if !api_fields::has(&ch["paused_models"], &name)
                 && access.allows(g, text(&ch["name"]), &name)
             {
                 set.insert(name);

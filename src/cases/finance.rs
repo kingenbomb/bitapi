@@ -16,7 +16,7 @@ fn amount(b: &Value) -> Result<Decimal> {
 }
 fn use_mock(c: &Connection) -> Result<bool> {
     let list = setting(c, "payment_providers", json!(opt("PAYMENT_PROVIDERS", "")))?;
-    Ok(channels::has(&list, "mock") || text(&list).split(',').any(|s| s.trim() == "mock"))
+    Ok(api_fields::has(&list, "mock") || text(&list).split(',').any(|s| s.trim() == "mock"))
 }
 fn plan(c: &Connection, r: &Value, mut n: Decimal, freeze: bool) -> Result<()> {
     let uid = int(&r["user_id"]);
@@ -248,7 +248,7 @@ pub(super) fn execute(c: &Connection, uid: i64, cid: i64, b: &Value) -> Result<V
     let action = required(b, "action")?;
     let query = action == "query";
     let lines = checked(c, uid, true, cid, action, |tx, a, r| {
-        if r["kind"] != "refund" || !channels::has(&a.rights, "execute_case") {
+        if r["kind"] != "refund" || !api_fields::has(&a.rights, "execute_case") {
             return Err(denied());
         }
         if r["state"] == "refunded" {
@@ -365,7 +365,7 @@ pub(super) fn execute(c: &Connection, uid: i64, cid: i64, b: &Value) -> Result<V
 
 /// Register a bank-side case. An unmatched statement is visible to staff only.
 pub(super) fn register(c: &Connection, a: &Access, b: &Value) -> Result<i64> {
-    if !a.staff || !channels::has(&a.rights, "prepare_case") {
+    if !a.staff || !api_fields::has(&a.rights, "prepare_case") {
         return Err(denied());
     }
     let kind = required(b, "kind")?;

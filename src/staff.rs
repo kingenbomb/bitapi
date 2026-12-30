@@ -53,12 +53,12 @@ fn access_fields(row: &Value) -> Value {
     let denied = decode(&row["denied"], json!([]));
     let mut available = BTreeSet::new();
     for (name, grants) in PROFILES {
-        if channels::has(&profiles, name) && denied.is_array() {
+        if api_fields::has(&profiles, name) && denied.is_array() {
             available.extend(
                 grants
                     .iter()
                     .copied()
-                    .filter(|g| !channels::has(&denied, g)),
+                    .filter(|g| !api_fields::has(&denied, g)),
             );
         }
     }
@@ -74,7 +74,7 @@ pub fn permissions(c: &Connection, user: &Value) -> Result<Value> {
 }
 pub fn require(c: &Connection, u: &Value, keys: &[&str]) -> Result<()> {
     let p = permissions(c, u)?;
-    if keys.iter().any(|k| !channels::has(&p, k)) {
+    if keys.iter().any(|k| !api_fields::has(&p, k)) {
         return Err(Error::forbidden("缺少操作权限"));
     }
     Ok(())

@@ -12,6 +12,9 @@ pub fn num(v: &Value) -> f64 {
 pub fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
+pub fn has(list: &Value, s: &str) -> bool {
+    list.as_array().is_some_and(|a| a.iter().any(|x| x == s))
+}
 pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     let value = text(&v[key]).trim();
     if value.is_empty() {

@@ -1,6 +1,6 @@
 //! Registration challenge delivery. Previews construct a signed request locally
 //! but never execute it or return the credential to the browser.
-use crate::{Error, Result, auth, channels, int, required, text};
+use crate::{Error, Result, auth, int, outbound, required, text};
 use axum::http::header;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -18,15 +18,15 @@ pub(crate) fn validate(cfg: &Value, active: bool) -> Result<()> {
     }
     let url = text(&cfg["sms_url"]);
     if !url.is_empty() {
-        let endpoint = channels::base(url)?;
+        let endpoint = outbound::base(url)?;
         if endpoint.scheme() != "https"
             || endpoint.port() == Some(0)
             || endpoint
                 .host_str()
                 .is_none_or(|h| h.trim_end_matches('.') == "localhost")
             || match endpoint.host() {
-                Some(url::Host::Ipv4(a)) => !channels::public(a.into()),
-                Some(url::Host::Ipv6(a)) => !channels::public(a.into()),
+                Some(url::Host::Ipv4(a)) => !outbound::public(a.into()),
+                Some(url::Host::Ipv6(a)) => !outbound::public(a.into()),
                 _ => false,
             }
         {
@@ -212,7 +212,7 @@ pub(crate) async fn send(
     code: &str,
 ) -> Result<bool> {
     let req = build(client, cfg, phone, code)?;
-    let client = channels::public_client(req.url()).await?;
+    let client = outbound::public_client(req.url()).await?;
     let fail = || Error::upstream("短信网关请求失败");
     let mut res = client.execute(req).await.map_err(|_| fail())?;
     if !res.status().is_success() {

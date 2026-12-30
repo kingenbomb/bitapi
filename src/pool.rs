@@ -1136,7 +1136,7 @@ fn options(c: &Connection) -> Result<Value> {
             "account"
         };
         let opt=channels.entry(name.to_owned()).or_insert_with(||json!({"name":name,"loaded":false,"models":[],"capabilities":[],"can_proxy":false,"pool_kinds":[]}));
-        if !channels::has(&opt["pool_kinds"], kind) {
+        if !api_fields::has(&opt["pool_kinds"], kind) {
             opt["pool_kinds"].as_array_mut().unwrap().push(json!(kind));
         }
     }
@@ -2785,7 +2785,7 @@ pub(crate) fn handle(
             if ch["type"] == "gpt" {
                 let mut catalog = native::catalog(c, id()?)?;
                 if let Some(items) = catalog["models"].as_array_mut() {
-                    items.retain(|item| channels::has(&ch["models"], text(&item["id"])));
+                    items.retain(|item| api_fields::has(&ch["models"], text(&item["id"])));
                 }
                 return Ok(catalog);
             }
@@ -2840,7 +2840,7 @@ pub(crate) fn handle(
             let ch = test_channel(tx, aid, &Value::Null)?;
             let model = required(&cx.body, "model")?;
             let interval = int(&cx.body["interval_seconds"]);
-            if !channels::has(&ch["models"], model) || !(300..=2592000).contains(&interval) {
+            if !api_fields::has(&ch["models"], model) || !(300..=2592000).contains(&interval) {
                 return Err(Error::bad("请检查测试模型和间隔"));
             }
             tx.execute("INSERT INTO pool_test_plans(account_id,model,interval_seconds,enabled,next_run) VALUES(?,?,?,?,?)
@@ -2887,7 +2887,7 @@ pub(crate) fn handle(
             if let Some(restored) = cx.body["restore_models"].as_object()
                 && restored
                     .keys()
-                    .any(|name| !channels::has(&data["account"]["models"], name))
+                    .any(|name| !api_fields::has(&data["account"]["models"], name))
             {
                 return Err(Error::bad("重新添加的型号必须在本次账号映射中"));
             }

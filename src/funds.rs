@@ -114,8 +114,8 @@ fn check(c: &Connection, uid: i64, actor: i64, row: &Value) -> Result<()> {
                 || model.chars().count() > 200
                 || !channels::load(c)?.iter().any(|r| {
                     r["disabled"] == false
-                        && channels::has(&r["models"], model)
-                        && !channels::has(&r["paused_models"], model)
+                        && api_fields::has(&r["models"], model)
+                        && !api_fields::has(&r["paused_models"], model)
                 }))
         {
             return Err(Error::conflict("请填写已启用的模型 ID"));

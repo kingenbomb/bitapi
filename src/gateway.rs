@@ -797,8 +797,8 @@ fn visit_routes<T: std::borrow::Borrow<Value>>(
                 && (r["type"] != "gpt" || matches!(kind, "chat" | "compact"))
                 && (kind == "chat" || !channels::native_chat_protocol(text(&r["type"])))
                 && (int(&r["shared_key"]) == 0 || (allow_shared && sharing::supports_protocol(r)))
-                && channels::has(&r["models"], model)
-                && !channels::has(&r["paused_models"], model)
+                && api_fields::has(&r["models"], model)
+                && !api_fields::has(&r["paused_models"], model)
         })
         .collect::<Vec<_>>();
     // Circuit gating happens only after account eligibility is known, so an
@@ -1163,7 +1163,7 @@ fn injected_routes_read_quota_once_after_the_first_eligible_limited_key() -> Res
 
 async fn route_client(app: &App, route: &Route) -> Result<reqwest::Client> {
     if route.shared {
-        channels::public_client(&channels::base(&route.url)?).await
+        outbound::public_client(&outbound::base(&route.url)?).await
     } else {
         proxies::client(app, &route.proxy)
     }
@@ -2133,7 +2133,7 @@ async fn native_chat_request(app: &App, r: &Route, body: &Value) -> Result<reqwe
     } else {
         "generateContent"
     };
-    let mut url = channels::base(&r.base)?;
+    let mut url = outbound::base(&r.base)?;
     url.path_segments_mut()
         .map_err(|_| Error::bad("Gemini 上游地址无效"))?
         .pop_if_empty()
@@ -3761,7 +3761,7 @@ async fn prepare_playground(app: &App, cx: &mut Call, user: Value) -> Result<()>
             payload["n"] = json!(count);
             if kind == "image" {
                 if let Some(fmt) = body["output_format"].as_str() {
-                    if !channels::has(&item["formats"], fmt) {
+                    if !api_fields::has(&item["formats"], fmt) {
                         return Err(Error::bad("不支持所选格式"));
                     }
                     payload["output_format"] = json!(fmt);
@@ -3777,7 +3777,7 @@ async fn prepare_playground(app: &App, cx: &mut Call, user: Value) -> Result<()>
                 }
             } else {
                 if let Some(spec) = body["video_spec"].as_str() {
-                    if !channels::has(&item["video_specs"], spec) {
+                    if !api_fields::has(&item["video_specs"], spec) {
                         return Err(Error::bad("视频规格无效"));
                     }
                     let (size, seconds) = spec

@@ -46,13 +46,13 @@ fn inherited_models(ch: &Value) -> impl Iterator<Item = &str> {
 // private mapping. The client does not receive the site's upstream names.
 fn choices(ch: &Value) -> impl Iterator<Item = &str> {
     inherited_models(ch)
-        .filter(|m| channels::chat_model(ch, m) && !channels::has(&ch["paused_models"], m))
+        .filter(|m| channels::chat_model(ch, m) && !api_fields::has(&ch["paused_models"], m))
 }
 fn allowed(rules: &Value, ch: &Value) -> bool {
     supported(ch)
         && (int(&ch["shared_key"]) != 0
             || rules["channels"] == json!([])
-            || channels::has(&rules["channels"], text(&ch["name"])))
+            || api_fields::has(&rules["channels"], text(&ch["name"])))
 }
 pub fn plugins(c: &Connection) -> Result<Value> {
     let shared = if edition::plugin_enabled(c, "shared-key")? {
@@ -250,7 +250,7 @@ impl Donation {
             .unwrap_or(base);
         if !endpoint.is_empty()
             && (endpoint.len() > 2048
-                || channels::base(endpoint)?.scheme() != "https"
+                || outbound::base(endpoint)?.scheme() != "https"
                 || endpoint
                     .chars()
                     .any(|x| x.is_control() || x.is_whitespace())
@@ -275,7 +275,7 @@ impl Donation {
         if rules["enabled"] != true {
             return Err(Error::bad("共享功能未开启"));
         }
-        if channels::has(&setting(c, "disabled_channels", json!([]))?, &self.name) {
+        if api_fields::has(&setting(c, "disabled_channels", json!([]))?, &self.name) {
             return Err(Error::bad("渠道已下线"));
         }
         let identity = channels::import_identity(c, &self.name, &self.key, false)?;
@@ -332,8 +332,8 @@ impl Donation {
         }
         let alias = format!("shared/{}/{model}", self.name);
         if ch.is_some_and(|c| {
-            channels::has(&c["paused_models"], &alias)
-                || channels::has(&c["models"], &alias)
+            api_fields::has(&c["paused_models"], &alias)
+                || api_fields::has(&c["models"], &alias)
                     && mapped(c, &alias) != model
                     && c["model_map"][&alias].is_string()
         }) {
@@ -365,7 +365,7 @@ impl Donation {
             verified.iter().map(|(a, m)| (a, m)).collect();
         if shared {
             for alias in &models {
-                if prior.is_some_and(|ch| channels::has(&ch["models"], alias)) {
+                if prior.is_some_and(|ch| api_fields::has(&ch["models"], alias)) {
                     continue;
                 }
                 if scalar(
@@ -473,7 +473,7 @@ impl Probe {
         let client = if ch.is_some_and(|c| int(&c["shared_key"]) == 0) {
             app.client.clone()
         } else {
-            channels::public_client(&channels::base(base)?).await?
+            outbound::public_client(&outbound::base(base)?).await?
         };
         Ok(Self {
             client,

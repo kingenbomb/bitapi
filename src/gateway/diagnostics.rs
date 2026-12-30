@@ -1245,11 +1245,11 @@ async fn select(
                         return Ok(ProbePlan::no_model());
                     };
                     id.to_owned()
-                } else if !channels::has(&ch["models"], &requested)
+                } else if !api_fields::has(&ch["models"], &requested)
                     || !channels::chat_model(&ch, &requested)
                 {
                     return Err(Error::bad("该渠道不支持此模型"));
-                } else if channels::has(&ch["paused_models"], &requested) {
+                } else if api_fields::has(&ch["paused_models"], &requested) {
                     return Err(Error::bad("该模型已暂停"));
                 } else {
                     requested
@@ -1561,8 +1561,8 @@ pub(super) fn check_probe(
             let plugin = current["provider_states"].get(text(&mount["type"]));
             channels::normalize_probe(tx, &mut mount, plugin)?;
             if (online_only && mount["disabled"] == true)
-                || !channels::has(&mount["models"], model)
-                || channels::has(&mount["paused_models"], model)
+                || !api_fields::has(&mount["models"], model)
+                || api_fields::has(&mount["paused_models"], model)
                 || !probe_source_matches(tx, mount, &current, r, model, audience)?
             {
                 return Err(conflict());
@@ -1573,7 +1573,7 @@ pub(super) fn check_probe(
     let rule = &channels::policies_for(tx, &[model])?[model];
     if rule["deleted"] == true
         || channels::model_paused(rule, &r.name)
-        || (online_only && channels::has(&setting(tx, "disabled_channels", json!([]))?, &r.name))
+        || (online_only && api_fields::has(&setting(tx, "disabled_channels", json!([]))?, &r.name))
     {
         return Err(conflict());
     }

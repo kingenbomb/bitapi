@@ -108,7 +108,7 @@ fn responders(c: &Connection) -> Result<Vec<i64>> {
         [],
     )? {
         let perms = staff::permissions(c, &u)?;
-        if channels::has(&perms, "respond") && channels::has(&perms, "incidents") {
+        if api_fields::has(&perms, "respond") && api_fields::has(&perms, "incidents") {
             result.push(int(&u["id"]))
         }
     }
@@ -221,11 +221,11 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     }
     for v in &mut items {
         v["timeline"] = Value::Array(timelines.remove(&int(&v["id"])).unwrap_or_default());
-        if channels::has(&p, "publish") {
+        if api_fields::has(&p, "publish") {
             v["preview"] = json!(publication(&tx, text(&v["model"]))?)
         }
     }
-    let people = if channels::has(&p, "respond") {
+    let people = if api_fields::has(&p, "respond") {
         responders(&tx)?
     } else {
         vec![]
@@ -261,7 +261,7 @@ fn traces(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     }
     let data = reports::usage(c, &call, None)?;
     let mut sums = summary(&data["totals"]);
-    let amounts = channels::has(&p, "amounts");
+    let amounts = api_fields::has(&p, "amounts");
     if amounts {
         sums["amount"] = data["totals"]["actual_cost"].clone()
     }
@@ -292,7 +292,7 @@ fn traces(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         ] {
             row[k] = snap[k].clone()
         }
-        if channels::has(&p, "services") {
+        if api_fields::has(&p, "services") {
             row["account_id"] = v["upstream_account_id"].clone();
             if let Some(exact) = v.get("upstream_account_id_str") {
                 row["account_id_str"] = exact.clone();
@@ -354,7 +354,7 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
                 .filter_map(|v| stored.get(&int(&v["id"])))
                 .sum::<i64>();
         for model in channel_models(&ch) {
-            if channels::has(&ch["paused_models"], model) {
+            if api_fields::has(&ch["paused_models"], model) {
                 continue;
             }
             let pair = (name.to_string(), model.to_string());
@@ -377,7 +377,7 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         .progress
         .is_some();
     let mut out = json!({"items":items,"running":running,"interval":cfg["interval"],"max_bytes":audio::limit(),"timeout":opt("SEND_TIMEOUT","120").parse::<i64>().unwrap_or(120),"slow_ms":slow(),"summary":sums});
-    if channels::has(&staff::permissions(c, u)?, "incidents") {
+    if api_fields::has(&staff::permissions(c, u)?, "incidents") {
         out["open"] = json!(scalar(
             c,
             "SELECT count(*) FROM service_incidents WHERE closed_at IS NULL",

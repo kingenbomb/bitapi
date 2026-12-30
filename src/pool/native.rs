@@ -870,7 +870,7 @@ pub(crate) fn probe_state(c: &Connection, id: i64, model: Option<&str>) -> Resul
     let meta = decode(&state["meta"].take(), json!({}));
     if let Some(model) = model {
         state["visible"] = json!(
-            channels::has(&decode(&models, json!([])), model)
+            api_fields::has(&decode(&models, json!([])), model)
                 && visible(&meta).iter().any(|id| id == model)
         );
     } else {

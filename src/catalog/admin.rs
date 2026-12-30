@@ -117,7 +117,7 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
     details.update(json!([model, groups]).to_string());
     let bound_channels: BTreeMap<_, _> = channels
         .iter()
-        .filter(|ch| channels::has(&ch["models"], model))
+        .filter(|ch| api_fields::has(&ch["models"], model))
         .map(|ch| (text(&ch["name"]), ch))
         .collect();
     let editable_channels: BTreeSet<_> = channels
@@ -189,7 +189,7 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
             serde_json::to_writer(&mut hash, &(name, &ch["models"], &ch["model_map"]))
                 .map_err(|_| Error::internal())?;
         }
-        let default = channels::has(ch.get("default_models").unwrap_or(&ch["models"]), model);
+        let default = api_fields::has(ch.get("default_models").unwrap_or(&ch["models"]), model);
         options.push(
             json!({"name":name,"type":ch["type"],"editable":editable(ch),"bound":bound,
             "default":default,"upstream":upstream(ch,model),"disabled":ch["disabled"],
@@ -294,7 +294,8 @@ pub(crate) fn restore_mappings(c: &Connection, b: &Value, models: &Value, uid: i
         .ok_or_else(|| Error::bad("请检查重新添加的型号"))?;
     let policies = channels::policies(c)?;
     for (name, revision) in entries {
-        if !channels::has(models, name) && !models.as_object().is_some_and(|m| m.contains_key(name))
+        if !api_fields::has(models, name)
+            && !models.as_object().is_some_and(|m| m.contains_key(name))
         {
             return Err(Error::bad("只能重新添加本次映射的对外模型"));
         }
@@ -351,7 +352,7 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
         if !editable(ch) {
             if let Mapping::Save(old, new) = action
                 && new != old
-                && channels::has(&ch["models"], old)
+                && api_fields::has(&ch["models"], old)
             {
                 return Err(Error::conflict(
                     "固定来源的模型 ID 不可修改，可编辑展示名或下架",
@@ -363,7 +364,7 @@ fn routes(c: &Connection, channels: &[Value], action: Mapping<'_>, edits: &[Valu
             let Mapping::Save(old, _) = action else {
                 return false;
             };
-            let current = channels::has(&ch["models"], old).then(|| upstream(ch, old));
+            let current = api_fields::has(&ch["models"], old).then(|| upstream(ch, old));
             *requested != current
         });
         if edit.is_none() && matches!(action,Mapping::Save(old,new) if new==old) {
@@ -544,7 +545,7 @@ pub(crate) fn sync_group(c: &Connection, group: &Value, uid: i64) -> Result<()> 
     let rules = channels::policies(c)?;
     let names = &group["supported_models"];
     for model in exceptions(&rules, group) {
-        if !channels::has(names, model) && keys::matches_name(names, model) {
+        if !api_fields::has(names, model) && keys::matches_name(names, model) {
             continue;
         }
         let mut next = rules[model].clone();
@@ -585,7 +586,7 @@ fn grants(
             Mapping::Remove(ids) => names.retain(|name| !ids.contains(name.as_str())),
             Mapping::Save(from, name) => {
                 let was_allowed = !channels::excluded(&old["excluded_groups"], &group);
-                let listed = channels::has(current, from);
+                let listed = api_fields::has(current, from);
                 let change = updates.remove(&id);
                 if name != from || change.is_some() {
                     names.retain(|v| v != from);
@@ -683,7 +684,10 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         let channels = channels::load(tx)?;
         let old = channels::policies(tx)?[name].clone();
         if old["deleted"] == true
-            || (old.is_null() && !channels.iter().any(|ch| channels::has(&ch["models"], name)))
+            || (old.is_null()
+                && !channels
+                    .iter()
+                    .any(|ch| api_fields::has(&ch["models"], name)))
         {
             return Err(Error::conflict("型号不存在，请刷新或先新增模型"));
         }
@@ -700,7 +704,7 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         {
             return Err(Error::conflict("Key 或模型已变化，请重新读取"));
         }
-        if !channels::has(&ch["models"], name) {
+        if !api_fields::has(&ch["models"], name) {
             return Err(Error::bad("请先在渠道中绑定该模型"));
         }
         let dest = upstream(ch, name);
@@ -783,7 +787,9 @@ pub(crate) fn remove(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         for &name in &names {
             if rules[name]["deleted"] == true
                 || (rules[name].is_null()
-                    && !channels.iter().any(|ch| channels::has(&ch["models"], name)))
+                    && !channels
+                        .iter()
+                        .any(|ch| api_fields::has(&ch["models"], name)))
             {
                 return Err(Error::conflict("模型已删除或改名，请刷新"));
             }
@@ -956,7 +962,7 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
             .any(|n| {
                 !current
                     .iter()
-                    .any(|ch| ch["name"] == *n && channels::has(&ch["models"], name))
+                    .any(|ch| ch["name"] == *n && api_fields::has(&ch["models"], name))
             })
         {
             return Err(Error::bad("暂停的渠道未绑定此模型"));
@@ -965,7 +971,8 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
             && (repl == name
                 || b["published"] == true
                 || !current.iter().any(|ch| {
-                    channels::has(&ch["models"], repl) && !channels::has(&ch["paused_models"], repl)
+                    api_fields::has(&ch["models"], repl)
+                        && !api_fields::has(&ch["paused_models"], repl)
                 }))
         {
             return Err(Error::bad("替代模型应已上架且绑定渠道"));

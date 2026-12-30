@@ -143,7 +143,7 @@ pub fn set(app: &App, c: &Connection, k: &str, v: &Value) -> Result<()> {
         }
         "site_url" | "epay_api_url" if v.is_string() => {
             if !s.is_empty() {
-                let url = channels::base(s)?;
+                let url = outbound::base(s)?;
                 if url.scheme() != "https" && k != "site_url" {
                     return Err(Error::bad("支付地址需要 HTTPS"));
                 }
@@ -230,7 +230,7 @@ pub fn channels(c: &Connection, kind: &str) -> Result<Vec<Value>> {
             if (edition::payment(&n).is_none() || edition::plugin_enabled(c, &n)?)
                 && (recharge || edition::payment(&n).is_none_or(|p| p.subscriptions()))
                 && ready(&d, &n)
-                && (allow.as_array().is_none_or(Vec::is_empty) || channels::has(allow, &n))
+                && (allow.as_array().is_none_or(Vec::is_empty) || api_fields::has(allow, &n))
             {
                 let label = methods().find(|v| v.0 == n).unwrap().1;
                 all.push(json!({"value":n,"label":label}));
@@ -336,7 +336,7 @@ pub(crate) fn save_rules(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         }
 
         for p in edition::current().payments {
-            if !p.subscriptions() && channels::has(&b["subscription_channels"], p.name()) {
+            if !p.subscriptions() && api_fields::has(&b["subscription_channels"], p.name()) {
                 return Err(Error::bad(format!("{}仅支持钱包充值", p.label())));
             }
         }

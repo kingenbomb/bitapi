@@ -215,7 +215,7 @@ async fn inspect(app: &App, dir: &Path, meta: &Value) -> Result<Value> {
             continue;
         }
         if !text(&p["base_url"]).is_empty()
-            && !channels::base(text(&p["base_url"])).is_ok_and(|u| u.scheme() == "https")
+            && !outbound::base(text(&p["base_url"])).is_ok_and(|u| u.scheme() == "https")
         {
             continue;
         }
@@ -253,7 +253,7 @@ fn publish(app: &App, c: &Connection, meta: &Value) -> Result<Value> {
         table[pkg] = meta.clone();
         table[pkg]["options"] = prev.get("options").cloned().unwrap_or(json!({}));
         if meta["mode"].is_string() {
-            if prev["gateway"] == true && !channels::has(&meta["details"]["hooks"], "onRequest") {
+            if prev["gateway"] == true && !api_fields::has(&meta["details"]["hooks"], "onRequest") {
                 return Err(Error::conflict("新版缺少网关请求入口"));
             }
             for k in ["enabled", "gateway"] {

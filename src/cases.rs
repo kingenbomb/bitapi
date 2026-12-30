@@ -93,13 +93,13 @@ impl Access {
         if !staff {
             kinds.extend(PERSONAL);
         } else {
-            if !channels::has(&rights, "desk") {
+            if !api_fields::has(&rights, "desk") {
                 return Err(denied());
             }
-            if channels::has(&rights, "tickets") {
+            if api_fields::has(&rights, "tickets") {
                 kinds.push("ticket");
             }
-            if channels::has(&rights, "care") && channels::has(&rights, "amounts") {
+            if api_fields::has(&rights, "care") && api_fields::has(&rights, "amounts") {
                 kinds.extend([
                     "refund",
                     "dispute",
@@ -147,8 +147,8 @@ impl Access {
         if FINISHED.contains(&state) {
             return Ok(vec![]);
         }
-        let maker = channels::has(&self.rights, "prepare_case");
-        let reviewer = channels::has(&self.rights, "review_case");
+        let maker = api_fields::has(&self.rights, "prepare_case");
+        let reviewer = api_fields::has(&self.rights, "review_case");
         let ticket = r["kind"] == "ticket";
         let handler = int(&r["assignee"]) == self.actor;
         let mut result = vec![];
@@ -204,7 +204,7 @@ impl Access {
             if reviewer && state == "review" && !d.is_null() && int(&d["maker"]) != self.actor {
                 result.splice(0..0, ["approve", "reject"]);
             }
-            if channels::has(&self.rights, "execute_case")
+            if api_fields::has(&self.rights, "execute_case")
                 && d["decision"] == "approve"
                 && int(&d["reviewer"]) != self.actor
             {
@@ -448,7 +448,7 @@ fn team(c: &Connection, r: &Value) -> Result<Vec<i64>> {
         } else {
             &["desk", "care", "amounts", "prepare_case"]
         };
-        if needed.iter().all(|p| channels::has(&rights, p)) {
+        if needed.iter().all(|p| api_fields::has(&rights, p)) {
             ids.push(id);
         }
     }

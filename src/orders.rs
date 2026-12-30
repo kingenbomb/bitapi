@@ -152,7 +152,7 @@ pub async fn callback(app: &App, cx: &Call, body: &[u8]) -> Result<Response> {
         .db
         .run(move |c| {
             let d = payment::config(c, Some(&a))?;
-            if !payment::ready(&d, &n) || !channels::has(&d["payment_providers"], &n) {
+            if !payment::ready(&d, &n) || !api_fields::has(&d["payment_providers"], &n) {
                 return Ok(false);
             }
             match wire::notification(&d, &n, &h, &raw) {
@@ -250,7 +250,7 @@ async fn process(app: &App, uid: i64, oid: i64, action: OrderAction) -> Result<V
     }
     let n = required(&item, "provider")?.to_owned();
     if !payment::ready(&d, &n)
-        || !channels::has(&d["payment_providers"], &n)
+        || !api_fields::has(&d["payment_providers"], &n)
         || !query && d["payment_enabled"] != true
         || q["pay_merchant_id"] != payment::merchant(&d, &n)
     {

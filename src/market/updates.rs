@@ -76,7 +76,7 @@ fn verify(c: &Connection, prev: &Value, m: &Value) -> Result<()> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|p| !channels::has(&prev["permissions"], text(p))))
+                .any(|p| !api_fields::has(&prev["permissions"], text(p))))
     {
         return Err(Error::conflict(
             "自动更新已停用，或新版来源、版本类型和权限需要手动确认",

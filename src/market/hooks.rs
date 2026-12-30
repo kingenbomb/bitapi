@@ -52,7 +52,7 @@ pub(super) async fn operate(app: &App, b: &Value) -> Result<Value> {
                             || data["data"].to_string().len() > 65536
                             || data["gateway"] == true
                                 && (item["kind"] != "middleware"
-                                    || !channels::has(&item["details"]["hooks"], "onRequest"))
+                                    || !api_fields::has(&item["details"]["hooks"], "onRequest"))
                         {
                             return Err(Error::bad("无效的设置或中间件类型"));
                         }
@@ -93,7 +93,7 @@ pub(super) async fn operate(app: &App, b: &Value) -> Result<Value> {
             let url = required(&data, "url")?
                 .trim_end_matches('/')
                 .trim_end_matches("/v1");
-            channels::base(url)?;
+            outbound::base(url)?;
             let model = required(&data, "model")?;
             let model = json!({"id":model,"name":model});
             data = json!({"model":model,"models":[model],"gateway":{"url":url,"v1":format!("{url}/v1"),"key":concat!("$","{BITAPI_API_KEY}")}});
@@ -176,7 +176,7 @@ pub(crate) async fn before(app: &App, cx: &mut Call) -> Result<Chain> {
 }
 pub(crate) async fn after(app: &App, chain: &mut Chain, body: &mut Value, hook: &str) -> bool {
     for (p, state) in chain {
-        if channels::has(&p["details"]["hooks"], hook)
+        if api_fields::has(&p["details"]["hooks"], hook)
             && let Ok(mut out) = runtime::invoke(
                 app,
                 p,

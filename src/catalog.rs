@@ -122,7 +122,7 @@ fn inventory_in(
         for name in api_fields::list_values(&ch["models"])? {
             let online = ch["disabled"] == false;
             let active = online
-                && !channels::has(&ch["paused_models"], &name)
+                && !api_fields::has(&ch["paused_models"], &name)
                 && scoped.allows(g, text(&ch["name"]), &name);
             routes.entry(name.clone()).or_default().push(json!({"name":ch["name"],"online":online,"active":active,
                 "shared_key":int(&ch["shared_key"])!=0,"priority":ch["priority"],"weight":ch["weight"],"chat":channels::chat_model(ch,&name),"kind":channels::model_kind(ch,&name)}));

@@ -142,7 +142,7 @@ fn store(app: &App, owner: &str, data: &[u8], ttl: i64, limit: u64) -> Result<St
 }
 async fn fetch(raw: &str) -> Result<Vec<u8>> {
     let uri = url::Url::parse(raw).map_err(|_| Error::missing())?;
-    let response = channels::public_client(&uri)
+    let response = outbound::public_client(&uri)
         .await?
         .get(uri)
         .timeout(Duration::from_secs(60))

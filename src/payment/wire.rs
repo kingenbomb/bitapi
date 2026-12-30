@@ -114,7 +114,7 @@ pub(crate) fn link(d: &Value, n: &str, order: &Value, title: &str) -> Result<Str
     }
     let site = text(&d["site_url"]).trim_end_matches('/');
     if n == "mock" && mock_enabled() {
-        let mut url = channels::base(site)?;
+        let mut url = outbound::base(site)?;
         let number = required(order, "out_trade_no")?;
         url.set_path("/pay/notify/mock");
         url.query_pairs_mut()
@@ -130,7 +130,7 @@ pub(crate) fn link(d: &Value, n: &str, order: &Value, title: &str) -> Result<Str
     }
     let mut p = json!({"pid":d["epay_pid"],"type":"alipay","out_trade_no":order["out_trade_no"],"notify_url":format!("{site}/pay/notify/epay"),"return_url":format!("{site}/pay/return/epay"),"name":title,"money":format!("{:.2}",num(&order["pay_amount_cny"])),"sign_type":"MD5"});
     p["sign"] = json!(epay_sign(d, &p));
-    let mut url = channels::base(&format!(
+    let mut url = outbound::base(&format!(
         "{}/submit.php",
         text(&d["epay_api_url"]).trim_end_matches('/')
     ))?;
@@ -479,11 +479,11 @@ pub(crate) async fn call(
             data
         }
         "epay" => {
-            let url = channels::base(&format!(
+            let url = outbound::base(&format!(
                 "{}/api.php",
                 text(&d["epay_api_url"]).trim_end_matches('/')
             ))?;
-            let client = channels::public_client(&url).await?;
+            let client = outbound::public_client(&url).await?;
             let (_,raw)=send(client.post(url).form(&json!({"act":"order","pid":d["epay_pid"],"key":d["epay_key"],"out_trade_no":number}))).await?;
             let v = parse_json(&raw)?;
             let inner = &v["data"];

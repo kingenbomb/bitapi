@@ -122,11 +122,11 @@ pub(super) fn submit(c: &Connection, a: &Access, b: &Value) -> Result<Vec<i64>> 
 }
 pub(super) fn actions(c: &Connection, a: &Access, r: &Value) -> Result<Vec<&'static str>> {
     let id = int(&r["id"]);
-    let reviewer = channels::has(&a.rights, "review_case");
+    let reviewer = api_fields::has(&a.rights, "review_case");
     Ok(match text(&r["state"]) {
         "review" if reviewer && r["creator"] != a.actor => vec!["approve", "reject"],
         "approved"
-            if channels::has(&a.rights, "execute_case")
+            if api_fields::has(&a.rights, "execute_case")
                 && scalar(
                     c,
                     "SELECT count(*) FROM service_decisions WHERE case_id=? AND reviewer<>? AND decision='approve'",
@@ -137,7 +137,7 @@ pub(super) fn actions(c: &Connection, a: &Access, r: &Value) -> Result<Vec<&'sta
         }
         "issued" if reviewer => vec!["red"],
         "red"
-            if (!a.staff || channels::has(&a.rights, "prepare_case"))
+            if (!a.staff || api_fields::has(&a.rights, "prepare_case"))
                 && site::published(c)?["features"]["invoices"] == true
                 && scalar(
                     c,

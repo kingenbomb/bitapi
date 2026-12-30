@@ -82,7 +82,7 @@ impl Recovery {
             && !route.sealed
             && route.aid > 0
             && !route.secret.is_empty()
-            && channels::base(&route.url).is_ok_and(|url| {
+            && outbound::base(&route.url).is_ok_and(|url| {
                 url.path()
                     .trim_end_matches('/')
                     .ends_with("/chat/completions")

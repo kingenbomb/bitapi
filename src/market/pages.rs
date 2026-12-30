@@ -130,7 +130,7 @@ pub(super) fn document(app: &App, c: &Connection, p: &Value, dark: bool) -> Resu
         return Err(invalid());
     }
     let text = fs::read_to_string(&html).map_err(|_| invalid())?;
-    let seed = json!({"options":p["options"],"dark":dark,"summary":if channels::has(&p["permissions"],"usage:summary"){summary(c)?}else{json!({})}});
+    let seed = json!({"options":p["options"],"dark":dark,"summary":if api_fields::has(&p["permissions"],"usage:summary"){summary(c)?}else{json!({})}});
     let script = STANDARD.encode(BRIDGE.replace("SEED", &seed.to_string()));
     let mut result = format!(
         r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src data:; style-src data: 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'; connect-src 'none'"><script src="data:text/javascript;base64,{script}"></script>"#

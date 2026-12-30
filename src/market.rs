@@ -225,7 +225,7 @@ fn describe(c: &Connection, mut v: Value) -> Result<Value> {
         let name = text(&ch["name"]).to_owned();
         ch["model_ids"] = decode(&ch["models"], json!([]));
         ch["models"] = json!(ch["model_ids"].as_array().map_or(0, Vec::len));
-        ch["offline"] = json!(channels::has(&disabled, &name));
+        ch["offline"] = json!(api_fields::has(&disabled, &name));
         ch["connection"] = json!(int(&ch["connection"]) == 1);
     }
     v["channels"] = json!(channels);
@@ -347,7 +347,7 @@ pub(crate) fn accepts(p: &Value, base: &str) -> Result<()> {
     if p["enabled"] != true {
         return Err(Error::conflict("请先启用供应商插件"));
     }
-    let u = channels::base(base)?;
+    let u = outbound::base(base)?;
     if u.scheme() != "https"
         || p["custom_url"] != true
             && !text(&p["base_url"]).is_empty()

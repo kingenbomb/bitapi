@@ -50,7 +50,7 @@ fn bound(c: &Connection, id: &str, name: &str, base: &str) -> Result<Value> {
     )?;
     if a.len() != 1
         || !a[0]["token"].is_string()
-        || !channels::has(&setting(c, "disabled_channels", json!([]))?, name)
+        || !api_fields::has(&setting(c, "disabled_channels", json!([]))?, name)
     {
         return Err(Error::conflict("只能重新连接当前插件的单账号下线渠道"));
     }

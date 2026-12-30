@@ -190,7 +190,7 @@ fn channel_models(ch: &Value) -> impl Iterator<Item = &str> {
         .filter(move |&model| seen.insert(model))
 }
 fn target_model(ch: &Value, model: &str) -> bool {
-    channels::chat_model(ch, model) && !channels::has(&ch["paused_models"], model)
+    channels::chat_model(ch, model) && !api_fields::has(&ch["paused_models"], model)
 }
 fn targets(c: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
     let mut options = BTreeMap::<String, Vec<String>>::new();
@@ -210,7 +210,7 @@ fn targets(c: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(options)
 }
 fn included(cfg: &Value, model: &str) -> bool {
-    cfg["models"].is_null() || channels::has(&cfg["models"], model)
+    cfg["models"].is_null() || api_fields::has(&cfg["models"], model)
 }
 fn interval_for(cfg: &Value, model: &str) -> i64 {
     cfg["model_intervals"][model]
@@ -243,7 +243,7 @@ pub(crate) fn target(
     Ok(
         channels::probe_channel(c, channel, model)?.filter(|target| {
             let ch = &target.channel;
-            target_channel(ch) && channels::has(&ch["models"], model) && target_model(ch, model)
+            target_channel(ch) && api_fields::has(&ch["models"], model) && target_model(ch, model)
         }),
     )
 }

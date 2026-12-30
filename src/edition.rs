@@ -20,7 +20,9 @@ pub mod identity {
     pub use crate::registration::{create, email, inviter, policy};
 }
 pub mod channel {
-    pub use crate::channels::{base, has, load, model_kind, valid_model};
+    pub use crate::api_fields::has;
+    pub use crate::channels::{load, model_kind, valid_model};
+    pub use crate::outbound::base;
 }
 pub mod payment {
     pub use crate::payment::wire::{canonical, form, invalid, parse_json, send};

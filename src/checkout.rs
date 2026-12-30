@@ -44,7 +44,7 @@ fn models(c: &Connection) -> Result<BTreeSet<String>> {
     for ch in channels::load(c)? {
         if ch["disabled"] != true {
             for model in api_fields::list_values(&ch["models"])? {
-                if !channels::has(&ch["paused_models"], &model) {
+                if !api_fields::has(&ch["paused_models"], &model) {
                     names.insert(model);
                 }
             }

@@ -135,7 +135,7 @@ pub(crate) fn apply_links(c: &Connection, b: &Value, models: &Value, uid: i64) -
     for edit in edits {
         let name = required(edit, "model")?;
         if !crate::channels::valid_model(name)
-            || !(crate::channels::has(models, name)
+            || !(crate::api_fields::has(models, name)
                 || models.as_object().is_some_and(|map| map.contains_key(name)))
             || !changed.insert(name)
         {
@@ -1527,7 +1527,7 @@ fn price_impacts(
         };
         for name in &names {
             if !channels.iter().any(|ch| {
-                crate::channels::has(&ch["models"], name)
+                crate::api_fields::has(&ch["models"], name)
                     && access.allows(&g, text(&ch["name"]), name)
             }) || crate::channels::excluded(&policies[name]["excluded_groups"], &g)
             {

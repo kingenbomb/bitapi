@@ -42,7 +42,7 @@ pub(crate) fn upgrade_native_messages(tx: &Connection) -> Result<()> {
 
 pub(super) fn address(typ: &str, raw: &str) -> Result<String> {
     let raw = raw.trim_end_matches('/');
-    let url = base(raw)?;
+    let url = outbound::base(raw)?;
     if !supports(typ) {
         return Ok(raw.to_owned());
     }
@@ -97,7 +97,7 @@ pub(super) async fn models(
     key: &str,
     extra: &Value,
 ) -> Result<Value> {
-    base(addr)?;
+    outbound::base(addr)?;
     if !key_valid(key) {
         return Err(Error::bad("请填写单个有效的 API Key"));
     }
