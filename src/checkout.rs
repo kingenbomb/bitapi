@@ -52,21 +52,6 @@ fn models(c: &Connection) -> Result<BTreeSet<String>> {
     }
     Ok(names)
 }
-pub(crate) fn rules(c: &Connection) -> Result<Value> {
-    let r = one(
-        c,
-        "SELECT id,spec FROM checkout_rules ORDER BY id DESC LIMIT 1",
-        [],
-    )?;
-    if r.is_null() {
-        return Ok(
-            json!({"revision":0,"ttl":1800,"pending_limit":0,"cancel_limit":0,"title":"bit-api","recharge_channels":[],"subscription_channels":[]}),
-        );
-    }
-    let mut spec = decode(&r["spec"], Value::Null);
-    spec["revision"] = r["id"].clone();
-    Ok(spec)
-}
 fn release(c: &Connection, b: &Value, kind: &str, actor: i64) -> Result<Value> {
     let code = required(b, "code")?;
     let name = required(b, "name")?;
@@ -188,7 +173,7 @@ pub fn manage(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Valu
     let b = &cx.body;
     match (cx.method.as_str(), path) {
         ("GET", []) => {
-            let mut policy = rules(c)?;
+            let mut policy = payment::rules(c)?;
             api_fields::preserve_large_ids(&mut policy, &["revision"]);
             Ok(
                 json!({"versions":catalog(c,true)?,"models":models(c)?,"rules":policy,
@@ -262,7 +247,7 @@ fn terms(c: &Connection, uid: i64, b: &Value, at: i64) -> Result<Terms> {
         {
             return Err(Error::bad("请核对充值金额和最低充值额"));
         }
-        let policy = rules(c)?;
+        let policy = payment::rules(c)?;
         return Ok(Terms {
             beneficiary: uid,
             seat: None,
@@ -302,7 +287,7 @@ fn terms(c: &Connection, uid: i64, b: &Value, at: i64) -> Result<Terms> {
     if int(&spec["service"]["effective_at"]) > at || num(&spec["price"]) <= 0. {
         return Err(Error::conflict("服务尚未生效或价格无效"));
     }
-    let policy = rules(c)?;
+    let policy = payment::rules(c)?;
     let mut expires = at + int(&policy["ttl"]).min(1800);
     let ends = plans::boundary(at, int(&spec["months"]))?;
     let previous = if let Some(id) = target {

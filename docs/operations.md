@@ -514,7 +514,7 @@ BITAPI_PASSWORD_RESET_TTL=1800  # 找回链接有效期(秒)
 
 通过 [Webhook 告警](../src/alerts.rs) 异步发送通知。设置 `BITAPI_PLUGINS=alert_webhook` 和 `BITAPI_ALERT_WEBHOOK_URL`。同一事件和对象在 10 分钟内只通知一次。用 `BITAPI_ALERT_EXPENSIVE_REQUEST` 配置单次扣费阈值。请勿在诊断信息中贴出带令牌的通知地址。
 
-订单查单与履约由 [支付维护任务](../src/payment.rs) 执行。发现未到账时先按订单号查询商户回执、支付状态和充值流水，核对[入账规则](payments.md#订单与自动查单)。复核前不要重复调额。
+订单查单与履约由 [支付维护任务](../src/orders.rs) 执行。发现未到账时先按订单号查询商户回执、支付状态和充值流水，核对[入账规则](payments.md#订单与自动查单)。复核前不要重复调额。
 
 ## 进程与磁盘
 

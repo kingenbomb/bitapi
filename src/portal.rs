@@ -103,11 +103,11 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["admin", "codes", tail @ ..]) => rewards::codes(c, cx, tail),
         (_, ["admin", "checkout", "referrals", tail @ ..]) => referrals::handle(c, cx, uid, tail),
         ("GET", ["payment", "providers"]) => payment::providers(c),
-        ("GET", ["orders", number]) => payment::read(c, uid, number),
+        ("GET", ["orders", number]) => orders::read(c, uid, number),
         ("POST", ["checkout", "orders", id, "cancel"]) => {
-            payment::cancel(c, uid, id.parse().map_err(|_| Error::missing())?)
+            orders::cancel(c, uid, id.parse().map_err(|_| Error::missing())?)
         }
-        ("POST" | "PUT", ["admin", "checkout", tail @ ..]) => payment::manage(c, cx, uid, tail),
+        ("POST" | "PUT", ["admin", "checkout", tail @ ..]) => orders::manage(c, cx, uid, tail),
         ("GET", ["admin", "plugins"]) => market::plugins(app, c, uid),
         ("POST", ["admin", "plugins", "deployed"]) => market::lifecycle::change(app, c, &cx.body),
         ("POST", ["admin", "plugins", "shared-key"]) => sharing::update(c, &cx.body),

@@ -108,7 +108,7 @@ fn epay_sign(d: &Value, p: &Value) -> String {
         text(&d["epay_key"])
     )))
 }
-pub(super) fn link(d: &Value, n: &str, order: &Value, title: &str) -> Result<String> {
+pub(crate) fn link(d: &Value, n: &str, order: &Value, title: &str) -> Result<String> {
     if let Some(p) = edition::payment(n) {
         return p.link(d, order);
     }
@@ -262,7 +262,7 @@ fn receipt(d: &Value, name: &str, v: &Value) -> Result<Option<Value>> {
         json!({"pid":pid,"trade":trade,"amount":amount,"number":required(v,"out_trade_no")?,"payer":v["payer"]}),
     ))
 }
-pub(super) fn notification(d: &Value, n: &str, h: &HeaderMap, raw: &[u8]) -> Result<Option<Value>> {
+pub(crate) fn notification(d: &Value, n: &str, h: &HeaderMap, raw: &[u8]) -> Result<Option<Value>> {
     if let Some(p) = edition::payment(n) {
         return p.notification(d, raw);
     }
@@ -351,7 +351,7 @@ pub async fn send(request: reqwest::RequestBuilder) -> Result<(HeaderMap, Vec<u8
     }
     Ok((response.headers().clone(), buf))
 }
-pub(super) async fn call(
+pub(crate) async fn call(
     app: &App,
     d: &Value,
     o: &Value,

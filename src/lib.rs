@@ -45,6 +45,7 @@ mod mcp;
 mod meter_store;
 mod monitor;
 mod notices;
+mod orders;
 mod outbound;
 mod payment;
 mod pool;
@@ -115,7 +116,7 @@ pub struct App {
     meters: Arc<wallet::Journal>,
     meter_recovery: Arc<tokio::sync::Mutex<()>>,
     stored_chat: Arc<gateway::stored_chat::Recovery>,
-    order_cursor: Arc<tokio::sync::Mutex<payment::ReconcileRange>>,
+    order_cursor: Arc<tokio::sync::Mutex<orders::ReconcileRange>>,
     client: reqwest::Client,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     active: Arc<Mutex<HashMap<String, i64>>>,
@@ -158,7 +159,7 @@ impl App {
         let app = self.clone();
         if !self.pending() {
             market::maintenance(self).await;
-            payment::reconcile(self).await?;
+            orders::reconcile(self).await?;
             if let Err(e) = gateway::diagnostics::due(self).await {
                 eprintln!("Account tests failed: {e}");
             }
@@ -543,7 +544,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         if !query.is_empty() && !body_bytes.is_empty() {
             return Err(Error::bad("请勿混用两种通知参数"));
         }
-        return payment::callback(
+        return orders::callback(
             &app,
             &call,
             if body_bytes.is_empty() {
@@ -778,7 +779,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                 || p.starts_with("/api/checkout/orders/") && !p.ends_with("/cancel")
                 || p.starts_with("/api/admin/orders/") && p.ends_with("/requery") =>
         {
-            payment::order(&app, &cx, int(&user["id"])).await
+            orders::order(&app, &cx, int(&user["id"])).await
         }
         ("POST", "/api/data/export") => privacy::package::submit(&app, &user, &cx.body).await,
         ("POST", path)
