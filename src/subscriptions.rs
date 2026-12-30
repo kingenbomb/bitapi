@@ -143,24 +143,15 @@ pub fn describe(tx: &Connection, row: Value, at: i64) -> Result<Value> {
             WHERE u.subscription_id=? ORDER BY h.id DESC LIMIT 50",[id])?);
     Ok(sub)
 }
-pub fn customer(c: &Connection, uid: i64, team: bool) -> Result<Value> {
-    let tx = c.unchecked_transaction()?;
-    let at = now();
-    let mut items = vec![];
-    for row in rows(
-        &tx,
+pub(crate) fn list(c: &Connection, uid: i64, at: i64) -> Result<Vec<Value>> {
+    rows(
+        c,
         &format!("{CURRENT} WHERE s.user_id=? ORDER BY s.id DESC"),
         [uid],
-    )? {
-        items.push(describe(&tx, row, at)?);
-    }
-    let channels = payment::channels(&tx, "purchase")?;
-    let mut data = json!({"items":items,"products":checkout::catalog(&tx,false)?,"channels":channels,"available":wallet::funds(&tx,uid)?["available"]});
-    if team {
-        data["recipients"] = json!(checkout::recipients(&tx, uid, at)?);
-    }
-    tx.commit()?;
-    Ok(data)
+    )?
+    .into_iter()
+    .map(|row| describe(c, row, at))
+    .collect()
 }
 pub fn bind_key(c: &Connection, uid: i64, kid: i64, b: &Value) -> Result<Value> {
     write(c, |tx| {

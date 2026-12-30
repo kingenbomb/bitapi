@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 const VERSION:&str="SELECT v.id,v.name,v.code,v.kind,v.spec,v.created_at,l.version_id=v.id AS current,l.revision,l.enabled,l.position
     FROM sales_versions v JOIN sales_listings l ON l.kind=v.kind AND l.code=v.code";
-pub(super) fn catalog(c: &Connection, admin: bool) -> Result<Vec<Value>> {
+fn catalog(c: &Connection, admin: bool) -> Result<Vec<Value>> {
     let filter = if admin {
         ""
     } else {
@@ -199,7 +199,25 @@ pub fn manage(c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Valu
         _ => Err(Error::missing()),
     }
 }
-pub(super) fn recipients(c: &Connection, uid: i64, at: i64) -> Result<Vec<Value>> {
+/// Read the customer's subscriptions, offers and checkout options in a single snapshot.
+pub(crate) fn customer(c: &Connection, uid: i64, team: bool) -> Result<Value> {
+    let tx = c.unchecked_transaction()?;
+    let at = now();
+    let items = plans::list(&tx, uid, at)?;
+    let channels = payment::channels(&tx, "purchase")?;
+    let mut data = json!({
+        "items": items,
+        "products": catalog(&tx, false)?,
+        "channels": channels,
+        "available": wallet::funds(&tx, uid)?["available"]
+    });
+    if team {
+        data["recipients"] = json!(recipients(&tx, uid, at)?);
+    }
+    tx.commit()?;
+    Ok(data)
+}
+fn recipients(c: &Connection, uid: i64, at: i64) -> Result<Vec<Value>> {
     if site::published(c)?["features"]["teams"] != true {
         return Ok(vec![]);
     }

@@ -159,7 +159,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("GET", ["admin", "site", "notices"]) => notices::history(c, cx.query("id")),
         (_, ["teams", tail @ ..]) => teams::handle(app, c, cx, u, tail),
         ("GET", ["subscriptions"]) => {
-            subscriptions::customer(c, uid, matches!(cx.query("team_options"), "true" | "1"))
+            checkout::customer(c, uid, matches!(cx.query("team_options"), "true" | "1"))
         }
         ("PUT", ["subscriptions", id, "preferences"]) => {
             subscriptions::preferences(c, uid, id.parse().map_err(|_| Error::missing())?, &cx.body)
