@@ -714,9 +714,7 @@ mod tests {
         let journal = Journal::open(&dir.join("site.db"))?;
         let mut c = Connection::open_in_memory()?;
         c.bind_meters(Some(journal.clone()));
-        c.execute_batch(include_str!("../schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "INSERT INTO users(email,password_hash,aff_code) VALUES('payer@example.org','mock','payer');
              INSERT INTO api_keys(user_id,key) VALUES(1,'fixture');",

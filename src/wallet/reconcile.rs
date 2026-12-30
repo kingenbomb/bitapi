@@ -415,9 +415,7 @@ mod tests {
 
     fn fixture() -> Result<Connection> {
         let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("../schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "INSERT INTO users(id,email,password_hash,aff_code,role) VALUES
                 (1,'payer@example.org','mock','payer','user'),(2,'admin@example.org','mock','admin','admin');

@@ -768,9 +768,7 @@ mod tests {
     #[test]
     fn reconciliation_visits_later_paid_orders_before_retrying_a_stalled_page() -> Result<()> {
         let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
              INSERT INTO orders(user_id,out_trade_no,amount,provider,status,expires_at)
@@ -794,9 +792,7 @@ mod tests {
     #[test]
     fn order_poll_and_lists_share_expiry_before_reconciliation() -> Result<()> {
         let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "INSERT INTO orders(user_id,out_trade_no,amount,provider,status,expires_at)
              VALUES(1,'due',1,'mock','pending',unixepoch()),(1,'paid',1,'mock','paid',1),

@@ -7,6 +7,26 @@ use std::{
 
 const BASE: &str = include_str!("../schema.sql");
 pub(crate) const PRIVACY: &str = include_str!("../privacy.sql");
+
+#[cfg(feature = "indexed-usage")]
+const INDEXED_USAGE: &str = "ALTER TABLE usage_logs ADD COLUMN request_id TEXT;
+                    DROP INDEX idx_usage_request_user;
+                    CREATE INDEX idx_usage_request_user ON usage_logs((coalesce(nullif(request_id,''),CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)), user_id);
+                    CREATE UNIQUE INDEX ix_usage_idempotency ON usage_logs(user_id,request_id) WHERE request_id IS NOT NULL;";
+
+// SQLite applies the edition after this step. PostgreSQL and offline import
+// pass the combined core and edition DDL as the starting point instead.
+fn apply_sqlite_ddl(c: &rusqlite::Connection, ddl: &str) -> Result<()> {
+    c.execute_batch(ddl)?;
+    #[cfg(feature = "indexed-usage")]
+    c.execute_batch(INDEXED_USAGE)?;
+    Ok(())
+}
+
+pub(crate) fn create_sqlite_core(c: &Connection) -> Result<()> {
+    apply_sqlite_ddl(c.local()?, BASE)
+}
+
 fn source() -> String {
     format!("{}\n{}", BASE, crate::edition::current().schema)
 }
@@ -25,25 +45,23 @@ pub(super) fn has_identity(name: &str) -> bool {
 // contains definitions only. No application data is staged or mirrored in it.
 pub(crate) fn definitions() -> Result<rusqlite::Connection> {
     let base = rusqlite::Connection::open_in_memory()?;
-    base.execute_batch(&source())?;
-    #[cfg(feature = "indexed-usage")]
-    base.execute_batch(crate::db::INDEXED_USAGE)?;
+    apply_sqlite_ddl(&base, &source())?;
     Ok(base)
 }
 pub(crate) fn exists(c: &Connection) -> Result<bool> {
-    let version = crate::db::scalar(
-        c,
+    let version: i64 = c.query_row(
         "SELECT current_setting('server_version_num')::bigint",
         [],
+        |r| r.get(0),
     )?;
     if version < 160000 {
         return Err(Error::bad("需要 PostgreSQL 16 或更高版本"));
     }
-    Ok(crate::db::scalar(
-        c,
+    c.query_row(
         "SELECT count(*) FROM pg_namespace WHERE nspname='bitapi'",
         [],
-    )? != 0)
+        |r| Ok(r.get::<i64>(0)? != 0),
+    )
 }
 fn pg_types(ddl: &str) -> std::borrow::Cow<'_, str> {
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
@@ -63,11 +81,11 @@ fn pg_types(ddl: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn privacy_exists(c: &Connection) -> Result<bool> {
-    Ok(crate::db::scalar(
-        c,
+    c.query_row(
         "SELECT count(*) FROM pg_namespace WHERE nspname='bitapi_privacy'",
         [],
-    )? != 0)
+        |r| Ok(r.get::<i64>(0)? != 0),
+    )
 }
 
 pub(crate) fn create_privacy(c: &Connection) -> Result<()> {

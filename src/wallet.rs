@@ -2541,9 +2541,7 @@ mod tests {
             }
             Err(_) => {
                 let c = Connection::open_in_memory()?;
-                c.execute_batch(include_str!("schema.sql"))?;
-                #[cfg(feature = "indexed-usage")]
-                c.execute_batch(crate::db::INDEXED_USAGE)?;
+                crate::storage::schema::create_sqlite_core(&c)?;
                 c
             }
         };

@@ -12,12 +12,6 @@ use std::{
 };
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
-#[cfg(feature = "indexed-usage")]
-pub(crate) const INDEXED_USAGE:&str="ALTER TABLE usage_logs ADD COLUMN request_id TEXT;
-                    DROP INDEX idx_usage_request_user;
-                    CREATE INDEX idx_usage_request_user ON usage_logs((coalesce(nullif(request_id,''),CASE WHEN json_valid(pricing_snapshot) THEN json_extract(pricing_snapshot,'$.request_id') END)), user_id);
-                    CREATE UNIQUE INDEX ix_usage_idempotency ON usage_logs(user_id,request_id) WHERE request_id IS NOT NULL;";
-
 type PendingReports = HashMap<String, Weak<OnceCell<Result<Bytes>>>>;
 const DB_SLOTS: usize = 8;
 const REPORT_SLOTS: usize = 3;
@@ -84,9 +78,7 @@ impl Db {
                 if c.is_postgres() {
                     crate::storage::schema::create(tx)?;
                 } else {
-                    tx.execute_batch(include_str!("schema.sql"))?;
-                    #[cfg(feature = "indexed-usage")]
-                    tx.execute_batch(INDEXED_USAGE)?;
+                    crate::storage::schema::create_sqlite_core(tx)?;
                     tx.execute_batch(crate::edition::current().schema)?;
                 }
                 tx.execute("INSERT INTO groups(name,supported_models,key_access,billing_policy,concurrency_limit,is_default,created_at) VALUES(?,'[\"*\"]','public','free',20,1,?)",params![group,now()])?;

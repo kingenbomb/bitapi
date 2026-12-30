@@ -417,9 +417,7 @@ mod tests {
     #[test]
     fn retired_cards_preserve_adjacent_large_group_ids_without_new_purchases() -> Result<()> {
         let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "INSERT INTO groups(id,name,listed,duration_hours) VALUES
                 (9007199254740992,'first',1,24),(9007199254740993,'second',1,24);
@@ -452,9 +450,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("renew.db");
         let c = Connection::open(&path)?;
-        c.execute_batch(include_str!("schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'demo@example.org','mock','demo');
              INSERT INTO groups(id,name,key_access) VALUES(1,'public','public');
@@ -534,9 +530,7 @@ mod tests {
     #[test]
     fn missing_subscription_selection_does_not_unbind_a_key() -> Result<()> {
         let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'demo@example.org','mock','demo');
              INSERT INTO api_keys(id,user_id,key) VALUES(1,1,'demo');

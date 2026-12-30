@@ -400,9 +400,7 @@ mod tests {
     #[test]
     fn invitation_preview_rechecks_membership_without_consuming_the_invite() -> Result<()> {
         let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("schema.sql"))?;
-        #[cfg(feature = "indexed-usage")]
-        c.execute_batch(crate::db::INDEXED_USAGE)?;
+        crate::storage::schema::create_sqlite_core(&c)?;
         c.execute_batch(
             "INSERT INTO users(id,email,password_hash,aff_code) VALUES
                (1,'owner@example.org','mock','owner'),(2,'member@example.org','mock','member');
