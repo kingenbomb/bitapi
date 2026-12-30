@@ -57,7 +57,7 @@ fn list(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     let (mut items,total)=app.vault.run(|v|{
         let count=scalar(v,&format!("SELECT count(*) FROM guard_events{sql}"),params_from_iter(args.iter()))?;
         args.push(Sql::Integer(cx.n("offset",0).max(0)));
-        let items=rows(v,&format!("SELECT id,at,uid,gid,key_id,endpoint,model,rid,digest,decision,risk,meta,owner FROM guard_events{sql} ORDER BY id DESC LIMIT 20 OFFSET ?"),params_from_iter(args.iter()))?;
+        let items=rows(v,&format!("SELECT id,at,expires,uid,gid,key_id,endpoint,model,rid,digest,decision,risk,meta,owner FROM guard_events{sql} ORDER BY id DESC LIMIT 20 OFFSET ?"),params_from_iter(args.iter()))?;
         Ok((items,count))
     })?;
     for item in &mut items {
@@ -73,22 +73,17 @@ fn list(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
     }
     Ok(json!({"items":items,"total":total}))
 }
-fn detail(app: &App, v: &Connection, owner: &str, id: i64) -> Result<Value> {
+fn detail(v: &Connection, owner: &str, id: i64) -> Result<Value> {
     let row = one(
         v,
-        "SELECT CAST(prompt AS TEXT) prompt,meta FROM guard_events WHERE id=? AND expires>?",
+        "SELECT meta,expires FROM guard_events WHERE id=? AND expires>?",
         params![id, now()],
     )?;
     if row.is_null() {
         return Err(Error::missing());
     }
-    let prompt = verification::cipher(app, CIPHER)
-        .decrypt(text(&row["prompt"]))
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .ok_or_else(|| Error::conflict("事件无法解密，请核对站点密钥"))?;
     privacy::log(v, owner, "guard_detail", &id.to_string())?;
-    Ok(json!({"prompt":prompt,"meta":decode(&row["meta"],json!({}))}))
+    Ok(json!({"expires":row["expires"],"meta":decode(&row["meta"],json!({}))}))
 }
 fn delete(tx: &Connection, owner: &str, input: &Value) -> Result<Value> {
     let filters = &input["filters"];
@@ -162,7 +157,7 @@ pub(super) fn handle(
         ("GET", ["events"]) => list(app, c, cx),
         ("GET", ["events", id]) => app.vault.run(|v| {
             write(v, |tx| {
-                detail(app, tx, &owner, id.parse().map_err(|_| Error::missing())?)
+                detail(tx, &owner, id.parse().map_err(|_| Error::missing())?)
             })
         }),
         ("POST", ["delete"]) => app.vault.accounted(|v, usage| {

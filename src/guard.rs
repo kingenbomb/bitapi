@@ -1,5 +1,6 @@
-//! Opt-in Qwen3Guard. The vault, never the wallet or admin audit, holds prompt text.
+//! Opt-in Qwen3Guard. New prompt text lives only in memory until classification.
 mod events;
+mod queue;
 mod scan;
 mod worker;
 use crate::storage::Connection;
@@ -24,6 +25,7 @@ fn scanners() -> Value {
 pub struct Runtime {
     metrics: Mutex<HashMap<&'static str, i64>>,
     nodes: Mutex<NodeStatus>,
+    pending: Mutex<queue::Queue>,
     ready: tokio::sync::Notify,
 }
 #[derive(Default)]
@@ -51,6 +53,9 @@ impl NodeStatus {
     }
 }
 impl Runtime {
+    pub(crate) fn forget(&self, owner: &str) {
+        self.pending.lock().unwrap().forget(owner);
+    }
     fn count(&self, key: &'static str) {
         *self.metrics.lock().unwrap().entry(key).or_default() += 1;
     }
@@ -65,6 +70,7 @@ impl Runtime {
         })? {
             queue[text(&row["state"])] = row["n"].clone();
         }
+        self.pending.lock().unwrap().add_counts(&mut queue);
         Ok(
             json!({"metrics":*self.metrics.lock().unwrap(),"nodes":self.nodes.lock().unwrap().view(revision),"queue":queue}),
         )
@@ -275,6 +281,11 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
         }
         ("PUT", []) => {
             let result = write(c, |tx| save(app, tx, uid, &cx.body))?;
+            app.guard
+                .pending
+                .lock()
+                .unwrap()
+                .discard_before(int(&result["revision"]));
             app.guard.ready.notify_one();
             Ok(result)
         }

@@ -177,18 +177,24 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
         ("GET",[])=>summary(v,&u),
         ("POST",["preview"])=>write(v,|tx|cleanup::preview(tx,&u,&cx.body,"clean")),
         ("POST",["cleanup"])=>write(v,|tx|cleanup::confirm(tx,&u,&cx.body,"clean")),
-        ("PUT",["retention"])=>write(v,|tx|{
-            let enabled=cx.body["zero"].as_bool().ok_or_else(||Error::bad("请选择零留存开关"))?;
-            tx.execute("INSERT INTO choices VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET zero=excluded.zero,changed=excluded.changed",params![owner,enabled,now()])?;
-            if enabled{
-                tx.execute("DELETE FROM guard_queue WHERE owner=?",[&owner])?;
-                if tx.execute("DELETE FROM response_sessions WHERE owner=?",[&owner])?>0 {
-                    usage.invalidate(Bucket::Response);
+        ("PUT",["retention"])=>{
+            let result=write(v,|tx|{
+                let enabled=cx.body["zero"].as_bool().ok_or_else(||Error::bad("请选择零留存开关"))?;
+                tx.execute("INSERT INTO choices VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET zero=excluded.zero,changed=excluded.changed",params![owner,enabled,now()])?;
+                if enabled{
+                    tx.execute("DELETE FROM guard_queue WHERE owner=?",[&owner])?;
+                    if tx.execute("DELETE FROM response_sessions WHERE owner=?",[&owner])?>0 {
+                        usage.invalidate(Bucket::Response);
+                    }
                 }
-            }
-            log(tx,&owner,"zero",if enabled{"True"}else{"False"})?;
-            Ok(json!({"zero":enabled}))
-        }),
+                log(tx,&owner,"zero",if enabled{"True"}else{"False"})?;
+                Ok(json!({"zero":enabled}))
+            })?;
+            // Commit the choice first. Keep the vault locked until queued and
+            // running guard tasks have been cancelled, even if zero is toggled back.
+            if result["zero"]==true{app.guard.forget(&owner);}
+            Ok(result)
+        },
         _=>Err(Error::missing())
     })
 }

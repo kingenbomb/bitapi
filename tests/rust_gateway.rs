@@ -10187,18 +10187,18 @@ async fn guard_respects_retention_and_blocks_before_debit() {
     let state = s.get(endpoint).await;
     assert_eq!(state["runtime"]["queue"]["queued"], 1);
     assert_eq!(state["runtime"]["metrics"]["dropped"], 1);
+    assert!(!state.to_string().contains("private entry"));
     let vault = s.vault();
+    // Even a queued audit must not leave an encrypted copy on disk.
     assert_eq!(
-        db::scalar(
-            &vault,
-            "SELECT instr(CAST(payload AS TEXT),'private entry') FROM guard_queue",
-            []
-        )
-        .unwrap(),
+        db::scalar(&vault, "SELECT count(*) FROM guard_queue", []).unwrap(),
         0
     );
     value(put("data/retention", &json!({"zero":true})).await.unwrap()).await;
     assert_eq!(s.get("data").await["zero"], true);
+    let after = s.get(endpoint).await;
+    let queued = &after["runtime"]["queue"]["queued"];
+    assert!(queued.is_null() || *queued == 0);
     assert_eq!(
         db::scalar(&vault, "SELECT count(*) FROM guard_queue", []).unwrap(),
         0
@@ -10207,13 +10207,44 @@ async fn guard_respects_retention_and_blocks_before_debit() {
     value(put(endpoint, &cfg).await.unwrap()).await;
     value(s.call("skip", "private", false, 2).send().await.unwrap()).await;
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 3);
+    // Legacy events remain readable as metadata even when the old payload
+    // cannot be decrypted. Reading an event must not rewrite that payload.
+    let expires = bit_api::now() + 600;
+    let legacy = b"legacy-private-entry".as_slice();
+    let meta = json!({"categories":["pii"],"preview":"••• · 3 字符"});
     let insert = |rid: &str| {
-        vault.execute("INSERT INTO guard_events(owner,at,expires,uid,endpoint,model,rid,digest,decision,risk,meta,prompt) VALUES('different-owner',1,?,1,'chat','local',?,'hash','flag','high','{}',?)",rusqlite::params![bit_api::now()+600,rid,&[0u8][..]]).unwrap()
+        vault.execute("INSERT INTO guard_events(owner,at,expires,uid,endpoint,model,rid,digest,decision,risk,meta,prompt) VALUES('different-owner',1,?,1,'chat','local',?,'hash','flag','high',?,?)",rusqlite::params![expires,rid,meta.to_string(),legacy]).unwrap()
     };
     insert("one");
     let first = s.get("admin/site/prompt-audit/events?q=one").await;
     assert_eq!(first["total"], 1);
-    assert!(first["items"][0].get("email").is_none());
+    let item = &first["items"][0];
+    assert!(item.get("email").is_none());
+    assert!(item.get("prompt").is_none());
+    assert!(!first.to_string().contains("legacy-private-entry"));
+    assert_eq!(item["expires"], expires);
+    assert_eq!(item["meta"], meta);
+    let id = item["id"].as_i64().unwrap();
+    let detail = s.get(&format!("{endpoint}/events/{id}")).await;
+    assert_eq!(detail, json!({"meta":meta,"expires":expires}));
+    assert_eq!(
+        db::scalar(
+            &vault,
+            "SELECT count(*) FROM guard_events WHERE id=? AND prompt=?",
+            rusqlite::params![id, legacy],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db::scalar(
+            &vault,
+            "SELECT count(*) FROM audit_actions WHERE action='guard_detail' AND target=?",
+            [id.to_string()],
+        )
+        .unwrap(),
+        1
+    );
     let delete = "admin/site/prompt-audit/delete";
     let mut body = json!({"filters":{"risk":"high"},"ids":[]});
     let preview = s.post(delete, body.clone()).await;

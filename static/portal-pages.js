@@ -5430,12 +5430,22 @@ ${meterNotice}
       });
       const save=()=>work(async()=>{
         const v=draft.value;
-        if(v.enabled&&!confirm("适用请求会把输入发送到所选节点，事件会保存完整提示词，只有管理员可查看。"+
-          (v.blocking?"同步模式下，严重风险、节点故障和无效响应都会阻止调用。":"异步模式下，不阻止请求。")+"确认保存？"))return;
+        if(v.enabled&&!confirm("审计节点将收到待审文本。本站只记录审计结果和请求标识等信息，不保存提示词正文。"+
+          (v.blocking?"同步模式下，严重风险、节点故障和无效响应都会阻止调用。":"异步审计不阻止请求，重启会丢失未完成的任务。")+"确认保存？"))return;
         await api("PUT",path,v);editing.value=null;await load.reload();msg.success("配置已同步");
       });
       const optionsOf=o=>Object.entries(o).map(([value,label])=>({value,label}));
       const decisions={pass:"通过",flag:"标记",critical:"严重"},risks={low:"低",medium:"中",high:"高",critical:"严重"};
+      const lengthLabel=meta=>{
+        // 旧记录仅从固定遮罩格式中取出字数，不回显预览内容。
+        const value=meta?.chars??/^•{1,14} · (\d+) 字符$/.exec(meta?.preview)?.[1];
+        return value!=null&&Number.isSafeInteger(Number(value))&&Number(value)>=0?Number(value)+" 字符":"字数未记录";
+      };
+      const categories=meta=>{
+        const labels=(Array.isArray(meta?.categories)?meta.categories:[]).map(k=>d.value.scanners[k]).filter(Boolean);
+        if(meta?.unknown)labels.push("未识别的分类");
+        return labels.join("、")||(meta?.categories?.length===0?"未命中风险分类":"分类未记录");
+      };
       const mode=computed(()=>!d.value.current?.enabled?"已关闭":d.value.current.blocking?"同步审计并阻止":"异步只审计");
       const queue=computed(()=>d.value.runtime?.queue||{}), metrics=computed(()=>d.value.runtime?.metrics||{});
       const filters=computed(()=>{
@@ -5457,7 +5467,11 @@ ${meterNotice}
         list.value=await api("GET",path+"/events?"+new URLSearchParams({...args,offset:(n-1)*20}));
         applied.value=args;page.value=n;selected.value=[];sample.value=null;
       });
-      const show=r=>work(async()=>{panel.value="summary";detail.value={...r,...await api("GET",path+"/events/"+r.id)};});
+      const show=r=>work(async()=>{
+        const {meta,expires}=await api("GET",path+"/events/"+r.id);
+        panel.value="summary";
+        detail.value={...r,meta:meta||{},expires:expires??r.expires};
+      });
       watch(form,()=>{sample.value=null;selected.value=[];},{deep:true});
       const erase=(filtered)=>work(async()=>{
         if(pendingFilter.value||(!filtered&&!selected.value.length))return;
@@ -5477,13 +5491,15 @@ ${meterNotice}
       const reset=()=>{form.value=blank();search();};
       const groupName=id=>d.value?.current && id?"#"+id:"—";
       return {...load,d,f,tab,save,switchTab,busy,open,editing,add,remove,move,probe,results,refresh,changed,
-        mode,queue,metrics,detail,panel,form,reset,optionsOf,decisions,risks,search,page,selected,show,sample,groupName,
+        mode,queue,metrics,detail,panel,form,reset,optionsOf,decisions,risks,search,page,selected,show,sample,groupName,lengthLabel,categories,
         list,erase,confirmDelete,pendingFilter,scope,absTime,actions:optionsOf({allow:"放行",warn:"警告",block:"阻止"})};
     },
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
       <div class="ops-stack guard" v-if="f">
-        <div class="admin-split"><p>通过 OpenAI 兼容的 Qwen3Guard 节点复核用户输入。审计事件包含完整提示词，仅供管理员复核。</p><span>配置版本 v{{f.revision}}</span></div>
-        <div class="admin-segments rubber-segment"><button :aria-pressed="tab==='config'" @click="switchTab('config')">配置</button><button :aria-pressed="tab==='events'" @click="switchTab('events')">事件</button></div>
+        <div class="admin-split"><p>Qwen3Guard 节点接收待审文本。本站新建的审计事件记录判定、风险分类、字符数和请求标识等信息，不保存提示词正文。</p><span>配置版本 v{{f.revision}}</span></div>
+        <div class="ops-line"><span>审计视图（单选）</span>
+          <div class="admin-segments rubber-segment" role="group" aria-label="审计视图"><button :aria-pressed="tab==='config'" @click="switchTab('config')">配置</button><button :aria-pressed="tab==='events'" @click="switchTab('events')">事件</button></div>
+        </div>
         <template v-if="tab==='config'">
           <section class="console-panel ops-panel">
             <div class="admin-split"><h3>运行概览</h3><n-button size="small" :loading="busy" @click="refresh">刷新运行态</n-button></div>
@@ -5501,7 +5517,7 @@ ${meterNotice}
           </section>
           <section class="console-panel ops-panel">
             <div class="admin-split"><h3>审计池</h3><n-button @click="open()" type="primary" size="small">新增节点</n-button></div>
-            <p>按顺序尝试已启用的节点。连接测试会从服务端发送一条示例请求。</p>
+            <p>按顺序尝试已启用的节点。连接测试会从服务端发送一条示例请求。使用第三方节点前请确认其数据留存政策。</p>
             <n-empty v-if="!f.nodes.length" description="尚未配置审计节点" style="padding:18px"/>
             <div v-for="(n,i) in f.nodes" :key="n.id" class="guard-node">
               <n-switch :aria-label="'切换节点 '+n.name" v-model:value="n.enabled"/>
@@ -5516,24 +5532,24 @@ ${meterNotice}
           <section class="console-panel ops-panel">
             <h3>审计策略</h3>
             <div class="guard-columns"><div class="ops-stack">
-              <b>适用范围</b>
+              <b>适用范围（单选）</b>
               <n-radio-group v-model:value="f.all_groups"><n-space><n-radio :value="true">全部分组</n-radio><n-radio :value="false">指定分组</n-radio></n-space></n-radio-group>
-              <n-select v-if="!f.all_groups" v-model:value="f.groups" multiple filterable :options="options" placeholder="搜索分组"/>
-              <p>零留存用户和团队密钥会跳过审计。队列满时跳过新的异步任务。</p>
+              <label v-if="!f.all_groups">适用分组（可多选）<n-select v-model:value="f.groups" multiple filterable :options="options" placeholder="搜索分组"/></label>
+              <p>零留存用户和团队密钥跳过审计。异步任务仅暂存在内存中，队列满时跳过新任务，重启后未完成的任务会丢失。</p>
               <label>Worker 数量<n-input-number v-model:value="f.workers" :min="1" :max="16" :precision="0"/></label>
-              <label>持久队列容量<n-input-number v-model:value="f.capacity" :min="1" :max="10000" :precision="0"/></label>
+              <label>内存队列容量（条）<n-input-number v-model:value="f.capacity" :min="1" :max="10000" :precision="0"/></label>
               <label>事件保留时间（小时）<n-input-number v-model:value="f.hours" :min="1" :max="168" :precision="0"/></label>
             </div><div>
               <b>Qwen3Guard 输入风险分类</b>
-              <div class="guard-rule" v-for="(name,k) in d.scanners"><span>{{name}}</span>
-                <div class="admin-segments rubber-segment"><button v-for="a in actions" :aria-pressed="f.scanners[k]===a.value" @click="f.scanners[k]=a.value">{{a.label}}</button></div></div>
+              <div class="guard-rule" v-for="(name,k) in d.scanners"><span>{{name}}（单选）</span>
+                <div class="admin-segments rubber-segment" role="group" :aria-label="name"><button v-for="a in actions" :aria-pressed="f.scanners[k]===a.value" @click="f.scanners[k]=a.value">{{a.label}}</button></div></div>
             </div></div>
           </section>
           <div class="admin-savebar guard-controls">
             <n-checkbox v-model:checked="f.enabled" @update:checked="v=>{if(!v) f.blocking=false}">启用提示词审计</n-checkbox>
             <n-checkbox v-model:checked="f.blocking" :disabled="!f.enabled">同步阻止</n-checkbox>
             <n-checkbox v-model:checked="f.latest" :disabled="!f.blocking">仅审最新输入和上一轮输出</n-checkbox>
-            <n-checkbox v-model:checked="f.store_pass">保存安全事件</n-checkbox>
+            <n-checkbox v-model:checked="f.store_pass">记录通过事件</n-checkbox>
             <span>{{changed?'有未保存的更改':'配置已同步'}}</span>
             <n-button secondary @click="reload" :disabled="busy">重新载入</n-button>
             <n-button type="primary" :loading="busy" @click="save" :disabled="!changed">保存配置</n-button>
@@ -5543,7 +5559,7 @@ ${meterNotice}
           <div class="admin-split"><h3>审计事件 · {{list.total}}</h3>
             <n-space><n-button :disabled="busy||pendingFilter||!selected.length" @click="erase(false)">删除选中项（{{selected.length}}）</n-button>
             <n-button type="error" ghost :disabled="busy||pendingFilter||!list.total" @click="erase(true)">按筛选删除</n-button></n-space></div>
-          <p v-if="!d.current.store_pass">未开启“保存安全事件”，安全请求不会出现在列表中。</p>
+          <p v-if="!d.current.store_pass">当前未开启“记录通过事件”，新通过的请求不记入列表。</p>
           <form @submit.prevent="search()" class="guard-filters">
             <n-select clearable placeholder="判定" v-model:value="form.decision" :options="optionsOf(decisions)"/>
             <n-select clearable placeholder="风险等级" v-model:value="form.risk" :options="optionsOf(risks)"/>
@@ -5551,7 +5567,7 @@ ${meterNotice}
             <n-select clearable placeholder="分组" v-model:value="form.gid" :options="options" filterable/>
             <n-input-number v-model:value="form.uid" :min="1" :precision="0" placeholder="用户 ID" :show-button="false" clearable/>
             <n-input-number v-model:value="form.key_id" :min="1" :precision="0" placeholder="API Key ID" :show-button="false" clearable/>
-            <n-input v-model:value="form.q" placeholder="关键词、模型、请求 ID、Hash" clearable/>
+            <n-input v-model:value="form.q" placeholder="模型、请求 ID、提示词哈希" clearable/>
             <n-date-picker v-model:value="form.range" type="datetimerange" clearable/>
             <n-space><n-button type="primary" attr-type="submit" :loading="busy">查询</n-button><n-button @click="reset">重置</n-button></n-space>
           </form>
@@ -5564,7 +5580,7 @@ ${meterNotice}
                 <n-checkbox :value="r.id" :aria-label="'选择事件 '+r.id"/>
                 <div><b>{{r.name||r.email||'#'+r.uid}}</b><small>{{r.name && r.email ? r.email : '用户 #'+r.uid}} · {{r.key_name||(r.key_id?'密钥 #'+r.key_id:'在线体验')}}</small></div>
                 <div>{{r.model}}<small>{{r.endpoint}} · 分组 {{groupName(r.gid)}}</small></div>
-                <div>{{decisions[r.decision]}} · {{risks[r.risk]}}<small>{{r.meta.preview}}</small></div>
+                <div>{{decisions[r.decision]}} · {{risks[r.risk]}}风险 · {{lengthLabel(r.meta)}}<small>{{categories(r.meta)}}</small></div>
                 <div>{{absTime(r.at)}} <n-button size="small" @click="show(r)">详情</n-button></div>
               </div>
             </n-checkbox-group>
@@ -5590,18 +5606,27 @@ ${meterNotice}
           </form>
         </n-modal>
         <n-modal :show="!!detail" title="提示词审计事件详情" preset="card" @update:show="v=>{if(!v)detail=null}" style="width:min(760px,94vw)">
-          <div v-if="detail" class="ops-stack">
-            <div class="console-tabs"><button v-for="(v,k) in {summary:'审计摘要',risks:'具体风险',tech:'技术信息'}" :class="{active:panel===k}" @click="panel=k">{{v}}</button></div>
+          <div v-if="detail" class="ops-stack guard-detail">
+            <div class="ops-line"><span>详情视图（单选）</span>
+              <div class="admin-segments rubber-segment" role="group" aria-label="事件详情视图"><button v-for="(v,k) in {summary:'审计摘要',risks:'具体风险',tech:'技术信息'}" :aria-pressed="panel===k" @click="panel=k">{{v}}</button></div>
+            </div>
             <template v-if="panel==='summary'">
-              <p>{{decisions[detail.decision]}} · {{risks[detail.risk]}} · {{detail.email}} · {{detail.model}}</p>
-              <b>完整提示词（未脱敏）</b><pre class="prompt-copy">{{detail.prompt}}</pre>
+              <b>事件 #{{detail.id}} · {{decisions[detail.decision]}} · {{risks[detail.risk]}}风险 · {{categories(detail.meta)}}</b>
+              <dl>
+                <dt>审计内容</dt><dd>{{lengthLabel(detail.meta)}} · 仅显示审计结果</dd>
+                <dt>用户</dt><dd>#{{detail.uid}} {{detail.name}} {{detail.email}}</dd>
+                <dt>调用来源</dt><dd>分组 {{groupName(detail.gid)}} · {{detail.key_id?'密钥 #'+detail.key_id:'在线体验'}} {{detail.key_name}}</dd>
+                <dt>模型</dt><dd>{{detail.model}} · {{detail.endpoint}}</dd>
+                <dt>发生时间</dt><dd>{{absTime(detail.at)}}</dd>
+                <dt>到期时间</dt><dd>{{absTime(detail.expires)}}</dd>
+              </dl>
             </template>
             <template v-if="panel==='risks'">
-              <b>模型审计返回 · {{detail.meta.safety}}</b><p>分数 {{detail.meta.score}}</p>
-              <p>{{detail.meta.categories.map(k=>d.scanners[k]).join('、')||'没有匹配分类'}}</p>
+              <b>{{categories(detail.meta)}}</b><p>模型判定 {{detail.meta.safety||'—'}} · 分数 {{detail.meta.score??'—'}}</p>
             </template>
-            <template v-if="panel==='tech'"><p>Request ID · {{detail.rid}}</p><p style="overflow-wrap:anywhere">SHA-256 · {{detail.digest}}</p>
-              <p>{{detail.endpoint}} · Guard {{detail.meta.node}} · {{detail.meta.model}} · v{{detail.meta.revision}} · {{detail.meta.chunks}} 片 · {{detail.meta.latency}} ms</p></template>
+            <template v-if="panel==='tech'"><p>请求 ID · {{detail.rid}}</p><p>提示词哈希（SHA-256） · {{detail.digest}}</p>
+              <p>审计节点 {{detail.meta.node||'—'}} · {{detail.meta.model||'—'}} · 配置版本 {{detail.meta.revision??'—'}}</p>
+              <p>分段数 {{detail.meta.chunks??'—'}} · 耗时 {{detail.meta.latency!=null?detail.meta.latency+' ms':'—'}}</p></template>
           </div>
         </n-modal>
         <n-modal :show="!!sample" title="删除审计事件？" preset="card" @update:show="v=>{if(!v)sample=null}" style="width:min(500px,94vw)">

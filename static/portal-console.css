@@ -2702,7 +2702,7 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .settings-metrics b{display:block;color:var(--console-text,#1a2744);margin-top:7px;font-size:18px}
 .mail-editor{display:grid;grid-template-columns:1fr 1fr;gap:26px}
 .mail-editor aside{padding:24px;background:rgba(128,144,196,.07);border-radius:12px}
-.mail-editor pre,.prompt-copy{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;font:inherit}
+.mail-editor pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;font:inherit}
 .mail-editor aside,.mail-editor .ops-stack,.merchant-settings .config-fields>*{min-width:0}
 .merchant-settings+.merchant-settings{border-top:1px solid var(--console-line,#e0e7f2)}
 .merchant-settings .config-fields{padding:14px 0 0}
@@ -2717,7 +2717,10 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .guard-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr));gap:12px;margin:18px 0}
 .guard-filters .n-date-picker{grid-column:span 2}
 .guard h3{margin:6px 0 14px}
-.prompt-copy{max-height:48vh;overflow:auto;background:#8c95ba10;padding:16px}
+.guard-detail{overflow-wrap:anywhere}
+.guard-detail dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px 20px;margin:0}
+.guard-detail dt{color:var(--console-muted)}
+.guard-detail dd{margin:0}
 @media(max-width:980px){.guard-columns{grid-template-columns:1fr}.guard .guard-controls{position:static}.guard-filters .n-date-picker{grid-column:auto}}
 
 /* 运营列表、订阅中心和模型费率沿用控制台的浅色与深色主题。 */

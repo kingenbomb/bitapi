@@ -61,8 +61,17 @@ fn extract(body: &Value, latest: bool) -> String {
 }
 pub struct Job {
     policy: Policy,
-    item: Value,
-    queued: Option<(i64, i64)>,
+    item: Arc<Value>,
+    legacy: Option<(i64, i64)>,
+    reservation: Option<Arc<Runtime>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Some(runtime) = &self.reservation {
+            runtime.pending.lock().unwrap().finish(&self.item);
+        }
+    }
 }
 pub fn prepare(
     app: &App,
@@ -93,22 +102,27 @@ pub fn prepare(
     let owner = identity(&account);
     let at = now();
     let expires = at + 3600 * cfg.hours;
-    let item = json!({"owner":owner,"uid":who.uid,"gid":who.group["id"],"key_id":(who.kid>0).then_some(who.kid),
-        "endpoint":cx.path,"rid":rid,"model":cx.body["model"],"text":prompt,"at":at,"expires":expires});
-    app.vault.run(|v|{
-        if zero(v,&owner)?{return Ok(None)}
-        if cfg.blocking{return Ok(Some(Job{policy:cfg,item,queued:None}))}
-        let queue=one(v,"SELECT count(CASE WHEN state<>'failed' THEN 1 END) n,coalesce(sum(octet_length(payload)),0) bytes FROM guard_queue",[])?;
-        if int(&queue["n"]) >= cfg.capacity || app.admit_growth().is_err() {
-            app.guard.count("dropped");
-            return Ok(None)
+    let mut item = json!({"owner":owner,"uid":who.uid,"gid":who.group["id"],"key_id":(who.kid>0).then_some(who.kid),
+        "endpoint":cx.path,"rid":rid,"model":cx.body["model"],"at":at,"expires":expires});
+    item["text"] = Value::String(prompt);
+    let item = Arc::new(item);
+    app.vault.run(|v| {
+        if zero(v, &owner)? {
+            return Ok(None);
         }
-        let encrypted=verification::cipher(app,CIPHER).encrypt(item.to_string().as_bytes());
-        if (int(&queue["bytes"]) as u64).saturating_add(encrypted.len() as u64) > disk::budget("GUARD_QUEUE", 256 << 20) {
-            app.guard.count("dropped");
-            return Ok(None)
+        if cfg.blocking {
+            return Ok(Some(Job {
+                policy: cfg,
+                item,
+                legacy: None,
+                reservation: None,
+            }));
         }
-        v.execute("INSERT INTO guard_queue(owner,revision,expires,state,payload) VALUES(?,?,?,'queued',?)",params![owner,cfg.revision,expires,encrypted.as_bytes()])?;
+        let limit = disk::budget("GUARD_QUEUE", 256 << 20);
+        if !app.guard.pending.lock().unwrap().push(item, &cfg, limit) {
+            app.guard.count("dropped");
+            return Ok(None);
+        }
         app.guard.count("enqueued");
         app.guard.ready.notify_one();
         Ok(None)
@@ -128,16 +142,17 @@ fn store(app: &App, job: &Job, mut result: Value) -> Result<()> {
     let cfg = &job.policy;
     let owner = text(&it["owner"]);
     app.vault.accounted(|v,usage|write(v,|tx|{
-        if let Some((id,_))=job.queued&&tx.execute("DELETE FROM guard_queue WHERE id=?",[id])?==0{return Ok(())}
+        if job.reservation.is_some() && !app.guard.pending.lock().unwrap().active(it) {return Ok(())}
+        if let Some((id,_))=job.legacy&&tx.execute("DELETE FROM guard_queue WHERE id=?",[id])?==0{return Ok(())}
         if zero(tx,owner)?||int(&it["expires"])<=now()||(result["decision"]=="pass"&&!cfg.store_pass){return Ok(())}
         let s=text(&it["text"]);
         let len=s.chars().count();
         result["revision"]=json!(cfg.revision);
         result["mode"]=json!(if cfg.blocking{"blocking"}else{"async_audit"});
         result["preview"]=json!(format!("{} · {len} 字符","•".repeat(len.min(14))));
-        let encrypted=verification::cipher(app,CIPHER).encrypt(s.as_bytes());
+        result["chars"]=json!(len);
         let meta = result.to_string();
-        let bytes = encrypted.len() + meta.len() + text(&it["model"]).len() + text(&it["rid"]).len();
+        let bytes = meta.len() + text(&it["model"]).len() + text(&it["rid"]).len();
         if app.admit_growth().is_err() || !usage.reserve(tx, privacy::Bucket::GuardEvent, bytes)? {
             // The synchronous decision still applies even when its copy cannot be retained.
             app.guard.count("dropped");
@@ -145,7 +160,7 @@ fn store(app: &App, job: &Job, mut result: Value) -> Result<()> {
         }
         tx.execute("INSERT INTO guard_events(owner,at,expires,uid,gid,key_id,endpoint,model,rid,digest,decision,risk,meta,prompt)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![owner,int(&it["at"]),int(&it["expires"]),int(&it["uid"]),it["gid"].as_i64(),it["key_id"].as_i64(),
-            text(&it["endpoint"]),text(&it["model"]),text(&it["rid"]),privacy::digest(s),text(&result["decision"]),text(&result["risk"]),meta,encrypted.as_bytes()])?;
+            text(&it["endpoint"]),text(&it["model"]),text(&it["rid"]),privacy::digest(s),text(&result["decision"]),text(&result["risk"]),meta,&[] as &[u8]])?;
         Ok(())
     }))
 }
@@ -178,12 +193,18 @@ pub async fn inspect(app: &App, job: Job) -> Result<()> {
 
 fn take(app: &App, c: &Connection, running: usize) -> Result<Option<Job>> {
     let cfg = active(c)?;
-    app.vault.run(|v|write(v,|tx|{
-        let Some(cfg)=cfg.filter(|s|!s.blocking) else{
+    if let Some(cfg) = cfg.as_ref().filter(|cfg| !cfg.blocking)
+        && running >= cfg.workers
+    {
+        return Ok(None);
+    }
+    // Drain existing encrypted jobs from older installations. No new scan
+    // writes guard_queue, even when a node is unavailable.
+    let legacy = app.vault.run(|v|write(v,|tx|{
+        let Some(cfg)=cfg.as_ref().filter(|s|!s.blocking) else{
             tx.execute("DELETE FROM guard_queue WHERE state IN ('queued','retry')",[])?;
             return Ok(None)
         };
-        if running>=cfg.workers{return Ok(None)}
         loop{
             let r=one(tx,"SELECT id,owner,revision,expires,tries,CAST(payload AS TEXT) payload FROM guard_queue
             WHERE state IN ('queued','retry') AND after_at<=? ORDER BY id LIMIT 1",[now()])?;
@@ -201,18 +222,48 @@ fn take(app: &App, c: &Connection, running: usize) -> Result<Option<Job>> {
                 continue
             };
             tx.execute("UPDATE guard_queue SET state='processing' WHERE id=?",[id])?;
-            return Ok(Some(Job{policy:cfg,item,queued:Some((id,int(&r["tries"]))) }))
+            return Ok(Some((item, id, int(&r["tries"]))))
         }
-    }))
+    }))?;
+    let Some(cfg) = cfg.filter(|cfg| !cfg.blocking) else {
+        return Ok(None);
+    };
+    if let Some((item, id, tries)) = legacy {
+        return Ok(Some(Job {
+            policy: cfg,
+            item: Arc::new(item),
+            legacy: Some((id, tries)),
+            reservation: None,
+        }));
+    }
+    app.vault.run(|v| {
+        let mut pending = app.guard.pending.lock().unwrap();
+        while let Some(item) = pending.take(cfg.revision, now()) {
+            match zero(v, text(&item["owner"])) {
+                Ok(false) => {
+                    return Ok(Some(Job {
+                        policy: cfg,
+                        item,
+                        legacy: None,
+                        reservation: Some(app.guard.clone()),
+                    }));
+                }
+                status => {
+                    pending.finish(&item);
+                    status?;
+                }
+            }
+        }
+        Ok(None)
+    })
 }
-async fn process(app: App, job: Job) -> Result<()> {
-    let (id, tries) = job.queued.ok_or_else(Error::internal)?;
+async fn process(app: App, mut job: Job) -> Result<()> {
     let result = scan::run(&app, &job.policy, text(&job.item["text"]), false).await;
     tokio::task::spawn_blocking(move||{
         if let Ok(data)=result{
             store(&app,&job,data)?;
             app.guard.count("processed");
-        }else{
+        }else if let Some((id, tries)) = job.legacy {
             let failed=tries>=2;
             let state=if failed{"failed"}else{"retry"};
             app.vault.run(|v|{
@@ -221,6 +272,11 @@ async fn process(app: App, job: Job) -> Result<()> {
                 Ok(())
             })?;
             if failed{app.guard.count("failed")}
+        } else if app.guard.pending.lock().unwrap().retry(&job.item, now()) {
+            // The retry retains the same slot and byte reservation.
+            drop(job.reservation.take());
+        } else {
+            app.guard.count("failed");
         }
         Ok(())
     }).await.map_err(|_|Error::internal())?
@@ -249,6 +305,103 @@ pub async fn serve(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_keep_only_metadata_even_for_large_or_legacy_jobs() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open(Config {
+            bind: "127.0.0.1:0".into(),
+            path: dir.path().join("guard.db"),
+            assets: env!("CARGO_MANIFEST_DIR").into(),
+            auto_setup: false,
+            email: String::new(),
+            password: String::new(),
+            group: "free".into(),
+            jwt: String::new(),
+            admin_key: String::new(),
+            api_key: String::new(),
+            secure: false,
+            ttl: 3600,
+        })
+        .unwrap();
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)")?;
+        let mut cfg = Policy::load(&c)?;
+        cfg.enabled = true;
+        put_setting(&c, KEY, &json!(cfg))?;
+        let prompt = "private-审计文本".repeat(32_768);
+        let item = Arc::new(
+            json!({"uid":1,"owner":"test","model":"m","rid":"test","endpoint":"chat",
+            "at":now(),"expires":now()+3600,"text":prompt}),
+        );
+        let verdict = json!({"decision":"flag","risk":"high","categories":["pii"]});
+        let enqueue = || {
+            assert!(
+                app.guard
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .push(item.clone(), &cfg, 1 << 24)
+            )
+        };
+        enqueue();
+        {
+            let job = take(&app, &c, 0)?.unwrap();
+            store(&app, &job, verdict.clone())?;
+        }
+        enqueue();
+        {
+            let job = take(&app, &c, 0)?.unwrap();
+            store(&app, &job, json!({"decision":"pass","risk":"low"}))?;
+        }
+        enqueue();
+        {
+            let job = take(&app, &c, 0)?.unwrap();
+            app.guard.forget("test");
+            store(&app, &job, verdict.clone())?;
+        }
+        assert_eq!(app.guard.state(&app, 0)?["queue"], json!({}));
+        let encrypted = verification::cipher(&app, CIPHER).encrypt(item.to_string().as_bytes());
+        app.vault.run(|v| {
+            assert_eq!(scalar(v,"SELECT count(*) FROM guard_events",[])?,1);
+            v.execute("INSERT INTO guard_queue(owner,revision,expires,state,payload) VALUES('test',0,?,'queued',?)",
+                params![now()+3600,encrypted.as_bytes()])?;
+            Ok(())
+        })?;
+        let legacy = take(&app, &c, 0)?.unwrap();
+        assert!(legacy.legacy.is_some());
+        store(&app, &legacy, verdict.clone())?;
+        let blocking = Job {
+            policy: Policy {
+                blocking: true,
+                ..cfg
+            },
+            item,
+            legacy: None,
+            reservation: None,
+        };
+        store(&app, &blocking, verdict)?;
+        app.vault.run(|v| {
+            assert_eq!(scalar(v, "SELECT count(*) FROM guard_queue", [])?, 0);
+            let events = rows(
+                v,
+                "SELECT octet_length(prompt) bytes,meta,digest FROM guard_events",
+                [],
+            )?;
+            assert_eq!(events.len(), 3);
+            for row in events {
+                assert_eq!(row["bytes"], 0);
+                assert_eq!(row["digest"], privacy::digest(&prompt));
+                assert!(text(&row["meta"]).len() < 512);
+                assert!(!text(&row["meta"]).contains("private"));
+                let meta = decode(&row["meta"], Value::Null);
+                assert_eq!(meta["chars"], prompt.chars().count());
+                assert_eq!(meta["categories"], json!(["pii"]));
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn latest_turn_includes_instructions_and_previous_reply() {
         let body = json!({"instructions":"one","messages":[{"role":"user","content":"two"},{"role":"assistant","content":"three"},{"role":"user","content":[{"type":"text","text":"four"}]}]});

@@ -32,9 +32,10 @@ fn parse(raw: &str, rules: &HashMap<String, String>) -> Result<Value> {
         .filter(|k| !matches!(k.as_str(), "none" | "n_a" | ""))
         .collect::<Vec<_>>();
     let unknown = keys.iter().any(|k| !rules.contains_key(k));
+    let mut seen = std::collections::HashSet::new();
     let matched = keys
         .iter()
-        .filter(|k| rules.get(*k).is_some_and(|a| a != "allow"))
+        .filter(|k| rules.get(*k).is_some_and(|a| a != "allow") && seen.insert(*k))
         .collect::<Vec<_>>();
     let unsafe_content = safety[0] == "unsafe";
     let (decision, risk) =
@@ -185,6 +186,10 @@ mod tests {
         assert_eq!(
             classify("Safety: Unsafe\nCategories: Violent", &rules),
             "flag"
+        );
+        assert_eq!(
+            parse("Safety: Unsafe\nCategories: PII, pii, unrelated", &rules).unwrap()["categories"],
+            json!(["pii"])
         );
         rules.insert("pii".into(), "allow".into());
         assert_eq!(classify("Safety: Unsafe\nCategories: PII", &rules), "pass");
