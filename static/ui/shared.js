@@ -32,31 +32,6 @@
       itemTextColorActiveHover:primary, itemIconColorActiveHover:primary });
   }, {immediate:true});
 
-  function groupNavigation(routes) {
-    const groups = [
-      ["工作空间", "dashboard", "keys", "usage"],
-      ["模型与渠道", "plaza", "status"],
-      ["费用与套餐", "recharge", "redeem", "orders", "subscriptions", "invoice", "invite"],
-      ["开发与集成", "playground", "media", "leaderboard", "orgs", "share"],
-      ["账户", "profile", "activity", "support"],
-    ];
-    const positions = new Map();
-    for (const [group,...keys] of groups) {
-      for (const key of keys) positions.set(key, { group, order:positions.size });
-    }
-    for (const page of routes) {
-      if (positions.has(page.key)) page.group = positions.get(page.key).group;
-      if (page.key === "dashboard") page.icon = "overview";
-      if (page.key === "usage") {
-        page.label = "调用日志";
-        page.icon = "history";
-        page.description = "按请求 ID 查询使用记录，核对用量与费用";
-      }
-    }
-    const index = page => positions.get(page.key)?.order ?? positions.size;
-    routes.sort((a,b) => index(a) - index(b));
-  }
-
   function tableView(name, all, fixed, defaults = []) {
     const key = "bitapi_admin_columns_" + name;
     const optional = all.filter(c => !fixed.includes(c.key));
@@ -248,7 +223,7 @@
   const PIcon = { props: ["model", "size"],
     render() { return P.provIcon(this.model, this.size); } };
   P.UI = {
-    groupNavigation, tableView, responsiveColumns, stackedColumns,
+    tableView, responsiveColumns, stackedColumns,
     components:{ PIcon, MetricGrid:P.OverviewMetrics, MetricSection, InfoTip, ActionMenu, LookupInput, RecordPanel, FilterField,
       QueryActions, ColumnPicker, ColumnButton, RefreshButton, RecordPager, MetricsPill },
     install(app) {

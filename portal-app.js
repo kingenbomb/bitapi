@@ -73,33 +73,34 @@
   const routeEntry = (key, group, label, icon, description, component, fields = []) =>
     ({ key, group, label, icon, description, component, fields });
   const NAV = [
-    routeEntry("dashboard", "工作台", "概览", "grid", "余额、请求量与今日消费一眼看全", userScreen("Dashboard"), null),
+    routeEntry("dashboard", "工作空间", "概览", "overview", "余额、请求量与今日消费一眼看全", userScreen("Dashboard"), null),
+    routeEntry("keys", "工作空间", "API 密钥", "key", "管理应用凭据、访问范围与消费限额", userScreen("Keys"), ["model"]),
+    routeEntry("usage", "工作空间", "调用日志", "history", "按请求 ID 查询使用记录，核对用量与费用", userScreen("Usage"), ["request_id", "range"]),
+
     routeEntry("plaza", "模型与渠道", "模型广场", "cube", "搜索线路、分组或模型，比较不同计费方式的价格", userScreen("Plaza"), null),
     routeEntry("status", "模型与渠道", "渠道状态", "pulse", "查看渠道可用率、对话延迟和最近的检测记录", userScreen("ChannelStatus")),
-    routeEntry("playground", "工作台", "在线体验", "chat", "选择模型开始对话，调用按当前计费方式结算", userScreen("Playground"), ["model", "api_key_id"]),
-    routeEntry("media", "工作台", "生图游乐场", "image", "多媒体生成，选择图片、视频或语音模型，生成结果并核对调用记录", userScreen("Media"), ["kind", "model"]),
-    routeEntry("keys", "开发与集成", "API 密钥", "key", "管理应用凭据、访问范围与消费限额", userScreen("Keys"), ["model"]),
-    routeEntry("usage", "开发与集成", "使用记录", "doc", "按请求 ID 核对调用归属、密钥、用量和费用", userScreen("Usage"), ["request_id", "range"]),
+
+    routeEntry("recharge", "费用与套餐", "充值", "coins", "选择金额和支付方式，为账户充值", commerce("Recharge")),
+    routeEntry("redeem", "费用与套餐", "兑换", "ticket", "使用兑换码并查看兑换记录", userScreen("Redeem")),
+    routeEntry("orders", "费用与套餐", "订单管理", "list", "查看充值、赠送和订阅订单，核对入账进度", commerce("Orders"), ["tab", "query"]),
+    routeEntry("subscriptions", "费用与套餐", "订阅套餐", "subscription", "选购模型套餐，管理密钥绑定、额度和续费授权", commerce("Subscriptions")),
+    routeEntry("invoice", "费用与套餐", "申请开票", "invoice", "申请发票，查看开票进度和历史记录",
+      screen("pages", () => window.BitService?.Center), ["id", "create", "order_no", "q", "title", "status", "unread", "offset"]),
+    routeEntry("invite", "费用与套餐", "邀请返利", "gift", "分享邀请链接，查看奖励到账和邀请记录", userScreen("Invite")),
+
+    routeEntry("playground", "开发与集成", "在线体验", "chat", "选择模型开始对话，调用按当前计费方式结算", userScreen("Playground"), ["model", "api_key_id"]),
+    routeEntry("media", "开发与集成", "生图游乐场", "image", "多媒体生成，选择图片、视频或语音模型，生成结果并核对调用记录", userScreen("Media"), ["kind", "model"]),
     routeEntry("leaderboard", "开发与集成", "用量排行", "bars", "查看 Token 消耗榜与自己的位置", userScreen("Leaderboard")),
     routeEntry("orgs", "开发与集成", "团队", "users", "管理团队成员、邀请、密钥、额度和成员套餐",
       screen("pages", () => window.BitTeams?.Center), ["team", "invite"]),
     routeEntry("share", "开发与集成", "共享 Key", "share", "向已有渠道添加 Key，或用自己的端点创建共享渠道", userScreen("Share")),
-    routeEntry("recharge", "费用管理", "充值", "coins", "选择金额和支付方式，为账户充值", commerce("Recharge")),
-    routeEntry("redeem", "费用管理", "兑换", "ticket", "使用兑换码并查看兑换记录", userScreen("Redeem")),
-    routeEntry("orders", "费用管理", "订单管理", "list", "查看充值、赠送和订阅订单，核对入账进度", commerce("Orders"), ["tab", "query"]),
-    routeEntry("subscriptions", "费用管理", "订阅套餐", "subscription", "选购模型套餐，管理密钥绑定、额度和续费授权", commerce("Subscriptions")),
-    routeEntry("invite", "费用管理", "邀请返利", "gift", "分享邀请链接，查看奖励到账和邀请记录", userScreen("Invite")),
-    routeEntry("profile", "账户与安全", "个人资料", "user", "昵称头像、登录绑定与密码", userScreen("Profile"), ["files"]),
+
+    routeEntry("profile", "账户", "个人资料", "user", "昵称头像、登录绑定与密码", userScreen("Profile"), ["files"]),
     routeEntry("activity", "账户", "操作日志", "doc", "查看本人登录、账户和密钥等操作记录", userScreen("Activity")),
-    routeEntry("support", "帮助与服务", "工单与售后", "headset", "提交问题、申请退款，跟踪每次处理结果",
+    routeEntry("support", "账户", "工单与售后", "headset", "提交问题、申请退款，跟踪每次处理结果",
       screen("pages", () => window.BitService?.Center), ["id", "kind", "create", "request_id", "order_no", "q", "title", "status", "unread", "offset"]),
-    routeEntry("invoice", "费用管理", "申请开票", "invoice", "申请发票，查看开票进度和历史记录",
-      screen("pages", () => window.BitService?.Center), ["id", "create", "order_no", "q", "title", "status", "unread", "offset"]),
   ];
   const pagesByKey = new Map(NAV.map(n => [n.key, n]));
-  // 这里只定义顶栏顺序，标题和访问条件都从当前工作区的可见页面继承。
-  P.UI.groupNavigation(NAV);
-  const personalTop = [], adminTop = [], compactTop = {};
   const destinations = new Map(NAV.filter(n => n.fields).map(n => [n.key, n.fields]));
   destinations.set("ops", ["tab", "model", "channel", "user_id", "request_id"]);
   destinations.set("admin", ["tab", "section", "user_id", "uid", "connect", "bind", "channel", "provider", "model", "group_id", "account_id"]);
@@ -1557,29 +1558,13 @@ ${Ext.callbackView || ''}
         (authed.value || OPEN[key]) && allowed(key, authed.value)
         && (key !== "share" || me.value?.share_enabled)));
       const workspacePages = computed(() => isAdmin.value || isOps.value ? management.value : consolePages.value);
-      const topOptions = computed(() => {
-        if (!authed.value) return [];
-        const order = isAdmin.value || isOps.value ? adminTop : personalTop;
-        const visible = new Map(workspacePages.value.map(n => [n.key, n]));
-        return order.map(key => visible.get(key)).filter(Boolean);
-      });
-      const navOptions = computed(() => sidebarOptions(workspacePages.value.filter(n=>!topOptions.value.includes(n))));
+      const navOptions = computed(() => sidebarOptions(workspacePages.value));
       const topBar = ref(null);
-      const revealCurrent = () => {
-        const strip = topBar.value?.querySelector(".console-primary-nav");
-        const selected = strip?.querySelector('[aria-current="page"]');
-        if (!selected || strip.scrollWidth <= strip.clientWidth) return;
-        const outer = strip.getBoundingClientRect(), item = selected.getBoundingClientRect();
-        if (item.left < outer.left || item.right > outer.right)
-          strip.scrollLeft += item.left - outer.left - (outer.width - item.width) / 2;
-      };
-      watch([activeNav, topOptions], revealCurrent, {flush:"post"});
       watch(topBar, (bar, _, cleanup) => {
         if (!bar) return;
         const main = bar.closest(".console-main");
         const resize = new ResizeObserver(() => {
           main.style.setProperty("--console-top-height", bar.offsetHeight + "px");
-          revealCurrent();
         });
         resize.observe(bar);
         cleanup(() => resize.disconnect());
@@ -1730,7 +1715,7 @@ ${Ext.callbackView || ''}
 
       return { route, path, catalog, isAuth, page, pageKey, meta, me, bill, anns, annUnread,
         popup, collapsed, dark, authed, narrow, drawer, setSider, viewport, staffPages,
-        theme, themeOverrides, navOptions, topOptions, compactTop, topBar, logout, POLICY, denied, loadAnn,
+        theme, themeOverrides, navOptions, topBar, logout, POLICY, denied, loadAnn,
         markRead, closePopup, canManage, checkingIdentity, loadingSite, isOps, isAdmin, adminTab, activeNav, workspace, activeSection, switchSection, pageProps, authDestination,
         finder, finderPages, openFinder, filtersExpired, resetLogScope, sectionsOpen,
         shortName, initial, avatar, roleText, showBalance, userMenu, onUserMenu,
@@ -1777,7 +1762,7 @@ ${Ext.callbackView || ''}
   </n-drawer>
 
   <n-layout-content ref="viewport" class="console-main" :native-scrollbar="false">
-    <header ref="topBar" class="console-topbar" :class="{'has-primary':topOptions.length}">
+    <header ref="topBar" class="console-topbar">
       <div class="headleft">
         <n-button v-if="narrow" class="hamb" quaternary circle size="small"
           aria-label="打开导航" @click="setSider(false)">
@@ -1791,12 +1776,6 @@ ${Ext.callbackView || ''}
         </div>
       </div>
       <div v-if="path==='status'" id="channel-status-tools"></div>
-      <nav v-if="topOptions.length" class="console-primary-nav" :aria-label="isAdmin || isOps ? '后台常用功能' : '控制台常用功能'">
-        <a v-for="item in topOptions" :key="item.key" :href="'#/'+item.key"
-          :aria-label="item.label" :aria-current="activeNav===item.key?'page':null">
-          <span>{{item.label}}</span><span>{{compactTop[item.key] || item.label}}</span>
-        </a>
-      </nav>
       <n-space class="headright" align="center" :size="10">
         <button class="console-search-trigger" type="button" :aria-label="workspace?'查找管理功能':'搜索页面'" @click="openFinder">
           <Ic name="search" :size="17"/><span>{{workspace?'查找功能':'搜索功能'}}</span><kbd>Ctrl K</kbd>
