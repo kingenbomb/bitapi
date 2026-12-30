@@ -1335,7 +1335,7 @@
     ["payment", "支付设置", "wallet", "业务配置", "收费计费、模型价格、分组倍率、支付渠道、最低充值、回调地址、汇率、商户密钥、支付宝、微信支付与易支付"],
     ["rewards", "签到奖励", "gift", "用户与权益", "每日领取的最低与最高额度"],
     ["channels", "渠道开关", "network", "运行维护", "模型渠道上线、下线与影响范围"],
-    ["inspect", "提示词审计", "search", "站点运营", "配置审计节点和风险规则，查看审计结果", "governance"],
+    ["inspect", "提示词审计", "search", "站点运营", "配置本地规则和审计范围，查看风险事件", "governance"],
     ["system", "系统与备份", "database", "运行维护", "价目表来源、自动备份与手动备份"],
   ].map(([key,label,icon,group,description,tab = "settings"]) => ({
     key,label,icon,group,description,tab, target: "admin?tab=" + tab + "&section=" + key,

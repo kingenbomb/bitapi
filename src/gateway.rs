@@ -2851,7 +2851,7 @@ async fn forward(
         }
         Ok(())
     };
-    // Ordinary calls still use one blocking task. A remote audit or a busy
+    // Ordinary calls still use one blocking task. A blocking audit or a busy
     // conversation yields the connection before waiting and rechecks admission.
     let (check, mut next, mut reserve) = app
         .db

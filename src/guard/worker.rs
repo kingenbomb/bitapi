@@ -1,64 +1,8 @@
+use super::extract::extract;
 use super::*;
 use crate::wallet::Identity;
 use tokio::task::JoinSet;
 
-fn collect<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
-    match v {
-        Value::String(s) if !s.trim().is_empty() => out.push(s),
-        Value::Array(entries) => {
-            for e in entries {
-                collect(e, out)
-            }
-        }
-        Value::Object(m) => {
-            for key in [
-                "content",
-                "text",
-                "input_text",
-                "parts",
-                "prompt",
-                "input",
-                "arguments",
-                "output",
-            ] {
-                if let Some(e) = m.get(key) {
-                    collect(e, out)
-                }
-            }
-        }
-        _ => (),
-    }
-}
-fn extract(body: &Value, latest: bool) -> String {
-    let mut out = vec![];
-    for k in [
-        "system",
-        "instructions",
-        "input",
-        "messages",
-        "prompt",
-        "contents",
-        "systemInstruction",
-    ] {
-        let v = &body[k];
-        if latest
-            && let Some(a) = v.as_array()
-            && let Some(i) = a.iter().rposition(|m| m["role"] == "user")
-        {
-            if let Some(prev) = a[..i]
-                .iter()
-                .rev()
-                .find(|m| matches!(text(&m["role"]), "assistant" | "model"))
-            {
-                collect(prev, &mut out);
-            }
-            collect(&a[i], &mut out);
-        } else {
-            collect(v, &mut out)
-        }
-    }
-    out.join("\n")
-}
 pub struct Job {
     policy: Policy,
     item: Arc<Value>,
@@ -133,62 +77,79 @@ fn active(c: &Connection) -> Result<Option<Policy>> {
     if v["enabled"] != true {
         return Ok(None);
     }
-    serde_json::from_value(v)
-        .map(Some)
-        .map_err(|_| Error::conflict("审计配置无法读取"))
+    Policy::from_saved(v).map(Some)
 }
 fn store(app: &App, job: &Job, mut result: Value) -> Result<()> {
     let it = &job.item;
     let cfg = &job.policy;
     let owner = text(&it["owner"]);
-    app.vault.accounted(|v,usage|write(v,|tx|{
-        if job.reservation.is_some() && !app.guard.pending.lock().unwrap().active(it) {return Ok(())}
-        if let Some((id,_))=job.legacy&&tx.execute("DELETE FROM guard_queue WHERE id=?",[id])?==0{return Ok(())}
-        if zero(tx,owner)?||int(&it["expires"])<=now()||(result["decision"]=="pass"&&!cfg.store_pass){return Ok(())}
-        let s=text(&it["text"]);
-        let len=s.chars().count();
-        result["revision"]=json!(cfg.revision);
-        result["mode"]=json!(if cfg.blocking{"blocking"}else{"async_audit"});
-        result["preview"]=json!(format!("{} · {len} 字符","•".repeat(len.min(14))));
-        result["chars"]=json!(len);
-        let meta = result.to_string();
-        let bytes = meta.len() + text(&it["model"]).len() + text(&it["rid"]).len();
-        if app.admit_growth().is_err() || !usage.reserve(tx, privacy::Bucket::GuardEvent, bytes)? {
-            // The synchronous decision still applies even when its copy cannot be retained.
-            app.guard.count("dropped");
-            return Ok(())
-        }
-        tx.execute("INSERT INTO guard_events(owner,at,expires,uid,gid,key_id,endpoint,model,rid,digest,decision,risk,meta,prompt)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![owner,int(&it["at"]),int(&it["expires"]),int(&it["uid"]),it["gid"].as_i64(),it["key_id"].as_i64(),
-            text(&it["endpoint"]),text(&it["model"]),text(&it["rid"]),privacy::digest(s),text(&result["decision"]),text(&result["risk"]),meta,&[] as &[u8]])?;
-        Ok(())
-    }))
+    let skip = result["decision"] == "pass" && !cfg.store_pass;
+    if skip && job.legacy.is_none() {
+        return Ok(());
+    }
+    // Large prompts must not hold the privacy store lock during hashing.
+    let s = text(&it["text"]);
+    let len = s.chars().count();
+    let digest = privacy::digest(s);
+    result["revision"] = json!(cfg.revision);
+    result["mode"] = json!(if cfg.blocking {
+        "blocking"
+    } else {
+        "async_audit"
+    });
+    result["preview"] = json!(format!("{} · {len} 字符", "•".repeat(len.min(14))));
+    result["chars"] = json!(len);
+    let meta = result.to_string();
+    let bytes = meta.len() + text(&it["model"]).len() + text(&it["rid"]).len();
+    app.vault.accounted(|v, usage| {
+        write(v, |tx| {
+            if job.reservation.is_some() && !app.guard.pending.lock().unwrap().active(it) {
+                return Ok(());
+            }
+            if let Some((id,_)) = job.legacy
+                && tx.execute("DELETE FROM guard_queue WHERE id=?", [id])? == 0
+            {
+                return Ok(());
+            }
+            if skip || zero(tx,owner)? || int(&it["expires"]) <= now() {
+                return Ok(());
+            }
+            if app.admit_growth().is_err() || !usage.reserve(tx, privacy::Bucket::GuardEvent, bytes)? {
+                // The synchronous decision still applies even without an event record.
+                app.guard.count("dropped");
+                return Ok(());
+            }
+            tx.execute(
+                "INSERT INTO guard_events(owner,at,expires,uid,gid,key_id,endpoint,model,rid,digest,decision,risk,meta,prompt)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![owner,int(&it["at"]),int(&it["expires"]),int(&it["uid"]),it["gid"].as_i64(),
+                    it["key_id"].as_i64(), text(&it["endpoint"]),text(&it["model"]),text(&it["rid"]),
+                    digest,text(&result["decision"]),text(&result["risk"]),meta,&[] as &[u8]],
+            )?;
+            Ok(())
+        })
+    })
 }
 pub async fn inspect(app: &App, job: Job) -> Result<()> {
-    app.guard.count("total");
-    let result = scan::run(app, &job.policy, text(&job.item["text"]), false)
-        .await
-        .map_err(|_| {
-            app.guard.count("unavailable");
-            Error::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "提示词审计服务暂不可用".into(),
-            )
-        })?;
-    let decision = match text(&result["decision"]) {
-        "pass" => "pass",
-        "critical" => "critical",
-        _ => "flag",
-    };
-    app.guard.count(decision);
     let worker = app.clone();
-    tokio::task::spawn_blocking(move || store(&worker, &job, result))
-        .await
-        .map_err(|_| Error::internal())??;
-    if decision == "critical" {
-        return Err(Error::forbidden("请求未通过提示词审计"));
-    }
-    Ok(())
+    // Scan without holding a database connection or blocking Tokio's I/O threads.
+    tokio::task::spawn_blocking(move || {
+        worker.guard.count("total");
+        let result = scan::run(&job.policy, text(&job.item["text"]));
+        let decision = match text(&result["decision"]) {
+            "pass" => "pass",
+            "critical" => "critical",
+            _ => "flag",
+        };
+        worker.guard.count(decision);
+        store(&worker, &job, result)?;
+        if decision == "critical" {
+            return Err(Error::forbidden("请求未通过提示词审计"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::internal())?
 }
 
 fn take(app: &App, c: &Connection, running: usize) -> Result<Option<Job>> {
@@ -199,7 +160,7 @@ fn take(app: &App, c: &Connection, running: usize) -> Result<Option<Job>> {
         return Ok(None);
     }
     // Drain existing encrypted jobs from older installations. No new scan
-    // writes guard_queue, even when a node is unavailable.
+    // writes a prompt to guard_queue, even when the event store is unavailable.
     let legacy = app.vault.run(|v|write(v,|tx|{
         let Some(cfg)=cfg.as_ref().filter(|s|!s.blocking) else{
             tx.execute("DELETE FROM guard_queue WHERE state IN ('queued','retry')",[])?;
@@ -258,10 +219,9 @@ fn take(app: &App, c: &Connection, running: usize) -> Result<Option<Job>> {
     })
 }
 async fn process(app: App, mut job: Job) -> Result<()> {
-    let result = scan::run(&app, &job.policy, text(&job.item["text"]), false).await;
-    tokio::task::spawn_blocking(move||{
-        if let Ok(data)=result{
-            store(&app,&job,data)?;
+    tokio::task::spawn_blocking(move || {
+        let data = scan::run(&job.policy, text(&job.item["text"]));
+        if store(&app,&job,data).is_ok() {
             app.guard.count("processed");
         }else if let Some((id, tries)) = job.legacy {
             let failed=tries>=2;
@@ -360,7 +320,7 @@ mod tests {
             app.guard.forget("test");
             store(&app, &job, verdict.clone())?;
         }
-        assert_eq!(app.guard.state(&app, 0)?["queue"], json!({}));
+        assert_eq!(app.guard.state(&app)?["queue"], json!({}));
         let encrypted = verification::cipher(&app, CIPHER).encrypt(item.to_string().as_bytes());
         app.vault.run(|v| {
             assert_eq!(scalar(v,"SELECT count(*) FROM guard_events",[])?,1);

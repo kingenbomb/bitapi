@@ -982,7 +982,6 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
             proxies::check(&app, path).await
         }
         ("POST", "/api/register/sms-code") => sms::challenge(&app, cx.clone()).await,
-        ("POST", "/api/admin/site/prompt-audit/probe") => guard::probe(&app, &cx.body).await,
         ("POST", "/api/share/keys" | "/api/share/keys/models" | "/api/share/keys/test") => {
             sharing::handle(&app, int(&user["id"]), &cx).await
         }

@@ -1,14 +1,25 @@
-//! Compatibility with the local, metadata-only detector. Node-based prompt audit takes precedence.
+//! Compatibility with the local, metadata-only detector. The main prompt audit takes precedence.
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
-static CONTACT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\w.+-]{1,64}@[\w.-]{1,96}\.[A-Za-z]{2,20}\b|(?:^|\D)1[3-9]\d{9}(?:\D|$)").unwrap()
-});
-static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bsk-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bbearer\s+\S{12,}")
-        .unwrap()
-});
+pub(crate) const MOBILE_PATTERN: &str = r"(?:^|\D)1[3-9]\d{9}(?:\D|$)";
+pub(crate) const CREDENTIAL_PATTERN: &str = r"(?i)(?-u:\b)sk-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?-u:\b)bearer\s+\S{12,}";
+static MOBILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(MOBILE_PATTERN).unwrap());
+static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(CREDENTIAL_PATTERN).unwrap());
+
+// The Unicode domain pattern is expensive in the combined scanner. Only run
+// it at an actual @, including one local-part character for the unanchored match.
+pub(crate) fn has_email(s: &str) -> bool {
+    static EMAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\w.+-]@[\w.-]{1,96}\.[A-Za-z]{2,20}(?-u:\b)").unwrap());
+    s.match_indices('@').any(|(at, _)| {
+        s[..at]
+            .char_indices()
+            .next_back()
+            .is_some_and(|(start, _)| EMAIL.is_match(&s[start..]))
+    })
+}
+
 fn policy(c: &Connection) -> Result<Value> {
     setting(
         c,
@@ -49,12 +60,14 @@ pub(crate) fn record(
     }
     let raw = serde_json::to_string(&fields).map_err(|_| Error::internal())?;
     let mut flags = vec![];
-    for (tag, re) in [("credential", &*CREDENTIAL), ("contact", &*CONTACT)] {
-        if (p["detector"] == "local/all" || p["detector"] == format!("local/{tag}"))
-            && re.is_match(&raw)
-        {
-            flags.push(tag)
-        }
+    let detector = text(&p["detector"]);
+    if matches!(detector, "local/all" | "local/credential") && CREDENTIAL.is_match(&raw) {
+        flags.push("credential");
+    }
+    if matches!(detector, "local/all" | "local/contact")
+        && (MOBILE.is_match(&raw) || has_email(&raw))
+    {
+        flags.push("contact");
     }
     let diagnostic = (int(&p["until"]) > now()).then(|| {
         format!(
@@ -110,7 +123,7 @@ fn save(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         return Err(Error::bad("请检查分组、检测规则与时间"));
     }
     if enabled && setting(c, "prompt_audit", json!({}))?["enabled"] == true {
-        return Err(Error::conflict("请先关闭节点审计"));
+        return Err(Error::conflict("请先关闭提示词审计"));
     }
     if scalar(
         c,
