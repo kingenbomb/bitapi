@@ -54,6 +54,7 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 tiktoken-rs = "0.9"
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
