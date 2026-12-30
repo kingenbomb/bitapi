@@ -3301,7 +3301,6 @@ button.admin-user-title:hover b { color:var(--console-accent); }
   display:flex; align-items:center; flex-wrap:wrap; gap:10px; color:var(--console-secondary);
   font-size:12px; font-variant-numeric:tabular-nums;
 }
-.channel-board-period { font-size:11px; color:var(--console-muted); margin-right:-5px; }
 #channel-status-tools .rubber-segment {
   padding:2px; gap:0; border:1px solid var(--console-line); border-radius:99px;
   background:color-mix(in srgb,var(--console-soft) 55%,transparent);

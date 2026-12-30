@@ -1910,7 +1910,7 @@ ${meterNotice}
       </n-alert>
       <template v-else-if="modal.kind==='reconcile'">
         <div>
-          <b>核对结果（单选）</b>
+          <b>核对结果</b>
           <n-radio-group aria-label="核对结果" v-model:value="modal.outcome" :disabled="busy" class="ops-line">
             <n-radio value="measured">按实测用量结算</n-radio>
             <n-radio value="no_charge">已核实不计费</n-radio>
@@ -3514,8 +3514,7 @@ ${meterNotice}
     template:`
 <Teleport to="#channel-status-tools">
   <div class="channel-board-tools">
-    <span class="channel-board-period">单选</span>
-    <div class="rubber-segment" role="group" aria-label="可用性统计周期，单选">
+    <div class="rubber-segment" role="group" aria-label="可用性统计周期">
       <button v-for="n in periods" type="button" :key="n" :aria-pressed="days===n" @click="days=n">{{n}} 天</button>
     </div>
     <span class="channel-board-state" :data-grade="summary.grade" role="status">{{summary.text}}</span>
@@ -3942,8 +3941,8 @@ ${meterNotice}
         <div class="plaza-price-title">
           <span>{{block.key==='hidden' ? '模型' : '价格'}}</span>
           <template v-if="block.key==='token' && contextOptions.length>1">
-            <span>上下文（单选）</span>
-            <div class="rubber-segment" role="group" aria-label="上下文（单选）">
+            <span>上下文</span>
+            <div class="rubber-segment" role="group" aria-label="上下文">
               <button v-for="o in contextOptions" :key="o.value" type="button" :aria-pressed="contextSize===o.value" @click="contextSize=o.value">{{o.label}}</button>
             </div>
           </template>
@@ -5846,7 +5845,7 @@ ${meterNotice}
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
       <div class="ops-stack guard" v-if="f">
         <div class="admin-split">
-          <div class="ops-line"><span>审计视图（单选）</span>
+          <div class="ops-line"><span>审计视图</span>
             <div class="admin-segments rubber-segment" role="group" aria-label="审计视图"><button :aria-pressed="tab==='config'" @click="switchTab('config')">配置</button><button :aria-pressed="tab==='events'" @click="switchTab('events')">事件</button></div>
           </div>
           <a class="admin-link-btn" href="#/admin?tab=settings">设置概览</a>
@@ -5863,7 +5862,7 @@ ${meterNotice}
                 <n-checkbox v-model:checked="f.store_pass">记录通过事件</n-checkbox>
                 <p v-if="f.blocking">命中严重规则时，网关在计费预占前阻止请求。其他请求照常转发。</p>
                 <p v-else>异步审计只记录结果，不阻止请求。任务暂存在内存中，队列满时会跳过新任务，重启后未完成的任务会丢失。</p>
-                <b>适用范围（单选）</b>
+                <b>适用范围</b>
                 <n-radio-group v-model:value="f.all_groups"><n-space><n-radio :value="true">全部分组</n-radio><n-radio :value="false">指定分组</n-radio></n-space></n-radio-group>
                 <label v-if="!f.all_groups">适用分组（可多选）<n-select v-model:value="f.groups" multiple filterable :options="options" placeholder="搜索分组"/></label>
                 <p>零留存用户和团队密钥跳过审计。</p>
@@ -5878,7 +5877,7 @@ ${meterNotice}
                 <p>忽略的规则不参与判定。多项命中时取最高等级。只有启用同步阻止，严重风险才会拦截请求。</p>
                 <p>固定规则无法判断完整语境，建议先查看事件再决定是否同步阻止。</p>
                 <div class="guard-rule" v-for="(name,k) in d.scanners" :key="k">
-                  <div><span>{{name}}（单选）</span><small v-if="d.rule_hints?.[k]">{{d.rule_hints[k]}}</small></div>
+                  <div><span>{{name}}</span><small v-if="d.rule_hints?.[k]">{{d.rule_hints[k]}}</small></div>
                   <div class="admin-segments rubber-segment" role="group" :aria-label="name"><button v-for="a in actions" :key="a.value" :aria-pressed="f.scanners[k]===a.value" @click="f.scanners[k]=a.value">{{a.label}}</button></div>
                 </div>
               </div>
@@ -5930,7 +5929,7 @@ ${meterNotice}
         </section>
         <n-modal :show="!!detail" title="提示词审计事件详情" preset="card" @update:show="v=>{if(!v)detail=null}" style="width:min(760px,94vw)">
           <div v-if="detail" class="ops-stack guard-detail">
-            <div class="ops-line"><span>详情视图（单选）</span>
+            <div class="ops-line"><span>详情视图</span>
               <div class="admin-segments rubber-segment" role="group" aria-label="事件详情视图"><button v-for="(v,k) in {summary:'审计摘要',risks:'具体风险',tech:'技术信息'}" :aria-pressed="panel===k" @click="panel=k">{{v}}</button></div>
             </div>
             <template v-if="panel==='summary'">

@@ -957,7 +957,6 @@ ${Ext.callbackView || ''}
   </a>
   <span v-if="admin && !collapsed" class="management-caption">模型服务运营</span>
   <div v-else-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
-    <small>单选</small>
     <button type="button" :aria-pressed="!admin" :class="{active:!admin}" @click="$emit('nav','dashboard')">控制台</button>
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
@@ -1745,11 +1744,10 @@ ${Ext.callbackView || ''}
         <div v-if="workspace.sections.length>1" class="management-sections">
           <button v-if="narrow && workspace.sections.length>6" type="button" class="management-current"
             :aria-expanded="sectionsOpen" aria-controls="management-tabs" @click="sectionsOpen=!sectionsOpen">
-            {{meta.title}}<small>切换分区（单选）</small><Ic name="chevronDown" :size="16"/>
+            {{meta.title}}<small>切换分区</small><Ic name="chevronDown" :size="16"/>
           </button>
-          <small v-else>单选</small>
           <div id="management-tabs" v-show="!narrow || workspace.sections.length<=6 || sectionsOpen"
-            class="rubber-segment" role="group" :aria-label="workspace.label+'分区，单选'">
+            class="rubber-segment" role="group" :aria-label="workspace.label+'分区'">
             <button v-for="section in workspace.sections" :key="section.key" type="button"
               :aria-pressed="section.key===activeSection" @click="switchSection(section.key)">{{section.label}}</button>
           </div>

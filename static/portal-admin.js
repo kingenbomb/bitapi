@@ -3040,7 +3040,7 @@
           <div class="record-actions"><n-button type="primary" attr-type="submit" :loading="loading">查询</n-button><n-button @click="reset">重置</n-button></div>
         </form>
         <div class="record-actions" style="margin:0 0 14px">
-          <span>记账日期 · 单选</span>
+          <span>记账日期</span>
           <div class="admin-segments rubber-segment" role="group" aria-label="记账日期">
             <button type="button" v-for="n in [7,30,90,0]" :key="n" :aria-pressed="isRecent(n)" @click="recent(n)">{{n?'近 '+n+' 天':'累计'}}</button>
           </div>
@@ -3280,7 +3280,7 @@
             <n-button secondary @click="reset">重置筛选</n-button>
           </div>
           <div class="record-actions" style="margin-bottom:12px">
-            <span>密钥状态 · 单选</span>
+            <span>密钥状态</span>
             <div class="admin-segments rubber-segment" role="group" aria-label="密钥状态">
               <button type="button" v-for="(label,key) in statuses" :key="key" :aria-pressed="filters.status===key" @click="filters.status=key">{{label}}</button>
             </div>
@@ -3741,7 +3741,7 @@
     },
     template: `
 <AdminIntro title="用户列表">
-  <span>统计周期 · 单选</span>
+  <span>统计周期</span>
   <div class="admin-segments rubber-segment" role="group" aria-label="统计周期"><button type="button" v-for="n in [7,30,90]" :key="n" :aria-pressed="days===n" @click="days=n">近 {{n}} 天</button></div>
   <a href="#/admin?tab=referrals" class="admin-link-btn">奖励设置</a>
   <a href="#/admin?tab=groups" class="admin-link-btn">管理分组</a>
@@ -3756,7 +3756,7 @@
 <div ref="directory" class="admin-surface admin-list user-directory">
   <div class="admin-split" style="margin-bottom:12px">
     <div class="record-actions">
-      <span>用户范围 · 单选</span>
+      <span>用户范围</span>
       <div class="admin-segments rubber-segment" role="group" aria-label="用户范围">
         <button type="button" v-for="[key,label] in scopes" :key="key||'all'" :aria-pressed="filters.scope===key" @click="filters.scope=key">{{label}}</button>
       </div>
@@ -3839,7 +3839,7 @@
         <div>近 {{days}} 天请求<b>{{cur.activity?nf(cur.activity.requests):'—'}}</b></div>
       </div>
       <UserTrace v-if="userTask==='trace'" :key="cur.id" :user-id="cur.id" :self="actor===cur.id"/>
-      <div v-else class="record-actions"><span>用户操作 · 单选</span>
+      <div v-else class="record-actions"><span>用户操作</span>
         <div class="admin-segments rubber-segment" role="group" aria-label="用户操作">
           <button type="button" v-for="(name,k) in userTasks" :key="k" :aria-pressed="userTask===k" @click="userTask=k">{{name}}</button>
         </div>
@@ -6629,7 +6629,7 @@
     </template>
     <template #filters>
       <div class="admin-split">
-        <div class="record-actions"><span class="catalog-meta">时间范围（单选）</span>
+        <div class="record-actions"><span class="catalog-meta">时间范围</span>
         <div class="admin-segments rubber-segment" role="group" aria-label="快捷时间范围">
           <button v-for="r in ranges" :key="r.h" :aria-pressed="preset===r.h" @click="selectRange(r.h)">{{r.label}}</button>
         </div></div>
@@ -6641,7 +6641,7 @@
         </div>
       </div>
       <div v-if="!analysis && f.reason && f.reason!=='done'" class="record-actions" style="margin-top:12px">
-        <span class="catalog-meta">异常原因（单选）</span>
+        <span class="catalog-meta">异常原因</span>
         <div class="admin-segments rubber-segment" role="group" aria-label="按异常原因筛选">
           <button v-for="r in quickReasons" type="button" :key="r.value" :title="r.label"
             :aria-pressed="f.reason===r.value" :aria-disabled="!ready" @click="pickReason(r.value)">
@@ -7363,8 +7363,8 @@
         <a href="#/admin?tab=ledger" class="admin-link-btn">余额流水</a><n-button secondary @click="reload" :loading="loading">刷新</n-button>
       </AdminIntro>
       <section :class="readonly?'ops-panel':'admin-surface admin-list ops-panel'">
-      <div v-if="readonly" class="ops-line"><span>交易类型（单选）</span>
-        <div class="admin-segments rubber-segment" role="group" aria-label="交易类型（单选）"><button v-for="(label,k) in pages" :key="k" type="button" :aria-pressed="view===k" @click="show(k)">{{label}}</button></div>
+      <div v-if="readonly" class="ops-line"><span>交易类型</span>
+        <div class="admin-segments rubber-segment" role="group" aria-label="交易类型"><button v-for="(label,k) in pages" :key="k" type="button" :aria-pressed="view===k" @click="show(k)">{{label}}</button></div>
       </div>
       <form class="record-search" @submit.prevent="search">
         <n-input v-model:value="form.uid" @update:value="v=>{if(v) form.org_id=null}" :input-props="{inputmode:'numeric','aria-label':'用户 ID'}" clearable placeholder="用户 ID"/>
@@ -9054,8 +9054,8 @@
     <Load :loading="loading" :error="version===null ? error : ''" :on-retry="reload">
       <div class="status-categories" v-if="version!==null">
         <div class="status-category-bar">
-          <b>分类方式 · 单选</b>
-          <div class="admin-segments rubber-segment" role="group" aria-label="分类方式（单选）">
+          <b>分类方式</b>
+          <div class="admin-segments rubber-segment" role="group" aria-label="分类方式">
             <button type="button" :disabled="busy" :aria-pressed="auto" @click="auto=true">自动归类</button>
             <button type="button" :disabled="busy" :aria-pressed="!auto" @click="auto=false">自定义</button>
           </div>
@@ -9084,7 +9084,7 @@
               </n-space>
             </div>
             <div v-for="(group,j) in category.groups" :key="itemKey(group)" class="status-category-row">
-              <label>分组 · 单选
+              <label>分组
                 <n-select :value="group.group_id" :options="groupChoices(category,group)" :disabled="busy" filterable
                   placeholder="搜索分组" @update:value="id=>chooseGroup(group,id)"/>
               </label>
