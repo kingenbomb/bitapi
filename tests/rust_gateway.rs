@@ -6097,6 +6097,35 @@ async fn native_authorization_single_use_and_streaming() {
                         turn+=1;
                         let item=json!({"type":"function_call","call_id":"fn1","name":"store__lookup","arguments":"{}"});
                         let end=json!({"type":"response.completed","response":{"id":format!("resp_{id}_{turn}"),"status":"completed","output":[item],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}});
+                        if id==6 && turn==1 {
+                            let mut top=end;
+                            let rid=top["response"].as_object_mut().unwrap().remove("id").unwrap();
+                            top["response_id"]=rid.clone();
+                            // A top-level-only receipt is valid. Stale frames
+                            // queued behind it must not become the next turn.
+                            for event in [
+                                json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":1}}}),
+                                json!({"type":"codex.response.metadata","response_id":rid,"metadata":{}}),
+                                json!({"type":"rate_limits.updated","rate_limits":[{"remaining":0}]}),
+                                top.clone(),
+                                top,
+                                json!({"type":"response.created","response":{"id":rid}}),
+                                json!({"type":"response.in_progress","response_id":rid,"usage":{"input_tokens":900}}),
+                                json!({"type":"response.failed","response":{"id":rid,"error":{"status_code":429}}}),
+                            ] {
+                                stream.send(Message::Text(event.to_string().into())).await.unwrap();
+                            }
+                            continue;
+                        }
+                        if id==6 && turn==2 {
+                            // Still a valid reply, but its duplicate could not
+                            // be identified if the same socket were reused.
+                            let mut anonymous=end;
+                            anonymous["response"].as_object_mut().unwrap().remove("id");
+                            anonymous["response"]["output"][0]["call_id"]=json!("anonymous");
+                            stream.send(Message::Text(anonymous.to_string().into())).await.unwrap();
+                            continue;
+                        }
                         stream.send(Message::Text(end.to_string().into())).await.unwrap();
                         if id==0 && turn==1 {
                             // Must never fulfill the next call or count a second time.
@@ -6232,8 +6261,9 @@ async fn native_authorization_single_use_and_streaming() {
         );
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
         assert_eq!(posts.load(Ordering::SeqCst), 2);
-        // The turn following a failed passthrough socket must use a new connection.
-        assert_eq!(sessions.load(Ordering::SeqCst), 6);
+        // Six through the failed passthrough. The next three turns must open
+        // exactly two more sockets: reuse after a known ID, reconnect after none.
+        assert_eq!(sessions.load(Ordering::SeqCst), 8);
         assert_eq!(spark_requests.load(Ordering::SeqCst), 1);
         let keys = cache_keys.lock().unwrap();
         assert_eq!(keys.len(), 3);
@@ -6896,6 +6926,29 @@ async fn verify_native_ws(s: &TestSite, aid: i64) {
             .await
             .unwrap();
     }
+
+    let turn = json!({"type":"response.create","model":"local","input":"hello",
+        "prompt_cache_key":"top-level","max_output_tokens":12,
+        "tools":[{"type":"namespace","name":"store","tools":[{"type":"function","name":"lookup"}]}]});
+    for index in 0..3 {
+        socket
+            .send(Message::Text(turn.to_string().into()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(6), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "response.completed", "{reply}");
+        match index {
+            0 => assert_eq!(reply["response_id"], "resp_6_1"),
+            1 => assert_eq!(reply["response"]["output"][0]["call_id"], "anonymous"),
+            _ => assert_eq!(reply["response"]["id"], "resp_7_1"),
+        }
+    }
+    close(&s.get("me").await["balance"], before - 0.18);
 }
 
 #[tokio::test]

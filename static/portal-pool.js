@@ -814,31 +814,46 @@
       };
       const changeColumn = (key, checked) => { hidden.value = checked ? hidden.value.filter((k) => k !== key) : hidden.value.concat(key); };
       const updateSort = (s) => { sort.key = s && s.order ? s.columnKey : "id"; sort.order = s && s.order === "ascend" ? "asc" : "desc"; };
-      const selectingAll = ref(false);
+      const selectionAction = ref("");
+      const selectingAll = computed(() => !!selectionAction.value);
       let selectionSeq = 0;
       // Clear, manual checks and failed-only retries all replace the selection.
       // Invalidate synchronously, even if a preview has already resolved.
       watch(selected, () => {
         selectionSeq++;
-        selectingAll.value = false;
+        selectionAction.value = "";
         if (batch.show && !batch.singleDelete && !batch.submitted) {
           batch.ready = false;
           batch.error = "已选账号发生变化，请关闭预览并重新选择。";
         }
       }, { flush: "sync" });
-      const selectAllResults = async () => {
+      const selectAllResults = async action => {
         if (batch.show || selectingAll.value) return;
+        const edit = action === "edit", count = total.value;
+        if (edit && (selected.value.length || !count || loading.value || error.value || modalOpen.value)) return;
         const seq = ++selectionSeq, snapshot = JSON.stringify(filters);
         const current = () => !destroyed && seq === selectionSeq && snapshot === JSON.stringify(filters);
-        selectingAll.value = true;
+        selectionAction.value = edit ? "edit" : "select";
         try {
           const r = await api("POST", root + "/preview", { filters: { ...filters }, ids_only: true });
           if (!current()) return;
-          selected.value = r.ids; allResults.value = true;
+          if (edit) {
+            if (modalOpen.value || error.value) return;
+            const ids = new Set(r.ids);
+            if (ids.size !== count || total.value !== count || rows.value.some(row => !ids.has(row.id))) {
+              msg.warning("筛选结果已变化，请核对刷新后的列表再试。");
+              await reload();
+              return;
+            }
+            // Preview the full scope without leaving it checked on cancel.
+            selectionAction.value = "";
+            return openBatch("edit", r.ids);
+          }
+          selected.value = r.ids; allResults.value = r.ids.length > 0;
         } catch (e) {
           if (current()) msg.error(e.message);
         } finally {
-          if (seq === selectionSeq) selectingAll.value = false;
+          if (seq === selectionSeq) selectionAction.value = "";
         }
       };
       const closeEditor = () => {
@@ -1352,7 +1367,7 @@
         capacity, atLimit, limitReason, accountCost, costCoverage,
         syncing, syncErrors, switchPool, syncAccount, queueVisibleSync, planLabel, creditsValue,
         modelCatalog, modelLoading, modelScan, modelsFor, loadTestModels, modelHint, detailSections, quotaWindows, hasStats,
-        reload, clearSelection, selectAllResults, selectingAll, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, closeEditor, editorDirty, saveEditor,
+        reload, clearSelection, selectAllResults, selectingAll, selectionAction, setFilterStatus, resetFilters, changeColumn, updateSort, openEditor, closeEditor, editorDirty, saveEditor,
         openBatch, runBatch, canRunBatch, openDetails, accountLogs, openTest, setTestKind, closeTestOnEsc, runTest, savePlan, savingPlan, planOptions, planBusy, planError, planTestable, stopOnly, saveTemporary, exportAccounts,
         saveProxy, testProxy, proxyTests, scheduleProps, setPaused, runAction, oauth, openOAuth, startOAuth, finishOAuth };
     },
@@ -1409,7 +1424,13 @@
       :refresh-pool="channelsChanged" @close="closeConnect" @focus-channel="focusChannel"/>
     <template v-if="!channelsOnly">
     <div class="pool-table-toolbar">
-      <n-text depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
+      <n-space :size="10" align="center">
+        <n-text depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
+        <n-button v-if="!selected.length && total" size="small" secondary type="primary"
+          :disabled="loading || !!error || selectingAll" :loading="selectionAction==='edit'" @click="selectAllResults('edit')">批量修改筛选结果</n-button>
+        <n-button v-if="!allResults && total>selected.length" text size="small" type="primary"
+          :disabled="loading || !!error || selectingAll" :loading="selectionAction==='select'" @click="selectAllResults()">全选筛选结果</n-button>
+      </n-space>
       <n-space :size="8" align="center">
         <n-select v-model:value="autoSecs" size="small" style="width:142px" :options="[{label:'不自动刷新',value:0},...[5,10,15,30,60].map(n=>({label:n+' 秒自动刷新',value:n}))]"/>
         <n-text v-if="autoSecs" depth="3" style="font-size:11px">{{ countdown }}s</n-text>
@@ -1421,7 +1442,6 @@
     </div>
     <div v-if="selected.length" class="pool-selection-bar">
       <div><strong>{{ allResults ? '已选择全部筛选结果' : '已选择' }} {{ nf(selected.length) }} 个账号</strong>
-        <n-button v-if="!allResults && total>selected.length" text size="small" :loading="selectingAll" @click="selectAllResults">选择全部 {{ nf(total) }} 个结果</n-button>
         <n-button text size="small" @click="clearSelection">清空</n-button></div>
       <n-space :size="6"><n-button size="small" :disabled="selectingAll" @click="openBatch('resume')">启用</n-button><n-button size="small" :disabled="selectingAll" @click="openBatch('pause')">停用</n-button>
         <n-button size="small" :disabled="selectingAll" @click="openBatch('refresh')">刷新凭据</n-button><n-button size="small" :disabled="selectingAll" @click="openBatch('recover')">恢复状态</n-button>

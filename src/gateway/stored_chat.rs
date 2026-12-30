@@ -142,6 +142,9 @@ impl Recovery {
         }
         let uid = int(&h["user_id"]);
         let mut quote = decode(&h["quote"], Value::Null);
+        if wallet::remote_wait(&quote) {
+            return Err(Error::conflict("请先完成远程计量凭据核验"));
+        }
         let proof = quote["lookup"].take();
         let channel = text(&proof["channel"]);
         let nonce = text(&proof["nonce"]);
@@ -346,6 +349,9 @@ async fn sweep(app: &App) -> Result<()> {
                 concat!(
                     "SELECT h.id,h.quote FROM wallet_holds h WHERE ",
                     wallet::missing_meter_sql!(),
+                    " AND NOT coalesce((",
+                    wallet::remote_wait_sql!(),
+                    "),FALSE)",
                     " AND json_extract(h.quote,'$.lookup.nonce') IS NOT NULL
           AND (json_extract(h.quote,'$.lookup_after') IS NULL
              OR CAST(json_extract(h.quote,'$.lookup_after') AS BIGINT) BETWEEN 1 AND ?)

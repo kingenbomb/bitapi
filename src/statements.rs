@@ -42,6 +42,9 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
 }
 const HOLD_COLUMNS:&str=concat!("h.id,h.request_id,h.model,h.policy,h.created_at,h.input_estimate,
     CASE WHEN ",wallet::missing_meter_sql!()," THEN 1 ELSE 0 END meter_missing,
+    CASE WHEN ",wallet::missing_meter_sql!()," AND ",wallet::remote_wait_sql!()," THEN 1 ELSE 0 END remote_pending,
+    CASE WHEN ",wallet::missing_meter_sql!()," AND CAST(json_extract(h.quote,'$.remote_conflict') AS TEXT)='1' THEN 1 ELSE 0 END remote_conflict,
+    CASE WHEN CAST(json_extract(h.quote,'$.remote_recovered') AS TEXT)='1' THEN 1 ELSE 0 END remote_recovered,
     CASE WHEN h.state='held' AND json_extract(h.quote,'$.lookup.nonce') IS NOT NULL THEN 1 ELSE 0 END meter_lookup,
     CASE WHEN json_extract(h.quote,'$.default_output_tokens') IS NULL THEN h.output_limit END output_limit,
     h.output_limit output_estimate,json_extract(h.quote,'$.default_output_tokens') default_output_tokens,h.units,h.estimate,

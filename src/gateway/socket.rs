@@ -16,7 +16,7 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 struct Idle {
     key: [u8; 32],
     socket: Socket,
-    response_id: Option<String>,
+    response_id: String,
 }
 #[derive(Default, Clone)]
 pub(crate) struct Session(Arc<tokio::sync::Mutex<Option<Idle>>>);
@@ -70,6 +70,36 @@ impl Drop for TurnLimit<'_> {
 
 fn failed() -> Error {
     Error::upstream("上游 WebSocket 连接失败")
+}
+
+// These out-of-band notices are neither Responses events nor evidence of
+// model output. Never swallow an explicit provider rejection as a notice.
+fn metadata(event: &Value) -> bool {
+    matches!(
+        text(&event["type"]),
+        "codex.rate_limits" | "rate_limits.updated" | "codex.response.metadata"
+    ) && [event, &event["response"]].into_iter().all(|part| {
+        part["error"].is_null()
+            && ["status", "status_code", "code"].into_iter().all(|key| {
+                let v = &part[key];
+                v.is_null()
+                    || matches!(text(v).trim(), "ok" | "success" | "allowed" | "200")
+                    || (200..300).contains(&int(v))
+            })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn websocket_quota_notices_cannot_hide_a_rejection() {
+    for event in [
+        json!({"type":"codex.rate_limits","status":429}),
+        json!({"type":"rate_limits.updated","status_code":"429"}),
+        json!({"type":"codex.response.metadata","response":{"error":{"code":"rate_limit_exceeded"}}}),
+    ] {
+        assert!(!metadata(&event));
+        assert!(codex::terminal(&event).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -218,7 +248,7 @@ impl Session {
         .await?;
         let previous = self.0.lock().await.take();
         let (mut socket, previous_id) = match previous {
-            Some(idle) if keep && idle.key == key => (idle.socket, idle.response_id),
+            Some(idle) if keep && idle.key == key => (idle.socket, Some(idle.response_id)),
             _ => (connect(req).await?, None),
         };
         payload["type"] = json!("response.create");
@@ -243,18 +273,21 @@ impl Session {
                     _=>continue,
                 };
                 let Ok(value)=parsed else {break};
-                // A duplicate terminal event can already be queued when the
-                // socket is checked out. It belongs to the previous receipt.
-                let done=codex::terminal(&value);
-                if matches!(done, Ok(true)) && let Some(id) = previous_id.as_deref()
-                    && value["response"]["id"].as_str() == Some(id)
-                    && value["response_id"].as_str().is_none_or(|other| other == id)
+                // Delayed progress, failures and duplicate terminal frames must
+                // not bind the new turn, alter its counters or cool its account.
+                let mut frame_id = None;
+                if codex::bind_response_id(&mut frame_id, &value)
+                    && frame_id.is_some() && frame_id == previous_id
                 {
+                    continue;
+                }
+                if metadata(&value) {
                     continue;
                 }
                 reusable &= codex::bind_response_id(&mut response_id, &value);
                 // Let the common stream parser record any measured usage
                 // and translate the failure. Never reuse a failed socket.
+                let done=codex::terminal(&value);
                 let frame=Bytes::from(codex::frame(&value));
                 let Ok(done)=done else {
                     reusable = false;
@@ -271,7 +304,8 @@ impl Session {
                 };
                 if done {
                     limit.persist(true).await;
-                    if reusable {
+                    // A prior delta cannot identify a replay of an anonymous end.
+                    if reusable && let Some(response_id) = frame_id.filter(|id| valid_upstream_id(id)) {
                         *session.0.lock().await=Some(Idle{key,socket,response_id});
                     }
                     yield Ok::<_,std::io::Error>(frame);

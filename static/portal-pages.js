@@ -1338,9 +1338,10 @@
   };
   const choiceList = labels => Object.entries(labels).map(([value,label]) => ({value,label}));
   const missingMeter = row => row?.state==="held" && row.meter_missing===1;
+  const remoteBlocked = row => row.remote_conflict===1 || row.remote_pending===1;
   const meterNotice = `
 <n-alert v-if="bal.meter_pending || bal.meter_missing>0" type="warning">
-  <template v-if="bal.meter_missing>0">{{bal.meter_missing}} 笔调用缺少计量记录。{{canReview?'请核实上游记录后处理。':'请联系管理员核对用量。'}}</template>
+  <template v-if="bal.meter_missing>0">{{bal.meter_missing}} 笔调用缺少计量记录。{{canReview?'请按每笔记录的提示处理。':'请联系管理员核对用量。'}}</template>
   <template v-else>有调用的用量待系统自动核对。</template>
   核对期间钱包暂停消费，可用余额和可用赠款暂时显示为零。请勿重复发起原请求。
   <n-button v-if="staff && bal.meter_missing>0 && view!=='missing'" size="small" secondary :disabled="loading"
@@ -1466,11 +1467,17 @@
         }
         return visit({key,term});
       };
+      // 凭据核验后原单可能已离开缺失或待结算列表。按请求编号查回最新状态。
+      const refreshMeter = row => {
+        if (loading.value || !response.value.items.includes(row)) return;
+        return row.request_id ? related("holds",row.request_id,row.request_id) : reload(true);
+      };
       // 预占单与资金申请各自编号。切换账页或刷新后，旧行不能成为另一种操作的目标。
       const canAct = (kind,row) => {
         if (closed || loading.value || error.value) return false;
         if (kind==="apply") return canApply;
         if (!canReview || !row || !response.value.items.includes(row)) return false;
+        if (["lookup","reconcile","retry"].includes(kind) && remoteBlocked(row)) return false;
         if (kind==="reconcile" || kind==="lookup") return ["holds","missing"].includes(view.value) && missingMeter(row)
           && (kind!=="lookup" || row.meter_lookup===1)
           && P.userIdValue(row.id)!=null && P.userIdValue(props.uid)!=null && !!row.request_id?.trim();
@@ -1622,7 +1629,8 @@
         } catch(e) { msg.error(e.message); } finally { busy.value=false; }
       };
       return {fundsOpen:ref(false),products,cashier,staff,channels:window.BitCommerce.channels,canApply,canReview,view,views,input,show,page,loading,error,reload,
-        walletViews,walletSearch,query,search,related,previous,backToRecords,missingMeter,
+        walletViews,walletSearch,query,search,related,previous,backToRecords,missingMeter,remoteBlocked,refreshMeter,
+        remoteAdmin:canReview && props.manage,
         data:response,bal:summary,actions,busy,modal,form,open,submit,warning,saveWarning,
         actionNames,stateNames,MODE,reasonOf,fmt,usd:usdDetail,absTime,callLink,matchedRequest,copy,
         dialogTitles:{apply:"新建资金申请",approve:"通过申请",reject:"驳回申请",retry:"恢复结算",reconcile:"核对用量",lookup:"从上游查回并结算"},
@@ -1739,18 +1747,32 @@ ${meterNotice}
         <summary><div class="ops-row">
 
           <div><strong>{{r.model}}</strong><p>{{absTime(r.created_at)}}</p></div>
-          <div v-if="missingMeter(r)">预占 {{usd(r.reserved)}}</div>
+          <div v-if="missingMeter(r) || (r.state==='pending' && r.remote_recovered===1)">预占 {{usd(r.reserved)}}</div>
           <div v-else-if="r.subscription_source==='subscription'">套餐消耗 {{usd(r.state==='settled'?r.rated:0)}}</div>
           <div v-else><b>余额实扣 {{usd(r.paid)}}</b>
             <p v-if="r.debt_increase>1e-12">本次新增欠费 {{usd(r.debt_increase)}}</p>
             <p v-else-if="r.debt>1e-12">当时欠费 {{usd(r.debt)}}</p>
           </div>
-          <n-tag v-if="missingMeter(r)" size="small" type="warning">计量缺失</n-tag>
+          <n-tag v-if="remoteBlocked(r)" size="small" :type="remoteAdmin && r.remote_conflict===1?'error':'warning'">
+            {{remoteAdmin?(r.remote_conflict===1?'远程凭据冲突':'等待远程核验'):'待管理员核对'}}
+          </n-tag>
+          <n-tag v-else-if="missingMeter(r)" size="small" type="warning">计量缺失</n-tag>
           <n-tag v-else size="small" :type="r.state==='pending'?'warning':r.state==='settled'?'success':'default'">
             {{r.state==='pending'?'待补结算':stateNames[r.state]}}</n-tag>
         </div></summary>
         <div class="ops-inset">
           <p>请求 {{r.request_id}}</p>
+          <n-alert v-if="remoteBlocked(r)" :type="remoteAdmin && r.remote_conflict===1?'error':'warning'">
+            <template v-if="!remoteAdmin">此笔用量待核对，请联系管理员并提供请求编号。请勿重复发起请求。</template>
+            <template v-else>
+              <template v-if="r.remote_conflict===1">远程计量凭据与原请求不匹配。请检查原始凭据和部署密钥，解决冲突前不可补扣。</template>
+              <template v-else>系统正在核验远程仓中的计量凭据。为避免重复结算，暂不能手动核对或从上游查回。</template>
+              <n-button size="small" secondary :loading="loading" @click="refreshMeter(r)">刷新核验状态</n-button>
+            </template>
+          </n-alert>
+          <p v-else-if="r.remote_recovered===1 && ['pending','settled'].includes(r.state)">
+            <b>{{remoteAdmin?'主库已接收完整的远程计量凭据':'计量记录已恢复'}}</b> · {{r.state==='pending'?'等待结算':'已结算'}}
+          </p>
           <NativeProgress v-if="r.native_progress" :progress="r.native_progress"/>
           <p v-if="r.subscription_id">订阅 #{{r.subscription_id}} · {{r.subscription_source==='subscription'?'套餐内':'超额按量'}}</p>
           <p v-if="r.state==='legacy'">无历史预占数据</p>
@@ -1777,24 +1799,24 @@ ${meterNotice}
           <p>原价 {{usd(r.original)}} · {{r.cache_switch_subsidy>0?'补贴后':'折算'}} {{usd(r.rated)}} · 赠款抵扣 {{usd(r.gift_used)}}
             <span v-for="a in r.batches" :key="a.id"> · <n-button text type="primary" size="tiny"
               @click="related('grants',String(a.id),r.request_id)">批次 #{{a.id}}</n-button> {{usd(a.spent)}}</span></p>
-          <p v-if="r.state==='pending'">已保存计量 · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} · 待扣 {{usd(r.policy==='balance'?r.rated:0)}}</p>
+          <p v-if="r.state==='pending' && !remoteBlocked(r)">已保存计量 · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} · 待扣 {{usd(r.policy==='balance'?r.rated:0)}}</p>
           <p v-if="r.usage_id">用量 #{{r.usage_id}} · 输入 {{r.input_tokens}} / 输出 {{r.output_tokens}} ·
             {{r.reconciliation_outcome==='upstream'?'上游查回':({upstream:'上游计量',manual:'人工核对上游用量',estimate:'本站估算',per_request:'按次',none:'未计量'})[r.token_source]||'来源未知'}} · {{absTime(r.settled_at||r.created_at)}}</p>
           <p v-if="r.released_at">{{absTime(r.released_at)}} · {{({no_usage:'无用量释放',restart:'服务重启释放',settlement:'结算差额',no_charge:'无扣款',manual_no_charge:'核实不计费，已释放预占'})[r.release_reason]}}
             {{r.settled_at && ['restart','no_usage'].includes(r.release_reason)?' · 迟到用量已结算':''}}</p>
           <p v-if="r.reconciliation_outcome==='upstream'">已按上游查回的用量结算<span v-if="staff && r.recovered_by"> · 发起人 #{{r.recovered_by}}</span></p>
           <p v-else-if="['measured','no_charge'].includes(r.reconciliation_outcome)">管理员<span v-if="r.recovered_by"> #{{r.recovered_by}}</span>{{r.reconciliation_outcome==='measured'?' 已核对用量并结算':' 已核实不计费'}}</p>
-          <p v-else-if="r.recovered_by===0">系统已自动恢复结算</p>
+          <p v-else-if="r.recovered_by===0 && r.state==='settled' && r.remote_recovered!==1">系统已自动恢复结算</p>
           <p v-else-if="r.recovered_by">由管理员 #{{r.recovered_by}} 恢复</p>
           <div class="ops-line">
             <a class="console-text-link" v-if="callLink(r)" :href="callLink(r)">查看调用日志</a>
             <a class="console-text-link" v-if="r.usage_id && r.request_id && !staff" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(r.request_id)">提出计费争议</a>
             <n-button v-if="r.request_id" size="tiny" secondary @click="copy(r.request_id)">复制请求编号</n-button>
-            <template v-if="canReview && missingMeter(r)">
+            <template v-if="canReview && !remoteBlocked(r) && missingMeter(r)">
               <n-button v-if="r.meter_lookup===1" size="small" type="primary" @click="open('lookup',r)">从上游查回并结算</n-button>
               <n-button size="small" :type="r.meter_lookup===1?'default':'primary'" @click="open('reconcile',r)">核对用量</n-button>
             </template>
-            <n-button v-if="canReview && r.state==='pending'" size="small" type="primary" @click="open('retry',r)">恢复结算</n-button>
+            <n-button v-if="canReview && !remoteBlocked(r) && r.state==='pending'" size="small" type="primary" @click="open('retry',r)">恢复结算</n-button>
           </div>
         </div>
       </details>

@@ -46,6 +46,7 @@ fixtures[0].last_error_kind = "capacity";
 const keyFixture = { ...row(4, 0), channel: "fixture", channel_type: "openai", pool_kind: "key", account_type: "apikey", can_usage: false };
 const allFixtures = [...fixtures, keyFixture];
 const calls = [];
+const warnings = [];
 let nextPreview = null;
 let selectionFixture = null, bulkResponse = null;
 let savedPlan = { model: "removed", interval_seconds: 1800, enabled: 1 };
@@ -150,7 +151,7 @@ const downloadStart = shared.indexOf("  function download(", queryStart);
 assert.ok(queryStart >= 0 && downloadStart > queryStart);
 vm.runInContext(shared.slice(queryStart, downloadStart), context);
 vm.runInContext(shared.slice(shared.indexOf("  function adminPath("), shared.indexOf("  const OPS_NAV")), context);
-context.window.BitPortal = { api, narrow: V.ref(false), qs: context.qs, msg: { success() {}, error(e) { throw Error(e); } },
+context.window.BitPortal = { api, narrow: V.ref(false), qs: context.qs, msg: { success() {}, warning(e) { warnings.push(e); }, error(e) { throw Error(e); } },
   adminPath: context.adminPath, useAdminDraftGuard() {},
   BASE: "", token: () => "cookie", authHeaders: () => ({ "X-CSRF-Token": "fixture-csrf" }), clearToken() {},
   nf: n => String(n || 0), usd: n => "$" + Number(n || 0).toFixed(4), MONO: {}, C: {},
@@ -1135,13 +1136,54 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   await V.nextTick();
   const startSearch = calls.length;
   await instance.reload(false, false);
-  await instance.selectAllResults();
+  await V.nextTick();
+  assert.ok(planAction("批量修改筛选结果"), "filtered edits do not require selecting a seed row");
+  await planAction("全选筛选结果").props.onClick();
   const search = calls.slice(startSearch);
   for (const path of ["/admin/pool", "/admin/pool/summary"]) {
     const request = search.find(call => call.url.split("?")[0] === path);
     assert.equal(new URLSearchParams(request.url.split("?")[1]).get("q"), "all");
   }
   assert.equal(search.find(call => call.url.endsWith("/preview")).body.filters.q, "all");
+  assert.deepEqual(Array.from(instance.selected), [1,2,3]);
+  await V.nextTick();
+  assert.equal(planAction("批量修改筛选结果"), undefined);
+  instance.clearSelection();
+  await V.nextTick();
+  const pendingScope = Promise.withResolvers();
+  nextPreview = pendingScope.promise;
+  const editingScope = planAction("批量修改筛选结果").props.onClick();
+  await V.nextTick();
+  assert.equal(planAction("全选筛选结果").props.disabled, true);
+  instance.selected = [2];
+  pendingScope.resolve({ids:[1,2,3],count:3});
+  await editingScope;
+  assert.equal(instance.batch.show, false, "a delayed scope must not supersede a manual selection");
+  assert.deepEqual(Array.from(instance.selected), [2]);
+  instance.clearSelection();
+  await V.nextTick();
+  nextPreview = Promise.resolve({ids:[1,2,99], count:3});
+  await planAction("批量修改筛选结果").props.onClick();
+  assert.match(warnings.at(-1), /筛选结果已变化/);
+  assert.equal(instance.batch.show, false, "a replaced visible account must invalidate a same-size result");
+  selectionFixture = [...Array.from({ length:22 }, (_,i)=>i+1), "9007199254740993"];
+  nextList = accounts => ({accounts,total:selectionFixture.length});
+  await instance.reload(false, false);
+  nextList = null;
+  const beforeScope = calls.length;
+  await planAction("批量修改筛选结果").props.onClick();
+  await V.nextTick();
+  const scopeCalls = calls.slice(beforeScope);
+  assert.deepEqual(scopeCalls.map(c=>c.url), ["/admin/pool/preview","/admin/pool/preview"]);
+  assert.equal(scopeCalls[0].body.ids_only, true);
+  assert.equal(scopeCalls[0].body.filters.q, "all");
+  assert.deepEqual(Array.from(scopeCalls[1].body.ids), selectionFixture);
+  assert.deepEqual(Array.from(instance.batch.targets,r=>r.id), selectionFixture);
+  assert.ok(instance.batch.ready && instance.batch.edit);
+  planAction("取消").props.onClick();
+  assert.equal(instance.batch.show, false);
+  assert.equal(instance.selected.length, 0, "cancelling filtered edits must not leave all accounts selected");
+  selectionFixture = null;
   instance.filters.q = "";
   await V.nextTick();
   await instance.reload(false, false);

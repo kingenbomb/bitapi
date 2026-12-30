@@ -33,6 +33,7 @@ mod keys;
 mod mail;
 mod market;
 mod mcp;
+mod meter_store;
 mod monitor;
 mod notices;
 mod payment;
@@ -423,16 +424,17 @@ impl App {
         self.db.run(move |c| journal.release_interrupted(c)).await
     }
     pub fn open(cfg: Config) -> anyhow::Result<Self> {
-        Self::open_target(cfg, None, None, None)
+        Self::open_target(cfg, None, None, None, None)
     }
     pub fn open_postgres(cfg: Config, url: &str) -> anyhow::Result<Self> {
-        Self::open_target(cfg, Some(url), None, None)
+        Self::open_target(cfg, Some(url), None, None, None)
     }
     fn open_target(
         mut cfg: Config,
         postgres: Option<&str>,
         meter_dir: Option<PathBuf>,
         rescue_dir: Option<PathBuf>,
+        remote: Option<wallet::Remote>,
     ) -> anyhow::Result<Self> {
         let reuse = opt("REQUIRE_EXISTING_DB", "") == "1";
         if reuse && postgres.is_none() {
@@ -493,9 +495,10 @@ impl App {
                     .ok_or_else(|| anyhow::anyhow!("BITAPI_DB 缺少文件名"))?,
             ))
         };
-        let meters = wallet::Journal::open_pair(
+        let meters = wallet::Journal::open_target(
             &base(meter_dir, "BITAPI_METER_DIR")?,
             &base(rescue_dir, "BITAPI_METER_RESCUE_DIR")?,
+            remote,
         )?;
         db.meters = Some(meters.clone());
         Ok(Self {

@@ -2,14 +2,23 @@ use crate::{App, Config, edition, router};
 use std::net::SocketAddr;
 
 pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("--init-meter-store")) {
+        anyhow::ensure!(args.next().is_none(), "初始化计量仓不接受额外参数");
+        return crate::meter_store::initialize();
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("--meter-store")) {
+        anyhow::ensure!(args.next().is_none(), "远程计量服务不接受额外参数");
+        return crate::meter_store::serve().await;
+    }
     edition::install(distribution)?;
     let postgres = match std::env::var("BITAPI_POSTGRES_URL") {
         Ok(url) => Some(url),
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
-    let mut args = std::env::args_os().skip(1);
-    if let Some(command) = args.next() {
+    if let Some(command) = command {
         if command == "--prepare-postgres-indexes" {
             anyhow::ensure!(args.next().is_none(), "准备索引不接受额外参数");
             anyhow::ensure!(
@@ -33,20 +42,28 @@ pub async fn serve(distribution: edition::Edition) -> anyhow::Result<()> {
             privacy,
         );
     }
+    let remote = crate::wallet::Remote::from_env()?;
     let config = Config::from_env()?;
     let meter_dir = std::env::var_os("BITAPI_METER_DIR").map(std::path::PathBuf::from);
     let rescue_dir = std::env::var_os("BITAPI_METER_RESCUE_DIR").map(std::path::PathBuf::from);
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     let app = match (std::env::var_os("BITAPI_DB_DRIVER"), postgres.as_deref()) {
         (driver, Some(url)) if driver.as_deref().is_none_or(|d| d == "postgres") => {
-            App::open_target(config, Some(url), meter_dir, rescue_dir)?
+            App::open_target(config, Some(url), meter_dir, rescue_dir, remote)?
         }
         (driver, None) if driver.as_deref().is_none_or(|d| d == "sqlite") => {
-            App::open_target(config, None, meter_dir, rescue_dir)?
+            App::open_target(config, None, meter_dir, rescue_dir, remote)?
         }
         _ => anyhow::bail!("BITAPI_DB_DRIVER 必须与 BITAPI_POSTGRES_URL 一致"),
     };
     app.release_interrupted().await?;
+    if app.meters.remote_enabled() {
+        tokio::spawn(
+            app.meters
+                .clone()
+                .remote_worker(app.db.clone(), app.gateway_shutdown.subscribe()),
+        );
+    }
     // An unattended upgrade may not have run the online preparation command.
     // Missing query indexes affect speed, never correctness or HTTP readiness.
     if let Some(url) = postgres {

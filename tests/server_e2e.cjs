@@ -41,17 +41,19 @@ function fixture(t) {
     return server.address().port;
   }
 
-  async function start(options = {}) {
+  async function start(options = {}, {meterStore=false}={}) {
     // Do not inherit credentials, database paths, external proxies or any runtime on PATH.
-    const env = {
-      TEMP: dir, TMP: dir, TMPDIR: dir, HOME: dir, PATH: dir,
+    const site = meterStore ? {} : {
       BITAPI_HOST: '127.0.0.1', BITAPI_PORT: '0', BITAPI_DB: path.join(dir, 'fixture.db'),
       BITAPI_PRICING_URL: '', BITAPI_PRICING_PATH: path.join(dir, 'prices.json'),
       BITAPI_MCP_KEY_GLOB: path.join(dir, '*.none'),
-      BITAPI_MAX_REQUEST_BYTES: '32768', AUTO_SETUP: 'false', ...options,
+      BITAPI_MAX_REQUEST_BYTES: '32768', AUTO_SETUP: 'false',
     };
+    const env = {TEMP: dir, TMP: dir, TMPDIR: dir, HOME: dir, PATH: dir, ...site, ...options};
     for (const key of ['SYSTEMROOT', 'WINDIR']) if (process.env[key]) env[key] = process.env[key];
-    const child = spawn(binary, [], { cwd: repo, env, windowsHide: true, stdio: ['ignore','pipe','pipe'] });
+    const child = spawn(binary, meterStore?['--meter-store']:[], {
+      cwd:meterStore?path.dirname(env.BITAPI_METER_STORE_DB):repo, env, windowsHide:true, stdio:['ignore','pipe','pipe'],
+    });
     let exited = false;
     const done = new Promise(resolve => child.once('close', code => { exited = true; resolve(code); }));
     async function stop({force=false}={}) {
@@ -67,7 +69,8 @@ function fixture(t) {
       done.then(code => { clearTimeout(timer); reject(new Error('Server exited ' + code + ' ' + errors)); });
       child.stdout.on('data', b => {
         log += b;
-        const match = log.match(/listening on (127\.0\.0\.1:\d+)/);
+        const match = log.match(meterStore ? /\[bitapi\] Meter store listening on (127\.0\.0\.1:\d+)/ :
+          /listening on (127\.0\.0\.1:\d+)/);
         if (match) { clearTimeout(timer); resolve('http://' + match[1]); }
       });
     });
@@ -3630,14 +3633,97 @@ test('channel resets discard in-flight key checks even when timestamps have not 
   } finally { db.close(); }
 });
 
-async function nativeMeterRestart(t,stream,loseFinal=false) {
+async function meterStoreFixture(start,dir,listen,mode) {
+  const {randomBytes}=require('node:crypto');
+  const token=randomBytes(32).toString('hex'),key=randomBytes(32).toString('base64url')+'=';
+  const folder=path.join(dir,'meter-store'),file=path.join(folder,'remote.db');
+  fs.mkdirSync(folder);
+  const init=require('node:child_process').spawnSync(binary,['--init-meter-store'],{
+    cwd:folder,windowsHide:true,encoding:'utf8',timeout:15000,
+    env:{BITAPI_METER_STORE_DB:file,SYSTEMROOT:process.env.SYSTEMROOT,WINDIR:process.env.WINDIR},
+  });
+  assert.equal(init.status,0,init.stderr);
+  let server,bind='127.0.0.1:0';
+  async function launch(){
+    server=await start({BITAPI_METER_STORE_BIND:bind,BITAPI_METER_STORE_DB:file,
+      BITAPI_METER_REMOTE_TOKEN:token},{meterStore:true});
+    bind=new URL(server.root).host;
+  }
+  await launch();
+  const options={BITAPI_METER_REMOTE_URL:server.root,BITAPI_METER_REMOTE_TOKEN:token,BITAPI_METER_REMOTE_KEY:key};
+  const history=[];
+  let heldUpload,recovering=false,allowSeal=false;
+  if(mode==='absent' || mode==='list-down'){
+    // Only the gateway sees these faults. Assertions below always query the
+    // real store directly, even when the gateway cannot list its receipts.
+    const port=await listen(http.createServer(async(req,res)=>{
+      const event={method:req.method,path:req.url.split('?')[0],at:performance.now()};
+      history.push(event);
+      const unavailable=()=>{
+        event.status=503;
+        res.writeHead(503);
+        res.end();
+      };
+      if(mode==='absent' && !recovering && req.method==='PUT'){
+        const parts=[];
+        for await(const part of req) parts.push(part);
+        heldUpload??=Buffer.concat(parts);
+        return unavailable();
+      }
+      if((mode==='absent' && req.method==='POST' && !allowSeal) ||
+          (mode==='list-down' && recovering && req.method==='GET' && /^\/v1\/meters\/[^/]+$/.test(event.path))){
+        req.resume();
+        return unavailable();
+      }
+      const upstream=http.request(server.root,{method:req.method,path:req.url,agent:false,
+        headers:{...req.headers,host:bind,connection:'close'}},reply=>{
+        event.status=reply.statusCode;
+        event.marker=reply.headers['x-bitapi-meter'];
+        res.writeHead(reply.statusCode,reply.headers);
+        reply.pipe(res);
+      });
+      upstream.on('error',()=>{if(!res.headersSent) unavailable();});
+      req.pipe(upstream);
+    }));
+    options.BITAPI_METER_REMOTE_URL='http://127.0.0.1:'+port;
+  }
+  async function lateUpload(journal,nonce){
+    const res=await fetch(server.root+'/v1/meters/'+journal+'/'+nonce,{method:'PUT',body:heldUpload,
+      headers:{Authorization:'Bearer '+token,Connection:'close'},signal:AbortSignal.timeout(5000),redirect:'error'});
+    await res.arrayBuffer();
+    assert.equal(res.status,409);
+  }
+  const stop=()=>server.stop({force:true});
+  const list=journal=>server.api('/v1/meters/'+journal+'?after=',null,token,200,'GET',{Connection:'close'});
+  async function get(journal,nonce,status=200){
+    const res=await fetch(server.root+'/v1/meters/'+journal+'/'+nonce,{redirect:'error',signal:AbortSignal.timeout(5000),
+      headers:{Authorization:'Bearer '+token,Connection:'close'}});
+    assert.equal(res.status,status);
+    return Buffer.from(await res.arrayBuffer());
+  }
+  function checkPrivate(bytes) {
+    for(const value of ['private-prompt','private-answer','private-oauth','req-native-1','interrupted-native',
+      'fixture-native-progress','output_tokens','pricing_snapshot','actual_cost',token,key]){
+      assert.ok(!bytes.includes(value),'remote storage must not contain plaintext receipts or credentials');
+    }
+  }
+  function checkDisk(){
+    for(const location of [file,file+'-wal']) if(fs.existsSync(location)) checkPrivate(fs.readFileSync(location));
+  }
+  return {options,stop,launch,list,get,checkPrivate,checkDisk,history,lateUpload,upload:()=>heldUpload,
+    beginRecovery(){recovering=true;history.length=0;},enableSeal(){allowSeal=true;}};
+}
+
+async function nativeMeterRestart(t,stream,loseFinal=false,remoteMode) {
   const {start,listen,dir}=fixture(t);
   const {DatabaseSync}=require('node:sqlite');
   const primary=path.join(dir,'fixture.db'),local=primary+'.meter.sqlite3',rescue=primary+'.meter-rescue.sqlite3';
+  const remote=remoteMode && await meterStoreFixture(start,dir,listen,remoteMode);
+  const outage=remoteMode==='outage',absent=remoteMode==='absent';
   const model='fixture-native-progress',id='interrupted-native',calls=[];
   const usage=(output,cached=20,reasoning=8)=>({input_tokens:100,output_tokens:output,total_tokens:100+output,
     input_tokens_details:{cached_tokens:cached},output_tokens_details:{reasoning_tokens:reasoning}});
-  const first=usage(80,25,9),corrected=usage(64),verified=usage(100);
+  const first=usage(80,25,9),corrected=usage(64),verified=usage(outage?1500:100);
   let active;
   const port=await listen(http.createServer(async(req,res)=>{
     let raw='';
@@ -3658,7 +3744,7 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
         output_tokens_details:{...u.output_tokens_details,text:'private-output'}}}});
     emit({type:'response.created',response:{id:responseId,model,status:'in_progress',instructions:'private-instructions'}});
     emit({type:'response.output_text.delta',output_index:0,content_index:0,delta:'private-answer'});
-    report(first);
+    if(!remote) report(first);
     active={
       correct:()=>report(corrected),
       complete:()=>{
@@ -3670,7 +3756,7 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
     if(calls.length>2) setTimeout(active.complete,60);
   }));
   const mock='http://127.0.0.1:'+port,login={email:'native-meter@example.org',password:'local-fixture-test'};
-  const options={BITAPI_GPT_BASE_URL:mock,BITAPI_GPT_BACKEND_URL:mock,BITAPI_GPT_AUTHORIZE_URL:mock+'/auth',
+  const options={...remote?.options,BITAPI_GPT_BASE_URL:mock,BITAPI_GPT_BACKEND_URL:mock,BITAPI_GPT_AUTHORIZE_URL:mock+'/auth',
     BITAPI_GPT_TOKEN_URL:mock+'/token',BITAPI_GPT_MODELS:model};
   const site=await start({...options,AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
   const {token}=await site.api('/api/login',login);
@@ -3685,7 +3771,7 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
   const {account}=await site.api(oauth+'finish',{session_id,callback_url:callback.href},token);
   await site.api('/api/admin/pool/accounts/'+account.id,{group_ids:[group.id]},token,200,'PATCH');
   await site.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:1000},token);
-  const {key}=await site.api('/api/keys',{name:'native-meter',quota:1},token);
+  const {key}=await site.api('/api/keys',{name:'native-meter',quota:remote?3:1},token);
   const request={model,stream,input:'private-prompt',max_output_tokens:125};
   const send=(api,rid,code=200)=>api('/v1/responses',request,key,code,'POST',{'X-Request-ID':rid});
   function read(file,sql,...args){
@@ -3738,7 +3824,7 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
   // progress writes on both volumes so the original hold must retain it.
   if(!stream) fault(true);
   const started=Math.floor(Date.now()/1000);
-  let original,status,partial='';
+  let original,status,partial='',journal,nonce,sealed;
   const interrupted=fetch(site.root+'/v1/responses',{method:'POST',signal:AbortSignal.timeout(15000),
     headers:{Authorization:'Bearer '+key,'Content-Type':'application/json','X-Request-ID':id},
     body:JSON.stringify(request)
@@ -3747,19 +3833,30 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
     for await(const chunk of response.body) partial+=Buffer.from(chunk).toString();
   }).then(()=>null,error=>error);
   try {
-    original=await waitProgress(id,first,!stream);
-    active.correct();
-    const updated=await waitProgress(id,corrected,!stream);
-    assert.equal(updated.id,original.id);
-    assert.ok(updated.seq>original.seq);
+    if(!remote){
+      original=await waitProgress(id,first,!stream);
+      active.correct();
+      const updated=await waitProgress(id,corrected,!stream);
+      assert.equal(updated.id,original.id);
+      assert.ok(updated.seq>original.seq);
+    }
     if(stream) {
       for(let i=0;i<80 && !partial.includes('private-answer');i++) await new Promise(r=>setTimeout(r,25));
       assert.equal(status,200);
       assert.match(partial,/private-answer/);
     }
     if(loseFinal) {
-      // Lose the terminal checkpoint and the complete receipt on all three
-      // stores after the earlier correction has already reached disk.
+      if(remote){
+        // Only the terminal event will contain usage. Change the live tariff
+        // after admission, then deny all local writes of the final receipt.
+        original=hold(id);
+        const quote=JSON.parse(original.quote);
+        journal=quote.journal_id;
+        nonce=quote.meter_id;
+        assert.deepEqual(await remote.list(journal),[]);
+        if(remoteMode==='delayed') await remote.stop();
+        await site.api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:0,output_price:2000},token);
+      }
       finalFault(true);
       active.complete();
       assert.equal(await interrupted,null);
@@ -3767,6 +3864,28 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
       assert.doesNotMatch(partial,/response\.completed/);
       assert.equal(hold(id).state,'held');
       assert.deepEqual([local,rescue].map(file=>read(file,'SELECT count(*) n FROM deliveries').n),[0,0]);
+      if(remote){
+        if(remoteMode==='delayed'){
+          // Only the remote service comes back. Both journals and the primary
+          // still reject this exact receipt until after the gateway is killed.
+          await remote.launch();
+          const until=Date.now()+15000;
+          while(!(await remote.list(journal)).length && Date.now()<until){
+            await new Promise(resolve=>setTimeout(resolve,100));
+          }
+          assert.equal(hold(id).state,'held');
+        }
+        if(absent){
+          assert.deepEqual(await remote.list(journal),[]);
+          sealed=remote.upload();
+        } else {
+          assert.deepEqual(await remote.list(journal),[nonce]);
+          sealed=await remote.get(journal,nonce);
+        }
+        assert.ok(sealed.length>64);
+        remote.checkPrivate(sealed);
+        assert.equal(read(primary,"SELECT count(*) n FROM credit_ledger WHERE reason='usage'").n,0);
+      }
     }
   } finally {
     // SIGTERM drains active responses on Unix, which would mask a crash.
@@ -3777,6 +3896,143 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
   else assert.ok(interruption && interruption.name!=='TimeoutError');
   if(!stream) assert.equal(partial,'');
   if(!stream) fault(false);
+  if(remote){
+    await remote.stop();
+    remote.checkDisk();
+    remote.beginRecovery();
+    const itemPath='/v1/meters/'+journal+'/'+nonce;
+    const cost=outage?1.5:0.1,debt=outage?0.5:0;
+    async function checkRemoteLock(api,admin,conflict){
+      const until=Date.now()+15000;
+      const review=()=>api('/api/ops/funds/1?view=missing',null,admin);
+      let page=await review();
+      while(conflict && page.items[0]?.remote_conflict!==1 && Date.now()<until){
+        await new Promise(r=>setTimeout(r,100));
+        page=await review();
+      }
+      assert.deepEqual(page.items.map(r=>[r.id,r.state,r.remote_pending,r.remote_conflict]),
+        [[original.id,'held',1,conflict?1:0]]);
+      const confirm={user_id:1,request_id:id,confirm:true};
+      const reconcile='/api/ops/funds/reconcile/'+original.id;
+      await api(reconcile,{...confirm,outcome:'no_charge',reference:'fixture-waiver',units:0,expected_cost:0},admin,409);
+      await api(reconcile,{...confirm,outcome:'measured',reference:'fixture-paid',units:1,
+        usage:usage(100),expected_cost:0.1},admin,409);
+      await api('/api/ops/funds/lookup/'+original.id,confirm,admin,409);
+      assert.equal(hold(id).state,'held');
+      assert.equal(read(primary,"SELECT count(*) n FROM credit_ledger WHERE reason='usage'").n,0);
+      assert.equal((await api('/api/keys',null,admin)).keys[0].used_quota,0);
+    }
+    if(absent){
+      await remote.launch();
+      const {api,stop}=await start(options);
+      const admin=(await api('/api/login',login)).token;
+      const deadline=performance.now()+35000;
+      const attempts=(method,status)=>remote.history.filter(r=>r.path===itemPath && r.method===method && r.status===status);
+      async function until(predicate){
+        while(performance.now()<deadline){
+          if(await predicate()) return;
+          await new Promise(r=>setTimeout(r,100));
+        }
+        assert.fail('remote absence verification did not finish before the deadline');
+      }
+      await checkRemoteLock(api,admin,false);
+      // Two negative reads do not give the operator permission to replace
+      // an upload still in flight. The store must first close this nonce.
+      await until(()=>attempts('POST',503).length>0);
+      const missing=attempts('GET',404).filter(r=>r.marker==='missing');
+      assert.ok(missing.length>=2);
+      assert.ok(missing.at(-1).at-missing[0].at>=14000); // Server clock uses whole seconds.
+      await checkRemoteLock(api,admin,false);
+      remote.enableSeal();
+      await until(()=>attempts('POST',204).some(r=>r.marker==='absent'));
+      await until(async()=>{
+        const page=await api('/api/ops/funds/1?view=missing',null,admin);
+        return page.items[0]?.remote_pending===0;
+      });
+      assert.equal(hold(id).state,'held');
+      await remote.lateUpload(journal,nonce);
+      await remote.get(journal,nonce,404);
+      assert.deepEqual(await remote.list(journal),[]);
+      const route='/api/ops/funds/reconcile/'+original.id;
+      const evidence={user_id:1,request_id:id,outcome:'measured',reference:'fixture-paid',units:1,usage:verified,confirm:false};
+      const preview=await api(route,evidence,admin);
+      assert.deepEqual([preview.output_tokens,preview.paid,preview.confirmed],[100,0.1,false]);
+      const confirm={...evidence,confirm:true,expected_cost:preview.actual_cost};
+      await api(route,confirm,admin);
+      await api(route,confirm,admin,409);
+      const wallet=await api('/api/wallet?query='+id,null,admin);
+      assert.deepEqual(wallet.items.map(r=>[r.id,r.state,r.token_source,r.paid]),[[original.id,'settled','manual',0.1]]);
+      assert.deepEqual([wallet.summary.meter_missing,wallet.summary.balance,(await api('/api/keys',null,admin)).keys[0].used_quota],
+        [0,0.9,0.1]);
+      assert.equal(read(primary,"SELECT count(*) n FROM credit_ledger WHERE reason='usage'").n,1);
+      assert.deepEqual(calls,[['/responses',true,false]]);
+      await stop({force:true});
+      await remote.stop();
+      await remote.launch();
+      await remote.lateUpload(journal,nonce);
+      assert.deepEqual(await remote.list(journal),[]);
+      await remote.stop();
+      return;
+    }
+    for(let boot=0;boot<2;boot++){
+      if(!outage || boot){
+        await remote.launch();
+        assert.deepEqual(await remote.list(journal),boot?[]:[nonce]);
+        if(!boot) assert.ok(sealed.equals(await remote.get(journal,nonce)));
+      }
+      if(!boot && remoteMode==='wrong-key'){
+        // Keep the store and its token intact. Only the reader's key is wrong.
+        const wrongKey=require('node:crypto').randomBytes(32).toString('base64url')+'=';
+        const wrong=await start({...options,BITAPI_METER_REMOTE_KEY:wrongKey});
+        try {
+          const admin=(await wrong.api('/api/login',login)).token;
+          await checkRemoteLock(wrong.api,admin,true);
+        } finally {await wrong.stop({force:true});}
+        assert.deepEqual(await remote.list(journal),[nonce]);
+        assert.ok(sealed.equals(await remote.get(journal,nonce)));
+      }
+      const {api,stop}=await start(options);
+      const admin=(await api('/api/login',login)).token;
+      if(outage && !boot){
+        // The control plane must remain usable until the next recovery sweep.
+        const waiting=await api('/api/wallet?query='+id,null,admin);
+        assert.deepEqual([waiting.summary.balance,waiting.items[0].state],[1,'held']);
+        await checkRemoteLock(api,admin,false);
+        await remote.launch();
+      }
+      const until=Date.now()+15000;
+      while(Date.now()<until){
+        if(hold(id).state==='settled' && !(await remote.list(journal)).length) break;
+        await new Promise(r=>setTimeout(r,100));
+      }
+      await send(api,id,409);
+      const {summary,items}=await api('/api/ops/funds/1?query='+id,null,admin);
+      assert.deepEqual([summary.balance,summary.debt,summary.available,summary.meter_pending,summary.meter_missing],
+        [1-cost,debt,Math.max(0,1-cost),false,0]);
+      assert.deepEqual(items.map(r=>[r.id,r.state,r.remote_recovered,r.reserved,r.paid,r.debt_increase,
+        r.token_source,r.input_tokens,r.output_tokens,r.output_price]),
+        [[original.id,'settled',1,0.125,cost,debt,'upstream',80,verified.output_tokens,1000]]);
+      assert.deepEqual([items[0].remote_pending,items[0].remote_conflict],[0,0]);
+      if(outage) assert.equal((await send(api,'overdue-'+boot,402)).detail.debt,debt);
+      const ledger=read(primary,"SELECT count(*) n,sum(-amount) paid FROM credit_ledger WHERE user_id=1 AND reason='usage'");
+      assert.deepEqual([ledger.n,ledger.paid,(await api('/api/keys',null,admin)).keys[0].used_quota],[1,cost,cost]);
+      const logs=await api('/api/admin/usage?user_id=1&request_id='+id,null,admin);
+      assert.deepEqual(logs.logs.map(r=>[r.id,r.channel,r.upstream_account_id,r.actual_cost,r.token_source,r.output_tokens,
+        r.pricing_snapshot.cache_read_tokens]),[[items[0].usage_id,'gpt',account.id,cost,'upstream',verified.output_tokens,20]]);
+      assert.deepEqual(calls,[['/responses',true,false]]);
+      assert.deepEqual(journalSizes(),[0,0]);
+      assert.deepEqual(await remote.list(journal),[]);
+      await remote.get(journal,nonce,404);
+      if(remoteMode==='list-down' && !boot){
+        const lists=remote.history.filter(r=>r.method==='GET' && r.path==='/v1/meters/'+journal);
+        assert.ok(lists.length>0 && lists.every(r=>r.status===503));
+        assert.ok(remote.history.some(r=>r.method==='GET' && r.path===itemPath && r.status===200));
+      }
+      await stop({force:true});
+      await remote.stop();
+    }
+    return;
+  }
   const {api,stop,root:siteAfter}=await start(options);
   const admin=await api('/api/ops/funds/1?view=missing',null,token);
   assert.deepEqual(admin.items.map(r=>[r.id,r.request_id,r.state,r.meter_missing]),[[original.id,id,'held',1]]);
@@ -3848,6 +4104,12 @@ async function nativeMeterRestart(t,stream,loseFinal=false) {
 test('native meter retains only corrected GPT progress across a forced restart', t=>nativeMeterRestart(t,true));
 test('native meter falls back to the primary for interrupted collected GPT', t=>nativeMeterRestart(t,false));
 test('native meter keeps the last durable observation when every final write fails', t=>nativeMeterRestart(t,true,true));
+test('remote meter restores terminal GPT usage once after both processes crash', t=>nativeMeterRestart(t,true,true,'startup'));
+test('remote meter retries unsaved receipts while every local write still fails', t=>nativeMeterRestart(t,true,true,'delayed'));
+test('remote meter recovers debt after an outage without blocking login', t=>nativeMeterRestart(t,true,true,'outage'));
+test('remote meter preserves the receipt on a wrong key until the original key returns', t=>nativeMeterRestart(t,true,true,'wrong-key'));
+test('remote meter requires confirmed absence and a sealed nonce before manual review', t=>nativeMeterRestart(t,true,true,'absent'));
+test('remote meter restores a bound receipt when listing is unavailable', t=>nativeMeterRestart(t,true,true,'list-down'));
 
 test('native GPT preserves HTTP caps and isolates unbounded usage from other wallet callers', async t => {
   const {start,listen}=fixture(t);

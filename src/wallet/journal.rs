@@ -8,6 +8,8 @@ use std::{
 };
 
 mod progress;
+mod remote;
+pub(crate) use remote::Remote;
 
 const METER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -59,6 +61,7 @@ impl Event {
 pub(crate) struct Journal {
     pub(super) id: String,
     pub(super) rescue_id: String,
+    remote: Option<Remote>,
     disk: Mutex<Local>,
     waiting: Mutex<BTreeMap<(i64, i64), Pending>>,
     unavailable: AtomicBool,
@@ -154,7 +157,16 @@ impl Journal {
         Self::open_pair(primary, primary)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_pair(primary: &Path, reserve: &Path) -> Result<Arc<Self>> {
+        Self::open_target(primary, reserve, None)
+    }
+
+    pub(crate) fn open_target(
+        primary: &Path,
+        reserve: &Path,
+        remote: Option<Remote>,
+    ) -> Result<Arc<Self>> {
         // Read both sets before handing either off. A write error can leave
         // identical copies on both volumes, never choose between conflicts.
         let mut events = BTreeMap::new();
@@ -180,6 +192,7 @@ impl Journal {
         Ok(Arc::new(Self {
             id,
             rescue_id,
+            remote,
             disk: Mutex::new(Local {
                 connection,
                 rescue,
@@ -313,13 +326,22 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn stage(self: &Arc<Self>, ticket: &Ticket, payload: String) -> Delivery {
-        let event = Arc::new(Event {
+    fn frozen(ticket: &Ticket, payload: String) -> Arc<Event> {
+        Arc::new(Event {
             hold: ticket.id,
             payer: ticket.uid,
             nonce: ticket.meter_id.clone(),
             payload,
-        });
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn stage(self: &Arc<Self>, ticket: &Ticket, payload: String) -> Delivery {
+        self.stage_local(Self::frozen(ticket, payload)).0
+    }
+
+    fn stage_local(self: &Arc<Self>, event: Arc<Event>) -> (Delivery, bool) {
+        let mut durable = true;
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = Self::store(&disk.connection, &event) {
             // Already dispatched. Still try the primary ledger, and stop
@@ -330,6 +352,7 @@ impl Journal {
                     disk.rescued.insert(event.hold);
                 }
                 Err(err) => {
+                    durable = false;
                     disk.unsaved
                         .insert((event.payer, event.hold), event.clone());
                     eprintln!(
@@ -343,10 +366,13 @@ impl Journal {
                 event.hold
             );
         }
-        Delivery {
-            journal: self.clone(),
-            event: Some(event),
-        }
+        (
+            Delivery {
+                journal: self.clone(),
+                event: Some(event),
+            },
+            durable,
+        )
     }
 
     fn store(c: &rusqlite::Connection, event: &Event) -> Result<()> {
@@ -455,7 +481,10 @@ impl Journal {
             .collect();
         let mut failure = None;
         for event in entries {
-            if let Err(e) = self.handoff(c, &event).and_then(|_| self.ack(&event)) {
+            if let Err(e) = self
+                .handoff(c, &event, false)
+                .and_then(|_| self.ack(&event))
+            {
                 eprintln!(
                     "bit-api: meter recovery failed for hold {}: {e}",
                     event.hold
@@ -507,16 +536,29 @@ impl Journal {
         })
     }
 
-    fn handoff(&self, c: &Connection, event: &Event) -> Result<()> {
+    fn handoff(&self, c: &Connection, event: &Event, remote: bool) -> Result<()> {
         let log = Event::checked_log(&event.payload)?;
         let pending = write(c, |tx| {
             let h = self.load_hold(tx, event, &log)?;
             if h["state"] != "held" {
                 return Self::pending(tx, &h, event, &log);
             }
-            if tx.execute("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held'
-                AND released_at IS NULL AND payload IS NULL AND usage_id IS NULL AND settled_at IS NULL",
-                params![event.payload,event.hold])? != 1 {
+            let changed = if remote {
+                let mut v = decode(&h["quote"], Value::Null);
+                if v["meter_missing"] != 1 || !remote_wait(&v) {
+                    return Err(Error::conflict("远程凭据不能接管在途请求"));
+                }
+                v["remote_recovered"] = json!(1);
+                v.as_object_mut().unwrap().remove("remote_conflict");
+                tx.execute("UPDATE wallet_holds SET state='pending',payload=?,quote=? WHERE id=? AND quote=? AND state='held'
+                    AND released_at IS NULL AND payload IS NULL AND usage_id IS NULL AND settled_at IS NULL",
+                    params![event.payload,v.to_string(),event.hold,text(&h["quote"])])?
+            } else {
+                tx.execute("UPDATE wallet_holds SET state='pending',payload=? WHERE id=? AND state='held'
+                    AND released_at IS NULL AND payload IS NULL AND usage_id IS NULL AND settled_at IS NULL",
+                    params![event.payload,event.hold])?
+            };
+            if changed != 1 {
                 return Err(Error::conflict("原预占不可恢复"));
             }
             // A row count alone cannot prove what an UPDATE trigger stored.
@@ -623,6 +665,12 @@ impl Journal {
                 if !tagged {
                     tx.execute("UPDATE wallet_holds SET state='released',released=reserved,released_at=?,release_reason='restart' WHERE id=? AND state='held' AND released_at IS NULL",params![now(),int(&h["id"])])?;
                 } else {
+                    if remote_wait(&quote) && !self.remote_enabled() {
+                        eprintln!(
+                            "bit-api: hold {} awaiting remote meter verification; restore the original BITAPI_METER_REMOTE_* configuration",
+                            int(&h["id"])
+                        );
+                    }
                     let missing = quote["meter_missing"] == 1;
                     if !progress.merge(&h, &mut quote) && missing {
                         continue;

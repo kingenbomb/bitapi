@@ -246,6 +246,9 @@ fn review(c: &Connection, id: i64, actor: Option<i64>, evidence: Evidence) -> Re
         let uid = int(&h["user_id"]);
         let rid = text(&h["request_id"]);
         let mut quote = decode(&h["quote"], Value::Null);
+        if h["state"] == "held" && remote_wait(&quote) {
+            return Err(Error::conflict("请先完成远程计量凭据核验"));
+        }
         if h["state"] != "held"
             || !h["released_at"].is_null()
             || !h["payload"].is_null()

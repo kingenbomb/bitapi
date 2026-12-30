@@ -3195,8 +3195,119 @@
     </section>`,
   };
 
+  const UserKeys = {
+    props:{userId:{type:[Number,String],required:true}},components:{Load},emits:["loaded"],
+    setup(props,{emit}){
+      const uid=P.userIdValue(props.userId), {signal}=P.usePageSession();
+      const {saved,save}=recordPosition("userKeys");
+      const previous=saved.owner===uid?saved:{};
+      const defaults={id:"",status:"",expiry:null,sort:"newest",range:null};
+      const filters=reactive({...defaults,...previous.filters}),page=ref(previous.page||1);
+      const customer=ref(null),now=ref(Math.floor(Date.now()/1000));
+      const read=useFetch(async()=>{
+        if(!uid)throw new Error("用户编号无效，无法查询密钥");
+        // 客户搜索也匹配昵称和邮箱。逐页核实编号，不能把第一条搜索结果当成当前用户。
+        let offset=0;
+        for(;;){
+          const data=await api("GET","/ops/customers"+qs({q:"#"+uid,offset}),undefined,{signal});
+          P.restoreRowIds(data.items,["id"]);
+          const owner=data.items.find(row=>row.id===uid);
+          if(owner){
+            P.restoreRowIds(owner.keys,["id"]);
+            return {keys:owner.keys,status:owner.status,eligible:owner.eligible};
+          }
+          offset+=data.items.length;
+          if(!data.items.length||offset>=data.total)throw new Error("未找到用户 #"+uid+" 的密钥资料，请刷新后重试");
+        }
+      },result=>{
+        now.value=Math.floor(Date.now()/1000);
+        customer.value=result;
+        emit("loaded",result.keys.length);
+      });
+      const statuses={"":"全部",active:"启用",disabled:"停用",expired:"已过期"};
+      const sorts=recordOptions({newest:"最新创建",oldest:"最早创建",expires:"即将到期"});
+      const expiries=[1,7,30,90].map(value=>({value,label:value+" 天内到期"}));
+      const state=row=>row.status==="active"&&row.expires_at>0&&row.expires_at<=now.value?"expired":row.status;
+      const matched=computed(()=>{
+        const id=filters.id?.replace(/^#/,""),{since,until}=recordDate(filters.range);
+        const expiry=key=>key.expires_at>now.value?key.expires_at:Infinity;
+        return (customer.value?.keys||[]).filter(row=>
+          (!id||String(row.id)===id)&&(!filters.status||state(row)===filters.status)&&
+          (!filters.expiry||expiry(row)<=now.value+filters.expiry*86400)&&
+          (!filters.range||(row.created_at>=since&&row.created_at<until))
+        ).sort((a,b)=>(filters.sort==="expires"&&expiry(a)-expiry(b))||
+          (filters.sort==="oldest"?a.created_at-b.created_at:b.created_at-a.created_at));
+      });
+      const rows=computed(()=>matched.value.slice((page.value-1)*PAGE,page.value*PAGE));
+      watch(filters,()=>{page.value=1;});
+      watch(matched,items=>{if(customer.value)page.value=Math.min(page.value,Math.max(1,Math.ceil(items.length/PAGE)));});
+      watch([filters,page],()=>save({owner:uid,page:page.value,filters:{...filters,range:filters.range?[...filters.range]:null}}));
+      // 只在密钥到期或进入所选日期范围时更新列表，不轮询接口。
+      Vue.watchEffect(cleanup=>{
+        let boundary=Infinity;
+        for(const row of customer.value?.keys||[]){
+          if(row.expires_at>now.value)boundary=Math.min(boundary,row.expires_at);
+          const enters=row.expires_at-filters.expiry*86400;
+          if(enters>now.value)boundary=Math.min(boundary,enters);
+        }
+        if(!Number.isFinite(boundary))return;
+        const timer=setTimeout(()=>{now.value=Math.floor(Date.now()/1000);},Math.min(2147483647,boundary*1000-Date.now()+1));
+        cleanup(()=>clearTimeout(timer));
+      });
+      const logs=row=>adminLink("logs",{user_id:uid,api_key_id:row.id});
+      const customers="#/ops"+qs({tab:"customers",q:"#"+uid});
+      return {...read,customer,filters,page,rows,count:computed(()=>matched.value.length),statuses,sorts,expiries,state,
+        recordTime,logs,customers,compact:useCompactList(),reset:()=>Object.assign(filters,defaults),
+        allowId:value=>/^#?\d{0,19}$/.test(value)};
+    },
+    template:`<section aria-label="个人密钥清单">
+      <div class="admin-split">
+        <b>个人密钥<span v-if="customer&&!error"> · {{customer.keys.length}} 把</span></b>
+        <n-button size="small" secondary :loading="loading" @click="reload">刷新密钥</n-button>
+      </div>
+      <Load :loading="loading" :error="error" :on-retry="reload">
+        <p v-if="customer?.status==='disabled'" class="catalog-meta">用户已封禁，已启用的密钥也无法调用。</p>
+        <div v-if="!customer?.keys.length" class="ops-line">
+          <span>该用户暂无个人密钥</span>
+          <a v-if="customer?.eligible&&customer.status==='active'" class="console-text-link" :href="customers">前往客户与密钥申请首次签发</a>
+        </div>
+        <template v-else>
+          <div class="record-search">
+            <n-input v-model:value="filters.id" clearable :allow-input="allowId" placeholder="密钥编号" aria-label="密钥编号"/>
+            <n-select v-model:value="filters.expiry" clearable :options="expiries" aria-label="密钥到期范围" placeholder="全部到期时间"/>
+            <n-select v-model:value="filters.sort" :options="sorts" aria-label="密钥排序"/>
+            <n-date-picker class="record-span" v-model:value="filters.range" type="daterange" clearable start-placeholder="创建开始日期" end-placeholder="创建结束日期"/>
+            <n-button secondary @click="reset">重置筛选</n-button>
+          </div>
+          <div class="record-actions" style="margin-bottom:12px">
+            <span>密钥状态 · 单选</span>
+            <div class="admin-segments rubber-segment" role="group" aria-label="密钥状态">
+              <button type="button" v-for="(label,key) in statuses" :key="key" :aria-pressed="filters.status===key" @click="filters.status=key">{{label}}</button>
+            </div>
+            <span>匹配 {{count}} 把</span>
+          </div>
+          <div class="admin-mobile-list" v-if="count">
+            <article v-for="row in rows" :key="row.id">
+              <div class="admin-split">
+                <b>密钥 #{{row.id}}</b>
+                <n-tag size="small" :type="state(row)==='active'?'success':'default'">{{statuses[state(row)]||'状态未记录'}}</n-tag>
+              </div>
+              <div>{{row.has_quota?'已设额度':'无单独额度'}} · {{row.restrict_models?'限定模型':'沿用分组'}} · {{row.restrict_ips?'限定 IP':'不限 IP'}}</div>
+              <div class="admin-split">
+                <small>创建于 {{recordTime(row.created_at)}} · {{row.expires_at?recordTime(row.expires_at)+' 到期':'未设到期时间'}}</small>
+                <a class="console-text-link" :aria-label="'查看密钥 #'+row.id+' 的调用记录'" :href="logs(row)">调用记录</a>
+              </div>
+            </article>
+          </div>
+          <n-empty v-else style="padding:20px 0" description="没有匹配的密钥，请重置筛选"/>
+          <n-pagination v-if="count>20" v-model:page="page" :item-count="count" :page-size="20" :page-slot="5" :simple="compact"/>
+        </template>
+      </Load>
+    </section>`,
+  };
+
   const Users = {
-    components: { Load, AdminIntro, Ledger, UserSubscriptions, UserReferralHistory },
+    components: { Load, AdminIntro, Ledger, UserSubscriptions, UserReferralHistory, UserKeys },
     setup() {
       const {saved,save}=recordPosition("userDirectory");
       const rows = ref([]);
@@ -3218,7 +3329,7 @@
       const roles = [{label:"管理员",value:"admin"},{label:"普通用户",value:"user"}];
       const states = [{label:"正常",value:"active"},{label:"已封禁",value:"disabled"}];
       const pageSize = ref(saved.pageSize||PAGE), admins = ref(0), actor = ref(null), cur = ref(null);
-      const userTasks={profile:"基本资料",groups:"专属分组",usage:"余额与用量",referrals:"邀请与奖励",balance:"调整余额",security:"账号安全"};
+      const userTasks={profile:"基本资料",groups:"专属分组",keys:"个人密钥",usage:"余额与用量",referrals:"邀请与奖励",balance:"调整余额",security:"账号安全"};
       const taskOf=key=>Object.hasOwn(userTasks,key)?key:"profile";
       const userTask = ref(taskOf(saved.view||params.get("view")));
       const pw = ref(""), busy = reactive({pw:false,grant:false,rate:false});
@@ -3428,6 +3539,7 @@
       };
       const operations = r => [
         operation("usage","wallet","用量"),
+        operation("keys","key","个人密钥"),
         operation("groups","users","专属分组"),
         operation("grant","gift","赠额",false,actor.value===r.id),
         operation("referrals","link","邀请码与返利"),
@@ -3437,7 +3549,7 @@
         operation("deduct","minusCircle","扣款",true,actor.value===r.id),
       ];
       const operate = (u,key) => {
-        if (key === "usage" || key === "groups" || key === "referrals") openUser(u,key);
+        if (["usage","keys","groups","referrals"].includes(key)) openUser(u,key);
         if (["grant","deduct"].includes(key) && actor.value!==u.id)
           location.hash="#/ops"+qs({tab:"funds",uid:u.id,action:key});
         if (key === "status" && !protectedAdmin(u))
@@ -3530,7 +3642,7 @@
         {title:"加入时间",key:"created",width:166,render:r=>displayDate(r.created_at)},
         {title:"用户编号",key:"id",width:94,render:r=>"#"+r.id},
         {title:"二次验证",key:"totp",width:92,render:r=>r.totp_enabled?"已开启":muted("未开启")},
-        {title:"个人密钥",key:"keys",width:92,align:"right",render:r=>r.activity?nf(r.activity.keys):"—"},
+        {title:"个人密钥",key:"keys",width:92,align:"right",render:r=>r.activity?recordButton(nf(r.activity.keys),()=>openUser(r,"keys")):"—"},
         {title:"邀请码",key:"code",width:116,render:r=>r.custom_code||r.aff_code?recordButton(r.custom_code||r.aff_code,()=>copy(r.custom_code||r.aff_code,"已复制邀请码")):"—"},
         {title:"邀请人",key:"inviter",width:100,render:r=>r.inviter_id?recordLink("#"+r.inviter_id,adminLink("users",{user_id:r.inviter_id})):"—"},
         {title:"操作",key:"act",width:110,fixed:"right",render:r=>h(UserActions,{row:r})},
@@ -3687,6 +3799,7 @@
         </div>
       </div>
       <UserReferralHistory v-if="userTask==='referrals'" :key="cur.id" :user-id="cur.id"/>
+      <UserKeys v-if="userTask==='keys'" :key="cur.id" :user-id="cur.id" @loaded="count=>{if(cur.activity)cur.activity.keys=count}"/>
       <div v-if="userTask==='groups'" class="admin-profile">
         <div><span>默认分组</span><n-select style="width:min(210px,60%)" :options="gopts" :value="cur.group_id" @update:value="v=>patch(cur,{group_id:v})"/></div>
         <div><span>生效分组</span><b>{{groupOf(cur)}}</b></div>
@@ -3736,7 +3849,7 @@
       <div v-if="userTask==='usage'" class="admin-profile">
         <template v-if="cur.activity">
           <div><span>生效分组</span><button type="button" class="admin-identity" @click="userTask='groups'">{{groupOf(cur)}} · 查看倍率</button></div>
-          <div><span>个人密钥数量</span><b>{{cur.activity.keys}}</b></div>
+          <div><span>个人密钥数量</span><button type="button" class="admin-identity" @click="userTask='keys'">{{nf(cur.activity.keys)}} · 查看密钥</button></div>
           <div><span>最近调用</span><b>{{cur.activity.last_call?absTime(cur.activity.last_call):'尚无调用'}}</b></div>
           <div><span>近 {{days}} 天成功 / 总调用</span><a class="console-text-link" :href="callsLink(cur)">{{nf(cur.activity.succeeded)}} / {{nf(cur.activity.requests)}}</a></div>
           <div><span>近 {{days}} 天输入 / 输出</span><b>{{nf(cur.activity.input)}} / {{nf(cur.activity.output)}} Token</b></div>

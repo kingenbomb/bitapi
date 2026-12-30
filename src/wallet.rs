@@ -6,7 +6,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 mod journal;
 pub(crate) mod reconcile;
 pub(crate) mod subsidy;
-pub(crate) use journal::Journal;
+pub(crate) use journal::{Journal, Remote};
 
 // Keep the existing floating-point representation, but add ledger deltas as decimal values.
 // Binary tails such as 0.7 + 0.2 must not lose a unit when refunds round down.
@@ -66,6 +66,20 @@ macro_rules! missing_meter_sql {
     };
 }
 pub(crate) use missing_meter_sql;
+
+// Do not allow a competing lookup or a manual write until the independent
+// receipt store has ruled out a frozen final event for this reservation.
+macro_rules! remote_wait_sql {
+    () => {
+        "CAST(json_extract(h.quote,'$.remote_meter') AS TEXT)='1'
+         AND json_extract(h.quote,'$.remote_absent') IS NULL"
+    };
+}
+pub(crate) use remote_wait_sql;
+
+pub(crate) fn remote_wait(quote: &Value) -> bool {
+    quote["remote_meter"] == 1 && quote["remote_absent"].is_null()
+}
 
 // List and dashboard projections of funds(). A restricted grant or a
 // freeze can hide an outstanding cash debt behind a positive balance.
@@ -868,6 +882,9 @@ impl Ticket {
         let mut quote = json!({"group_id":g["id"],"multiplier":rate,"price":price,"subscription":subscription,"team":team,
             "meter_id":meter_id,"journal_id":journal.id,"rescue_id":journal.rescue_id,
             "stream":b["stream"]==true,"group_name":frozen_group["name"],"limit_unit":frozen_group["limit_unit"]});
+        if journal.remote_enabled() {
+            quote["remote_meter"] = json!(1);
+        }
         if group_token_limit {
             quote["group_token_limit"] = json!(1);
         }
@@ -1073,21 +1090,18 @@ impl Ticket {
         }
         // Freeze and durably stage before even requesting a primary
         // connection. A failed checkout must not discard the only meter.
-        let t = self.clone();
-        let journal = journal.clone();
-        let (usage, delivery) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let known = out.multiplier.is_some_and(|m| m > 0. && m <= 10000.);
-            let mut usage = t.meter(out)?;
-            if known && let Some(switch) = switched {
-                subsidy::quote(&mut usage, switch)?;
-            }
-            // A stream can already be minutes old when metering finishes.
-            usage["pending_at"] = json!(now());
-            let delivery = journal.stage(&t, usage.to_string());
-            Ok((usage, delivery))
-        })
-        .await
-        .map_err(|_| Error::internal())??;
+        let (usage, delivery) = journal
+            .stage_final(self.clone(), move |t| {
+                let known = out.multiplier.is_some_and(|m| m > 0. && m <= 10000.);
+                let mut usage = t.meter(out)?;
+                if known && let Some(switch) = switched {
+                    subsidy::quote(&mut usage, switch)?;
+                }
+                // A stream can already be minutes old when metering finishes.
+                usage["pending_at"] = json!(now());
+                Ok(usage)
+            })
+            .await?;
         let t = self.clone();
         let first = db
             .settle(move |c| match t.persist_pending(c, delivery.payload()) {
