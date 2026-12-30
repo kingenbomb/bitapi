@@ -27,7 +27,10 @@ pub fn preferences(c: &Connection) -> Result<Value> {
     for (k, parts) in templates().as_object().unwrap() {
         v["subjects"][k] = saved["subjects"].get(k).unwrap_or(&parts[0]).clone();
         v["bodies"][k] = saved["bodies"].get(k).unwrap_or(&parts[1]).clone();
-        if matches!(k.as_str(), "login" | "balance" | "ticket" | "export" | "alert") {
+        if matches!(
+            k.as_str(),
+            "login" | "balance" | "ticket" | "export" | "alert"
+        ) {
             v["reminders"][k] = json!(saved["reminders"][k].as_bool().unwrap_or(true));
         }
     }

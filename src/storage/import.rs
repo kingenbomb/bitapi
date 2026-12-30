@@ -76,8 +76,12 @@ fn copy(src: &Source, base: &Source, dst: &Connection, table: &str) -> anyhow::R
                         | ("groups", "key_access" | "key_user_ids")
                         | (
                             "user_preferences",
-                            "balance_enabled" | "balance_threshold" | "balance_email"
-                                | "balance_verification" | "balance_sent" | "balance_retry_at"
+                            "balance_enabled"
+                                | "balance_threshold"
+                                | "balance_email"
+                                | "balance_verification"
+                                | "balance_sent"
+                                | "balance_retry_at"
                         )
                         | ("api_keys", "route_group_id")
                         | ("personal_sessions", "login_method" | "last_active_at")

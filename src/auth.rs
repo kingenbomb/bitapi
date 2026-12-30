@@ -720,7 +720,11 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
                 {
                     return Err(Error::unauthorized());
                 }
-                let mut saved = one(tx, "SELECT display_name,avatar FROM users WHERE id=?", [uid])?;
+                let mut saved = one(
+                    tx,
+                    "SELECT display_name,avatar FROM users WHERE id=?",
+                    [uid],
+                )?;
                 saved["ok"] = json!(true);
                 Ok(saved)
             })

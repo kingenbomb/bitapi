@@ -228,7 +228,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["service", tail @ ..] | ["ops", "desk", tail @ ..]) => {
             if cx.method == "POST"
                 && (!cx.body["file"].is_null()
-                    || cx.body["files"].as_array().is_some_and(|files| !files.is_empty()))
+                    || cx.body["files"]
+                        .as_array()
+                        .is_some_and(|files| !files.is_empty()))
             {
                 app.admit_growth()?;
             }
