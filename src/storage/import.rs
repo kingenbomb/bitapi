@@ -1,7 +1,6 @@
 //! Explicit offline import. A read-only SQLite snapshot, an unused PostgreSQL
 //! schema, and a single target transaction. Never run from normal startup.
 use super::*;
-use crate::db::Db;
 use bytes::Bytes;
 use futures_executor::block_on;
 use futures_util::SinkExt;
@@ -52,6 +51,24 @@ fn encode(v: ValueRef<'_>, out: &mut String) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Offline import checks the PostgreSQL destination definition. Legacy SQLite
+// snapshots may predate the separate usage request ID as well as shared additions.
+fn may_omit(table: &str, field: &str) -> bool {
+    (table == "usage_logs" && field == "request_id")
+        || schema::legacy_columns(true)
+            .any(|(t, columns)| t == table && columns.iter().any(|&(column, _)| column == field))
+}
+
+#[test]
+fn missing_import_fields_are_scoped_to_their_table() {
+    assert!(may_omit("api_keys", "route_group_id"));
+    assert!(!may_omit("groups", "route_group_id"));
+    assert!(may_omit("usage_logs", "request_id"));
+    assert!(!may_omit("wallet_holds", "request_id"));
+    assert!(!may_omit("usage_logs", "pricing_snapshot"));
+    assert!(!may_omit("usage_logs", "actual_cost"));
+}
+
 fn copy(src: &Source, base: &Source, dst: &Connection, table: &str) -> anyhow::Result<u64> {
     let Driver::Postgres(pg) = &dst.0 else {
         anyhow::bail!("导入目标必须为 PostgreSQL")
@@ -68,26 +85,7 @@ fn copy(src: &Source, base: &Source, dst: &Connection, table: &str) -> anyhow::R
     let mut keys = Vec::new();
     for (name, kind, pk) in expected {
         if !actual.iter().any(|(n, _, _)| n == &name) {
-            anyhow::ensure!(
-                matches!(
-                    (table, name.as_str()),
-                    ("channels", "param_override")
-                        | ("usage_logs", "request_id")
-                        | ("groups", "key_access" | "key_user_ids")
-                        | (
-                            "user_preferences",
-                            "balance_enabled"
-                                | "balance_threshold"
-                                | "balance_email"
-                                | "balance_verification"
-                                | "balance_sent"
-                                | "balance_retry_at"
-                        )
-                        | ("api_keys", "route_group_id")
-                        | ("personal_sessions", "login_method" | "last_active_at")
-                ),
-                "缺少字段 {name}"
-            );
+            anyhow::ensure!(may_omit(table, &name), "缺少字段 {name}");
             continue;
         }
         fields.push(format!("\"{name}\""));
@@ -230,8 +228,8 @@ pub(crate) fn run(path: &Path, url: &str, privacy: bool) -> anyhow::Result<()> {
     }
     // Only upgrade after the source rows have been verified verbatim. A
     // previously upgraded source already includes the marker in settings.
-    Db::upgrade_key_groups(&tx)?;
-    Db::install_reports(&tx)?;
+    schema::upgrade_key_groups(&tx)?;
+    schema::install_reports(&tx)?;
     for name in names
         .iter()
         .map(String::as_str)

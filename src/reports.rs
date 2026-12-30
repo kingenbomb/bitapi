@@ -1193,7 +1193,7 @@ mod tests {
     fn database() -> Result<Connection> {
         let c = Connection::open_in_memory()?;
         crate::storage::schema::create_sqlite_core(&c)?;
-        write(&c, Db::install_reports)?;
+        write(&c, crate::storage::schema::install_reports)?;
         Ok(c)
     }
 

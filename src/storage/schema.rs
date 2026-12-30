@@ -27,6 +27,103 @@ pub(crate) fn create_sqlite_core(c: &Connection) -> Result<()> {
     apply_sqlite_ddl(c.local()?, BASE)
 }
 
+pub(crate) const KEY_GROUP_CUTOVER: &str = "api_key_group_cutover_v1";
+
+// These additions may be missing on both an existing database and the
+// source of an offline import. The indexed request ID is import-only.
+type Columns = &'static [(&'static str, &'static str)];
+pub(crate) fn legacy_columns(postgres: bool) -> impl Iterator<Item = (&'static str, Columns)> {
+    let route: Columns = if postgres {
+        &[("route_group_id", "BIGINT REFERENCES groups(id)")]
+    } else {
+        &[("route_group_id", "INTEGER REFERENCES groups(id)")]
+    };
+    [
+        ("channels", &[("param_override", "TEXT")][..]),
+        (
+            "user_preferences",
+            &[
+                ("balance_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("balance_threshold", "DOUBLE PRECISION"),
+                ("balance_email", "TEXT"),
+                ("balance_verification", "TEXT"),
+                ("balance_sent", "INTEGER NOT NULL DEFAULT 0"),
+                ("balance_retry_at", "BIGINT NOT NULL DEFAULT 0"),
+            ][..],
+        ),
+        (
+            "groups",
+            &[
+                ("key_access", "TEXT NOT NULL DEFAULT 'exclusive'"),
+                ("key_user_ids", "TEXT NOT NULL DEFAULT '[]'"),
+            ][..],
+        ),
+        ("api_keys", route),
+        (
+            "personal_sessions",
+            &[("login_method", "TEXT"), ("last_active_at", "BIGINT")][..],
+        ),
+    ]
+    .into_iter()
+}
+
+// The marker travels with settings during a database import. Claim it and
+// retire the old credentials in the same transaction, before serving traffic.
+pub(crate) fn upgrade_key_groups(tx: &Connection) -> Result<()> {
+    if tx.execute(
+        "INSERT INTO settings(key,value) VALUES(?,'true') ON CONFLICT(key) DO NOTHING",
+        [KEY_GROUP_CUTOVER],
+    )? == 0
+    {
+        return Ok(());
+    }
+    if tx.is_postgres() {
+        tx.execute_batch("ALTER TABLE groups ALTER COLUMN key_access SET DEFAULT 'exclusive'")?;
+    } else if tx.query_row(
+        "SELECT count(*) FROM pragma_table_info('groups') WHERE name='key_access' AND dflt_value=?",
+        ["'assigned'"],
+        |row| row.get::<i64>(0),
+    )? != 0
+    {
+        // SQLite cannot change a column default in place. Keep the table,
+        // including all group IDs referenced by historical rows.
+        tx.execute_batch(
+            "ALTER TABLE groups RENAME COLUMN key_access TO legacy_key_access;
+             ALTER TABLE groups ADD COLUMN key_access TEXT NOT NULL DEFAULT 'exclusive';
+             UPDATE groups SET key_access=legacy_key_access;
+             ALTER TABLE groups DROP COLUMN legacy_key_access;",
+        )?;
+    }
+    // Old assignment-only groups had no individual grants. Never turn a
+    // stale list from an inactive access mode into a new entitlement.
+    tx.execute(
+        "UPDATE groups SET key_access='exclusive',key_user_ids='[]' WHERE key_access='assigned'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE groups SET listed=0 WHERE listed<>0 OR listed IS NULL",
+        [],
+    )?;
+    // Keep IDs, bindings and quota history. Only a display suffix survives.
+    tx.execute(
+        "UPDATE api_keys SET status='revoked', key=? || ':' || CAST(id AS TEXT) || ':' ||
+         CASE WHEN length(key)>14 THEN substr(key,length(key)-3,4) ELSE '****' END",
+        [format!(
+            "revoked:{}",
+            crate::identifiers::random_hex::<16>()
+        )],
+    )?;
+    Ok(())
+}
+pub(crate) fn install_reports(c: &Connection) -> Result<()> {
+    c.execute_batch(&super::indexes::definitions(c.is_postgres()))?;
+    install_projections(c)
+}
+pub(crate) fn install_projections(c: &Connection) -> Result<()> {
+    super::inventory::install(c)?;
+    super::daily::install(c)
+}
+
 fn source() -> String {
     format!("{}\n{}", BASE, crate::edition::current().schema)
 }

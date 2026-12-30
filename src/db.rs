@@ -1,5 +1,5 @@
 //! Database connections are accessed off the async executor. Only the owner of a write transaction commits.
-use crate::storage::{Connection, Params};
+use crate::storage::{Connection, Params, schema};
 use crate::{Error, Result, int, now};
 use bytes::Bytes;
 use rusqlite::{params, types::ValueRef};
@@ -17,7 +17,6 @@ const DB_SLOTS: usize = 8;
 const REPORT_SLOTS: usize = 3;
 const REPORT_CAPACITY: usize = 128;
 const BOOKING_CAPACITY: usize = 128;
-const KEY_GROUP_CUTOVER: &str = "api_key_group_cutover_v1";
 
 #[derive(Clone)]
 pub struct Db {
@@ -58,7 +57,7 @@ impl Db {
     fn open_target(target: Target, group: &str, require_existing: bool) -> Result<Self> {
         let c = connect(&target)?;
         let empty = if c.is_postgres() {
-            !crate::storage::schema::exists(&c)?
+            !schema::exists(&c)?
         } else {
             let objects: i64 = c.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -76,15 +75,15 @@ impl Db {
             }
             write(&c, |tx| {
                 if c.is_postgres() {
-                    crate::storage::schema::create(tx)?;
+                    schema::create(tx)?;
                 } else {
-                    crate::storage::schema::create_sqlite_core(tx)?;
+                    schema::create_sqlite_core(tx)?;
                     tx.execute_batch(crate::edition::current().schema)?;
                 }
                 tx.execute("INSERT INTO groups(name,supported_models,key_access,billing_policy,concurrency_limit,is_default,created_at) VALUES(?,'[\"*\"]','public','free',20,1,?)",params![group,now()])?;
-                put_setting(tx, KEY_GROUP_CUTOVER, &json!(true))?;
+                put_setting(tx, schema::KEY_GROUP_CUTOVER, &json!(true))?;
                 put_setting(tx, "pool_usage_tracking_since", &json!(now()))?;
-                Self::install_reports(tx)
+                schema::install_reports(tx)
             })?;
         } else {
             // Do not try to upgrade unknown or incomplete legacy schemas.
@@ -104,42 +103,7 @@ impl Db {
                 c.prepare(sql)?;
             }
             write(&c, |tx| {
-                for (table, columns) in [
-                    ("channels", &[("param_override", "TEXT")][..]),
-                    (
-                        "user_preferences",
-                        &[
-                            ("balance_enabled", "INTEGER NOT NULL DEFAULT 0"),
-                            ("balance_threshold", "DOUBLE PRECISION"),
-                            ("balance_email", "TEXT"),
-                            ("balance_verification", "TEXT"),
-                            ("balance_sent", "INTEGER NOT NULL DEFAULT 0"),
-                            ("balance_retry_at", "BIGINT NOT NULL DEFAULT 0"),
-                        ][..],
-                    ),
-                    (
-                        "groups",
-                        &[
-                            ("key_access", "TEXT NOT NULL DEFAULT 'exclusive'"),
-                            ("key_user_ids", "TEXT NOT NULL DEFAULT '[]'"),
-                        ][..],
-                    ),
-                    (
-                        "api_keys",
-                        &[(
-                            "route_group_id",
-                            if tx.is_postgres() {
-                                "BIGINT REFERENCES groups(id)"
-                            } else {
-                                "INTEGER REFERENCES groups(id)"
-                            },
-                        )][..],
-                    ),
-                    (
-                        "personal_sessions",
-                        &[("login_method", "TEXT"), ("last_active_at", "BIGINT")][..],
-                    ),
-                ] {
+                for (table, columns) in schema::legacy_columns(tx.is_postgres()) {
                     let sql = if tx.is_postgres() {
                         format!(
                             "SELECT column_name AS name FROM information_schema.columns WHERE table_schema='bitapi' AND table_name='{table}'"
@@ -160,9 +124,9 @@ impl Db {
                 if tx.is_postgres() {
                     // Even CREATE INDEX IF NOT EXISTS takes a table lock. Only
                     // correctness-critical objects belong under the writer lock.
-                    Self::install_projections(tx)
+                    schema::install_projections(tx)
                 } else {
-                    Self::install_reports(tx)
+                    schema::install_reports(tx)
                 }
             })?;
         }
@@ -183,62 +147,6 @@ impl Db {
             bookings: Arc::new(Semaphore::new(writers)),
             booking_queue: Arc::new(Semaphore::new(BOOKING_CAPACITY)),
         })
-    }
-    // The marker travels with settings during a database import. Claim it and
-    // retire the old credentials in the same transaction, before serving traffic.
-    pub(crate) fn upgrade_key_groups(tx: &Connection) -> Result<()> {
-        if tx.execute(
-            "INSERT INTO settings(key,value) VALUES(?,'true') ON CONFLICT(key) DO NOTHING",
-            [KEY_GROUP_CUTOVER],
-        )? == 0
-        {
-            return Ok(());
-        }
-        if tx.is_postgres() {
-            tx.execute_batch("ALTER TABLE groups ALTER COLUMN key_access SET DEFAULT 'exclusive'")?;
-        } else if scalar(
-            tx,
-            "SELECT count(*) FROM pragma_table_info('groups') WHERE name='key_access' AND dflt_value=?",
-            ["'assigned'"],
-        )? != 0
-        {
-            // SQLite cannot change a column default in place. Keep the table,
-            // including all group IDs referenced by historical rows.
-            tx.execute_batch(
-                "ALTER TABLE groups RENAME COLUMN key_access TO legacy_key_access;
-                 ALTER TABLE groups ADD COLUMN key_access TEXT NOT NULL DEFAULT 'exclusive';
-                 UPDATE groups SET key_access=legacy_key_access;
-                 ALTER TABLE groups DROP COLUMN legacy_key_access;",
-            )?;
-        }
-        // Old assignment-only groups had no individual grants. Never turn a
-        // stale list from an inactive access mode into a new entitlement.
-        tx.execute(
-            "UPDATE groups SET key_access='exclusive',key_user_ids='[]' WHERE key_access='assigned'",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE groups SET listed=0 WHERE listed<>0 OR listed IS NULL",
-            [],
-        )?;
-        // Keep IDs, bindings and quota history. Only a display suffix survives.
-        tx.execute(
-            "UPDATE api_keys SET status='revoked', key=? || ':' || CAST(id AS TEXT) || ':' ||
-             CASE WHEN length(key)>14 THEN substr(key,length(key)-3,4) ELSE '****' END",
-            [format!(
-                "revoked:{}",
-                crate::identifiers::random_hex::<16>()
-            )],
-        )?;
-        Ok(())
-    }
-    pub(crate) fn install_reports(c: &Connection) -> Result<()> {
-        c.execute_batch(&crate::storage::indexes::definitions(c.is_postgres()))?;
-        Self::install_projections(c)
-    }
-    fn install_projections(c: &Connection) -> Result<()> {
-        crate::storage::inventory::install(c)?;
-        crate::storage::daily::install(c)
     }
     pub(crate) fn startup<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let pool = self.pool.lock().map_err(|_| Error::internal())?;
@@ -524,12 +432,12 @@ mod tests {
         let path = dir.path().join("groups.db");
         let db = Db::open(&path, "seed")?;
         db.startup(|c| {
-            assert_eq!(setting(c, KEY_GROUP_CUTOVER, Value::Null)?, true);
+            assert_eq!(setting(c, schema::KEY_GROUP_CUTOVER, Value::Null)?, true);
             assert_eq!(one(c, "SELECT key_access FROM groups", [])?["key_access"], "public");
             c.execute("INSERT INTO groups(name) VALUES('new')", [])?;
             assert_eq!(one(c, "SELECT key_access FROM groups WHERE id=2", [])?["key_access"], "exclusive");
             // Recreate the previous column default and an unmarked database.
-            c.execute("DELETE FROM settings WHERE key=?", [KEY_GROUP_CUTOVER])?;
+            c.execute("DELETE FROM settings WHERE key=?", [schema::KEY_GROUP_CUTOVER])?;
             c.execute_batch(
                 "ALTER TABLE groups DROP COLUMN key_access;
                  ALTER TABLE groups ADD COLUMN key_access TEXT NOT NULL DEFAULT 'assigned';
@@ -556,17 +464,26 @@ mod tests {
         // Opening the DB for startup checks must not perform the cutover.
         let db = Db::open(&path, "seed")?;
         db.startup(|c| {
-            assert_eq!(setting(c, KEY_GROUP_CUTOVER, Value::Null)?, Value::Null);
+            assert_eq!(
+                setting(c, schema::KEY_GROUP_CUTOVER, Value::Null)?,
+                Value::Null
+            );
             assert_eq!(
                 scalar(c, "SELECT count(*) FROM api_keys WHERE status='active'", [])?,
                 2
             );
             Ok(())
         })?;
-        assert!(db.startup(|c| write(c, Db::upgrade_key_groups)).is_err());
+        assert!(
+            db.startup(|c| write(c, schema::upgrade_key_groups))
+                .is_err()
+        );
         drop(db);
         let c = Connection::open(&path)?;
-        assert_eq!(setting(&c, KEY_GROUP_CUTOVER, Value::Null)?, Value::Null);
+        assert_eq!(
+            setting(&c, schema::KEY_GROUP_CUTOVER, Value::Null)?,
+            Value::Null
+        );
         assert_eq!(
             scalar(&c, "SELECT count(*) FROM groups WHERE listed=1", [])?,
             2
@@ -584,7 +501,7 @@ mod tests {
 
         let db = Db::open(&path, "seed")?;
         let retired = db.startup(|c| {
-            write(c, Db::upgrade_key_groups)?;
+            write(c, schema::upgrade_key_groups)?;
             let keys = rows(c, "SELECT id,key,status FROM api_keys ORDER BY id", [])?;
             assert_eq!(keys.len(), 3);
             for (k, suffix) in keys.iter().zip(["1234", "****", "1234"]) {
@@ -610,7 +527,7 @@ mod tests {
         })?;
         drop(db);
         Db::open(&path, "seed")?.startup(|c| {
-            write(c, Db::upgrade_key_groups)?;
+            write(c, schema::upgrade_key_groups)?;
             assert_eq!(rows(c, "SELECT id,key,status FROM api_keys WHERE id<=3 ORDER BY id", [])?, retired);
             assert_eq!(scalar(c, "SELECT count(*) FROM api_keys WHERE key='sk-new' AND status='active' AND route_group_id=3", [])?, 1);
             Ok(())

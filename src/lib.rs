@@ -335,7 +335,7 @@ impl App {
         // until the instance secrets, vault, meters and configuration are valid.
         app.db.startup(|c| {
             db::write(c, |tx| {
-                db::Db::upgrade_key_groups(tx)?;
+                storage::schema::upgrade_key_groups(tx)?;
                 channels::upgrade_native_messages(tx)
             })
         })?;
