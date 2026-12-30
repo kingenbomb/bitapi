@@ -896,7 +896,7 @@ ${Ext.callbackView || ''}
 
   const ConsoleSidebar = {
     components: { Ic: P.Ic },
-    props: ["options", "active", "collapsed", "admin", "canManage", "staff", "bill", "catalog"],
+    props: ["options", "active", "collapsed", "admin", "canManage", "staff"],
     emits: ["nav"],
     setup(props, {emit}) {
       const navRoot = ref(null), copied = ref(false), copying = ref(false);
@@ -946,11 +946,10 @@ ${Ext.callbackView || ''}
         resetCopy = setTimeout(() => { copied.value = false; }, 1800);
       };
       onUnmounted(() => { disposed = true; clearTimeout(resetCopy); });
-      const dollars = value => value == null ? "—" : P.usageAmount(value).replace(/(\.\d{2}\d*?)0+$/, "$1");
-      return { navRoot, entries, expanded, isOpen, nodeProps, copied, copying, copyEndpoint, dollars, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
+      return { navRoot, entries, expanded, isOpen, nodeProps, copied, copying, copyEndpoint, host: computed(()=>P.ccServerAddress().replace(/^https?:\/\//,"")) };
     },
     template: `
-<div class="console-sidebar" :class="{'is-collapsed': collapsed, 'management-sidebar':admin, 'catalog-sidebar':catalog}">
+<div class="console-sidebar" :class="{'is-collapsed': collapsed, 'management-sidebar':admin}">
   <a class="brand" :href="$site.features.home===false ? '#/dashboard' : '/'" :aria-label="$site.name+' 首页'">
     <img class="brandmark" src="/static/bit-api-icon-180.png" alt="">
     <span v-if="!collapsed" :title="$site.name">{{ $site.name }}<small v-if="admin">{{canManage?'管理后台':'团队协作'}}</small></span>
@@ -961,14 +960,6 @@ ${Ext.callbackView || ''}
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
   </div>
   <nav ref="navRoot" class="console-navigation" aria-label="主导航">
-    <div v-if="catalog && bill && !collapsed" class="catalog-wallet">
-      <div>可用余额<strong :class="bill.available < 0 ? 'negative' : 'positive'">{{dollars(bill.available)}}</strong></div>
-      <div title="今日计量费用含免费与套餐内用量，实际扣款以钱包流水为准">今日已用<strong>{{dollars(bill.today?.actual_cost)}}</strong></div>
-      <div class="catalog-shortcuts">
-        <button type="button" @click="$emit('nav','wallet')"><Ic name="wallet" :size="14"/>{{$site.features.recharge===false?'查看钱包':'购买额度'}}</button>
-        <button type="button" @click="$emit('nav','usage')"><Ic name="bars" :size="14"/>使用记录</button>
-      </div>
-    </div>
     <n-menu v-if="collapsed" :value="active" :options="entries" collapsed
       :node-props="nodeProps" :collapsed-width="72" :collapsed-icon-size="18" @update:value="$emit('nav', $event)"/>
     <template v-else-if="admin">
@@ -1324,7 +1315,7 @@ ${Ext.callbackView || ''}
           }
         }).catch(() => { if (current === identityLoad) me.value = null; })
           .finally(() => { if (current === identityLoad) checkingIdentity.value = false; });
-        const billing = api("GET", catalog.value ? "/overview" : "/billing", undefined, options).then(r => {
+        const billing = api("GET", "/billing", undefined, options).then(r => {
           if (token() && current === identityLoad && ownsIdentity()) bill.value = r;
         }).catch(() => {});
         Promise.all([identity, billing]).finally(() => {
@@ -1626,7 +1617,7 @@ ${Ext.callbackView || ''}
         }
         if (authPage || !token()) return;
         const entering = !wasLoggedIn || wasAuthPage || version !== prior;
-        if (entering || catalog.value || ["dashboard", "wallet", "admin", "ops"].includes(view)) loadMe();
+        if (entering || ["dashboard", "wallet", "admin", "ops"].includes(view)) loadMe();
         if (entering) loadAnn();
       }, { immediate: true });
 
@@ -1660,7 +1651,7 @@ ${Ext.callbackView || ''}
     :collapsed-width="72" :width="isAdmin || isOps ? 240 : 248" :collapsed="collapsed"
     :native-scrollbar="false"
     @collapse="setSider(true)" @expand="setSider(false)">
-    <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed" :bill="bill" :catalog="catalog"
+    <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="collapsed"
       :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @nav="nav"/>
   </n-layout-sider>
   <div v-if="!narrow" class="console-fold-anchor">
@@ -1673,7 +1664,7 @@ ${Ext.callbackView || ''}
   <!-- 抽屉负责焦点约束、Esc/遮罩关闭与关闭后归还焦点。 -->
   <n-drawer v-if="narrow" v-model:show="drawer" placement="left" width="min(312px, 92vw)">
     <n-drawer-content title="导航" closable body-content-style="padding:0">
-      <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="false" :bill="bill" :catalog="catalog"
+      <ConsoleSidebar :options="navOptions" :active="activeNav" :collapsed="false"
         :admin="isAdmin || isOps" :can-manage="canManage" :staff="!!staffPages.length" @nav="nav"/>
     </n-drawer-content>
   </n-drawer>
