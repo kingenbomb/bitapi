@@ -1131,6 +1131,98 @@ fn save(c: &Connection, b: &Value, uid: i64) -> Result<i64> {
     let r = validate(c, b)?;
     save_rule(c, &r, uid)
 }
+
+// The model editor owns this transaction and checks the price book's version
+// before moving any renamed rules. Only write exact model prices here.
+pub(crate) fn save_model_prices<'a>(
+    tx: &Connection,
+    uid: i64,
+    model: &str,
+    change: &Value,
+    catalog: impl Iterator<Item = &'a str>,
+) -> Result<usize> {
+    let ids = change["models"]
+        .as_array()
+        .filter(|ids| (1..=100).contains(&ids.len()))
+        .ok_or_else(|| Error::bad("请选择 1 至 100 个定价模型"))?;
+    let mut selected = BTreeSet::new();
+    for id in ids {
+        let id = text(id);
+        if id.len() > 256 || !crate::channels::valid_model(id) || !selected.insert(id) {
+            return Err(Error::bad("定价模型必须使用精确名称且不可重复"));
+        }
+    }
+    let rule = &change["rule"];
+    if !selected.contains(model) || rule["model_pattern"] != model {
+        return Err(Error::bad("定价必须包含当前模型，并使用保存后的模型名称"));
+    }
+    let known: BTreeSet<_> = catalog.collect();
+    if selected
+        .iter()
+        .any(|&id| id != model && !known.contains(id))
+    {
+        return Err(Error::conflict("定价模型不存在或已改名，请重新选择"));
+    }
+    // Materialize the official quote once, including its revision check.
+    let mut price = validate(tx, rule)?;
+    let book = list(tx)?;
+    let legacy = crate::edition::current().legacy_prices;
+    let canonical = |s: &str| {
+        if legacy {
+            s.to_lowercase()
+        } else {
+            s.to_owned()
+        }
+    };
+    let targets: BTreeSet<_> = selected.iter().map(|id| canonical(id)).collect();
+    if legacy
+        && (targets.len() != selected.len()
+            || known
+                .iter()
+                .any(|id| !selected.contains(id) && targets.contains(&canonical(id))))
+    {
+        return Err(Error::conflict(
+            "另一个大小写不同的型号会共用这些价格，请先核对",
+        ));
+    }
+    for (alias, source) in &book.links {
+        if selected.contains(alias.as_str()) {
+            if rule["use_own_price"] != true {
+                return Err(Error::conflict(format!(
+                    "{alias} 正在跟随其他定价，请先确认改用自身定价"
+                )));
+            }
+        } else if targets.contains(&canonical(source)) {
+            return Err(Error::conflict(format!(
+                "{alias} 正在跟随所选模型，请到定价规则中核对影响范围"
+            )));
+        }
+    }
+    // Legacy matching ignores case. Update a unique exact rule in its original
+    // spelling instead of creating a new, potentially shadowed price.
+    let mut patterns = BTreeMap::new();
+    for current in book
+        .rules
+        .iter()
+        .filter(|r| r["group_id"] == price["group_id"])
+    {
+        let pattern = text(&current["model_pattern"]);
+        let key = canonical(pattern);
+        if targets.contains(&key) && patterns.insert(key, pattern).is_some() {
+            return Err(Error::conflict("同一范围存在大小写冲突的定价，请先核对"));
+        }
+    }
+    for &id in &selected {
+        let pattern = patterns.get(&canonical(id)).copied().unwrap_or(id);
+        price["model_pattern"] = json!(pattern);
+        save_rule(tx, &price, uid)?;
+        if let Some(source) = book.links.get(id) {
+            record_link(tx, uid, id, Some(source), None)?;
+        }
+    }
+    Ok(selected.len())
+}
+
 fn existing_rule(c: &Connection, r: &Value) -> Result<Value> {
     one(
         c,

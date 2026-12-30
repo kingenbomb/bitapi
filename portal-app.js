@@ -104,10 +104,19 @@
     "account_id", "injected_account_id", "account_source", "group_id", "failover", "switched_from", "since", "until",
     "mode", "policy", "stream", "effort", "resolution", "min_cost", "max_cost", "min_tokens", "max_tokens",
     "slow_ms", "max_ms", "first_ms", "max_first_ms"];
-  const logDestination = ["tab", "section", ...logFilters, "end_reason", "analysis_sort"];
+  const logDestination = ["tab", "section", ...logFilters, "end_reason", "analysis_sort", "include_checkins"];
 
+  function ledgerSubject(query) {
+    const id = query.get("user_id");
+    return P.isRecordId(id) && id !== "0";
+  }
+  function hasFundTarget(query) {
+    return P.userIdValue(query.get("uid")) || query.get("request_id")?.trim() ||
+      ["debt","missing"].includes(query.get("queue")) || ["pending","missing"].includes(query.get("view"));
+  }
   function adminSection(query) {
     const key = query.get("tab");
+    if (key === "ledger" && ledgerSubject(query)) return key;
     if(key==="governance" && ["mail","features"].includes(query.get("section"))) return "settings";
     if(key==="settings" && query.get("section")==="invites") return "referrals";
     return P.ADMIN_NAV.some(n => n.key === key) ? key : "stats";
@@ -121,8 +130,7 @@
 
   function managementKey(path, tab, query) {
     const section = query.get("section");
-    if (path === "ops") return "ops?tab=" + tab +
-      (tab === "desk" && query.get("kind") === "sources" ? "&kind=sources" : "");
+    if (path === "ops") return "ops?tab=" + tab;
     if (tab === "settings" || tab === "governance") {
       return (P.SETTINGS_NAV.find(n => n.tab === tab && n.key === section) ||
         P.SETTINGS_NAV.find(n => n.tab === tab)).target;
@@ -166,18 +174,22 @@
     if (route.path === "admin" && tab === "catalog") fields = [...fields,"create","version"];
     if (route.path === "admin" && tab === "groups") fields = [...fields,"account","user","edit"];
     if (route.path === "admin" && tab === "users") fields = [...fields,"view"];
-    if (route.path === "ops" && tab === "desk") fields = [...fields,"kind","uid","org_id","id"];
+    if (route.path === "admin" && tab === "ledger") fields = [...fields,"entry_id","reason"];
+    if (route.path === "ops" && ["desk","invoices"].includes(tab)) fields = [...fields,"kind","uid","org_id","id","create","order_no"];
     if (route.path === "ops" && tab === "funds") fields = [...fields,"uid","view","id","action"];
     if (route.path === "ops" && tab === "funds" && ["debt","missing"].includes(route.query.get("queue"))) fields = [...fields,"queue"];
     const params = new URLSearchParams();
     for (const name of fields) {
       const value = route.query.get(name);
+      if (route.path === "ops" && tab === "desk" && name === "kind" && value === "sources") continue;
       if (route.path === "admin" && name === "version" && !P.userLookup("#" + value,{allowLarge:true})) continue;
       if (route.path === "admin" && ["account","user","edit"].includes(name)
           && !P.userLookup("#" + value)) continue;
       if (!logs && name === "account_id" && (route.query.get("tab") !== "pool" ||
           !route.query.get("channel") || P.userIdValue(value) == null)) continue;
-      if (logs && name === "user_id") {
+      if (route.path === "admin" && tab === "ledger" && name === "user_id") {
+        if (!ledgerSubject(route.query)) continue;
+      } else if (logs && name === "user_id") {
         if (!P.isRecordId(value)) continue;
       } else if (route.path === "admin" && !(tab === "trade" && name === "uid") && (name === "user_id" || name === "uid")) {
         const tab = route.query.get("tab");
@@ -1004,7 +1016,7 @@ ${Ext.callbackView || ''}
   /* 只有菜单授权过的页面进入搜索。#编号 快捷入口只构造站内链接，不预取账户资料。 */
   const userDestinations = [
     ["users", "用户资料", "user_id", { allowLarge:true }], ["logs", "调用记录", "user_id", { allowLarge:true }],
-    ["trade", "订单", "uid", { allowLarge:true }], ["ledger", "余额流水", "user_id", { allowLarge:true }], ["codes", "兑换记录", "user_id"],
+    ["trade", "订单", "uid", { allowLarge:true }], ["codes", "兑换记录", "user_id"],
   ];
   const QuickFinder = {
     components: { Ic: P.Ic },
@@ -1127,6 +1139,16 @@ ${Ext.callbackView || ''}
         syncIdentity();
         const r = parseHash(location.hash);
         filtersExpired.value = missingFilters(r);
+        // 只保留带业务上下文的关联记录，旧目录书签回到相应业务入口。
+        if (r.path === "admin" && r.query.get("tab") === "ledger" && !ledgerSubject(r.query)) {
+          const target = r.query.get("reason") === "affiliate" ? "referrals" : "trade";
+          r.query = new URLSearchParams({tab:target});
+          history.replaceState(null, "", "#/admin?" + r.query);
+        }
+        if (r.path === "ops" && r.query.get("tab") === "funds" && !hasFundTarget(r.query)) {
+          r.query = new URLSearchParams({tab:"finance"});
+          history.replaceState(null, "", "#/ops?" + r.query);
+        }
         if (r.path==="admin" && ["channels","pricing"].includes(r.query.get("tab"))) {
           const channels=r.query.get("tab")==="channels";
           r.query.set("tab",channels?"pool":"models");
@@ -1150,6 +1172,11 @@ ${Ext.callbackView || ''}
           r.path = "invoice";
           r.query.delete("kind");
           history.replaceState(null, "", "#/invoice" + (r.query.size ? "?" + r.query : ""));
+        }
+        if (r.path === "ops" && r.query.get("tab") === "desk" && ["invoice","sources"].includes(r.query.get("kind"))) {
+          if (r.query.get("kind") === "invoice") r.query.set("tab","invoices");
+          r.query.delete("kind");
+          history.replaceState(null, "", "#/ops?" + r.query);
         }
         // 兼容已发送的下载邮件，仅跳到个人资料的临时文件区。
         if (r.path === "data") {
@@ -1191,6 +1218,7 @@ ${Ext.callbackView || ''}
         }
         if (!isOps.value) return pagesByKey.get(path.value)?.component;
         if (opsTab.value === "desk") return pagesByKey.get("support").component;
+        if (opsTab.value === "invoices") return pagesByKey.get("invoice").component;
         return opsTab.value === "funds" ? funds : ops;
       });
       const canManage = computed(() => !!me.value && me.value.role === "admin");
@@ -1198,12 +1226,20 @@ ${Ext.callbackView || ''}
       const isAdmin = computed(() => path.value === "admin" && canManage.value);
       const isOps = computed(() => path.value === "ops");
       const permissions = computed(() => me.value?.staff_permissions || []);
-      const staffPages = computed(() => P.OPS_NAV.filter(n => permissions.value.includes(n.tab)
-        && (!["finance","funds"].includes(n.tab) || permissions.value.includes("amounts"))
-        && (n.tab !== "funds" || permissions.value.includes("finance"))));
+      const staffPages = computed(() => {
+        const has = key => permissions.value.includes(key);
+        const aftercare = has("desk") && has("care") && has("amounts");
+        return P.OPS_NAV.filter(({tab}) => {
+          if (tab === "invoices") return aftercare;
+          if (tab === "desk") return aftercare || (has("desk") && has("tickets"));
+          return has(tab) && (tab !== "finance" || has("amounts"));
+        });
+      });
       const opsTab = computed(() => route.value.query.get("tab") || "");
       const management = computed(() => P.managementWorkspaces(canManage.value, staffPages.value));
-      const opsPage = computed(() => staffPages.value.find(n => n.tab === opsTab.value));
+      const canViewOps = computed(() => opsTab.value === "funds"
+        ? permissions.value.includes("funds") && staffPages.value.some(n => n.tab === "finance") && !!hasFundTarget(route.value.query)
+        : staffPages.value.some(n => n.tab === opsTab.value));
       watch(() => isOps.value && !opsTab.value && management.value.flatMap(p => p.sections)
         .find(s => s.key.startsWith("ops?")), first => {
         if (!first) return;
@@ -1219,8 +1255,14 @@ ${Ext.callbackView || ''}
         return management.value.some(page => page.sections.some(s => s.key === key))
           ? key : path.value + "?tab=" + tab;
       });
-      const workspace = computed(() => management.value.find(page =>
-        page.sections.some(s => s.key === activeSection.value)));
+      const workspace = computed(() => {
+        const key = activeSection.value;
+        if (key === "admin?tab=ledger" || (key === "ops?tab=funds" && canViewOps.value)) {
+          const label = key === "admin?tab=ledger" ? "关联流水 · #" + route.value.query.get("user_id") : "关联资金记录";
+          return {key, label, group:"交易与财务", sections:[{key,label}]};
+        }
+        return management.value.find(page => page.sections.some(s => s.key === key));
+      });
       const activeNav = computed(() => workspace.value?.key || path.value);
       const sectionsOpen = ref(false);
       watch([activeSection, narrow], () => { sectionsOpen.value = false; });
@@ -1277,7 +1319,9 @@ ${Ext.callbackView || ''}
       Vue.provide("openLogSection",openLogSection);
       Vue.provide("privateLogFilters",privateLogFilters);
       Vue.provide("managementHeader", true);
-      const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value, ...(["desk","funds"].includes(opsTab.value)?{manage:canManage.value}:{}) }
+      const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value,
+          ...(["desk","invoices","funds"].includes(opsTab.value)?{manage:canManage.value}:{}),
+          ...(opsTab.value==="invoices"?{invoice:true}:{}) }
         : path.value === "invoice" ? { invoice: true }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
@@ -1301,7 +1345,7 @@ ${Ext.callbackView || ''}
       });
       /* 菜单已对普通用户隐藏管理台,但手打 #/admin 也得挡住,
          否则页面会连打一串 403 只显示「加载失败」。角色未知时先不判。 */
-      const denied = computed(() => isOps.value ? !opsPage.value :
+      const denied = computed(() => isOps.value ? !canViewOps.value :
         (path.value === "admin" && !canManage.value) || (path.value === "share" && !me.value?.share_enabled));
 
       /* 顶栏那几个 tag 要 /me + /billing,登录后拉一次;401 由 api() 兜。 */

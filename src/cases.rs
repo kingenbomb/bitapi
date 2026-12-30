@@ -277,9 +277,27 @@ fn notify_address(c: &Connection, u: &Value) -> Result<Option<String>> {
         },
     )
 }
-fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
+fn desk_scope(cx: &Call) -> Result<Option<&'static [&'static str]>> {
+    if !yes(cx.query("staff")) {
+        return Ok(None);
+    }
+    match cx.query("scope") {
+        "" => Ok(None),
+        "tickets" => Ok(Some(&["ticket", "refund", "dispute"])),
+        "invoices" => Ok(Some(&["invoice"])),
+        _ => Err(Error::bad("未知业务范围")),
+    }
+}
+fn queue(c: &Connection, cx: &Call, mut access: Access) -> Result<Value> {
     let actor = access.actor;
     let staff = access.staff;
+    if let Some(scope) = desk_scope(cx)? {
+        access.kinds.retain(|kind| scope.contains(kind));
+        if access.kinds.is_empty() {
+            return Err(denied());
+        }
+    }
+    let invoices = staff && cx.query("scope") == "invoices";
     let kind = match cx.query("kind") {
         "all" => "",
         s => s,
@@ -288,9 +306,11 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
         return Err(denied());
     }
     let owner = cx.query("owner");
-    let mut clause = String::from(
-        " FROM service_cases s WHERE s.kind IN (SELECT value FROM json_each(?1)) AND ((s.user_id>0 AND (s.user_id=?2)<>(?3=1)) OR (?3=1 AND s.kind='difference' AND s.user_id IS NULL))",
-    );
+    let mut clause = String::from(" FROM service_cases s");
+    if invoices {
+        clause.push_str(" LEFT JOIN service_invoices inv ON inv.case_id=s.id");
+    }
+    clause.push_str(" WHERE s.kind IN (SELECT value FROM json_each(?1)) AND ((s.user_id>0 AND (s.user_id=?2)<>(?3=1)) OR (?3=1 AND s.kind='difference' AND s.user_id IS NULL))");
     let mut args = vec![json!(access.kinds), json!(actor), json!(staff)];
     if staff {
         match owner {
@@ -357,8 +377,13 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
     if !q.is_empty() {
         clause.push_str(" AND (CAST(s.id AS TEXT)=? OR instr(lower(s.title),lower(?))>0 OR s.order_no=? OR s.request_id=? OR s.external_ref=?
         OR EXISTS(SELECT 1 FROM service_locks l JOIN orders o ON o.id=l.order_id WHERE l.case_id=s.id AND (o.out_trade_no=? OR l.execution=?))
-        OR EXISTS(SELECT 1 FROM service_invoices i WHERE i.case_id=s.id AND (i.document=? OR i.red_document=?)))");
+        OR EXISTS(SELECT 1 FROM service_invoices i WHERE i.case_id=s.id AND (i.document=? OR i.red_document=?))");
         args.extend(vec![json!(q); 9]);
+        if invoices {
+            clause.push_str(" OR instr(lower(inv.buyer),lower(?))>0");
+            args.push(json!(q));
+        }
+        clause.push(')');
     }
     if yes(cx.query("pending")) {
         clause.push_str(" AND s.state NOT IN (SELECT value FROM json_each(?))");
@@ -374,7 +399,12 @@ fn queue(c: &Connection, cx: &Call, access: &Access) -> Result<Value> {
     } else {
         ""
     };
-    let sql=format!("SELECT s.id,s.kind,s.title,s.category,s.order_no,s.request_id,{state} state,s.created_at,s.updated_at{extra},
+    let invoice_fields = if invoices {
+        ",inv.buyer,inv.total invoice_total,inv.unit,inv.document,inv.red_document"
+    } else {
+        ""
+    };
+    let sql=format!("SELECT s.id,s.kind,s.title,s.category,s.order_no,s.request_id,{state} state,s.created_at,s.updated_at{extra}{invoice_fields},
         {CUSTOMER_STATUS} status,{UNREAD} unread
         {clause} ORDER BY s.id DESC LIMIT 20 OFFSET ?");
     args.push(json!(cx.page().1));
@@ -1054,11 +1084,20 @@ pub fn handle(c: &Connection, cx: &Call, uid: i64, ops: bool, tail: &[&str]) -> 
         }),
         ("GET", ["cases"]) if !ops => {
             let tx = c.unchecked_transaction()?;
-            let result = queue(&tx, cx, &Access::get(&tx, uid, staff)?)?;
+            let result = queue(&tx, cx, Access::get(&tx, uid, staff)?)?;
             tx.commit()?;
             Ok(result)
         }
-        ("GET", ["cases", id]) if !ops => checked(c, uid, staff, parse(id)?, "view", detail),
+        ("GET", ["cases", id]) if !ops => {
+            checked(c, uid, staff, parse(id)?, "view", |tx, a, item| {
+                if let Some(scope) = desk_scope(cx)?
+                    && !scope.contains(&text(&item["kind"]))
+                {
+                    return Err(denied());
+                }
+                detail(tx, a, item)
+            })
+        }
         ("POST", ["cases"]) => write(c, |tx| submit(tx, uid, &cx.body, ops)),
         ("POST", ["cases", id, "actions"]) => {
             let action = field(&cx.body, "action", 24)?;

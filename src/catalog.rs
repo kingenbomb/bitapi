@@ -3,6 +3,27 @@ use crate::{db::*, *};
 use rusqlite::params;
 use std::{cmp::Reverse, collections::BTreeMap};
 pub(crate) mod admin;
+mod order;
+pub(crate) use order::reorder;
+
+fn model_names<'a>(
+    rules: &'a Value,
+    channels: &'a [Value],
+) -> impl Iterator<Item = &'a str> + Clone {
+    rules
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, p)| p["deleted"] != true)
+        .map(|(id, _)| id.as_str())
+        .chain(channels.iter().flat_map(|ch| {
+            ch["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        }))
+}
 
 pub fn groups(c: &Connection) -> Result<Vec<Value>> {
     let mut all = rows(c, "SELECT * FROM groups ORDER BY id", [])?;
@@ -130,9 +151,12 @@ fn inventory_in(
     }
     models.sort_by_key(|m| Reverse((m["featured"] == true, int(&m["display_order"]))));
     let describe = if admin { admin_info } else { info };
-    Ok(
-        json!({"models":models,"group":describe(g),"groups":groups.iter().map(describe).collect::<Vec<_>>(),"delete_version":delete_version}),
-    )
+    let mut result = json!({"models":models,"group":describe(g),
+        "groups":groups.iter().map(describe).collect::<Vec<_>>(),"delete_version":delete_version});
+    if admin {
+        result["pricing_version"] = json!(prices.version());
+    }
+    Ok(result)
 }
 fn policy(b: &Value) -> Result<Value> {
     let name = required(b, "model")?;

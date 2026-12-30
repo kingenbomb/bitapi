@@ -1815,13 +1815,13 @@ ${meterNotice}
       const open = uid => {
         if (!f.loading.value && !f.error.value && d.value.items.some(r=>r.id===uid)) selected.value=uid;
       };
-      const back = ()=>{ selected.value=null; invalidTarget.value=false; direct.value=false; initialAction.value=null; f.reload(); };
-      return {...f,d,selected,invalidTarget,q,rid,queue,queues,filter,search,open,back,page,initialAction,usd:usdDetail,
+      const back = ()=>{ selected.value=null; f.reload(); };
+      return {...f,d,selected,invalidTarget,direct,q,rid,queue,queues,filter,search,open,back,page,initialAction,usd:usdDetail,
         initial:()=>direct.value?initialView:["changes","pending","missing"].includes(filter.queue)?filter.queue:"holds",
         request:()=>direct.value?reference:filter.queue==="changes"?"":filter.request_id||"", pageTo:n=>{page.value=n;f.reload();}};
     },
     template:`
-<n-alert v-if="invalidTarget" type="error">钱包账户编号无效。<n-button text @click="back">返回账户列表</n-button></n-alert>
+<n-alert v-if="invalidTarget" type="error">钱包账户编号无效。<a class="console-text-link" href="#/ops?tab=finance">返回订单管理</a></n-alert>
 <Load v-else :loading="loading" :error="error" :on-retry="reload">
   <div class="ops-stack">
     <section v-if="!selected" class="console-panel ops-panel">
@@ -1846,7 +1846,8 @@ ${meterNotice}
       </div>
     </section>
     <template v-else-if="d.actor">
-      <div><n-button secondary size="small" @click="back">← 返回账户列表</n-button></div>
+      <div><a v-if="direct" class="console-text-link" href="#/ops?tab=finance">返回订单管理</a>
+        <n-button v-else secondary size="small" @click="back">← 返回账户列表</n-button></div>
       <Statement :uid="selected" :actor="d.actor" :permissions="permissions" :manage="manage" :initial="initial()" :request-id="request()" :initial-action="initialAction"/>
     </template>
   </div>
@@ -5070,42 +5071,44 @@ ${meterNotice}
   const {api,msg,qs,absTime,download,Ic,usePageSession} = window.BitPortal;
   const {money,channels} = window.BitCommerce;
   const {Load,useFetch} = window.BitPortal;
-  const kinds={all:"全部记录",ticket:"客服工单",refund:"退款工单",invoice:"发票",dispute:"计费争议",
-    complaint:"支付投诉",chargeback:"拒付",difference:"对账差异",sources:"待办与关联记录"};
-  const states={open:"待受理",working:"处理中",waiting:"待补充",answered:"已回复",resolved:"待确认",
-    closed:"已关闭",draft:"经办草稿",review:"待复核",approved:"已批准",processing:"执行中",unknown:"待查证",
-    failed:"执行失败",refunded:"已退款",rejected:"已驳回",issued:"已开具",red:"已红冲",corrected:"已更正",
-    evidence:"待举证",won:"胜诉",lost:"败诉",explained:"已解释",locked:"占用中",released:"已释放",
-    settled:"已结算",pending:"待处理",paid:"已支付",completed:"已完成",recharging:"履约中",active:"生效中"};
+  const kinds={all:"全部工单",ticket:"客服工单",refund:"退款工单",dispute:"计费争议",invoice:"发票"};
+  const ticketStates={open:"待受理",working:"处理中",waiting:"待补充",answered:"已回复",resolved:"待确认",closed:"已关闭"};
+  const reviewStates={review:"待复核",approved:"已批准",rejected:"已驳回"};
+  const queueStates={
+    ticket:ticketStates,
+    refund:{...ticketStates,draft:"经办草稿",...reviewStates,processing:"执行中",unknown:"待查证",failed:"执行失败",refunded:"已退款"},
+    dispute:{...ticketStates,corrected:"已更正",rejected:"已驳回"},
+    invoice:{...reviewStates,issued:"已开具",red:"已红冲"},
+  };
+  const states={...queueStates.refund,...queueStates.dispute,...queueStates.invoice,locked:"占用中",released:"已释放",settled:"已结算"};
   const verbs={create:"提交",classify:"校正分类",claim:"认领",assign:"转派",priority:"调整优先级",note:"内部备注",reply:"回复",
-    ask:"要求补件",resolve:"标记已解决",close:"关闭",explain:"记录解释",draft:"保存退款草稿",withdraw:"撤回草稿",
+    ask:"要求补件",resolve:"标记已解决",close:"关闭",draft:"保存退款草稿",withdraw:"撤回草稿",
     submit:"提交复核",approve:"审核通过",reject:"驳回",execute:"执行模拟退款",query:"查原退款结果",
-    result:"渠道结果",issue:"开具测试票据",red:"整张红冲",reissue:"申请重开",correct:"追加更正",
-    evidence:"提交举证",win:"登记胜诉",lose:"登记败诉"};
+    result:"渠道结果",issue:"开具测试票据",red:"整张红冲",reissue:"申请重开",correct:"追加更正"};
   const topics={quota:"额度问题",platform:"平台错误",ui:"界面问题",api:"API错误",refund:"退款申请",account:"账户问题",other:"其他问题"};
   const names={payment:"支付与余额",subscription:"订阅",model:"调用问题",security:"账号安全",invoice:"票据",exit:"退出服务",...topics};
   const progress={processing:"平台处理中",reply:"等待你回复",done:"已处理",withdrawn:"已撤回"};
-  const diff={missing:"漏单",amount:"金额差",duplicate:"重复回执",unfulfilled:"已付未履约",other:"其他"};
   const levels={low:"低",normal:"普通",high:"高",urgent:"紧急"};
   const policy={unused:"未消费本金",duplicate:"重复付款",unauthorized:"非本人支付",failure:"履约失败",platform:"平台原因",contract:"约定退款"};
-  const sources={case:"售后案件",order:"订单",receipt:"回款异常",renewal:"订阅续费",fund:"资金申请",usage:"调用",incident:"服务事件",request:"操作申请"};
-  const campaigns={ticket:"提交工单",refund:"提交退款工单",dispute:"提出计费争议",invoice:"申请开票",
-    complaint:"登记投诉",chargeback:"登记拒付",difference:"登记对账差异"};
+  const campaigns={ticket:"提交工单",refund:"提交退款工单",dispute:"提出计费争议",invoice:"申请开票"};
   const opts = labels=>Object.entries(labels).map(([value,label])=>({label,value}));
   const stateName = s=>states[s]||s;
-  const scopeLabel = o=>!o.verified?"付款凭据不完整":o.lock?kinds[o.lock]+"占用":
+  const scopeLabel = o=>!o.verified?"付款凭据不完整":o.lock?(kinds[o.lock]||"其他业务")+"占用":
     o.kind!=="recharge"?"订阅付款":o.unused?("未消费 "+money(o.unused)):"已消费或已退";
   const Center={
     props:["tab","permissions","manage","invoice"],
     components:{Load,Ic},
     setup(props) {
-      const staff=props.tab==="desk";
-      const invoice=!staff&&!!props.invoice;
+      const staff=props.tab==="desk"||props.tab==="invoices";
+      const invoice=staff?props.tab==="invoices":!!props.invoice;
+      const scope=staff?(invoice?"invoices":"tickets"):null;
       const {signal,currentSession}=usePageSession();
       const p=new URLSearchParams(location.hash.split("?")[1]||"");
-      const kind=ref(invoice?"invoice":p.get("kind")||"all"),offset=ref(Math.max(0,Number(p.get("offset"))||0));
-      const filter=reactive({q:p.get("q")||"",owner:p.get("owner")||"",state:p.get("state")||"",
-        category:p.get("category")||"",batch:p.get("batch")||"",uid:p.get("uid")||"",org_id:p.get("org_id")||null,pending:p.has("pending")});
+      const ticketKind=k=>["ticket","refund","dispute"].includes(k);
+      const kind=ref(invoice?"invoice":ticketKind(p.get("kind"))?p.get("kind"):"all");
+      const offset=ref(Math.max(0,Math.floor((Number(p.get("offset"))||0)/20)*20));
+      const filter=reactive({q:p.get("q")||"",owner:invoice?"":p.get("owner")||"",state:p.get("state")||"",
+        category:invoice?"":p.get("category")||"",uid:p.get("uid")||"",org_id:p.get("org_id")||null,pending:p.has("pending")});
       if(!staff) Object.assign(filter,{title:p.get("title")||"",status:p.get("status")||"",unread:p.get("unread")==="1"?1:null});
       const list=ref({items:[],kinds:[],permissions:[]}),basis=ref(null),item=ref(null),panel=ref(false);
       const busy=ref(false),form=ref({}),file=ref(null),action=ref(""),feedback=ref(""),audit=ref(null);
@@ -5114,15 +5117,25 @@ ${meterNotice}
       const pageCount=computed(()=>Math.max(1,Math.ceil((list.value.total||0)/20)));
       const statusOptions=opts({"":"全部"+noun,...progress});
       const emptyHint=computed(()=>filter.title||filter.q||filter.status||filter.unread||(!invoice&&kind.value!=="all"));
-      const isSource=computed(()=>staff && kind.value==="sources");
-      const createKinds=computed(()=>(staff ? list.value.permissions.includes("prepare_case")
-        ? list.value.kinds.filter(k=>["invoice","difference","complaint","chargeback"].includes(k)) : [] :
-        list.value.kinds.filter(k=>invoice?k==="invoice":k!=="invoice")).filter(k=>k!=="invoice"||window.BitSite.features.invoices!==false));
-      const tabs=computed(()=>[...(staff?["sources"]:[]),...(list.value.kinds.length?["all",...list.value.kinds]:[])]);
+      const can=perm=>list.value.permissions?.includes(perm);
+      const availableKinds=computed(()=>list.value.kinds.filter(k=>invoice?k==="invoice":ticketKind(k)));
+      const invoiceDisabled=computed(()=>invoice && window.BitSite.features.invoices===false);
+      const createKinds=computed(()=>{
+        if(invoiceDisabled.value) return [];
+        if(staff && (!invoice||!can("prepare_case"))) return [];
+        return availableKinds.value;
+      });
+      const tabs=computed(()=>!invoice && availableKinds.value.length>1?["all",...availableKinds.value]:[]);
+      const canFilterCategory=computed(()=>["ticket","refund"].includes(kind.value)||(kind.value==="all"&&(!!filter.category||availableKinds.value.length===1)));
+      const buyerId=computed(()=>{
+        const id=form.value.uid?.trim();
+        return /^[1-9]\d*$/.test(id)&&Number.isSafeInteger(Number(id))?Number(id):null;
+      });
+      const stateOptions=computed(()=>opts(Object.assign({"":"全部状态"},
+        ...(kind.value==="all"?availableKinds.value:[kind.value]).map(k=>queueStates[k]))));
       const entry=computed(()=>createKinds.value.includes(kind.value)?kind.value:createKinds.value[0]);
       const current=computed(()=>item.value?.kind||form.value.kind);
       const composing=computed(()=>!staff&&!item.value&&current.value==="ticket");
-      const can=perm=>list.value.permissions?.includes(perm);
       const selected=computed(()=>basis.value?.items.find(o=>o.out_trade_no===form.value.order_no));
       const available=computed(()=>form.value.order_no?selected.value?.refundable||0:basis.value?.refundable||0);
       const invoiceTotal=computed(()=>{
@@ -5132,24 +5145,24 @@ ${meterNotice}
         }
         return Object.entries(amounts).map(([key,val])=>Number(val.toFixed(8))+" "+key).join(" + ");
       });
-      const fileAllowed=computed(()=>item.value?["reply","ask","note","evidence","resolve","explain"].includes(action.value):current.value!=="invoice");
-      const internal=computed(()=>["note","assign","priority","classify","draft","withdraw","evidence","win","lose","execute","query"].includes(action.value));
-      const isAmount=computed(()=>["correct","draft"].includes(action.value)||(!item.value&&["chargeback","refund"].includes(current.value)));
+      const fileAllowed=computed(()=>item.value?["reply","ask","note","resolve"].includes(action.value):current.value!=="invoice");
+      const internal=computed(()=>["note","assign","priority","classify","draft","withdraw","execute","query"].includes(action.value));
+      const isAmount=computed(()=>["correct","draft"].includes(action.value)||(!item.value&&current.value==="refund"));
       const actionTitle=a=>!staff&&a==="reply"?"回复":!staff&&a==="close"&&item.value?.state!=="resolved"?"撤回工单":verbs[a]||a;
       let query={...filter},generation=0,first=true;
       let detailVersion=0, auditVersion=0;
       const invalidateDetail=()=>{detailVersion++;auditVersion++;audit.value=null;detailBusy.value=false;images.value=[];};
       Vue.onUnmounted(()=>{generation++;invalidateDetail();});
       const permalink=()=>{
-        const path=(staff?"#/ops":invoice?"#/invoice":"#/support")+qs({tab:staff?"desk":null,kind:invoice?null:kind.value,...query,
+        const path=(staff?"#/ops":invoice?"#/invoice":"#/support")+qs({tab:staff?props.tab:null,kind:invoice?null:kind.value,...query,
           pending:query.pending?1:null,offset:offset.value||null,id:item.value?.id}, {keepAll:true});
         history.replaceState(history.state,"",path);
       };
       const readBasis=async()=>{
-        const uid=form.value.uid;
-        if (staff && !uid) return;
+        const uid=buyerId.value;
+        if(staff&&!uid) throw new Error("请输入有效的用户 ID");
         const response=await api("GET",staff?"/ops/desk/basis?uid="+uid:"/service/basis",undefined,{signal});
-        if(!staff || form.value.uid===uid) basis.value=response;
+        if(!staff || buyerId.value===uid) basis.value=response;
       };
       const checkBuyer=async()=>{
         feedback.value="";
@@ -5163,14 +5176,15 @@ ${meterNotice}
         feedback.value="";action.value="";file.value=null;form.value={};
         item.value=null;detailBusy.value=true;
         try {
-          const r=await api("GET","/service/cases/"+encodeURIComponent(id)+qs({staff}),undefined,{signal});
+          const r=await api("GET","/service/cases/"+encodeURIComponent(id)+qs({staff,scope}),undefined,{signal});
           if(version!==detailVersion) return;
+          if(staff && (invoice?r.kind!=="invoice":!ticketKind(r.kind))) throw new Error("请在对应的菜单中查看此记录");
           if(!staff && (r.kind==="invoice")!==invoice) {
             location.replace((invoice?"#/support":"#/invoice")+qs({id:r.id}));
             return;
           }
           item.value=r;panel.value=true;
-          const row=list.value.items.find(v=>v.id===r.id && !v.source);
+          const row=list.value.items.find(v=>v.id===r.id);
           if(row) row.unread=false;
           permalink();
           if(!staff) {
@@ -5201,7 +5215,7 @@ ${meterNotice}
         const number=linked?p.get("order_no")||"":"";
         form.value={kind:k,category:k==="refund"?"payment":"other",title:k==="refund"?"未消费充值余额退款":"",
           expected:k==="refund"?"退回原支付渠道":"",order_no:number,notify:false,request_id:linked?p.get("request_id")||"":"",
-          uid:null,external:linked?p.get("external")||"":"",batch:"",unit:"USD",difference:0,note:"",buyer:"",
+          uid:staff&&k==="invoice"?filter.uid:"",note:"",buyer:"",
           amount:null,orders:k==="invoice" && basis.value?.items.some(o=>o.out_trade_no===number&&o.billable)?[number]:[],
           submission:Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")};
         panel.value=true;
@@ -5209,23 +5223,17 @@ ${meterNotice}
       };
       const fetch=useFetch(async()=>{
         const gen=++generation;
-        const read=()=>api("GET","/service/cases"+qs({staff,...(isSource.value?{}:query),
-          exclude_invoice:!staff&&!invoice?1:null,kind:isSource.value?"":kind.value,offset:offset.value}, {keepAll:true}),undefined,{signal});
+        const read=()=>api("GET","/service/cases"+qs({staff,scope,...query,
+          exclude_invoice:!staff&&!invoice?1:null,kind:kind.value,offset:offset.value}, {keepAll:true}),undefined,{signal});
         let base=await read();
         if(gen!==generation) return;
-        if(!staff&&offset.value&&offset.value>=base.total) {
+        if(offset.value&&offset.value>=base.total) {
           offset.value=Math.max(0,Math.floor((base.total-1)/20)*20);
           permalink();
           if(base.total) base=await read();
           if(gen!==generation) return;
         }
         list.value=base;
-        if(staff&&!base.kinds.length) kind.value="sources";
-        if (isSource.value) {
-          const pending=await api("GET","/ops/desk/sources"+qs({q:query.q,offset:offset.value}));
-          if(gen!==generation) return;
-          list.value={...base,...pending};
-        }
         if(!staff) {
           await readBasis();
           window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
@@ -5233,17 +5241,13 @@ ${meterNotice}
         if(first) {
           first=false;
           if(p.has("id")) await view(p.get("id"));
-          else if((p.has("create")||(invoice&&!base.total))&&createKinds.value.includes(kind.value)) start(kind.value,true);
+          else if((p.has("create")||(!staff&&invoice&&!base.total))&&createKinds.value.includes(kind.value)) start(kind.value,true);
         }
       });
       const search=(n=0)=>{offset.value=n;query={...filter};permalink();listPane.value?.scrollTo(0,0);fetch.reload();};
       const switchTab=k=>{
-        if(staff && (k==="sources")!==isSource.value){
-          location.hash="#/ops?tab=desk&kind="+encodeURIComponent(k);
-          return;
-        }
         if(!staff) Object.assign(filter,{title:"",status:"",unread:null});
-        kind.value=k;Object.assign(filter,{q:"",uid:"",org_id:null,state:"",owner:"",category:"",batch:"",pending:false});search();
+        kind.value=k;Object.assign(filter,{q:"",uid:"",org_id:null,state:"",owner:"",category:"",pending:false});search();
       };
       const getFile=(path,name)=>download("/service/cases/"+item.value.id+"/"+path+qs({staff}),name).catch(e=>msg.error(e.message));
       const document=red=>download("/service/cases/"+item.value.id+"/invoice"+qs({red,staff}),
@@ -5254,15 +5258,6 @@ ${meterNotice}
           const data=await api("GET","/ops/desk/audit/"+item.value.id+qs({offset}));
           if(version===auditVersion) audit.value={...data,offset};
         } catch(e) {if(version===auditVersion) msg.error(e.message);}
-      };
-      const link=r=>{
-        if(r.source==="usage")return props.manage?"#/admin"+qs({tab:"logs",request_id:query.q,user_id:r.user_id}):null;
-        if(r.source==="incident")return props.manage?"#/admin?tab=monitor":null;
-        const tab={order:"finance",renewal:"finance",receipt:"finance",fund:"funds",request:"requests"}[r.source];
-        const params={tab,source:r.source};
-        if(tab==="finance") Object.assign(params,{number:r.source==="renewal"?null:r.title},r.user_id<0?{org_id:-r.user_id}:{uid:r.user_id});
-        if(tab==="funds") params.uid=r.user_id;
-        return "#/ops"+qs(params);
       };
       const addImages=files=>{
         if(busy.value||!files.length) return;
@@ -5296,10 +5291,11 @@ ${meterNotice}
             payload={...f,action:a,revision:r.revision};
           } else {
             payload={...f,balance:f.kind==="refund"&&!f.order_no};
-            for(const key of ["order_no","request_id","external"]) if(!payload[key]) delete payload[key];
+            for(const key of ["order_no","request_id"]) if(!payload[key]) delete payload[key];
             if(composing.value&&(!f.title.trim()||!f.note.trim())) throw new Error("请填写工单主题和问题详情");
             if(f.kind==="refund"&&(!f.amount||f.amount>available.value))
               throw new Error("请填写不超过可退本金的金额，凭据有疑问可另提客服工单。");
+            if(staff&&f.kind==="invoice") payload.uid=buyerId.value;
             if(f.kind==="invoice"&&!f.orders.length) throw new Error("请勾选可用于开票的实付订单");
           }
           if(fileAllowed.value && file.value) payload.file=await upload(file.value);
@@ -5320,9 +5316,9 @@ ${meterNotice}
       };
       return {staff,kind,filter,offset,list,item,basis,panel,busy,form,file,feedback,audit,can,createKinds,tabs,entry,current,
         noun,progress,topics,statusOptions,emptyHint,detailBusy,pageCount,composing,images,picker,docPicker,listPane,bodyPane,addImages,pasteImages,
-        isSource,selected,available,invoiceTotal,internal,isAmount,fileAllowed,action,actionTitle,scopeLabel,levels,names,
-        policy,states,kinds,verbs,campaigns,diff,channels,stateName,sources,opts,money,absTime,start,primary,view,choose,search,
-        switchTab,checkBuyer,link,getFile,document,logs,submit,close,...fetch};
+        invoice,invoiceDisabled,buyerId,stateOptions,canFilterCategory,selected,available,invoiceTotal,internal,isAmount,fileAllowed,action,actionTitle,scopeLabel,levels,names,
+        policy,kinds,verbs,campaigns,channels,stateName,opts,money,absTime,start,primary,view,choose,search,
+        switchTab,checkBuyer,getFile,document,logs,submit,close,...fetch};
     },
     template:`
 <div :class="staff?'ops-stack case-center':'ticket-workspace'">
@@ -5386,51 +5382,53 @@ ${meterNotice}
   </aside>
   <section v-else class="console-panel ops-panel">
     <div class="ops-line case-head">
-      <h3>{{isSource?(filter.q?'关联记录':'开放待办'):'案件队列'}}</h3>
+      <h3 class="heading-line">{{invoice?'开票申请':'工单列表'}}<span v-if="!loading&&!error" class="console-section-note" aria-live="polite">共 {{list.total}} 条</span></h3>
       <div class="ops-line">
-        <n-button v-for="k in createKinds.filter(k=>staff||k!=='refund')" :key="k" size="small"
-          :type="k===entry?'primary':'default'" @click="start(k)">{{staff&&k==='invoice'?'代录开票':campaigns[k]}}</n-button>
+        <n-button v-if="invoice&&entry" size="small" type="primary" @click="start(entry)">代录开票</n-button>
         <RefreshButton :loading="loading" @refresh="reload"/>
       </div>
     </div>
-    <nav class="wallet-tabs" aria-label="案件类别">
+    <p v-if="invoiceDisabled" class="console-section-note">
+      新开票申请已关闭，仍可查看历史票据。
+      <a v-if="manage" class="console-text-link" href="#/admin?tab=settings&section=features">管理开票设置</a>
+    </p>
+    <nav v-if="tabs.length" class="wallet-tabs" aria-label="工单类别">
       <button v-for="k in tabs" :key="k" :aria-pressed="kind===k" @click="switchTab(k)">{{kinds[k]}}</button>
     </nav>
     <form class="ops-line case-filter" @submit.prevent="search()">
-      <LookupInput v-model:value="filter.q" @search="search()" :placeholder="isSource?'完整业务编号，留空查看待办':'编号、标题、订单号或请求号'"/>
-      <template v-if="!isSource">
-        <n-select v-model:value="filter.state" :options="opts({'':'全部状态',...states}).filter(o=>staff||o.value!=='draft')"/>
-        <n-select v-if="staff" v-model:value="filter.owner" :options="opts({'':'全部处理人',mine:'我负责的',unassigned:'待认领'})"/>
-        <n-input v-if="staff" v-model:value="filter.uid" @update:value="v=>{if(v) filter.org_id=null}" :input-props="{inputmode:'numeric'}" clearable placeholder="用户 ID"/>
-        <n-input v-if="kind==='difference'" v-model:value="filter.batch" clearable placeholder="对账批次"/>
-        <n-select v-if="['difference','ticket','refund'].includes(kind)" v-model:value="filter.category" :options="opts({'':'全部类型',...(kind==='difference'?diff:names)})"/>
-        <n-checkbox v-model:checked="filter.pending">未结束</n-checkbox>
-      </template>
-      <n-button attr-type="submit" :loading="loading">查询</n-button>
+      <LookupInput v-model:value="filter.q" @search="search()" :input-props="{'aria-label':'搜索'+noun}"
+        :placeholder="invoice?'申请编号、抬头、发票号或订单号':'工单编号、标题、订单号或请求号'"/>
+      <n-input v-model:value="filter.uid" @update:value="v=>{if(v) filter.org_id=null}" :input-props="{inputmode:'numeric','aria-label':'用户 ID'}" clearable placeholder="用户 ID"/>
+      <n-select v-model:value="filter.state" :options="stateOptions" :aria-label="noun+'状态'"/>
+      <n-select v-if="!invoice" v-model:value="filter.owner" :options="opts({'':'全部处理人',mine:'我负责的',unassigned:'待认领'})" aria-label="工单处理人"/>
+      <n-select v-if="canFilterCategory" v-model:value="filter.category" :options="opts({'':'全部类型',...names})" aria-label="问题类型"/>
+      <n-checkbox v-model:checked="filter.pending">未结束</n-checkbox>
+      <n-button type="primary" attr-type="submit" :loading="loading">查询</n-button>
       <n-button quaternary @click="switchTab(kind)">重置</n-button>
     </form>
     <Load :loading="loading" :error="error" :on-retry="reload">
-      <p v-if="isSource" class="console-section-note">按当前岗位汇总。选择记录进入原业务处理，返回时保留筛选。</p>
-      <n-alert v-if="isSource && list.unavailable?.length" type="warning">部分来源暂不可用 · {{list.unavailable.map(k=>sources[k]).join('、')}}</n-alert>
-      <n-empty v-if="!list.items.length" class="wallet-empty" :description="isSource?'暂无可查看的待办或关联记录':'暂无匹配记录'"/>
-      <div v-for="r in list.items" :key="(r.source||'')+r.id" class="ops-row case-row">
-        <div><small>{{r.source?sources[r.source]:kinds[r.kind]}} #{{r.id}} <b v-if="r.unread" class="case-new"> · 未读</b></small>
-          <p><strong>{{r.title||'未关联订单'}}</strong></p><p v-if="r.batch">对账批次 {{r.batch}}</p>
-          <p v-if="r.order_no||r.request_id||r.external_ref">{{[r.order_no,r.request_id,r.external_ref].filter(Boolean).join(' · ')}}</p></div>
-        <div v-if="staff">{{r.user_id<0?'历史主体 #'+(-r.user_id):r.user_id?'用户 #'+r.user_id:''}}
-          <p v-if="r.assignee!==undefined">{{r.assignee?'处理人 #'+r.assignee:'未分配'}} {{levels[r.priority]}}</p></div>
+      <n-empty v-if="!list.items.length" class="wallet-empty" :description="'暂无匹配的'+noun"/>
+      <div v-for="r in list.items" :key="r.id" class="ops-row case-row">
+        <div><small>{{kinds[r.kind]}} #{{r.id}} <b v-if="r.unread" class="case-new"> · 未读</b></small>
+          <p><strong>{{r.buyer||r.title||kinds[r.kind]}}</strong></p>
+          <p v-if="r.order_no||r.request_id">{{[r.order_no,r.request_id].filter(Boolean).join(' · ')}}</p>
+          <p v-if="r.document">票号 {{r.document}}</p>
+          <p v-if="r.red_document">红冲票号 {{r.red_document}}</p>
+        </div>
+        <div>{{r.user_id<0?'历史主体 #'+(-r.user_id):'用户 #'+r.user_id}}
+          <p v-if="invoice"><strong v-if="r.invoice_total!=null">{{r.invoice_total}} {{r.unit}}</strong></p>
+          <p v-else>{{r.assignee?'处理人 #'+r.assignee:'未分配'}} · {{levels[r.priority]}}优先级</p></div>
         <div><n-tag size="small" :type="['review','waiting','failed','unknown'].includes(r.state)?'warning':'default'">{{stateName(r.state)}}</n-tag>
           <p v-if="r.updated_at">{{absTime(r.updated_at)}}</p></div>
-        <a v-if="r.source && r.source!=='case' && link(r)" :href="link(r)" class="console-text-link">查看来源</a>
-        <div v-else class="ops-line">
-          <n-button v-if="r.primary" size="small" type="primary" secondary :disabled="busy" @click="primary(r)">{{actionTitle(r.primary)}}</n-button>
-          <n-button size="small" @click="view(r.id)">查看详情</n-button>
+        <div class="ops-line">
+          <n-button v-if="r.primary" size="small" type="primary" secondary :disabled="busy||detailBusy" @click="primary(r)">{{actionTitle(r.primary)}}</n-button>
+          <n-button size="small" :disabled="busy||detailBusy" @click="view(r.id)">查看详情</n-button>
         </div>
       </div>
-      <div v-if="list.total" class="ops-line ops-footer">
-        <span>共 {{list.total}} 条 · 第 {{1+offset/20}} 页</span>
-        <n-button size="small" :disabled="offset===0" @click="search(offset-20)">上一页</n-button>
-        <n-button size="small" :disabled="offset+20>=list.total" @click="search(offset+20)">下一页</n-button></div>
+      <div v-if="pageCount>1" class="ops-line ops-footer">
+        <span>第 {{1+offset/20}} / {{pageCount}} 页</span>
+        <n-button size="small" :disabled="!offset||loading" @click="search(offset-20)">上一页</n-button>
+        <n-button size="small" :disabled="offset+20>=list.total||loading" @click="search(offset+20)">下一页</n-button></div>
     </Load>
   </section>
   <component :is="staff?'n-modal':'section'" v-bind="staff?{
@@ -5486,17 +5484,15 @@ ${meterNotice}
         <div class="ops-line case-head"><strong>{{item.title}}</strong><n-tag>{{!staff&&item.kind==='ticket'?(progress[item.status]||stateName(item.state)):stateName(item.state)}}</n-tag>
           <n-button size="small" secondary :disabled="busy" @click="view(item.id,true)">刷新详情</n-button></div>
         <div class="ops-inset">
-          <p v-if="staff">{{item.user_id<0?'历史主体 #'+(-item.user_id):item.user_id?'用户 #'+item.user_id:'未匹配用户'}} · {{item.assignee?'处理人 #'+item.assignee:'未分配'}} · {{levels[item.priority]}}优先级</p>
+          <p v-if="staff">{{item.user_id<0?'历史主体 #'+(-item.user_id):'用户 #'+item.user_id}}<template v-if="!invoice"> · {{item.assignee?'处理人 #'+item.assignee:'未分配'}} · {{levels[item.priority]}}优先级</template></p>
           <p v-if="item.parent_id">原申请 <button class="ops-code" @click="view(item.parent_id)">#{{item.parent_id}}</button></p>
           <p v-if="item.order_no">订单 {{item.order_no}}
             <a v-if="!staff" class="console-text-link" :href="'#/wallet?view=orders&query='+encodeURIComponent(item.order_no)">查看订单</a>
             <a v-if="staff&&can('finance')" class="console-text-link" :href="'#/ops?tab=finance&source=order&number='+encodeURIComponent(item.order_no)">查看订单</a></p>
-          <p v-if="item.external_ref">外部编号 {{item.external_ref}}</p>
           <p v-if="item.request_id">请求 {{item.request_id}}
             <a v-if="!staff||manage" class="console-text-link" :href="(staff?'#/admin?tab=logs&user_id='+item.user_id+'&':'#/usage?')+'request_id='+encodeURIComponent(item.request_id)">查看调用</a></p>
           <p v-if="item.expected" class="case-text">期望结果 · {{item.expected}}</p>
-          <p v-if="current==='difference'">批次 {{item.evidence.batch}} · {{diff[item.category]}} · {{item.evidence.difference}} {{item.evidence.unit}}</p>
-          <p v-else-if="names[item.category]">提交类别 · {{names[item.category]}}<span v-if="item.topic"> · 经办分类 {{names[item.topic]}}</span></p>
+          <p v-if="names[item.category]">提交类别 · {{names[item.category]}}<span v-if="item.topic"> · 经办分类 {{names[item.topic]}}</span></p>
           <template v-if="current==='refund'">
             <p>{{item.evidence.balance?'未消费实付余额':'指定原单'}} · 申请 {{item.evidence.requested?money(item.evidence.requested):'核定可退金额'}}</p>
             <p v-if="item.limit!=null"><b>本次可退上限 {{money(item.limit)}}</b> · 提交复核时再核算</p>
@@ -5574,11 +5570,12 @@ ${meterNotice}
           </template>
           <template v-else-if="current==='invoice'">
             <div v-if="staff" class="ops-line">
-              <n-input-number v-model:value="form.uid" :min="1" :precision="0" :show-button="false" placeholder="用户 ID"
-                @update:value="basis=null;form.orders=[]"/>
-              <n-button @click="checkBuyer">核对可开金额</n-button>
+              <n-input v-model:value="form.uid" placeholder="用户 ID" :disabled="busy"
+                :input-props="{inputmode:'numeric','aria-label':'开票用户 ID'}" @update:value="basis=null;form.orders=[];feedback=''"
+                @keydown.enter.prevent="checkBuyer"/>
+              <n-button :disabled="!buyerId||busy" @click="checkBuyer">核对可开金额</n-button>
             </div>
-            <p class="console-section-note">仅可勾选本人实付订单。按币种合并，同一订单开票和退款互斥。当前只生成测试票据，不能报销。</p>
+            <p class="console-section-note">{{staff?'请核对用户 ID，勾选该用户的实付订单。':'仅可勾选本人实付订单。'}}按币种合并，同一订单开票和退款互斥。当前只生成测试票据，不能报销。</p>
             <div class="case-bills" v-if="basis">
               <n-checkbox-group v-model:value="form.orders" class="ops-stack">
                 <n-checkbox v-for="o in basis.items" :key="o.id" :value="o.out_trade_no" :disabled="!o.billable">
@@ -5590,14 +5587,6 @@ ${meterNotice}
           </template>
           <template v-else>
             <label>主题<n-input v-model:value="form.title" placeholder="简要说明问题" maxlength="140"/></label>
-          <label v-if="['ticket','difference'].includes(current)">问题类型
-              <n-select v-model:value="form.category" :options="opts(current==='ticket'?names:diff)"/></label>
-            <label v-if="staff">外部案件编号<n-input v-model:value="form.external" placeholder="同一来源请勿重复登记"/></label>
-            <div v-if="current==='difference'" class="sale-fields">
-              <label>对账批次<n-input v-model:value="form.batch" placeholder="批次号"/></label>
-              <label>差异金额<n-input-number v-model:value="form.difference" :show-button="false"/></label>
-              <label>单位<n-select v-model:value="form.unit" :options="opts({USD:'USD',CNY:'CNY','毛':'毛'})"/></label>
-            </div>
             <template v-if="current==='refund'">
               <label>退款范围<n-select v-model:value="form.order_no" @update:value="form.amount=null"
                 :options="[{label:'未消费的实付余额',value:''},...(basis?.items||[]).filter(o=>o.kind==='recharge').map(o=>({label:o.out_trade_no+' · '+scopeLabel(o),value:o.out_trade_no}))]"/></label>
@@ -5605,9 +5594,7 @@ ${meterNotice}
                 <p>仅退有原付款凭据的未消费充值。复核时重查消费、预占、冻结和开票，驳回释放冻结。</p>
                 <p v-if="!available">如需核对入账，请提交客服工单。</p></div>
             </template>
-            <label v-else-if="current!=='dispute'">订单号{{['ticket','difference'].includes(current)?'（可选）':''}}
-              <n-input v-model:value="form.order_no" placeholder="完整订单号"/></label>
-            <label v-if="['dispute','ticket'].includes(current)">请求编号{{current==='ticket'?'（可选）':''}}
+            <label v-else-if="current==='dispute'">请求编号
               <n-input v-model:value="form.request_id" placeholder="从调用日志复制完整请求编号"/></label>
             <label v-if="!staff">期望结果<n-input v-model:value="form.expected" maxlength="600" placeholder="希望如何处理"/></label>
           </template>
@@ -5620,12 +5607,11 @@ ${meterNotice}
           <label v-if="action==='draft'">退款依据<n-select v-model:value="form.policy" :options="opts(policy)"/></label>
           <p class="ops-inset" v-if="action==='submit'">确认按 {{money(item.decision.amount)}} 冻结并交由另一人复核。</p>
           <p class="ops-inset" v-if="action==='correct'">原结算保留。套餐内调用更正额度，余额调用只更正原非赠款扣费。</p>
-          <p class="ops-inset" v-if="action==='lose'">确认按拒付结果扣回并冲正相关返利，可能产生欠费。</p>
           <p class="ops-inset" v-if="action==='close'">关闭后无法再补充消息。</p>
           <p class="ops-inset" v-if="action==='red'">红冲后将释放整张原票的开票依据。</p>
         </template>
         <label v-if="current==='invoice'&&(!item||action==='reissue')">个人抬头<n-input v-model:value="form.buyer" maxlength="100" placeholder="个人姓名"/></label>
-        <label v-if="isAmount">{{current==='refund'?'退款':current==='chargeback'?'拒付':'更正'}}金额 · USD
+        <label v-if="isAmount">{{current==='refund'?'退款':'更正'}}金额 · USD
           <n-input-number v-model:value="form.amount" :show-button="false" placeholder="请输入金额" :min="0" :precision="8"/></label>
         <label v-if="!composing">{{item?'处理说明':current==='invoice'?'备注（可选）':'原始说明'}}
           <n-input type="textarea" v-model:value="form.note" :rows="3" maxlength="3000"

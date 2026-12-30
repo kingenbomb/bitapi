@@ -611,7 +611,7 @@ fn list_users(c: &Connection, cx: &Call, actor: i64) -> Result<Value> {
          LEFT JOIN effective e ON e.id=u.id LEFT JOIN groups g ON g.id=e.gid"),
          params![json!(ids).to_string()])?{
             let id=row["id"].to_string();
-            row["concurrency"]=json!([int(&row["concurrent"]),int(&row["concurrency_limit"])].into_iter().filter(|n|*n>0).min().unwrap_or(0));
+            row["concurrency"] = json!(keys::effective_concurrency(&row["concurrency_limit"], &row["concurrent"]));
             details[id]=row;
         }
     }
@@ -744,58 +744,6 @@ pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Res
         }
         Ok(json!({"ok":true}))
     })
-}
-
-pub(crate) fn sources(c: &Connection, cx: &Call, user: &Value) -> Result<Value> {
-    let uid = int(&user["id"]);
-    let permissions = staff::permissions(c, user)?;
-    let has = |p| channels::has(&permissions, p);
-    if !has("desk") {
-        return Err(Error::forbidden("缺少工作台权限"));
-    }
-    let tickets = i32::from(has("tickets"));
-    let care = i32::from(has("care") && has("amounts"));
-    let finances = i32::from(has("finance") && has("amounts"));
-    let funds = i32::from(finances == 1 && has("funds"));
-    let traces = i32::from(has("traces"));
-    let incidents = i32::from(has("incidents"));
-    let requests = i32::from(has("requests") || has("review"));
-    let review = i32::from(has("review"));
-    let q = cx.query("q").trim();
-    let off = cx.n("offset", 0).max(0);
-    let tx = c.unchecked_transaction()?;
-    let request_key = usage_id_sql!("", "");
-    let order_status = checkout::ORDER_STATUS;
-    let sql=format!("WITH work AS (
-        SELECT 1 kind_order,'case' source,id,title,state,user_id,assignee FROM service_cases x WHERE x.user_id IS NOT ?1
-        AND (({tickets}=1 AND x.kind='ticket') OR ({care}=1 AND x.kind IN ('refund','invoice','dispute','complaint','chargeback','difference')))
-        AND NOT EXISTS(SELECT 1 FROM org_members m WHERE m.org_id=-x.user_id AND m.user_id=?1 AND m.ended IS NULL)
-        AND CASE WHEN ?2='' THEN x.state NOT IN ('closed','rejected','refunded','issued','red','corrected','won','lost','explained')
-            ELSE CAST(x.id AS TEXT)=?2 OR order_no=?2 OR request_id=?2 OR external_ref=?2 OR ({care}=1 AND kind<>'ticket' AND (
-                id IN (SELECT case_id FROM service_locks l JOIN orders o ON l.order_id=o.id WHERE o.out_trade_no=?2 OR l.execution=?2 OR o.payment_trade_no=?2 OR l.receipt=?2)
-                OR id IN (SELECT case_id FROM service_invoices WHERE document=?2 OR red_document=?2)
-                OR order_no IN (SELECT out_trade_no FROM orders WHERE payment_trade_no=?2))) END
-        UNION ALL SELECT 2,'receipt',id,out_trade_no,reason,NULL,NULL FROM payment_checks WHERE {finances}=1 AND reason<>'matched' AND CASE WHEN ?2='' THEN reviewer IS NULL ELSE out_trade_no=?2 OR trade_no=?2 END
-        UNION ALL SELECT 3,'order',id,out_trade_no,{order_status},user_id,NULL FROM orders o WHERE {finances}=1 AND CASE WHEN ?2='' THEN status IN ('paid','recharging') ELSE out_trade_no=?2 OR payment_trade_no=?2 END
-        UNION ALL SELECT 4,'renewal',s.id,p.business_key,r.result,s.user_id,NULL FROM subscription_renewals r JOIN subscription_periods p ON p.id=r.period_id JOIN customer_subscriptions s ON p.subscription_id=s.id WHERE {finances}=1 AND CASE WHEN ?2='' THEN r.result<>'completed' AND p.id=s.current_period ELSE p.business_key=?2 END
-        UNION ALL SELECT 5,'fund',id,action,state,user_id,NULL FROM wallet_changes WHERE {funds}=1 AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END
-        UNION ALL SELECT 6,'usage',id,model,CASE WHEN billing_mode='unmetered' THEN 'rejected' ELSE 'settled' END,user_id,NULL FROM usage_logs WHERE {traces}=1 AND ?2<>'' AND ({request_key})=?2
-        UNION ALL SELECT 7,'incident',id,model,state,NULL,owner FROM service_incidents WHERE {incidents}=1 AND CASE WHEN ?2='' THEN closed_at IS NULL ELSE CAST(id AS TEXT)=?2 END
-        UNION ALL SELECT 8,'request',id,action,state,target_id,actor_id FROM staff_requests WHERE {requests}=1 AND ({review}=1 OR actor_id=?1) AND CASE WHEN ?2='' THEN state='pending' ELSE CAST(id AS TEXT)=?2 END)");
-    let total = scalar(
-        &tx,
-        &format!("{sql} SELECT count(*) FROM work"),
-        params![uid, q],
-    )?;
-    let items = rows(
-        &tx,
-        &format!(
-            "{sql} SELECT id,source,title,state,user_id,assignee FROM work ORDER BY kind_order,id DESC LIMIT 20 OFFSET ?3"
-        ),
-        params![uid, q, off],
-    )?;
-    tx.commit()?;
-    Ok(json!({"total":total,"items":items,"unavailable":[]}))
 }
 
 #[cfg(test)]

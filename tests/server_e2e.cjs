@@ -7027,3 +7027,94 @@ test('token quota settles unreported text usage independently of free and per-re
   assert.equal(await used(),9);
   assert.deepEqual(seen,['fixed-chat','fixed-chat','free-chat','fixed-chat','gpt-image-2']);
 });
+
+test('admin user concurrency limits apply across keys, independently per user and within the group cap', async t => {
+  const {start,listen,dir}=fixture(t);
+  const held=new Map(['A1','B1','B2'].map(id=>[id,Promise.withResolvers()]));
+  const release=Promise.withResolvers(),pending=[],seen=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req) raw+=chunk;
+    const {model,messages}=JSON.parse(raw);
+    const id=messages[0].content;
+    seen.push(id);
+    if(held.has(id)){
+      held.get(id).resolve();
+      await release.promise;
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({model,choices:[{index:0,message:{role:'assistant',content:'ok'},finish_reason:'stop'}],
+      usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}}));
+  }));
+  const login={email:'limits@example.org',password:'local-fixture-token'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const model='concurrency-chat';
+  await api('/api/admin/groups/1',{concurrency_limit:2},token,200,'PATCH');
+  const alternate=await api('/api/admin/groups',{name:'alternate',key_access:'public',billing_policy:'free',
+    concurrency_limit:5},token);
+  await api('/api/admin/channels',{name:'limits',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture',account:{group_ids:[1,alternate.id],concurrency:6}},token);
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:1,output_price:1},token);
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  const users=[];
+  try {
+    const insert=db.prepare(`INSERT INTO users(email,password_hash,group_id,aff_code,created_at)
+      SELECT ?,password_hash,1,?,unixepoch() FROM users WHERE email=?`);
+    for(const name of ['alice','bob']){
+      const email=name+'@example.org';
+      users.push({email,uid:insert.run(email,name,login.email).lastInsertRowid});
+    }
+  } finally {db.close();}
+  for(const user of users){
+    const session=await api('/api/login',{email:user.email,password:login.password});
+    user.token=session.token;
+    user.createKey=async (name,route_group_id)=>(await api('/api/keys',{route_group_id,name},session.token)).key;
+  }
+  const [alice,bob]=users;
+  const first=await alice.createKey('first',1),second=await alice.createKey('second',alternate.id);
+  const other=await bob.createKey('other',1);
+  const bobInflight=async ()=>(await api('/api/admin/users/'+bob.uid+'/keys',null,token)).keys[0].inflight;
+  async function setLimit({uid,token:session},previous,concurrent,effective){
+    const path='/api/admin/users/'+uid+'/keys/limits';
+    const {limits:expected}=await api(path,null,token);
+    assert.deepEqual(expected,previous);
+    const limits={concurrent,rpm:60};
+    assert.deepEqual((await api(path,{...limits,expected},token,200,'PUT')).limits,limits);
+    const {users}=await api('/api/admin/users?include_activity=true&user_id='+uid,null,token);
+    assert.equal(users.length,1);
+    const {activity}=users[0];
+    assert.equal(activity.concurrent,concurrent);
+    assert.equal(activity.concurrency,effective);
+    assert.equal(activity.rpm,limits.rpm);
+    for(const route of ['/api/me','/api/billing']){
+      assert.equal((await api(route,null,session)).concurrency_limit,effective,route);
+    }
+  }
+  await setLimit(alice,{concurrent:0,rpm:0},1,1);
+  await setLimit(bob,{concurrent:0,rpm:0},4,2);
+  const send=(key,id,status=200)=>api('/v1/chat/completions',{model,messages:[{role:'user',content:id}]},
+    key,status,'POST',{'X-Request-ID':'concurrency-'+id});
+  async function hold(key,id){
+    const request=send(key,id);
+    pending.push(request);
+    await Promise.race([held.get(id).promise,request.then(()=>assert.fail('expected in-flight request '+id))]);
+  }
+  try {
+    await hold(first,'A1');
+    await send(second,'A2',429);
+    await hold(other,'B1');
+    await hold(other,'B2');
+    await send(other,'B3',429);
+    assert.equal(await bobInflight(),2);
+    // Clearing Alice's override takes effect on existing keys while A1 is still in flight.
+    await setLimit(alice,{concurrent:1,rpm:60},0,2);
+    await send(second,'A3');
+  } finally {
+    release.resolve();
+    await Promise.all(pending);
+  }
+  await send(other,'B4');
+  assert.equal(await bobInflight(),0);
+  assert.deepEqual(seen,['A1','B1','B2','A3','B4']);
+});

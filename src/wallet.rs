@@ -384,11 +384,7 @@ impl Identity {
         {
             return Err(Error::forbidden("IP 不在允许范围"));
         }
-        let limit = [int(&group["concurrency_limit"]), int(&user["concurrent"])]
-            .into_iter()
-            .filter(|n| *n > 0)
-            .min()
-            .unwrap_or(0);
+        let limit = keys::effective_concurrency(&group["concurrency_limit"], &user["concurrent"]);
         Ok(Self {
             uid,
             kid,

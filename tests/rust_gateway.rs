@@ -2549,7 +2549,13 @@ async fn pool_and_access_controls_are_enforced() {
             .await["users"][0]["activity"]["keys"],
         1
     );
-    assert_eq!(s.get("ops/desk/sources").await["total"], 0);
+    for scope in ["tickets", "invoices"] {
+        assert_eq!(
+            s.get(&format!("service/cases?staff=true&scope={scope}"))
+                .await["total"],
+            0
+        );
+    }
 }
 
 #[tokio::test]
@@ -5058,9 +5064,13 @@ async fn staff_approval_rechecks_assignment_and_target() {
         apply(version).send().await.unwrap().status(),
         StatusCode::CONFLICT
     );
+    let requests = value(read("requests").send().await.unwrap()).await;
+    assert_eq!(requests["total"], 1);
+    assert_eq!(requests["items"][0]["id"], 1);
+    assert_eq!(requests["items"][0]["state"], "pending");
     assert_eq!(
-        value(read("desk/sources").send().await.unwrap()).await["total"],
-        1
+        read("desk/sources").send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
     );
     value(assign(json!([]), 1).send().await.unwrap()).await;
     assert_eq!(

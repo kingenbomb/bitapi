@@ -1127,7 +1127,6 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                     | "/api/admin/audit"
                     | "/api/ops/audit"
                     | "/api/admin/users"
-                    | "/api/ops/desk/sources"
                     | "/api/ops/commerce"
                     | "/api/ops/finance",
                 ) => app.db.report(handle).await,

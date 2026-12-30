@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
 
+pub(crate) mod admin;
+
 const NAME_LIMIT: usize = 64;
 
 // Keep duplicates until the caller has decided whether to reject or merge them.
@@ -99,6 +101,25 @@ pub(crate) fn selected_group(c: &Connection, uid: i64, gid: i64) -> Result<Value
         ));
     }
     for_user(c, uid, g)
+}
+
+pub(crate) fn user_limits(c: &Connection, uid: i64) -> Result<Value> {
+    let row = one(
+        c,
+        "SELECT concurrent,rpm FROM signup_limits WHERE user_id=?",
+        [uid],
+    )?;
+    Ok(json!({"concurrent":int(&row["concurrent"]), "rpm":int(&row["rpm"])}))
+}
+
+// Account views use the effective group; requests use the group bound to
+// their key. Both apply the same per-payer cap, with zero meaning unlimited.
+pub(crate) fn effective_concurrency(group_limit: &Value, user_limit: &Value) -> i64 {
+    [int(group_limit), int(user_limit)]
+        .into_iter()
+        .filter(|n| *n > 0)
+        .min()
+        .unwrap_or(0)
 }
 
 // Batch equivalent of effective_group. The caller scopes page(id, group_id)
@@ -216,10 +237,18 @@ fn require_team_group(c: &Connection, uid: i64, mid: i64) -> Result<i64> {
         .as_i64()
         .ok_or_else(|| Error::forbidden("团队计费分组已停用或未授权，请联系管理员"))
 }
-fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
+fn masked(raw: &str, revoked: bool) -> String {
+    if !raw.is_ascii() || raw.len() <= 14 {
+        return "****".to_owned();
+    }
+    let prefix = if revoked { "****" } else { &raw[..10] };
+    format!("{prefix}…{}", &raw[raw.len() - 4..])
+}
+
+fn list(c: &Connection, u: &Value, team_id: Option<i64>) -> Result<Value> {
     let uid = int(&u["id"]);
     let mut g = effective_group(c, u)?;
-    let team = cx.n("team_id", 0);
+    let team = team_id.unwrap_or_default();
     let mut scopes = json!({});
     let models = priced_models(c)?;
     if portal::site(c)?["features"]["teams"] == true {
@@ -232,7 +261,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
             }
         }
     }
-    if cx.q.contains_key("team_id") && scopes.get(team.to_string()).is_none() {
+    if team_id.is_some() && scopes.get(team.to_string()).is_none() {
         return Err(Error::forbidden("团队不可用"));
     }
     let mut choices = Vec::new();
@@ -275,13 +304,7 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         let key = k.as_object_mut().unwrap().remove("key").unwrap();
         let raw = text(&key);
         let revoked = k["status"] == "revoked";
-        k["key_masked"] = json!(if revoked && raw.is_ascii() && raw.len() > 14 {
-            format!("****…{}", &raw[raw.len() - 4..])
-        } else if raw.is_ascii() && raw.len() > 14 {
-            format!("{}…{}", &raw[..10], &raw[raw.len() - 4..])
-        } else {
-            "****".to_owned()
-        });
+        k["key_masked"] = json!(masked(raw, revoked));
         let id = k["id"].to_string();
         k["usage"] = usage.get(&id).unwrap_or(&empty).clone();
         k["usage_today"] = today.get(&id).unwrap_or(&empty).clone();
@@ -320,6 +343,16 @@ fn list(c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
     )
 }
 pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Result<Value> {
+    issue(c, b, uid, member, None)
+}
+
+fn issue(
+    c: &Connection,
+    b: &Value,
+    uid: i64,
+    member: Option<i64>,
+    actor: Option<i64>,
+) -> Result<Value> {
     let count = if b["count"].is_null() {
         1
     } else {
@@ -359,7 +392,11 @@ pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Resul
                 params![id, mid],
             )?;
         }
-        event(c, uid, "创建密钥", &id.to_string())?;
+        if let Some(actor) = actor {
+            admin::record(c, uid, actor, "管理员创建密钥", &id.to_string())?;
+        } else {
+            event(c, uid, "创建密钥", &id.to_string())?;
+        }
         let mut item = json!({"name":name,"key":key,"id":id});
         portal::preserve_large_ids(&mut item, &["id"]);
         items.push(item);
@@ -372,11 +409,26 @@ pub fn create(c: &Connection, b: &Value, uid: i64, member: Option<i64>) -> Resul
 pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Result<Value> {
     let uid = int(&u["id"]);
     if path.is_empty() && cx.method == "GET" {
-        return read_snapshot(c, |tx| list(tx, cx, u));
+        let team = cx.q.contains_key("team_id").then(|| cx.n("team_id", 0));
+        return read_snapshot(c, |tx| list(tx, u, team));
     }
+    change(c, cx, uid, path, None)
+}
+
+fn change(c: &Connection, cx: &Call, uid: i64, path: &[&str], actor: Option<i64>) -> Result<Value> {
     write(c, |tx| {
+        if let Some(actor) = actor {
+            admin::check_owner(tx, cx, uid)?;
+            if path == ["limits"] && cx.method == "PUT" {
+                return admin::update_limits(tx, uid, actor, &cx.body);
+            }
+        }
         if path.is_empty() && cx.method == "POST" {
-            return create(tx, &cx.body, uid, None);
+            let mut issued = issue(tx, &cx.body, uid, None, actor)?;
+            if actor.is_some() {
+                issued.as_object_mut().unwrap().remove("keys");
+            }
+            return Ok(issued);
         }
         let id = path
             .first()
@@ -389,6 +441,12 @@ pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Res
         )?;
         if rec.is_null() {
             return Err(Error::missing());
+        }
+        if actor.is_some()
+            && (text(&rec["key"]).starts_with("sk-team-")
+                || scalar(tx, "SELECT count(*) FROM team_keys WHERE key_id=?", [id])? > 0)
+        {
+            return Err(Error::forbidden("请通过团队管理操作团队密钥"));
         }
         match (cx.method.as_str(), path) {
             ("DELETE", [_]) => {
@@ -406,15 +464,22 @@ pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Res
                     "DELETE FROM api_keys WHERE id=? AND user_id=?",
                     params![id, uid],
                 )?;
-                event(tx, uid, "删除密钥", &id.to_string())?;
+                if let Some(actor) = actor {
+                    admin::record_deletion(tx, uid, actor, &rec)?;
+                } else {
+                    event(tx, uid, "删除密钥", &id.to_string())?;
+                }
             }
             _ if rec["status"] == "revoked" => {
                 return Err(Error::conflict("旧密钥已吊销，请选择分组并重新创建密钥"));
             }
             _ if rec["status"] == "compromised" => return Err(Error::conflict("密钥已失效")),
-            ("GET", [_, "reveal"]) => {
+            ("GET", [_, "reveal"]) if actor.is_none() => {
                 event(tx, uid, "查看密钥", &id.to_string())?;
                 return Ok(json!({"id":id,"key":rec["key"]}));
+            }
+            ("POST", [_, "rotate"]) => {
+                return admin::rotate(tx, uid, actor.ok_or_else(Error::missing)?, &rec);
             }
             ("PATCH", [_]) => {
                 for key in ["allowed_ips", "allowed_models"] {
@@ -464,7 +529,11 @@ pub(crate) fn handle(c: &Connection, cx: &Call, u: &Value, path: &[&str]) -> Res
                 };
                 tx.execute("UPDATE api_keys SET name=?,status=?,expires_at=?,quota=?,allowed_models=?,allowed_ips=?,route_group_id=? WHERE id=? AND user_id=?",
                     params![text(&v["name"]),text(status),int(&v["expires_at"]),num(&v["quota"]),v["allowed_models"].to_string(),v["allowed_ips"].to_string(),group,id,uid])?;
-                event(tx, uid, "修改密钥", &id.to_string())?;
+                if let Some(actor) = actor {
+                    admin::record(tx, uid, actor, "管理员修改密钥", &id.to_string())?;
+                } else {
+                    event(tx, uid, "修改密钥", &id.to_string())?;
+                }
             }
             _ => return Err(Error::missing()),
         }

@@ -41,7 +41,11 @@ fn billing_summary(c: &Connection, u: &Value) -> Result<Value> {
     let g = keys::effective_group(c, u)?;
     let mut value = wallet::funds(c, uid)?;
     value["supported_models"] = json!(keys::priced_models(c)?(&g)?);
-    for k in ["concurrency_limit", "limit_unit", "rate_multiplier"] {
+    value["concurrency_limit"] = json!(keys::effective_concurrency(
+        &g["concurrency_limit"],
+        &keys::user_limits(c, uid)?["concurrent"]
+    ));
+    for k in ["limit_unit", "rate_multiplier"] {
         value[k] = g[k].clone();
     }
     value["group"] = g["name"].clone();
@@ -281,6 +285,16 @@ fn range(cx: &Call) -> (&str, i64) {
         _ => ("day", today()),
     }
 }
+fn usage_number(s: &str) -> Result<Value> {
+    match s {
+        "true" => Ok(json!(1)),
+        "false" => Ok(json!(0)),
+        _ => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_number)
+            .ok_or_else(|| Error::bad("数值筛选不正确")),
+    }
+}
 pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value> {
     let admin = uid.is_none();
     let (span, default) = range(cx);
@@ -312,6 +326,13 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         w.push_str(" AND l.user_id IN (SELECT id FROM users WHERE lower(email)=lower(?))");
         p.push(json!(cx.query("email")));
     }
+    if admin && !cx.query("user_id").is_empty() {
+        w.push_str(" AND l.user_id=?");
+        p.push(usage_number(cx.query("user_id"))?);
+    }
+    // Both event types share the user and date filters. Any call-specific
+    // predicate added below excludes check-ins, including future filters.
+    let shared_len = w.len();
     let model = cx.query("model");
     // Model analysis links identify one literal value. A name ending in '*'
     // or containing a comma must not widen a drill-down to other models.
@@ -414,7 +435,6 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         p.push(json!(s));
     }
     for (k, expr) in [
-        ("user_id", "l.user_id="),
         ("api_key_id", "l.api_key_id="),
         ("account_id", "l.upstream_account_id="),
         ("group_id", "json_extract(@,'$.group_id')="),
@@ -438,19 +458,27 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         if s.is_empty() || (!admin && k != "api_key_id") {
             continue;
         }
-        let n = match s {
-            "true" => json!(1),
-            "false" => json!(0),
-            _ => serde_json::from_str::<Value>(s)
-                .ok()
-                .filter(Value::is_number)
-                .ok_or_else(|| Error::bad("数值筛选不正确"))?,
-        };
-        by_day &= matches!(k, "user_id" | "api_key_id" | "account_id");
+        by_day &= matches!(k, "api_key_id" | "account_id");
         w.push_str(&format!(" AND {}?", expr.replace('@', SNAP)));
-        p.push(n);
+        p.push(usage_number(s)?);
     }
     let keyword = cx.query("keyword").trim();
+    let include_checkins = admin
+        && cx.path == "/api/admin/usage"
+        && cx.query("analysis") != "model"
+        && matches!(cx.query("include_checkins"), "true" | "only");
+    let checkins = (include_checkins && w.len() == shared_len).then(|| {
+        let mut filter = format!("{w} AND l.reason='checkin'");
+        let mut args = p.clone();
+        if !keyword.is_empty() && !"签到奖励".contains(keyword) {
+            filter.push_str(" AND l.user_id IN (SELECT id FROM users WHERE instr(lower(email),lower(?))>0 OR instr(lower(display_name),lower(?))>0)");
+            args.extend([json!(keyword), json!(keyword)]);
+        }
+        (filter, args)
+    });
+    if include_checkins && cx.query("include_checkins") == "only" {
+        w.push_str(" AND 1=0");
+    }
     if admin && !keyword.is_empty() {
         by_day = false;
         let request_key = usage_id_sql!("", "");
@@ -530,28 +558,75 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     } else {
         None
     };
-    p.push(json!(limit));
-    p.push(json!(offset));
-    let columns = if admin {
+    let mut columns = if admin {
         format!(",u.email,u.display_name,{injected} injected_account_id")
     } else {
         String::new()
     };
+    // Page a narrow event index before loading details. A ledger ID can equal
+    // a call ID, so the discriminator is also part of the stable page order.
+    let (page, joins, order, checkin_count) = if let Some((filter, args)) = checkins {
+        let count = scalar(
+            &tx,
+            &format!("SELECT count(*) FROM credit_ledger l WHERE {filter}"),
+            params_from_iter(args.iter().map(bind)),
+        )?;
+        p.extend(args);
+        columns.push_str(",reward.id checkin_id,reward.user_id checkin_user_id,reward.amount checkin_amount,reward.created_at checkin_at");
+        (
+            format!("SELECT l.id,l.created_at,0 AS is_checkin FROM usage_logs l WHERE {w}
+                UNION ALL SELECT l.id,l.created_at,1 AS is_checkin FROM credit_ledger l WHERE {filter}
+                ORDER BY created_at DESC NULLS LAST,is_checkin DESC,id DESC"),
+            "LEFT JOIN usage_logs l ON p.is_checkin=0 AND p.id=l.id
+             LEFT JOIN credit_ledger reward ON p.is_checkin=1 AND p.id=reward.id
+             LEFT JOIN users u ON coalesce(l.user_id,reward.user_id)=u.id",
+            "ORDER BY p.created_at DESC NULLS LAST,p.is_checkin DESC,p.id DESC",
+            count,
+        )
+    } else {
+        (
+            format!("SELECT l.id FROM usage_logs l WHERE {w} ORDER BY l.id DESC"),
+            "CROSS JOIN usage_logs l LEFT JOIN users u ON l.user_id=u.id",
+            "WHERE p.id=l.id ORDER BY p.id DESC",
+            0,
+        )
+    };
+    p.push(json!(limit));
+    p.push(json!(offset));
     // Drive lookups from this page. A reordered join scans the entire log a
     // second time just to satisfy ORDER BY, even with LIMIT 1.
-    let sql=format!("WITH page AS MATERIALIZED (
-        SELECT l.id FROM usage_logs l WHERE {w} ORDER BY l.id DESC LIMIT ? OFFSET ?)
+    let sql=format!("WITH page AS MATERIALIZED ({page} LIMIT ? OFFSET ?)
         SELECT l.*,k.name key_name{columns},entry.id ledger_id,entry.amount ledger_amount FROM page p
-        CROSS JOIN usage_logs l
-        LEFT JOIN users u ON l.user_id=u.id LEFT JOIN api_keys k ON l.api_key_id=k.id AND l.user_id=k.user_id
+        {joins} LEFT JOIN api_keys k ON l.api_key_id=k.id AND l.user_id=k.user_id
         LEFT JOIN credit_ledger entry ON entry.idem_key=json_extract({SNAP},'$.ledger_key') AND entry.user_id=l.user_id AND entry.reason='usage'
-        WHERE p.id=l.id ORDER BY p.id DESC");
-    let mut logs = if !exporting && offset >= int(&totals["requests"]) {
+        {order}");
+    let total = int(&totals["requests"]) + checkin_count;
+    let mut logs = if !exporting && offset >= total {
         Vec::new()
     } else {
         rows(&tx, &sql, params_from_iter(p.iter().map(bind)))?
     };
     for row in &mut logs {
+        if let Some(id) = row["checkin_id"].as_i64() {
+            *row = json!({
+                "id":format!("checkin:{id}"), "record_type":"checkin",
+                "created_at":row["checkin_at"], "user_id":row["checkin_user_id"],
+                "email":row["email"], "display_name":row["display_name"],
+                "ledger_id":id, "ledger_amount":row["checkin_amount"]
+            });
+            portal::preserve_large_ids(row, &["user_id", "ledger_id"]);
+            continue;
+        }
+        if include_checkins {
+            for field in [
+                "checkin_id",
+                "checkin_user_id",
+                "checkin_amount",
+                "checkin_at",
+            ] {
+                row.as_object_mut().unwrap().remove(field);
+            }
+        }
         let mut snap = decode(&row["pricing_snapshot"], Value::Null);
         if cfg!(feature = "indexed-usage")
             && !text(&row["request_id"]).is_empty()
@@ -598,6 +673,10 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
     let mut data =
         json!({"total":totals["requests"],"limit":limit,"offset":offset,"totals":totals});
     if admin {
+        if include_checkins {
+            data["total"] = json!(total);
+            data["checkin_count"] = json!(checkin_count);
+        }
         data["logs"] = Value::Array(logs);
         if let Some(models) = models {
             data["by_model"] = Value::Array(models);
@@ -1154,6 +1233,99 @@ mod tests {
             image_edit: None,
             upstream_ws: None,
         }
+    }
+
+    #[test]
+    fn admin_usage_checkins_page_real_rewards_without_inflating_calls() -> Result<()> {
+        let c = database()?;
+        c.execute_batch(
+            r#"INSERT INTO users(id,email,display_name,password_hash,aff_code) VALUES
+                (1,'a@example.org','Alice','x','a'),(2,'b@example.org','Bob','x','b');
+            INSERT INTO usage_logs(id,user_id,model,created_at,input_tokens,actual_cost,pricing_snapshot)
+            VALUES(1,1,'demo',102,20,0.25,'{"ledger_key":"call"}'),
+                  (2,1,'demo',100,10,0.5,NULL);
+            INSERT INTO credit_ledger(id,user_id,reason,amount,idem_key,created_at)
+            VALUES(1,2,'checkin',0.37,'reward-b',102),
+                  (2,1,'checkin',0.8,'reward-a',101),
+                  (3,1,'usage',-0.25,'call',102),
+                  (4,1,'admin',10,'grant',103);"#,
+        )?;
+        let path = "/api/admin/usage";
+        let legacy = usage(&c, &request(path, &[]), None)?;
+        assert_eq!(legacy["total"], 2);
+        assert!(legacy.get("checkin_count").is_none());
+        let mut call = request(path, &[("include_checkins", "true"), ("limit", "2")]);
+        let mixed = usage(&c, &call, None)?;
+        assert_eq!(mixed["total"], 4);
+        assert_eq!(mixed["checkin_count"], 2);
+        assert_eq!(mixed["totals"], legacy["totals"]);
+        assert_eq!(
+            mixed["logs"][0],
+            json!({
+                "id":"checkin:1","record_type":"checkin","created_at":102,"user_id":2,
+                "email":"b@example.org","display_name":"Bob","ledger_id":1,"ledger_amount":0.37
+            })
+        );
+        assert_eq!(mixed["logs"][1], legacy["logs"][1]);
+        assert_eq!(mixed["logs"][1]["ledger_amount"], -0.25);
+        call.q.insert("offset".into(), "2".into());
+        let second = usage(&c, &call, None)?;
+        assert_eq!(second["logs"][0]["id"], "checkin:2");
+        assert_eq!(second["logs"][1], legacy["logs"][0]);
+
+        let reward_only = usage(
+            &c,
+            &request(
+                path,
+                &[
+                    ("include_checkins", "only"),
+                    ("since", "101"),
+                    ("until", "102"),
+                ],
+            ),
+            None,
+        )?;
+        assert_eq!(reward_only["total"], 1);
+        assert_eq!(reward_only["logs"][0]["id"], "checkin:2");
+        assert_eq!(reward_only["totals"]["requests"], 0);
+        assert_eq!(reward_only["totals"]["tokens"], 0);
+        for filter in [
+            ("user_id", "2"),
+            ("email", "B@example.org"),
+            ("keyword", "boB"),
+        ] {
+            let data = usage(
+                &c,
+                &request(path, &[("include_checkins", "true"), filter]),
+                None,
+            )?;
+            assert_eq!(data["total"], 1);
+            assert_eq!(data["logs"][0]["id"], "checkin:1");
+            assert_eq!(data["totals"]["requests"], 0);
+        }
+        for filter in [("model", "demo"), ("min_cost", "0"), ("end_reason", "done")] {
+            let data = usage(
+                &c,
+                &request(path, &[("include_checkins", "true"), filter]),
+                None,
+            )?;
+            assert_eq!(data["total"], 2);
+            assert_eq!(data["checkin_count"], 0);
+        }
+        let flag = ("include_checkins", "true");
+        let analysis = usage(&c, &request(path, &[flag, ("analysis", "model")]), None)?;
+        assert_eq!(analysis["total"], 2);
+        assert_eq!(analysis["by_model"][0]["requests"], 2);
+        let export = usage(&c, &request("/api/admin/usage/export.csv", &[flag]), None)?;
+        assert_eq!(export.as_array().unwrap().len(), 2);
+        let personal = usage(
+            &c,
+            &request("/api/usage", &[flag, ("range", "all")]),
+            Some(1),
+        )?;
+        assert_eq!(personal["total"], 2);
+        assert!(personal.get("checkin_count").is_none());
+        Ok(())
     }
 
     #[tokio::test]

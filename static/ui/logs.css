@@ -192,3 +192,13 @@
   .usage-summary .info-tip { opacity:1; }
   .usage-more summary { min-height:36px; }
 }
+.admin-query.checkin-query { grid-template-columns:repeat(3,minmax(0,1fr)) minmax(320px,1.6fr); }
+.admin-query.checkin-query .period-field { grid-column:auto; }
+@container records (max-width:910px) {
+  .admin-query.checkin-query { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .admin-query.checkin-query .period-field { grid-column:1/-1; }
+}
+@container records (max-width:570px) {
+  .admin-query.checkin-query { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .admin-query.checkin-query > :first-child { grid-column:1/-1; }
+}

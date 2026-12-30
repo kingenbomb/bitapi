@@ -2,6 +2,74 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[tokio::test]
+async fn desk_scopes_filter_before_paging_and_check_detail_and_role() {
+    let (site, support) = team_member_fixture().await;
+    site.app.db.run(|c| {
+        c.execute("INSERT INTO staff_access VALUES(2,'[\"support\"]','[]',1,1,1)", [])?;
+        for id in 1..=24 {
+            let kind = match id {
+                20 => "refund",
+                21 => "dispute",
+                22 => "invoice",
+                23 => "complaint",
+                _ => "ticket",
+            };
+            let user = if id == 24 { 1 } else { 2 };
+            c.execute("INSERT INTO service_cases(id,kind,user_id,creator,title,category,statement,expected,evidence,state,created_at,updated_at)
+                VALUES(?1,?2,?3,?3,'Example','other','','','{}','open',1,1)", rusqlite::params![id,kind,user])?;
+        }
+        c.execute("INSERT INTO service_invoices(case_id,buyer,seller,unit,total,document)
+            VALUES(22,'Buyer A','Mock','CNY',12.5,'INV-1')", [])?;
+        Ok(())
+    }).await.unwrap();
+    let cases = "service/cases?staff=true&scope=tickets&q=Example";
+    let first = site.get(cases).await;
+    assert_eq!(first["total"], 21);
+    assert_eq!(first["items"].as_array().unwrap().len(), 20);
+    assert_eq!(first["items"][0]["kind"], "dispute");
+    assert_eq!(first["items"][1]["kind"], "refund");
+    assert!(first["items"][0].get("buyer").is_none());
+    let rest = site.get(&format!("{cases}&offset=20")).await;
+    assert_eq!(rest["total"], 21);
+    assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["items"][0]["id"], 1);
+    let invoices = site
+        .get("service/cases?staff=true&scope=invoices&q=buyer")
+        .await;
+    assert_eq!(invoices["total"], 1);
+    let invoice = &invoices["items"][0];
+    assert_eq!(invoice["id"], 22);
+    assert_eq!(invoice["buyer"], "Buyer A");
+    assert_eq!(invoice["invoice_total"], 12.5);
+    assert_eq!(invoice["unit"], "CNY");
+    assert_eq!(invoice["document"], "INV-1");
+    let read = |path: &str, token: &str| {
+        site.client
+            .get(format!("{}/api/service/cases{path}", site.root))
+            .bearer_auth(token)
+            .send()
+    };
+    for path in [
+        "/22?staff=true&scope=tickets",
+        "/1?staff=true&scope=invoices",
+        "?staff=true&scope=tickets&kind=invoice",
+    ] {
+        assert_eq!(read(path, &site.admin).await.unwrap().status(), 403);
+    }
+    let limited = value(read("?staff=true&scope=tickets", &support).await.unwrap()).await;
+    assert_eq!(limited["kinds"], json!(["ticket"]));
+    assert_eq!(limited["total"], 1);
+    assert_eq!(limited["items"][0]["id"], 24);
+    assert_eq!(
+        read("?staff=true&scope=invoices", &support)
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+}
+
+#[tokio::test]
 async fn tickets_filter_by_title_status_and_unread_before_pagination() {
     let (site, token) = team_member_fixture().await;
     let url = |path: &str| format!("{}/api/service/cases{path}", site.root);

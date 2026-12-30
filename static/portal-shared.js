@@ -512,6 +512,9 @@
     cacheRead: "M20 6c0 4-16 4-16 0s16-4 16 0Zm0 0v5M4 6v11c0 2 3 3 6 3M4 11.5q1 2.5 7 2.5m11 3h-8m3-3-3 3 3 3",
     cacheWrite: "M20 6c0 4-16 4-16 0s16-4 16 0Zm0 0v5M4 6v11c0 2 3 3 6 3M4 11.5q1 2.5 7 2.5m3 3h8m-3-3 3 3-3 3",
     clock: "M21.3 12a9.3 9.3 0 1 1-18.6 0 9.3 9.3 0 1 1 18.6 0ZM12 6.5v6l3.7 2.1",
+    swap: "M3 8h17l-4.5-4.5M21 16H4l4.5 4.5",
+    plus: "M12 4v16M4 12h16",
+    broom: "M9 10V3h6v7M5 10h14v4H5zM6 14l-2 7h16l-2-7M10 17l-1 4M14 17l1 4",
     refresh: "M20.5 9A9 9 0 0 0 5 6.5L3.5 9m0-5v5h5m-5 6A9 9 0 0 0 19 17.5l1.5-2.5m0 5v-5h-5",
     bolt: "M14 2 4 14h7l-1 8 10-12h-7Z",
     dollar: "M17 7q-1-2-5-2-5 0-5 3.5c0 5 10 2 10 7q0 3.5-5 3.5-4 0-5.5-2.5M12 2v20",
@@ -1407,8 +1410,8 @@
     ["proxies", "代理池", "network", "运行管理", "管理代理地址、有效期和连通性，核对账号绑定"],
     ["customers", "客户与密钥", "user", "业务处理", "查询客户与密钥状态，申请冻结或恢复账号"],
     ["requests", "操作复核", "doc", "业务处理", "跟踪申请结果，敏感操作需要另一名管理员确认"],
-    ["funds", "钱包与结算", "wallet", "业务处理", "按账户或请求核对资金，查看预占、结算及资金申请"],
-    ["desk", "工单与售后", "doc", "业务处理", "按职责查看待办、核实客户诉求和处理凭据"],
+    ["desk", "工单", "headset", "业务处理", "处理客户咨询、退款和售后问题"],
+    ["invoices", "发票", "invoice", "业务处理", "查看开票申请、处理进度和历史票据"],
     ["finance", "订单核对", "wallet", "业务处理", "只读查看订单与已完成金额，按币种分别汇总"],
     ["staff", "团队成员", "users", "平台管理", "查看平台成员，为已有账号分配岗位"],
     ["terms", "注册协议", "doc", "平台管理", "新注册用户须同意生效版本。已同意的协议保留原文"],
@@ -1424,15 +1427,15 @@
     { key: "official-pricing", label: "官方定价", icon: "tag", group: "运行管理", description: "维护厂商标准价格，查看绑定和调价影响" },
     { key: "logs", label: "调用记录", icon: "doc", group: "运行管理", description: "从请求结果定位模型、用户与计费明细" },
     { key: "users", label: "用户管理", icon: "user", group: "访问与计费", description: "查找用户,管理分组、状态与账户余额" },
+    { key: "api-keys", label: "API Key 管理", icon: "key", group: "访问与计费", description: "按用户管理 API 密钥、有效期与调用限制" },
     { key: "groups", label: "用户分组", icon: "users", group: "访问与计费", description: "定义模型范围、访问限制与计费策略" },
     { key: "catalog", label: "商品与收银", icon: "subscription", group: "交易与财务", description: "发布服务和套餐版本，配置收款和订单规则" },
     { key: "referrals", label: "邀请返利", icon: "gift", group: "访问与计费", description: "设置邀请奖励与充值比例，核对消费分成与入账" },
-    { key: "ledger", label: "余额流水", icon: "invoice", group: "交易与财务", description: "核对入账、扣费和变动后余额" },
-    { key: "trade", label: "订单与订阅", icon: "subscription", group: "交易与财务", description: "核对收款、履约、异常回款和订阅用量" },
+    { key: "trade", label: "订单管理", icon: "subscription", group: "交易与财务", description: "核对收款、履约、异常回款和订阅用量" },
     { key: "governance", label: "通用设置", icon: "gear", group: "后台设置", description: "管理站点资料" },
     { key: "announcements", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
     { key: "invites", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },
-    { key: "codes", label: "兑换码管理", icon: "gift", group: "交易与财务", description: "核对兑换用户、使用时间与对应流水" },
+    { key: "codes", label: "兑换码", icon: "gift", group: "交易与财务", description: "核对兑换用户、使用时间与对应流水" },
     { key: "plugins", label: "插件商城", icon: "puzzle", group: "站点运营", description: "反代渠道、共享 Key 和部署插件" },
     { key: "settings", label: "系统设置", icon: "gear", group: "站点运营", description: "查看配置状态，管理注册、奖励、支付、发信与备份" },
   ];
@@ -1451,11 +1454,10 @@
       const item = SETTINGS_NAV.find(n => n.key === key);
       return {...item, key:item.target};
     };
-    const ops = (tab, label, params) => {
+    const ops = (tab, label) => {
       const item = tools.find(n => n.tab === tab);
       if (!item) return;
-      return {...item, label:label || item.label, alias:item.label,
-        key:params ? item.key + "&" + new URLSearchParams(params) : item.key};
+      return {...item, label:label || item.label, alias:item.label};
     };
     const pages = [];
     function group(group, groupIcon, rows) {
@@ -1467,7 +1469,7 @@
       }
     }
     group("工作空间", "overview", [
-      ["工作台", admin("stats","运营概览"), ops("desk","待办事项",{kind:"sources"})],
+      ["工作台", admin("stats","运营概览")],
     ]);
     group("模型与商品", "cube", [
       ["", admin("models","模型与价格")],
@@ -1476,19 +1478,22 @@
     ]);
     group("客户中心", "users", [
       ["", ops("customers","客户与密钥")],
-      ["用户中心", admin("users","用户列表"), admin("invites"), admin("referrals")],
+      ["用户中心", admin("users","用户列表"), admin("invites")],
+      ["", admin("api-keys")],
+      ["", admin("referrals")],
     ]);
     group("调用与用量", "bars", [
       ["调用记录", admin("logs","调用日志"), admin("logs","异常调用","errors"), admin("logs","模型调用分析","analysis")],
       ["", setting("inspect")],
     ]);
     group("交易与财务", "wallet", [
-      ["充值与收款", admin("trade","收款订单"), admin("trade","异常回款","unmatched"), ops("finance")],
+      ["订单管理", admin("trade","收款订单"), admin("trade","异常回款","unmatched"), ops("finance")],
       ["订阅管理", admin("trade","客户订阅","subscriptions")],
-      ["钱包与额度", admin("ledger","钱包与流水"), admin("codes"), ops("funds")],
+      ["", admin("codes")],
+      ["", ops("invoices")],
     ]);
     group("客户服务", "headset", [
-      ["客户支持", ops("desk","工单与售后")],
+      ["", ops("desk")],
     ]);
     group("模型部署", "layers", [
       ["", admin("pool")],

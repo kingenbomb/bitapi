@@ -195,7 +195,7 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
     let fields = if staff {
         "a.denied"
     } else {
-        "s.group_id signup_group,s.limits signup_limits,g.id effective_id,g.concurrency_limit,
+        "s.group_id signup_group,s.limits signup_limits,g.id effective_id,g.concurrency_limit,lim.concurrent,
          (SELECT max(id) FROM staff_requests WHERE target_id=p.id AND state='approved') prior"
     };
     let (effective, joins) = if staff {
@@ -203,7 +203,8 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
     } else {
         (
             format!(", {}", keys::EFFECTIVE_GROUPS),
-            "LEFT JOIN signup_defaults s ON s.user_id=p.id LEFT JOIN effective e ON e.id=p.id LEFT JOIN groups g ON g.id=e.gid",
+            "LEFT JOIN signup_defaults s ON s.user_id=p.id LEFT JOIN signup_limits lim ON lim.user_id=p.id
+             LEFT JOIN effective e ON e.id=p.id LEFT JOIN groups g ON g.id=e.gid",
         )
     };
     let list = rows(
@@ -248,7 +249,8 @@ fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value
             let mail = text(&u["email"]);
             let (local, domain) = mail.split_once('@').unwrap_or(("", ""));
             let mut item = json!({"id":uid,"email":format!("{}***@{}",local.chars().take(2).collect::<String>(),domain),
-                "concurrency":u["concurrency_limit"],"group_id":u["effective_id"],"status":u["status"],"keys":keys,
+                "concurrency":keys::effective_concurrency(&u["concurrency_limit"], &u["concurrent"]),
+                "group_id":u["effective_id"],"status":u["status"],"keys":keys,
                 "signup_group":u["signup_group"],"signup_limits":decode(&u["signup_limits"],Value::Null),
                 "eligible":u["role"]=="user"&&decode(&u["profiles"],json!([]))==json!([])&&uid!=actor,"version":version});
             portal::preserve_large_ids(&mut item, &["id", "group_id", "signup_group"]);

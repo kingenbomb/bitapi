@@ -44,19 +44,32 @@
 
   const isRecord = value => value && typeof value === "object" && !Array.isArray(value);
   const logIds = ["id", "user_id", "api_key_id", "ledger_id", "upstream_account_id"];
+  const checkinField = col => ["email", "remark", "t"].includes(col.key);
 
   P.UI.checkUsagePage = (usage, site, limit, offset) => {
     const records = site ? usage?.logs : usage?.recent;
     const models = usage?.summary?.by_model;
+    const count = site ? usage?.checkin_count ?? 0 : 0;
     if (!Number.isSafeInteger(usage?.total) || usage.total < 0 ||
-        usage.limit !== limit || usage.offset !== offset || usage.totals?.requests !== usage.total ||
+        !Number.isSafeInteger(count) || count < 0 || count > usage.total ||
+        usage.limit !== limit || usage.offset !== offset || usage.totals?.requests !== usage.total - count ||
+        !Array.isArray(records) ||
         records?.length !== Math.min(limit, Math.max(0, usage.total - offset)) ||
         (!site && (!Array.isArray(models) ||
           models.some(m => !isRecord(m) || (m.model !== null && typeof m.model !== "string"))))) {
       throw new Error("调用记录响应不完整，请重试");
     }
-    P.restoreRowIds(records, logIds);
-    for (const row of records) {
+    // 签到和调用各有自己的编号空间。仅前者使用带前缀的行键。
+    const checkins = records.filter(r => r?.record_type === "checkin");
+    const calls = checkins.length ? records.filter(r => r?.record_type !== "checkin") : records;
+    P.restoreRowIds(checkins, ["user_id", "ledger_id"]);
+    if (checkins.length > count || calls.length > usage.totals.requests ||
+        checkins.some(r => r.user_id == null || r.ledger_id == null || r.id !== "checkin:" + r.ledger_id ||
+          !Number.isFinite(r.ledger_amount) || !Number.isFinite(r.created_at))) {
+      throw new Error("签到记录响应不完整，请重试");
+    }
+    P.restoreRowIds(calls, logIds);
+    for (const row of calls) {
       const snapshot = row.pricing_snapshot;
       if (typeof snapshot?.group_id === "number") P.restoreRecordIds(snapshot, ["group_id"]);
     }
@@ -67,7 +80,7 @@
   P.UI.useUsageQuery = ({ site = false, params, rows, total, validate, apply, position }) => {
     const endpoint = site ? "/admin/usage" : "/usage";
     const page = ref(position?.page ?? 1), pageSize = ref(position?.size ?? (site ? 50 : 20)), detail = ref(null);
-    const submitted = Vue.shallowRef(null), completed = Vue.shallowRef(null);
+    const submitted = Vue.shallowRef(null), completed = Vue.shallowRef(null), checkinCount = ref(0);
     let active, keyRequest;
     const { currentSession } = P.usePageSession(() => {
       active?.controller.abort();
@@ -76,6 +89,7 @@
       detail.value = null;
       rows.value = [];
       total.value = 0;
+      checkinCount.value = 0;
     });
     const submittedRid = computed(() => submitted.value?.request_id ?? "");
     // 日志筛选用空值表示全部，"all" 可以是实际的模型名、关键词或请求 ID。
@@ -149,6 +163,7 @@
       const { filters, usage, keys } = result;
       apply(usage, keys, filters);
       total.value = usage.total;
+      checkinCount.value = site ? usage.checkin_count ?? 0 : 0;
       completed.value = filters;
     });
     const query = () => {
@@ -170,7 +185,7 @@
       const rid = completed.value.request_id;
       return rid && rows.value[0]?.rid === rid ? rows.value[0] : null;
     });
-    const canUse = row => currentSession() && ready.value && rows.value.includes(row);
+    const canUse = row => currentSession() && ready.value && !row?.checkin && rows.value.includes(row);
     const openDetail = row => {
       if (canUse(row)) detail.value = row;
     };
@@ -181,14 +196,16 @@
       if (canUse(row)) P.msg.warning("该记录没有" + title);
     };
     const exporting = ref(false);
-    const exportDisabled = computed(() => !ready.value || exporting.value || (site && !total.value));
+    const exportDisabled = computed(() => !ready.value || exporting.value ||
+      (site && total.value === checkinCount.value));
     const exportCsv = async () => {
       if (!currentSession() || exportDisabled.value) return;
       // 查询归页面所有，已经发起的下载可以跨页完成，但不能跨会话。
       const signal = P.sessionSignal(), owns = P.captureSession();
       exporting.value = true;
       try {
-        const url = endpoint + "/export.csv" + encode(completed.value);
+        const { include_checkins, ...callFilters } = completed.value;
+        const url = endpoint + "/export.csv" + encode(callFilters);
         await P.download(url, site ? "site-usage.csv" : "usage.csv", { signal });
         if (!signal.aborted && owns()) P.msg.success("已按点击导出时的筛选条件生成 CSV，单次最多 10,000 条");
       } catch (e) {
@@ -197,7 +214,7 @@
         exporting.value = false;
       }
     };
-    return { ...state, reload, page, pageSize, jump, resize, query, submittedRid, pending, ready,
+    return { ...state, reload, page, pageSize, jump, resize, query, submittedRid, pending, ready, checkinCount,
       detail, exactMatch, openDetail, copyId, copyRid: () => copyId(detail.value),
       copyUpstream: () => copyId(detail.value, true), exporting, exportDisabled, exportCsv };
   };
@@ -229,7 +246,7 @@
   function endpoint(label,path) {
     return h("span",{class:"log-path"},[h("span",label),h("span",{title:path||"",class:"usage-ellipsis"},path||"—")]);
   }
-  P.usageColumns = (open,user,ready,copyId) => {
+  P.usageColumns = (open,user,ready,copyId,withCheckins=false) => {
     const c=Object.fromEntries(originalColumns(open,user).map(col=>[col.key,col]));
     const showDetail = c.detail.render;
     c.detail.render = row => ready?.value === false ? "—" : showDetail(row);
@@ -246,8 +263,12 @@
       badge(policy[r.policy]||P.MODE[r.mode]||r.mode,"billing"))});
     if(user) Object.assign(c.email,{title:"用户 / ID",width:162,render:r=>P.stack(
       h("button",{class:"admin-identity",onClick:()=>user(r),title:r.email},(r.display||r.email.split("@")[0])+" #"+r.userId),r.email)});
-    return [
-      ...(user?[c.email]:[]), c.key, c.model, c.end,
+    const columns = [
+      ...(user?[c.email]:[]),
+      ...(withCheckins?[{title:"备注信息",key:"remark",width:144,render:r=>r.checkin
+        ? P.stack("用户签到", h("strong",{style:{color:"var(--console-positive)"}},(r.reward>0?"+":"")+usageAmount(r.reward)))
+        : "—"}]:[]),
+      c.key, c.model, c.end,
       ...(user?[{title:"上游账号 / 渠道",key:"channel",width:146,render:r=>P.stack(r.accountName,r.channel||"—")}]:[]),
       c.i,c.ms,c.cost,
       {title:"分组",key:"group",width:90,render:r=>r.group?usageHint(r.group,badge(r.group,"group")):"—"},
@@ -260,10 +281,14 @@
       c.ip,{title:"User-Agent",key:"user_agent",width:235,render:r=>h("span",{class:"log-agent",title:r.agent||""},r.agent||"—")},
       {title:"推理强度",key:"effort",width:94,render:r=>r.effort||"—"},c.mode,c.detail,
     ];
+    if (!withCheckins) return columns;
+    return columns.map(col=>checkinField(col) ? col : {
+      ...col,render:r=>r.checkin ? "—" : col.render(r),
+    });
   };
 
   // Keep just field keys and sizes in this browser. Never persist cell values.
-  P.UI.usageLayout = (columns,site=false) => {
+  P.UI.usageLayout = (columns,site=false,checkinsOnly) => {
     const key="bitapi_admin_columns_"+(site?"logs-maas":"personal-usage");
     const fields=columns.map(c=>c.key);
     const defs=new Map(columns.map(c=>[c.key,c]));
@@ -274,6 +299,9 @@
       const data=JSON.parse(localStorage.getItem(key));
       if(data) {
         const order=Array.isArray(data.order)?data.order:[];
+        if (defs.has("remark") && !order.includes("remark") && order.includes("email")) {
+          order.splice(order.indexOf("email")+1,0,"remark");
+        }
         settings.value.order=[...new Set([...order.filter(k=>defs.has(k)),...fields])];
         const hidden=Array.isArray(data)?data:data.hidden;
         if(Array.isArray(hidden))settings.value.hidden=fields.filter(k=>k!=="detail"&&hidden.includes(k));
@@ -338,7 +366,7 @@
     const options=computed(()=>settings.value.order.map(k=>({
       key:k,label:defs.get(k).title,shown:!settings.value.hidden.includes(k),width:size(k),min:bounds(k,0)
     })));
-    const cols=computed(()=>options.value.filter(o=>o.shown).map((o,index,shown)=>({
+    const cols=computed(()=>options.value.filter(o=>checkinsOnly?.value ? checkinField(o) : o.shown).map((o,index,shown)=>({
       ...defs.get(o.key),minWidth:undefined,width:o.width,label:o.label,title:()=>header(o.key,o.label),
       fixed:o.key==="detail"&&index===shown.length-1?"right":undefined,
     })));
@@ -382,15 +410,15 @@
 
   const UsageTable = {
     components:{ LogField:({col,row})=>col.render(row) },
-    props:{ rows:Array, cols:Array, width:Number, rowClass:Function }, emits:["reset"],
-    setup:() => ({narrow:P.narrow}),
+    props:{ rows:Array, cols:Array, width:Number, rowClass:Function, emptyText:String }, emits:["reset"],
+    setup:props => ({narrow:P.narrow, checkinCols:computed(()=>props.cols.filter(checkinField))}),
     template:`
-<n-empty v-if="!rows.length" description="没有匹配的调用记录">
+<n-empty v-if="!rows.length" :description="emptyText || '没有匹配的调用记录'">
   <template #extra><n-button @click="$emit('reset')">清空筛选</n-button></template>
 </n-empty>
 <div v-else-if="narrow" class="usage-list usage-table">
   <article v-for="r in rows" :key="r.id" :class="rowClass(r)">
-    <div v-for="col in cols" :key="col.key" class="log-mobile-field">
+    <div v-for="col in (r.checkin ? checkinCols : cols)" :key="col.key" class="log-mobile-field">
       <span>{{col.label}}</span><div><LogField :col="col" :row="r"/></div>
     </div>
   </article>

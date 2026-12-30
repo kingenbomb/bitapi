@@ -197,8 +197,9 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
         );
     }
     let prices = exact_prices(c, model)?;
-    let links = pricing::list(c)?.links;
-    for (target, source) in links {
+    let book = pricing::list(c)?;
+    let pricing_version = book.version();
+    for (target, source) in book.links {
         if target == model || source == model {
             let link = json!([target, source]).to_string();
             hash.update(&link);
@@ -226,7 +227,7 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
     let details = details.finalize();
     let details_version = format!("details-{}", hex::encode(details));
     if details_only {
-        return Ok(json!({"details_version":details_version}));
+        return Ok(json!({"details_version":details_version,"pricing_version":pricing_version}));
     }
     hash.update(json!([options, prices, references, policies[model]["revision"]]).to_string());
     hash.update(details);
@@ -235,7 +236,7 @@ fn bindings_in(c: &Connection, model: &str, details_only: bool) -> Result<Value>
     }
     Ok(
         json!({"channels":options,"groups":groups,"prices":prices.len(),"references":references,"rename_locked":rename_locked,
-        "details_version":details_version,
+        "details_version":details_version,"pricing_version":pricing_version,
         "version":hex::encode(hash.finalize()),"revision":int(&policies[model]["revision"])}),
     )
 }
@@ -245,22 +246,32 @@ fn matches_binding_version(
     model: &str,
     expected: &Value,
     details_only: bool,
+    pricing_change: Option<&Value>,
 ) -> Result<bool> {
     let Some(expected) = expected.as_str() else {
         return Ok(false);
     };
-    if expected.starts_with("details-") {
-        return Ok(details_only && expected == bindings_in(c, model, true)?["details_version"]);
-    }
     // An unprefixed value can be a full confirmation or a legacy details
     // digest. Both are computed by a single pass through the bound keys.
-    let both = bindings_in(c, model, false)?;
+    let abbreviated = expected.starts_with("details-");
+    if abbreviated && !details_only {
+        return Ok(false);
+    }
+    let both = bindings_in(c, model, abbreviated)?;
+    // Confirm the entire price book before a rename can change any prices or
+    // links. A model's own details version doesn't cover the other targets.
+    if pricing_change.is_some_and(|change| change["version"] != both["pricing_version"]) {
+        return Err(Error::conflict("价格或定价绑定已变化，请重新打开模型"));
+    }
+    if abbreviated {
+        return Ok(expected == both["details_version"]);
+    }
     Ok(both["version"] == expected
         || (details_only
             && text(&both["details_version"]).strip_prefix("details-") == Some(expected)))
 }
 
-fn record(
+pub(super) fn record(
     c: &Connection,
     name: &str,
     uid: i64,
@@ -684,7 +695,7 @@ pub(crate) fn change_key(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
         if !pool::supports_account_edits(&decode(&row["secret"], Value::Null))
             || !meta["shared_by"].is_null()
             || (b.get("channel").is_some() && b["channel"] != row["channel"])
-            || !matches_binding_version(tx, name, &b["version"], true)?
+            || !matches_binding_version(tx, name, &b["version"], true, None)?
             || b["expected_model_routes"] != meta["model_routes"]
         {
             return Err(Error::conflict("Key 或模型已变化，请重新读取"));
@@ -842,25 +853,17 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
     let rename = from != name;
     let route_edits = changes(b, "route_changes")?;
     let group_edits = changes(b, "group_changes")?;
+    let pricing_change = b.get("pricing_change");
+    if pricing_change.is_some() && b.get("official_binding").is_some() {
+        return Err(Error::bad("请勿同时提交模型定价与独立官方价绑定"));
+    }
     if !channels::valid_model(from) || !channels::valid_model(name) || !b["revision"].is_i64() {
         return Err(Error::bad("请检查模型 ID 和版本"));
     }
     write(c, |tx| {
         let rules = channels::policies(tx)?;
         let channels = channels::load(tx)?;
-        let catalog = rules
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(_, p)| p["deleted"] != true)
-            .map(|(id, _)| id.as_str())
-            .chain(channels.iter().flat_map(|ch| {
-                ch["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-            }));
+        let catalog = model_names(&rules, &channels);
         let exists = |id: &str| catalog.clone().any(|m| m == id);
         if (rename || creating) && exists(name) {
             return Err(Error::conflict("模型 ID 已存在，请直接编辑"));
@@ -875,12 +878,14 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         if (rename
             || !route_edits.is_empty()
             || !group_edits.is_empty()
+            || pricing_change.is_some()
             || b.get("version").is_some())
             && !matches_binding_version(
                 tx,
                 if creating { "" } else { from },
                 &b["version"],
                 !creating && !rename && route_edits.is_empty() && group_edits.is_empty(),
+                pricing_change,
             )?
         {
             return Err(Error::conflict(
@@ -912,6 +917,16 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         if let Some(binding) = b.get("official_binding") {
             pricing::official::apply_global(tx, uid, name, binding)?;
             summary.push(format!("绑定官方定价 {}", text(&binding["official_model"])));
+        }
+        if let Some(change) = pricing_change {
+            let updated = pricing::save_model_prices(
+                tx,
+                uid,
+                name,
+                change,
+                catalog.filter(|id| *id != from && rules[*id]["deleted"] != true),
+            )?;
+            summary.push(format!("更新 {updated} 个模型的定价"));
         }
         if rename {
             for (id, p) in rules.as_object().unwrap() {
@@ -957,4 +972,159 @@ pub(crate) fn change(c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         }
         Ok(json!({"ok":true,"revision":id}))
     })
+}
+
+#[cfg(test)]
+mod model_price_tests {
+    use super::*;
+
+    fn request(body: Value) -> Call {
+        Call {
+            method: if body.get("original_model").is_some() {
+                "PUT"
+            } else {
+                "POST"
+            }
+            .into(),
+            path: "/api/admin/models".into(),
+            q: Default::default(),
+            headers: Default::default(),
+            ip: [127, 0, 0, 1].into(),
+            body,
+            models: vec![],
+            session_uid: None,
+            audio: None,
+            image_edit: None,
+            upstream_ws: None,
+        }
+    }
+
+    #[test]
+    fn model_and_exact_prices_share_the_snapshot_and_transaction() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("../schema.sql"))?;
+        let group = 9_007_199_254_740_993_i64;
+        c.execute("INSERT INTO groups(id,name) VALUES (?,'test')", [group])?;
+        record(
+            &c,
+            "second",
+            1,
+            &Value::Null,
+            Some(&json!({"published":true})),
+        )?;
+        c.execute(
+            "INSERT INTO model_pricing(model_pattern,input_price) VALUES ('s*',1)",
+            [],
+        )?;
+        let fresh = bindings(&c, "")?;
+        let mut body = json!({"model":"first","revision":0,"published":true,"version":fresh["version"],
+            "pricing_change":{"version":fresh["pricing_version"],"models":["first","second"],"rule":{
+                "model_pattern":"first","group_id":group.to_string(),"billing_mode":"token","input_price":2,"output_price":4}}});
+        let rev = change(&c, &request(body.clone()), 2)?["revision"].clone();
+        let book = pricing::list(&c)?;
+        assert_eq!(book.rules.len(), 3);
+        assert_eq!(
+            num(&pricing::rate(&c, &book, "second", 1)?["input_price"]),
+            1.
+        );
+        for model in ["first", "second"] {
+            assert_eq!(
+                num(&pricing::rate(&c, &book, model, group)?["input_price"]),
+                2.
+            );
+        }
+        let snapshot = bindings(&c, "first")?;
+        body["revision"] = rev;
+        body["original_model"] = json!("first");
+        body["version"] = snapshot["details_version"].clone();
+        body["pricing_change"]["version"] = snapshot["pricing_version"].clone();
+        body["pricing_change"]["rule"]["input_price"] = json!(5);
+        // Only the second model changed. The edited model's version is still current.
+        c.execute(
+            "UPDATE model_pricing SET input_price=10 WHERE model_pattern='second'",
+            [],
+        )?;
+        assert_eq!(bindings(&c, "first")?["details_version"], body["version"]);
+        assert_eq!(
+            change(&c, &request(body.clone()), 2).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        let current = bindings(&c, "first")?;
+        let before = scalar(&c, "SELECT count(*) FROM catalog_changes", [])?;
+        body["model"] = json!("renamed");
+        body["version"] = current["version"].clone();
+        body["pricing_change"]["version"] = current["pricing_version"].clone();
+        body["pricing_change"]["models"][0] = json!("renamed");
+        body["pricing_change"]["rule"]["model_pattern"] = json!("renamed");
+        // Reference validation happens after both price writes and the rename.
+        body["replacement"] = json!("missing");
+        assert_eq!(
+            change(&c, &request(body.clone()), 2).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM catalog_changes", [])?,
+            before
+        );
+        assert_eq!(
+            bindings(&c, "first")?["pricing_version"],
+            current["pricing_version"]
+        );
+        body["replacement"] = Value::Null;
+        change(&c, &request(body), 2)?;
+        let final_prices = pricing::list(&c)?;
+        assert!(exact_prices(&c, "first")?.is_empty());
+        assert_eq!(final_prices.rules.len(), 3);
+        for model in ["renamed", "second"] {
+            assert_eq!(
+                num(&pricing::rate(&c, &final_prices, model, group)?["input_price"]),
+                5.
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn editing_an_alias_requires_detachment_and_never_overwrites_its_source() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("../schema.sql"))?;
+        for model in ["alias", "source"] {
+            record(&c, model, 1, &Value::Null, Some(&json!({"published":true})))?;
+        }
+        c.execute(
+            "INSERT INTO model_pricing(model_pattern,input_price) VALUES ('source',7)",
+            [],
+        )?;
+        c.execute("INSERT INTO catalog_changes(kind,target,actor_id,after_json,created_at) VALUES('price_link','alias',1,'\"source\"',1)",[])?;
+        let edit = |model: &str| -> Result<Value> {
+            let snapshot = bindings(&c, model)?;
+            Ok(
+                json!({"model":model,"original_model":model,"published":true,"revision":snapshot["revision"],
+                "version":snapshot["details_version"],"pricing_change":{"version":snapshot["pricing_version"],
+                "models":[model],"rule":{"model_pattern":model,"billing_mode":"token","input_price":4,"output_price":8}}}),
+            )
+        };
+        assert_eq!(
+            change(&c, &request(edit("source")?), 1).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        let mut body = edit("alias")?;
+        assert_eq!(
+            change(&c, &request(body.clone()), 1).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        body["pricing_change"]["rule"]["use_own_price"] = json!(true);
+        change(&c, &request(body), 1)?;
+        let book = pricing::list(&c)?;
+        assert!(book.links.is_empty());
+        assert_eq!(
+            num(&pricing::rate(&c, &book, "alias", 1)?["input_price"]),
+            4.
+        );
+        assert_eq!(
+            num(&pricing::rate(&c, &book, "source", 1)?["input_price"]),
+            7.
+        );
+        Ok(())
+    }
 }

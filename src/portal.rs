@@ -55,6 +55,10 @@ pub fn site(c: &Connection) -> Result<Value> {
 fn me(c: &Connection, u: &Value) -> Result<Value> {
     let g = keys::effective_group(c, u)?;
     let uid = int(&u["id"]);
+    let concurrency = keys::effective_concurrency(
+        &g["concurrency_limit"],
+        &keys::user_limits(c, uid)?["concurrent"],
+    );
     let permissions = staff::permissions(c, u)?;
     let login_email = scalar(
         c,
@@ -71,7 +75,7 @@ fn me(c: &Connection, u: &Value) -> Result<Value> {
         "login_email":login_email,"can_email":mail::can_notify(c, u)?,
         "display_name":text(&u["display_name"]),"avatar":text(&u["avatar"]),"aff_code":code.get("code").unwrap_or(&u["aff_code"]),
         "created_at":u["created_at"],"balance":u["balance"],"total_spent":u["total_spent"],"group":g["name"],
-        "concurrency_limit":g["concurrency_limit"],"has_password":!matches!(text(&u["password_hash"]),""|"oauth-only"),"totp_enabled":!text(&u["totp_secret"]).is_empty(),
+        "concurrency_limit":concurrency,"has_password":!matches!(text(&u["password_hash"]),""|"oauth-only"),"totp_enabled":!text(&u["totp_secret"]).is_empty(),
         "share_enabled":sharing::enabled(c)?});
     if let Some(login) = edition::current().login {
         login.profile(c, uid, &mut profile)?;
@@ -220,11 +224,13 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         (_, ["admin", "channels", tail @ ..]) => channels::handle(c, cx, tail, uid),
         (_, ["admin", "pricing", tail @ ..]) => pricing::handle(c, cx, uid, tail),
         (_, ["admin", "groups", tail @ ..]) => admin::groups(c, cx, tail, uid),
+        (_, ["admin", "users", user, "keys", tail @ ..]) => {
+            keys::admin::handle(c, cx, uid, user, tail)
+        }
         (_, ["admin", "users", tail @ ..]) => admin::users(c, cx, tail, uid),
         (_, ["admin", "proxy-pool", tail @ ..]) => proxies::handle(c, cx, tail),
 
         (_, ["admin", "pool", tail @ ..]) => pool::handle(app, c, cx, tail, uid),
-        ("GET", ["ops", "desk", "sources"]) => admin::sources(c, cx, u),
         (_, ["service", tail @ ..] | ["ops", "desk", tail @ ..]) => {
             if cx.method == "POST"
                 && (!cx.body["file"].is_null()
@@ -247,6 +253,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         ("POST", ["admin", "models", "options"]) => pricing::targets(c, &cx.body),
         ("GET", ["admin", "models", "bindings"]) => catalog::admin::bindings(c, cx.query("model")),
         ("PATCH", ["admin", "models", "key"]) => catalog::admin::change_key(c, &cx.body, uid),
+        ("PATCH", ["admin", "models", "order"]) => catalog::reorder(c, &cx.body, uid),
         ("DELETE", ["admin", "models"]) => catalog::admin::remove(c, &cx.body, uid),
         ("POST" | "PUT", ["admin", "models"]) => catalog::admin::change(c, cx, uid),
         ("GET", ["models"]) => {

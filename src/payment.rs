@@ -826,12 +826,13 @@ mod tests {
         call.q.insert("status".into(), "expired".into());
         let filtered = statements::orders(&c, &call, None)?;
         assert_eq!(filtered["orders"].as_array().unwrap(), &orders[2..]);
-        call.path = "/api/ops/desk/sources".into();
+        call.path = "/api/ops/commerce".into();
         call.q.clear();
-        call.q.insert("q".into(), "due".into());
-        let desk = admin::sources(&c, &call, &json!({"id":1,"role":"admin"}))?;
-        assert_eq!(desk["items"][0]["source"], "order");
-        assert_eq!(desk["items"][0]["state"], "expired");
+        call.q.insert("number".into(), "due".into());
+        let commerce = statements::commerce(&c, &call)?;
+        assert_eq!(commerce["total"], 1);
+        assert_eq!(commerce["items"][0]["out_trade_no"], "due");
+        assert_eq!(commerce["items"][0]["display_status"], "expired");
         assert_eq!(
             scalar(&c, "SELECT count(*) FROM orders WHERE status='pending'", [])?,
             3

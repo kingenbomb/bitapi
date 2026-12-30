@@ -95,7 +95,8 @@ test('report load', {skip: !process.env.BITAPI_LOAD_ROWS}, async t => {
     measurements.clear();
   }
   for (const route of ['admin/usage','admin/stats','admin/usage/metrics','admin/usage?request_id=history-99',
-    'admin/usage?model=demo-2','admin/usage?end_reason=failed','ops/customers','ops/requests','ops/staff','ops/desk/sources',
+    'admin/usage?model=demo-2','admin/usage?end_reason=failed','ops/customers','ops/requests','ops/staff',
+    'service/cases?staff=true&scope=tickets','service/cases?staff=true&scope=invoices',
     'admin/users?include_activity=true&include_context=true','admin/channels','admin/ledger/records',
     'overview','usage?range=all','usage/cache?range=all','usage/live','wallet','wallet?query=history-5','keys','billing','orders',
     'ops/finance','ops/funds','admin/usage/cache?range=week','admin/usage?limit=1']) {

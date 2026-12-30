@@ -103,7 +103,7 @@ GPT 原生请求维持 `store:false`。OpenAI 的 [请求 ID](https://developers
 - 管理端从 `GET /api/admin/groups/{id}/bindings` 读账号和用户，保存分组时用 `account_ids`、`key_user_ids` 设置关联。编辑时提交 `expected_account_ids` 和 `expected_key_user_ids` 核验原绑定。停用的专属组不能新增授权。
 - 所有分组只使用明确绑定的上游账号。未绑定账号的组没有模型，未分组账号不向用户组提供模型。账号的模型映射变更后自动生效。旧的 `groups.supported_models` 保留用于兼容，不参与访问判断。模型的分组开关、密钥自身限制、上架状态及有效定价仍须满足。从分组中移除最后一个绑定会暂停该账号。
 - 「分组管理」可按渠道批量选择，也可以逐个搜索账号。`GET /api/admin/groups/accounts` 返回渠道及账号数，传 `channel` 读取该渠道当前的全部账号摘要。保存 `account_ids` 时带上原始 `expected_account_ids`，按渠道选择不会自动绑定今后新增的账号。账号编辑器可用 `expected_group_ids` 校验原绑定。
-- 「分组管理」或「用户列表」可按用户设置专属倍率。创建或修改分组时，`user_rates` 用十进制用户编号作键，非负倍率作值。修改时提交完整映射和原值 `expected_user_rates`，省略 `user_rates` 保持不变，移除对应编号后恢复分组倍率。倍率不授予权限，专属组另通过 `key_user_ids` 授权。账号绑定、授权与倍率在同一次分组保存中生效，版本冲突返回 409。
+- 「分组管理」或「用户列表 → 编辑用户 → 专属分组」可按用户设置专属倍率。创建或修改分组时，`user_rates` 用十进制用户编号作键，非负倍率作值。修改时提交完整映射和原值 `expected_user_rates`，省略 `user_rates` 保持不变，移除对应编号后恢复分组倍率。倍率不授予权限，专属组另通过 `key_user_ids` 授权。账号绑定、授权与倍率在同一次分组保存中生效，版本冲突返回 409。
 - 登录后 `GET /api/keys` 的 `route_groups` 给出个人密钥可选组及模型。`POST /api/keys` 单把或批量创建均须指定一个 `route_group_id`。`PATCH /api/keys/{id}` 省略该字段保留原组，传 `null` 无效。账户分组和套餐不授予个人密钥权限。团队密钥跟随团队付款人的计费分组并复核其权限，不可改选。
 - 停用分组或撤销授权后，绑定密钥标记为 `group_revoked`，新请求被拒绝。升级时吊销的旧密钥状态为 `revoked`，无法查看原文或重新启用。用 `GET /api/models?api_key_id=…` 查询有效密钥的模型及价格。
 
