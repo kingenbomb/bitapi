@@ -55,7 +55,13 @@ fn defaults() -> Value {
         .filter(|s| methods().any(|v| v.0 == *s))
         .map(str::to_string)
         .collect();
-    let mut out = json!({"payment_enabled":true,"min_topup":opt("MIN_TOPUP","1").parse::<f64>().unwrap_or(1.),"epay_usd_rate":opt("EPAY_USD_RATE","7.2").parse::<f64>().unwrap_or(7.2),"payment_providers":active,"site_url":opt("SITE_URL","http://127.0.0.1:8181")});
+    let mut out = json!({
+        "payment_enabled": true,
+        "min_topup": opt("MIN_TOPUP", "1").parse::<f64>().unwrap_or(1.),
+        "epay_usd_rate": opt("EPAY_USD_RATE", "7.2").parse::<f64>().unwrap_or(7.2),
+        "payment_providers": active,
+        "site_url": crate::config::default_site_url()
+    });
     for p in edition::current().payments {
         p.defaults(&mut out);
     }

@@ -112,7 +112,8 @@ fn endpoints(c: &Connection, b: &Value) -> Result<Value> {
 }
 fn defaults() -> Value {
     let mut defaults = json!({"invite_rewards":referrals::fixed_defaults(),"share_rewards":sharing::defaults(),
-        "site_url":opt("SITE_URL","http://127.0.0.1:8181"),"mail_enabled":!matches!(opt("MAIL_ENABLED","true").to_lowercase().as_str(),"0"|"false"|"off"),
+        "site_url": crate::config::default_site_url(),
+        "mail_enabled": crate::config::default_mail_enabled(),
         "signup_bonus":0,"signup_concurrency":0,"signup_rpm":0,"email_domains":["qq.com","gmail.com"],"registration_closed":false,
         "default_output_tokens":crate::wallet::DEFAULT_OUTPUT_TOKENS,
         "require_invite":true,"disabled_channels":[],"checkin_min":0.01,"checkin_max":0.1,

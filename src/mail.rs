@@ -41,10 +41,17 @@ pub fn address(s: &str) -> Result<Address> {
         .map_err(|_| Error::bad("无效的邮箱地址"))
 }
 pub fn config(c: &Connection) -> Result<Value> {
-    let mut data = json!({"mail_enabled":!matches!(opt("MAIL_ENABLED","true").to_lowercase().as_str(),"0"|"false"|"off"),
-        "smtp_port":opt("SMTP_PORT","465").parse::<u16>().unwrap_or(465),"smtp_security":opt("SMTP_SECURITY","ssl"),
-        "smtp_host":opt("SMTP_HOST",""),"smtp_user":opt("SMTP_USER",""),"smtp_pass":opt("SMTP_PASS",""),
-        "smtp_from":opt("SMTP_FROM",""),"smtp_from_name":opt("SMTP_FROM_NAME",""),"site_url":opt("SITE_URL","http://127.0.0.1:8181")});
+    let mut data = json!({
+        "mail_enabled": crate::config::default_mail_enabled(),
+        "smtp_port": opt("SMTP_PORT", "465").parse::<u16>().unwrap_or(465),
+        "smtp_security": opt("SMTP_SECURITY", "ssl"),
+        "smtp_host": opt("SMTP_HOST", ""),
+        "smtp_user": opt("SMTP_USER", ""),
+        "smtp_pass": opt("SMTP_PASS", ""),
+        "smtp_from": opt("SMTP_FROM", ""),
+        "smtp_from_name": opt("SMTP_FROM_NAME", ""),
+        "site_url": crate::config::default_site_url()
+    });
     for (key, val) in data.as_object_mut().unwrap() {
         *val = setting(c, key, val.clone())?;
     }
@@ -85,18 +92,6 @@ pub fn valid(key: &str, v: &Value) -> bool {
         }
         "smtp_user" | "smtp_pass" | "smtp_from_name" => {
             v.is_string() && s.len() <= 2048 && !s.contains(['\r', '\n'])
-        }
-        "site_url" => {
-            v.is_string()
-                && (s.is_empty()
-                    || url::Url::parse(s).is_ok_and(|u| {
-                        matches!(u.scheme(), "http" | "https")
-                            && u.has_host()
-                            && u.username().is_empty()
-                            && u.password().is_none()
-                            && u.query().is_none()
-                            && u.fragment().is_none()
-                    }))
         }
         _ => false,
     }
