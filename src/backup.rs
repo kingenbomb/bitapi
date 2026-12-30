@@ -2,7 +2,6 @@
 use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::{OpenFlags, backup::StepResult};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -47,7 +46,7 @@ impl Store {
         } else {
             PathBuf::from(output)
         };
-        let digest = hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let digest = crate::sha256_hex(path.as_os_str().as_encoded_bytes());
         let prefix = format!("bitapi-rust-{}-", &digest[..16]);
         let interval = int(&setting(c, "backup_interval", json!(86400))?);
         let keep = int(&setting(c, "backup_keep", json!(7))?).max(0) as usize;

@@ -99,7 +99,7 @@ impl KeyCatalog {
             channels::filter_deleted(&mut ch, &rules);
             ch["model_version"] = json!(model_version(&ch));
             let paused = channels::paused_models(&ch, &rules, &name);
-            ch["paused_version"] = json!(privacy::digest(&paused.to_string()));
+            ch["paused_version"] = json!(crate::sha256_hex(paused.to_string()));
             self.channels.insert(name, Some(ch));
         }
         Ok(())

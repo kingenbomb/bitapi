@@ -61,7 +61,7 @@ fn version(row: &Value, channel: Option<&Value>) -> String {
         obj["model_version"] = ch["model_version"].clone();
         obj["paused_version"] = ch["paused_version"].clone();
     }
-    privacy::digest(&obj.to_string())
+    crate::sha256_hex(obj.to_string())
 }
 fn kind(row: &Value) -> &'static str {
     if row["kind"] == "apikey" {

@@ -238,7 +238,7 @@ fn save(
         if !replace {
             return Ok((id, "skipped"));
         }
-        if flow.is_some_and(|f| f.previous != privacy::digest(text(&row["secret"]))) {
+        if flow.is_some_and(|f| f.previous != crate::sha256_hex(text(&row["secret"]))) {
             return Err(Error::conflict("账号已变更，请重新授权"));
         }
         let old = unpack(app, &row)?;
@@ -410,7 +410,7 @@ pub(crate) fn start(app: &App, c: &Connection, b: &Value, actor: i64) -> Result<
             state,
             verifier,
             account: id,
-            previous: privacy::digest(text(&previous["secret"])),
+            previous: crate::sha256_hex(text(&previous["secret"])),
             proxy: pid,
             expires,
         },

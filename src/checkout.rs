@@ -2,7 +2,6 @@
 use crate::storage::Connection;
 use crate::{db::*, subscriptions as plans, *};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const VERSION:&str="SELECT v.id,v.name,v.code,v.kind,v.spec,v.created_at,l.version_id=v.id AS current,l.revision,l.enabled,l.position
@@ -218,9 +217,7 @@ fn stamp(c: &Connection) -> Result<String> {
         .iter()
         .map(|r| json!([r["key"], r["value"]]))
         .collect::<Vec<_>>();
-    Ok(hex::encode(Sha256::digest(
-        serde_json::to_vec(&values).unwrap(),
-    )))
+    Ok(crate::sha256_hex(serde_json::to_vec(&values).unwrap()))
 }
 struct Terms {
     beneficiary: i64,

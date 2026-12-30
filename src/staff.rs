@@ -2,7 +2,6 @@
 use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 const PROFILES: &[(&str, &[&str])] = &[
     (
@@ -178,7 +177,7 @@ fn version_of(user: &Value, source: &Value, keys: &[Value]) -> String {
         source["revision"],
         user["revision"]
     ]);
-    format!("{:x}", Sha256::digest(data.to_string().replace(',', ", ")))
+    crate::sha256_hex(data.to_string().replace(',', ", "))
 }
 fn directory(c: &Connection, cx: &Call, actor: i64, staff: bool) -> Result<Value> {
     let q = cx.query("q").trim();

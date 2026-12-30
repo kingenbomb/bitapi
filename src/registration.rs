@@ -3,7 +3,6 @@ use crate::storage::Connection;
 use crate::{db::*, *};
 use rand::{Rng, rngs::OsRng};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 
 pub(crate) mod phone;
 
@@ -216,7 +215,7 @@ fn forgot(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
         .clamp(60, 86400);
     if let Some(uid) = user["id"].as_i64() {
         let token = auth::random(32);
-        let digest = hex::encode(Sha256::digest(token.as_bytes()));
+        let digest = crate::sha256_hex(token.as_bytes());
         let link = format!(
             "{}/portal#/reset?token={token}",
             required(&cfg, "site_url")?.trim_end_matches('/')
@@ -245,7 +244,7 @@ fn reset(app: &App, c: &Connection, b: &Value) -> Result<Value> {
     if !(16..=256).contains(&token.len()) || !(6..=128).contains(&pw.chars().count()) {
         return Err(Error::bad("请检查重置链接和密码"));
     }
-    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    let digest = crate::sha256_hex(token.as_bytes());
     let user = one(
         c,
         "SELECT u.email,u.id FROM password_resets p JOIN users u ON u.id=p.user_id WHERE p.token_hash=? AND p.used_at=0 AND p.expires_at>? AND u.status='active'",
@@ -302,7 +301,7 @@ pub fn bind(app: &App, c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
     mail_ready(c)?;
     limit(app, cx, "bind", &address, 10, 3)?;
     let code = format!("{:06}", OsRng.gen_range(0..1000000));
-    let digest = hex::encode(Sha256::digest(code.as_bytes()));
+    let digest = crate::sha256_hex(code.as_bytes());
     let at = now();
     let id = write(c, |tx| {
         if scalar(
@@ -330,7 +329,7 @@ pub fn bind(app: &App, c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
     Ok(json!({"ok":true,"sent":true}))
 }
 pub fn verify_binding(c: &Connection, b: &Value, uid: i64) -> Result<Value> {
-    let digest = hex::encode(Sha256::digest(required(b, "code")?.as_bytes()));
+    let digest = crate::sha256_hex(required(b, "code")?.as_bytes());
     let accepted = write(c, |tx| {
         let at = now();
         let v = one(

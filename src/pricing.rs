@@ -2,7 +2,6 @@ use crate::storage::Connection;
 use crate::{Call, Error, Result, calendar, db::*, int, now, num, required, text};
 use rusqlite::params;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -60,9 +59,7 @@ pub(crate) struct PriceBook {
 
 impl PriceBook {
     pub fn version(&self) -> String {
-        hex::encode(Sha256::digest(
-            serde_json::to_vec(&(&self.rules, &self.links)).expect("JSON"),
-        ))
+        crate::sha256_hex(serde_json::to_vec(&(&self.rules, &self.links)).expect("JSON"))
     }
 
     fn source<'a>(&'a self, model: &'a str) -> Result<&'a str> {
@@ -1336,9 +1333,7 @@ fn removal(c: &Connection, book: &PriceBook, b: &Value) -> Result<(BTreeSet<i64>
         book,
         &crate::channels::load(c)?,
     )?;
-    let version = hex::encode(Sha256::digest(
-        serde_json::to_vec(&(catalog, &ids)).expect("JSON"),
-    ));
+    let version = crate::sha256_hex(serde_json::to_vec(&(catalog, &ids)).expect("JSON"));
     Ok((ids, version))
 }
 

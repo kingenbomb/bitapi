@@ -22,8 +22,8 @@ pub(super) fn accepts_marker(body: &Value) -> bool {
 
 fn fingerprint(route: &Route, nonce: &str, uid: i64, rid: &str, model: &str) -> String {
     // No credential, request text or caller metadata in the quote.
-    privacy::digest(
-        &json!([
+    crate::sha256_hex(
+        json!([
             nonce,
             uid,
             rid,

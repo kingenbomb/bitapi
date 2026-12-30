@@ -2021,7 +2021,7 @@ async fn choose_probe(
                 let model = required(&q.body, "model")?;
                 check_model(tx, &who, model)?;
                 let hint = cache_session_key(&q, &who);
-                let key = privacy::digest(&format!("{hint}:{model}"));
+                let key = crate::sha256_hex(format!("{hint}:{model}"));
                 let mut choices =
                     requirements.candidates(tx, &worker, &q, &who, "chat", Some(&key))?;
                 choices.retain(|r| {
@@ -2434,11 +2434,11 @@ fn cache_session_key(call: &Call, who: &Identity) -> String {
         })
         .unwrap_or_default();
     // Reuse the authenticated Responses scope even when the client supplies a shared hint.
-    privacy::digest(&format!("{}:{hint}", responses::scope(call, who)))
+    crate::sha256_hex(format!("{}:{hint}", responses::scope(call, who)))
 }
 
 fn codex_cache_session(route: &Route, session: &str) -> String {
-    privacy::digest(&format!("{}:{session}", route.aid))
+    crate::sha256_hex(format!("{}:{session}", route.aid))
 }
 
 fn prefer_cache_session(
@@ -2463,7 +2463,7 @@ fn prefer_cache_session(
             // Rendezvous hashing keeps the preferred account and the fallback order
             // stable across last_used_at changes, without storing any prompt data.
             tier.sort_by_cached_key(|r| {
-                Reverse(privacy::digest(&format!("{}:{session}:{model}", r.aid)))
+                Reverse(crate::sha256_hex(format!("{}:{session}:{model}", r.aid)))
             });
         }
     }
@@ -2920,7 +2920,7 @@ async fn forward(
                     check_model(tx, &who, model)?;
                     let conversation = matches!(kind, "chat" | "compact").then(|| {
                         let hint = cache_session_key(&q, &who);
-                        let key = privacy::digest(&format!("{hint}:{model}"));
+                        let key = crate::sha256_hex(format!("{hint}:{model}"));
                         (hint, key)
                     });
                     let mut choices = admission

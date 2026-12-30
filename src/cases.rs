@@ -6,7 +6,6 @@ pub(crate) mod invoice;
 use crate::storage::Connection;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 
 const PERSONAL: [&str; 4] = ["ticket", "refund", "dispute", "invoice"];
 const TOPICS: &[&str] = &[
@@ -50,9 +49,6 @@ const UNREAD: &str = "EXISTS(SELECT 1 FROM case_events e WHERE e.case_id=s.id
     coalesce((SELECT last_event FROM case_views v WHERE v.case_id=s.id AND v.user_id=?2 AND v.staff=?3),0))";
 fn denied() -> Error {
     Error::forbidden("没有访问此记录的权限")
-}
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 fn yes(s: &str) -> bool {
     matches!(s, "1" | "true")
@@ -648,7 +644,7 @@ fn upload(c: &Connection, eid: i64, v: &Value, limit: u64) -> Result<()> {
     disk::ensure_local(c, size)?;
     c.execute(
         "INSERT INTO case_files(event_id,name,digest,size,content) VALUES(?,?,?,?,?)",
-        params![eid, name, digest(&bytes), bytes.len(), bytes],
+        params![eid, name, crate::sha256_hex(&bytes), bytes.len(), bytes],
     )?;
     Ok(())
 }
@@ -797,7 +793,7 @@ fn submit(c: &Connection, uid: i64, b: &Value, ops: bool) -> Result<Value> {
     {
         return Err(Error::bad("请从个人入口提交并核对诉求类型"));
     }
-    let hash = digest(b.to_string().as_bytes());
+    let hash = crate::sha256_hex(b.to_string().as_bytes());
     let old = one(
         c,
         "SELECT digest,ids FROM service_submissions WHERE actor=? AND submission=?",
@@ -888,7 +884,7 @@ fn submit(c: &Connection, uid: i64, b: &Value, ops: bool) -> Result<Value> {
             .ok_or_else(|| Error::conflict("请先验证邮箱并确认已配置邮件服务"))?;
         c.execute(
             "INSERT INTO case_notices VALUES(?,?)",
-            params![id, digest(email.as_bytes())],
+            params![id, crate::sha256_hex(email.as_bytes())],
         )?;
     }
     c.execute(
@@ -1027,7 +1023,7 @@ fn notify_reply(c: &Connection, cid: i64) -> Result<()> {
     )?;
     if let Some(uid) = v["user_id"].as_i64()
         && let Some(email) = notify_address(c, &actor_row(c, uid)?)?
-        && digest(email.as_bytes()) == v["address_hash"]
+        && crate::sha256_hex(email.as_bytes()) == v["address_hash"]
         && mail::preferences(c)?["reminders"]["ticket"] == true
     {
         let cfg = mail::config(c)?;

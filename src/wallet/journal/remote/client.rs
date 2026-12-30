@@ -4,7 +4,6 @@ use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use fernet::Fernet;
 use reqwest::{StatusCode, Url, header};
-use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -39,7 +38,7 @@ fn lower_hex(raw: &str, len: usize) -> bool {
 }
 
 fn etag(bytes: &[u8]) -> String {
-    format!("\"{:x}\"", Sha256::digest(bytes))
+    format!("\"{}\"", crate::sha256_hex(bytes))
 }
 
 fn single_header(response: &reqwest::Response, name: header::HeaderName) -> Option<&str> {

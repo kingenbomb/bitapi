@@ -8,7 +8,7 @@ pub(crate) mod sync;
 type Catalog = BTreeMap<String, Value>;
 
 fn digest(value: &impl serde::Serialize) -> String {
-    hex::encode(Sha256::digest(serde_json::to_vec(value).expect("JSON")))
+    crate::sha256_hex(serde_json::to_vec(value).expect("JSON"))
 }
 
 static DEFAULTS: LazyLock<Catalog> = LazyLock::new(|| {

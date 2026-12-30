@@ -6,7 +6,6 @@ use lettre::{
     transport::smtp::authentication::Credentials,
 };
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 
 fn templates() -> Value {
     json!({
@@ -242,7 +241,7 @@ pub fn deliver(c: &Connection, to: &str, kind: &str, vars: &Value) -> Result<()>
         "" => render(required(&pref["bodies"], kind)?),
         s => s.to_owned(),
     };
-    let recipient = hex::encode(Sha256::digest(to.to_lowercase().as_bytes()));
+    let recipient = crate::sha256_hex(to.to_lowercase().as_bytes());
     let id = if let Some(id) = vars["retry_id"].as_i64() {
         if c.execute("UPDATE delivery_log SET state='sending',attempts=attempts+1,updated_at=? WHERE id=? AND kind=? AND recipient=? AND state='failed'",params![now(),id,kind,recipient])?!=1{return Err(Error::conflict("此通知已经处理"))}
         id
@@ -344,12 +343,11 @@ pub fn retry(c: &Connection, id: i64) -> Result<Value> {
     if !matches!(kind, "alert" | "ticket") || pref["reminders"][kind] != true {
         return Err(Error::conflict("仅可重试已启用但发送失败的告警或工单通知"));
     }
-    let matches =
-        |s: &str| hex::encode(Sha256::digest(s.to_lowercase().as_bytes())) == r["recipient"];
+    let matches = |s: &str| crate::sha256_hex(s.to_lowercase().as_bytes()) == r["recipient"];
     let addr=if kind=="ticket"{
    let row=one(c,"SELECT u.email,n.address_hash FROM case_notices n JOIN service_cases s ON n.case_id=s.id JOIN users u ON s.user_id=u.id WHERE n.case_id=? AND u.email_verified_at>0 AND u.status='active'",[target])?;
    let s=text(&row["email"]);
-   (matches(s)&&hex::encode(Sha256::digest(s.as_bytes()))==row["address_hash"]).then(||s.to_owned())
+   (matches(s)&&crate::sha256_hex(s.as_bytes())==row["address_hash"]).then(||s.to_owned())
  }else{api_fields::list_values(&pref["recipients"])?.into_iter().find(|s|matches(s))}.ok_or_else(||Error::conflict("原收件人已变更或授权已撤销"))?;
     let url = format!(
         "{}/portal#/{}",

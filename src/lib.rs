@@ -98,6 +98,13 @@ use tower_http::{
     set_header::SetResponseHeaderLayer,
 };
 
+/// Lowercase SHA-256 of the exact bytes supplied by the caller.
+/// Protocol-specific serialization and truncation stay with each format.
+pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

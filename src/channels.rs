@@ -1452,10 +1452,7 @@ pub(crate) fn import_identity(
     key: &str,
     from_pool: bool,
 ) -> Result<String> {
-    let file_id = format!(
-        "key-{}",
-        &hex::encode(sha2::Sha256::digest(key.as_bytes()))[..24]
-    );
+    let file_id = format!("key-{}", &crate::sha256_hex(key.as_bytes())[..24]);
     let channel_id = key_identity(name, key);
     let (preferred, other) = if from_pool {
         (file_id, channel_id)

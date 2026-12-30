@@ -2,7 +2,6 @@
 use crate::*;
 use futures_util::StreamExt;
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -117,7 +116,7 @@ impl Pool {
         let keys=self.keys.iter().map(|k|{
        let until=self.cool.get(k).filter(|t|**t>now()).copied().unwrap_or(0);
        let w=self.wallets.get(k);
-       json!({"id":format!("tf-{}",&hex::encode(Sha256::digest(k))[..12]),"status":if until>0{"cooldown"}else{"active"},"cooldown_until":until,"balance":w.map(|x|x.0),"wallet_at":w.map(|x|x.1)})
+       json!({"id":format!("tf-{}",&crate::sha256_hex(k)[..12]),"status":if until>0{"cooldown"}else{"active"},"cooldown_until":until,"balance":w.map(|x|x.0),"wallet_at":w.map(|x|x.1)})
     }).collect::<Vec<_>>();
         json!({"total":keys.len(),"cooling":cooling,"by_status":{"active":keys.len()-cooling,"cooldown":cooling},"keys":keys,"scan":scan,"wallet_known":self.wallets.len(),"wallet_total":wallet::total(self.wallets.values().map(|x|x.0))})
     }

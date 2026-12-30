@@ -5,7 +5,6 @@ use axum::extract::{
     ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code},
 };
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use tokio::time::timeout;
 
@@ -13,7 +12,7 @@ const MAX_MESSAGE: usize = 8 << 20;
 const MAX_PENDING_TURNS: usize = 32;
 
 pub(super) fn scope(cx: &Call, who: &Identity) -> String {
-    privacy::digest(&format!(
+    crate::sha256_hex(format!(
         "{}:{}:{}:{}",
         who.uid,
         who.kid,
@@ -50,7 +49,7 @@ pub(super) async fn prepare(app: &App, cx: &mut Call) -> Result<History> {
     let mut h=app.db.run(move|c|{
       let who=Identity::load(c,&call,&a)?;
       let scope=scope(&call,&who);
-      let mut owner=if !who.team.is_null(){String::new()}else if who.uid==0{privacy::digest(&scope)}else{
+      let mut owner=if !who.team.is_null(){String::new()}else if who.uid==0{crate::sha256_hex(&scope)}else{
           privacy::identity(&one(c,"SELECT id,created_at,aff_code FROM users WHERE id=?",[who.uid])?)
       };
       let mut preferred=None;let mut input=vec![];
@@ -122,7 +121,7 @@ impl History {
 pub(super) fn manifest(list: Vec<Value>, tag: &str) -> Result<Response> {
     let models=list.iter().map(|m|json!({"slug":m["id"],"display_name":m["id"],"visibility":"list","supported_in_api":true})).collect::<Vec<_>>();
     let data = json!({"models":models});
-    let etag = format!("\"{}\"", hex::encode(Sha256::digest(data.to_string())));
+    let etag = format!("\"{}\"", crate::sha256_hex(data.to_string()));
     let mut response = if tag == etag {
         StatusCode::NOT_MODIFIED.into_response()
     } else {

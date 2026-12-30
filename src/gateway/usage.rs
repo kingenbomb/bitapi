@@ -1,6 +1,6 @@
 //! Chat usage frames are cumulative, but a later frame may omit the cache split.
 use super::{Outcome, Route, Ticket};
-use crate::{edition, pricing::Usage, privacy};
+use crate::{edition, pricing::Usage};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -485,7 +485,7 @@ impl Trace {
             return None;
         }
         let mut result = json!({
-            "channel":out.channel, "request_sha256":privacy::digest(&ticket.rid),
+            "channel":out.channel, "request_sha256":crate::sha256_hex(&ticket.rid),
             "stream":ticket.stream, "frames":self.frames, "last":self.last,
             "read":measured.reported_read, "write":measured.reported_write,
             "read_field":measured.read_field

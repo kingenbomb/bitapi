@@ -106,9 +106,7 @@ fn directory(path: &Path) -> &Path {
 // Exclusive creation keeps concurrent writers separate. A second slot allows
 // recovery after a crash without accumulating a new orphan on every restart.
 fn slots(path: &Path) -> [String; 2] {
-    let digest = hex::encode(Sha256::digest(
-        path.file_name().unwrap_or_default().as_encoded_bytes(),
-    ));
+    let digest = crate::sha256_hex(path.file_name().unwrap_or_default().as_encoded_bytes());
     [0, 1].map(|n| format!(".bitapi-pricing-{}-{n}.partial", &digest[..24]))
 }
 

@@ -2,7 +2,6 @@
 use crate::storage::{Connection, schema};
 use crate::{db::*, *};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 mod cleanup;
 pub(crate) mod inspection;
@@ -90,11 +89,8 @@ impl Vault {
         })
     }
 }
-pub fn digest(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
-}
 pub fn identity(u: &Value) -> String {
-    digest(&format!(
+    crate::sha256_hex(format!(
         "{}|{}|{}",
         u["id"],
         u["created_at"],
@@ -105,12 +101,7 @@ fn proof(u: &Value) -> String {
     let changed = u["password_changed_at"]
         .as_i64()
         .map_or_else(|| "None".into(), |v| v.to_string());
-    digest(&format!(
-        "{}|{}|{}",
-        identity(u),
-        changed,
-        text(&u["email"])
-    ))
+    crate::sha256_hex(format!("{}|{}|{}", identity(u), changed, text(&u["email"])))
 }
 pub fn log(c: &Connection, who: &str, action: &str, target: &str) -> Result<()> {
     c.execute(

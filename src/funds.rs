@@ -3,7 +3,6 @@
 use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 
 fn can_apply(c: &Connection, actor: i64) -> Result<()> {
     let u = one(
@@ -68,10 +67,7 @@ fn snapshot(c: &Connection, uid: i64, actor: i64) -> Result<(String, Value)> {
         };
         fields.push(format!("\"{key}\":{value}"));
     }
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(format!("[{identity},{rev},{{{}}}]", fields.join(",")))
-    );
+    let digest = crate::sha256_hex(format!("[{identity},{rev},{{{}}}]", fields.join(",")));
     Ok((digest, f))
 }
 fn check(c: &Connection, uid: i64, actor: i64, row: &Value) -> Result<()> {

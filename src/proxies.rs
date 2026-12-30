@@ -2,7 +2,6 @@
 use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Instant};
 use url::Url;
 
@@ -109,7 +108,7 @@ fn catalog_in(c: &Connection, refs_only: bool) -> Result<Vec<Value>> {
 }
 pub fn references(c: &Connection, cx: &Call) -> Result<Value> {
     let items = catalog(c, true)?;
-    let version = format!("{:x}", Sha256::digest(json!(items).to_string()));
+    let version = crate::sha256_hex(json!(items).to_string());
     if cx.method == "GET" {
         return Ok(json!({"items":items,"version":version,"can_manage":true}));
     }

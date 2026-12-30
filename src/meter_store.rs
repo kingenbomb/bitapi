@@ -350,7 +350,7 @@ async fn handle(State(store): State<Store>, request: Request) -> Response {
 }
 
 fn etag(payload: &[u8]) -> String {
-    format!("\"{}\"", hex::encode(Sha256::digest(payload)))
+    format!("\"{}\"", crate::sha256_hex(payload))
 }
 
 fn confirmed_absent(db: &Connection, journal: &str, nonce: &str) -> rusqlite::Result<bool> {

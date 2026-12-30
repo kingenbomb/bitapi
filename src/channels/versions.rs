@@ -24,7 +24,7 @@ impl Selection {
         }
         Some(
             self.digest
-                .get_or_init(|| crate::privacy::digest(&self.routes.to_string())),
+                .get_or_init(|| crate::sha256_hex(self.routes.to_string())),
         )
     }
 
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(computed, [1; 3]);
 
         // Compare each output to the original JSON + numeric ID byte stream.
-        let version = crate::privacy::digest(r#"{"m":"target"}"#);
+        let version = crate::sha256_hex(r#"{"m":"target"}"#);
         for (members, fields) in [
             (full, json!(version)),
             (detail, json!([true, "target"])),

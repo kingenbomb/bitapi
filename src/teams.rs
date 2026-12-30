@@ -3,7 +3,6 @@
 use crate::storage::Connection;
 use crate::{db::*, *};
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 fn name(b: &Value) -> Result<&str> {
@@ -136,7 +135,7 @@ fn invite(c: &Connection, b: &Value, tid: i64, uid: i64) -> Result<Value> {
     };
     let token = auth::random(32);
     let expires = now() + days * 86400;
-    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    let digest = crate::sha256_hex(token.as_bytes());
     c.execute("INSERT INTO team_invitations(team_id,digest,recipient,registration_floor,created,expires) VALUES(?,?,?,?,?,?)",params![tid,digest,recipient,floor,now(),expires])?;
     let id = c.last_insert_rowid();
     event(c, uid, "创建团队邀请", &id.to_string())?;
@@ -144,7 +143,7 @@ fn invite(c: &Connection, b: &Value, tid: i64, uid: i64) -> Result<Value> {
 }
 fn join(c: &Connection, b: &Value, uid: i64, preview: bool) -> Result<Value> {
     let token = required(b, "token")?;
-    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    let digest = crate::sha256_hex(token.as_bytes());
     let row=one(c,"SELECT i.id,t.id team_id,t.name,i.expires FROM team_invitations i JOIN teams t ON i.team_id=t.id JOIN users o ON o.id=t.owner_id
         WHERE i.digest=?1 AND i.expires>?2 AND i.accepted IS NULL AND i.revoked IS NULL AND t.dissolved IS NULL AND o.status='active'
         AND (i.recipient=?3 OR i.registration_floor<?3)",params![digest,now(),uid])?;

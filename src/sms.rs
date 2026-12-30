@@ -4,7 +4,7 @@ use crate::{Error, Result, auth, int, outbound, required, text};
 use axum::http::header;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::time::Duration;
 use time::{OffsetDateTime, macros::format_description};
 
@@ -61,9 +61,6 @@ pub(crate) fn validate(cfg: &Value, active: bool) -> Result<()> {
     }
     Ok(())
 }
-fn digest(data: &str) -> String {
-    hex::encode(Sha256::digest(data.as_bytes()))
-}
 fn mac(key: &[u8], data: &str) -> [u8; 32] {
     let mut h = Hmac::<Sha256>::new_from_slice(key).expect("HMAC");
     h.update(data.as_bytes());
@@ -110,7 +107,7 @@ fn build(
                     .append_pair("Interval", &int(&cfg["code_cooldown"]).to_string());
             }
             let body = form.finish();
-            let sha = digest(&body);
+            let sha = crate::sha256_hex(&body);
             let date = time
                 .format(format_description!(
                     "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
@@ -135,7 +132,7 @@ fn build(
                 canonical.push_str(&format!("{k}:{v}\n"));
                 req = req.header(k, v);
             }
-            let hash = digest(&format!("POST\n/\n\n{canonical}\n{names}\n{sha}"));
+            let hash = crate::sha256_hex(format!("POST\n/\n\n{canonical}\n{names}\n{sha}"));
             let sig = hex::encode(mac(secret.as_bytes(), &format!("ACS3-HMAC-SHA256\n{hash}")));
             req.header(
                 header::AUTHORIZATION,
@@ -152,9 +149,9 @@ fn build(
             let body=json!({"SmsSdkAppId":cfg["sms_app_id"],"PhoneNumberSet":[phone],"SignName":sign,"TemplateId":tpl,"TemplateParamSet":args}).to_string();
             let mime = "application/json; charset=utf-8";
             let host = "sms.tencentcloudapi.com";
-            let hash = digest(&format!(
+            let hash = crate::sha256_hex(format!(
                 "POST\n/\n\ncontent-type:{mime}\nhost:{host}\n\ncontent-type;host\n{}",
-                digest(&body)
+                crate::sha256_hex(&body)
             ));
             let scope = format!("{date}/sms/tc3_request");
             let key = mac(format!("TC3{secret}").as_bytes(), &date);

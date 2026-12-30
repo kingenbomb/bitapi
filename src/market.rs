@@ -65,7 +65,7 @@ impl Market {
     }
 }
 fn hash(s: &str) -> String {
-    hex::encode(Sha256::digest(s))[..24].to_string()
+    crate::sha256_hex(s)[..24].to_string()
 }
 fn integrity(raw: &[u8]) -> String {
     format!("sha512-{}", STANDARD.encode(Sha512::digest(raw)))

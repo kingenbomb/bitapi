@@ -453,7 +453,7 @@ fn login(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
                     let scope = if second { "totp" } else { "login" };
                     app.alert(
                         "auth.throttled",
-                        &crate::privacy::digest(k),
+                        &crate::sha256_hex(k),
                         "登录触发限速",
                         "请核对登录记录",
                         json!({"scope":scope,"retry_after":(log[0]+600-at).max(1)}),

@@ -90,7 +90,7 @@ fn store(app: &App, job: &Job, mut result: Value) -> Result<()> {
     // Large prompts must not hold the privacy store lock during hashing.
     let s = text(&it["text"]);
     let len = s.chars().count();
-    let digest = privacy::digest(s);
+    let digest = crate::sha256_hex(s);
     result["revision"] = json!(cfg.revision);
     result["mode"] = json!(if cfg.blocking {
         "blocking"
@@ -351,7 +351,7 @@ mod tests {
             assert_eq!(events.len(), 3);
             for row in events {
                 assert_eq!(row["bytes"], 0);
-                assert_eq!(row["digest"], privacy::digest(&prompt));
+                assert_eq!(row["digest"], crate::sha256_hex(&prompt));
                 assert!(text(&row["meta"]).len() < 512);
                 assert!(!text(&row["meta"]).contains("private"));
                 let meta = decode(&row["meta"], Value::Null);

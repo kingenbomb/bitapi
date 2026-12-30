@@ -148,7 +148,7 @@ fn group_version(group: &Value, rates: &Value, notice: &Value, line: &Value) -> 
     if !text(line).is_empty() {
         config["plaza_line"] = line.clone();
     }
-    privacy::digest(&config.to_string())
+    crate::sha256_hex(config.to_string())
 }
 
 fn stored_group_version(c: &Connection, group: &Value) -> Result<String> {
