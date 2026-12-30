@@ -5,6 +5,8 @@ use rand::{Rng, rngs::OsRng};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
+pub(crate) mod phone;
+
 pub fn policy(c: &Connection) -> Result<Value> {
     let mut v = json!({"closed":setting(c,"registration_closed",json!(false))?,"require_invite":setting(c,"require_invite",json!(edition::current().login.is_none_or(|l|l.require_invite())))?,
         "email_domains":setting(c,"email_domains",json!(["qq.com","gmail.com"]))?});
@@ -153,7 +155,7 @@ fn register(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
         let at = now();
         email(tx, b)?;
         let verify = verification::policy(tx)?;
-        if !sms::consume(app, tx, &verify, &mail, b)? {
+        if !phone::consume(app, tx, &verify, &mail, b)? {
             return Ok(Value::Null);
         }
         if tx.execute("DELETE FROM registration_codes WHERE email=? AND code_hash=? AND expires_at>? AND attempts<? AND sent=1",params![mail,digest,at,int(&verify["code_attempts"])])?!=1{return Err(Error::bad("验证码已失效"))}

@@ -236,7 +236,10 @@ fn patch(app: &App, c: &Connection, b: &Value, uid: i64) -> Result<Value> {
 pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
     match (cx.method.as_str(), path) {
         ("GET", []) => read_snapshot(c, |tx| get(app, tx)),
-        ("POST", ["test", "sms"]) => sms::preview(app, c, &cx.body),
+        ("POST", ["test", "sms"]) => {
+            let cfg = verification::sms_config(app, c, Some(&cx.body))?;
+            sms::preview(app.http(), &cfg)
+        }
         ("PATCH", []) => write(c, |tx| patch(app, tx, &cx.body, uid)),
         ("PUT", ["endpoints"]) => endpoints(c, &cx.body),
         ("DELETE", [key]) if verification::accepts(key) => {

@@ -139,11 +139,22 @@ pub fn merge(app: &App, c: &Connection, b: &Value) -> Result<Value> {
     {
         return Err(Error::bad("请填写站点密钥与人机验证密钥"));
     }
-    current["sms_secret"] = json!(decrypt(app, &current, "sms_secret").unwrap_or_default());
+    let current = decrypt_sms(app, current);
     sms::validate(&current, current["sms_enabled"] == true)?;
     Ok(cfg)
 }
-pub fn draft(app: &App, c: &Connection, b: &Value) -> Result<Value> {
+fn decrypt_sms(app: &App, mut cfg: Value) -> Value {
+    cfg["sms_secret"] = json!(decrypt(app, &cfg, "sms_secret").unwrap_or_default());
+    cfg
+}
+pub(crate) fn sms_config(app: &App, c: &Connection, edits: Option<&Value>) -> Result<Value> {
+    let cfg = match edits {
+        Some(b) => draft(app, c, b)?,
+        None => policy(c)?,
+    };
+    Ok(decrypt_sms(app, cfg))
+}
+fn draft(app: &App, c: &Connection, b: &Value) -> Result<Value> {
     let mut cfg = defaults();
     cfg.as_object_mut()
         .unwrap()
