@@ -1,4 +1,4 @@
-/* 控制台用户侧页面:概览 / 密钥 / 调用日志 / 钱包 / 计费 / 邀请 / 个人资料。
+/* 控制台用户侧页面:概览 / 密钥 / 调用日志 / 充值 / 兑换 / 邀请 / 个人资料。
    数据全部来自 /api/*。 */
 (function () {
   "use strict";
@@ -6,8 +6,8 @@
   const P = window.BitPortal;
   const Ext = window.BitPortalExtension || {};
   const { api, msg, dlg, copy, nf, usd, kf, fmt, MONO, SUBSTY, absTime, dayTime,
-    relTime, st, POLICY, MODE, tag, money, reasonOf, ic, Ic, C, CT, tipRow, wrapTip,
-    subline, stack, box, modelChip, Pills, StatCard,
+    relTime, st, POLICY, MODE, tag, money, reasonOf, ic, Ic, C, wrapTip,
+    subline, stack, box, Pills, StatCard,
     prov, provIcon, Avatar, shrinkAvatar,
     tpsOf, normUsage, usageColumns, END_TEXT, EXPIRY_PRESETS,
     CCSWITCH_APPS, ccServerAddress, buildCCSwitchURL, ccLoadModels, go,
@@ -138,12 +138,12 @@
         const detail = row => "输入 " + nf(row.input_tokens) + " · 输出 " + nf(row.output_tokens) + " · " + P.cacheSummary(row).note;
         return [
           { label:"可用余额", icon:"wallet", value:"$" + fmt(wallet.available), tone:wallet.available < 0 ? "danger" : "funds",
-            href:"#/wallet", sub:"账面余额 $" + fmt(wallet.balance), hint:"可用余额已扣除预占金额。钱包累计支出 " + P.usageAmount(wallet.total_spent) },
+            href:window.BitSite.features.recharge===false?"#/orders":"#/recharge", sub:"账面余额 $" + fmt(wallet.balance), hint:"可用余额已扣除预占金额。累计支出 " + P.usageAmount(wallet.total_spent) },
           { label:"API 密钥", icon:"key", value:nf(keys.value.total), href:"#/keys", animate:true, sub:nf(keys.value.active) + " 把可用" },
           { label:"今日请求", icon:"pulse", value:nf(t.requests), animate:true, sub:"累计 " + nf(all.requests) + " 次", href:"#/usage" },
           { label:"今日计量费用", icon:"dollar", value:costLabel(t.actual_cost), title:P.usageAmount(t.actual_cost),
             sub:"累计 " + costLabel(all.actual_cost), href:"#/usage", tone:"money",
-            hint:"今日原价 " + P.usageAmount(t.cost) + "，累计原价 " + P.usageAmount(all.cost) + "。计量包含免费及套餐内用量，实际扣款见钱包流水。" },
+            hint:"今日原价 " + P.usageAmount(t.cost) + "，累计原价 " + P.usageAmount(all.cost) + "。计量包含免费及套餐内用量，实际扣款见调用日志。" },
           { label:"今日 Token", icon:"layers", tone:"token", value:kf(tokOf(t)), title:nf(tokOf(t)), animate:true,
             sub:"输入 " + kf(t.input_tokens) + " · 输出 " + kf(t.output_tokens), hint:detail(t) },
           { label:"累计 Token", icon:"database", tone:"token", value:kf(tokOf(all)), title:nf(tokOf(all)), animate:true,
@@ -673,7 +673,7 @@
   团队计费分组已变更或不可用。请先核对团队付款人的分组权限，再到对应团队重新创建密钥。
 </n-alert>
 <RecordPanel ref="records" :title="teamId?'团队密钥':'我的密钥'"
-  :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人钱包计费。':'个人密钥必须选择公开或已授权的专属分组。可单独限制额度、模型和 IP。列表仅显示密钥首尾片段。'">
+  :note="teamId?'仅列出你在「'+teamName+'」创建的密钥。使用成员席位或负责人余额计费。':'个人密钥必须选择公开或已授权的专属分组。可单独限制额度、模型和 IP。列表仅显示密钥首尾片段。'">
   <template #tools>
     <div class="key-filters">
       <n-input v-model:value="q" clearable placeholder="搜索名称或密钥尾号…" :input-props="{'aria-label':'搜索名称或密钥尾号'}">
@@ -841,7 +841,7 @@
   function settlementLink(row, admin=false) {
     const rid=typeof row?.rid==="string"?row.rid.trim():"";
     if(!rid || row.mode==="unmetered") return null;
-    if(!admin) return "#/wallet"+qs({view:"holds",query:rid});
+    if(!admin) return null;
     return P.userIdValue(row.userId)==null ? null :
       "#/ops"+qs({tab:"funds",uid:row.userId,view:"holds",request_id:rid});
   }
@@ -902,7 +902,6 @@
       const rowClass = (r) => (!r.ok ? "row-err" : "");
       return Object.assign({ rows, rowClass, totals, total, ...P.UI.usageLayout(cols),
         range, f, modelOpts, keyOpts, reset, nf, usd: P.usageAmount, kf, fmt, MONO,
-        walletLink:computed(()=>settlementLink(s.detail.value)),
         tpsOf, C, dash, pxCell, absTime, END_TEXT, MODE, POLICY, cacheSummary:P.cacheSummary,
       }, s);
     },
@@ -1124,7 +1123,6 @@
     <template #footer>
       <n-space :size="8">
         <n-button size="small" secondary @click="copyRid">复制请求 ID</n-button>
-        <a v-if="walletLink" class="console-text-link" :href="walletLink">查看调用结算</a>
         <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=dispute&create=1&request_id='+encodeURIComponent(detail.rid)">计费争议</a>
         <a v-if="detail?.rid" class="console-text-link" :href="'#/support?kind=ticket&create=1&request_id='+encodeURIComponent(detail.rid)">提交工单</a>
         <n-button size="small" quaternary @click="detail=null">关闭</n-button>
@@ -1528,12 +1526,6 @@ ${meterNotice}
   <template #tools>
     <div class="record-actions">
       <n-button size="small" @click="fundsOpen=true">{{staff?'资金明细':'资金明细与预警'}}</n-button>
-      <ActionMenu v-if="!staff" label="更多服务">
-        <a href="#/support?kind=refund">可退本金与退款工单</a>
-        <a v-if="$site.features.invoices!==false" href="#/invoice">申请开票</a>
-        <a v-if="$site.features.purchases!==false" href="#/subscriptions">订阅套餐</a>
-        <a href="#/subscriptions?tab=billing">套餐与单价</a>
-      </ActionMenu>
       <RefreshButton :loading="loading" aria-label="刷新账户" @refresh="reload(true)"/>
     </div>
   </template>
@@ -1854,100 +1846,67 @@ ${meterNotice}
 </Load>`,
   };
 
-  const Wallet = {
-    components: { Load, Statement },
+  const Redeem = {
+    props:["available"],
+    components:{Load},
     setup() {
-      const revision = ref(0);
-      const providers = ref([]);
-      const inv = ref({ earned: 0 });
-      const amount = ref(10);
-      const provider = ref(null);
-      const minTopup = ref(1);
-      const code = ref("");
-      const busy = reactive({ pay: false, redeem: false });
-      const cashier = ref(null), initial = ref(routeParams().get("view")==="orders"?"orders":"holds");
-      const s = useFetch(() => Promise.all([
-        api("GET", "/payment/providers"), api("GET", "/invite"),
-      ]), ([payment, profile]) => {
-        providers.value = payment.recharge || [];
-        if (payment.min_topup) {
-          minTopup.value = payment.min_topup;
-          if (amount.value < payment.min_topup) amount.value = payment.min_topup;
-        }
-        if (!providers.value.some((p) => p.value === provider.value))
-          provider.value = providers.value[0]?.value || null;
-        inv.value = profile;
-        revision.value++;
-      });
-
-      const pay = async () => {
-        if (!providers.value.some((p) => p.value === provider.value)) return msg.warning("请选择支付方式");
-        if (!(amount.value >= minTopup.value)) return msg.warning("单笔最低充值 " + usd(minTopup.value));
-        busy.pay = true;
-        try {
-          const channel=providers.value.find(p=>p.value===provider.value);
-          if (channel.legacy) await cashier.value.external({amount:amount.value,provider:provider.value});
-          else await cashier.value.open({kind:"recharge",amount:amount.value,provider:provider.value});
-        }
-        finally { busy.pay=false; }
-      };
-
-      const query = ref(routeParams().get("query") || "");
-      const selectRecords = view => { initial.value = view; query.value = ""; s.reload(); };
-      const placed = () => selectRecords("orders");
-      const mode = ref(null);
-      const recharge = computed(() => window.BitSite.features.recharge !== false);
-      const redeem = computed(() => window.BitSite.features.redeem !== false);
-      const paying = computed(() => recharge.value && (!redeem.value || (mode.value ?? !!providers.value.length)));
-      const presets = computed(() => [5,10,50,100].filter(value => value >= minTopup.value));
-      const doRedeem = () => {
-        const c = code.value.trim();
-        if (!c) return msg.warning("请输入兑换码");
-        busy.redeem = true;
-        api("POST", "/redeem", { code: c }).then((r) => {
-          msg.success("已兑换 " + usd(r.value) + ",当前余额 " + usd(r.balance));
-          code.value = "";
+      const code=ref(""), busy=ref(false), result=ref(""), page=ref(1);
+      const items=ref([]), total=ref(0);
+      const {signal,currentSession}=P.usePageSession();
+      const records=useFetch(() => api("GET","/wallet?view=redemptions&offset="+(page.value-1)*20,undefined,{signal}),
+        data=>{items.value=data.items;total.value=data.total;});
+      function pageTo(n){page.value=n;return records.reload();}
+      async function applyCode(){
+        const value=code.value.trim();
+        if(!value || busy.value || !currentSession()) return;
+        busy.value=true;
+        result.value="";
+        try{
+          const data=await api("POST","/redeem",{code:value},{signal});
+          if(!currentSession()) return;
+          code.value="";
+          result.value="已兑换 "+usdDetail(data.value)+"，当前余额 "+usdDetail(data.balance);
           window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
-          selectRecords("ledger");
-        }).catch((e) => msg.error(e.message))
-          .then(() => { busy.redeem = false; });
-      };
-      return Object.assign({revision, providers, inv, amount, provider, code, busy, pay, doRedeem,
-        fmt, usd, usdDetail, minTopup, initial, placed, cashier, query, mode, recharge, redeem, paying, presets }, s);
+          await pageTo(1);
+        }catch(e){if(currentSession()) msg.error(e.message);}
+        finally{busy.value=false;}
+      }
+      return {...records,code,busy,result,items,total,page,pageTo,applyCode,absTime,usdDetail};
     },
-    template: `
-<Load :loading="loading" :error="error" :on-retry="reload">
-<checkout ref="cashier" @changed="placed"/>
-<Statement :key="revision" :initial="initial" :request-id="query">
-<template #extra><div><small>累计返利 · 已邀请 {{inv.invitees||0}} 人</small><b>{{usdDetail(inv.earned)}}</b></div></template>
-<section v-if="recharge || redeem" class="console-panel wallet-actions">
-  <div class="wallet-tabs" aria-label="余额操作">
-    <button v-if="recharge" type="button" :aria-pressed="paying" @click="mode=true">充值余额</button>
-    <button v-if="redeem" type="button" :aria-pressed="!paying" @click="mode=false">兑换额度</button>
-  </div>
-  <div v-if="paying && providers.length" class="wallet-pay">
-    <n-radio-group v-if="presets.length" v-model:value="amount" aria-label="快捷金额">
-      <n-radio-button v-for="v in presets" :key="v" :value="v">{{'$'+v}}</n-radio-button>
-    </n-radio-group>
-    <n-input-number v-model:value="amount" :min="minTopup" :precision="2" :show-button="false"
-      :input-props="{'aria-label':'充值金额（美元）'}" :placeholder="'最低 $'+minTopup">
-      <template #prefix>$</template>
-    </n-input-number>
-    <n-select v-if="providers.length>1" v-model:value="provider" aria-label="支付方式" :options="providers"/>
-    <span v-else class="wallet-provider">{{providers[0].label}}</span>
-    <n-button type="primary" :loading="busy.pay" :disabled="amount==null || amount<minTopup" @click="pay">
-      {{amount==null || amount<minTopup ? '最低 $'+minTopup : '去支付 $'+fmt(amount,2)}}
-    </n-button>
-  </div>
-  <div v-else-if="paying" class="wallet-unavailable">在线充值暂未开放</div>
-  <form v-else class="wallet-redeem" @submit.prevent="!busy.redeem && doRedeem()">
-    <n-input v-model:value="code" clearable placeholder="输入兑换码" aria-label="兑换码"/>
-    <n-button attr-type="submit" type="primary" :disabled="!code.trim()" :loading="busy.redeem">兑换到余额</n-button>
-  </form>
-</section>
-</Statement>
-</Load>`,
+    template:`
+<div class="ops-stack">
+  <section class="console-panel credit-page">
+    <header><div><span>可用余额</span><strong>{{usdDetail(available)}}</strong></div>
+      <a v-if="$site.features.recharge!==false" class="console-text-link" href="#/recharge">在线充值</a>
+    </header>
+    <form class="credit-form" @submit.prevent="applyCode">
+      <div><h3>兑换码</h3>
+        <div class="credit-entry">
+          <n-input v-model:value="code" :disabled="busy" clearable placeholder="输入兑换码"
+            :input-props="{'aria-label':'兑换码',autocomplete:'off',spellcheck:false}"/>
+          <n-button attr-type="submit" type="primary" :disabled="!code.trim()" :loading="busy">兑换到余额</n-button>
+        </div>
+      </div>
+      <n-alert v-if="result" type="success" role="status">{{result}}</n-alert>
+    </form>
+  </section>
+  <section class="console-panel credit-page">
+    <header><h3>兑换记录</h3><n-button size="small" :loading="loading" @click="reload">刷新记录</n-button></header>
+    <Load :loading="loading" :error="error" :on-retry="reload">
+      <n-empty v-if="!items.length" class="credit-closed" description="暂无兑换记录"/>
+      <div v-else class="credit-scroll"><table>
+        <thead><tr><th>流水编号</th><th>兑换时间</th><th>兑换金额</th><th>兑换后余额</th></tr></thead>
+        <tbody><tr v-for="row in items" :key="row.id_str||row.id">
+          <td>#{{row.id_str||row.id}}</td><td>{{absTime(row.created_at)}}</td>
+          <td>{{usdDetail(row.amount)}}</td><td>{{usdDetail(row.balance_after)}}</td>
+        </tr></tbody>
+      </table></div>
+      <n-pagination v-if="total>20" :page="page" :page-size="20" :item-count="total" :page-slot="5" @update:page="pageTo"/>
+    </Load>
+  </section>
+</div>`,
   };
+
   const RankMedal = {
     props: ["place","slotId"],
     template: `
@@ -2191,7 +2150,7 @@ ${meterNotice}
 <referral-panel :inv="inv" :link="link" @transferred="toPage(1)"/>
 <InviteeList/>
 <n-card v-if="affTotal" class="console-table-card" size="small" title="返利入账记录">
-  <template #header-extra><a class="console-text-link" href="#/wallet">在钱包核对入账与冲正</a></template>
+  <template #header-extra><a class="console-text-link" href="#/orders?tab=gifts">查看赠送账单</a></template>
   <n-data-table :columns="cols" :data="affRows" :bordered="false" size="small"
     :scroll-x="598" :row-key="(r) => r.id"/>
   <div class="admin-pager admin-split"><span>共 {{affTotal}} 条</span>
@@ -2334,7 +2293,7 @@ ${meterNotice}
 <div class="console-page-stack">
 
 <MetricSection label="共享奖励" :items="[
-  {label:'累计奖励',icon:'gift',value:'$'+fmt(info.earned,4),href:'#/wallet'},
+  {label:'累计奖励',icon:'gift',value:'$'+fmt(info.earned,4),href:'#/orders?tab=gifts'},
   {label:'已获奖励的 Key',icon:'key',value:info.rewarded_count || 0,unit:'把',hint:'奖励按有效 Key 计算，同一把 Key 选择多个模型也只奖励一次。'}
 ]"/>
 <div class="console-workspace-grid share-workspace">
@@ -2640,6 +2599,67 @@ ${meterNotice}
 </n-card>`,
   };
 
+  const Activity = {
+    components: { Load },
+    setup() {
+      const type = ref("all"), page = ref(1), size = ref(20);
+      const data = ref({ items: [], types: [], total: 0 });
+      const options = computed(() => [{ value:"all", label:"全部类型" }, ...data.value.types]);
+      const labels = computed(() => new Map(data.value.types.map(t => [t.value, t.label])));
+      const state = useFetch(() => api("GET", "/account/activity" + qs({
+        type:type.value, limit:size.value, offset:(page.value-1)*size.value,
+      })), result => {
+        P.restoreRowIds(result.items, ["id"]);
+        data.value = result;
+      });
+      function jump(n) {
+        page.value = n;
+        return state.reload();
+      }
+      function filter(value) {
+        type.value = value;
+        return jump(1);
+      }
+      function resize(n) {
+        size.value = n;
+        return jump(1);
+      }
+      const columns = [
+        { title:"操作", key:"action", width:200, render:r=>h("strong", r.action) },
+        { title:"操作类型", key:"type", width:140, render:r=>labels.value.get(r.type) || "—" },
+        { title:"备注", key:"remark", render:r=>r.remark || "—" },
+        { title:"操作时间", key:"created_at", width:188, render:r=>absTime(r.created_at) },
+      ];
+      return { ...state, type, page, size, data, options, filter, jump, resize, columns,
+        narrow:P.narrow, stacked:P.UI.stackedColumns(columns) };
+    },
+    template:`
+<section class="record-panel" aria-label="我的操作日志">
+  <header class="record-heading">
+    <div class="record-actions" style="flex:1 1 168px">
+      <span>操作类型</span>
+      <n-select aria-label="操作类型" size="small" style="flex:1;min-width:0;max-width:152px"
+        :options="options" :value="type" @update:value="filter"/>
+    </div>
+    <RefreshButton :loading="loading" @refresh="reload"/>
+  </header>
+  <Load :loading="loading" :error="error" :on-retry="reload">
+    <n-data-table :columns="narrow?stacked:columns" :class="{'record-stacked':narrow}" :data="data.items"
+      :bordered="false" size="small" :row-key="r=>r.id">
+      <template #empty>
+        <n-empty :description="type==='all'?'暂无操作记录':'暂无此类操作记录'">
+          <template v-if="type!=='all'" #extra>
+            <n-button size="small" @click="filter('all')">查看全部类型</n-button>
+          </template>
+        </n-empty>
+      </template>
+    </n-data-table>
+    <RecordPager v-if="data.total" :total="data.total" :page="page" :size="size" :sizes="[20,50]"
+      @jump="jump" @resize="resize"/>
+  </Load>
+</section>`,
+  };
+
   const Profile = {
     components: { Load, Avatar, Ic, PersonalDownloads, BalanceNotice, ProfileAccess },
     setup() {
@@ -2882,194 +2902,6 @@ ${meterNotice}
     </div>
   </n-card>
   <ProfileAccess :me="me"/>
-</div>
-</Load>`,
-  };
-  /* 定价表:同一行既要能看普通档,又要能看长文本档,所以按「普通 → 长档」上下两行排。 */
-  const priceCols = () => [
-    { title: "模型", key: "model_pattern", minWidth: 210, fixed: "left",
-      render: (r) => modelChip(r.model_pattern) },
-    { title: "计费模式", key: "billing_mode", width: 96,
-      render: (r) => tag(r.billing_mode === "free" ? "success"
-        : r.billing_mode === "per_request" ? "warning" : "default",
-        MODE[r.billing_mode] || r.billing_mode) },
-    { title: "输入", key: "input_price", width: 118, align: "right",
-      render: (r) => (r.billing_mode === "per_request"
-        ? h("span", MONO_ATTR, pxCell(r.per_request_price) + " /次")
-        : stack(h("span", { style: Object.assign({ color: C.in, fontWeight: 600 },
-            MONO) }, pxCell(r.input_price)),
-          r.price_rules?.image_tokens ? "图片 "+pxCell(r.price_rules.image_tokens.input_price) :
-          r.long_threshold && r.long_input_price != null
-            ? pxCell(r.long_input_price) : null, "flex-end")) },
-    { title: "输出", key: "output_price", width: 118, align: "right",
-      render: (r) => (r.billing_mode === "per_request" ? dash(null)
-        : stack(h("span", { style: Object.assign({ color: C.out, fontWeight: 600 },
-            MONO) }, pxCell(r.output_price)),
-          r.long_threshold && r.long_output_price != null
-            ? pxCell(r.long_output_price) : null, "flex-end")) },
-    { title: "缓存读", key: "cache_read_price", width: 118, align: "right",
-      render: (r) => (r.billing_mode === "per_request" ? dash(null)
-        : stack(h("span", { style: Object.assign({ color: C.cr }, MONO) },
-            pxCell(r.cache_read_price)),
-          r.price_rules?.image_tokens ? "图片 "+pxCell(r.price_rules.image_tokens.cache_read_price) :
-          r.long_threshold && r.long_cache_read_price != null
-            ? pxCell(r.long_cache_read_price) : null, "flex-end")) },
-    { title: "缓存写", key: "cache_write_price", width: 118, align: "right",
-      render: (r) => (r.billing_mode === "per_request" ? dash(null)
-        : r.price_rules?.cache_write_1h_price!=null
-          ? stack("5 分钟 "+pxCell(r.cache_write_price), "1 小时 "+pxCell(r.price_rules.cache_write_1h_price),"flex-end")
-        : stack(h("span", { style: Object.assign({ color: C.cw }, MONO) },
-            pxCell(r.cache_write_price)),
-          r.long_threshold && r.long_cache_write_price != null
-            ? pxCell(r.long_cache_write_price) : null, "flex-end")) },
-    { title: "长文本阈值", key: "long_threshold", width: 132, align: "right",
-      render: (r) => (r.long_threshold
-        ? wrapTip(h("span", { style: Object.assign({ color: C.ctx,
-            fontWeight: 600, cursor: "help" }, MONO) },
-            "> " + nf(r.long_threshold)), [
-            tipRow("判定量", "输入 + 缓存写 + 缓存读", CT.ctx),
-            tipRow("不含", "输出 token", CT.out),
-            tipRow("跳档后", "整次全部换长档单价", CT.cw, true)])
-        : h("span", { style: { opacity: 0.35 } }, "不启用")) },
-  ];
-
-  const Billing = {
-    components: { Load, StatCard },
-    setup() {
-      const b = ref({});
-      const s = useFetch(() => api("GET", "/billing"), billing => { b.value = billing; });
-      const policy = computed(() => b.value.policy);
-      const bal = computed(() => b.value.available || 0);
-      const quota = computed(() => {
-        const u = b.value.usage || {};
-        return [["日", u.daily], ["周", u.weekly], ["月", u.monthly]]
-          .filter((x) => x[1]).map((x) => {
-            const q = x[1];
-            const lim = q.limit || 0;
-            return { label: x[0], used: q.used || 0, limit: lim,
-              pct: lim > 0 ? Math.min(100, Math.round(q.used / lim * 100)) : 0,
-              unlimited: !(lim > 0) };
-          });
-      });
-      const keyword=ref("");
-      const prices = computed(() => (b.value.pricing||[]).filter(r=>(r.model_pattern||r.model||"").toLowerCase().includes(keyword.value.toLowerCase().trim())));
-      const models = computed(() => b.value.supported_models || []);
-      const hasLong = computed(() => prices.value.some((r) => r.long_threshold));
-      return Object.assign({ keyword, b, policy, quota, prices, models, hasLong, bal,
-        cols: priceCols(), pxCell, nf, fmt, usd, MONO, POLICY, go,
-        unitText: computed(() => (b.value.limit_unit === "tokens"
-          ? "Token" : "请求次数")) }, s);
-    },
-    template: `
-<Load :loading="loading" :error="error" :on-retry="reload">
-<div class="console-page-stack">
-<MetricSection label="计费与分组" :items="[
-  {label:'参考分组',icon:'users',value:b.group || '暂无可用分组',sub:POLICY[policy] || policy},
-  {label:'可用余额',icon:'wallet',value:usd(bal),href:'#/wallet',sub:'查看钱包'},
-  {label:'累计消费',icon:'coins',value:usd(b.total_spent),sub:'请求与套餐合计'}
-]"/>
-<p class="console-section-note" v-if="b.group">以下为参考分组的计费信息。个人密钥按各自绑定的分组和订阅计费，可在<a class="console-text-link" href="#/keys">密钥管理</a>中查看或修改分组。</p>
-<p class="console-section-note" v-else>请联系管理员启用公开分组或授权专属分组。</p>
-<template v-if="b.group">
-  <n-grid :cols="'1 1000:2'" :x-gap="14" :y-gap="14" responsive="self">
-    <n-gi><n-card size="small" title="分组详情">
-      <template #header-extra><n-tag size="small" round :bordered="false"
-        type="primary">{{ b.group }}</n-tag></template>
-      <n-descriptions :column="1" label-placement="left" size="small"
-        :label-style="{opacity:.62,width:'76px'}">
-        <n-descriptions-item label="计费方式">
-          <n-tag size="small" round :bordered="false"
-            :type="policy === 'balance' ? 'info' : policy === 'quota' ? 'warning' : 'success'">
-            {{ POLICY[policy] || policy }}</n-tag>
-        </n-descriptions-item>
-        <n-descriptions-item label="倍率">
-          <span :style="MONO">×{{ b.rate_multiplier }}</span>
-        </n-descriptions-item>
-        <n-descriptions-item label="并发上限">
-          <span :style="MONO">{{ b.concurrency_limit || '不限' }}</span>
-        </n-descriptions-item>
-        <n-descriptions-item label="限额口径">
-          {{ unitText }}</n-descriptions-item>
-        <n-descriptions-item label="可用模型">
-          <n-space :size="4" style="max-width:420px">
-            <n-tag v-for="m in models" :key="m" size="small" round
-              :bordered="false" :style="MONO">{{ m }}</n-tag>
-            <n-text v-if="!models.length" depth="3">无</n-text>
-          </n-space>
-        </n-descriptions-item>
-      </n-descriptions>
-      <template #action v-if="policy === 'balance'">
-        <n-button size="small" text type="primary" @click="go('#/wallet')">
-          {{ $site.features.recharge===false ? '查看钱包' : '去充值' }} →</n-button>
-      </template>
-    </n-card></n-gi>
-
-    <n-gi>
-      <n-card v-if="policy === 'quota'" size="small"
-        :title="'额度用量 · 按' + unitText">
-        <n-space vertical :size="16">
-          <div v-for="q in quota" :key="q.label">
-            <n-space justify="space-between" style="margin-bottom:5px">
-              <n-text style="font-size:13px">{{ q.label }}</n-text>
-              <n-text :style="MONO" style="font-size:12.5px">
-                {{ nf(q.used) }}<template v-if="!q.unlimited">
-                 / {{ nf(q.limit) }}</template>
-                <n-text v-else depth="3"> · 不限</n-text>
-              </n-text>
-            </n-space>
-            <n-progress type="line" :percentage="q.pct" :height="7"
-              :show-indicator="false" :border-radius="99"
-              :status="q.unlimited ? 'default' : q.pct >= 90 ? 'error'
-                : q.pct >= 70 ? 'warning' : 'success'"/>
-          </div>
-        </n-space>
-        <n-text depth="3" style="font-size:11.5px;display:block;margin-top:14px">
-          额度按滚动窗口统计(近 1/7/30 天),不在自然日边界清零;超限只拦请求,不扣费。
-        </n-text>
-      </n-card>
-
-
-      <n-card v-else-if="policy === 'free'" size="small" title="免费套餐">
-        免费调用，受速率与模型范围限制。<a class="console-text-link" href="#/usage">查看调用日志</a>
-      </n-card>
-      <n-card v-else size="small" title="扣费规则">
-        <template #header-extra><InfoTip label="计价说明">
-          输入、输出、缓存读写分别计费。配置了 1 小时写入价的模型按 5 分钟和 1 小时分别计价。上游提供 30 分钟和 12 小时分档时，分别按基础价和两倍基础价计算。
-          <template v-if="hasLong">输入与缓存读写之和超过长文本阈值时，整次请求按长档计价。</template>
-        </InfoTip></template>
-        <p>模型费用合计 × 生效倍率 {{b.rate_multiplier}}</p>
-        <p>按请求时的价格结算，改价不影响历史账单。</p>
-        <a class="console-text-link" href="#/usage">查看调用日志</a>
-      </n-card>
-    </n-gi>
-  </n-grid>
-
-  <n-card v-if="policy === 'balance' || b.pricing?.length" class="console-table-card" size="small"
-    title="模型单价 · 美元">
-    <template #header-extra><n-input size="small" placeholder="搜索模型" v-model:value="keyword" clearable style="width:min(190px,38vw)"/></template>
-    <p class="console-section-note">Token 单价按每百万计，按次模型按实际份数计。<a class="console-text-link" href="#/plaza">打开模型广场</a></p>
-    <n-empty v-if="!prices.length" :description="keyword?'未找到匹配的模型':'当前分组暂无可展示的价格'"/>
-    <template v-else>
-      <n-data-table :columns="cols" :data="prices" size="small" :bordered="false"
-        :single-line="false" :scroll-x="930" :max-height="440" virtual-scroll
-        :row-key="(r) => r.model_pattern"/>
-      <details v-for="r in prices.filter(p=>Object.keys(p.price_rules||{}).length)" :key="r.model_pattern" class="maas-inline-rule">
-        <summary>{{r.model_pattern}} · {{r.price_rules.image_tokens?'图文单价':'分档与倍率'}}</summary>
-        <p v-if="r.price_rules.image_tokens">每百万 Token 文字输入 {{pxCell(r.input_price)}} · 图片输入 {{pxCell(r.price_rules.image_tokens.input_price)}} · 图片输出 {{pxCell(r.output_price)}} · 文字缓存读 {{pxCell(r.cache_read_price)}} · 图片缓存读 {{pxCell(r.price_rules.image_tokens.cache_read_price)}}</p>
-        <p v-if="r.price_rules.cache_write_1h_price!=null">每百万 Token 缓存写入 · 5 分钟 {{pxCell(r.cache_write_price)}} · 1 小时 {{pxCell(r.price_rules.cache_write_1h_price)}}</p>
-        <p v-for="(val,key) in r.price_rules.image">{{key}} · 每张 \${{val}}</p>
-        <p v-for="t in r.price_rules.tiers">{{t.minimum}} – {{t.maximum??'不限'}} Token · 输入 \${{t.input_price}} / 输出 \${{t.output_price}}</p>
-        <p v-for="(val,key) in r.price_rules.effort">{{key}} × {{val}}</p>
-        <p v-for="w in r.price_rules.windows">{{w.calendar==='cn_weekday'?'周一至周五（中国节假日除外）':'每天'}} · 北京时间 {{w.start}} – {{w.end}} × {{w.multiplier}}</p>
-      </details>
-      <n-text v-if="hasLong" depth="3"
-        style="font-size:11.5px;display:block;margin-top:10px">
-        单元格上下两行分别是普通档与长文本档单价;只显示一行说明该项未配长档,
-        跳档时这一项单独回落普通价。
-      </n-text>
-    </template>
-  </n-card>
-</template>
 </div>
 </Load>`,
   };
@@ -4435,7 +4267,7 @@ ${meterNotice}
       </div>
     </div>
     <div class="studio-caption">
-      <span v-if="teamKey && !switching && !modelProblem">{{teamKey.team}} · {{planId?'成员席位 #'+planId+' · 超额停止':'负责人钱包 · '+policy}}</span>
+      <span v-if="teamKey && !switching && !modelProblem">{{teamKey.team}} · {{planId?'成员席位 #'+planId+' · 超额停止':'负责人余额 · '+policy}}</span>
       <span v-else-if="!teamKey && selectedPlan">订阅 #{{planId}} · 版本 #{{selectedPlan.version_id}} · {{selectedPlan.overage?'超额整次按量扣余额':'超额停止'}}</span>
       <span v-else-if="!teamKey && selected?.price_source && !planId && !missingKey">{{policy}} · {{priceBrief(selected)}} · ×{{multiplier}}</span>
       <span v-if="turns.length">多轮对话包含历史消息</span>
@@ -4651,8 +4483,8 @@ ${meterNotice}
   };
 
   window.BitPortalPages = { Load, useFetch, Media, usdDetail,
-    Dashboard: Dashboard, Keys: Keys, Usage: Usage, Wallet: Wallet, Funds, settlementLink,
-    Billing: Billing, Invite: Invite, Share: Share, Leaderboard: Leaderboard,
+    Dashboard: Dashboard, Keys: Keys, Usage: Usage, Redeem, Activity, Funds, settlementLink,
+    Invite: Invite, Share: Share, Leaderboard: Leaderboard,
     Profile: Profile, Plaza: Plaza, ChannelStatus,
     Playground: Playground };
 })();
@@ -4669,7 +4501,7 @@ ${meterNotice}
     released:"已释放",settled:"已结算",held:"预占中"};
   const sources = {purchase:"开通",upgrade:"升级",gift:"赠送",renew:"余额续费",recharge:"充值",team_seat:"团队席位"};
   const names = {five_hour:"滚动 5 小时",seven_day:"每 7 天",monthly:"每月"};
-  const channels = {...window.BitPortalExtension?.paymentLabels,epay:"易支付",alipay:"支付宝",wechat:"微信支付",mock:"模拟支付",balance:"钱包余额"};
+  const channels = {...window.BitPortalExtension?.paymentLabels,epay:"易支付",alipay:"支付宝",wechat:"微信支付",mock:"模拟支付",balance:"账户余额"};
   const triggerName = {registration:"有效注册",first_call:"首次成功调用"};
   const refreshBalance = () => window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
   const Checkout = {
@@ -4769,6 +4601,226 @@ ${meterNotice}
     </n-modal>`
   };
 
+  const Recharge = {
+    props:["available"],
+    components:{Load,Checkout,Ic:window.BitPortal.Ic},
+    setup() {
+      const providers = ref([]), provider = ref(null), minTopup = ref(1);
+      const amount = ref(10), busy = ref(false), cashier = ref(null);
+      const state = useFetch(() => api("GET", "/payment/providers"), payment => {
+        providers.value = payment.recharge || [];
+        minTopup.value = payment.min_topup || 1;
+        if (amount.value < minTopup.value) amount.value = minTopup.value;
+        if (!providers.value.some(p => p.value === provider.value))
+          provider.value = providers.value[0]?.value || null;
+      });
+      const channel = computed(() => providers.value.find(p => p.value === provider.value));
+      const presets = computed(() => [...new Set([minTopup.value, 5, 10, 20, 50, 100, 200, 500])]
+        .filter(v => v >= minTopup.value).sort((a,b) => a-b).slice(0,6));
+      const valid = computed(() => Number.isFinite(amount.value) && amount.value >= minTopup.value);
+      async function pay() {
+        if (busy.value || !channel.value || !valid.value || !cashier.value) return;
+        busy.value = true;
+        try {
+          const input = {amount:amount.value, provider:provider.value};
+          if (channel.value.legacy) await cashier.value.external(input);
+          else await cashier.value.open({kind:"recharge",...input});
+        } finally { busy.value = false; }
+      }
+      return {...state,providers,provider,channel,minTopup,amount,presets,valid,busy,cashier,pay,money};
+    },
+    template:`
+<Checkout ref="cashier" @changed="reload"/>
+<section class="console-panel credit-page">
+  <header><div><span>可用余额</span><strong>{{money(available)}}</strong></div>
+    <a class="console-text-link" href="#/orders"><Ic name="list" :size="16"/>充值账单</a>
+  </header>
+  <Load :loading="loading" :error="error" :on-retry="reload">
+    <form v-if="providers.length" class="credit-form" @submit.prevent="pay">
+      <div>
+        <h3>充值金额 <small>最低 {{money(minTopup)}}</small></h3>
+        <div class="credit-choice" role="group" aria-label="快捷金额">
+          <button v-for="v in presets" :key="v" type="button" :aria-pressed="amount===v" @click="amount=v">\${{v}}</button>
+        </div>
+        <n-input-number v-model:value="amount" :min="minTopup" :precision="2" :show-button="false"
+          :input-props="{'aria-label':'充值金额（美元）'}" placeholder="输入自定义金额"><template #prefix>$</template></n-input-number>
+      </div>
+      <div>
+        <h3>支付方式</h3>
+        <div class="credit-choice methods" role="group" aria-label="支付方式">
+          <button v-for="p in providers" :key="p.value" type="button" :aria-pressed="provider===p.value"
+            @click="provider=p.value">{{p.label}}</button>
+        </div>
+      </div>
+      <footer>
+        <span>支付完成后可在充值账单查看到账状态。</span>
+        <n-button attr-type="submit" type="primary" :loading="busy" :disabled="!valid || !channel">
+          {{valid ? '去支付 ' + money(amount) : '最低充值 ' + money(minTopup)}}
+        </n-button>
+      </footer>
+    </form>
+    <n-empty v-else class="credit-closed" description="暂无可用的在线支付方式">
+      <template #extra><a v-if="$site.features.redeem!==false" class="console-text-link" href="#/redeem">使用兑换码</a></template>
+    </n-empty>
+  </Load>
+</section>`,
+  };
+  const Orders = {
+    components:{Load,Checkout,Ic:window.BitPortal.Ic},
+    setup() {
+      const {copy,reasonOf,qs}=window.BitPortal;
+      const params=new URLSearchParams(location.hash.split("?")[1]);
+      const query=ref((params.get("query")||"").trim()), input=ref(query.value);
+      const views={recharge:"recharges",gifts:"gifts",all:"orders"};
+      const tab=ref(Object.hasOwn(views,params.get("tab")) ? params.get("tab") : query.value ? "all" : "recharge");
+      const gifts=computed(()=>tab.value==="gifts");
+      const numberLabel=computed(()=>gifts.value?"流水编号":"订单编号");
+      const cashier=ref(null), detail=ref(null), searching=ref(!!query.value);
+      const page=ref(1), result=ref(null), size=20;
+      const offset=computed(()=>(page.value-1)*size);
+      const state=useFetch(()=>api("GET","/wallet"+qs({view:views[tab.value],offset:offset.value,query:query.value})),data=>{
+        if (offset.value && offset.value>=data.total) {
+          visit(tab.value,query.value,Math.max(1,Math.ceil(data.total/size)));
+          return;
+        }
+        restoreRowIds(data.items,["id","ledger_id","grant_id","version_id","seat_user_id"]);
+        result.value=data;
+      });
+      function visit(next,term="",number=1) {
+        detail.value=null;
+        if (next!==tab.value || !term) searching.value=false;
+        tab.value=next;
+        input.value=query.value=term;
+        page.value=number;
+        result.value=null;
+        history.replaceState(null,"","#/orders"+qs({tab:next,query:term},{keepAll:true}));
+        return state.reload();
+      }
+      function search() {
+        const term=input.value.trim();
+        return visit(tab.value,gifts.value?term.replace(/^#(?=\d+$)/,""):term);
+      }
+      const receipt=r=>{
+        if (r.status==="completed") return r.version_id?"已开通":r.ledger_id?"已到账":"待核对";
+        if (["paid","recharging"].includes(r.status)) return r.version_id?"待开通":"待入账";
+        return "—";
+      };
+      const paid=r=>["completed","paid","recharging"].includes(r.status);
+      const payment=r=>{
+        const unit=r.pay_amount_mao!=null?"毛":r.pay_amount_cny!=null?"CNY":["balance","mock"].includes(r.provider)?"USD":"";
+        if (!unit) return "—";
+        const amount=r.pay_amount??r.pay_amount_mao??r.pay_amount_cny??r.amount;
+        return (r.pay_amount==null?"应付 ":"实付 ")+amount+" "+unit;
+      };
+      const shortNo=n=>n.length>16?n.slice(0,7)+"…"+n.slice(-6):n;
+      const numberOf=r=>gifts.value?String(r.id):r.out_trade_no;
+      return {...state,tab,query,input,searching,gifts,numberLabel,page,size,offset,result,cashier,detail,
+        visit,search,receipt,paid,payment,shortNo,numberOf,copy,reasonOf,absTime,money,channels,status,sources};
+    },
+    template:`
+<section class="console-panel customer-orders" aria-label="订单管理">
+  <Checkout ref="cashier" @changed="reload"/>
+  <div class="order-toolbar">
+    <div class="order-types">
+      <span>账单类型</span>
+      <div class="rubber-segment" role="group" aria-label="账单类型">
+        <button type="button" :aria-pressed="tab==='recharge'" @click="visit('recharge')">充值账单</button>
+        <button type="button" :aria-pressed="gifts" @click="visit('gifts')">赠送账单</button>
+      </div>
+    </div>
+    <div class="order-tools">
+      <button type="button" :aria-pressed="tab==='all'" @click="visit('all')">全部订单</button>
+      <button type="button" :disabled="loading" @click="reload"><Ic name="refresh" :size="16"/>刷新账单</button>
+      <a href="#/support?kind=refund">退款管理</a>
+      <a v-if="$site.features.invoices!==false" href="#/invoice">发票管理</a>
+    </div>
+  </div>
+  <form v-if="searching" class="order-search" @submit.prevent="search">
+    <n-input v-model:value="input" :placeholder="'输入完整'+numberLabel" :input-props="{'aria-label':numberLabel}" clearable/>
+    <n-button type="primary" attr-type="submit">查询</n-button>
+    <n-button @click="visit(tab)">重置</n-button>
+  </form>
+  <Load :key="tab" :loading="loading" :error="error" :on-retry="reload">
+    <template v-if="result">
+      <table :aria-label="gifts?'赠送账单':tab==='all'?'全部订单':'充值账单'">
+        <thead><tr>
+          <th scope="col"><button type="button" class="order-find" :aria-label="(query?'清除':'按')+numberLabel+'查询'"
+            :aria-expanded="searching" @click="query ? visit(tab) : searching=!searching">{{numberLabel}} <Ic name="search" :size="15"/></button></th>
+          <th scope="col">创建时间</th><th scope="col">金额</th>
+          <template v-if="gifts">
+            <th scope="col">赠送来源</th><th scope="col">适用模型</th><th scope="col">入账</th><th scope="col">有效期至</th>
+          </template>
+          <template v-else>
+            <th scope="col">支付方式</th><th scope="col">状态</th><th scope="col">入账</th><th scope="col">操作</th>
+          </template>
+        </tr></thead>
+        <tbody><tr v-for="r in result.items" :key="r.id">
+          <td :data-label="numberLabel">
+            <button class="order-copy" type="button" :aria-label="'复制'+numberLabel+' '+numberOf(r)" :title="numberOf(r)"
+              @click="copy(numberOf(r),numberLabel+'已复制')">{{shortNo(numberOf(r))}} <Ic name="copy" :size="14"/></button>
+            <small v-if="r.version_id">{{r.name||sources[r.kind]||'订阅套餐'}}</small>
+          </td>
+          <td data-label="创建时间">{{absTime(r.created_at)}}</td>
+          <td data-label="金额">{{money(r.amount)}}
+            <small v-if="gifts&&r.remaining!=null">剩余 {{money(r.remaining)}}</small>
+            <small v-else-if="!gifts&&(r.pay_amount_mao!=null||r.pay_amount_cny!=null)">{{payment(r)}}</small>
+          </td>
+          <template v-if="gifts">
+            <td data-label="赠送来源">{{reasonOf(r.reason)[1]}}</td>
+            <td data-label="适用模型">{{r.grant_id?(r.model||'全部模型'):'—'}}</td>
+            <td data-label="入账"><span class="order-badge is-paid">已到账</span></td>
+            <td data-label="有效期至">{{absTime(r.expires_at)}}</td>
+          </template>
+          <template v-else>
+            <td data-label="支付方式">{{channels[r.provider]||r.provider||'—'}}</td>
+            <td data-label="状态"><span class="order-badge" :class="{'is-paid':paid(r),'is-pending':r.status==='pending'}">{{paid(r)?'支付成功':status[r.status]||r.status}}</span></td>
+            <td data-label="入账"><span v-if="paid(r)" class="order-badge"
+              :class="r.status==='completed'&&(r.version_id||r.ledger_id)?'is-paid':'is-pending'">{{receipt(r)}}</span><template v-else>—</template></td>
+            <td data-label="操作"><div class="order-actions">
+              <button v-if="r.status==='pending'&&r.resumable" type="button" @click="cashier.act(r,'resume')">继续支付</button>
+              <button v-if="['pending','failed','expired','paid','recharging'].includes(r.status)" type="button" @click="cashier.act(r,'query')">查单</button>
+              <button type="button" @click="detail=r">详情</button>
+            </div></td>
+          </template>
+        </tr></tbody>
+      </table>
+      <n-empty v-if="!result.total" :description="query?'没有匹配的账单':gifts?'暂无赠送账单':'暂无订单'"/>
+      <footer>
+        <span>显示 {{result.total?offset+1:0}} 至 {{offset+result.items.length}} 共 {{result.total}} 条结果　每页 {{size}} 条</span>
+        <n-pagination :page="page" :item-count="result.total" :page-size="size" :page-slot="5" @update:page="n=>visit(tab,query,n)"/>
+      </footer>
+    </template>
+  </Load>
+  <n-modal :show="!!detail" preset="card" title="订单详情" style="width:min(520px,94vw)" @close="detail=null" @update:show="v=>{if(!v)detail=null}">
+    <div v-if="detail" class="ops-stack">
+      <div class="ops-inset">
+        <strong>{{detail.name||sources[detail.kind]||'充值余额'}} · {{money(detail.amount)}}</strong>
+        <p>{{detail.out_trade_no}}</p>
+        <p>{{channels[detail.provider]||detail.provider}} · {{payment(detail)}} · {{status[detail.status]||detail.status}}</p>
+        <p v-if="detail.seat_user_id">团队席位 · 使用人 #{{detail.seat_user_id}}</p>
+        <p v-if="detail.status==='pending'&&detail.expires_at">支付截止 {{absTime(detail.expires_at)}}</p>
+        <p v-if="detail.paid_at">收款时间 {{absTime(detail.paid_at)}}</p>
+        <p v-if="detail.completed_at">完成时间 {{absTime(detail.completed_at)}}</p>
+        <p v-if="detail.refundable!=null&&!detail.version_id">可退 {{money(detail.refundable)}} · 已退或扣回 {{money(detail.refunded)}}</p>
+        <p v-if="detail.lock">{{({refund:'退款',invoice:'发票',chargeback:'拒付'})[detail.lock]}}占用中</p>
+      </div>
+      <div class="ops-line">
+        <a class="console-text-link" v-if="detail.seat_user_id&&$site.features.teams!==false" href="#/orgs">查看团队</a>
+        <a class="console-text-link" v-else-if="detail.version_id&&detail.status==='completed'" href="#/subscriptions">查看订阅</a>
+        <a class="console-text-link" :href="'#/support?kind=ticket&create=1&order_no='+encodeURIComponent(detail.out_trade_no)">提交工单</a>
+        <a class="console-text-link" v-if="detail.refunded||detail.lock" :href="'#/support?q='+encodeURIComponent(detail.out_trade_no)">查看售后记录</a>
+        <a class="console-text-link" v-if="detail.refundable>0" :href="'#/support?kind=refund&create=1&order_no='+encodeURIComponent(detail.out_trade_no)">申请退款</a>
+        <a class="console-text-link" v-if="detail.billable>0&&$site.features.invoices!==false" :href="'#/invoice?create=1&order_no='+encodeURIComponent(detail.out_trade_no)">开票</a>
+        <n-popconfirm v-if="detail.status==='pending'" @positive-click="cashier.act(detail,'cancel');detail=null">
+          <template #trigger><n-button size="small">取消订单</n-button></template>
+          确认尚未支付？取消后收到款项需人工核对。
+        </n-popconfirm>
+      </div>
+    </div>
+  </n-modal>
+</section>`
+  };
+
   const PlanInfo = {
     props:["spec"],
     setup(){return {money,absTime};},
@@ -4821,10 +4873,8 @@ ${meterNotice}
   };
 
   const Subscriptions = {
-    components:{Load,Checkout,PlanRecord,PlanInfo,Billing:window.BitPortalPages.Billing},
+    components:{Load,Checkout,PlanRecord,PlanInfo},
     setup(){
-      const requested=new URLSearchParams(location.hash.split("?")[1]).get("tab");
-      const tab=requested==="billing"?"billing":"plans";
       const d=ref({}),keys=ref([]),channel=ref(null),cashier=ref(null),keyId=ref(null),target=ref(0);
       const modal=ref(null), busy=ref(false);
       const seat=ref(0);
@@ -4848,7 +4898,7 @@ ${meterNotice}
         if(!key.value) keyId.value=keys.value.find(k=>k.status==="active")?.id||keys.value[0]?.id||null;
         reset();
         if(!info.channels.some(v=>v.value===channel.value)) channel.value=info.channels[0]?.value;
-      },tab==="plans");
+      });
       const family=p=>active.value.find(s=>s.family===p.spec.family);
       const offer=p=>{
         if(seat.value) return "为成员购买";
@@ -4874,21 +4924,15 @@ ${meterNotice}
           await fetch.reload();
         }catch(e){msg.error(e.message);}finally{busy.value=false;}
       };
-      return {tab,d,channel,cashier,keys,key,keyId,keyOpts,canBind,target,options,modal,active,busy,change,offer,buy,seat,recipients,
+      return {d,channel,cashier,keys,key,keyId,keyOpts,canBind,target,options,modal,active,busy,change,offer,buy,seat,recipients,
         configure:s=>{modal.value={...s,auto_renew:!!s.auto_renew,overage:!!s.overage};},
         money,absTime,names,status,...fetch};
     },
-    template:`<div class="console-page-stack">
-    <nav class="maas-tabs" aria-label="套餐与计费">
-      <a v-for="item in [['plans','订阅套餐'],['billing','计费与单价']]" :key="item[0]"
-        :aria-current="tab===item[0]?'page':null" :href="'#/subscriptions?tab='+item[0]">{{item[1]}}</a>
-    </nav>
-    <Billing v-if="tab==='billing'"/>
-    <Load v-else :loading="loading" :error="error" :on-retry="reload">
+    template:`<Load :loading="loading" :error="error" :on-retry="reload">
     <div class="ops-stack" v-if="d.items">
       <section class="console-panel ops-panel">
         <div class="ops-line"><h3>我的订阅 · {{active.length}} 个生效中</h3>
-          <a class="console-text-link" href="#/wallet?view=orders">查看订单</a>
+          <a class="console-text-link" href="#/orders?tab=all">查看订单</a>
           <n-button size="small" @click="reload">刷新</n-button></div>
         <p class="console-section-note" v-if="$site.features.purchases===false">站点已暂停购买与续费。现有套餐仍可使用至到期，已授权的续费到期时若仍暂停，将停止续费。</p>
         <p class="console-section-note" v-else-if="!d.items.length">暂无订阅。</p>
@@ -4916,7 +4960,7 @@ ${meterNotice}
         <div class="ops-line"><h3>可购套餐</h3><span class="wallet-quiet">余额可用 {{money(d.available)}}</span>
           <n-select v-if="d.products.length && recipients.length>1" aria-label="套餐使用人" v-model:value="seat" :options="recipients" filterable style="width:min(100%,285px)"/>
           <n-select v-if="d.products.length && !seat" v-model:value="channel" :options="d.channels" style="width:min(100%,210px)"/>
-          <span v-if="seat">使用负责人钱包余额付款</span></div>
+          <span v-if="seat">使用负责人账户余额付款</span></div>
         <n-empty v-if="!d.products.length" description="暂无在售套餐"/>
         <p v-else class="console-section-note">单次调用按开通版本的模型费率折算，须同时满足三项额度。7 天和月度从开通日计算。开通前请核对分组允许使用的模型。</p>
         <div class="sale-products">
@@ -4933,14 +4977,14 @@ ${meterNotice}
       <checkout ref="cashier" @changed="reload"/>
       <n-modal v-if="modal" :show="true" preset="card" style="width:min(480px,94vw)" title="扣费授权" @close="modal=null">
         <div class="ops-stack"><b>{{modal.name}} · 订阅 #{{modal.id}}</b>
-          <n-checkbox v-model:checked="modal.auto_renew" :disabled="!modal.auto_renew && $site.features.purchases===false">到期从钱包余额自动续费，每 {{modal.spec.months}} 个月扣 {{money(modal.spec.price)}}</n-checkbox>
+          <n-checkbox v-model:checked="modal.auto_renew" :disabled="!modal.auto_renew && $site.features.purchases===false">到期从账户余额自动续费，每 {{modal.spec.months}} 个月扣 {{money(modal.spec.price)}}</n-checkbox>
           <p class="console-section-note">按已购版本延续。可用余额不足时停止续费，关闭授权不影响本期权益。</p>
           <n-checkbox v-model:checked="modal.overage">套餐剩余额度不足以覆盖预估费用时，允许整次调用按量扣余额</n-checkbox>
           <p class="console-section-note">超额调用使用届时的分组价格。单次调用不拆分，未授权时将拒绝超额请求。</p>
           <n-button type="primary" :loading="busy" @click="change">确认保存</n-button>
         </div>
       </n-modal>
-    </div></Load></div>`
+    </div></Load>`
   };
 
   const ReferralPanel = {
@@ -5058,7 +5102,7 @@ ${meterNotice}
       </section>
     </div></Load>`
   };
-  window.BitCommerce={Subscriptions,Checkout,ReferralPanel,PlanRecord,PlanInfo,money,status,sources,names,channels,triggerName};
+  window.BitCommerce={Recharge,Orders,Subscriptions,Checkout,ReferralPanel,PlanRecord,PlanInfo,money,status,sources,names,channels,triggerName};
 })();
 
 /* 工单和售后共用详情，授权、可选动作和金额上限来自当前案件。 */
@@ -5484,7 +5528,7 @@ ${meterNotice}
           <p v-if="staff">{{item.user_id<0?'历史主体 #'+(-item.user_id):'用户 #'+item.user_id}}<template v-if="!invoice"> · {{item.assignee?'处理人 #'+item.assignee:'未分配'}} · {{levels[item.priority]}}优先级</template></p>
           <p v-if="item.parent_id">原申请 <button class="ops-code" @click="view(item.parent_id)">#{{item.parent_id}}</button></p>
           <p v-if="item.order_no">订单 {{item.order_no}}
-            <a v-if="!staff" class="console-text-link" :href="'#/wallet?view=orders&query='+encodeURIComponent(item.order_no)">查看订单</a>
+            <a v-if="!staff" class="console-text-link" :href="'#/orders?query='+encodeURIComponent(item.order_no)">查看订单</a>
             <a v-if="staff&&can('finance')" class="console-text-link" :href="'#/ops?tab=finance&source=order&number='+encodeURIComponent(item.order_no)">查看订单</a></p>
           <p v-if="item.request_id">请求 {{item.request_id}}
             <a v-if="!staff||manage" class="console-text-link" :href="(staff?'#/admin?tab=logs&user_id='+item.user_id+'&':'#/usage?')+'request_id='+encodeURIComponent(item.request_id)">查看调用</a></p>
@@ -5706,7 +5750,7 @@ ${meterNotice}
     checkin:["每日签到","允许用户签到领取奖励，关闭后保留已领取金额。"],
     probes:["模型巡检","允许定时和手动巡检，可能产生上游用量。"],
     recharge:["在线充值","仅控制新充值，既有订单仍可查单。"],
-    redeem:["余额码兑换","允许持码用户将额度存入钱包。"],
+    redeem:["余额码兑换","允许持码用户将额度存入余额。"],
     invoices:["申请发票","控制新开和重开，历史票据仍可查询。"],
     purchases:["套餐购买与续费","控制新购、升级和续费，已生效权益保留。"]
   };
@@ -6125,7 +6169,7 @@ ${meterNotice}
         <n-select aria-label="统计时间" style="width:126px" size="small" v-model:value="period" :options="periods"/>
         <n-button text aria-label="刷新用量" @click="reload" :loading="busy"><Ic name="refresh" :size="17"/></n-button>
       </div>
-      <p>{{team.owner?'统计团队密钥产生的消费，包括负责人钱包和成员席位支付的请求。':'仅统计你通过本团队密钥发起的请求。'}}</p>
+      <p>{{team.owner?'统计团队密钥产生的消费，包括负责人余额和成员席位支付的请求。':'仅统计你通过本团队密钥发起的请求。'}}</p>
       <div class="team-toggle" v-if="team.owner"><label>排除团队负责人</label><n-switch aria-label="排除团队负责人" v-model:value="exclude" size="small"/></div>
       <Load :loading="busy" :error="error" :on-retry="reload">
         <template v-if="data">
@@ -6297,18 +6341,18 @@ ${meterNotice}
         <MetricSection class="team-overview" label="团队账户" :items="[
           {label:'团队 ID',icon:'users',value:'#'+team.team_id},
           {label:'成员资格 ID',icon:'user',value:'#'+team.member_id},
-          {label:team.owner?'团队负责人钱包':'累计分配额度',icon:'wallet',value:money(team.owner?team.balance:mine.allocation)},
+          {label:team.owner?'团队负责人余额':'累计分配额度',icon:'wallet',value:money(team.owner?team.balance:mine.allocation)},
           {label:team.owner?'已分配未用':'当前可用额度',icon:'coins',value:money(team.owner?team.unspent:Math.max(0,mine.allocation-mine.spent-mine.reserved))}
         ]"/>
       </section>
       <section class="team-panel team-block">
-        <h2><Ic name="wallet" :size="17"/>团队负责人钱包</h2>
+        <h2><Ic name="wallet" :size="17"/>团队负责人余额</h2>
 
-        <p v-if="team.owner">无席位的成员使用团队密钥时，从你的个人钱包扣款。个人套餐不共享。</p>
+        <p v-if="team.owner">无席位的成员使用团队密钥时，从你的个人账户余额扣款。个人套餐不共享。</p>
         <p v-else>{{mine.seat?'当前使用 '+mine.seat.name+' 席位，额度用完后停止调用。':'使用团队密钥时，由负责人分配额度或购买席位。'}}</p>
         <div v-if="team.owner" class="team-actions">
           <n-button v-if="$site.features.purchases!==false" type="primary" size="small" @click="open('seat')">为成员购买订阅套餐</n-button>
-          <a href="#/wallet" class="team-link">为负责人钱包充值 <Ic name="chevronRight" :size="14"/></a>
+          <a v-if="$site.features.recharge!==false" href="#/recharge" class="team-link">为负责人充值 <Ic name="chevronRight" :size="14"/></a>
         </div>
       </section>
       <Keys :key="'keys-'+current" :team-id="current" :team-name="team.name"/>
@@ -6352,7 +6396,7 @@ ${meterNotice}
     </div>
     <div class="team-panel team-start" v-else>
       <Ic name="users" :size="34"/><h2>创建你的团队</h2>
-      <p>邀请成员共用钱包，按成员分配额度或购买套餐。已有邀请链接可以直接打开加入。</p>
+      <p>邀请成员共用余额，按成员分配额度或购买套餐。已有邀请链接可以直接打开加入。</p>
       <n-button type="primary" round @click="open('create')">创建团队</n-button>
     </div>
   </Load>
@@ -6360,7 +6404,7 @@ ${meterNotice}
      :mask-closable="!busy&&!secret" :close-on-esc="!busy" :closable="!busy" @update:show="v=>{if(!v)close()}">
     <div class="team-form">
       <template v-if="['create','rename'].includes(action)">
-        <p v-if="action==='create'">你将成为团队负责人，使用个人钱包为团队调用付费。新成员默认无额度。</p>
+        <p v-if="action==='create'">你将成为团队负责人，使用个人账户余额为团队调用付费。新成员默认无额度。</p>
         <p v-else>为你的团队选择一个新名称，1 至 64 个字符。</p>
         <label>团队名称<n-input v-model:value="form.name" maxlength="64" :disabled="busy" placeholder="输入名称"/></label>
       </template>
@@ -6378,7 +6422,7 @@ ${meterNotice}
           <label>邮箱<n-input v-model:value="form.email" placeholder="name@example.com"/></label>
         </template>
         <label>剩余到期时间<n-select v-model:value="form.days" :options="expiry"/></label>
-        <p>新成员默认无额度。分配额度后才能使用你的钱包。为成员购买的套餐可立即使用。</p>
+        <p>新成员默认无额度。分配额度后才能使用你的余额。为成员购买的套餐可立即使用。</p>
         <p v-if="form.kind==='register'">仅适用于新注册的账号，仍须满足站点的注册条件。</p>
         <p v-if="!valid" class="team-error">请为已有用户提供用户名或邮箱。</p>
       </template>
@@ -6387,7 +6431,7 @@ ${meterNotice}
         <code>{{once}}</code><n-button secondary @click="copy(once,'已复制')">复制链接</n-button>
       </template>
       <template v-if="action==='limit'">
-        <p>为 {{target.name}} 设置累计额度。额度不划走资金，实际调用还受钱包可用余额限制。设为 0 可停止新钱包调用。</p>
+        <p>为 {{target.name}} 设置累计额度。额度不划走资金，实际调用还受可用余额限制。设为 0 可停止新的余额扣费调用。</p>
         <label>累计额度（美元）<n-input-number v-model:value="form.amount" :min="0" :show-button="false" :precision="8"/></label>
         <p>已用 {{money(target.spent)}}，预占 {{money(target.reserved)}}。</p>
       </template>
@@ -6396,18 +6440,18 @@ ${meterNotice}
           <label>套餐使用人<n-select filterable placeholder="选择团队成员" :options="seatOptions" :value="target?.id" @update:value="selectMember"/></label>
           <label v-if="products.length">订阅套餐<n-select placeholder="选择套餐" :options="products" v-model:value="form.product"/></label>
           <p v-else-if="!busy&&!failed">暂无在售套餐。</p>
-          <p>从负责人钱包余额支付，成员使用团队密钥时优先消耗该席位。席位额度用完后停止调用。</p>
+          <p>从负责人余额余额支付，成员使用团队密钥时优先消耗该席位。席位额度用完后停止调用。</p>
         </template>
         <template v-else><p>暂时没有可购买席位的成员。仅可为已加入、状态正常且没有席位的其他成员购买。</p>
           <n-button text type="primary" @click="open('invite')">邀请成员</n-button></template>
       </template>
       <template v-if="action==='pay'">
-        <p>成员 {{target.name}}（#{{target.user_id}}）将获得「{{quote.name}}」，你的钱包将扣除 {{money(quote.amount)}}。离开团队后，套餐仍归该成员。</p>
+        <p>成员 {{target.name}}（#{{target.user_id}}）将获得「{{quote.name}}」，你的余额将扣除 {{money(quote.amount)}}。离开团队后，套餐仍归该成员。</p>
       </template>
       <p v-if="action==='remove'">移除 {{target.name}} 后，该成员的团队密钥立即失效。个人套餐和历史账单保留。</p>
       <p v-if="action==='revoke'">确认撤销邀请 #{{target.id}}？原链接将失效。</p>
       <template v-if="action==='dissolve'">
-        <p>解散「{{team?.name}}」将撤销待处理邀请、结束所有成员资格并停用团队密钥。已发起的调用仍按原规则结算，个人钱包和已购套餐保留。此操作无法撤销。</p>
+        <p>解散「{{team?.name}}」将撤销待处理邀请、结束所有成员资格并停用团队密钥。已发起的调用仍按原规则结算，个人账户余额和已购套餐保留。此操作无法撤销。</p>
         <label>输入「{{team?.name}}」以确认<n-input v-model:value="form.name" placeholder="完整团队名称"/></label>
       </template>
       <template v-if="action==='verify'">

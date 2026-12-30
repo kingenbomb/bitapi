@@ -70,7 +70,7 @@
 .console-content .record-grid .admin-list-meta { margin:0 0 10px; }
 .console-content .record-grid .admin-list-meta b { font-size:16px; }
 .console-content .ops-panel .wallet-tabs { margin-bottom:16px; }
-.console-content .wallet-tabs button,.maas-tabs > a { font-size:14px; }
+.console-content .wallet-tabs button { font-size:14px; }
 .console-content .console-anchor-nav button { border-radius:8px; }
 .console-content .console-anchor-nav button:hover { color:var(--console-accent); background:var(--console-accent-soft); }
 .console-shell .console-content .art-panel header h1 { font-size:var(--console-heading); }
@@ -113,16 +113,7 @@ header.console-hero .console-hero-copy .console-eyebrow { flex-basis:100%; }
 .copy-keys.n-button { display:flex; margin-top:12px; }
 
 .wallet-body { container:wallet / inline-size; }
-.wallet-actions .wallet-tabs { margin:0 0 var(--ui-inset); gap:20px; }
-.wallet-actions .wallet-tabs button { font-size:16px; font-weight:600; padding:0 0 12px; }
-.wallet-pay,.wallet-redeem,.wallet-search,.funds-list > div {
-  display:flex; align-items:center; gap:12px;
-}
-.wallet-pay > .n-radio-group { flex:none; }
-.wallet-pay > :is(.n-input-number,.n-select) { flex:1; min-width:0; }
-.wallet-pay .n-button,.wallet-redeem .n-button { min-width:124px; }
-.wallet-provider,.wallet-unavailable { color:var(--console-secondary); font-size:14px; }
-.wallet-provider { padding-inline:10px; }
+.wallet-search,.funds-list > div { display:flex; align-items:center; gap:12px; }
 .wallet-records .wallet-search { margin-bottom:0; padding-bottom:var(--ui-inset); border:0; }
 .wallet-records .wallet-tabs { gap:8px 20px; }
 .wallet-body .wallet-records { padding:12px var(--ui-inset) var(--ui-inset); }
@@ -139,11 +130,6 @@ header.console-hero .console-hero-copy .console-eyebrow { flex-basis:100%; }
 .funds-list b { font:500 14px/20px var(--mono); }
 .wallet-funds a { color:var(--console-accent); }
 @container wallet (max-width:800px) {
-  .wallet-pay { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .wallet-pay .n-radio-group { display:flex; grid-column:1/-1; }
-  .wallet-pay .n-radio-button { flex:1; text-align:center; padding:0; }
-  .wallet-pay .n-button { grid-column:1/-1; }
-  .wallet-provider { text-align:center; }
   .wallet-records .wallet-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; }
   .wallet-records .wallet-tabs button { padding:8px 0; border-radius:8px; font-size:13px; }
   .wallet-records .wallet-tabs button[aria-pressed=true] { box-shadow:none; background:var(--console-accent-soft); }
@@ -151,7 +137,6 @@ header.console-hero .console-hero-copy .console-eyebrow { flex-basis:100%; }
 @container wallet (max-width:510px) {
   .wallet-body .record-actions { width:100%; gap:6px; }
   .wallet-body .record-actions .n-button { flex:auto; padding:0 5px; min-height:36px; }
-  .wallet-redeem { display:grid; }
 }
 
 @container summary (max-width:1060px) {

@@ -14,6 +14,8 @@ use sha2::Sha256;
 use std::{fs::OpenOptions, io::Write};
 use subtle::ConstantTimeEq;
 
+mod activity;
+
 pub fn random(n: usize) -> String {
     let mut bytes = vec![0u8; n];
     OsRng.fill_bytes(&mut bytes);
@@ -340,32 +342,32 @@ pub(crate) fn verify_totp(secret: &str, code: &str, last: i64) -> Result<i64> {
     }
     Err(Error::unauthorized())
 }
+const BROWSERS: &[(&str, &str)] = &[
+    ("Edg/", "Edge"),
+    ("EdgA/", "Edge"),
+    ("EdgiOS/", "Edge"),
+    ("OPR/", "Opera"),
+    ("Firefox/", "Firefox"),
+    ("FxiOS/", "Firefox"),
+    ("Chrome/", "Chrome"),
+    ("CriOS/", "Chrome"),
+    ("Safari/", "Safari"),
+];
+const PLATFORMS: &[(&str, &str)] = &[
+    ("Android", "Android"),
+    ("iPhone", "iOS"),
+    ("iPad", "iPadOS"),
+    ("Windows", "Windows"),
+    ("Macintosh", "macOS"),
+    ("CrOS", "ChromeOS"),
+    ("Linux", "Linux"),
+];
 fn device_name(agent: &str) -> String {
-    let browser = [
-        ("Edg/", "Edge"),
-        ("EdgA/", "Edge"),
-        ("EdgiOS/", "Edge"),
-        ("OPR/", "Opera"),
-        ("Firefox/", "Firefox"),
-        ("FxiOS/", "Firefox"),
-        ("Chrome/", "Chrome"),
-        ("CriOS/", "Chrome"),
-        ("Safari/", "Safari"),
-    ]
-    .into_iter()
-    .find(|(key, _)| agent.contains(key))
-    .map_or("客户端", |(_, name)| name);
-    let platform = [
-        ("Android", "Android"),
-        ("iPhone", "iOS"),
-        ("iPad", "iPadOS"),
-        ("Windows", "Windows"),
-        ("Macintosh", "macOS"),
-        ("CrOS", "ChromeOS"),
-        ("Linux", "Linux"),
-    ]
-    .into_iter()
-    .find(|(key, _)| agent.contains(key));
+    let browser = BROWSERS
+        .iter()
+        .find(|(key, _)| agent.contains(key))
+        .map_or("客户端", |(_, name)| *name);
+    let platform = PLATFORMS.iter().find(|(key, _)| agent.contains(key));
     match platform {
         Some((_, os)) => format!("{browser} · {os}"),
         None => browser.to_owned(),
@@ -679,6 +681,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
                 Ok(json!({"ok":true}))
             })
         }
+        ("GET", "/api/account/activity") => activity::list(c, cx, uid),
         ("GET", "/api/me/sessions") => sessions(app, c, cx, u),
         ("DELETE", path) => revoke_session(
             app,
@@ -692,10 +695,15 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
             if !u.is_null()
                 && let Some(p) = decode_token(app, session_token(cx))
             {
-                c.execute(
-                    "UPDATE personal_sessions SET revoked_at=? WHERE sid=? AND user_id=?",
-                    params![now(), text(&p["sid"]), uid],
-                )?;
+                write(c, |tx| {
+                    if tx.execute(
+                        "UPDATE personal_sessions SET revoked_at=? WHERE sid=? AND user_id=? AND revoked_at IS NULL",
+                        params![now(), text(&p["sid"]), uid],
+                    )? == 1 {
+                        event(tx, uid, "退出登录", "")?;
+                    }
+                    Ok(())
+                })?;
             }
             Ok(json!({"ok":true}))
         }
@@ -725,6 +733,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
                     "SELECT display_name,avatar FROM users WHERE id=?",
                     [uid],
                 )?;
+                if b.get("display_name").is_some() || b.get("avatar").is_some() {
+                    event(tx, uid, "更新个人资料", "")?;
+                }
                 saved["ok"] = json!(true);
                 Ok(saved)
             })

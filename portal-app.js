@@ -84,10 +84,13 @@
     routeEntry("orgs", "开发与集成", "团队", "users", "管理团队成员、邀请、密钥、额度和成员套餐",
       screen("pages", () => window.BitTeams?.Center), ["team", "invite"]),
     routeEntry("share", "开发与集成", "共享 Key", "share", "向已有渠道添加 Key，或用自己的端点创建共享渠道", userScreen("Share")),
-    routeEntry("wallet", "费用管理", "钱包", "wallet", "查看可用资金、调用结算和余额流水，管理充值与兑换", userScreen("Wallet"), ["view", "query"]),
+    routeEntry("recharge", "费用管理", "充值", "coins", "选择金额和支付方式，为账户充值", commerce("Recharge")),
+    routeEntry("redeem", "费用管理", "兑换", "ticket", "使用兑换码并查看兑换记录", userScreen("Redeem")),
+    routeEntry("orders", "费用管理", "订单管理", "list", "查看充值、赠送和订阅订单，核对入账进度", commerce("Orders"), ["tab", "query"]),
     routeEntry("subscriptions", "费用管理", "订阅套餐", "subscription", "选购模型套餐，管理密钥绑定、额度和续费授权", commerce("Subscriptions")),
     routeEntry("invite", "费用管理", "邀请返利", "gift", "分享邀请链接，查看奖励到账和邀请记录", userScreen("Invite")),
     routeEntry("profile", "账户与安全", "个人资料", "user", "昵称头像、登录绑定与密码", userScreen("Profile"), ["files"]),
+    routeEntry("activity", "账户", "操作日志", "doc", "查看本人登录、账户和密钥等操作记录", userScreen("Activity")),
     routeEntry("support", "帮助与服务", "工单与售后", "headset", "提交问题、申请退款，跟踪每次处理结果",
       screen("pages", () => window.BitService?.Center), ["id", "kind", "create", "request_id", "order_no", "q", "title", "status", "unread", "offset"]),
     routeEntry("invoice", "费用管理", "申请开票", "invoice", "申请发票，查看开票进度和历史记录",
@@ -763,8 +766,8 @@ ${Ext.callbackView || ''}
 <n-popover trigger="hover" placement="bottom-end" content-class="flushpop"
   :show-arrow="false">
   <template #trigger>
-    <n-button class="console-balance-trigger" size="small" secondary round @click="go('wallet')"
-      :aria-label="'钱包，可用余额 $' + fmt(b.available)">
+    <n-button class="console-balance-trigger" size="small" secondary round @click="go($site.features.recharge===false?'orders':'recharge')"
+      :aria-label="'可用余额 $' + fmt(b.available)">
       <template #icon><Ic name="wallet" :size="15"/></template>
       <span class="console-wallet-value">
         \${{ fmt(b.available) }}</span>
@@ -796,7 +799,7 @@ ${Ext.callbackView || ''}
       <span class="crv">{{ b.group || '—' }} ×{{ b.rate_multiplier ?? 1 }}</span>
     </div>
     <n-button size="tiny" type="primary" block style="margin-top:11px"
-      @click="go('wallet')">{{$site.features.recharge===false?'查看钱包':'去充值'}}</n-button>
+      @click="go($site.features.recharge===false?'orders':'recharge')">{{$site.features.recharge===false?'查看订单':'去充值'}}</n-button>
   </div>
 </n-popover>`,
   };
@@ -1132,7 +1135,7 @@ ${Ext.callbackView || ''}
         const flags = window.BitSite.features;
         if (key === "plaza" && !has) return flags.public_models !== false;
         if (key === "share") return has && (!me.value || me.value.share_enabled);
-        const feature = {orgs:"teams", media:"media", playground:"playground", leaderboard:"leaderboard"}[key];
+        const feature = {recharge:"recharge",redeem:"redeem",orgs:"teams", media:"media", playground:"playground", leaderboard:"leaderboard"}[key];
         return !feature || flags[feature] !== false;
       };
       const guard = () => {
@@ -1155,9 +1158,18 @@ ${Ext.callbackView || ''}
           r.query.set("section",channels?"channels":"pricing");
           history.replaceState(null,"","#/admin?"+r.query);
         }
-        if(r.path==="billing"){
-          history.replaceState(null, "", "#/subscriptions?tab=billing");
-          r.path="subscriptions";r.query=new URLSearchParams("tab=billing");
+        if (r.path === "billing" || r.path === "subscriptions" && r.query.get("tab") === "billing") {
+          r.path = "subscriptions";
+          r.query = new URLSearchParams();
+          history.replaceState(null, "", "#/subscriptions");
+        } else if (r.path === "wallet") {
+          const view = r.query.get("view"), query = r.query.get("query")?.trim();
+          const usage = view === "holds" && query;
+          r.path = usage ? "usage" : view === "redeem" && allowed("redeem", true) ? "redeem"
+            : !view && allowed("recharge", true) ? "recharge" : "orders";
+          r.query = new URLSearchParams(usage ? {request_id:query,range:"all"}
+            : r.path === "orders" ? view === "orders" && query ? {query} : {tab:"all"} : {});
+          history.replaceState(null, "", "#/" + r.path + (r.query.size ? "?" + r.query : ""));
         }
         const has = !!token();
         const current = route.value;
@@ -1322,6 +1334,7 @@ ${Ext.callbackView || ''}
       const pageProps = computed(() => isOps.value ? { tab: opsTab.value, permissions: permissions.value,
           ...(["desk","invoices","funds"].includes(opsTab.value)?{manage:canManage.value}:{}),
           ...(opsTab.value==="invoices"?{invoice:true}:{}) }
+        : ["recharge","redeem"].includes(path.value) ? { available: bill.value?.available }
         : path.value === "invoice" ? { invoice: true }
         : path.value === "plaza" ? { requestedView: route.value.query.get("view") }
         : path.value === "admin" ? { selectedTab: adminTab.value, requestedSection: route.value.query.get("section") } : {});
@@ -1330,7 +1343,7 @@ ${Ext.callbackView || ''}
         if (isOps.value) return query.toString() + "|" + permissions.value.join(",");
         if (isAdmin.value) return adminViewKey(query);
         if (["support","invoice"].includes(path.value)) return path.value + "|" + query.toString();
-        return ["usage","subscriptions","keys","playground","media","wallet","orgs","profile"].includes(path.value)
+        return ["usage","subscriptions","keys","playground","media","orders","orgs","profile"].includes(path.value)
           ? query.toString() : path.value;
       });
       // 同一会话内沿用各路由的草稿复用规则。换号后销毁所有旧页面，包括已展开密钥的页面。
@@ -1668,7 +1681,7 @@ ${Ext.callbackView || ''}
         }
         if (authPage || !token()) return;
         const entering = !wasLoggedIn || wasAuthPage || version !== prior;
-        if (entering || ["dashboard", "wallet", "admin", "ops"].includes(view)) loadMe();
+        if (entering || ["dashboard", "recharge", "redeem", "orders", "admin", "ops"].includes(view)) loadMe();
         if (entering) loadAnn();
       }, { immediate: true });
 
@@ -1821,7 +1834,7 @@ ${Ext.callbackView || ''}
   const app = createApp(location.pathname === "/setup" ? SetupWizard : App);
   app.config.globalProperties.$site = window.BitSite;
   app.use(naive).use(P.UI).component("MetricValue", P.MetricValue)
-    // 收银台由钱包、订单通过 ref 调用。Vue 异步组件会将 ref 交给实际收银台。
+    // 收银台通过 ref 调用。Vue 异步组件会将 ref 交给实际收银台。
     .component("Checkout", Vue.defineAsyncComponent(() => loadModule("pages").then(() => window.BitCommerce.Checkout)))
     .component("ReferralPanel", commerce("ReferralPanel"))
     .component("PageTitle", P.PageTitle).mount("#app");

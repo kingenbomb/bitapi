@@ -109,7 +109,14 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
     };
     let query = cx.query("query").trim();
     let offset = cx.n("offset", 0).max(0);
-    wallet::expire(c, Some(uid))?;
+    let credits = matches!(view, "gifts" | "redemptions");
+    if credits || view == "recharges" {
+        if staff {
+            return Err(Error::bad("无效的账单类型"));
+        }
+    } else {
+        wallet::expire(c, Some(uid))?;
+    }
     let tx = c.unchecked_transaction()?;
     let hold_filter = if query.is_empty() {
         "h.user_id=?1 AND ?2=''"
@@ -130,9 +137,15 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
             "wallet_changes WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2)"),
         "grants"=>("g.id,g.amount,g.remaining,g.expires_at,g.model,g.reason,g.ledger_id,coalesce((SELECT sum(spent) FROM wallet_allocations WHERE grant_id=g.id),0) spent","",
             "wallet_grants g WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2)"),
-        "orders"=>("o.id,o.out_trade_no,o.provider,o.status,o.amount,o.created_at,o.expires_at,o.paid_at,o.completed_at,o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,
+        "orders"|"recharges"=>("o.id,o.out_trade_no,o.provider,o.status,o.amount,o.created_at,o.expires_at,o.paid_at,o.completed_at,o.pay_amount,o.pay_amount_cny,o.pay_amount_mao,
             q.kind,q.version_id,v.name,json_extract(q.terms,'$.seat_user_id') seat_user_id,length(trim(q.pay_url)) resumable",",o.payment_trade_no",
             "orders o LEFT JOIN checkout_quotes q ON q.order_id=o.id LEFT JOIN sales_versions v ON v.id=q.version_id WHERE o.user_id=?1 AND (?2='' OR o.out_trade_no=?2)"),
+        "gifts"=>("l.id,l.created_at,l.amount,l.reason,g.id grant_id,g.model,g.remaining,g.expires_at","",
+            "credit_ledger l LEFT JOIN wallet_grants g ON g.ledger_id=l.id AND g.user_id=l.user_id
+             WHERE l.user_id=?1 AND (?2='' OR CAST(l.id AS TEXT)=?2) AND l.amount>0
+             AND l.reason IN ('grant','compensate','signup','checkin','affiliate','share_key')"),
+        "redemptions"=>("id,created_at,amount,balance_after","",
+            "credit_ledger WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2) AND reason='redeem'"),
         "ledger"=>(if staff{"id,created_at,amount,balance_after,reason,meta"}else{"id,created_at,amount,balance_after,reason,meta,idem_key"},"",
             "credit_ledger WHERE user_id=?1 AND ?2 IS NOT NULL"),
         _=>return Err(Error::bad("无效的账单类型"))
@@ -142,6 +155,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         "pending" => " AND h.state='pending'",
         "missing" => concat!(" AND ", wallet::missing_meter_sql!()),
         "changes" if !staff => " AND state='approved'",
+        "recharges" => " AND coalesce(q.kind,'recharge')='recharge'",
         _ => "",
     };
     let count = |f: &str, w: &str| {
@@ -217,7 +231,10 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
                     }
                 }
             }
-            "orders" => {
+            "orders" | "recharges" => {
+                if view == "recharges" {
+                    r["kind"] = json!("recharge");
+                }
                 if r["status"] == "pending"
                     && int(&r["expires_at"]) > 0
                     && int(&r["expires_at"]) <= now()
@@ -277,6 +294,11 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
             }
         }
     }
+    // A historical reward or redemption never needs a wallet reconciliation.
+    if credits {
+        tx.commit()?;
+        return Ok(json!({"items":items,"total":total}));
+    }
     let mut result = json!({"items":items,"total":total,"summary":summary(&tx,uid)?});
     if let Some(actor) = actor {
         result["version"] = json!(funds::version(&tx, uid, actor)?);
@@ -285,7 +307,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         for key in ["principal", "refundable", "other", "verified_history"] {
             result["summary"][key] = basis[key].clone();
         }
-        if view == "orders" {
+        if matches!(view, "orders" | "recharges") {
             let by_order: HashMap<_, _> = basis["items"]
                 .as_array()
                 .into_iter()
@@ -296,6 +318,10 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
                 if let Some(receipt) = by_order.get(&int(&row["id"])) {
                     for key in ["refundable", "refunded", "billable", "lock"] {
                         row[key] = receipt[key].clone();
+                    }
+                    if receipt["kind"] == "recharge" {
+                        row["ledger_id"] = receipt["ledger_id"].clone();
+                        portal::preserve_large_ids(row, &["ledger_id"]);
                     }
                 }
             }

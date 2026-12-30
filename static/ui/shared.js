@@ -36,9 +36,9 @@
     const groups = [
       ["工作空间", "dashboard", "keys", "usage"],
       ["模型与渠道", "plaza", "status"],
-      ["费用与套餐", "wallet", "subscriptions", "invoice", "invite"],
+      ["费用与套餐", "recharge", "redeem", "orders", "subscriptions", "invoice", "invite"],
       ["开发与集成", "playground", "media", "leaderboard", "orgs", "share"],
-      ["账户", "profile", "support"],
+      ["账户", "profile", "activity", "support"],
     ];
     const positions = new Map();
     for (const [group,...keys] of groups) {

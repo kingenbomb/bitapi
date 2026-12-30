@@ -1452,7 +1452,47 @@ html.dark .model-cache-trend-rate-axis { fill:#b798ff; }
   .ops-metrics strong { font-size:18px; }
 }
 
-/* 钱包与资金复核沿用控制台的字号、主题色和移动端行布局。 */
+/* 充值、兑换 */
+.credit-page {
+  padding:clamp(16px,2.2vw,26px); font-variant-numeric:tabular-nums;
+  container:credit-page / inline-size; min-width:0;
+}
+.credit-page header,.credit-form footer,.credit-entry {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;
+}
+.credit-page header { padding-bottom:18px; border-bottom:1px solid var(--console-line); }
+.credit-page h3 { font-size:16px; font-weight:600; margin:0; color:var(--console-ink); }
+.credit-page header div > span,.credit-form footer > span,.credit-form h3 small {
+  font-size:13px; color:var(--console-secondary); font-weight:400;
+}
+.credit-page header strong { display:block; font-size:26px; line-height:1.3; margin-top:5px; overflow-wrap:anywhere; }
+.credit-page header a { display:inline-flex; align-items:center; gap:6px; }
+.credit-form { display:grid; gap:24px; margin-top:22px; max-width:760px; }
+.credit-form h3 { display:flex; flex-wrap:wrap; align-items:baseline; gap:12px; margin-bottom:12px; }
+.credit-choice { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; margin-bottom:12px; }
+.credit-choice.methods { grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),1fr)); margin-bottom:0; }
+.credit-choice button {
+  font:inherit; font-weight:550; cursor:pointer; color:var(--console-ink); background:var(--console-surface);
+  border:1px solid var(--console-line); border-radius:9px; padding:12px 6px; overflow-wrap:anywhere;
+}
+.credit-choice button:hover,.credit-choice button[aria-pressed=true] { border-color:var(--console-accent); color:var(--console-accent); }
+.credit-choice button[aria-pressed=true] { background:var(--console-accent-soft); }
+.credit-choice button:focus-visible { outline:2px solid var(--console-accent); outline-offset:2px; }
+.credit-form footer { border-top:1px solid var(--console-line); padding-top:18px; }
+.credit-form .n-button { min-width:126px; }
+.credit-form .n-input-number { width:100%; }
+.credit-entry .n-input { flex:1; min-width:0; }
+.credit-closed { padding:40px 0; }
+.credit-scroll { overflow-x:auto; margin-top:16px; }
+.credit-scroll table { width:100%; border-collapse:collapse; text-align:left; white-space:nowrap; }
+.credit-scroll :is(th,td) { padding:14px 16px; border-bottom:1px solid var(--console-line); }
+.credit-scroll th { background:var(--console-soft); font-weight:600; }
+.credit-scroll :is(th,td):nth-child(n+3) { text-align:right; }
+.credit-page .n-pagination { justify-content:flex-end; margin-top:16px; }
+@container credit-page (max-width:560px) {
+  .credit-choice { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .credit-form footer,.credit-entry { display:grid; grid-template-columns:minmax(0,1fr); }
+}
 .wallet-body { font-variant-numeric: tabular-nums; }
 .wallet-body .console-hero-aside { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 24px; }
 .wallet-body .console-hero-aside .console-inline-stat + .console-inline-stat { margin-top:0; }
@@ -3011,9 +3051,6 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .maas-kpis span {font-size:13px;font-weight:600;color:var(--console-secondary)}
 .maas-kpis strong {font-size:clamp(18px,1.52vw,24px);font-weight:600;line-height:1.32;max-width:100%;overflow-wrap:anywhere}
 .maas-users {margin-bottom:16px}
-.maas-tabs {display:flex;flex-wrap:wrap;gap:4px 24px;border-bottom:1px solid var(--console-line)}
-.console-content .maas-tabs a {padding:8px 0 12px;white-space:nowrap;color:var(--console-secondary);font-size:14px;font-weight:500;text-decoration:none;border-bottom:2px solid transparent}
-.console-content .maas-tabs a:hover,.console-content .maas-tabs a[aria-current] {color:var(--console-accent);border-color:currentColor}
 .maas-fields,.maas-record-meta,.maas-endpoint,.maas-fields label,.maas-editor label {display:flex;gap:10px;flex-wrap:wrap;min-width:0}
 .maas-fields {align-items:end;margin:10px 0}
 .maas-fields>:not(button) {flex:1 1 90px;min-width:0}
@@ -3023,9 +3060,6 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .maas-fields label,.maas-editor label {font-size:12px;gap:6px;flex-direction:column;color:var(--console-secondary);font-weight:500}
 .maas-fields input[type=time],.maas-fields input[type=date] {font:inherit;min-width:0;min-height:36px;box-sizing:border-box;border:1px solid var(--console-line);background:var(--console-surface);color:var(--console-ink);padding:6px 10px;border-radius:8px}
 .maas-fields .n-input-number,.maas-fields .n-input {width:100%}
-.maas-inline-rule {margin-top:16px;border-top:1px solid var(--console-line);padding-top:15px;color:var(--console-ink)}
-.maas-inline-rule {font-size:13px}
-.maas-inline-rule summary {cursor:pointer}
 .maas-endpoint {align-items:center;padding:14px 0;border-top:1px solid var(--console-line)}
 .maas-endpoint .n-input {flex:1 1 140px}
 .maas-endpoint .n-input:nth-child(3) {flex:3 1 260px}
@@ -3059,8 +3093,6 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 @media (max-width:630px) {
   .maas-kpis > :is(div,button) {padding:12px;gap:4px}
   .maas-kpis strong {font-size:18px}
-  .maas-tabs {gap:4px 16px}
-  .console-content .maas-tabs a {font-size:13px}
   .maas-fields,.maas-endpoint {flex-wrap:wrap}
   .maas-endpoint .n-input:nth-child(3) {flex-basis:100%}
   .maas-advanced {grid-template-columns:repeat(2,minmax(0,1fr));padding:8px}
@@ -4181,4 +4213,75 @@ html.dark .channel-board-rate [data-level=good] { color:#54df68; }
   .trade-summary svg {display:none!important} /* 覆盖 Ic 组件内联的 display:block */
   .trade-summary>div {grid-template-columns:minmax(0,1fr)}
   .trade-card :is([data-column="created"],[data-column="paid"],[data-column="completed"]){grid-column:1/-1}
+}
+
+/* 前台订单管理 */
+.customer-orders {
+  container:customer-orders / inline-size; min-width:0; font-size:14px;
+  color:var(--console-secondary); font-variant-numeric:tabular-nums;
+}
+.order-toolbar,.order-types,.order-tools,.order-search,.order-actions,.customer-orders footer {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px;
+}
+.order-toolbar,.customer-orders footer {justify-content:space-between;gap:16px;margin-bottom:20px}
+.order-types {font-size:13px}
+.customer-orders .order-types .rubber-segment,.customer-orders .order-types .rubber-segment>button {border-radius:22px}
+.order-actions {gap:8px}
+.order-tools :is(a,button),.order-find,.order-copy,.order-actions button {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:0;
+  background:none; border:0; font:inherit; cursor:pointer; color:var(--console-accent); text-decoration:none;
+}
+.order-tools :is(a,button) {
+  border:1px solid var(--console-line); color:var(--console-ink); padding:8px 12px; border-radius:var(--ui-control-radius);
+}
+.order-tools :is(a,button):hover,.order-tools [aria-pressed=true] {border-color:currentColor;color:var(--console-accent)}
+.order-tools button:disabled {color:var(--console-muted);cursor:progress}
+.order-search {margin:0 0 16px;max-width:530px}
+.order-search .n-input {flex:1;min-width:164px}
+.customer-orders table {
+  width:100%; text-align:left; table-layout:fixed; border-collapse:separate; border-spacing:0;
+}
+.customer-orders :is(th,td) {padding:14px 12px;border-bottom:1px solid var(--console-rule);overflow-wrap:anywhere}
+.customer-orders th {position:relative;background:var(--console-soft);color:var(--console-ink);font-size:13px;font-weight:600}
+.customer-orders th:first-child {width:19%;border-top-left-radius:10px}
+.customer-orders th:nth-child(2) {width:18%}
+.customer-orders th:nth-child(5),.customer-orders th:nth-child(6) {width:10%}
+.customer-orders th:last-child {border-top-right-radius:10px}
+.customer-orders th+th::before {content:"";position:absolute;left:0;top:25%;height:50%;border-left:1px solid var(--console-line)}
+.order-find {color:inherit}
+.order-find svg {color:var(--console-muted)}
+.order-find:hover,.order-find:hover svg {color:var(--console-accent)}
+.order-copy {font-family:var(--mono);font-size:12px}
+.order-copy svg {flex:none}
+.order-copy:hover,.order-actions button:hover {text-decoration:underline}
+.customer-orders td small {display:block;margin-top:4px;color:var(--console-muted);font-size:12px}
+.order-badge {display:inline-block;padding:2px 8px;border-radius:6px;font-size:13px;background:var(--console-soft)}
+.order-badge.is-paid,.order-badge.is-pending {
+  color:var(--console-positive); background:color-mix(in srgb,currentColor 6%,transparent);
+  border:1px solid color-mix(in srgb,currentColor 22%,transparent);
+}
+.order-badge.is-pending {color:var(--console-warning)}
+.customer-orders .n-empty {padding:44px 0}
+.customer-orders footer {font-size:13px;margin:18px 0 0}
+@container customer-orders (max-width:940px) {
+  .customer-orders :is(table,thead,tbody) {display:block}
+  .customer-orders tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;border-bottom:1px solid var(--console-rule)}
+  .customer-orders :is(th,td) {padding:0;border:0}
+  .customer-orders th:first-child {width:fit-content;grid-column:1/-1;background:none}
+  .customer-orders th+th {display:none}
+  .order-find {color:var(--console-accent);min-height:36px}
+  .order-find::after {content:"查询"}
+  .customer-orders tbody tr {padding:16px 0}
+  .customer-orders td::before {content:attr(data-label);display:block;font-size:12px;color:var(--console-muted);margin-bottom:4px}
+  .customer-orders td:first-child,.customer-orders td:last-child {grid-column:1/-1}
+  .order-copy {font-size:14px}
+  .order-actions button,.order-copy,.order-types .rubber-segment>button {min-height:36px}
+}
+@container customer-orders (max-width:490px) {
+  .order-tools {display:grid;width:100%;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .order-tools :is(a,button) {padding:6px 4px;min-height:40px;font-size:13px}
+  .order-search .n-input {flex-basis:100%}
+  .order-types {gap:6px}
+  .order-types .rubber-segment>button {padding-inline:8px}
+  .customer-orders footer .n-pagination {max-width:100%;flex-wrap:wrap;row-gap:4px}
 }

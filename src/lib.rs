@@ -784,7 +784,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         .await;
     }
     if call.path.starts_with("/pay/return/") && call.method == "GET" {
-        return Ok(Redirect::to("/portal#/wallet").into_response());
+        return Ok(Redirect::to("/portal#/orders?tab=all").into_response());
     }
     if call.path != "/api/admin/plugins/magpie/upload"
         && !call

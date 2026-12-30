@@ -1219,6 +1219,99 @@ async fn streamed_reply_preserves_the_first_event_across_split_bom_and_mixed_lin
 }
 
 #[tokio::test]
+async fn account_activity_is_personal_filtered_and_safe_for_the_portal() {
+    let s = TestSite::new().await;
+    let path = format!("{}/api/account/activity", s.root);
+    assert_eq!(
+        s.client.get(&path).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    s.app.db.run(|c| {
+        c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at)
+            SELECT 'member@example.org',password_hash,group_id,'M12345',created_at FROM users WHERE id=1", [])?;
+        c.execute_batch("INSERT INTO personal_events(user_id,actor_id,action,item,at) VALUES
+            (2,1,'修改密钥','111',5),
+            (2,2,'prompt_audit','private',5),
+            (2,2,'管理员重置密码','internal',5),
+            (2,2,'创建密钥','42',4),
+            (2,2,'删除密钥','raw-sensitive-item',4)")?;
+        Ok(())
+    }).await.unwrap();
+    let login = || {
+        s.client
+            .post(format!("{}/api/login", s.root))
+            .header("user-agent", "Chrome/120 Windows")
+            .json(&json!({"email":"member@example.org","password":"only-test-pass"}))
+    };
+    let session = value(login().send().await.unwrap()).await;
+    let token = session["token"].as_str().unwrap();
+    let get = |query: &str| s.client.get(format!("{path}?{query}")).bearer_auth(token);
+    let edit = |name: &str| {
+        s.client
+            .patch(format!("{}/api/me", s.root))
+            .bearer_auth(token)
+            .json(&json!({"display_name":name}))
+    };
+    assert_eq!(
+        edit(&"a".repeat(33)).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    value(edit("private-name").send().await.unwrap()).await;
+    let all = value(get("user_id=1").send().await.unwrap()).await;
+    assert_eq!(all["total"], 4);
+    assert_eq!(all["items"][0]["action"], "更新个人资料");
+    assert_eq!(all["items"][1]["remark"], "Chrome · Windows");
+    assert!(!all.to_string().contains("private-name"));
+    assert!(!all.to_string().contains("raw-sensitive-item"));
+    for (offset, item) in [("0", 2), ("1", 3)] {
+        let page = value(
+            get(&format!("type=key&limit=1&offset={offset}"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"], json!([all["items"][item]]));
+    }
+    assert_eq!(all["items"][2]["remark"], "");
+    assert_eq!(all["items"][3]["remark"], "密钥 #42");
+    assert_eq!(
+        get("type=admin").send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        s.get("account/activity?user_id=2&type=profile").await["total"],
+        0
+    );
+    value(
+        s.client
+            .post(format!("{}/api/logout", s.root))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        get("").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let again = value(login().send().await.unwrap()).await;
+    let logins = value(
+        s.client
+            .get(format!("{path}?type=login"))
+            .bearer_auth(again["token"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(logins["total"], 3);
+    assert_eq!(logins["items"][1]["action"], "退出登录");
+}
+
+#[tokio::test]
 async fn login_channel_accounting_and_streams() {
     let s = TestSite::new().await;
     assert_eq!(s.get("me").await["role"], "admin");
@@ -3236,6 +3329,7 @@ async fn subscription_checkout_binding_and_explicit_overage() {
     close(&s.get("billing").await["balance"], 0.75);
     let orders = s.get("wallet?view=orders").await;
     assert_eq!(orders["items"][0]["kind"], "purchase");
+    assert_eq!(s.get("wallet?view=recharges").await["total"], 0);
     assert_eq!(
         s.get("admin/stats").await["windows"]["today"]["orders"]["count"],
         0
@@ -11379,6 +11473,66 @@ async fn tickets_enforce_visibility_revision_and_file_access() {
 }
 
 #[tokio::test]
+async fn personal_gifts_and_redemptions_filter_before_paging_without_disclosing_codes() {
+    let s = TestSite::new().await;
+    assert_eq!(s.get("wallet?view=gifts").await["total"], 0);
+    assert_eq!(s.get("wallet?view=redemptions").await["total"], 0);
+    s.app.db.run(|c|db::write(c,|tx|{
+        for id in 100..=120 {
+            let reason = match id {
+                100 => "signup",
+                101 => "affiliate",
+                102 => "share_key",
+                103 => "compensate",
+                120 => "grant",
+                _ => "checkin",
+            };
+            tx.execute("INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,created_at)
+                VALUES(?,1,1,?,?,1)",rusqlite::params![id,reason,format!("fake-{id}")])?;
+        }
+        tx.execute("INSERT INTO wallet_grants(user_id,amount,remaining,model,expires_at,reason,ledger_id)
+            VALUES(1,1,0.25,'local',4102444800,'internal',120)",[])?;
+        tx.execute("INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,created_at,balance_after,meta) VALUES
+            (121,1,1,'adjust','manual',1,23,NULL),
+            (122,1,-1,'usage','usage',1,22,NULL),
+            (123,1,1,'usage_correction','correction',1,23,NULL),
+            (124,1,-1,'affiliate','reversed',1,22,NULL),
+            (125,1,3,'redeem','redeem:SECRET',1,25,'{\"code\":\"SECRET\"}'),
+            (126,1,-1,'redeem','redeem:NEGATIVE',1,24,NULL),
+            (127,2,1,'checkin','another-gift',1,1,NULL),
+            (128,2,1,'redeem','another-code',1,2,NULL)",[])?;
+        tx.execute("UPDATE users SET balance=24 WHERE id=1",[])?;
+        Ok(())
+    })).await.unwrap();
+    let first = s.get("wallet?view=gifts").await;
+    let last = s.get("wallet?view=gifts&offset=20").await;
+    assert_eq!(first["total"], 21);
+    assert_eq!(last["total"], 21);
+    assert_eq!(first["items"].as_array().unwrap().len(), 20);
+    let ids = [&first, &last]
+        .into_iter()
+        .flat_map(|r| r["items"].as_array().unwrap())
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, (100..=120).rev().collect::<Vec<_>>());
+    assert_eq!(first["items"][0]["model"], "local");
+    close(&first["items"][0]["remaining"], 0.25);
+    assert_eq!(s.get("wallet?view=gifts&query=127").await["total"], 0);
+    let redemptions = s.get("wallet?view=redemptions").await;
+    assert_eq!(redemptions["total"], 2);
+    close(&redemptions["items"][0]["amount"], -1.);
+    let found = s.get("wallet?view=redemptions&query=125").await;
+    assert_eq!(found["total"], 1);
+    let row = &found["items"][0];
+    assert_eq!(row.as_object().unwrap().len(), 4);
+    assert_eq!(row["id"], 125);
+    assert_eq!(row["created_at"], 1);
+    close(&row["amount"], 3.);
+    close(&row["balance_after"], 25.);
+    assert_eq!(s.get("wallet?view=redemptions&query=128").await["total"], 0);
+}
+
+#[tokio::test]
 async fn refundable_principal_excludes_grants_locks_and_unproven_history() {
     let s = TestSite::new().await;
     close(&s.get("service/basis").await["refundable"], 0.);
@@ -11406,6 +11560,11 @@ async fn refundable_principal_excludes_grants_locks_and_unproven_history() {
     let held = s.get("service/basis").await;
     close(&held["principal"], 0.7);
     let wallet = s.get("wallet?view=orders").await;
+    let receipts = s.get("wallet?view=recharges&query=demo-1").await;
+    assert_eq!(receipts["total"], 1);
+    assert_eq!(receipts["items"][0]["kind"], "recharge");
+    assert!(receipts["items"][0]["ledger_id"].is_i64());
+    assert_eq!(receipts["items"][0]["refundable"], held["refundable"]);
     assert_eq!(wallet["summary"]["refundable"], held["refundable"]);
     assert_eq!(wallet["summary"]["principal"], held["principal"]);
     assert_eq!(wallet["items"][0]["refundable"], held["refundable"]);

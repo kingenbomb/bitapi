@@ -204,7 +204,7 @@ fn process(c: &Connection, uid: i64) -> Result<()> {
     if let Some(to) = target {
         let cfg = mail::config(c)?;
         let link = format!(
-            "{}/portal#/wallet",
+            "{}/portal#/recharge",
             text(&cfg["site_url"]).trim_end_matches('/')
         );
         mail::deliver(c, &to, "balance", &json!({"link":link,"target_id":uid}))?;
