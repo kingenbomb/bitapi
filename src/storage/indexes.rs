@@ -1,10 +1,12 @@
 //! Non-unique query indexes only. Constraints, triggers and derived tables
 //! remain part of the schema transaction.
+use super::account_ids::{
+    INJECTED_ID, SHADOW_PARENT, SHADOW_SCOPE, UNASSIGNED, injected_index_key,
+};
 use super::{
     Pg,
     postgres::{CONNECT_LIMIT, connect_session},
 };
-use crate::pool;
 use anyhow::{Context, ensure};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -13,12 +15,37 @@ use tokio_postgres::{Client, error::SqlState};
 // Keep the server's full 30-minute budget for each individual operation.
 const INDEX_LIMIT: Duration = Duration::from_secs(30 * 60 + 5);
 
+pub(crate) fn shadow_index() -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS ix_gpt_parent ON accounts(({SHADOW_PARENT})) WHERE {SHADOW_SCOPE};"
+    )
+}
+
+pub(crate) fn origin_indexes(postgres: bool) -> String {
+    let key = injected_index_key(postgres);
+    // Give SQLite both equality terms before the time range. Otherwise it
+    // prefers idx_usage_account_time and visits every injected request.
+    // SQLite already carries the row ID, PostgreSQL needs it for log pages.
+    let unassigned = if postgres {
+        "created_at,billing_mode,id".to_owned()
+    } else {
+        format!("upstream_account_id,({INJECTED_ID}),created_at,billing_mode")
+    };
+    format!(
+        "CREATE INDEX IF NOT EXISTS ix_usage_injected_spend ON usage_logs(
+            ({key}),channel,created_at,id,account_cost)
+         WHERE upstream_account_id IS NULL AND ({INJECTED_ID}) IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS ix_usage_unassigned_time ON usage_logs({unassigned}) WHERE {};",
+        *UNASSIGNED
+    )
+}
+
 pub(crate) fn definitions(postgres: bool) -> String {
     format!(
         "{}\n{}\n{}",
         include_str!("../report_indexes.sql"),
-        pool::native::shadow_index(),
-        pool::origin_indexes(postgres)
+        shadow_index(),
+        origin_indexes(postgres)
     )
 }
 
@@ -139,7 +166,7 @@ fn online_indexes_are_only_the_non_unique_report_indexes() {
         assert!(names.insert(name));
         assert!(name.starts_with("ix_") && !table.is_empty());
         if name == "ix_usage_injected_spend" {
-            assert!(body.contains(pool::INJECTED_ID));
+            assert!(body.contains(INJECTED_ID));
         }
     }
     assert_eq!(names.len(), 23);

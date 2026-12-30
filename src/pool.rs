@@ -1,3 +1,4 @@
+use crate::storage::account_ids::{INJECTED_ID, UNASSIGNED, injected_index_key};
 use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
@@ -823,54 +824,6 @@ fn over_limit_at(c: &Connection, v: &Value, at: i64) -> Result<bool> {
     Ok(false)
 }
 
-pub(crate) fn has_injected_id(id: &str) -> bool {
-    id.chars().any(|c| !c.is_whitespace() && c != '\u{feff}')
-}
-
-// Test for Unicode whitespace (including a BOM) without trimming a meaningful
-// historical ID. SQLite and PostgreSQL both accept an explicit ltrim character set.
-pub(crate) const INJECTED_ID: &str = concat!(
-    "CASE WHEN json_valid(pricing_snapshot) THEN
-     CASE WHEN json_type(pricing_snapshot,'$.injected_account_id')='text'
-          AND ltrim(json_extract(pricing_snapshot,'$.injected_account_id'),'",
-    " \t\n\r\u{b}\u{c}\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}",
-    "\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}",
-    "')<>''
-          THEN json_extract(pricing_snapshot,'$.injected_account_id') END END"
-);
-
-pub(crate) static UNASSIGNED: LazyLock<String> =
-    LazyLock::new(|| format!("upstream_account_id IS NULL AND ({INJECTED_ID}) IS NULL"));
-
-// An arbitrary historical ID may exceed PostgreSQL's B-tree entry limit.
-// The prefix covers every signed i64 used by admission. Reports also check
-// the original marker when the requested value can reach the prefix length.
-pub(crate) const INJECTED_PREFIX: usize = 64;
-pub(crate) fn injected_index_key(postgres: bool) -> &'static str {
-    static PG_KEY: LazyLock<String> =
-        LazyLock::new(|| format!("left(({INJECTED_ID}),{INJECTED_PREFIX})"));
-    if postgres { &PG_KEY } else { INJECTED_ID }
-}
-
-pub(crate) fn origin_indexes(postgres: bool) -> String {
-    let key = injected_index_key(postgres);
-    // Give SQLite both equality terms before the time range. Otherwise it
-    // prefers idx_usage_account_time and visits every injected request.
-    // SQLite already carries the row ID, PostgreSQL needs it for log pages.
-    let unassigned = if postgres {
-        "created_at,billing_mode,id".to_owned()
-    } else {
-        format!("upstream_account_id,({INJECTED_ID}),created_at,billing_mode")
-    };
-    format!(
-        "CREATE INDEX IF NOT EXISTS ix_usage_injected_spend ON usage_logs(
-            ({key}),channel,created_at,id,account_cost)
-         WHERE upstream_account_id IS NULL AND ({INJECTED_ID}) IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS ix_usage_unassigned_time ON usage_logs({unassigned}) WHERE {};",
-        *UNASSIGNED
-    )
-}
-
 // The channel and the explicit snapshot marker identify a mounted credential.
 // Repeated IDs can have different limits and resets, so retain input positions.
 pub(crate) fn injected_over_limits<'a>(
@@ -973,7 +926,7 @@ fn injected_quota_windows_follow_the_same_clock_and_input_positions() -> Result<
         "CREATE TEMP TABLE usage_logs(id bigint,upstream_account_id bigint,channel text,
             created_at bigint,account_cost double precision,pricing_snapshot text,billing_mode text)",
     )?;
-    c.execute_batch(&origin_indexes(c.is_postgres()))?;
+    c.execute_batch(&crate::storage::indexes::origin_indexes(c.is_postgres()))?;
     let seven = r#"{"injected_account_id":"7"}"#;
     for (id, stored, channel, cost, snapshot) in [
         (1, Some(7), "east", 9, "{}"),
@@ -2909,7 +2862,7 @@ pub(crate) fn handle(
 fn delegated_catalog_groups_lists_per_parent_without_merging_access() -> Result<()> {
     let c = Connection::open_in_memory()?;
     c.execute_batch(include_str!("schema.sql"))?;
-    c.execute_batch(&native::shadow_index())?;
+    c.execute_batch(&crate::storage::indexes::shadow_index())?;
     let first = 9_007_199_254_740_992_i64;
     let second = first + 1;
     let manifest = json!({"pool_gpt_manifest":{"models":["alpha","beta","gamma"]}});

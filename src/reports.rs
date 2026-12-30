@@ -1,5 +1,7 @@
 use crate::calendar::{DAY, date, day_start, periods, today};
-use crate::pool::{INJECTED_ID, INJECTED_PREFIX, UNASSIGNED, injected_index_key};
+use crate::storage::account_ids::{
+    INJECTED_ID, INJECTED_PREFIX, UNASSIGNED, has_injected_id, injected_index_key,
+};
 use crate::storage::{Connection, params_from_iter};
 use crate::{db::*, *};
 use rusqlite::params;
@@ -380,7 +382,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
                 w.push_str(" AND ");
                 w.push_str(&UNASSIGNED);
             }
-            ("", Some(id), "") if pool::has_injected_id(id) => {
+            ("", Some(id), "") if has_injected_id(id) => {
                 by_day = false;
                 let key = injected_index_key(c.is_postgres());
                 w.push_str(&format!(

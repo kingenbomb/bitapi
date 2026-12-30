@@ -1,6 +1,7 @@
 //! The native channel accepts administrator-authorized accounts. The endpoint
 //! and client ID are deployment configuration, never part of an imported file.
 use super::*;
+use crate::storage::account_ids::{SHADOW_PARENT, SHADOW_SCOPE};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -923,19 +924,8 @@ pub(super) fn catalog(c: &Connection, id: i64) -> Result<Value> {
     )
 }
 
-// Index only numeric parent links. Guard the legacy JSON before accessing
-// it and compare decimal text on both backends, including IDs above 2^53.
-pub(super) const SHADOW_PARENT: &str =
-    "CAST(json_extract(CASE WHEN json_valid(meta) THEN meta END,'$.parent_account_id') AS TEXT)";
-pub(super) const SHADOW_SCOPE: &str = "channel='gpt' AND json_type(CASE WHEN json_valid(meta) THEN meta END,'$.parent_account_id')='integer'";
 const SHADOW_MODEL: &str =
     "EXISTS(SELECT 1 FROM json_each(accounts.meta,'$.gpt_settings.model_whitelist') WHERE value=?)";
-
-pub(crate) fn shadow_index() -> String {
-    format!(
-        "CREATE INDEX IF NOT EXISTS ix_gpt_parent ON accounts(({SHADOW_PARENT})) WHERE {SHADOW_SCOPE};"
-    )
-}
 
 // Use one row per parent. Paused shadows still reserve their models, just
 // as they do for live requests. Keep separate arrays for legacy parents

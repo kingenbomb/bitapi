@@ -1493,9 +1493,9 @@ impl Ticket {
         let snap = &log["pricing_snapshot"];
         // A pending injected event may still contain the old placeholder 0.
         // An unmarked numeric ID, including 0, belongs to inventory.
-        let account = log["upstream_account_id"]
-            .as_i64()
-            .filter(|_| !pool::has_injected_id(text(&snap["injected_account_id"])));
+        let account = log["upstream_account_id"].as_i64().filter(|_| {
+            !crate::storage::account_ids::has_injected_id(text(&snap["injected_account_id"]))
+        });
         let values = params![
             self.uid,
             (self.kid > 0).then_some(self.kid),

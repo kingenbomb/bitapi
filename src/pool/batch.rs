@@ -418,7 +418,7 @@ impl Deletions {
         )? {
             state.pending.insert(int(&row["account_id"]));
         }
-        use native::{SHADOW_PARENT, SHADOW_SCOPE};
+        use crate::storage::account_ids::{SHADOW_PARENT, SHADOW_SCOPE};
         for row in rows(
             c,
             &format!(

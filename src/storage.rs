@@ -7,6 +7,7 @@ use rusqlite::{
     types::{FromSql, ToSqlOutput, Value, ValueRef},
 };
 use std::{ops::Deref, path::Path, time::Duration};
+pub(crate) mod account_ids;
 pub(crate) mod daily;
 pub(crate) mod dialect;
 pub(crate) mod import;
