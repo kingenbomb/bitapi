@@ -42,6 +42,7 @@ mod identifiers;
 pub use identifiers::sha256_hex;
 mod image_edit;
 mod keys;
+mod logging;
 mod mail;
 mod market;
 mod mcp;

@@ -1,6 +1,6 @@
 //! Public HTTP errors and private diagnostics share an envelope. Only the
 //! response projection below decides which fields leave the server.
-use crate::audit;
+use crate::logging;
 use axum::{
     Json,
     http::StatusCode,
@@ -109,7 +109,7 @@ impl Error {
             "internal error" => "网关内部错误".into(),
             "not found" => "请求的资源不存在".into(),
             "invalid or expired token" => "身份验证失败".into(),
-            s => audit::agent(s),
+            s => logging::field(s),
         }
     }
     pub fn bad(s: impl Into<String>) -> Self {

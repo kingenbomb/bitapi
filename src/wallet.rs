@@ -501,7 +501,7 @@ pub(crate) fn record_rejection(
     let mut snap = json!({
         "request_id":rid, "end_reason":"rejected", "http_status":error.0.as_u16(),
         "failure_reason":error.log_reason(), "endpoint":cx.path, "client_ip":cx.ip,
-        "user_agent":audit::agent(cx.header("user-agent")),
+        "user_agent":logging::field(cx.header("user-agent")),
     });
     if team.is_null() {
         snap["project_id"] = site::personal_project(uid)["id"].clone();

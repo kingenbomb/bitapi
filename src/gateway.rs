@@ -3340,7 +3340,7 @@ async fn forward(
             failure_reason: None,
             http_status: None,
             upstream_http_status: None,
-            user_agent: audit::agent(cx.header("user-agent")),
+            user_agent: logging::field(cx.header("user-agent")),
             upstream_endpoint: trace.endpoint,
             upstream_request_id: trace.id,
             elapsed: 0,

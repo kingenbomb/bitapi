@@ -84,18 +84,6 @@ fn snapshot(c: &Connection, path: &str) -> Result<Value> {
         _ => Ok(Value::Null),
     }
 }
-pub(crate) fn agent(raw: &str) -> String {
-    let prefix = raw.chars().take(300).collect::<String>();
-    let lower = prefix.to_ascii_lowercase();
-    if ["bearer ", "sk-", "key=", "key:"]
-        .iter()
-        .any(|s| lower.contains(s))
-    {
-        "[redacted]".into()
-    } else {
-        prefix
-    }
-}
 pub fn start(c: &Connection, cx: &Call, u: &Value) -> Result<i64> {
     let path = safe(&cx.path);
     let key = crate::identifiers::random_hex::<16>();
@@ -117,7 +105,7 @@ pub fn start(c: &Connection, cx: &Call, u: &Value) -> Result<i64> {
     c.execute("INSERT INTO admin_audit(at,actor,action,ip,changes,status,request_id,actor_email,actor_role,event,auth_type,user_agent,before_state)
         VALUES(?,?,?,?,?,0,?,?,?,?,?,?,?)",params![now(),if u["service"]==true{"admin_key".to_owned()}else{format!("user:{}",u["id"])},format!("{} {path}",cx.method),
         cx.ip.to_string(),json!({"fields":fields,"reason":if path.starts_with("/api/ops/"){cx.body.get("reason").or_else(||cx.body.get("note")).and_then(Value::as_str).filter(|s|s.len()<=1200)}else{None}}).to_string(),key,text(&u["email"]),text(&u["role"]),event_name(&cx.method,&path),
-        auth,agent(cx.header("user-agent")),state.to_string()])?;
+        auth,logging::field(cx.header("user-agent")),state.to_string()])?;
     Ok(c.last_insert_rowid())
 }
 pub fn complete(c: &Connection, id: i64, path: &str, status: u16, ms: i64) -> Result<()> {
