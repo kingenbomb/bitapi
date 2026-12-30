@@ -15,7 +15,7 @@
   <link rel="stylesheet" href="/static/studio/tokens.css?v=interface-5">
   <link rel="stylesheet" href="/static/studio/engrave.css?v=interface-2">
   <link rel="stylesheet" href="/static/studio/particles.css?v=interface-2">
-  <link rel="stylesheet" href="/static/studio/home.css?v=interface-2">
+  <link rel="stylesheet" href="/static/studio/home.css?v=interface-3">
   <script src="/static/landing.js" defer></script>
   <script src="/static/ui/home.js" defer></script>
   <script src="/static/studio/home.js?v=interface-2" defer></script>
@@ -36,8 +36,23 @@
   <header class="site-head gnav">
     <div class="gnav-in">
       <a class="brand" href="/" aria-label="bit-api 首页">
-        <svg class="logo" viewBox="0 0 40 40" aria-hidden="true"><g transform="translate(7 0) skewX(-19)" fill="currentColor"><rect x="5" y="10" width="8.5" height="26" rx="3.4"/><rect x="16" y="3" width="8.5" height="26" rx="3.4"/><rect x="27" y="10" width="8.5" height="26" rx="3.4"/></g></svg>
-        <span>bit-api</span>
+        <div class="brand-lockup">
+          <svg class="logo" viewBox="0 0 40 40" fill="currentColor" aria-hidden="true">
+            <defs>
+              <linearGradient id="brand-blue" x1="12" y1="8" x2="24" y2="37" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#6293ff"/>
+                <stop offset=".55" stop-color="#315fff"/>
+                <stop offset="1" stop-color="#173ee2"/>
+              </linearGradient>
+            </defs>
+            <g transform="translate(7 0) skewX(-19)">
+              <rect x="5" y="10" width="8.5" height="26" rx="3.4"/>
+              <rect x="16" y="3" width="8.5" height="26" rx="3.4"/>
+              <rect x="27" y="10" width="8.5" height="26" rx="3.4"/>
+            </g>
+          </svg>
+          <span>bit-api</span>
+        </div>
       </a>
       <nav id="navigation" aria-label="主导航">
         <a href="#top" aria-current="location">首页</a>

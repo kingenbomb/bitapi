@@ -25,11 +25,52 @@ a:hover { color:var(--console-accent-hover); }
 /* 站点导航 */
 .gnav-in { max-width:var(--wrap); gap:16px; }
 .gnav .brand:not(.btn) {
-  display:flex; align-items:center; gap:8px; min-width:0;
+  display:flex; min-width:0; overflow-x:clip;
   color:var(--ink); font-size:18px; font-weight:600;
 }
+.brand-lockup { display:flex; align-items:center; gap:8px; min-width:0; }
 .brand .logo { width:24px; height:24px; flex:none; }
 .brand span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+/* 翻峰：整组预留站名宽度，只移动链接内的图文。动画结束后由原有主题接管。 */
+@media (prefers-reduced-motion:no-preference) {
+  .brand-lockup {
+    --unfold:cubic-bezier(.43,0,.35,1);
+    animation:brand-slide 815ms var(--unfold) 570ms backwards;
+  }
+  .brand-lockup .logo { animation:brand-paint 1.4s; }
+  .brand-lockup stop { animation:brand-settle 350ms ease 1050ms; }
+  .brand-lockup rect:nth-child(2) { animation:brand-peak 1190ms ease-in-out 90ms backwards; }
+  .brand-lockup rect:first-child,.brand-lockup rect:last-child {
+    animation:brand-spread 735ms ease-in-out 490ms;
+  }
+  .brand-lockup rect:first-child { --side:-1; }
+  .brand-lockup rect:last-child { --side:1; }
+  .brand-lockup span {
+    animation:brand-reveal 830ms var(--unfold) 540ms backwards,
+              brand-word 790ms cubic-bezier(.33,.67,.67,1) 610ms backwards;
+  }
+}
+@keyframes brand-peak {
+  from { transform:translateY(14px); }
+  21% { transform:translateY(16.25px); }
+  58% { transform:translateY(-2px); }
+  79% { transform:translateY(.27px); }
+}
+@keyframes brand-spread {
+  29% { transform:translateX(calc(2.6px * var(--side))); }
+  68% { transform:translateX(calc(-.19px * var(--side))); }
+}
+@keyframes brand-slide { from { transform:translate(calc(50% - 12px),-3px); } }
+@keyframes brand-word { from { transform:translateX(-3.3px); } }
+@keyframes brand-reveal {
+  from { clip-path:polygon(0 0,0 0,-.51em 100%,0 100%); }
+  to { clip-path:polygon(0 0,calc(100% + .51em) 0,100% 100%,0 100%); }
+}
+/* 中笔下压时超出 viewBox，结束即恢复原裁剪和填色。 */
+@keyframes brand-paint { from,to { overflow:visible; fill:url(#brand-blue) currentColor; } }
+@keyframes brand-settle { to { stop-color:currentColor; } }
+
 #navigation { display:flex; gap:clamp(16px,2vw,32px); margin:0 auto; }
 #navigation a {
   display:flex; align-items:center; min-height:36px; white-space:nowrap;
