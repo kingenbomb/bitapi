@@ -99,7 +99,7 @@ pub fn redeem(app: &App, c: &Connection, cx: &Call, uid: i64) -> Result<Value> {
         referrals::recharge(tx, uid, value, referrals::Recharge::Code(int(&rec["id"])))?;
         Ok(json!({"ok":true,"value":value,"balance":wallet::funds(tx,uid)?["balance"]}))
     });
-    if !matches!(&result, Err(Error(StatusCode::BAD_REQUEST, _, _)))
+    if !matches!(&result, Err(error) if error.0 == StatusCode::BAD_REQUEST)
         && let Ok(mut list) = app.throttle.lock()
     {
         for (key, _) in limits {

@@ -482,8 +482,9 @@ pub(crate) fn record_rejection(
 ) -> Result<Rejection> {
     let principal = match Principal::authenticate(c, cx, app) {
         Ok(Some(p)) => p,
-        Ok(None) | Err(Error(StatusCode::UNAUTHORIZED, ..)) => return Ok(Rejection::Skipped),
-        Err(Error(StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, ..)) => {
+        Ok(None) => return Ok(Rejection::Skipped),
+        Err(e) if e.0 == StatusCode::UNAUTHORIZED => return Ok(Rejection::Skipped),
+        Err(e) if matches!(e.0, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST) => {
             // A signed-in playground user may have selected an unavailable
             // key. Attribute the attempt to the session, never to the supplied ID.
             let Some(uid) = cx.session_uid else {

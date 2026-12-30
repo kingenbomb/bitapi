@@ -987,15 +987,12 @@ pub(super) async fn collect_chat(
     let mut output = json!({"object":"chat.completion"});
     collect_chat_frames(res, limit, expected, trace, &mut output)
         .await
-        .map_err(|mut error| {
+        .map_err(|error| {
             // A stream-required retry may fail after reporting usage. Keep
             // the measured counters, never the partial answer or raw metadata.
             let mut measured = Value::Null;
             super::usage::fill_missing(&mut measured, &output["usage"]);
-            if measured.is_object() {
-                error.2.get_or_insert_with(Default::default).upstream_usage = Some(measured);
-            }
-            error
+            error.with_interrupted_usage(measured.is_object().then_some(measured))
         })?;
     Ok(output)
 }
@@ -1091,12 +1088,7 @@ async fn collect_checked(
 ) -> Result<Value> {
     collect_measured(res, limit, observed)
         .await
-        .map_err(|mut error| {
-            if let Some(measured) = observed.interrupted() {
-                error.2.get_or_insert_with(Default::default).upstream_usage = Some(measured);
-            }
-            error
-        })
+        .map_err(|error| error.with_interrupted_usage(observed.interrupted()))
 }
 
 async fn collect_measured(

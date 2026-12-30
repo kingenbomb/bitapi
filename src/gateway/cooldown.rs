@@ -203,13 +203,8 @@ impl WebsocketLimit {
 }
 
 pub(super) fn deadline(error: &Error) -> Option<i64> {
-    (error.upstream_http_status() == Some(StatusCode::TOO_MANY_REQUESTS)).then(|| {
-        error
-            .2
-            .as_ref()
-            .and_then(|info| info.retry_until)
-            .unwrap_or_else(|| now() + FALLBACK)
-    })
+    (error.upstream_http_status() == Some(StatusCode::TOO_MANY_REQUESTS))
+        .then(|| error.retry_until().unwrap_or_else(|| now() + FALLBACK))
 }
 
 #[cfg(test)]

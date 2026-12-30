@@ -1418,11 +1418,11 @@ impl RequestState {
         Ok(result)
     }
     async fn fail(mut self, mut error: Error) -> Result<Response> {
-        if let Some(fault) = error.2.as_ref().and_then(|info| info.in_band_channel_fault) {
+        if let Some(fault) = error.in_band_channel_fault() {
             self.upstream_failure = fault;
         }
         if !self.shared
-            && let Some(usage) = error.2.as_mut().and_then(|info| info.upstream_usage.take())
+            && let Some(usage) = error.take_interrupted_usage()
         {
             self.out.usage = usage;
         }
@@ -1435,7 +1435,7 @@ impl RequestState {
         Err(error)
     }
     fn stream_error(&mut self, error: Error) -> &'static str {
-        if let Some(fault) = error.2.as_ref().and_then(|info| info.in_band_channel_fault) {
+        if let Some(fault) = error.in_band_channel_fault() {
             self.upstream_failure = fault;
         }
         self.out.failure_reason = Some(error.log_reason());
@@ -2085,7 +2085,7 @@ fn provider_error(error: Error, detail: &Value) -> Error {
     }
 }
 fn in_band_error(error: Error, detail: &Value) -> Error {
-    let mut error = provider_error(error, detail);
+    let error = provider_error(error, detail);
     let fault = [&detail["code"], &detail["type"], &detail["status"]]
         .into_iter()
         .any(|v| {
@@ -2094,18 +2094,13 @@ fn in_band_error(error: Error, detail: &Value) -> Error {
                 "server_error" | "internal_server_error" | "overloaded_error"
             ) || (500..600).contains(&int(v))
         });
-    error
-        .2
-        .get_or_insert_with(Default::default)
-        .in_band_channel_fault = Some(fault);
-    error
+    error.with_in_band_channel_fault(fault)
 }
 pub async fn http_failure(res: reqwest::Response, error: Error) -> Error {
     let mut error = error.with_upstream_http_status(res.status());
     let status = res.status().as_u16();
     if status == 429 {
-        error.2.get_or_insert_with(Default::default).retry_until =
-            cooldown::from_headers(res.headers(), now());
+        error = error.with_retry_until(cooldown::from_headers(res.headers(), now()));
     }
     let Ok(Ok(raw)) = tokio::time::timeout(
         Duration::from_millis(200),
@@ -2116,11 +2111,8 @@ pub async fn http_failure(res: reqwest::Response, error: Error) -> Error {
         return error;
     };
     if let Ok(body) = serde_json::from_slice::<Value>(&raw) {
-        if status == 429 {
-            let info = error.2.get_or_insert_with(Default::default);
-            info.retry_until = info
-                .retry_until
-                .or_else(|| cooldown::from_body(&body, now()));
+        if status == 429 && error.retry_until().is_none() {
+            error = error.with_retry_until(cooldown::from_body(&body, now()));
         }
         if let Some(reason) = provider_reason(&body["error"]) {
             return error.with_log_reason(format!("上游返回 HTTP {status}，{reason}"));
@@ -2778,7 +2770,7 @@ enum Booking<T> {
 
 fn dispatch_blocked(error: &Error) -> bool {
     matches!(
-        error.2.as_ref().and_then(|info| info.code),
+        error.code(),
         Some("meter_unavailable" | "storage_capacity" | "dispatch_cancelled")
     )
 }
@@ -3493,7 +3485,7 @@ async fn forward(
     {
         let mut error = Error::upstream("上游返回空结果或错误");
         if let Err(cause) = recorded {
-            if let Some(fault) = cause.2.as_ref().and_then(|info| info.in_band_channel_fault) {
+            if let Some(fault) = cause.in_band_channel_fault() {
                 ctx.upstream_failure = fault;
             }
             ctx.out.failure_reason = Some(cause.log_reason());

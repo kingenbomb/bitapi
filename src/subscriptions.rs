@@ -271,7 +271,7 @@ fn renew(c: &Connection, id: i64, at: i64) -> Result<()> {
     } else {
         match vacant(c, uid, text(&sub["family"]), start, end, Some(id)) {
             Ok(()) => None,
-            Err(Error(StatusCode::CONFLICT, _, _)) => Some("同系列订阅的有效期重叠"),
+            Err(error) if error.0 == StatusCode::CONFLICT => Some("同系列订阅的有效期重叠"),
             Err(e) => return Err(e),
         }
     };

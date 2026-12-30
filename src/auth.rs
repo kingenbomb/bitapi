@@ -284,7 +284,7 @@ pub(crate) fn authorize(app: &App, c: &Connection, cx: &Call) -> Result<Value> {
             return Ok(Value::Null);
         };
         return match user_for(c, &payload) {
-            Err(Error(StatusCode::UNAUTHORIZED, ..)) if cookie => Ok(Value::Null),
+            Err(error) if cookie && error.0 == StatusCode::UNAUTHORIZED => Ok(Value::Null),
             result => result,
         };
     }
