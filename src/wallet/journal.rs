@@ -883,6 +883,68 @@ mod tests {
     }
 
     #[test]
+    fn ignored_settlement_writes_roll_back_and_retry_the_original_meter_once() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, journal, event) = fixture(dir.path())?;
+        write(&c, |tx| {
+            let ledger = credit(tx, 1, 0.25, "grant", "gift", json!({}))?;
+            tx.execute(
+                "INSERT INTO wallet_grants(user_id,amount,remaining,expires_at,reason,ledger_id)
+                 VALUES(1,0.25,0.25,?,'test',?)",
+                params![now() + 3600, ledger],
+            )?;
+            tx.execute("UPDATE wallet_holds SET gift_reserved=0.25 WHERE id=1", [])?;
+            tx.execute(
+                "INSERT INTO wallet_allocations(hold_id,grant_id,reserved) VALUES(1,1,0.25)",
+                [],
+            )?;
+            Ok(())
+        })?;
+        c.execute(
+            "UPDATE wallet_holds SET state='pending',payload=? WHERE id=1",
+            [&event.payload],
+        )?;
+        let costs = || -> Result<_> {
+            let f = funds(&c, 1)?;
+            let key = one(&c, "SELECT used_quota FROM api_keys WHERE id=1", [])?;
+            let gift = one(
+                &c,
+                "SELECT spent FROM wallet_allocations WHERE hold_id=1",
+                [],
+            )?;
+            Ok((
+                scalar(&c, "SELECT count(*) FROM usage_logs", [])?,
+                scalar(
+                    &c,
+                    "SELECT count(*) FROM credit_ledger WHERE reason='usage'",
+                    [],
+                )?,
+                num(&key["used_quota"]),
+                num(&gift["spent"]),
+                num(&f["balance"]),
+                num(&f["gifts"]),
+            ))
+        };
+        for statement in [
+            "UPDATE ON wallet_grants",
+            "UPDATE ON wallet_allocations",
+            "INSERT ON usage_logs",
+        ] {
+            c.execute_batch(&format!(
+                "CREATE TEMP TRIGGER ignore_write BEFORE {statement} BEGIN SELECT RAISE(IGNORE); END;"
+            ))?;
+            assert!(retry(&c, 1, 0).is_err(), "{statement}");
+            c.execute_batch("DROP TRIGGER ignore_write")?;
+            journal.check_handoff(&c, &event)?;
+            assert_eq!(costs()?, (0, 0, 0., 0., 1.25, 0.25));
+        }
+        assert_eq!(retry(&c, 1, 0)?, retry(&c, 1, 1)?);
+        journal.check_handoff(&c, &event)?;
+        assert_eq!(costs()?, (1, 1, 0.5, 0.25, 0.75, 0.));
+        Ok(())
+    }
+
+    #[test]
     fn failed_debit_keeps_the_original_until_the_primary_has_the_same_meter() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let (c, journal, event) = fixture(dir.path())?;

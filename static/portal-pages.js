@@ -19,8 +19,8 @@
   const tryModel = (model, keyId) => "#/playground" + qs({ model, api_key_id: keyId }, { keepAll:true });
   const { usageLink } = P.UI;
   const guideLink = (model) => "/" + qs({ model }, { keepAll:true }) + "#hookup";
-  const pxCell = (v) => (v == null ? "—" : "$" + Number(v).toFixed(4));
-  const costLabel = value => value && Math.abs(value) < 0.000001 ? P.usageAmount(value) : "$" + fmt(value);
+  const pxCell = (v) => (v == null ? "—" : P.usageAmount(v));
+  const costLabel = value => "$" + fmt(value);
 
   const MONO_ATTR = { style: MONO };
 
@@ -226,15 +226,6 @@
       };
       const tokOf = (x) => (x.input_tokens || 0) + (x.output_tokens || 0) +
         (x.cache_tokens || 0);
-      /* 缓存 token 只能由 snapshot 的 total_ctx 反推,没有 snapshot 的行算不出。
-         算不全就如实说明,不把「不知道」显示成 0。 */
-      const cacheNote = (x) => {
-        const n = x.cache_rows || 0;
-        const all = x.requests || 0;
-        if (!all) return "缓存 0";
-        return "缓存 " + kf(x.cache_tokens || 0) +
-          (n < all ? "(" + n + "/" + all + " 条可算)" : "");
-      };
 
       const byModel = computed(() => {
         const rows = sum.value.by_model || [];
@@ -284,9 +275,7 @@
       const rate = n => n < 10 ? fmt(n, 2) : nf(Math.round(n));
       const metrics = computed(() => {
         const t = today.value, all = total.value, speed = perf.value, wallet = o.value;
-        const input = Number(all.input_tokens || 0) + Number(all.cache_tokens || 0);
-        const share = all.cache_rows && input ? fmt(all.cache_tokens / input * 100, 1) + "%" : "—";
-        const detail = row => "输入 " + nf(row.input_tokens) + " · 输出 " + nf(row.output_tokens) + " · " + cacheNote(row);
+        const detail = row => "输入 " + nf(row.input_tokens) + " · 输出 " + nf(row.output_tokens) + " · " + P.cacheSummary(row).note;
         return [
           { label:"可用余额", icon:"wallet", value:"$" + fmt(wallet.available), tone:wallet.available < 0 ? "danger" : "funds",
             href:"#/wallet", sub:"账面余额 $" + fmt(wallet.balance), hint:"可用余额已扣除预占金额。钱包累计支出 " + P.usageAmount(wallet.total_spent) },
@@ -298,7 +287,7 @@
           { label:"今日 Token", icon:"layers", tone:"token", value:kf(tokOf(t)), title:nf(tokOf(t)), animate:true,
             sub:"输入 " + kf(t.input_tokens) + " · 输出 " + kf(t.output_tokens), hint:detail(t) },
           { label:"累计 Token", icon:"database", tone:"token", value:kf(tokOf(all)), title:nf(tokOf(all)), animate:true,
-            sub:"累计缓存率 " + share, hint:detail(all) + "。缓存率按可计缓存读写占总输入的比例计算。" },
+            sub:"累计缓存率 " + P.cacheSummary(all).rate, hint:detail(all) + "。缓存率按可计缓存读写占总输入的比例计算。" },
           { label:"平均吞吐", icon:"bolt", value:rate(speed.rpm || 0), unit:"RPM", sub:rate(speed.tpm || 0) + " TPM",
             hint:"按首末调用的时间跨度平摊，最短按一分钟计算。TPM 仅统计输入和输出。" },
           { label:"平均耗时", icon:"clock", value:speed.samples ? fmt(speed.avg_ms/1000,2) : "—",
@@ -1088,7 +1077,7 @@
       return Object.assign({ rows, rowClass, totals, total, ...P.UI.usageLayout(cols),
         range, f, modelOpts, keyOpts, reset, nf, usd: P.usageAmount, kf, fmt, MONO,
         walletLink:computed(()=>settlementLink(s.detail.value)),
-        tpsOf, C, dash, pxCell, absTime, END_TEXT, MODE, POLICY,
+        tpsOf, C, dash, pxCell, absTime, END_TEXT, MODE, POLICY, cacheSummary:P.cacheSummary,
       }, s);
     },
     template: `
@@ -1138,7 +1127,7 @@
           <n-button v-if="exactMatch" @click="openDetail(exactMatch)">{{exactMatch.ok?'查看这笔费用':'查看失败原因'}}</n-button>
         </div>
       </details>
-      <span v-if="!error && totals.cache_tokens!=null" class="usage-cache"><Ic name="databaseRead" :size="15"/>缓存 {{nf(totals.cache_tokens)}}</span>
+      <span v-if="!error && totals.requests!=null" class="usage-cache"><Ic name="databaseRead" :size="15"/>{{cacheSummary(totals).note}}</span>
     </template>
     <Load :loading="loading" :error="error" :on-retry="reload">
       <UsageTable :rows="rows" :cols="cols" :width="tableWidth" :row-class="rowClass" @reset="reset"/>
@@ -1198,10 +1187,10 @@
           :label-style="{opacity:.55,fontSize:'11px'}" style="margin-top:7px">
           <n-descriptions-item label="输入 token">
             <span :style="MONO" style="color:#4d7c5f;font-weight:650">
-              {{ nf(detail.i) }}</span></n-descriptions-item>
+              {{ detail.i == null ? '未记录' : nf(detail.i) }}</span></n-descriptions-item>
           <n-descriptions-item label="输出 token">
             <span :style="MONO" style="color:#6b5b95;font-weight:650">
-              {{ nf(detail.o) }}</span></n-descriptions-item>
+              {{ detail.o == null ? '未记录' : nf(detail.o) }}</span></n-descriptions-item>
           <n-descriptions-item label="缓存读取 token">
             <span :style="MONO" style="color:#3f6b8a;font-weight:650">
               {{ detail.cacheRead == null ? detail.cacheMissing : nf(detail.cacheRead) }}</span>
@@ -1229,7 +1218,7 @@
             <span :style="MONO" style="font-weight:650">{{ detail.frt == null
               ? '—' : (detail.frt/1000).toFixed(2) + 's' }}</span>
             <n-text depth="3" style="font-size:11px">
-              &nbsp;· {{ tpsOf(detail) }} tok/s</n-text>
+              &nbsp;· {{ detail.o == null ? '—' : tpsOf(detail) }} tok/s</n-text>
           </n-descriptions-item>
         </n-descriptions>
         <n-text depth="3" v-if="!detail.cacheSplit && detail.mode!=='unmetered'"
@@ -1277,10 +1266,10 @@
             <span :style="MONO">{{ pxCell(detail.perPrice) }} × {{
               detail.units || 1 }} 次</span>
           </n-descriptions-item>
-          <n-descriptions-item label="单价" v-else>
-            <n-text depth="3">免费策略 · 无单价快照</n-text>
+          <n-descriptions-item label="单价" v-else-if="!detail.imageParts">
+            <n-text depth="3">{{detail.free ? '免费策略 · 无单价快照' : '未记录单价'}}</n-text>
           </n-descriptions-item>
-          <n-descriptions-item label="分组倍率">
+          <n-descriptions-item label="综合倍率">
             <span :style="MONO">{{ detail.ratio == null
               ? '—' : detail.ratio + 'x' }}</span></n-descriptions-item>
           <n-descriptions-item label="原价">
@@ -2959,7 +2948,7 @@ ${meterNotice}
         MODE[r.billing_mode] || r.billing_mode) },
     { title: "输入", key: "input_price", width: 118, align: "right",
       render: (r) => (r.billing_mode === "per_request"
-        ? h("span", MONO_ATTR, "$" + fmt(r.per_request_price, 4) + " /次")
+        ? h("span", MONO_ATTR, pxCell(r.per_request_price) + " /次")
         : stack(h("span", { style: Object.assign({ color: C.in, fontWeight: 600 },
             MONO) }, pxCell(r.input_price)),
           r.price_rules?.image_tokens ? "图片 "+pxCell(r.price_rules.image_tokens.input_price) :

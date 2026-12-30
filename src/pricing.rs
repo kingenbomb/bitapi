@@ -3,6 +3,7 @@ use crate::{Call, Error, Result, db::*, int, now, num, required, text};
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use time::{
@@ -424,10 +425,65 @@ pub struct Usage {
     pub short_ttls: Option<(i64, i64)>,
 }
 
+// Chat and Responses details may coexist on a single frame. Keep explicit
+// zeros, and never assemble a TTL split from different objects.
+fn alias_detail<'a>(primary: &Value, alias: &'a Value, field: &str) -> Option<&'a Value> {
+    let other = alias.get(field)?;
+    if field == "cache_write_tokens_details" {
+        return (primary[field].is_null() && !other.is_null()).then_some(other);
+    }
+    let valid = |value: &Value| value.as_i64().is_some_and(|n| n >= 0);
+    (!valid(&primary[field]) && valid(other)).then_some(other)
+}
+
+pub(crate) fn merged_usage_details<'a>(u: &'a Value, primary: &str, alias: &str) -> Cow<'a, Value> {
+    let (first, second) = (&u[primary], &u[alias]);
+    if !first.is_object() {
+        return Cow::Borrowed(second);
+    }
+    let mut out = Cow::Borrowed(first);
+    if second.is_object() {
+        let fields: &[&str] = if matches!(primary, "prompt_tokens_details" | "input_tokens_details")
+        {
+            &[
+                "cached_tokens",
+                "cache_write_tokens",
+                "cache_write_tokens_details",
+            ]
+        } else {
+            &["reasoning_tokens"]
+        };
+        for &field in fields {
+            if let Some(value) = alias_detail(first, second, field) {
+                if field == "cache_write_tokens_details" {
+                    let mut split = json!({});
+                    for key in [
+                        "ttl_30m_tokens",
+                        "ttl_12h_tokens",
+                        "ttl_5m_tokens",
+                        "ttl_1h_tokens",
+                    ] {
+                        if let Some(n) = value.get(key) {
+                            split[key] = json!(n.as_i64());
+                        }
+                    }
+                    out.to_mut()[field] = split;
+                } else {
+                    out.to_mut()[field] = value.clone();
+                }
+            }
+        }
+    }
+    out
+}
+
 // A malformed breakdown is different from a missing one: it must never
 // trigger the more expensive request-TTL fallback.
-fn short_write_split(v: &Value, details: &Value, total: Option<i64>) -> Option<(i64, i64)> {
+fn short_write_split(v: &Value, split: &Value, total: Option<i64>) -> Option<(i64, i64)> {
     let pair = |obj: &Value, five: &str, hour: &str| {
+        if !obj.is_null() && !obj.is_object() {
+            return Some((-1, -1));
+        }
         if obj.get(five).is_none() && obj.get(hour).is_none() {
             return None;
         }
@@ -443,14 +499,8 @@ fn short_write_split(v: &Value, details: &Value, total: Option<i64>) -> Option<(
         "ephemeral_5m_input_tokens",
         "ephemeral_1h_input_tokens",
     );
-    let chat = |obj: &Value| {
-        pair(
-            &obj["cache_write_tokens_details"],
-            "ttl_5m_tokens",
-            "ttl_1h_tokens",
-        )
-    };
-    [native, chat(details), chat(v)]
+    let chat = |split: &Value| pair(split, "ttl_5m_tokens", "ttl_1h_tokens");
+    [native, chat(split), chat(&v["cache_write_tokens_details"])]
         .into_iter()
         .flatten()
         .reduce(|a, b| if a == b { a } else { (-1, -1) })
@@ -481,6 +531,15 @@ impl Usage {
         };
         let images = split(details, input, (!edit || input == 0).then_some(0))?;
         let cached = &details["cached_tokens_details"];
+        // Both supported totals describe the same cache hit. A conflict
+        // cannot safely determine the number of full-price image tokens.
+        if let (Some(nested), Some(flat)) = (
+            details.get("cached_tokens"),
+            v.get("cache_read_input_tokens").filter(|n| !n.is_null()),
+        ) && nested.as_i64()? != flat.as_i64()?
+        {
+            return None;
+        }
         let reported_read = match details
             .get("cached_tokens")
             .or_else(|| v.get("cache_read_input_tokens"))
@@ -566,53 +625,74 @@ impl Usage {
         (meter, estimate_input || estimate_output)
     }
     pub fn upstream(v: &Value, units: i64) -> Self {
-        let input = Self::input_count(v).unwrap_or_default();
+        let reported_input = Self::input_count(v);
+        let input = reported_input.unwrap_or_default();
         let output = Self::output_count(v).unwrap_or_default();
+        let alias = &v["input_tokens_details"];
         let details = v
             .get("prompt_tokens_details")
-            .filter(|v| !v.is_null())
-            .unwrap_or(&v["input_tokens_details"]);
-        let split = details
-            .get("cache_write_tokens_details")
-            .filter(|v| !v.is_null())
-            .unwrap_or(&v["cache_write_tokens_details"]);
+            .filter(|v| v.is_object())
+            .unwrap_or(alias);
+        let field = |key: &str| alias_detail(details, alias, key).unwrap_or(&details[key]);
+        // An omitted total is not a measured zero. Keep independent counters
+        // when text_meter has to estimate the rest of the prompt. Anthropic
+        // reports ordinary input separately from reads and writes.
+        let inclusive = !v["prompt_tokens"].is_null() || details.is_object() || alias.is_object();
+        let valid_read =
+            |n: &i64| *n >= 0 && (!inclusive || reported_input.is_none_or(|total| *n <= total));
+        let standard = [
+            ("cache_read_input_tokens", &v["cache_read_input_tokens"]),
+            ("cached_tokens", field("cached_tokens")),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.as_i64().filter(valid_read).map(|n| (field, n)));
+        // DeepSeek reports hits as a subset of total prompt tokens. Misses are
+        // ordinary input, never evidence of a cache write. Some proxies also send
+        // a zero placeholder in the OpenAI details alongside the actual hit count.
+        let hits = v["prompt_cache_hit_tokens"].as_i64().filter(|&n| {
+            n >= 0
+                && reported_input.is_none_or(|total| n <= total)
+                && v.get("prompt_cache_miss_tokens")
+                    .is_none_or(|m| reported_input.is_some() && m.as_i64() == Some(input - n))
+        });
+        // Prefer the first positive measurement, retaining explicit zero when
+        // nothing hit. The same hit may appear in multiple equivalent fields.
+        let reads = standard.chain(hits.map(|n| ("prompt_cache_hit_tokens", n)));
+        let max_read = reads.clone().map(|(_, n)| n).max().unwrap_or(0);
+        let measurement = reads.reduce(|a, b| if a.1 == 0 { b } else { a });
+        let read_field = measurement.map(|(field, _)| field);
+        let reported_read = measurement.map(|(_, n)| n);
+        let read = reported_read.unwrap_or(0);
         let explicit_write = v["cache_creation_input_tokens"]
             .as_i64()
-            .or_else(|| details["cache_write_tokens"].as_i64())
+            .or_else(|| field("cache_write_tokens").as_i64())
             .or_else(|| v["cache_write_tokens"].as_i64());
-        let mut short_ttls = short_write_split(v, details, explicit_write);
-        let mut ttls = (split.is_object()
-            && (short_ttls.is_none()
-                || split.get("ttl_30m_tokens").is_some()
-                || split.get("ttl_12h_tokens").is_some()))
-        .then(|| {
-            (
-                split["ttl_30m_tokens"].as_i64().unwrap_or(-1),
-                split["ttl_12h_tokens"].as_i64().unwrap_or(-1),
-            )
-        });
-        let inclusive = !v["prompt_tokens"].is_null() || details.is_object();
-        let hits = v["prompt_cache_hit_tokens"].as_i64().filter(|&n| {
-            (0..=input).contains(&n)
-                && v.get("prompt_cache_miss_tokens")
-                    .is_none_or(|m| m.as_i64() == Some(input - n))
-        });
-        // Conflicting inputs cannot establish a premium. In particular,
-        // deriving writes from a breakdown must not displace known hits.
+        let split = field("cache_write_tokens_details");
+        let mut short_ttls = short_write_split(v, split, explicit_write);
+        let mut ttls = [split, &v["cache_write_tokens_details"]]
+            .into_iter()
+            .filter(|split| {
+                split.is_object()
+                    && (short_ttls.is_none()
+                        || split.get("ttl_30m_tokens").is_some()
+                        || split.get("ttl_12h_tokens").is_some())
+            })
+            .map(|split| {
+                (
+                    split["ttl_30m_tokens"].as_i64().unwrap_or(-1),
+                    split["ttl_12h_tokens"].as_i64().unwrap_or(-1),
+                )
+            })
+            .reduce(|a, b| if a == b { a } else { (-1, -1) });
+        // Neither an explicit write count nor a breakdown may displace
+        // known hits or promote a request beyond its actual context tier.
+        let includes_cache = inclusive || read_field == Some("prompt_cache_hit_tokens");
         let inconsistent = |write: i64| {
-            hits.is_some_and(|n| n > input - write)
-                || inclusive
-                    && (write > input
-                        || [&details["cached_tokens"], &v["cache_read_input_tokens"]]
-                            .into_iter()
-                            .any(|count| {
-                                count.as_i64().is_some_and(|read| {
-                                    (0..=input).contains(&read) && read > input - write
-                                })
-                            }))
+            write < 0
+                || includes_cache && reported_input.is_some_and(|total| write > total - max_read)
         };
-        let conflict = explicit_write.is_some_and(|w| w >= 0 && inconsistent(w))
-            || (short_ttls.is_some() && ttls.is_some());
+        let invalid_write = explicit_write.is_some_and(inconsistent);
+        let conflict = invalid_write || (short_ttls.is_some() && ttls.is_some());
         for pair in [&mut short_ttls, &mut ttls].into_iter().flatten() {
             if conflict
                 || split_total(*pair).is_none_or(|n| {
@@ -623,32 +703,11 @@ impl Usage {
             }
         }
         let reported_write = explicit_write
+            .filter(|_| !invalid_write)
             .or_else(|| ttls.and_then(split_total))
-            .or_else(|| short_ttls.and_then(split_total))
-            .map(|w| w.max(0));
+            .or_else(|| short_ttls.and_then(split_total));
         let write = reported_write.unwrap_or(0);
-        // DeepSeek reports hits as a subset of total prompt tokens. Misses are
-        // ordinary input, never evidence of a cache write. Some proxies also send
-        // a zero placeholder in the OpenAI details alongside the actual hit count.
-        let valid_read = |n: &i64| *n >= 0 && (!inclusive || *n <= input - write);
-        let standard = [
-            ("cache_read_input_tokens", &v["cache_read_input_tokens"]),
-            ("cached_tokens", &details["cached_tokens"]),
-        ]
-        .into_iter()
-        .filter_map(|(field, value)| value.as_i64().filter(valid_read).map(|n| (field, n)));
-        let flat = hits
-            .filter(|&n| n <= input - write)
-            .map(|n| ("prompt_cache_hit_tokens", n));
-        // Prefer the first positive measurement, retaining explicit zero when
-        // nothing hit. The same hit may appear in multiple equivalent fields.
-        let measurement = standard
-            .chain(flat)
-            .reduce(|a, b| if a.1 == 0 { b } else { a });
-        let read_field = measurement.map(|(field, _)| field);
-        let reported_read = measurement.map(|(_, n)| n);
-        let read = reported_read.unwrap_or(0);
-        let uncached = if inclusive || read_field == Some("prompt_cache_hit_tokens") {
+        let uncached = if includes_cache {
             input.saturating_sub(read).saturating_sub(write).max(0)
         } else {
             input
@@ -1555,6 +1614,140 @@ mod tests {
     }
 
     #[test]
+    fn mixed_details_use_each_counter_once_and_keep_the_preferred_zero() {
+        for first in [
+            json!({}),
+            json!({"audio_tokens":5}),
+            json!({"cached_tokens":-1}),
+        ] {
+            let raw = json!({"prompt_tokens":100,"completion_tokens":2,
+                "prompt_tokens_details":first,
+                "input_tokens_details":{"cached_tokens":70,"cache_write_tokens":20,
+                    "cache_write_tokens_details":{"ttl_30m_tokens":15,"ttl_12h_tokens":5,"ignored":1},
+                    "ignored":1}});
+            let meter = Usage::upstream(&raw, 1);
+            assert_eq!(
+                (meter.input, meter.read, meter.write, meter.ttls),
+                (10, 70, 20, Some((15, 5)))
+            );
+            let merged =
+                merged_usage_details(&raw, "prompt_tokens_details", "input_tokens_details");
+            assert!(merged.get("ignored").is_none());
+            assert_eq!(
+                merged["cache_write_tokens_details"],
+                json!({"ttl_30m_tokens":15,"ttl_12h_tokens":5})
+            );
+        }
+        let raw = json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":10},
+            "input_tokens_details":{"cached_tokens":70,"cache_write_tokens":10}});
+        let meter = Usage::upstream(&raw, 1);
+        assert_eq!(
+            (meter.input, meter.reported_read, meter.write),
+            (90, Some(0), 10)
+        );
+    }
+
+    #[test]
+    fn image_cache_totals_must_agree_before_splitting_modalities() {
+        let mut raw = json!({"input_tokens":100,"output_tokens":500,"cache_read_input_tokens":20,
+            "input_tokens_details":{"text_tokens":30,"image_tokens":70,"cached_tokens":20,
+                "cached_tokens_details":{"text_tokens":10,"image_tokens":10}}});
+        for edit in [false, true] {
+            for flat in [0, 15, 100] {
+                raw["cache_read_input_tokens"] = json!(flat);
+                assert!(Usage::image(&raw, 1, edit).is_none());
+            }
+            raw["cache_read_input_tokens"] = json!(20);
+            let measured = Usage::image(&raw, 1, edit).unwrap();
+            assert_eq!(
+                (measured.input, measured.read, measured.image_read),
+                (80, 20, 10)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_writes_do_not_displace_cache_hits_or_raise_the_context_tier() -> Result<()> {
+        let price = json!({"billing_mode":"token","input_price":3,"output_price":10,
+            "cache_read_price":1,"cache_write_price":5,"long_threshold":100,
+            "long_output_price":20,"long_cache_write_price":10});
+        for count in [-1, 60, 1000, i64::MAX] {
+            for raw in [
+                json!({"prompt_tokens":100,"completion_tokens":2,
+                    "prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":count}}),
+                json!({"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cached_tokens":80},
+                    "cache_creation_input_tokens":count}),
+                json!({"prompt_tokens":100,"completion_tokens":2,"prompt_cache_hit_tokens":80,
+                    "prompt_cache_miss_tokens":20,"cache_write_tokens":count,
+                    "cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":20}}),
+            ] {
+                let u = Usage::upstream(&raw, 1);
+                assert_eq!((u.input, u.read, u.reported_write), (20, 80, None));
+                let (cost, charge, snap) = cost(&price, u, 0.5)?;
+                assert_eq!(snap["total_ctx"], 100);
+                assert_eq!(snap["tier"], "official");
+                assert_eq!((cost, charge), (0.00016, 0.00008));
+            }
+        }
+        let valid = Usage::upstream(
+            &json!({"prompt_tokens":100,"completion_tokens":2,
+            "prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":20}}),
+            1,
+        );
+        assert_eq!(
+            (valid.input, valid.read, valid.reported_write),
+            (0, 80, Some(20))
+        );
+        assert_eq!(cost(&price, valid, 1.)?.1, 0.0002);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_input_preserves_measured_cache_counts_but_zero_input_excludes_them() {
+        for mut raw in [
+            json!({"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":3}}),
+            json!({"output_tokens":2,"input_tokens_details":{"cached_tokens":7,
+                "cache_write_tokens_details":{"ttl_30m_tokens":2,"ttl_12h_tokens":1}}}),
+            json!({"completion_tokens":2,"prompt_cache_hit_tokens":7,"cache_write_tokens":3}),
+        ] {
+            for (estimated, ordinary) in [(20, 10), (1, 0)] {
+                let (u, estimated) = Usage::text_meter(&raw, 1, estimated, || panic!());
+                assert!(estimated);
+                assert_eq!(
+                    (u.input, u.reported_read, u.reported_write),
+                    (ordinary, Some(7), Some(3))
+                );
+            }
+            raw["prompt_tokens"] = json!(0);
+            let (u, estimated) = Usage::text_meter(&raw, 1, 20, || panic!());
+            assert!(!estimated);
+            assert_eq!(
+                (u.input, u.reported_read, u.reported_write),
+                (0, None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn duplicated_long_write_splits_must_agree_before_charging_the_premium() -> Result<()> {
+        let price =
+            json!({"billing_mode":"token","input_price":3,"output_price":10,"cache_write_price":5});
+        let mut raw = json!({"prompt_tokens":100,"completion_tokens":2,
+            "prompt_tokens_details":{"cache_write_tokens":10,
+                "cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":10}},
+            "cache_write_tokens_details":{"ttl_30m_tokens":10,"ttl_12h_tokens":0}});
+        let (_, charge, snap) = cost(&price, Usage::upstream(&raw, 1), 1.)?;
+        assert_eq!(charge, 0.00034);
+        assert_eq!(snap["cache_write_ttl_valid"], false);
+        raw["cache_write_tokens_details"] =
+            raw["prompt_tokens_details"]["cache_write_tokens_details"].clone();
+        let (_, charge, snap) = cost(&price, Usage::upstream(&raw, 1), 1.)?;
+        assert_eq!(charge, 0.00039);
+        assert_eq!(snap["cache_write_ttl_valid"], true);
+        Ok(())
+    }
+
+    #[test]
     fn pricing_windows_reject_invalid_times_and_overlap_across_midnight() {
         let night = json!({"start":"22:00","end":"06:00","multiplier":0.5});
         let day = json!({"start":"06:00","end":"22:00","calendar":"cn_weekday","multiplier":2});
@@ -1678,6 +1871,18 @@ mod tests {
             assert_eq!(snap["cache_write_ttl_valid"], false);
             assert!(snap["cache_write_1h_tokens"].is_null());
             assert_eq!(amount, 18e-6);
+        }
+        for bad in [json!("unknown"), json!([]), json!(false)] {
+            for raw in [
+                json!({"input_tokens":10,"cache_creation_input_tokens":50,"cache_creation":bad}),
+                json!({"prompt_tokens":60,"cache_write_tokens":50,"cache_write_tokens_details":bad}),
+                json!({"prompt_tokens":60,"prompt_tokens_details":{"cache_write_tokens":50,
+                    "cache_write_tokens_details":bad}}),
+            ] {
+                let (_, amount, snap) = cost(&frozen, Usage::upstream(&raw, 1), 1.)?;
+                assert_eq!(snap["cache_write_ttl_valid"], false);
+                assert_eq!(amount, 18e-6);
+            }
         }
         let u = Usage::upstream(
             &json!({"input_tokens":60,"input_tokens_details":{"cached_tokens":10,

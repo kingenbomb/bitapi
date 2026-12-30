@@ -16,7 +16,7 @@
   const MONO_ATTR = { style: MONO };
   const muted = (t) => h(naive.NText, { depth: 3 }, () => t);
   const priceFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 4, maximumFractionDigits: 10 });
-  const priceText = v => v == null ? "—" : "$" + priceFormat.format(v);
+  const priceText = v => v == null ? "—" : v && Math.abs(v)<1e-10 ? P.usageAmount(v) : "$" + priceFormat.format(v);
   /* 表单里 0 与「不填」语义不同:长档 5 项留空表示该项回落普通价,不能补 0。 */
   const orNull = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
 
@@ -4308,7 +4308,7 @@
 
   /* ---------------- tab 0 看板 ---------------- */
 
-  // 各圈从十二点方向开始，环形图和排行条都以全部渠道的实扣合计为分母。
+  // 计量费用包含套餐内用量。环形图和排行条都以整份榜单的计量费用为分母。
   const ChannelSpend = {
     props:["items"],
     components:{Ic:P.Ic},
@@ -4321,7 +4321,7 @@
         requests:sum.requests+(r.requests||0),tokens:sum.tokens+(r.tokens||0)
       }),{actual_cost:0,requests:0,tokens:0}));
       const pages=computed(()=>Math.ceil(props.items.length/size));
-      const amount=n=>n>0 && n<.000001?"<$0.000001":"$"+fmt(n), compact=n=>n>=100000?"$"+kf(n):amount(n);
+      const amount=n=>"$"+fmt(n), compact=n=>n>=100000?"$"+kf(n):amount(n);
       const percent=share=>share===0?"0%":share<.001?"<0.1%":share>.999 && share<1?">99.9%":Number((share*100).toFixed(1))+"%";
       const rows=computed(()=>props.items.map((row,index)=>{
         const i=index%size,share=totals.value.actual_cost?row.actual_cost/totals.value.actual_cost:0;
@@ -4330,7 +4330,7 @@
       const visible=computed(()=>rows.value.slice(page.value*size,(page.value+1)*size));
       const active=computed(()=>rows.value[(hover.value||selected.value)-1]);
       const detail=computed(()=>active.value||totals.value);
-      const label=computed(()=>active.value?.name || (rows.value.length===20?"前 20 名合计":"实扣合计"));
+      const label=computed(()=>active.value?.name || (rows.value.length===20?"前 20 名合计":"计量费用合计"));
       const display=computed(()=>compact(detail.value.actual_cost));
       const select=rank=>{selected.value=rank;hover.value=0;if(rank)page.value=Math.floor((rank-1)/size);};
       const toggle=rank=>select(selected.value===rank?0:rank);
@@ -4403,7 +4403,7 @@
               <span v-else>{{rows.length}} 个渠道</span>
             </div>
           </div>
-          <div class="comet-ranking" role="group" aria-label="渠道实扣排行">
+          <div class="comet-ranking" role="group" aria-label="渠道计量费用排行">
             <button v-for="p in visible" type="button" :key="p.rank" :style="{'--comet':p.color}"
               :class="{'is-current':active===p}" :aria-pressed="selected===p.rank" :title="p.name+' · '+priceText(p.actual_cost)+' · '+nf(p.requests)+' 次 · '+nf(p.tokens)+' Token'"
               @pointerenter="e=>{if(e.pointerType==='mouse')hover=p.rank}" @pointerleave="hover=0" @click="toggle(p.rank)">
@@ -4412,20 +4412,20 @@
               <span class="comet-meter"><span :style="{width:p.share*100+'%'}"></span></span>
               <small>{{compact(p.actual_cost)}}</small>
             </button>
-            <small v-if="visible.every(p=>!p.share)" class="comet-count">本页渠道均无实扣</small>
+            <small v-if="visible.every(p=>!p.share)" class="comet-count">本页渠道均无计量费用</small>
           </div>
         </div>
         <div class="comet-detail">
           <div class="comet-detail-name">
-            <button v-if="active" type="button" @click="select(0)" aria-label="返回实扣合计"><Ic name="xCircle" :size="16"/></button>
-            <Ic v-else name="network" :size="16"/><b :title="label">{{active?label:rows.length===20?'实扣前 20 名':'全部渠道'}}</b>
+            <button v-if="active" type="button" @click="select(0)" aria-label="返回计量费用合计"><Ic name="xCircle" :size="16"/></button>
+            <Ic v-else name="network" :size="16"/><b :title="label">{{active?label:rows.length===20?'计量费用前 20 名':'全部渠道'}}</b>
           </div>
           <span :title="nf(detail.requests)+' 次请求'"><b>{{kf(detail.requests)}}</b> 次请求</span>
           <span :title="nf(detail.tokens)+' Token'"><b>{{kf(detail.tokens)}}</b> Token</span>
           <a class="console-text-link" :href="adminLink('logs',{channel:active?.key,hours:168})" :aria-label="'查看'+label+'调用记录'">调用记录</a>
         </div>
       </div>
-      <n-empty v-else description="近 7 天没有实扣" size="small" class="comet-empty"/>
+      <n-empty v-else description="近 7 天没有计量费用" size="small" class="comet-empty"/>
     </n-card>`
   };
 
@@ -4437,7 +4437,7 @@
       const metrics=[
         {key:"requests",label:"请求",unit:"次"},
         {key:"tokens",label:"Token",unit:"Token"},
-        {key:"cost",label:"实扣",unit:""},
+        {key:"cost",label:"计量费用",unit:""},
         {key:"users",label:"活跃用户",unit:"人"}
       ];
       const metric=ref(metrics[0]),index=ref(0),playing=ref(false);
@@ -4625,8 +4625,8 @@
 
       const cards = computed(() => {
         const t = u("today"), wk = u("week"), all = d.value.total_usage || {};
-        const totalInput = Number(all.input_tokens || 0) + Number(all.cache_tokens || 0);
-        const cacheRate = totalInput && all.cache_tokens != null ? fmt(all.cache_tokens/totalInput*100,1)+"%" : "—";
+        const cache = P.cacheSummary(all);
+        const detail = "输入 " + nf(all.input_tokens) + " · 输出 " + nf(all.output_tokens) + " · " + cache.note;
         const failure = row => row.requests ? fmt((row.failed || 0) / row.requests * 100,1)+"%" : "—";
         const cash = key => "$" + fmt(w("today")[key]);
         const orders = w("week").orders || {};
@@ -4643,7 +4643,7 @@
           { label:"今日余额实扣", icon:"dollar", value:cash("consumed"), href:adminLink("ledger"), tone:"money",
             sub:"近 7 天 $" + fmt(w("week").consumed), hint:"按余额流水中的调用扣款统计，不含套餐内用量。" },
           { label:"累计 Token", icon:"layers", tone:"token", value:kf(all.tokens), title:nf(all.tokens), animate:true,
-            sub:"累计缓存率 " + cacheRate, hint:"输入、输出与缓存合计 " + nf(all.tokens) + "。缓存率为缓存读写合计 " + nf(all.cache_tokens) + " ÷ 总输入 " + nf(totalInput) + "。" },
+            sub:"累计缓存率 " + cache.rate, hint:detail + "。缓存率按可计缓存读写占总输入的比例计算。" },
           { label:"用户余额合计", icon:"coins", value:"$"+fmt(bal.value.owed), href:adminLink("ledger"),
             subHref:bal.value.debt_users>0?"#/ops?tab=funds&queue=debt":null,
             sub:bal.value.debt_users>0?nf(bal.value.debt_users)+" 个账户欠费 "+window.BitPortalPages.usdDetail(bal.value.debt):
@@ -4672,7 +4672,7 @@
           render: (r) => h("span", { style: MONO }, nf(r.requests)) },
         { title: "Tokens", key: "tokens", align: "right", width: 110,
           render: (r) => h("span", { style: MONO }, kf(r.tokens)) },
-        { title: "实扣", key: "actual_cost", align: "right", width: 100,
+        { title: "计量费用", key: "actual_cost", align: "right", width: 112,
           render: (r) => h("span", { style: Object.assign({ color: C.cost,
             fontWeight: 600 }, MONO) }, "$" + fmt(r.actual_cost)) },
         { title: "原价", key: "cost", align: "right", width: 96,
@@ -6603,7 +6603,7 @@
       }, s);
     },
     template: `
-<AdminIntro :title="title" :note="analysis?'按筛选范围汇总每个模型。点击异常次数查看对应失败记录。CSV 导出调用明细，单次最多 10,000 条。':'定位异常请求，核对用量与实扣费用。导出范围与已查询的条件一致，单次最多 10,000 条。'"/>
+<AdminIntro :title="title" :note="analysis?'按筛选范围汇总每个模型。点击异常次数查看对应失败记录。CSV 导出调用明细，单次最多 10,000 条。':'核对用量与计量费用，余额实扣见流水。导出范围与已查询的条件一致，单次最多 10,000 条。'"/>
 <div class="console-page-stack usage-page">
   <UsageSummary :totals="totals" :site="live" :error="error"/>
   <RecordPanel :title="analysis?'模型用量排行':errorsOnly?'失败与中断记录':'全站调用'">
@@ -6783,7 +6783,7 @@
         <n-descriptions-item v-if="detail.mode!=='unmetered'" label="价目来源">{{ detail.source || '未记录' }}</n-descriptions-item>
         <n-descriptions-item label="模型 / 渠道"><code :style="MONO">{{ detail.model }}</code> · {{ detail.channel || '—' }}</n-descriptions-item>
         <n-descriptions-item label="请求 ID"><span :style="MONO" style="font-size:12px">{{ detail.rid || '—' }}</span></n-descriptions-item>
-        <n-descriptions-item label="Token">输入 {{ nf(detail.i) }} · 输出 {{ nf(detail.o) }}
+        <n-descriptions-item label="Token">输入 {{ detail.i == null ? '未记录' : nf(detail.i) }} · 输出 {{ detail.o == null ? '未记录' : nf(detail.o) }}
           · 计量 {{ detail.tokenSource || '—' }}</n-descriptions-item>
         <n-descriptions-item v-for="part in detail.imageParts" :key="part.name" :label="part.name">{{ nf(part.count) }} Token · {{usd(part.price)}} /M</n-descriptions-item>
         <n-descriptions-item label="缓存读取">{{ detail.cacheRead == null ? detail.cacheMissing : nf(detail.cacheRead) }}</n-descriptions-item>

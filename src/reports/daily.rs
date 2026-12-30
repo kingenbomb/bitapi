@@ -168,21 +168,18 @@ fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: boo
             edges.push(format!("first_at>={last} AND first_at<{end}"));
         }
     }
-    // A channel/model/user breakdown uses only the original numeric columns.
-    // In particular, boundary rows need no snapshot or cache calculations.
+    // Both windows need the same token projections. The admin dashboard
+    // includes cache, while personal model shares use input plus output.
     let columns = if breakdown {
-        "user_id,model,channel,requests,input_tokens,output_tokens,raw_tokens,cost,actual_cost,first_at"
+        "user_id,model,channel,requests,input_tokens,output_tokens,raw_tokens,tokens,cost,actual_cost,first_at".to_owned()
     } else {
-        "*"
+        format!("{KEYS},{SUMS},first_at,last_at")
     };
     let mut sql = format!("SELECT {columns} FROM usage_daily WHERE {days}{owner}");
     for range in edges {
-        if breakdown {
-            let range = range.replace("first_at", "created_at");
-            sql.push_str(&format!(" UNION ALL SELECT user_id,model,channel,1,input_tokens,output_tokens,input_tokens+output_tokens,cost,actual_cost,created_at FROM usage_logs WHERE {range}{owner}"));
-        } else {
-            sql.push_str(&format!(" UNION ALL SELECT {KEYS},{SUMS},first_at,last_at FROM usage_samples WHERE {range}{owner}"));
-        }
+        sql.push_str(&format!(
+            " UNION ALL SELECT {columns} FROM usage_samples WHERE {range}{owner}"
+        ));
     }
     format!("({sql})")
 }

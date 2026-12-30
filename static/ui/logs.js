@@ -26,7 +26,7 @@
           {label:"总请求数", icon:"pulse", value:known ? nf(t.requests) : "—",
             hint:known ? "所选范围内长上下文 " + nf(t.long) + " 次，未正常结束 " + nf(t.failed) + " 次" : ""},
           {label:"总 Token", icon:"layers", value:known ? nf(t.tokens) : "—",
-            hint:known ? "输入 " + nf(t.input_tokens) + " · 输出 " + nf(t.output_tokens) + " · 已记录缓存 " + (t.cache_tokens == null ? "—" : nf(t.cache_tokens)) : ""},
+            hint:known ? "输入 " + nf(t.input_tokens) + " · 输出 " + nf(t.output_tokens) + " · " + P.cacheSummary(t).note : ""},
           {label:"计量费用", icon:"coins", value:known ? usageAmount(t.actual_cost) : "—",
             hint:"按查询条件汇总，实际扣款请查看余额流水。"},
           {label:"平均耗时", icon:"clock", value:known && t.duration_samples ? (t.avg_ms / 1000).toFixed(2) + " s" : "—",

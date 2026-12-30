@@ -195,9 +195,12 @@ pub(super) fn usage(u: &Value) -> Value {
     if !u.is_object() {
         return Value::Null;
     }
-    let counter = |key: &str, alias: &str| u[key].as_u64().or_else(|| u[alias].as_u64());
-    let details =
-        |key: &str, alias: &str| u.get(key).filter(|v| v.is_object()).unwrap_or(&u[alias]);
+    let counter = |key: &str, alias: &str| {
+        [key, alias]
+            .into_iter()
+            .find_map(|k| u[k].as_i64().filter(|&n| n >= 0))
+    };
+    let details = |key: &str, alias: &str| pricing::merged_usage_details(u, key, alias);
     let mut chat = json!({"prompt_tokens":counter("input_tokens","prompt_tokens"),"completion_tokens":counter("output_tokens","completion_tokens"),"total_tokens":u["total_tokens"],
         "prompt_tokens_details":details("input_tokens_details","prompt_tokens_details"),"completion_tokens_details":details("output_tokens_details","completion_tokens_details")});
     for field in [
@@ -284,7 +287,7 @@ impl StreamUsage {
         for current in [&event["usage"], &event["response"]["usage"]] {
             if current.is_object() {
                 let mut next = current.clone();
-                super::usage::fill_missing(&mut next, &self.latest);
+                super::usage::fill_responses(&mut next, &self.latest);
                 self.latest = next;
                 changed = true;
             }
@@ -298,8 +301,16 @@ impl StreamUsage {
             && event["response"].is_object()
         {
             let target = &mut event["response"]["usage"];
-            if target.is_null() || target.is_object() {
-                super::usage::fill_missing(target, &self.latest);
+            if target.is_object() {
+                // This was the last object merged above. Never merge it a
+                // second time against itself, especially on a correction.
+                target.clone_from(&self.latest);
+            } else {
+                // A missing or malformed terminal cannot carry arbitrary
+                // prior metadata into the reply or disconnect settlement.
+                *target = Value::Null;
+                super::usage::fill_responses(target, &self.latest);
+                self.latest.clone_from(target);
             }
         }
         let status = terminal(event);
@@ -1426,6 +1437,74 @@ mod tests {
             "cache_read_input_tokens":70,"cache_creation_input_tokens":10}));
         let u = crate::pricing::Usage::upstream(&chat, 1);
         assert_eq!((u.input, u.read, u.write, u.output), (20, 70, 10, 2));
+    }
+
+    #[tokio::test]
+    async fn responses_merge_detail_aliases_across_frames_and_accept_zero_corrections() {
+        let initial = json!({"input_tokens":1000,"output_tokens":120,"total_tokens":1170,
+            "input_tokens_details":{"audio_tokens":25},"prompt_tokens_details":{"cached_tokens":300},
+            "output_tokens_details":{"audio_tokens":3},"completion_tokens_details":{"reasoning_tokens":50}});
+        let chat = usage(&initial);
+        assert_eq!(
+            chat["prompt_tokens_details"],
+            json!({"audio_tokens":25,"cached_tokens":300})
+        );
+        assert_eq!(
+            chat["completion_tokens_details"],
+            json!({"audio_tokens":3,"reasoning_tokens":50})
+        );
+        for corrected in [false, true] {
+            let mut observed = StreamUsage::default();
+            let mut first = json!({"type":"response.in_progress","usage":initial});
+            assert!(!observed.observe(&mut first).await.unwrap());
+            let last = if corrected {
+                json!({"input_tokens_details":{"cached_tokens":0},"prompt_tokens_details":{"cached_tokens":300},
+                    "completion_tokens_details":{},"output_tokens_details":{"reasoning_tokens":0}})
+            } else {
+                Value::Null
+            };
+            let mut event =
+                json!({"type":"response.completed","response":{"output":[],"usage":last}});
+            assert!(observed.observe(&mut event).await.unwrap());
+            let final_usage = usage(&event["response"]["usage"]);
+            let (meter, estimated) = pricing::Usage::text_meter(&final_usage, 1, 0, || 0);
+            assert!(!estimated);
+            let expected = if corrected {
+                (1000, 0, 120)
+            } else {
+                (700, 300, 170)
+            };
+            assert_eq!((meter.input, meter.read, meter.output), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_responses_usage_keeps_only_prior_measured_counters() {
+        for bad in [
+            Value::Null,
+            json!("unknown"),
+            json!({"output_tokens":-1,"input_tokens_details":"unknown"}),
+        ] {
+            let mut observed = StreamUsage::default();
+            let mut first = json!({"type":"response.in_progress","usage":{
+                "input_tokens":1000,"output_tokens":120,"private":"omit",
+                "input_tokens_details":{"cached_tokens":300,"custom":"omit"}}});
+            assert!(!observed.observe(&mut first).await.unwrap());
+            let mut last = json!({"type":"response.completed","response":{
+                "status":"completed","output":[],"usage":bad}});
+            assert!(observed.observe(&mut last).await.unwrap());
+            let measured = &last["response"]["usage"];
+            assert_eq!(
+                measured,
+                &json!({"input_tokens":1000,"output_tokens":120,
+                "input_tokens_details":{"cached_tokens":300}})
+            );
+            assert_eq!(observed.interrupted().unwrap(), usage(measured));
+        }
+        let alias = usage(&json!({"input_tokens":u64::MAX,"prompt_tokens":12,
+            "output_tokens":u64::MAX,"completion_tokens":3}));
+        assert_eq!(alias["prompt_tokens"], 12);
+        assert_eq!(alias["completion_tokens"], 3);
     }
     #[test]
     fn completion_and_decoder_map_usage_and_tools() {

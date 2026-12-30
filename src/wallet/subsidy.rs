@@ -291,6 +291,14 @@ mod tests {
             assert_eq!(view(&state(tx, false)?, at)?["spent_usd"], 0.);
             log["switch_quote"]["margin_bps"] = json!(0);
             log["switch_quote"]["share_bps"] = json!(1000);
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER ignore_budget BEFORE UPDATE ON settings
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            assert!(apply(tx, &mut log, at, 0., 0.).is_err());
+            assert_eq!(log["actual_cost"], 1.);
+            assert_eq!(view(&state(tx, false)?, at)?["spent_usd"], 0.);
+            tx.execute_batch("DROP TRIGGER ignore_budget")?;
             let mut pending = log.clone();
             apply(tx, &mut pending, at, 0., 0.)?;
             assert_eq!(pending["actual_cost"], 0.96);

@@ -61,6 +61,10 @@ MCP 工具调用遇到连接已建立但响应丢失时，网关返回 502 并�
 
 对应端点：`GET /api/admin/stats?days=14`、`GET /api/admin/usage`、`GET /api/admin/usage/export.csv`、`GET /api/admin/users?q=`。
 
+后台「运营概览」的趋势、渠道消耗和排行按折后计量费用汇总，含套餐内用量。余额实际扣款以消费流水为准。后台趋势和排行的 Token 总量包含缓存读写，个人「今日模型分布」仅统计普通输入与输出。
+
+个人与后台调用记录的 `totals.cache_rows` 表示可计算缓存合计的样本数。无样本时显示未知。历史输入缺失时不从总上下文推算缓存，CSV 中无法判定的历史写入量留空。按 `switched_from` 查询只匹配实际切出的账号，最后一个账号即使失败也不算再次切出。
+
 `GET /api/admin/stats` 返回全站最近调用，`GET /api/overview` 仅返回当前用户的最近调用。`latest_call` 保留原时间戳，`latest_call_detail` 提供用户编号、模型、调用时间、计量费用、请求号和结束原因。同秒有多条时取日志编号最大的一条，查不到明细时返回 `null`。从运营概览点「最近调用」会按用户及已有请求号打开调用记录。
 
 `latest_call_detail` 和运营概览的 `top_users` 各行保留数字字段 `user_id`。编号绝对值达到 2⁵³ 时另附 `user_id_str`，浏览器优先用这段十进制文本显示编号和打开该用户的调用记录。

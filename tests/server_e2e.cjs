@@ -5543,6 +5543,189 @@ test('official pricing updates bound models only, preserves previous bills and r
   assert.ok((await next.api(path,null,again)).pricing.every(r=>r.input_price===1));
 });
 
+test('reasoning effort in the frozen price matches dispatch across aliases and overrides',async t=>{
+  const {start,listen}=fixture(t);
+  const calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const b=JSON.parse(raw);
+    calls.push([req.url,b.reasoning_effort,b.reasoning]);
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify(req.url.endsWith('/responses')?
+      {id:'resp_test',status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'ok'}]}],
+        usage:{input_tokens:20,output_tokens:2}}:
+      {choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage:{prompt_tokens:20,completion_tokens:2}}));
+  }));
+  const login={email:'effort@example.org',password:'fixture-efforts'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'effort',billing_policy:'balance',rate_multiplier:1},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
+  const {key}=await api('/api/keys',{name:'effort',quota:2},token);
+  for(const [model,chat_path,param_override] of [
+    ['flat','/chat/completions',{}],['nested','/responses',{}],
+    ['flat-over','/chat/completions',{reasoning:{effort:'high'}}],
+    ['nested-over','/responses',{reasoning_effort:'high'}],
+    ['clear','/responses',{reasoning_effort:null}],
+  ]){
+    await api('/api/admin/channels',{name:model+'-provider',models:[model],chat_path,param_override,
+      api_key:'fixture',account:{group_ids:[group.id]},base_url:'http://127.0.0.1:'+port+'/v1'},token);
+    await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:3,output_price:10,
+      price_rules:{effort:{low:1,high:3}}},token);
+  }
+  for(const [index,[model,native,top,nested,expected]] of [
+    ['flat',true,'low','high','high'],['flat',true,'high',undefined,'high'],
+    ['flat',true,null,'high','high'],['flat-over',false,'low',undefined,'high'],
+    ['nested',false,'high','low','high'],['nested',true,'high',undefined,'high'],
+    ['nested-over',true,undefined,'low','high'],['clear',true,undefined,'high',undefined],
+  ].entries()){
+    const id='effort-'+index;
+    const body=native?{input:'test',max_output_tokens:10}:{messages:[{role:'user',content:'test'}],max_tokens:10};
+    await api(native?'/v1/responses':'/v1/chat/completions',{...body,model,reasoning_effort:top,
+      reasoning:{effort:nested,summary:'auto'}},key,200,'POST',{'X-Request-ID':id});
+    const [url,flat,options]=calls.shift();
+    const responses=url.endsWith('/responses');
+    assert.equal(responses?options?.effort:flat,expected,id);
+    if(responses)assert.equal(options.summary,'auto');
+    const row=(await api('/api/admin/usage?request_id='+id,null,token)).logs[0];
+    assert.equal(row.pricing_snapshot.reasoning_effort,expected,id);
+    assert.ok(Math.abs(row.actual_cost-(expected?0.00024:0.00008))<1e-12,id);
+  }
+});
+
+test('Messages counts and reserves tool history once and replays a skipped usage insert', async t=>{
+  const {start,listen,dir}=fixture(t);
+  const model='meter-tools', calls=[];
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    calls.push(JSON.parse(raw));
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'hello'},finish_reason:'stop'}],
+      usage:{completion_tokens:5}}));
+  }));
+  const login={email:'tools@example.org',password:'local-tool-fixture'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'tools',billing_policy:'balance',rate_multiplier:1},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:5,notes:'fixture'},token);
+  await api('/api/admin/channels',{name:'tools',models:[model],base_url:'http://127.0.0.1:'+port+'/v1',
+    api_key:'fixture',account:{group_ids:[group.id]}},token);
+  await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:1000,output_price:2000},token);
+  const {key}=await api('/api/keys',{name:'meter-tools',quota:5},token);
+  const request={model,max_tokens:10,system:'answer the question',messages:[
+    {role:'user',content:'what is it?'},
+    {role:'assistant',content:[{type:'tool_use',id:'call_test',name:'lookup',input:{text:'long input '.repeat(120)}}]},
+    {role:'user',content:[{type:'tool_result',tool_use_id:'call_test',content:'large output '.repeat(120)}]},
+  ]};
+  const {input_tokens:count}=await api('/v1/messages/count_tokens',request,key);
+  assert.ok(count>400);
+  const send=(id,expected=200)=>api('/v1/messages',request,key,expected,'POST',{'X-Request-ID':id});
+  const database=require('node:sqlite').DatabaseSync;
+  const db=new database(path.join(dir,'fixture.db'),{timeout:3000});
+  try {
+    const hold=id=>db.prepare('SELECT id,state,input_estimate,usage_id FROM wallet_holds WHERE request_id=?').get(id);
+    const cost=(count+10)/1000;
+    const check=async n=>{
+      const used=(await api('/api/keys',null,token)).keys[0].used_quota;
+      assert.ok(Math.abs(used-n*cost)<1e-10);
+      assert.ok(Math.abs((await api('/api/billing',null,token)).balance-(5-n*cost))<1e-10);
+      assert.equal(db.prepare("SELECT count(*) n FROM credit_ledger WHERE reason='usage'").get().n,n);
+      assert.equal(db.prepare("SELECT count(*) n FROM usage_logs WHERE model=?").get(model).n,n);
+    };
+    const reply=await send('history');
+    assert.equal(calls[0].messages.filter(m=>m.role==='tool').length,1);
+    assert.equal(hold('history').input_estimate,count);
+    assert.equal(reply.usage.input_tokens,count);
+    const row=(await api('/api/admin/usage?request_id=history',null,token)).logs[0];
+    assert.deepEqual([row.input_tokens,row.output_tokens,row.token_source],[count,5,'estimate']);
+    await check(1);
+    db.exec("CREATE TRIGGER skip_usage BEFORE INSERT ON usage_logs BEGIN SELECT RAISE(IGNORE); END");
+    await send('skip-log',500);
+    const pending=hold('skip-log');
+    assert.deepEqual([pending.state,pending.usage_id],['pending',null]);
+    await check(1);
+    db.exec('DROP TRIGGER skip_usage');
+    const [first,second]=await Promise.all([1,2].map(()=>api('/api/ops/funds/retry/'+pending.id,{},token)));
+    assert.deepEqual(first,second);
+    await check(2);
+    assert.equal(hold('skip-log').state,'settled');
+    assert.equal(calls.length,2);
+  } finally {db.close();}
+});
+
+test('header-only cache writes bill the same prompt once through Chat and Messages',async t=>{
+  const {start,listen,dir}=fixture(t);
+  const port=await listen(http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const body=JSON.parse(raw);
+    const native=body.model==='messages-cache';
+    res.setHeader('Msh-Usage-Cache-Write-Tokens-5m','30');
+    res.setHeader('Msh-Usage-Cache-Write-Tokens-1h','0');
+    const usage=native?{input_tokens:50,cache_read_input_tokens:20,output_tokens:10}:
+      {prompt_tokens:100,prompt_tokens_details:{cached_tokens:20},completion_tokens:10};
+    if(body.stream){
+      const event=value=>'data: '+JSON.stringify(value)+'\n\n';
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      if(native) return res.end([
+        {type:'message_start',message:{id:'fixture',usage:{input_tokens:50,cache_read_input_tokens:20}}},
+        {type:'content_block_start',index:0,content_block:{type:'text',text:'ok'}},
+        {type:'content_block_stop',index:0},
+        {type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:10}},
+        {type:'message_stop'},
+      ].map(event).join(''));
+      return res.end(event({choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}]})+
+        event({choices:[],usage})+'data: [DONE]\n\n');
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify(native?
+      {id:'fixture',type:'message',role:'assistant',content:[{type:'text',text:'ok'}],stop_reason:'end_turn',usage}:
+      {choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage}));
+  }));
+  const login={email:'cache-headers@example.org',password:'cache-header-fixture'};
+  const {api}=await start({AUTO_SETUP:'true',ADMIN_EMAIL:login.email,ADMIN_PASSWORD:login.password});
+  const {token}=await api('/api/login',login);
+  const group=await api('/api/admin/groups',{name:'cache',billing_policy:'balance',rate_multiplier:1},token);
+  await api('/api/admin/users/1',{group_id:group.id},token,200,'PATCH');
+  await api('/api/admin/users/1/balance',{amount:2,notes:'fixture'},token);
+  const {key}=await api('/api/keys',{name:'cache',quota:2},token);
+  for(const action of ['install','enable']) await api('/api/admin/plugins/providers/anthropic-messages',{action},token);
+  for(const model of ['chat-cache','messages-cache']){
+    await api('/api/admin/channels',{name:model+'-provider',models:[model],api_key:'fixture',base_url:'http://127.0.0.1:'+port+'/v1',
+      account:{group_ids:[group.id]}},token);
+    await api('/api/admin/pricing',{model_pattern:model,billing_mode:'token',input_price:2,output_price:4,
+      cache_read_price:0.5,cache_write_price:6,...(model==='messages-cache'?{price_rules:{cache_write_1h_price:12}}:{})},token);
+  }
+  const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'fixture.db'));
+  try{db.exec("UPDATE channels SET type='anthropic-messages',chat_path='/messages' WHERE name='messages-cache-provider'");}
+  finally{db.close();}
+  // Chat reports all 100 input tokens together. Messages separates them into 50 + 20 + 30.
+  // Both cost (50*2 + 20*0.5 + 30*6 + 10*4) / 1e6, despite the requested one-hour TTL.
+  for(const model of ['chat-cache','messages-cache'])for(const stream of [false,true]){
+    const id=model+'-'+stream;
+    const reply=await api('/v1/chat/completions',{model,messages:[{role:'user',content:'ok'}],
+      prompt_cache_options:{mode:'implicit',ttl:'1h'},stream},key,200,'POST',{'X-Request-ID':id});
+    if(stream)assert.match(reply,/\[DONE\]/);
+    const row=(await api('/api/admin/usage?request_id='+id,null,token)).logs[0];
+    const snap=row.pricing_snapshot;
+    assert.deepEqual([row.input_tokens,row.output_tokens,snap.cache_read_tokens,snap.cache_write_tokens,
+      snap.total_ctx,row.token_source],[50,10,20,30,100,'upstream'],id);
+    if(model==='messages-cache')assert.deepEqual([snap.cache_write_5m_tokens,snap.cache_write_1h_tokens],[30,0]);
+    assert.ok(Math.abs(row.actual_cost-0.00033)<1e-12);
+    assert.ok(Math.abs(row.ledger_amount+0.00033)<1e-12);
+  }
+  assert.ok(Math.abs((await api('/api/billing',null,token)).balance-1.99868)<1e-12);
+  assert.ok(Math.abs((await api('/api/keys',null,token)).keys[0].used_quota-0.00132)<1e-12);
+  const converted=await api('/v1/messages',{model:'chat-cache',max_tokens:10,
+    messages:[{role:'user',content:'test'}]},key);
+  assert.deepEqual([converted.usage.input_tokens,converted.usage.cache_read_input_tokens,
+    converted.usage.cache_creation_input_tokens],[50,20,30]);
+});
+
 test('official pricing bills Kimi Flash 1h writes once, with measured TTLs overriding the requested duration', async t => {
   const {start,listen}=fixture(t);
   const model='flash-alias', source='kimi-k3.2-flash', plain='plain-model';

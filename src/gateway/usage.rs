@@ -125,13 +125,13 @@ const CREATION: [&str; 2] = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_to
 // Kimi may keep the lifetime of the original prefix even if the client
 // requests another TTL. Capture only the counters from the successful reply.
 #[derive(Clone, Copy, Default)]
-pub(super) struct CacheWrites {
+pub(crate) struct CacheWrites {
     five_minutes: Option<i64>,
     one_hour: Option<i64>,
 }
 
 impl CacheWrites {
-    pub(super) fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+    pub(crate) fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
         let read = |name: &str| {
             let all = headers.get_all(name);
             let mut values = all.iter();
@@ -145,9 +145,18 @@ impl CacheWrites {
         }
     }
 
+    pub(crate) fn complete_total(&self) -> Option<i64> {
+        self.five_minutes
+            .filter(|&n| n >= 0)?
+            .checked_add(self.one_hour.filter(|&n| n >= 0)?)
+    }
+
     // Called on the private settlement copy after streaming/translation. An
     // inconsistent measurement must never fall back to the requested 1h rate.
     pub(super) fn apply(self, u: &mut Value) {
+        if u.is_null() && self.complete_total().is_some() {
+            *u = json!({});
+        }
         if !u.is_object() || self.five_minutes.is_none() && self.one_hour.is_none() {
             return;
         }
@@ -170,10 +179,7 @@ impl CacheWrites {
                     Some(n) => n >= sum,
                     None => complete,
                 };
-                matches
-                    && counter(u, &INPUT)
-                        .and_then(Value::as_i64)
-                        .is_some_and(|n| n.saturating_sub(body.read) >= sum)
+                matches && Usage::input_count(u).is_none_or(|n| n.saturating_sub(body.read) >= sum)
             });
         // Conflicting breakdowns lose the premium, not the write total.
         if !valid
@@ -210,60 +216,139 @@ fn inherit(dst: &mut Value, src: &Value, fields: &[&str]) {
     }
 }
 
-fn inherit_ttl(dst: &mut Value, src: &Value) {
-    let key = "cache_write_tokens_details";
-    if (dst.is_object() || dst.is_null())
-        && TTL
-            .iter()
-            .any(|k| src[key][k].as_i64().is_some_and(|n| n >= 0))
-    {
-        inherit(&mut dst[key], &src[key], &TTL);
+fn inherit_ttl(dst: &mut Value, src: &Value, key: &str, fields: &[&str]) {
+    let old = &src[key];
+    if old.is_null() || !(dst.is_object() || dst.is_null()) {
+        return;
+    }
+    // Missing and malformed splits have different prices. Preserve the
+    // latter without copying provider strings or unknown fields. A new
+    // measurement can replace an invalid bucket, including with zero.
+    if dst[key].is_null() {
+        dst[key] = if old.is_object() {
+            json!({})
+        } else {
+            Value::Bool(false)
+        };
+    }
+    if !dst[key].is_object() {
+        return;
+    }
+    for &field in fields {
+        if let Some(value) = old.get(field)
+            && dst[key].get(field).is_none()
+        {
+            dst[key][field] = json!(value.as_i64().filter(|&n| n >= 0));
+        }
     }
 }
 
 fn write_total(v: &Value) -> Option<i64> {
+    write_from(v, DETAILS)
+}
+
+fn write_from(v: &Value, keys: [&str; 2]) -> Option<i64> {
     v["cache_creation_input_tokens"]
         .as_i64()
-        .or_else(|| counter(v, &DETAILS)?["cache_write_tokens"].as_i64())
+        .or_else(|| {
+            keys.into_iter()
+                .find_map(|k| v[k]["cache_write_tokens"].as_i64())
+        })
         .or_else(|| v["cache_write_tokens"].as_i64())
 }
 
+// A malformed cumulative counter is not a correction. Keep zero, but let the
+// last valid measurement replace a negative, non-integral or oversized value.
+// Do not sanitize TTL splits: a malformed split must suppress premium pricing.
+fn ignore_invalid_counts(value: &mut Value, keys: &[&str]) {
+    for &key in keys {
+        if let Some(n) = value.get_mut(key)
+            && !n.is_null()
+            && n.as_i64().is_none_or(|n| n < 0)
+        {
+            *n = Value::Null;
+        }
+    }
+}
+
 pub(crate) fn fill_missing(next: &mut Value, prev: &Value) {
+    fill_cumulative(next, prev, DETAILS, OUTPUT_DETAILS);
+}
+
+pub(super) fn fill_responses(next: &mut Value, prev: &Value) {
+    fill_cumulative(
+        next,
+        prev,
+        [DETAILS[1], DETAILS[0]],
+        [OUTPUT_DETAILS[1], OUTPUT_DETAILS[0]],
+    );
+}
+
+fn fill_cumulative(
+    next: &mut Value,
+    prev: &Value,
+    details_keys: [&str; 2],
+    output_keys: [&str; 2],
+) {
     if !prev.is_object() {
         return;
     }
+    let hit = "prompt_cache_hit_tokens";
+    let miss = "prompt_cache_miss_tokens";
+    ignore_invalid_counts(next, &["total_tokens", hit, "cache_read_input_tokens"]);
+    let old_write = write_from(prev, details_keys);
+    let prior_write = old_write.is_some_and(|n| n >= 0);
+    if prior_write {
+        ignore_invalid_counts(next, &WRITE);
+    }
+    for key in DETAILS.into_iter().chain(OUTPUT_DETAILS) {
+        if let Some(details) = next.get_mut(key) {
+            if !details.is_object() {
+                *details = Value::Null;
+            } else if DETAILS.contains(&key) {
+                ignore_invalid_counts(details, &["cached_tokens"]);
+                if prior_write {
+                    ignore_invalid_counts(details, &["cache_write_tokens"]);
+                }
+            } else {
+                ignore_invalid_counts(details, &["reasoning_tokens"]);
+            }
+        }
+    }
     for aliases in [INPUT, OUTPUT] {
+        ignore_invalid_counts(next, &aliases);
         if counter(next, &aliases).is_none() {
             inherit(next, prev, &aliases);
         }
     }
     // A new prompt size invalidates the previous split. Never add cumulative
     // counts or apply a read measured on a different input to the final price.
-    if counter(prev, &INPUT).is_some() && counter(prev, &INPUT) != counter(next, &INPUT) {
+    let input = Usage::input_count(prev);
+    let output = Usage::output_count(prev);
+    if input.is_some() && input != Usage::input_count(next) {
         return;
     }
-    if counter(prev, &INPUT) == counter(next, &INPUT)
-        && counter(prev, &OUTPUT) == counter(next, &OUTPUT)
-    {
+    if input == Usage::input_count(next) && output == Usage::output_count(next) {
         inherit(next, prev, &["total_tokens"]);
     }
     // Carry only the matching cumulative breakdown. A corrected output
     // or total invalidates earlier independent reasoning charges.
-    if counter(prev, &OUTPUT).is_some()
-        && counter(prev, &OUTPUT) == counter(next, &OUTPUT)
+    if output.is_some()
+        && output == Usage::output_count(next)
         && (prev["total_tokens"].is_null() || prev["total_tokens"] == next["total_tokens"])
-        && let Some(old) = OUTPUT_DETAILS
+        && !output_keys
+            .iter()
+            .any(|k| next[k]["reasoning_tokens"].is_i64())
+        && let Some(old) = output_keys
             .into_iter()
-            .find(|k| prev[k]["reasoning_tokens"].is_u64())
+            .find(|k| prev[k]["reasoning_tokens"].as_i64().is_some_and(|n| n >= 0))
     {
-        let key = OUTPUT_DETAILS
+        let key = output_keys
             .into_iter()
             .find(|k| next[k].is_object())
             .unwrap_or(old);
         inherit(&mut next[key], &prev[old], &["reasoning_tokens"]);
     }
-    let hit = "prompt_cache_hit_tokens";
-    let miss = "prompt_cache_miss_tokens";
     // Pair split hits/misses before validation. A corrected hit supersedes
     // the previous pair, including its now-stale miss count.
     if prev[hit].is_null() || next[hit].is_null() || next[hit] == prev[hit] {
@@ -284,40 +369,34 @@ pub(crate) fn fill_missing(next: &mut Value, prev: &Value) {
     }
     // An explicit write total may include unclassified writes in addition
     // to both TTL buckets. Only reuse buckets for a compatible total.
-    let write = write_total(next);
-    let keep_ttl = write.is_none() || write_total(prev).is_none_or(|n| Some(n) == write);
+    let write = write_from(next, details_keys);
+    let keep_ttl = write.is_none() || old_write.is_none_or(|n| Some(n) == write);
     if write.is_none() {
         inherit(next, prev, &WRITE);
     }
     if keep_ttl {
-        inherit_ttl(next, prev);
-        if CREATION.iter().any(|k| prev["cache_creation"][k].is_i64()) {
-            inherit(
-                &mut next["cache_creation"],
-                &prev["cache_creation"],
-                &CREATION,
-            );
-        }
+        inherit_ttl(next, prev, "cache_write_tokens_details", &TTL);
+        inherit_ttl(next, prev, "cache_creation", &CREATION);
     }
-    let Some(previous_key) = DETAILS.into_iter().find(|k| prev[k].is_object()) else {
+    let Some(previous_key) = details_keys.into_iter().find(|k| prev[k].is_object()) else {
         return;
     };
-    let old = &prev[previous_key];
-    let key = DETAILS
+    let old = crate::pricing::merged_usage_details(prev, details_keys[0], details_keys[1]);
+    let key = details_keys
         .into_iter()
-        .find(|k| next.get(k).is_some())
+        .find(|k| next[k].is_object())
         .unwrap_or(previous_key);
     // Avoid inserting a null details field that would shadow another alias.
     let mut missing = Value::Null;
     let details = next.get_mut(key).unwrap_or(&mut missing);
     if current.reported_read.is_none() {
-        inherit(details, old, &["cached_tokens"]);
+        inherit(details, &old, &["cached_tokens"]);
     }
     if write.is_none() {
-        inherit(details, old, &["cache_write_tokens"]);
+        inherit(details, &old, &["cache_write_tokens"]);
     }
     if keep_ttl {
-        inherit_ttl(details, old);
+        inherit_ttl(details, &old, "cache_write_tokens_details", &TTL);
     }
     if !missing.is_null() {
         next[key] = missing;
@@ -539,6 +618,76 @@ mod tests {
             corrected,
             json!({"prompt_tokens":100,"cache_write_tokens":0})
         );
+    }
+
+    #[test]
+    fn malformed_ttl_survives_later_frames_until_explicit_correction() {
+        let price = crate::pricing::freeze(
+            json!({"billing_mode":"token","input_price":3,"output_price":10,
+                "cache_write_price":6,"price_rules":{"cache_write_1h_price":12}}),
+            &json!({"prompt_cache_options":{"ttl":"1h"}}),
+            0,
+            "/v1/chat/completions",
+        );
+        let charge = |v: &Value| {
+            crate::pricing::cost(&price, Usage::upstream(v, 1), 1.)
+                .unwrap()
+                .1
+        };
+        for first in [
+            json!({"prompt_tokens":100,"cache_write_tokens":40,"cache_write_tokens_details":"omit"}),
+            json!({"prompt_tokens":100,"prompt_tokens_details":{"cache_write_tokens":40,
+                "cache_write_tokens_details":{"ttl_5m_tokens":-1,"ttl_1h_tokens":40}}}),
+            json!({"input_tokens":60,"cache_creation_input_tokens":40,"cache_creation":[]}),
+            json!({"input_tokens":60,"cache_creation_input_tokens":40,"cache_creation":{
+                "ephemeral_5m_input_tokens":"omit","ephemeral_1h_input_tokens":40}}),
+        ] {
+            let mut next = json!({"completion_tokens":2});
+            fill_missing(&mut next, &first);
+            let mut terminal = Value::Null;
+            fill_missing(&mut terminal, &next);
+            assert!(!terminal.to_string().contains("omit"));
+            assert_eq!(charge(&terminal), 0.00044, "{terminal}");
+        }
+        let bad = json!({"prompt_tokens":100,"cache_write_tokens":40,
+            "cache_write_tokens_details":{"ttl_5m_tokens":-1,"ttl_1h_tokens":40}});
+        let mut corrected =
+            json!({"completion_tokens":2,"cache_write_tokens_details":{"ttl_5m_tokens":0}});
+        fill_missing(&mut corrected, &bad);
+        assert_eq!(charge(&corrected), 0.00068);
+    }
+
+    #[test]
+    fn malformed_cumulative_counts_cannot_erase_measurements_or_revive_a_premium() {
+        let mut invalid = json!({"cache_write_tokens":-1,
+            "cache_write_tokens_details":{"ttl_5m_tokens":0,"ttl_1h_tokens":30}});
+        fill_missing(&mut invalid, &json!({"prompt_tokens":100}));
+        assert_eq!(Usage::upstream(&invalid, 1).reported_write, None);
+        let first = json!({"prompt_tokens":1000,"completion_tokens":120,"total_tokens":1170,
+            "completion_tokens_details":{"reasoning_tokens":50},
+            "prompt_tokens_details":{"cached_tokens":300,"cache_write_tokens":40,
+                "cache_write_tokens_details":{"ttl_5m_tokens":10,"ttl_1h_tokens":30}}});
+        for bad in [json!(-1), json!(1.5), json!("unknown"), json!(u64::MAX)] {
+            let mut last = json!({"prompt_tokens":bad,"completion_tokens":bad,"total_tokens":bad,
+                "completion_tokens_details":{"reasoning_tokens":bad},
+                "prompt_tokens_details":{"cached_tokens":bad,"cache_write_tokens":bad,
+                    "cache_write_tokens_details":{"ttl_1h_tokens":bad}}});
+            fill_missing(&mut last, &first);
+            let (m, estimated) = Usage::text_meter(&last, 1, 1, || 1);
+            assert!(!estimated, "{last}");
+            assert_eq!((m.input, m.read, m.write, m.output), (660, 300, 40, 170));
+            assert_eq!(m.short_ttls, Some((-1, -1)));
+        }
+        let mut accepted = json!({"input_tokens":1000,"output_tokens":0,
+            "prompt_tokens_details":null,"input_tokens_details":{"cached_tokens":0}});
+        fill_missing(&mut accepted, &first);
+        let (meter, estimated) = Usage::text_meter(&accepted, 1, 1, || 1);
+        assert!(!estimated);
+        assert_eq!(
+            (meter.input, meter.read, meter.write, meter.output),
+            (960, 0, 40, 0)
+        );
+        assert_eq!(meter.reported_read, Some(0));
     }
 
     #[test]

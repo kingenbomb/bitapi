@@ -338,13 +338,24 @@
     }
     return (value < 0 ? "-" : "") + rounded + units[unit];
   }
-  /* 小额消费用 6 位才看得见,大额用 2 位才不刺眼。 */
+  /* 显式精度仍由调用方指定。微额用量、扣款和余额不能被六位小数舍为零。 */
   const fmt = (n, digits) => {
     const v = Number(n || 0);
     if (v === 0) return (0).toFixed(digits == null ? 2 : digits);
     if (digits != null) return v.toFixed(digits);
+    if (Math.abs(v) < 0.000001) return chargeDigits(v);
     return Math.abs(v) < 0.01 ? v.toFixed(6) : v.toFixed(2);
   };
+  // 概览会把缺失的缓存合计补为 0，须先核对有数据的条数。
+  function cacheSummary(row) {
+    const n = row.cache_rows || 0, all = row.requests || 0;
+    if (!n || row.cache_tokens == null) return { rate:"—", note:all ? "缓存未提供" : "缓存 0" };
+    const cached = Number(row.cache_tokens), input = Number(row.input_tokens || 0) + cached;
+    return {
+      rate:input ? fmt(cached / input * 100, 1) + "%" : "—",
+      note:"缓存 " + nf(cached) + (n < all ? "（" + nf(n) + "/" + nf(all) + " 条可算）" : ""),
+    };
+  }
   /* 等宽栈直接取 overrides 里的那一份:Naive 只在少数组件内部生成
      --n-font-family-mono,普通 div/td 上取不到,写 var() 会静默回落成无衬线。 */
   const MONO = { fontFamily: overrides.common.fontFamilyMono,
@@ -825,9 +836,11 @@
   const chargeFormat = new Intl.NumberFormat("en-US", {
     useGrouping: false, minimumFractionDigits: 4, maximumFractionDigits: 12,
   });
+  function chargeDigits(n) {
+    return n && Math.abs(n) < 1e-12 ? n.toExponential(3) : chargeFormat.format(n);
+  }
   function usageAmount(value) {
-    const n = Math.abs(value || 0);
-    return (value < 0 ? "-$" : "$") + (n && n < 1e-12 ? n.toExponential(3) : chargeFormat.format(n));
+    return (value < 0 ? "-$" : "$") + chargeDigits(Math.abs(value || 0));
   }
 
   /* 缓存读写与请求 ID 从冻结快照读取；历史缺失字段给 null，不能冒充 0。 */
@@ -835,7 +848,7 @@
     const snap = row.pricing_snapshot || {};
     const mode = row.billing_mode || snap.mode || "free";
     const ctx = snap.total_ctx == null ? null : Number(snap.total_ctx);
-    const inTok = row.input_tokens || 0;
+    const inTok = row.input_tokens ?? null;
     const cacheRead = snap.cache_read_tokens == null ? null : Number(snap.cache_read_tokens);
     // Old zero values conflated absent fields with measured zero; never infer writes from a read hit.
     const cacheWrite = snap.cache_write_tokens == null || (!snap.cache_usage_version && Number(snap.cache_write_tokens) === 0)
@@ -868,7 +881,7 @@
       tier: snap.tier || null,
       thr: snap.long_threshold || null,
       i: inTok,
-      o: row.output_tokens || 0,
+      o: row.output_tokens ?? null,
       ctx: ctx,
       cacheRead: cacheRead,
       cacheWrite: cacheWrite,
@@ -881,10 +894,10 @@
       cacheWriteUnclassified: snap.cache_write_ttl_valid ? snap.cache_write_unclassified_tokens : null,
       cacheSplit: cacheSplit,
       cacheMissing: row.token_source === "upstream" && snap.cache_usage_version >= 4 ? "无有效上报" : "未记录",
-      legacyCache: !snap.cache_usage_version && cacheRead == null && cacheWrite == null && ctx != null,
+      legacyCache: !snap.cache_usage_version && cacheRead == null && cacheWrite == null && ctx != null && inTok != null,
       /* 旧快照只保留合计，不能据此猜测读写分配。 */
       cache: cacheSplit ? cacheRead + cacheWrite
-        : ctx == null ? null : Math.max(0, ctx - inTok),
+        : ctx == null || inTok == null ? null : Math.max(0, ctx - inTok),
       imageParts: snap.image_input_price == null ? null : [
         {name:"文字输入",count:snap.text_input_tokens,price:snap.input_price},
         {name:"图片输入",count:snap.image_input_tokens,price:snap.image_input_price},
@@ -995,7 +1008,7 @@
   const usageTime = (r) => {
     const elapsed = (r.ms / 1000).toFixed(2) + " s";
     const first = r.frt == null ? "—" : (r.frt / 1000).toFixed(2) + " s";
-    const speed = r.ms > 0 ? tpsOf(r) + " t/s" : "—";
+    const speed = r.ms > 0 && r.o != null ? tpsOf(r) + " t/s" : "—";
     return usageHint("总耗时 " + elapsed + "；首字 " + first + "；速度 " + speed,
       h("span", { class: "usage-metrics" }, [
         usageDatum("clock", elapsed, elapsedLv(r.ms / 1000)),
@@ -1009,6 +1022,8 @@
       ] });
   };
   const usageTokens = (r) => {
+    const input = r.i == null ? "未记录" : nf(r.i);
+    const output = r.o == null ? "未记录" : nf(r.o);
     const read = r.cacheRead == null ? r.cacheMissing : nf(r.cacheRead);
     const write = r.cacheWrite == null ? r.cacheMissing : nf(r.cacheWrite);
     /* 两层账本：上层请求用量，下层缓存读写。方向图标承担标签，数值独立对齐。 */
@@ -1019,14 +1034,14 @@
       ic(icon, cached ? 18 : 14, dark.value ? CT[tone] : C[tone]),
       h("span", { class: "usage-token-value" }, value == null ? "—" : nf(value)),
     ]);
-    return usageHint("输入 " + nf(r.i) + "；输出 " + nf(r.o) +
+    return usageHint("输入 " + input + "；输出 " + output +
       "；缓存读取 " + read + "；缓存写入 " + write,
       h("span", { class: "usage-tokens" }, [
         datum("arrowDown", r.i, "in"),
         datum("arrowUp", r.o, "out"),
         datum("databaseRead", r.cacheRead, "cr", true),
         datum("databaseWrite", r.cacheWrite, "cw", true),
-      ]), { class: "usage-token-hint", tip: [tipRow("输入", nf(r.i), CT.in), tipRow("输出", nf(r.o), CT.out),
+      ]), { class: "usage-token-hint", tip: [tipRow("输入", input, CT.in), tipRow("输出", output, CT.out),
         tipRow("缓存读取", read, CT.cr),
         tipRow("缓存写入", write, CT.cw),
         ...(r.cacheWriteTTLValid ? cacheWriteParts(r).map(part => tipRow(part.label, nf(part.tokens), CT.cw)) : []),
@@ -1036,7 +1051,7 @@
           (r.thr ? " / " + nf(r.thr) : ""), CT.ctx),
         tipRow("计量来源", r.tokenSource || "—"),
         tipRow("合计" + (r.cache == null ? "（不含未知缓存）" : ""),
-          nf(r.i + r.o + (r.cache || 0)), undefined, true),
+          r.i == null || r.o == null ? "—" : nf(r.i + r.o + (r.cache || 0)), undefined, true),
         r.cacheSplit ? null : h("div", { class: "usage-tip-note" },
           "— 表示缺少有效记录，0 表示上游明确报告为零。未命中的输入不计为缓存写入。"),
       ] });
@@ -2141,7 +2156,7 @@
     BarChart: BarChart, Donut: Donut, Avatar: Avatar,
     shrinkAvatar: shrinkAvatar, AVATAR_MAX: AVATAR_MAX,
     elapsedLv: elapsedLv, frtLv: frtLv, tpsOf: tpsOf, kindOf: kindOf,
-    normUsage: normUsage, cacheWriteParts, usageAmount: usageAmount, END_TEXT: END_TEXT, EXPIRY_PRESETS: EXPIRY_PRESETS,
+    normUsage: normUsage, cacheSummary, cacheWriteParts, usageAmount: usageAmount, END_TEXT: END_TEXT, EXPIRY_PRESETS: EXPIRY_PRESETS,
     usageColumns: usageColumns, usageHint: usageHint,
     CCSWITCH_APPS: CCSWITCH_APPS, ccServerAddress: ccServerAddress,
     buildCCSwitchURL: buildCCSwitchURL, ccLoadModels: ccLoadModels,

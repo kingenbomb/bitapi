@@ -79,9 +79,9 @@ fn aggregate(c: &Connection, source: &str, p: &[Value]) -> Result<Value> {
         "NOT MATERIALIZED"
     };
     let sql=format!("WITH data AS {materialization} (SELECT user_id,requests,input_tokens,output_tokens,tokens,cost,actual_cost,
-        duration_ms,duration_samples,first_at,last_at,reason,reported,cache,frt,frt_samples,long FROM {source})
+        duration_ms,duration_samples,first_at,last_at,reason,cache_rows,cache,frt,frt_samples,long FROM {source})
         SELECT coalesce(sum(requests),0) requests,count(distinct user_id) users,coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,
-        coalesce(sum(cache),0) cache_tokens,coalesce(sum(reported),0) cache_rows,coalesce(sum(tokens),0) tokens,
+        coalesce(sum(cache),0) cache_tokens,coalesce(sum(cache_rows),0) cache_rows,coalesce(sum(tokens),0) tokens,
         coalesce(sum(cost),0) cost,coalesce(sum(actual_cost),0) actual_cost,coalesce(1.0*sum(duration_ms)/nullif(sum(duration_samples),0),0) avg_ms,
         1.0*sum(frt)/nullif(sum(frt_samples),0) frt_ms,coalesce(sum(frt_samples),0) frt_samples,coalesce(sum(duration_samples),0) duration_samples,coalesce(sum(duration_samples),0) duration_rows,
         coalesce(sum(duration_ms),0) duration_ms,min(first_at) first_at,max(last_at) last_at,coalesce(sum(long),0) long,
@@ -104,7 +104,7 @@ fn split(
         ""
     };
     let sql=format!("SELECT l.{key} key,l.{key},sum(requests) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
-        sum(raw_tokens) tokens,sum(cost) cost,sum(actual_cost) actual_cost{extra} FROM {source} l
+        sum(tokens) tokens,sum(cost) cost,sum(actual_cost) actual_cost{extra} FROM {source} l
         GROUP BY l.{key} ORDER BY actual_cost DESC,requests DESC LIMIT {limit}");
     rows(c, &sql, [])
 }
@@ -112,7 +112,7 @@ fn series(c: &Connection, uid: Option<i64>, days: i64) -> Result<Vec<Value>> {
     let start = today() - (days - 1) * DAY;
     let source = daily::window(uid, start, None);
     let sql=format!("SELECT date(day,'unixepoch','+8 hours') date,sum(requests) requests,count(distinct user_id) users,sum(input_tokens) input_tokens,
-        sum(output_tokens) output_tokens,sum(raw_tokens) tokens,sum(actual_cost) cost,sum(actual_cost) actual_cost,
+        sum(output_tokens) output_tokens,sum(tokens) tokens,sum(actual_cost) cost,sum(actual_cost) actual_cost,
         coalesce(sum(cache),0) cache_tokens FROM {source} GROUP BY day");
     let mut items = HashMap::new();
     for v in rows(c, &sql, [])? {
@@ -122,7 +122,6 @@ fn series(c: &Connection, uid: Option<i64>, days: i64) -> Result<Vec<Value>> {
         let d=date(start+i*DAY);
         let mut v=items.remove(&d).unwrap_or_else(||json!({"date":d,"requests":0,"users":0,"tokens":0,"input_tokens":0,"output_tokens":0,"cache_tokens":0,"cost":0,"actual_cost":0}));
         if uid.is_some(){
-            v["tokens"]=json!(int(&v["tokens"])+int(&v["cache_tokens"]));
             v.as_object_mut().unwrap().remove("users");
         }
         v["label"]=json!(&d[5..]);v
@@ -276,11 +275,12 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
                     .ok()
                     .filter(|n| *n > 0 && n.to_string() == from)
                     .ok_or_else(|| Error::bad("切出账号编号无效"))?;
-                // A switch can visit several accounts. Match only rejected
-                // inventory attempts, without changing final cost ownership.
+                // A final rejection has a status too, but did not lead to
+                // another dispatch. Only earlier inventory attempts count.
                 w.push_str(&format!(
                     " AND EXISTS (SELECT 1 FROM json_each({attempts}) a
-                    WHERE CASE WHEN json_valid(a.value) THEN
+                    WHERE CAST(a.key AS BIGINT)<json_array_length({attempts})-1
+                    AND CASE WHEN json_valid(a.value) THEN
                       CAST(json_extract(a.value,'$.injected') AS TEXT)='0'
                       AND json_extract(a.value,'$.status') IS NOT NULL
                       AND json_extract(a.value,'$.id')=? ELSE FALSE END)"
@@ -510,13 +510,7 @@ pub(crate) fn usage(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Value
         tx.commit()?;
         return Ok(Value::Array(logs));
     }
-    for key in [
-        "first_at",
-        "last_at",
-        "duration_ms",
-        "duration_rows",
-        "cache_rows",
-    ] {
+    for key in ["first_at", "last_at", "duration_ms", "duration_rows"] {
         totals.as_object_mut().unwrap().remove(key);
     }
     let mut data =
@@ -666,7 +660,7 @@ pub(crate) fn ranking(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Val
     let source = daily::window(None, since, Some(at + 1));
     let sql=format!("WITH totals AS (
         SELECT user_id,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
-        sum(reported) cache_rows,sum(cache) cache_tokens,sum(requests) requests FROM {source}
+        sum(cache_rows) cache_rows,sum(cache) cache_tokens,sum(requests) requests FROM {source}
         WHERE first_at>=0 GROUP BY user_id
         ), v AS (
         SELECT u.id uid,coalesce(nullif(u.display_name,''),substr(u.email,1,instr(u.email,'@')-1)) nickname,
@@ -1002,12 +996,17 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
                     .unwrap_or_default(),
                 "cache_tokens" => snap["total_ctx"]
                     .as_i64()
-                    .map(|ctx| {
-                        ctx.saturating_sub(int(&log["input_tokens"]))
-                            .max(0)
-                            .to_string()
-                    })
+                    .zip(log["input_tokens"].as_i64())
+                    .map(|(ctx, input)| ctx.saturating_sub(input).max(0).to_string())
                     .unwrap_or_default(),
+                // Match usage_samples and the log detail. A zero written by
+                // legacy metering did not distinguish unknown from measured.
+                "cache_write_tokens"
+                    if num(&snap["cache_usage_version"]) <= 0.
+                        && snap["cache_write_tokens"].as_f64() == Some(0.) =>
+                {
+                    String::new()
+                }
                 "key" => csv_field(&log["key_name"]),
                 // 独立列为空的历史记录仍按快照中的请求号查询和导出。
                 "request_id" if text(&log["request_id"]).is_empty() => {
@@ -1073,6 +1072,68 @@ mod tests {
             image_edit: None,
             upstream_ws: None,
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_cache_write_zero_is_unknown_in_both_csv_exports() -> Result<()> {
+        let c = database()?;
+        c.execute_batch(
+            r#"INSERT INTO usage_logs(user_id,created_at,input_tokens,pricing_snapshot)
+            VALUES(1,100,NULL,'{"total_ctx":30,"cache_write_tokens":0}'),
+                  (1,101,10,'{"total_ctx":14,"cache_write_tokens":4}'),
+                  (1,102,10,'{"total_ctx":10,"cache_usage_version":4,"cache_write_tokens":0}'),
+                  (1,103,10,NULL)"#,
+        )?;
+        for (path, owner) in [("/api/usage", Some(1)), ("/api/admin/usage", None)] {
+            let args = [("range", "all")];
+            let list = usage(&c, &request(path, &args), owner)?;
+            assert_eq!(list["totals"]["cache_rows"], 2);
+            assert_eq!(list["totals"]["cache_tokens"], 4);
+            let summary = cache(&c, &request(&format!("{path}/cache"), &args), owner)?;
+            assert_eq!(summary["summary"]["cache_rows"], 2);
+            assert_eq!(summary["summary"]["cache_write_rows"], 2);
+            assert_eq!(summary["summary"]["cache_write_tokens"], 4);
+            let response = export(&c, &request(&format!("{path}/export.csv"), &args), owner)?;
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let mut lines = std::str::from_utf8(&bytes).unwrap().lines();
+            let header = lines.next().unwrap();
+            for key in ["cache_write_tokens", "cache_tokens"] {
+                let column = header.split(',').position(|k| k == key).unwrap();
+                let values = lines
+                    .clone()
+                    .map(|l| l.split(',').nth(column).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(values, ["", "0", "4", ""]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_failed_account_is_not_a_switch_source() -> Result<()> {
+        let c = database()?;
+        let snapshot = json!({"end_reason":"error","attempts":[
+            {"id":"1","injected":false,"status":429},
+            {"id":"2","injected":true,"status":401},
+            {"id":"3","injected":false,"status":503},
+            {"id":"4","injected":false,"status":502,"result":"error"}
+        ]});
+        c.execute(
+            "INSERT INTO usage_logs(user_id,upstream_account_id,pricing_snapshot) VALUES(1,4,?)",
+            [snapshot.to_string()],
+        )?;
+        for (id, count) in [("1", 1), ("2", 0), ("3", 1), ("4", 0)] {
+            let args = [("switched_from", id)];
+            let list = usage(&c, &request("/api/admin/usage", &args), None)?;
+            assert_eq!(list["total"], count);
+            let csv = export(&c, &request("/api/admin/usage/export.csv", &args), None)?;
+            let bytes = to_bytes(csv.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap().lines().count(),
+                count + 1
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1257,6 +1318,41 @@ mod tests {
             .collect::<Vec<_>>();
         models.sort_unstable();
         assert_eq!(models, ["inside", "left"]);
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_counts_cache_once_across_partial_and_full_days() -> Result<()> {
+        let c = database()?;
+        let at = today() - DAY + 300;
+        c.execute(
+            r#"INSERT INTO usage_logs(user_id,model,channel,created_at,input_tokens,output_tokens,pricing_snapshot)
+            VALUES(1,'a','b',?1,100,10,'{"total_ctx":1000,"cache_read_tokens":900}'),
+                  (1,'a','b',?2,20,2,'{"total_ctx":100,"cache_write_tokens":80}'),
+                  (1,'a','b',?2,8,1,NULL)"#,
+            params![at, at + DAY],
+        )?;
+        let dash = stats(&c, 7)?;
+        assert_eq!(dash["total_usage"]["tokens"], 1121);
+        assert_eq!(dash["series"][5]["tokens"], 1010);
+        assert_eq!(dash["series"][6]["tokens"], 111);
+        assert_eq!(series(&c, Some(1), 7)?[5]["tokens"], 1010);
+        for (group, key) in [
+            ("top_users", "user_id"),
+            ("by_model", "model"),
+            ("by_channel", "channel"),
+        ] {
+            assert_eq!(dash[group][0]["tokens"], 1121);
+            assert_eq!(split(&c, None, at, key, 10)?[0]["tokens"], 1121);
+            assert_eq!(split(&c, None, at + 1, key, 10)?[0]["tokens"], 111);
+        }
+        let personal = usage(
+            &c,
+            &request("/api/usage", &[("since", &at.to_string())]),
+            Some(1),
+        )?;
+        assert_eq!(personal["totals"]["tokens"], 1121);
+        assert_eq!(personal["summary"]["by_model"][0]["tokens"], 141);
         Ok(())
     }
 

@@ -10,7 +10,7 @@ pub(crate) mod scheduler;
 
 pub(crate) mod socket;
 pub(crate) mod stored_chat;
-mod usage;
+pub(crate) mod usage;
 use crate::storage::Connection;
 use crate::{
     db::*,
@@ -1392,7 +1392,15 @@ impl RequestState {
         }
         Ok(())
     }
-    fn complete_chat(&self, bridge: &mut Bridge) -> Result<(String, Value)> {
+    fn apply_cache_writes(&mut self) {
+        // Some upstreams return the only measurement in headers, including
+        // when the two lifetimes share a single configured write price.
+        if !self.shared {
+            std::mem::take(&mut self.cache_writes).apply(&mut self.out.usage);
+        }
+    }
+    fn complete_chat(&mut self, bridge: &mut Bridge) -> Result<(String, Value)> {
+        self.apply_cache_writes();
         let estimate = if pricing::Usage::output_count(&self.out.usage).is_none() {
             wallet::tokens(&self.out.output)
         } else {
@@ -1449,6 +1457,8 @@ impl RequestState {
                 .into(),
             );
         }
+        // Direct replies and interruptions bypass the protocol bridge.
+        self.apply_cache_writes();
         let alerts = &self.app.alerts;
         let channel = alerts.target.is_some().then(|| self.out.channel.clone());
         let switched = if reason == "done"
@@ -1464,9 +1474,6 @@ impl RequestState {
             .usage_trace
             .filter(|_| reason == "done")
             .and_then(|trace| trace.report(&self.ticket, &self.out));
-        if !self.shared && self.ticket.price["price_rules"]["cache_write_1h_price"].is_number() {
-            self.cache_writes.apply(&mut self.out.usage);
-        }
         let name = self.out.channel.clone();
         let result = self
             .ticket
@@ -2608,6 +2615,48 @@ fn cache_ttl(cx: &Call, overrides: &Value) -> Option<&'static str> {
     pricing::cache_write_ttl(&options, &cx.path)
 }
 
+// Resolve aliases before merging: a channel override in either spelling
+// takes precedence over both client fields. An explicit null clears it.
+fn requested_effort<'a>(cx: &'a Call, overrides: &'a Value) -> Option<&'a Value> {
+    let native = cx.path.ends_with("/responses") || cx.path.ends_with("/responses/compact");
+    if !native && !matches!(cx.path.as_str(), "/v1/chat/completions" | "/v1/messages") {
+        return None;
+    }
+    let pick = |body: &'a Value| {
+        let flat = body.get("reasoning_effort");
+        let nested = body["reasoning"].get("effort");
+        let (first, second) = if native {
+            (nested, flat)
+        } else {
+            (flat, nested)
+        };
+        first.filter(|v| !v.is_null()).or(second).or(first)
+    };
+    pick(overrides)
+        .or_else(|| overrides.get("reasoning").filter(|v| v.is_null()))
+        .or_else(|| pick(&cx.body))
+}
+
+fn apply_effort(body: &mut Value, effort: Option<&Value>, raw_responses: bool) {
+    let Some(effort) = effort else { return };
+    if raw_responses || body["reasoning"].is_object() {
+        if effort.is_null() {
+            if let Some(options) = body["reasoning"].as_object_mut() {
+                options.remove("effort");
+            }
+        } else if body["reasoning"].is_null() || body["reasoning"].is_object() {
+            body["reasoning"]["effort"] = effort.clone();
+        }
+    }
+    if raw_responses || effort.is_null() {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("reasoning_effort");
+        }
+    } else {
+        body["reasoning_effort"] = effort.clone();
+    }
+}
+
 fn forward_cache_ttl(attempt: &mut Value, messages: bool, ttl: &str) {
     let (key, other) = if messages {
         ("cache_control", "prompt_cache_options")
@@ -2786,6 +2835,10 @@ async fn forward(
         legacy_functions: kind == "chat" && wire == Wire::Chat && legacy_functions(&body),
     };
     let admission = requirements.clone();
+    // Count the same system message, tool arguments and tool results as
+    // /v1/messages/count_tokens. Keep the original body for rates and caps.
+    let body = Arc::new(body);
+    let messages = (wire == Wire::Messages).then(|| body.clone());
     let cx = request.call.clone();
     let q = cx.clone();
     let worker = app.clone();
@@ -2913,27 +2966,44 @@ async fn forward(
                         }
                         blocked.insert(candidate.name);
                     };
-                    let mut adjusted;
-                    let final_body = if route
+                    let override_params = route
                         .param_override
                         .as_object()
                         .is_some_and(|o| !o.is_empty())
-                        && q.audio.is_none()
-                    {
+                        && q.audio.is_none();
+                    let mut adjusted;
+                    let effort = requested_effort(&q, &route.param_override);
+                    let final_body = if override_params || effort.is_some() {
                         adjusted = q.body.clone();
-                        channels::apply_param_override(&mut adjusted, &route.param_override);
+                        if override_params {
+                            channels::apply_param_override(&mut adjusted, &route.param_override);
+                        }
+                        apply_effort(&mut adjusted, effort, false);
                         &adjusted
                     } else {
                         &q.body
+                    };
+                    let mut translated;
+                    let input_body = match messages.as_deref() {
+                        Some(body) if override_params => {
+                            translated = body.clone();
+                            channels::apply_param_override(&mut translated, &route.param_override);
+                            &translated
+                        }
+                        Some(body) => body,
+                        None => final_body,
                     };
                     connected()?;
                     let t = Ticket::reserve(
                         tx,
                         &q,
                         &who,
-                        final_body,
-                        kind,
-                        unbounded_native(&route, &q, kind),
+                        wallet::BillableRequest {
+                            final_body,
+                            input: wallet::estimate_input(input_body),
+                            kind,
+                            unbounded_native: unbounded_native(&route, &q, kind),
+                        },
                         rid.clone(),
                     )?;
                     if !fallback && t.probe_pending(tx).is_err() {
@@ -3066,7 +3136,7 @@ async fn forward(
             if (route.responses_upstream || route.provider == "gpt") && wire == Wire::Responses {
                 cx.body.clone()
             } else {
-                body.clone()
+                (*body).clone()
             };
         if cx.session_uid.is_some() {
             for field in ["api_key_id", "project_id", "request_id", "subscription_id"] {
@@ -3085,6 +3155,12 @@ async fn forward(
         }
         attempt["model"] = json!(route.mapped);
         channels::apply_param_override(&mut attempt, &route.param_override);
+        apply_effort(
+            &mut attempt,
+            requested_effort(&cx, &route.param_override),
+            kind == "compact"
+                || wire == Wire::Responses && (route.responses_upstream || route.provider == "gpt"),
+        );
         if let Some(nonce) = &lookup {
             attempt["metadata"][stored_chat::MARKER] = json!(nonce);
         }

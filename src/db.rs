@@ -411,7 +411,13 @@ pub fn setting(c: &Connection, key: &str, default: Value) -> Result<Value> {
         .map_err(|_| Error::internal())
 }
 pub fn put_setting(c: &Connection, key: &str, value: &Value) -> Result<()> {
-    c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value.to_string()])?;
+    let saved = c.execute(
+        "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value.to_string()],
+    )?;
+    if saved != 1 {
+        return Err(Error::internal());
+    }
     Ok(())
 }
 pub fn event(c: &Connection, uid: i64, action: &str, item: &str) -> Result<()> {

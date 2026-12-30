@@ -292,8 +292,21 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         let total = i.saturating_add(count.read).saturating_add(count.write);
         let mut v = json!({"input_tokens":total,"output_tokens":o,"total_tokens":total.saturating_add(o),
             "input_tokens_details":{},"output_tokens_details":{"reasoning_tokens":0}});
-        if u["prompt_tokens_details"].is_object() {
-            v["input_tokens_details"] = u["prompt_tokens_details"].clone();
+        // Keep unrelated provider details, but project cache counters from
+        // the validated meter. A rejected counter must not reappear on wire.
+        if let Some(details) = ["prompt_tokens_details", "input_tokens_details"]
+            .into_iter()
+            .find_map(|k| u[k].as_object())
+        {
+            let mut details = details.clone();
+            for field in [
+                "cached_tokens",
+                "cache_write_tokens",
+                "cache_write_tokens_details",
+            ] {
+                details.remove(field);
+            }
+            v["input_tokens_details"] = Value::Object(details);
         }
         if let Some(read) = count.reported_read {
             v["input_tokens_details"]["cached_tokens"] = json!(read);
@@ -303,14 +316,20 @@ fn usage(wire: Wire, u: &Value, input: i64, output: i64) -> Value {
         }
         if let Some(split) =
             split.or_else(|| short.map(|(a, b)| json!({"ttl_5m_tokens":a,"ttl_1h_tokens":b})))
-            && v["input_tokens_details"]["cache_write_tokens_details"].is_null()
         {
             v["input_tokens_details"]["cache_write_tokens_details"] = split;
         }
-        if u["completion_tokens_details"].is_object() {
-            v["output_tokens_details"] = u["completion_tokens_details"].clone();
-        } else if u["output_tokens_details"].is_object() {
-            v["output_tokens_details"] = u["output_tokens_details"].clone();
+        let output_details = ["completion_tokens_details", "output_tokens_details"];
+        if let Some(details) = output_details.into_iter().find_map(|k| u[k].as_object()) {
+            let mut details = details.clone();
+            details.remove("reasoning_tokens");
+            if let Some(n) = output_details
+                .into_iter()
+                .find_map(|k| u[k]["reasoning_tokens"].as_i64().filter(|&n| n >= 0))
+            {
+                details.insert("reasoning_tokens".into(), json!(n));
+            }
+            v["output_tokens_details"] = Value::Object(details);
         }
         v
     }
@@ -624,5 +643,44 @@ impl Bridge {
             );
         }
         Ok((events, self.base.take()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translated_responses_project_only_accepted_cache_and_reasoning_counts() {
+        for (input, expected) in [
+            (
+                json!({"audio_tokens":25,"cached_tokens":1001,"cache_write_tokens":-1}),
+                json!({"audio_tokens":25}),
+            ),
+            (
+                json!({"audio_tokens":25,"cached_tokens":300,"cache_write_tokens":40,
+                "cache_write_tokens_details":{"ttl_30m_tokens":12,"ttl_12h_tokens":89}}),
+                json!({"audio_tokens":25,"cached_tokens":300,"cache_write_tokens":40}),
+            ),
+        ] {
+            let raw = json!({"prompt_tokens":1000,"completion_tokens":120,"total_tokens":1170,
+                "prompt_tokens_details":input,"completion_tokens_details":{"audio_tokens":3},
+                "output_tokens_details":{"reasoning_tokens":50}});
+            let mut bridge = Bridge::new(Wire::Responses, &Value::Null, "model");
+            bridge
+                .feed(&json!({"choices":[{"message":{"content":"ok"}}]}))
+                .unwrap();
+            let (events, result) = bridge.complete(&raw, 0, 0).unwrap();
+            let usage = &result["usage"];
+            assert_eq!(usage["input_tokens_details"], expected);
+            assert_eq!(usage["output_tokens"], 170);
+            assert_eq!(
+                usage["output_tokens_details"],
+                json!({"audio_tokens":3,"reasoning_tokens":50})
+            );
+            let terminal: Value =
+                serde_json::from_str(events.rsplit_once("data: ").unwrap().1).unwrap();
+            assert_eq!(terminal["response"]["usage"], *usage);
+        }
     }
 }

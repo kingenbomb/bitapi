@@ -629,21 +629,31 @@ fn check_inflight(c: &Connection, budget: Budget, id: i64, unbounded: bool) -> R
     Ok(())
 }
 
+pub(crate) struct BillableRequest<'a> {
+    pub final_body: &'a Value,
+    pub input: i64,
+    pub kind: &'a str,
+    pub unbounded_native: bool,
+}
+
 impl Ticket {
     pub fn reserve(
         c: &Connection,
         cx: &Call,
         owner: &Identity,
-        final_body: &Value,
-        kind: &str,
-        unbounded_native: bool,
+        request: BillableRequest<'_>,
         rid: String,
     ) -> Result<Self> {
         if c.is_autocommit() {
             return Err(Error::internal());
         }
         let b = &cx.body;
-        let input = estimate_input(final_body);
+        let BillableRequest {
+            final_body,
+            input,
+            kind,
+            unbounded_native,
+        } = request;
         let name = required(b, "model")?;
         if !owner.allows(name) {
             return Err(Error::forbidden("无权访问该模型"));
@@ -918,21 +928,33 @@ impl Ticket {
             return Err(meter_unavailable());
         }
         let id = c.last_insert_rowid();
-        if !subscription.is_null() {
-            c.execute("INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source) VALUES(?,?,?,?,?)",
-                params![id,int(&subscription["subscription_id"]),int(&subscription["period_id"]),int(&subscription["version_id"]),text(&subscription["source"])])?;
+        // Each allocation below is a required part of this hold. Other
+        // bookings count these rows to decide how much remains available.
+        if !subscription.is_null()
+            && c.execute(
+                "INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source) VALUES(?,?,?,?,?)",
+                params![id, int(&subscription["subscription_id"]), int(&subscription["period_id"]),
+                    int(&subscription["version_id"]), text(&subscription["source"])],
+            )? != 1
+        {
+            return Err(meter_unavailable());
         }
-        if !team.is_null() {
-            c.execute(
+        if !team.is_null()
+            && c.execute(
                 "INSERT INTO team_calls(hold_id,member_id,seat_id,at) VALUES(?,?,?,?)",
                 params![id, int(&team["member_id"]), team["seat_id"].as_i64(), at],
-            )?;
+            )? != 1
+        {
+            return Err(meter_unavailable());
         }
         for (grant, amount) in gifts {
-            c.execute(
+            if c.execute(
                 "INSERT INTO wallet_allocations(hold_id,grant_id,reserved) VALUES(?,?,?)",
                 params![id, grant, amount],
-            )?;
+            )? != 1
+            {
+                return Err(meter_unavailable());
+            }
         }
         Ok(Self {
             id,
@@ -999,15 +1021,17 @@ impl Ticket {
             if take <= 0. {
                 continue;
             }
-            c.execute(
+            if c.execute(
                 "UPDATE wallet_grants SET remaining=remaining-? WHERE id=?",
                 params![take, int(&g["id"])],
-            )?;
-            c.execute(
+            )? != 1 || c.execute(
                 "INSERT INTO wallet_allocations(hold_id,grant_id,reserved,spent) VALUES(?,?,0,?)
                 ON CONFLICT(hold_id,grant_id) DO UPDATE SET spent=excluded.spent",
                 params![self.id, int(&g["id"]), take],
-            )?;
+            )? != 1
+            {
+                return Err(Error::conflict("无法写入赠款抵扣记录"));
+            }
             left -= take;
         }
         Ok(amount - left)
@@ -1498,10 +1522,19 @@ impl Ticket {
             ("INSERT INTO usage_logs(user_id,api_key_id,channel,model,input_tokens,output_tokens,cost,actual_cost,billing_mode,
              pricing_snapshot,token_source,stream,duration_ms,created_at,upstream_account_id,account_cost) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",None)
         };
-        c.prepare_cached(sql)?
+        // An ignored INSERT leaves the connection's previous row ID intact.
+        // Never link a hold to it or commit a debit without the usage row.
+        let inserted = c
+            .prepare_cached(sql)?
             .execute(crate::storage::params_from_iter(
                 values.iter().copied().chain(extra),
             ))?;
+        if inserted != 1 {
+            return Err(Error::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "调用记录未写入，结算待重试".into(),
+            ));
+        }
         let log_id = c.last_insert_rowid();
         if let Some(rule) = referral {
             rule.reward(c, self.uid, log_id, amount)?;
@@ -1562,6 +1595,51 @@ pub fn tokens(s: &str) -> i64 {
         .encode_ordinary(s)
         .len() as i64
 }
+
+// Keep the existing JSON estimate for text, tool arguments and remote URLs.
+// Inline media bytes are a transport encoding, not prompt text. Only trim
+// declared media fields on the estimation copy, never the forwarded request.
+fn responses_input_for_estimate(input: &Value) -> String {
+    let mut shortened = None;
+    for (i, item) in input.as_array().into_iter().flatten().enumerate() {
+        for field in ["content", "output"] {
+            let Some(parts) = item[field].as_array() else {
+                continue;
+            };
+            for (j, part) in parts.iter().enumerate() {
+                let (path, raw_base64) = match text(&part["type"]) {
+                    "input_image" => ("/image_url", false),
+                    "image_url" if part["image_url"].is_object() => ("/image_url/url", false),
+                    "image_url" => ("/image_url", false),
+                    "image" if part["source"]["type"] == "base64" => ("/source/data", true),
+                    "input_file" => ("/file_data", true),
+                    "input_audio" => ("/input_audio/data", true),
+                    _ => continue,
+                };
+                let Some(data) = part.pointer(path).and_then(Value::as_str) else {
+                    continue;
+                };
+                let header = match data.trim_start().split_once(',') {
+                    Some((prefix, _))
+                        if prefix
+                            .get(..5)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("data:")) =>
+                    {
+                        prefix
+                    }
+                    _ if raw_base64 => "",
+                    _ => continue,
+                };
+                let copy = shortened.get_or_insert_with(|| input.clone());
+                if let Some(payload) = copy[i][field][j].pointer_mut(path) {
+                    *payload = json!(header);
+                }
+            }
+        }
+    }
+    shortened.as_ref().unwrap_or(input).to_string()
+}
+
 pub fn estimate_input(body: &Value) -> i64 {
     let mut parts = vec![];
     let mut ids = 0;
@@ -1591,7 +1669,7 @@ pub fn estimate_input(body: &Value) -> i64 {
                     messages.push(s)
                 }
                 for item in m["content"].as_array().into_iter().flatten() {
-                    if let Some(s) = item["text"].as_str() {
+                    if let Some(s) = item.as_str().or_else(|| item["text"].as_str()) {
                         messages.push(s)
                     }
                 }
@@ -1618,6 +1696,8 @@ pub fn estimate_input(body: &Value) -> i64 {
                 .iter()
                 .map(|row| row.as_array().unwrap().len() as i64)
                 .sum::<i64>();
+        } else if k == "input" && v.is_array() {
+            parts.push(responses_input_for_estimate(v));
         } else {
             parts.push(v.to_string());
         }
@@ -1774,7 +1854,9 @@ pub fn expire(c: &Connection, owner: Option<i64>) -> Result<()> {
                 let left=num(&g["remaining"]);let amount=left-num(&g["locked"]);let id=int(&g["id"]);
                 if amount<=0.{continue}
                 credit(tx,uid,-amount,"grant_expiry",&format!("grant-expire:{id}:{:x}",left.to_bits()),json!({"grant_id":id}))?;
-                tx.execute("UPDATE wallet_grants SET remaining=? WHERE id=?",params![num(&g["locked"]),id])?;
+                if tx.execute("UPDATE wallet_grants SET remaining=? WHERE id=?",params![num(&g["locked"]),id])? != 1 {
+                    return Err(Error::conflict("无法更新到期赠款"));
+                }
             }
             Ok(())
         })?;
@@ -2558,6 +2640,52 @@ mod tests {
         );
         assert_eq!(scalar(&c, "SELECT count(*) FROM credit_ledger", [])?, 0);
         Ok(())
+    }
+
+    #[test]
+    fn responses_estimate_skips_only_inline_media_bytes() {
+        let encoded = "YWFh".repeat(1024);
+        let body = json!({"input":[
+            {"role":"user","content":[
+                {"type":"input_text","text":"data:image/png;base64,keep this"},
+                {"type":"input_image","image_url":format!("data:image/png;base64,{encoded}")},
+                {"type":"input_image","image_url":"https://test.invalid/a,b.png"},
+                {"type":"input_file","filename":"doc.pdf","file_data":encoded}
+            ]},
+            {"type":"function_call","arguments":encoded},
+            {"type":"function_call_output","output":[
+                {"type":"input_file","file_data":format!("data:application/pdf;base64,{encoded}")},
+                {"type":"input_audio","input_audio":{"format":"wav","data":encoded}}
+            ]}
+        ]});
+        let mut expected = body["input"].clone();
+        expected[0]["content"][1]["image_url"] = json!("data:image/png;base64");
+        expected[0]["content"][3]["file_data"] = json!("");
+        expected[2]["output"][0]["file_data"] = json!("data:application/pdf;base64");
+        expected[2]["output"][1]["input_audio"]["data"] = json!("");
+        assert_eq!(
+            responses_input_for_estimate(&body["input"]),
+            expected.to_string()
+        );
+        assert_eq!(estimate_input(&body), tokens(&expected.to_string()));
+        assert_eq!(estimate_input(&json!({"input":[[1,2],[3]]})), 3);
+    }
+
+    #[test]
+    fn mixed_message_parts_count_raw_strings_and_text_blocks_once() {
+        let body = json!({"messages":[
+            {"role":"system","content":"instructions"},
+            {"role":"user","content":[
+                "first part",
+                {"type":"text","text":"second part"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},
+                "last part"
+            ]}
+        ]});
+        assert_eq!(
+            estimate_input(&body),
+            tokens("instructions\nfirst part\nsecond part\nlast part")
+        );
     }
 
     #[test]

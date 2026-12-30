@@ -146,11 +146,10 @@ pub fn payload(b: &Value) -> Result<Value> {
     }
     Ok(result)
 }
-fn usage(v: &Value) -> Value {
-    let (Some(i), Some(o)) = (v["input_tokens"].as_u64(), v["output_tokens"].as_u64()) else {
-        return Value::Null;
-    };
-    let mut input = i;
+fn usage(v: &Value, header_write: Option<i64>) -> Value {
+    let count = |name: &str| v[name].as_i64().filter(|&n| n >= 0);
+    let mut input = count("input_tokens");
+    let output = count("output_tokens");
     let mut details = json!({});
     if v["cache_write_tokens_details"].is_object() {
         details["cache_write_tokens_details"] = v["cache_write_tokens_details"].clone();
@@ -158,7 +157,10 @@ fn usage(v: &Value) -> Value {
     // A complete split can be the only write count supplied. Chat's
     // prompt_tokens must include writes before the meter subtracts them.
     let measured = pricing::Usage::upstream(v, 1);
-    let write = measured.reported_write.map(|n| n as u64);
+    let write = match (measured.ttls, measured.short_ttls) {
+        (None, None) => measured.reported_write.or(header_write),
+        _ => measured.reported_write,
+    };
     if let Some((a, b)) = measured.short_ttls {
         // Null is an invalid measurement, distinct from a missing breakdown.
         details["cache_write_tokens_details"] = json!({
@@ -166,15 +168,30 @@ fn usage(v: &Value) -> Value {
         });
     }
     for (count, target) in [
-        (v["cache_read_input_tokens"].as_u64(), "cached_tokens"),
+        (count("cache_read_input_tokens"), "cached_tokens"),
         (write, "cache_write_tokens"),
     ] {
         if let Some(count) = count {
-            input = input.saturating_add(count);
+            input = input.and_then(|n| n.checked_add(count));
             details[target] = json!(count);
         }
     }
-    json!({"prompt_tokens":input,"completion_tokens":o,"total_tokens":input.saturating_add(o),"prompt_tokens_details":details})
+    // Missing dimensions must remain absent for the wallet's independent
+    // estimates. In particular, a measured zero is not a missing counter.
+    let mut chat = Value::Null;
+    if let Some(n) = input {
+        chat["prompt_tokens"] = json!(n);
+    }
+    if let Some(n) = output {
+        chat["completion_tokens"] = json!(n);
+    }
+    if let Some(total) = input.zip(output).and_then(|(i, o)| i.checked_add(o)) {
+        chat["total_tokens"] = json!(total);
+    }
+    if input.is_some() || details.as_object().is_some_and(|map| !map.is_empty()) {
+        chat["prompt_tokens_details"] = details;
+    }
+    chat
 }
 fn stop(v: &Value) -> Result<&'static str> {
     Ok(match text(v) {
@@ -185,7 +202,7 @@ fn stop(v: &Value) -> Result<&'static str> {
         _ => return Err(invalid()),
     })
 }
-fn completion(v: &Value, model: &str) -> Result<Value> {
+fn completion(v: &Value, model: &str, header_write: Option<i64>) -> Result<Value> {
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tools = vec![];
@@ -208,13 +225,15 @@ fn completion(v: &Value, model: &str) -> Result<Value> {
         m["tool_calls"] = json!(tools)
     }
     Ok(
-        json!({"id":v["id"],"object":"chat.completion","created":now(),"model":model,"choices":[{"index":0,"message":m,"finish_reason":stop(&v["stop_reason"])?}],"usage":usage(&v["usage"])}),
+        json!({"id":v["id"],"object":"chat.completion","created":now(),"model":model,"choices":[{"index":0,"message":m,"finish_reason":stop(&v["stop_reason"])?}],"usage":usage(&v["usage"], header_write)}),
     )
 }
 #[derive(Default)]
 struct Decoder {
     id: String,
     usage: Value,
+    header_write: Option<i64>,
+    content_started: bool,
     finish: Option<&'static str>,
     index: i64,
     tools: HashMap<i64, (i64, Option<Value>)>,
@@ -293,11 +312,14 @@ impl Decoder {
                 let mut next = v["usage"].clone();
                 gateway::fill_usage(&mut next, &self.usage);
                 self.usage = next;
-                // The connection may close before message_stop. Expose a
-                // complete measurement now without delivering a choice or
-                // committing the pending finish reason.
-                let measured = usage(&self.usage);
-                if measured.is_null() {
+                // Before the first block, buffer an input-only update. Once
+                // content starts we may lose the connection before message_stop.
+                let measured = usage(&self.usage, self.header_write);
+                if measured.is_null()
+                    || !self.content_started
+                        && self.finish.is_none()
+                        && measured["completion_tokens"].is_null()
+                {
                     return Ok(None);
                 }
                 let frame = json!({"id":self.id,"model":model,"created":now(),
@@ -307,9 +329,19 @@ impl Decoder {
             "message_stop" if self.finish.is_some() && self.tools.is_empty() => done = true,
             _ => return Err(invalid()),
         }
+        // Empty start frames precede real text/thinking deltas. Attach the
+        // input measurement to the first deliverable output, not a placeholder.
+        let first_output = !self.content_started
+            && (!text(&d["content"]).trim().is_empty()
+                || !text(&d["reasoning_content"]).trim().is_empty()
+                || d["tool_calls"].is_array());
+        self.content_started |= first_output;
         let mut event = json!({"id":self.id,"model":model,"created":now(),"object":"chat.completion.chunk","choices":[{"index":0,"delta":d,"finish_reason":if done{self.finish}else{None}}]});
-        if done {
-            event["usage"] = usage(&self.usage)
+        if done || first_output {
+            let measured = usage(&self.usage, self.header_write);
+            if done || !measured.is_null() {
+                event["usage"] = measured;
+            }
         }
         Ok(Some(format!(
             "data: {event}\n\n{}",
@@ -318,10 +350,26 @@ impl Decoder {
     }
 }
 pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<reqwest::Response> {
+    // Messages input excludes cache writes. The gateway must see both the
+    // inclusive Chat input and the original headers to validate TTL conflicts.
+    let header_write = gateway::usage::CacheWrites::from_headers(r.headers()).complete_total();
+    let mut response = axum::http::Response::builder();
+    for name in [
+        "msh-usage-cache-write-tokens-5m",
+        "msh-usage-cache-write-tokens-1h",
+    ] {
+        for value in r.headers().get_all(name) {
+            response = response.header(name, value.clone());
+        }
+    }
     if !stream {
         let raw = gateway::read_response(r).await?;
-        let v = completion(&serde_json::from_slice(&raw).map_err(|_| invalid())?, model)?;
-        return Ok(axum::http::Response::builder()
+        let v = completion(
+            &serde_json::from_slice(&raw).map_err(|_| invalid())?,
+            model,
+            header_write,
+        )?;
+        return Ok(response
             .header("content-type", "application/json")
             .body(reqwest::Body::from(v.to_string()))
             .unwrap()
@@ -329,7 +377,7 @@ pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<
     }
     let model = model.to_string();
     let frames = async_stream::try_stream! {
-       let mut src=r.bytes_stream();let mut parser=gateway::Events::default();let mut decoder=Decoder::default();
+       let mut src=r.bytes_stream();let mut parser=gateway::Events::default();let mut decoder=Decoder{header_write,..Default::default()};
        while let Some(chunk)=src.next().await{
           for &byte in chunk.map_err(|_|invalid())?.iter(){
             if let Some(data)=parser.push(byte)?{
@@ -342,7 +390,7 @@ pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<
        Err(invalid())?
     };
     let frames = frames.map(|v: Result<bytes::Bytes>| v);
-    Ok(axum::http::Response::builder()
+    Ok(response
         .header("content-type", "text/event-stream")
         .body(reqwest::Body::wrap_stream(frames))
         .unwrap()
@@ -411,6 +459,96 @@ pub async fn models(app: &App, base: &str, key: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_messages_usage_estimates_only_the_missing_dimension() {
+        let raw =
+            json!({"input_tokens":12,"cache_read_input_tokens":7,"cache_creation_input_tokens":2});
+        let chat = usage(&raw, Some(40));
+        assert_eq!(chat["prompt_tokens"], 21);
+        assert!(chat.get("completion_tokens").is_none() && chat.get("total_tokens").is_none());
+        let (meter, estimated) = pricing::Usage::text_meter(&chat, 1, 100, || 5);
+        assert!(estimated);
+        assert_eq!(
+            (meter.input, meter.read, meter.write, meter.output),
+            (12, 7, 2, 5)
+        );
+        for n in [0, 23] {
+            let chat = usage(&json!({"output_tokens":n}), None);
+            assert_eq!(chat, json!({"completion_tokens":n}));
+            let (meter, estimated) = pricing::Usage::text_meter(&chat, 1, 100, || panic!());
+            assert!(estimated);
+            assert_eq!((meter.input, meter.output), (100, n));
+        }
+        assert!(usage(&Value::Null, None).is_null());
+    }
+
+    #[tokio::test]
+    async fn messages_keep_cache_headers_and_stream_corrections_without_counting_initial_output() {
+        let five = "msh-usage-cache-write-tokens-5m";
+        let hour = "msh-usage-cache-write-tokens-1h";
+        for stream in [false, true] {
+            for duplicate in [false, true] {
+                let mut raw =
+                    json!({"input_tokens":11,"cache_read_input_tokens":5,"output_tokens":0});
+                let content = json!({"type":"text","text":"ok"});
+                let body = if stream {
+                    raw["output_tokens"] = json!(1);
+                    [
+                        json!({"type":"message_start","message":{"id":"m","usage":raw}}),
+                        json!({"type":"content_block_start","content_block":content}),
+                        json!({"type":"content_block_stop"}),
+                        json!({"type":"message_delta","usage":{"output_tokens":4}}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}),
+                        json!({"type":"message_stop"}),
+                    ].iter().map(|event|format!("data: {event}\n\n")).collect::<String>()
+                } else {
+                    json!({"id":"m","stop_reason":"end_turn","content":[content],"usage":raw})
+                        .to_string()
+                };
+                let mut upstream = axum::http::Response::builder()
+                    .header(five, "3")
+                    .header(hour, "7")
+                    .header("x-private", "test");
+                if duplicate {
+                    upstream = upstream.header(hour, "7");
+                }
+                let upstream = upstream.body(reqwest::Body::from(body)).unwrap();
+                let converted = convert(upstream.into(), "m", stream).await.unwrap();
+                assert!(!converted.headers().contains_key("x-private"));
+                assert_eq!(converted.headers()[five], "3");
+                assert_eq!(
+                    converted.headers().get_all(hour).iter().count(),
+                    if duplicate { 2 } else { 1 }
+                );
+                let expected = if duplicate { 16 } else { 26 };
+                let result = if stream {
+                    let body = converted.text().await.unwrap();
+                    let events = body
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .take_while(|data| *data != "[DONE]")
+                        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(events[1]["usage"]["prompt_tokens"], expected);
+                    assert!(events[1]["usage"].get("completion_tokens").is_none());
+                    assert_eq!(events[2]["usage"]["completion_tokens"], 4);
+                    assert_eq!(events[3]["usage"], events[4]["usage"]);
+                    events[4].clone()
+                } else {
+                    converted.json::<Value>().await.unwrap()
+                };
+                let chat = &result["usage"];
+                assert_eq!(chat["total_tokens"], expected);
+                assert_eq!(chat["completion_tokens"], 0);
+                let meter = pricing::Usage::upstream(chat, 1);
+                assert_eq!(
+                    (meter.input, meter.read, meter.reported_write),
+                    (11, 5, if duplicate { None } else { Some(10) })
+                );
+            }
+        }
+    }
 
     #[test]
     fn malformed_message_usage_is_a_stream_error() {
@@ -569,7 +707,7 @@ mod tests {
                 "test",
             )
             .unwrap();
-        let chat = usage(&decoder.usage);
+        let chat = usage(&decoder.usage, None);
         let meter = pricing::Usage::upstream(&chat, 1);
         assert_eq!(
             (
@@ -591,7 +729,7 @@ mod tests {
             if total == 85 {
                 raw["cache_creation_input_tokens"] = json!(total);
             }
-            let chat = usage(&raw);
+            let chat = usage(&raw, None);
             assert_eq!(chat["prompt_tokens"], 30 + total);
             let meter = pricing::Usage::upstream(&chat, 1);
             assert_eq!((meter.input, meter.read, meter.write), (25, 5, total));
@@ -599,7 +737,7 @@ mod tests {
         }
         raw["cache_creation_input_tokens"] = Value::Null;
         raw["cache_write_tokens_details"]["ttl_12h_tokens"] = Value::Null;
-        let chat = usage(&raw);
+        let chat = usage(&raw, None);
         assert_eq!(chat["prompt_tokens"], 30);
         assert_eq!(pricing::Usage::upstream(&chat, 1).reported_write, None);
     }
