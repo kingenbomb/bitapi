@@ -1,6 +1,32 @@
-//! Stateless API translations for channels speaking Chat Completions.
+//! Shared streaming and tool-history rules and translations for Chat Completions.
 use crate::{pricing::Usage, *};
 use std::collections::BTreeMap;
+
+pub(crate) mod sse;
+
+// Check the translated history as well as the current tool declarations.
+// Responses and Messages can continue a tool turn without declaring it again.
+pub(crate) fn legacy_functions(body: &Value) -> bool {
+    !body["functions"].is_null()
+        || !body["function_call"].is_null()
+        || body["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|m| m["role"] == "function" || m["function_call"].is_object())
+        })
+}
+pub(crate) fn needs_tool_history(body: &Value) -> bool {
+    legacy_functions(body)
+        || body["tool_choice"] == "required"
+        || body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|m| {
+                m["role"] == "tool"
+                    || m["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty())
+            })
+        })
+}
 
 pub(crate) fn text_parts(value: &Value) -> impl Iterator<Item = &str> {
     value

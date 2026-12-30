@@ -1170,20 +1170,10 @@ async fn route_client(app: &App, route: &Route) -> Result<reqwest::Client> {
 }
 type Sender = mpsc::Sender<std::io::Result<Bytes>>;
 
-fn failure_event(kind: &str) -> Option<&'static str> {
-    match kind {
-        "error" | "response.failed" | "response.error" => Some("error"),
-        "response.cancelled" | "response.canceled" | "cancelled" | "canceled" => {
-            Some("response.cancelled")
-        }
-        _ => None,
-    }
-}
-
 // An in-band failure can follow valid output. Check it before converting
 // frames or trusting any later completion marker.
 fn check_provider_error(v: &Value) -> Result<()> {
-    let failure = failure_event(text(&v["type"]));
+    let failure = protocol::sse::failure_event(text(&v["type"]));
     let status = text(&v["status"]);
     let response_status = text(&v["response"]["status"]);
     if failure == Some("response.cancelled")
@@ -1534,7 +1524,7 @@ impl RequestState {
         const SEND_TIMEOUT: Duration = Duration::from_secs(30);
         let names = res.extensions_mut().remove::<codex::Namespaces>();
         let mut stream = res.bytes_stream();
-        let mut parser = Events::default();
+        let mut parser = protocol::sse::Events::default();
         let mut decoder = codex::Decoder::default();
         let mut delivered = codex::DeliveredOutput::default();
         let mut accepted_len = 0;
@@ -1758,66 +1748,6 @@ impl RequestState {
             "data: {\"error\":{\"message\":\"上游响应中断\"}}\n\n".to_owned()
         };
         let _ = tokio::time::timeout(SEND_TIMEOUT, tx.send(Ok(Bytes::from(final_event)))).await;
-    }
-}
-#[derive(Default)]
-pub(crate) struct Events {
-    line: Vec<u8>,
-    data: String,
-    failure: Option<&'static str>,
-    after_cr: bool,
-    seen_line: bool,
-}
-impl Events {
-    pub(crate) fn push(&mut self, b: u8) -> Result<Option<String>> {
-        // CR, LF and CRLF are line endings, including across HTTP chunks.
-        if std::mem::take(&mut self.after_cr) && b == b'\n' {
-            return Ok(None);
-        }
-        if !matches!(b, b'\n' | b'\r') {
-            if self.line.len() + self.data.len() >= 4 * 1024 * 1024 {
-                return Err(Error::upstream("上游事件过长"));
-            }
-            self.line.push(b);
-            return Ok(None);
-        }
-        self.after_cr = b == b'\r';
-        let line =
-            std::str::from_utf8(&self.line).map_err(|_| Error::upstream("无效的上游事件"))?;
-        let line = if std::mem::replace(&mut self.seen_line, true) {
-            line
-        } else {
-            line.strip_prefix('\u{feff}').unwrap_or(line)
-        };
-        let mut event = None;
-        if line.is_empty() {
-            let failure = self.failure.take();
-            if !self.data.is_empty() {
-                let data = std::mem::take(&mut self.data);
-                // Some providers put the only error discriminator in event:.
-                // Normalize just these frames so all JSON consumers reject them.
-                event = Some(if let Some(kind) = failure {
-                    let mut v = serde_json::from_str::<Value>(&data)
-                        .ok()
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
-                    v["type"] = json!(kind);
-                    v.to_string()
-                } else {
-                    data
-                });
-            }
-        } else if let Some(name) = line.strip_prefix("event:") {
-            self.failure = failure_event(name.trim());
-        }
-        if let Some(data) = line.strip_prefix("data:") {
-            if !self.data.is_empty() {
-                self.data.push('\n');
-            }
-            self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
-        }
-        self.line.clear();
-        Ok(event)
     }
 }
 #[derive(PartialEq, Eq, Hash)]
@@ -2738,30 +2668,6 @@ struct Invocation {
     task: tokio::sync::watch::Receiver<bool>,
 }
 
-// Check the translated history as well as the current tool declarations.
-// Responses and Messages can continue a tool turn without declaring it again.
-pub(crate) fn legacy_functions(body: &Value) -> bool {
-    !body["functions"].is_null()
-        || !body["function_call"].is_null()
-        || body["messages"].as_array().is_some_and(|messages| {
-            messages
-                .iter()
-                .any(|m| m["role"] == "function" || m["function_call"].is_object())
-        })
-}
-fn needs_tool_history(body: &Value) -> bool {
-    legacy_functions(body)
-        || body["tool_choice"] == "required"
-        || body["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|m| {
-                m["role"] == "tool"
-                    || m["tool_calls"]
-                        .as_array()
-                        .is_some_and(|calls| !calls.is_empty())
-            })
-        })
-}
-
 enum Booking<T> {
     Ready(T),
     Wait(scheduler::Waiter),
@@ -2854,7 +2760,7 @@ async fn forward(
     }
     let needs_tools = cx.body["tools"].as_array().is_some_and(|v| !v.is_empty())
         || cx.body["tool_choice"].is_object()
-        || kind == "chat" && needs_tool_history(&body);
+        || kind == "chat" && protocol::needs_tool_history(&body);
     let image_edit = cx.image_edit.take();
     let history = if translation_error.is_some() {
         &cx.body
@@ -2867,7 +2773,7 @@ async fn forward(
         gemini_history: kind == "chat" && protocol::has_gemini_history(history),
         gemini_tools: needs_tools && gemini::tools_compatible(&body),
         translation_error,
-        legacy_functions: kind == "chat" && wire == Wire::Chat && legacy_functions(&body),
+        legacy_functions: kind == "chat" && wire == Wire::Chat && protocol::legacy_functions(&body),
     };
     let admission = requirements.clone();
     // Count the same system message, tool arguments and tool results as
@@ -5261,9 +5167,9 @@ mod tests {
                 json!({"input":[{"type":"function_call","name":"run","call_id":"a","arguments":"{}"}]}),
             ),
         ] {
-            assert!(needs_tool_history(&wire.request(&input).unwrap()));
+            assert!(protocol::needs_tool_history(&wire.request(&input).unwrap()));
         }
-        assert!(!needs_tool_history(
+        assert!(!protocol::needs_tool_history(
             &json!({"messages":[{"role":"assistant","content":"hi","tool_calls":[]}],"tool_choice":"none"})
         ));
     }

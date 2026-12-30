@@ -10,7 +10,7 @@ fn invalid() -> Error {
 fn input(body: &Value) -> Result<Value> {
     // Channel overrides run after route selection. A legacy call has no
     // call_id to carry into Responses, so it cannot be silently translated.
-    if super::legacy_functions(body) {
+    if protocol::legacy_functions(body) {
         return Err(Error::bad("旧版函数调用请使用 Chat Completions 上游"));
     }
     let mut items = vec![];
@@ -1006,7 +1006,7 @@ async fn collect_chat_frames(
 ) -> Result<()> {
     let mut choices = std::collections::BTreeMap::<u64, ChatChoice>::new();
     let mut src = res.bytes_stream();
-    let mut parser = Events::default();
+    let mut parser = protocol::sse::Events::default();
     let mut total = 0usize;
     while let Some(chunk) = src.next().await {
         let chunk = chunk.map_err(|_| invalid())?;
@@ -1106,7 +1106,7 @@ async fn collect_measured(
     }
     let mut src = res.bytes_stream();
     let mut total = 0usize;
-    let mut parser = Events::default();
+    let mut parser = protocol::sse::Events::default();
     while let Some(chunk) = src.next().await {
         let chunk = chunk.map_err(|_| invalid())?;
         total = total.saturating_add(chunk.len());

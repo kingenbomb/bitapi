@@ -185,7 +185,7 @@ fn conversation(b: &Value) -> Result<Value> {
 }
 
 pub(crate) fn tools_compatible(b: &Value) -> bool {
-    !gateway::legacy_functions(b) && tools(b, None).is_ok()
+    !protocol::legacy_functions(b) && tools(b, None).is_ok()
 }
 
 fn tools(b: &Value, request: Option<&mut Value>) -> Result<()> {
@@ -248,7 +248,7 @@ fn tools(b: &Value, request: Option<&mut Value>) -> Result<()> {
 pub fn payload(b: &Value) -> Result<Value> {
     check_cache(b)?;
     if !b["n"].is_null() && b["n"] != 1
-        || gateway::legacy_functions(b)
+        || protocol::legacy_functions(b)
         || !b["prompt_cache_options"]["ttl"].is_null()
         || !b["prompt_cache_retention"].is_null()
         || !b["thinking"].is_null()
@@ -562,7 +562,7 @@ pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<
     let model = model.to_owned();
     let frames = async_stream::try_stream! {
         let mut src = r.bytes_stream();
-        let mut parser = gateway::Events::default();
+        let mut parser = protocol::sse::Events::default();
         while let Some(chunk) = src.next().await {
             for &byte in chunk.map_err(|_| invalid())?.iter() {
                 if let Some(data) = parser.push(byte)? {

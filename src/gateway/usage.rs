@@ -24,7 +24,7 @@ pub(super) enum Tail<'a> {
 impl Tail<'_> {
     pub(super) async fn read(
         mut self,
-        parser: &mut super::Events,
+        parser: &mut crate::protocol::sse::Events,
         mut bytes: Bytes,
         stream: &mut (impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
         limit: TailLimit,
@@ -511,7 +511,7 @@ mod tests {
         let bytes = format!(":{}\n\ndata: {correction}\n\n", "x".repeat(64 * 1024));
         Tail::Chat(&mut chat)
             .read(
-                &mut super::super::Events::default(),
+                &mut crate::protocol::sse::Events::default(),
                 Bytes::from(bytes),
                 &mut stream,
                 TailLimit::Delivered(deadline),
@@ -525,7 +525,7 @@ mod tests {
             "usage":{"input_tokens":10,"output_tokens":7}}});
         let result = Tail::Responses(&mut observed)
             .read(
-                &mut super::super::Events::default(),
+                &mut crate::protocol::sse::Events::default(),
                 Bytes::from(format!("data: {failure}\n\n")),
                 &mut stream,
                 TailLimit::Delivered(deadline),

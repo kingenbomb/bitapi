@@ -144,7 +144,7 @@ fn error_reset(e: &Value, at: i64) -> Option<i64> {
 }
 
 fn websocket_limited(event: &Value) -> bool {
-    if failure_event(text(&event["type"])) != Some("error")
+    if protocol::sse::failure_event(text(&event["type"])) != Some("error")
         && !event["error"].is_object()
         && !event["response"]["error"].is_object()
     {

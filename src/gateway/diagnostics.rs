@@ -91,7 +91,7 @@ const PROBE_LIMIT: usize = 256 * 1024;
 async fn chat_events(res: reqwest::Response) -> Result<Value> {
     let invalid = || Error::upstream("流式响应中断或格式异常");
     let mut chunks = res.bytes_stream();
-    let mut events = Events::default();
+    let mut events = protocol::sse::Events::default();
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut usage = Value::Null;

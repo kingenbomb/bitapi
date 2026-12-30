@@ -282,7 +282,7 @@ async fn run_turns(
                 continue;
             }
         };
-        let mut parser = Events::default();
+        let mut parser = protocol::sse::Events::default();
         let mut bytes = res.into_body().into_data_stream();
         while let Some(b) = queued.while_open(ws, bytes.next()).await? {
             let Ok(b) = b else { return Ok(()) };

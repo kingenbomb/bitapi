@@ -44,7 +44,7 @@ fn blocks(v: &Value) -> Result<Vec<Value>> {
 }
 pub fn payload(b: &Value) -> Result<Value> {
     if b["n"].as_i64().unwrap_or(1) != 1
-        || gateway::legacy_functions(b)
+        || protocol::legacy_functions(b)
         || b["response_format"]["type"]
             .as_str()
             .is_some_and(|x| x != "text")
@@ -377,7 +377,7 @@ pub async fn convert(r: reqwest::Response, model: &str, stream: bool) -> Result<
     }
     let model = model.to_string();
     let frames = async_stream::try_stream! {
-       let mut src=r.bytes_stream();let mut parser=gateway::Events::default();let mut decoder=Decoder{header_write,..Default::default()};
+       let mut src=r.bytes_stream();let mut parser=protocol::sse::Events::default();let mut decoder=Decoder{header_write,..Default::default()};
        while let Some(chunk)=src.next().await{
           for &byte in chunk.map_err(|_|invalid())?.iter(){
             if let Some(data)=parser.push(byte)?{
@@ -585,7 +585,7 @@ mod tests {
                 .await
                 .unwrap()
                 .bytes_stream();
-            let mut parser = gateway::Events::default();
+            let mut parser = protocol::sse::Events::default();
             let mut events = vec![];
             let mut done = 0;
             let mut interrupted = false;
