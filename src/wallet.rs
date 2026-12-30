@@ -1641,19 +1641,21 @@ fn responses_input_for_estimate(input: &Value) -> String {
     shortened.as_ref().unwrap_or(input).to_string()
 }
 
+pub(crate) const INPUT_FIELDS: [&str; 8] = [
+    "messages",
+    "input",
+    "instructions",
+    "system",
+    "tools",
+    "functions",
+    "function_call",
+    "prompt",
+];
+
 pub fn estimate_input(body: &Value) -> i64 {
     let mut parts = vec![];
     let mut ids = 0;
-    for k in [
-        "messages",
-        "input",
-        "instructions",
-        "system",
-        "tools",
-        "functions",
-        "function_call",
-        "prompt",
-    ] {
+    for k in INPUT_FIELDS {
         let v = &body[k];
         if v.is_null() {
             continue;

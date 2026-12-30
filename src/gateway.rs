@@ -1850,6 +1850,27 @@ fn choose(app: &App, routes: impl Iterator<Item = Route>) -> Result<(Route, Perm
     }
     Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
 }
+
+// Admission and failover both claim a circuit lease in the caller's transaction.
+// An account limit skips one candidate. A denied lease skips its entire channel
+// and drops the provisional slot (including the undispatched RPM reservation).
+fn choose_and_claim(
+    tx: &Connection,
+    app: &App,
+    routes: Vec<Route>,
+) -> Result<(Route, Permit, Option<String>)> {
+    let mut options = routes.into_iter();
+    let mut blocked = std::collections::HashSet::new();
+    loop {
+        let (route, slot) = choose(app, options.by_ref().filter(|r| !blocked.contains(&r.name)))?;
+        let (allowed, token) = channels::claim_probe(tx, &route.name)?;
+        if allowed {
+            return Ok((route, slot, token));
+        }
+        blocked.insert(route.name);
+    }
+}
+
 #[derive(Clone)]
 struct RouteRequirements {
     is_image_edit: bool,
@@ -2013,33 +2034,19 @@ async fn choose_probe(
                 }
                 prefer_cache_session(&mut choices, &hint, None, Some(model));
                 worker.scheduler.order(&worker, &mut choices, key, None)?;
-                let mut blocked = std::collections::HashSet::new();
-                for route in choices {
-                    if blocked.contains(&route.name) {
-                        continue;
-                    }
-                    let Ok((route, slot)) = ProbeCandidate::reserve(&worker, route).permitted()
-                    else {
-                        continue;
-                    };
-                    let (allowed, token) = channels::claim_probe(tx, &route.name)?;
-                    if allowed {
-                        let lookup = if let Some(ticket) = &tracked {
-                            worker.stored_chat.bind(tx, ticket, &route, &q.body, true)?
-                        } else {
-                            None
-                        };
-                        // A disconnect while waiting for the database must
-                        // roll back the lease and provisional account RPM.
-                        if client.is_closed() {
-                            return Err(Error::bad("客户端已断开"));
-                        }
-                        remaining.remove(&scheduler::Target::from(&route));
-                        return Ok((route, slot, token, remaining, lookup));
-                    }
-                    blocked.insert(route.name);
+                let (route, slot, token) = choose_and_claim(tx, &worker, choices)?;
+                let lookup = if let Some(ticket) = &tracked {
+                    worker.stored_chat.bind(tx, ticket, &route, &q.body, true)?
+                } else {
+                    None
+                };
+                // A disconnect while waiting for the database must
+                // roll back the lease and provisional account RPM.
+                if client.is_closed() {
+                    return Err(Error::bad("客户端已断开"));
                 }
-                Err(Error::limited().with_log_reason("暂无可分配的上游并发或请求额度"))
+                remaining.remove(&scheduler::Target::from(&route));
+                Ok((route, slot, token, remaining, lookup))
             })
         })
         .await?;
@@ -2748,24 +2755,11 @@ fn same_budget(a: &Value, b: &Value, cache_request: Option<&Call>) -> bool {
         || cache_request
             .is_none_or(|cx| cache_ttl(cx, a).unwrap_or("5m") == cache_ttl(cx, b).unwrap_or("5m"))
             // Explicit null clears a client's declaration, omission preserves it.
-            && [
-                "messages",
-                "input",
-                "instructions",
-                "system",
-                "tools",
-                "functions",
-                "function_call",
-                "prompt",
-                "max_tokens",
-                "max_completion_tokens",
-                "max_output_tokens",
-                "reasoning_effort",
-                "reasoning",
-                "size",
-            ]
-            .iter()
-            .all(|&k| a.get(k) == b.get(k))
+            && wallet::INPUT_FIELDS
+                .into_iter()
+                .chain(channels::TOKEN_CAPS)
+                .chain(["reasoning_effort", "reasoning", "size"])
+                .all(|k| a.get(k) == b.get(k))
 }
 
 struct Invocation {
@@ -3022,22 +3016,10 @@ async fn forward(
                     } else {
                         std::collections::HashSet::new()
                     };
-                    let mut options = choices.into_iter();
-                    let mut blocked = std::collections::HashSet::<String>::new();
-                    let (route, slot, probe_token) = loop {
-                        let (candidate, slot) = choose(
-                            &worker,
-                            options.by_ref().filter(|r| !blocked.contains(&r.name)),
-                        )?;
-                        let (allowed, token) = channels::claim_probe(tx, &candidate.name)?;
-                        if allowed {
-                            if !pending.is_empty() {
-                                pending.remove(&scheduler::Target::from(&candidate));
-                            }
-                            break (candidate, slot, token);
-                        }
-                        blocked.insert(candidate.name);
-                    };
+                    let (route, slot, probe_token) = choose_and_claim(tx, &worker, choices)?;
+                    if !pending.is_empty() {
+                        pending.remove(&scheduler::Target::from(&route));
+                    }
                     let override_params = route
                         .param_override
                         .as_object()
@@ -4255,7 +4237,22 @@ mod tests {
     #[test]
     fn retry_budget_distinguishes_cleared_and_inherited_fields() {
         let inherited = json!({});
-        for key in ["messages", "tools", "reasoning_effort", "reasoning", "size"] {
+        for key in [
+            "messages",
+            "input",
+            "instructions",
+            "system",
+            "tools",
+            "functions",
+            "function_call",
+            "prompt",
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "reasoning_effort",
+            "reasoning",
+            "size",
+        ] {
             let cleared = json!({(key):null});
             assert!(!same_budget(&cleared, &inherited, None), "{key}");
             assert!(!same_budget(&inherited, &cleared, None), "{key}");
