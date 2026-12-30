@@ -4520,6 +4520,40 @@ async fn monitor_records_parallel_unavailable_channels() {
             .unwrap();
     }
     assert_eq!(s.mock.count.load(Ordering::SeqCst), 0);
+
+    // Keep one request in flight while the 24 unavailable channels finish.
+    // Progress counts this round's pairs, not distinct models or old samples.
+    s.app
+        .db
+        .run(|c| {
+            db::put_setting(c, "disabled_channels", &json!([]))?;
+            db::put_setting(c, "plaza_monitor", &json!({"prompt":"wait"}))
+        })
+        .await
+        .unwrap();
+    let run = s.post("admin/model-status/run", json!({})).await;
+    assert_eq!(run["started"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        s.mock.inside.notified().await;
+        let expected = json!({"completed":24,"total":25,"manual":true});
+        while s.get("admin/model-status/settings").await["progress"] != expected {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let active = s.get("admin/model-status").await;
+        assert_eq!(active["running"], true);
+        assert_eq!(active["progress"], expected);
+        s.mock.go.notify_one();
+        while s.get("admin/model-status/settings").await["running"] != false {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for path in ["admin/model-status/settings", "admin/model-status"] {
+        let idle = s.get(path).await;
+        assert_eq!(idle["running"], false);
+        assert_eq!(idle.get("progress"), Some(&Value::Null));
+    }
 }
 
 async fn run_monitor(s: &TestSite) {
@@ -4622,6 +4656,11 @@ async fn monitor_samples_only_selected_models_and_never_debits_the_user() {
     assert_eq!(
         value(manual().send().await.unwrap()).await["started"],
         false
+    );
+    let active = s.get("admin/model-status").await;
+    assert_eq!(
+        active["progress"],
+        json!({"completed":0,"total":1,"manual":true})
     );
     s.mock.go.notify_one();
     for _ in 0..100 {
@@ -4901,9 +4940,136 @@ async fn multipart_transcription_and_price_visibility() {
     .await;
     assert_eq!(guest["price_access"], "login");
     assert!(guest["data"][0].get("input_price").is_none());
+    let plaza = value(
+        s.client
+            .get(format!("{}/api/models?scope=public", s.root))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(plaza["price_access"], "login");
+    let group = &plaza["groups"][0];
+    assert!(group["rate_multiplier"].is_null() && group["base_rate_multiplier"].is_null());
+    assert!(group["data"][0].get("input_price").is_none());
     assert_eq!(
         seed().bearer_auth(&s.admin).send().await.unwrap().status(),
         StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn catalog_public_plaza_lists_all_live_groups_and_rechecks_selected_prices() {
+    let s = TestSite::new().await;
+    let path = "models?scope=public";
+    let guest = || s.client.get(format!("{}/api/{path}", s.root)).send();
+    let extra = s
+        .post(
+            "admin/groups",
+            json!({"name":"extra","key_access":"public","billing_policy":"balance",
+                "account_ids":[1],"rate_multiplier":0.5,"user_rates":{"1":0.25},
+                "plaza_line":"  Shared  ","plaza_notice":"Members only"}),
+        )
+        .await;
+    let id = &extra["id"];
+    s.post(
+        "admin/pricing",
+        json!({"model_pattern":"local","group_id":id,"billing_mode":"token",
+            "input_price":3000,"output_price":2000,"cache_read_price":500}),
+    )
+    .await;
+    s.post(
+        "admin/groups",
+        json!({"name":"empty","key_access":"public"}),
+    )
+    .await;
+    let disabled = s
+        .post(
+            "admin/groups",
+            json!({"name":"offline","key_access":"public","status":"disabled"}),
+        )
+        .await;
+    let page = s.get(path).await;
+    let groups = page["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0]["group_id"], 1);
+    close(&groups[0]["data"][0]["input_price"], 1000.);
+    assert_eq!(groups[1]["group_id"], *id);
+    assert_eq!(groups[1]["plaza_line"], "Shared");
+    assert_eq!(groups[1]["plaza_notice"], "Members only");
+    assert!(groups[1].get("user_rates").is_none());
+    close(&groups[1]["base_rate_multiplier"], 0.5);
+    close(&groups[1]["rate_multiplier"], 0.25);
+    close(&groups[1]["data"][0]["input_price"], 3000.);
+    assert_eq!(groups[2]["group"], "empty");
+    assert_eq!(groups[2]["data"], json!([]));
+    let anonymous = value(guest().await.unwrap()).await;
+    assert_eq!(anonymous["groups"].as_array().unwrap().len(), 3);
+    assert_eq!(anonymous["groups"][1]["plaza_line"], "Shared");
+    assert!(anonymous["groups"][1]["plaza_notice"].is_null());
+    close(&anonymous["groups"][1]["rate_multiplier"], 0.5);
+
+    let estimate = |group: &Value| {
+        s.client
+            .post(format!("{}/api/models/estimate", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"models":["local"],"group_id":group,"in_tok":1000,"out_tok":0}))
+            .send()
+    };
+    let result = value(estimate(id).await.unwrap()).await;
+    assert_eq!(result["group"], "extra");
+    close(&result["results"][0]["amount"], 0.75);
+    assert_eq!(s.get("models").await["group"], groups[0]["group"]);
+    for invalid in [&disabled["id"], &groups[2]["group_id"], &json!(99999)] {
+        assert_eq!(
+            estimate(invalid).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        estimate(&json!("bad")).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // A personal grant still permits a key, but not a listing or a quote in the public plaza.
+    value(
+        s.client
+            .patch(format!("{}/api/admin/groups/{id}", s.root))
+            .bearer_auth(&s.admin)
+            .json(&json!({"key_access":"exclusive","key_user_ids":[1]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(estimate(id).await.unwrap().status(), StatusCode::NOT_FOUND);
+    for refreshed in [s.get(path).await, value(guest().await.unwrap()).await] {
+        let live = refreshed["groups"].as_array().unwrap();
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().all(|group| group["group_id"] != *id));
+    }
+
+    s.app
+        .db
+        .run(|c| {
+            db::put_setting(
+                c,
+                "published_site",
+                &json!({"features":{"public_models":false,"model_prices":false}}),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(guest().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let hidden = s.get(path).await;
+    assert_eq!(hidden["price_access"], "hidden");
+    let first = &hidden["groups"][0];
+    assert_eq!(first["data"][0]["model"], "local");
+    assert!(first["rate_multiplier"].is_null() && first["base_rate_multiplier"].is_null());
+    assert!(first["data"][0].get("input_price").is_none());
+    assert_eq!(
+        estimate(&json!(1)).await.unwrap().status(),
+        StatusCode::FORBIDDEN
     );
 }
 

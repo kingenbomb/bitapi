@@ -40,20 +40,43 @@ pub(crate) fn admin_info(g: &Value) -> Value {
     portal::preserve_large_ids(&mut row, &["id"]);
     row
 }
+// Reuse the same channel/account scope, publishing policies and price book
+// across all the groups shown together in the plaza.
+struct CatalogData {
+    channels: Vec<Value>,
+    scoped: pool::ModelAccess,
+    policies: Value,
+    prices: pricing::PriceBook,
+}
+impl CatalogData {
+    fn load(tx: &Connection) -> Result<Self> {
+        let (channels, access) = pool::ModelAccess::snapshot(tx)?;
+        Ok(Self {
+            channels,
+            scoped: access,
+            policies: channels::policies(tx)?,
+            prices: pricing::list(tx)?,
+        })
+    }
+}
 pub fn inventory(c: &Connection, gid: i64, admin: bool) -> Result<Value> {
     read_snapshot(c, |tx| {
-        let (channels, access) = pool::ModelAccess::snapshot(tx)?;
-        inventory_in(tx, gid, admin, &channels, &access)
+        inventory_in(tx, gid, admin, &groups(tx)?, &CatalogData::load(tx)?)
     })
 }
 fn inventory_in(
     c: &Connection,
     gid: i64,
     admin: bool,
-    channels: &[Value],
-    scoped: &pool::ModelAccess,
+    groups: &[Value],
+    data: &CatalogData,
 ) -> Result<Value> {
-    let groups = groups(c)?;
+    let CatalogData {
+        channels,
+        scoped,
+        policies,
+        prices,
+    } = data;
     let g = groups
         .iter()
         .find(|r| {
@@ -64,8 +87,6 @@ fn inventory_in(
             }
         })
         .ok_or_else(Error::missing)?;
-    let policies = channels::policies(c)?;
-    let prices = pricing::list(c)?;
     let mut routes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for name in policies.as_object().unwrap().keys() {
         if policies[name]["deleted"] != true {
@@ -74,11 +95,29 @@ fn inventory_in(
     }
     let delete_version = if admin {
         Some(admin::delete_version(
-            c, &groups, &policies, &prices, channels,
+            c, groups, policies, prices, channels,
         )?)
     } else {
         None
     };
+    // Tie the displayed date to this exact model revision, not the selected
+    // group's price, a followed rule, or a change to an upstream account.
+    let mut updated = BTreeMap::new();
+    if admin {
+        let revisions: Vec<_> = routes
+            .keys()
+            .filter_map(|name| policies[name]["revision"].as_i64())
+            .collect();
+        if !revisions.is_empty() {
+            for row in rows(
+                c,
+                "SELECT id,created_at FROM catalog_changes WHERE kind='model' AND id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))",
+                [json!(revisions).to_string()],
+            )? {
+                updated.insert(int(&row["id"]), row["created_at"].clone());
+            }
+        }
+    }
     for ch in channels {
         for name in keys::list_values(&ch["models"])? {
             let online = ch["disabled"] == false;
@@ -101,7 +140,7 @@ fn inventory_in(
             grp["status"] == "active" && !channels::excluded(&item["excluded_groups"], grp)
         };
         let visible_groups = if admin {
-            groups.as_slice()
+            groups
         } else {
             std::slice::from_ref(g)
         };
@@ -114,7 +153,7 @@ fn inventory_in(
             })
             .map(|v| int(&v["id"]))
             .collect();
-        let price = pricing::rate(c, &prices, &name, int(&g["id"]))?;
+        let price = pricing::rate(c, prices, &name, int(&g["id"]))?;
         let state = if item["published"] == false {
             "hidden"
         } else if r.is_empty() {
@@ -140,6 +179,9 @@ fn inventory_in(
         item["routes"] = Value::Array(r);
         item["price"] = price;
         if admin {
+            item["updated_at"] = updated
+                .remove(&int(&item["revision"]))
+                .unwrap_or(Value::Null);
             item["pricing_model"] = json!(prices.links.get(&name));
         }
         item["allowed_groups"] = json!(allowed);
@@ -187,18 +229,22 @@ pub fn price_access(flags: &Value, guest: bool) -> &'static str {
         "visible"
     }
 }
-// Both the plaza and the estimate API need the same effective group and prices.
-// Only a page view needs monitoring history and channel display metadata.
+fn catalog_access(c: &Connection, guest: bool) -> Result<&'static str> {
+    let flags = &portal::site(c)?["features"];
+    if guest && flags["public_models"] != true {
+        return Err(Error::unauthorized());
+    }
+    Ok(price_access(flags, guest))
+}
+// The playground and estimates without an explicit plaza group use the
+// effective account or key group, which may be private.
 fn customer_catalog(
     c: &Connection,
     u: &Value,
     team: Option<&wallet::Identity>,
 ) -> Result<(Value, &'static str)> {
     let guest = u.is_null();
-    let flags = &portal::site(c)?["features"];
-    if guest && flags["public_models"] != true {
-        return Err(Error::unauthorized());
-    }
+    let access = catalog_access(c, guest)?;
     let effective = if let Some(id) = team {
         id.group.clone()
     } else if guest {
@@ -210,7 +256,6 @@ fn customer_catalog(
     } else {
         keys::effective_group(c, u)?
     };
-    let access = price_access(flags, guest);
     // A missing group must not use inventory's administrator default.
     let Some(gid) = effective["id"].as_i64() else {
         return Ok((json!({"models":[],"group":null}), access));
@@ -226,6 +271,30 @@ fn customer_catalog(
     Ok((inv, access))
 }
 
+struct CatalogView {
+    guest: bool,
+    access: &'static str,
+    at: i64,
+    options: Value,
+    state: Option<Arc<Value>>,
+}
+impl CatalogView {
+    fn load(app: &App, tx: &Connection, guest: bool, access: &'static str) -> Result<Self> {
+        let options = monitor::config(tx)?;
+        let show = options["visible"] == true && (!guest || options["public"] == true);
+        let state = show
+            .then(|| monitor::market(app, tx, &options))
+            .transpose()?;
+        Ok(Self {
+            guest,
+            access,
+            at: now(),
+            options,
+            state,
+        })
+    }
+}
+
 pub fn public(
     app: &App,
     c: &Connection,
@@ -233,18 +302,27 @@ pub fn public(
     team: Option<&wallet::Identity>,
     previous: &str,
 ) -> Result<Value> {
-    let guest = u.is_null();
-    let (inv, access, options, state) = read_snapshot(c, |tx| {
+    let (inv, view) = read_snapshot(c, |tx| {
         let (inv, access) = customer_catalog(tx, u, team)?;
-        let options = monitor::config(tx)?;
-        let show = options["visible"] == true && (!guest || options["public"] == true);
-        let state = show
-            .then(|| monitor::market(app, tx, &options))
-            .transpose()?;
-        Ok((inv, access, options, state))
+        Ok((inv, CatalogView::load(app, tx, u.is_null(), access)?))
     })?;
+    catalog_page(&inv, &view, team, previous)
+}
+
+fn catalog_page(
+    inv: &Value,
+    view: &CatalogView,
+    team: Option<&wallet::Identity>,
+    previous: &str,
+) -> Result<Value> {
+    let CatalogView {
+        guest,
+        access,
+        at,
+        ref options,
+        ref state,
+    } = *view;
     let show = state.is_some();
-    let at = now();
     let mut data = vec![];
     for m in inv["models"].as_array().unwrap() {
         if m["state"] != "listed" {
@@ -271,9 +349,9 @@ pub fn public(
             "model":m["model"], "channels":channels, "chat":chat, "variants":[],
             "shared_key":shared, "kind":first["kind"]
         });
-        if let Some(v) = &state {
+        if let Some(v) = state {
             d["status"] = v[text(&m["model"])].clone();
-            monitor::annotate_interval(&mut d["status"], &options, text(&m["model"]), at);
+            monitor::annotate_interval(&mut d["status"], options, text(&m["model"]), at);
         }
         for k in [
             "title",
@@ -339,6 +417,73 @@ pub fn public(
     Ok(page)
 }
 
+// Start with groups, not model routes: an empty public group is still a line.
+// Load settings once for the whole selection. Never return these raw rows.
+fn public_groups(c: &Connection, u: &Value, gid: Option<i64>) -> Result<Vec<Value>> {
+    rows(
+        c,
+        "SELECT g.id,g.name,g.status,g.billing_policy,g.rate_multiplier,
+                l.value line_json,n.value notice_json,r.value rates_json
+         FROM groups g
+         LEFT JOIN settings l ON l.key='group_plaza_line:'||g.id
+         LEFT JOIN settings n ON n.key='group_plaza_notice:'||g.id AND CAST(?2 AS INTEGER)=1
+         LEFT JOIN settings r ON r.key='group_user_rates:'||g.id AND CAST(?2 AS INTEGER)=1
+         WHERE g.status='active' AND g.key_access='public'
+           AND (CAST(?1 AS BIGINT) IS NULL OR g.id=?1)
+         ORDER BY g.is_default DESC,g.id",
+        params![gid, i64::from(!u.is_null())],
+    )
+}
+
+fn public_inventory(
+    c: &Connection,
+    data: &CatalogData,
+    g: &Value,
+    u: &Value,
+    access: &str,
+) -> Result<Value> {
+    let mut inv = inventory_in(c, int(&g["id"]), false, std::slice::from_ref(g), data)?;
+    let group = &mut inv["group"];
+    if access == "visible" {
+        group["base_rate_multiplier"] = g["rate_multiplier"].clone();
+        if let Some(raw) = g["rates_json"].as_str() {
+            let rates: Value = serde_json::from_str(raw).map_err(|_| Error::internal())?;
+            if let Some(rate) = rates.get(int(&u["id"]).to_string()) {
+                group["rate_multiplier"] = rate.clone();
+            }
+        }
+    }
+    if !u.is_null() {
+        group["plaza_notice"] = decode(&g["notice_json"], json!(""));
+    }
+    Ok(inv)
+}
+
+pub(crate) fn plaza(app: &App, c: &Connection, u: &Value) -> Result<Value> {
+    read_snapshot(c, |tx| {
+        let guest = u.is_null();
+        let access = catalog_access(tx, guest)?;
+        let view = CatalogView::load(app, tx, guest, access)?;
+        let data = CatalogData::load(tx)?;
+        let mut groups = Vec::new();
+        for g in public_groups(tx, u, None)? {
+            let inv = public_inventory(tx, &data, &g, u, access)?;
+            let mut page = catalog_page(&inv, &view, None, "")?;
+            page["group_id"] = g["id"].clone();
+            portal::preserve_large_ids(&mut page, &["group_id"]);
+            page["plaza_line"] = decode(&g["line_json"], json!(""));
+            if access != "visible" {
+                page.as_object_mut().unwrap().remove("rate_multiplier");
+            }
+            groups.push(page);
+        }
+        Ok(
+            json!({"groups":groups, "guest":guest, "price_access":access,
+            "show_status":view.state.is_some(), "price_as_of":view.at}),
+        )
+    })
+}
+
 pub fn media(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     read_snapshot(c, |tx| media_in(tx, u))
 }
@@ -350,9 +495,10 @@ fn media_in(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     let Some(gid) = g["id"].as_i64() else {
         return Ok(vec![]);
     };
-    let (chs, access) = pool::ModelAccess::snapshot(c)?;
-    let inv = inventory_in(c, gid, false, &chs, &access)?;
-    let specs_by_channel: BTreeMap<_, _> = chs
+    let data = CatalogData::load(c)?;
+    let inv = inventory_in(c, gid, false, &groups(c)?, &data)?;
+    let specs_by_channel: BTreeMap<_, _> = data
+        .channels
         .iter()
         .map(|ch| (text(&ch["name"]), &ch["video_specs"]))
         .collect();
@@ -397,7 +543,22 @@ fn media_in(c: &Connection, u: &Value) -> Result<Vec<Value>> {
     Ok(items)
 }
 pub fn estimate(_app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Value> {
-    let (inv, access) = read_snapshot(c, |tx| customer_catalog(tx, u, None))?;
+    let (inv, access) = read_snapshot(c, |tx| {
+        let Some(id) = b.get("group_id") else {
+            return customer_catalog(tx, u, None);
+        };
+        let access = catalog_access(tx, u.is_null())?;
+        let id = portal::record_id(id)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Error::bad("请选择有效的公开分组"))?;
+        let group = public_groups(tx, u, Some(id))?
+            .pop()
+            .ok_or_else(Error::missing)?;
+        Ok((
+            public_inventory(tx, &CatalogData::load(tx)?, &group, u, access)?,
+            access,
+        ))
+    })?;
     if access != "visible" {
         return Err(Error::forbidden("当前无法查看广场价格"));
     }
@@ -426,6 +587,23 @@ pub fn estimate(_app: &App, c: &Connection, u: &Value, b: &Value) -> Result<Valu
         results.push(json!({"model":name,"tier":snap["tier"],"mode":snap["mode"],"cost":cost,"amount":amount,"debit":if g["policy"]=="balance"{amount}else{0.}}));
     }
     Ok(json!({"results":results,"policy":g["policy"],"group":g["name"]}))
+}
+
+#[test]
+fn admin_updated_at_matches_the_current_model_revision() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("schema.sql"))?;
+    c.execute_batch(
+        "INSERT INTO groups(id,name,key_access,is_default) VALUES (1,'open','public',1);
+         INSERT INTO catalog_changes(id,kind,target,actor_id,after_json,created_at) VALUES
+         (1,'model','demo',1,'{}',100),(2,'model','demo',1,'{}',200),(3,'price','demo',1,'{}',300);",
+    )?;
+    let inventory = inventory(&c, 1, true)?;
+    let row = &inventory["models"][0];
+    assert_eq!(row["model"], "demo");
+    assert_eq!(row["revision"], 2);
+    assert_eq!(row["updated_at"], 200);
+    Ok(())
 }
 
 #[test]

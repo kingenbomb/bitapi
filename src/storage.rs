@@ -63,6 +63,7 @@ enum TransactionMode {
     Snapshot,
     ExclusiveWrite,
     AccountUpdate,
+    ChannelCategories,
 }
 pub struct Connection(Driver, Option<std::sync::Arc<crate::wallet::Journal>>);
 
@@ -169,6 +170,9 @@ impl Connection {
     pub fn write_transaction(&self) -> Result<Transaction<'_>> {
         self.begin(TransactionMode::ExclusiveWrite, None)
     }
+    pub(crate) fn channel_categories_transaction(&self) -> Result<Transaction<'_>> {
+        self.begin(TransactionMode::ChannelCategories, None)
+    }
     pub(crate) fn wallet_transaction(&self, uid: i64) -> Result<Transaction<'_>> {
         match &self.0 {
             Driver::Postgres(p) if uid > 0 => {
@@ -225,9 +229,9 @@ impl Connection {
         match &self.0 {
             Driver::Local(c) => c.execute_batch(match mode {
                 TransactionMode::Snapshot => "BEGIN",
-                TransactionMode::ExclusiveWrite | TransactionMode::AccountUpdate => {
-                    "BEGIN IMMEDIATE"
-                }
+                TransactionMode::ExclusiveWrite
+                | TransactionMode::AccountUpdate
+                | TransactionMode::ChannelCategories => "BEGIN IMMEDIATE",
             })?,
             Driver::Postgres(p) => p.begin(mode, timeout)?,
         }

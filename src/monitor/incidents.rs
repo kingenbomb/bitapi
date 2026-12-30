@@ -374,7 +374,8 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         .state
         .lock()
         .map_err(|_| Error::internal())?
-        .running;
+        .progress
+        .is_some();
     let mut out = json!({"items":items,"running":running,"interval":cfg["interval"],"max_bytes":audio::limit(),"timeout":opt("SEND_TIMEOUT","120").parse::<i64>().unwrap_or(120),"slow_ms":slow(),"summary":sums});
     if channels::has(&staff::permissions(c, u)?, "incidents") {
         out["open"] = json!(scalar(

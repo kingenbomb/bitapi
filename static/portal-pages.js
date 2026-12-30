@@ -3217,8 +3217,10 @@ ${meterNotice}
     },
     props: { requestedView: String },
     setup(props) {
-      const d = ref({ data: [], rate_multiplier: 1 });
-      const showPrices=computed(()=>d.value.price_access==="visible");
+      // 广场只浏览公开分组。选中分组用于展示和试算，不修改密钥的实际调用分组。
+      const catalog = ref({ groups:[] });
+      const groupId = ref(null);
+      const showPrices = computed(()=>catalog.value.price_access==="visible");
       // 只在可能换价的时间点重新读取目录，节假日、跨日及生效倍率均由服务端判断。
       let priceTimer;
       const refreshAtBoundary = catalog => {
@@ -3226,7 +3228,7 @@ ${meterNotice}
         if (!catalog.price_as_of || catalog.price_access !== "visible") return;
         const clock = (catalog.price_as_of + 8 * 3600) % 86400;
         let next = null;
-        for (const row of catalog.data) for (const model of row.variants?.length ? row.variants : [row]) {
+        for (const page of catalog.groups) for (const row of page.data) for (const model of row.variants?.length ? row.variants : [row]) {
           for (const w of model.price_rules?.windows || []) {
             next ??= 86400;
             for (const time of [w.start, w.end]) {
@@ -3239,9 +3241,11 @@ ${meterNotice}
         if (next != null) priceTimer = setTimeout(() => s.reload(), (next-clock)*1000+250);
       };
       onUnmounted(() => { if (priceTimer != null) clearTimeout(priceTimer); });
-      const s = useFetch(() => api("GET", "/models"), r => {
-        if (!Array.isArray(r.data)) throw new Error("模型目录响应不完整，请重试");
-        d.value = r;
+      const s = useFetch(() => api("GET", "/models?scope=public"), r => {
+        if (!Array.isArray(r.groups) || !r.groups.every(g=>Array.isArray(g.data))) throw new Error("模型目录响应不完整，请重试");
+        for (const g of r.groups) g.group_id = g.group_id_str ?? g.group_id;
+        catalog.value = r;
+        if (!r.groups.some(g=>g.group_id===groupId.value)) groupId.value=null;
         refreshAtBoundary(r);
         if(!r.show_status) filters.health=[];
         for (const id in filters) {
@@ -3262,9 +3266,13 @@ ${meterNotice}
       });
       const q = ref(""), sort = ref("featured"), detail = ref(null);
       const view = computed({
-        get: () => props.requestedView === "health" && d.value.show_status ? "health"
+        get: () => props.requestedView === "health" && catalog.value.show_status ? "health"
           : ["table","card"].includes(props.requestedView) ? props.requestedView : "routes",
-        set: next => { location.hash = next === "routes" ? "#/plaza" : "#/plaza?view=" + next; },
+        set: next => {
+          groupId.value = d.value.group_id;
+          q.value = "";
+          location.hash = next === "routes" ? "#/plaza" : "#/plaza?view=" + next;
+        },
       });
       const filters = reactive({channel:[], vendor:[], kind:[], mode:[], health:[]});
       const expanded = ref(false);
@@ -3272,7 +3280,7 @@ ${meterNotice}
         stale:"检测已过期", unknown:"待检测", none:"未监测", paused:"已暂停"};
       const noticeText = {disruption:"服务受影响", degraded:"性能下降", restored:"已恢复"};
       const kindNames = {chat:"对话", image:"图像", video:"视频", speech:"语音", other:"其他"};
-      const rows = computed(() => (d.value.data || []).map(r => {
+      const decorate = (r,page) => {
         const p = prov(r.model);
         if (r.provider) p.n = r.provider;
         const kinds = new Set(Object.values(r.media || {}));
@@ -3286,57 +3294,83 @@ ${meterNotice}
         const info = {channel:channels, vendor:[p.n], kind:[...kinds], mode:[r.billing_mode], health:[health]};
         const words = [r.model, p.n, r.title, r.description, ...info.kind.map(k=>kindNames[k]),
           ...r.variants.flatMap(v => [v.model,v.title])].filter(Boolean).join(" ").toLowerCase();
-        return { ...r, p, health, info, words, status:r.status || (r.chat && d.value.show_status ? {days:d.value.status_days, through:d.value.status_through} : null) };
-      }));
+        return { ...r, p, health, info, words, status:r.status || (r.chat && page.show_status ? {days:page.status_days, through:page.status_through} : null) };
+      };
       const query = computed(()=>q.value.trim().toLowerCase());
       const pathMatches = (r,c) => (c+"/"+r.model).toLowerCase().includes(query.value);
-
-      // 只展开后端公开的线路名。分组和结算倍率由当前身份决定，浏览线路不改变调用路由。
-      const routeKey = ref(null);
-      const routes = computed(() => {
-        const byKey = new Map();
-        const groupHit = (d.value.group || "").toLowerCase().includes(query.value);
-        for (const r of rows.value) {
-          for (const name of r.info.channel.length ? r.info.channel : [r.p.n]) {
-            const key = (r.info.channel.length ? "channel:" : "provider:") + name;
-            if (!byKey.has(key)) byKey.set(key, {key, name, p:r.p, models:[], kinds:new Set()});
-            const route = byKey.get(key);
-            if (route.p && route.p.n !== r.p.n) route.p = null;
-            if (!groupHit && !r.words.includes(query.value) && !pathMatches(r,name)) continue;
-            for (const kind of r.info.kind) route.kinds.add(kindNames[kind] || kind);
-            for (const model of r.variants.length ? r.variants : [r]) {
-              route.models.push({ ...model, source:r, kind:r.media?.[model.model] || model.kind || r.kind });
-            }
+      const ratio = (value, digits=2) => Number(value).toLocaleString("en-US",{minimumFractionDigits:digits,maximumFractionDigits:10})+"×";
+      const effectiveRate = (row, page=d.value) => (page.rate_multiplier ?? 1) * (row?.time_multiplier ?? 1);
+      const rateLabel = (model, page=d.value) => {
+        const time = model?.time_multiplier ?? 1;
+        const current = effectiveRate(model, page);
+        const rate = page.rate_multiplier ?? 1;
+        const base = page.base_rate_multiplier ?? rate;
+        const original = Math.max(base, rate) * Math.max(1, time);
+        if (current >= original || page.policy === "free" || model?.billing_mode === "free")
+          return { now: ratio(current) };
+        const title = [base > rate && "用户专属倍率", time < 1 && "限时优惠"].filter(Boolean).join(" · ");
+        return { before: ratio(original,3), now: ratio(current,3), title };
+      };
+      const rateRange = groups => {
+        if (!showPrices.value) return null;
+        let min = Infinity, max = -Infinity, first;
+        for (const {page,models} of groups) {
+          if (page.policy==="free") continue;
+          for (const model of models) {
+            if (model.billing_mode==="free") continue;
+            const rate = effectiveRate(model,page);
+            min = Math.min(min,rate);
+            max = Math.max(max,rate);
+            first ??= rateLabel(model,page);
           }
         }
-        return [...byKey.values()].filter(route=>route.models.length)
-          .map(route=>({...route,rate:showPrices.value ? routeRate(route) : null}));
+        if (!first) return { now:groups.some(g=>g.models.length) ? "免费" : "—" };
+        return min===max ? first : { mixed:true, now:ratio(min).slice(0,-1)+"–"+ratio(max) };
+      };
+      const groups = computed(()=>catalog.value.groups.map(page=>({
+        page, name:page.plaza_line || page.group, rows:page.data.map(r=>decorate(r,page))
+      })));
+      const groupOptions = computed(()=>groups.value.map(({page})=>({value:page.group_id,label:page.group})));
+      const routes = computed(() => {
+        const lines = new Map();
+        const term = view.value==="routes" ? query.value : "";
+        for (const {page,name,rows} of groups.value) {
+          const hit = !term || [name,page.group].some(s=>s.toLowerCase().includes(term));
+          const matched = hit ? rows : rows.filter(r=>r.words.includes(term));
+          if (!hit && !matched.length) continue;
+          const models = matched.flatMap(r=>(r.variants.length ? r.variants : [r]).map(model=>
+            ({ ...model, source:r, kind:r.media?.[model.model] || model.kind || r.kind })));
+          const group = {page,rows,models};
+          group.rate = rateRange([group]);
+          if (!lines.has(name)) lines.set(name, {name,groups:[]});
+          lines.get(name).groups.push(group);
+        }
+        for (const line of lines.values()) {
+          const brand = prov(line.name);
+          const vendors = line.groups.flatMap(g=>g.rows.map(r=>r.p));
+          line.p = brand.i ? brand : vendors.every(p=>p.n===vendors[0].n) ? vendors[0] : null;
+          line.rate = line.groups.length===1 ? line.groups[0].rate : rateRange(line.groups);
+        }
+        return [...lines.values()];
       });
-      const activeRoute = computed(() => routes.value.find(r=>r.key===routeKey.value) || routes.value[0]);
-      const multiplier = computed(() => d.value.rate_multiplier ?? 1);
-      const ratio = (value, digits=2) => Number(value).toLocaleString("en-US",{minimumFractionDigits:digits,maximumFractionDigits:10})+"×";
-      const effectiveRate = row => multiplier.value * (row?.time_multiplier ?? 1);
+      const matchesId = group => group.page.group_id===groupId.value;
+      const withModels = group => group.models.length>0;
+      const activeRoute = computed(()=>routes.value.find(line=>line.groups.some(matchesId))
+        || routes.value.find(line=>line.groups.some(withModels)) || routes.value[0]);
+      const activeGroup = computed(()=>{
+        const list = activeRoute.value?.groups || [];
+        return list.find(matchesId) || list.find(withModels) || list[0];
+      });
+      const d = computed(()=>activeGroup.value?.page || catalog.value);
+      const rows = computed(()=>activeGroup.value?.rows || []);
+      const multiplier = computed(()=>d.value.rate_multiplier ?? 1);
+      const selectLine = line => {
+        if (line!==activeRoute.value) groupId.value = (line.groups.find(withModels) || line.groups[0]).page.group_id;
+      };
       const hasTimedRate = row => showPrices.value && d.value.policy !== "free"
         && row.billing_mode !== "free" && row.time_multiplier != null;
       const ratePrice = (value,row) => value == null || !showPrices.value ? "—"
         : unitPrice(value * effectiveRate(row));
-      const rateLabel = (model) => {
-        const time = model?.time_multiplier ?? 1;
-        const current = effectiveRate(model);
-        const base = d.value.base_rate_multiplier ?? multiplier.value;
-        const original = Math.max(base, multiplier.value) * Math.max(1, time);
-        if (current >= original || d.value.policy === "free" || model?.billing_mode === "free")
-          return { now: ratio(current) };
-        const title = [base > multiplier.value && "用户专属倍率", time < 1 && "限时优惠"].filter(Boolean).join(" · ");
-        return { before: ratio(original,3), now: ratio(current,3), title };
-      };
-      const routeRate = line => {
-        const billable = line.models.filter(r=>r.billing_mode!=="free");
-        const rates = billable.map(effectiveRate);
-        if (!rates.length) return { now:"免费" };
-        const min = Math.min(...rates), max = Math.max(...rates);
-        return min === max ? rateLabel(billable[0]) : { mixed:true, now:ratio(min).slice(0,-1)+"–"+ratio(max) };
-      };
       const timeRules = model => {
         if (!showPrices.value) return "";
         const windows = new Map();
@@ -3351,18 +3385,20 @@ ${meterNotice}
         }).join("；");
       };
       const commonSchedule = computed(() => {
-        const rules = (activeRoute.value?.models || []).map(timeRules);
+        const rules = (activeGroup.value?.models || []).map(timeRules);
         return rules.length && rules.every(rule=>rule===rules[0]) ? rules[0] : "";
       });
       const routeIntro = computed(() => {
-        const items = activeRoute.value?.models || [], first = items[0]?.source.description;
-        return (first && items.every(r=>r.source.description===first) ? first : d.value.group_description);
+        const line = activeRoute.value;
+        if (!line) return "";
+        const models = new Set(line.groups.flatMap(g=>g.models.map(m=>m.model)));
+        return line.groups.length+" 个公开分组 · "+models.size+" 个模型";
       });
 
       // 合并同线路各型号的分档边界。每个区间的左端点即可确定该行应使用的价格。
       const contextOptions = computed(() => {
         const starts = new Set([0]);
-        for (const r of activeRoute.value?.models || []) {
+        for (const r of activeGroup.value?.models || []) {
           if (!showPrices.value || r.billing_mode !== "token") continue;
           const tiers = r.price_rules?.tiers;
           if (tiers?.length) {
@@ -3379,7 +3415,11 @@ ${meterNotice}
         }));
       });
       const contextSize = ref(0);
-      watch(()=>activeRoute.value?.key, ()=>contextSize.value=0, {flush:"sync"});
+      watch(()=>d.value.group_id, ()=>{
+        contextSize.value=0;
+        compare.value=false; selection.value=[]; detail.value=null;
+        for (const id in filters) filters[id]=[];
+      }, {flush:"sync"});
       watch(contextOptions, options=>{
         if (!options.some(o=>o.value===contextSize.value)) contextSize.value=0;
       }, {flush:"sync"});
@@ -3391,7 +3431,7 @@ ${meterNotice}
       };
       const rateBlocks = computed(() => {
         const blocks = new Map();
-        for (const r of activeRoute.value?.models || []) {
+        for (const r of activeGroup.value?.models || []) {
           const key = !showPrices.value ? "hidden" : r.billing_mode==="per_request" && r.kind==="image" ? "image" : r.billing_mode;
           if (!blocks.has(key)) blocks.set(key,{key,rows:[],unit:{token:"百万 Token",image:"张",per_request:"次"}[key]});
           const block = blocks.get(key);
@@ -3474,7 +3514,7 @@ ${meterNotice}
         pending.value = true;
         estimates.value = [];
         try {
-          const result = await api("POST", "/models/estimate", { models: selection.value, ...usage,
+          const result = await api("POST", "/models/estimate", { group_id:d.value.group_id, models: selection.value, ...usage,
             cache_write_1h:hourlyWrite.value?usage.cache_write_1h:0,
             ...(!images.value?{image_input:0,image_cache_read:0}:{}) },
             {signal,timeout:20000,timeoutMessage:"费用试算超时，请重试"});
@@ -3568,7 +3608,7 @@ ${meterNotice}
         &&(showPrices.value||c.key!=="price")&&(hasVariants.value||c.key!=="variants")));
       const tableWidth=computed(()=>visibleCols.value.reduce((sum,c)=>sum+(c.width||c.minWidth),0));
       return Object.assign({ d, q, view, sort, detail, list, reset, expanded, filters, facets, filterCount, toggle,
-        routes, routeKey, activeRoute, query, multiplier, ratio, ratePrice, rateBlocks, tokenColumns, tokenRate,
+        routes, selectLine, activeRoute, activeGroup, groupId, groupOptions, query, multiplier, ratio, ratePrice, rateBlocks, tokenColumns, tokenRate,
         rateLabel, hasTimedRate, routeIntro, timeRules, commonSchedule,
         contextOptions, contextSize, viewOptions, selectView,
         healthText, timing, noticeText, kindNames, canShowHealth, absTime, visibleCols, tableWidth,
@@ -3590,15 +3630,15 @@ ${meterNotice}
     </n-dropdown>
     <button type="button" class="plaza-tool" :disabled="loading" title="刷新模型和价格" aria-label="刷新模型和价格" @click="reload"><Ic name="refresh" :size="17"/></button>
   </div>
-  <n-empty v-if="!activeRoute" :description="query ? '没有符合条件的线路、分组或模型' : '当前分组暂无可用模型'">
+  <n-empty v-if="!activeRoute" :description="query ? '没有符合条件的线路、分组或模型' : '暂无启用的公开分组'">
     <template #extra><n-button v-if="query" secondary @click="reset">清空搜索</n-button></template>
   </n-empty>
   <div v-else class="plaza-layout">
     <aside class="plaza-lines" aria-label="线路">
       <div class="plaza-label">线路</div>
       <div class="plaza-list">
-        <button v-for="line in routes" :key="line.key" type="button" class="plaza-line"
-          :aria-pressed="activeRoute.key===line.key" @click="routeKey=line.key">
+        <button v-for="line in routes" :key="line.name" type="button" class="plaza-line"
+          :aria-pressed="activeRoute===line" @click="selectLine(line)">
           <span class="plaza-mark" :style="{'--brand':line.p?.c}" aria-hidden="true">
             <PIcon v-if="line.p" :model="line.p" :size="16"/><Ic v-else name="cube" :size="16"/>
           </span>
@@ -3613,24 +3653,30 @@ ${meterNotice}
         </span>
         <div>
           <h2>{{activeRoute.name}}</h2>
-          <p v-if="routeIntro">{{routeIntro}}</p>
-          <p v-else><template v-if="activeRoute.p && activeRoute.p.n!==activeRoute.name">{{activeRoute.p.n}} · </template>{{[...activeRoute.kinds].join(' / ')}} · {{activeRoute.models.length}} 个模型</p>
+          <p>{{routeIntro}}</p>
         </div>
       </header>
       <div class="plaza-group">
-        <div class="plaza-label">分组</div>
-        <div class="plaza-current">
-          <span>{{d.group || (d.guest ? '公开分组' : '未分配')}}</span>
-          <PlazaRate v-if="showPrices" :rate="activeRoute.rate.mixed ? rateLabel() : activeRoute.rate"/>
+        <div class="plaza-label" id="plaza-groups">分组</div>
+        <div class="plaza-choices" role="radiogroup" aria-labelledby="plaza-groups">
+          <label v-for="item in activeRoute.groups" :key="item.page.group_id" class="plaza-current"
+            :class="{'is-selected':d.group_id===item.page.group_id}">
+            <input type="radio" name="plaza-group" :aria-label="item.page.group" :checked="d.group_id===item.page.group_id"
+              :value="item.page.group_id" @change="groupId=item.page.group_id">
+            <span>{{item.page.group}}</span>
+            <small>{{item.models.length ? item.models.length+' 个模型' : '暂无模型'}}</small>
+            <PlazaRate v-if="showPrices" :rate="item.rate.mixed ? rateLabel(null,item.page) : item.rate"/>
+          </label>
         </div>
         <div v-if="d.plaza_notice && !d.guest" class="plaza-description"><Ic name="info" :size="14"/><span class="plaza-notice">{{d.plaza_notice}}</span></div>
-        <div v-if="d.guest || (showPrices && ['free','quota'].includes(d.policy))" class="plaza-description">
-          <Ic name="info" :size="14"/><span>{{d.guest ? '登录后按你的分组显示可用模型和价格。' : d.policy==='free' ? '分组免费，单价仅供参考。' : '按分组额度结算。'}}</span>
+        <div v-if="showPrices && ['free','quota'].includes(d.policy)" class="plaza-description">
+          <Ic name="info" :size="14"/><span>{{d.policy==='free' ? '分组免费，单价仅供参考。' : '按分组额度结算。'}}</span>
         </div>
         <div v-if="commonSchedule" class="plaza-description">
           <Ic name="clock" :size="14"/><span>{{commonSchedule}}（北京时间）</span>
         </div>
       </div>
+      <n-empty v-if="!activeGroup.models.length" class="plaza-price" description="该公开分组暂无可用模型"/>
       <section class="plaza-price" v-for="block in rateBlocks" :key="block.key">
         <div class="plaza-price-title">
           <span>{{block.key==='hidden' ? '模型' : '价格'}}</span>
@@ -3640,7 +3686,7 @@ ${meterNotice}
               <button v-for="o in contextOptions" :key="o.value" type="button" :aria-pressed="contextSize===o.value" @click="contextSize=o.value">{{o.label}}</button>
             </div>
           </template>
-          <span v-if="block.unit" class="plaza-caption">美元额度 / {{block.unit}} · 已按{{activeRoute.rate.mixed?'各模型当前倍率':' '+activeRoute.rate.now+' '}}折算</span>
+          <span v-if="block.unit" class="plaza-caption">美元额度 / {{block.unit}} · {{d.policy==='free'?'仅供参考':activeGroup.rate.mixed?'已按各模型当前倍率折算':'已按 '+activeGroup.rate.now+' 折算'}}</span>
           <a v-else-if="d.price_access==='login'" href="#/login?next=plaza" class="console-text-link plaza-caption">登录查看价格</a>
         </div>
         <div class="plaza-table-scroll" :class="{'has-token-prices':block.key==='token'}">
@@ -3660,7 +3706,7 @@ ${meterNotice}
                   <button type="button" class="plaza-copy" title="复制模型 ID" :aria-label="'复制模型 ID '+r.model" @click="copy(r.model,'已复制模型 ID')"><Ic name="copy" :size="14"/></button>
                 </div>
                 <small v-if="showPrices && !commonSchedule && r.price_rules?.windows?.length">{{timeRules(r)}}（北京时间）</small>
-                <small v-if="showPrices && activeRoute.rate.mixed && r.time_multiplier!=null"><PlazaRate :rate="rateLabel(r)"/></small>
+                <small v-if="showPrices && activeGroup.rate.mixed && r.time_multiplier!=null"><PlazaRate :rate="rateLabel(r)"/></small>
               </th>
               <template v-if="block.key==='token'">
                 <td v-for="[key] in tokenColumns" :key="key">
@@ -3715,7 +3761,9 @@ ${meterNotice}
     </aside>
     <section class="market-results">
       <div class="market-toolbar">
-        <div><strong>{{list.length}} 个结果</strong><span>{{d.guest?'公开分组':'当前分组'}} · {{d.group||'未分配'}}</span></div>
+        <div><strong>{{list.length}} 个结果</strong><span v-if="groupOptions.length<=1">{{d.group||'暂无启用的公开分组'}}</span></div>
+        <n-select v-if="groupOptions.length>1" :value="d.group_id" :options="groupOptions" @update:value="id=>groupId=id"
+          filterable size="small" style="width:160px;max-width:100%" aria-label="公开分组"/>
         <n-select v-model:value="sort" :options="showPrices?SORT_OPTS:SORT_OPTS.slice(0,2)" size="small" style="width:130px" aria-label="排序"/>
         <div class="dash-segments rubber-segment" role="group" aria-label="模型展示方式">
           <button v-if="canShowHealth" type="button" class="market-health-tab" aria-label="监测视图" title="监测视图" :aria-pressed="view==='health'" @click="view='health'"><Ic name="pulse" :size="16"/><span>监测</span></button>
@@ -3726,7 +3774,7 @@ ${meterNotice}
         <template v-if="showPrices">
         <span v-if="d.policy==='balance'">原始单价 · 分组倍率 <PlazaRate :rate="rateLabel()"/></span>
         <span v-else>{{d.policy==='free'?'分组免费':'按额度限制'}} · 原始单价仅供参考</span>
-        <span v-if="d.guest">登录后的价格和可用范围以你的分组为准</span>
+        <span v-if="d.guest">实际价格以密钥绑定分组为准</span>
         </template>
         <span v-if="canShowHealth">近 {{d.status_days}} 天 · 每天一格，灰色表示未检测，选中可查看详情</span>
       </div>

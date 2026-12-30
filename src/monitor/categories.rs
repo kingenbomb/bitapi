@@ -10,6 +10,14 @@ type Choices = BTreeMap<i64, (String, BTreeSet<String>)>;
 // when several categories refer to the same group. Keep the internal channel
 // in the key until the subscriber's own visibility has been intersected.
 pub(super) fn eligible(c: &Connection, ids: &BTreeSet<i64>) -> Result<Eligibility> {
+    eligible_models(c, ids, None)
+}
+
+fn eligible_models(
+    c: &Connection,
+    ids: &BTreeSet<i64>,
+    selected: Option<&BTreeMap<i64, BTreeSet<&str>>>,
+) -> Result<Eligibility> {
     let (channels, access) = pool::ModelAccess::snapshot(c)?;
     let prices = pricing::list(c)?;
     let mut routes = BTreeMap::<&str, Vec<&str>>::new();
@@ -26,6 +34,11 @@ pub(super) fn eligible(c: &Connection, ids: &BTreeSet<i64>) -> Result<Eligibilit
         }
         let mut pairs = BTreeSet::new();
         for (&model, channels) in &routes {
+            if selected
+                .is_some_and(|by_id| by_id.get(&id).is_none_or(|models| !models.contains(model)))
+            {
+                continue;
+            }
             let mut allowed = channels
                 .iter()
                 .filter(|ch| access.allows(&group, ch, model))
@@ -102,8 +115,18 @@ pub(super) fn configured(c: &Connection) -> Result<Option<Categories>> {
     parse(value.get("categories").ok_or_else(Error::internal)?)
 }
 
-fn choices(c: &Connection) -> Result<Choices> {
-    Ok(eligible(c, &BTreeSet::new())?
+fn choices(c: &Connection, selected: Option<&Categories>) -> Result<Choices> {
+    let mut requested = BTreeMap::<i64, BTreeSet<&str>>::new();
+    for (_, entries) in selected.into_iter().flatten() {
+        for (id, models) in entries {
+            requested
+                .entry(*id)
+                .or_default()
+                .extend(models.iter().map(String::as_str));
+        }
+    }
+    let ids = requested.keys().copied().collect();
+    Ok(eligible_models(c, &ids, selected.map(|_| &requested))?
         .into_iter()
         .map(|(id, (name, pairs))| {
             let models: BTreeSet<_> = pairs.into_iter().map(|(_, model)| model).collect();
@@ -140,7 +163,7 @@ fn editor(mut value: Value, choices: Choices) -> Value {
 }
 
 pub(super) fn get(c: &Connection) -> Result<Value> {
-    read_snapshot(c, |tx| Ok(editor(current(tx)?, choices(tx)?)))
+    read_snapshot(c, |tx| Ok(editor(current(tx)?, choices(tx, None)?)))
 }
 
 pub(super) fn save(c: &Connection, body: &Value) -> Result<Value> {
@@ -148,16 +171,29 @@ pub(super) fn save(c: &Connection, body: &Value) -> Result<Value> {
         body.get("categories")
             .ok_or_else(|| Error::bad("缺少渠道分类"))?,
     )?;
-    write(c, |tx| {
-        let value = current(tx)?;
-        if !body["version"].is_string() || value["version"] != body["version"] {
-            return Err(Error::conflict("渠道分类已更新，请刷新后再试"));
-        }
-        let choices = choices(tx)?;
-        let categories = checked(update, &choices)?;
-        let saved = json!({"categories":categories,"version":auth::random_hex::<16>()});
-        put_setting(tx, KEY, &saved)?;
-        Ok(editor(saved, choices))
+    let tx = c.channel_categories_transaction()?;
+    let value = current(&tx)?;
+    if !body["version"].is_string() || value["version"] != body["version"] {
+        return Err(Error::conflict("渠道分类已更新，请刷新后再试"));
+    }
+    // The drawer already has its option list. Validate its exact selection
+    // against current accounts and prices, not the snapshot from when it opened.
+    let full = body["include_options"] != false;
+    let available = if full {
+        choices(&tx, None)?
+    } else if let Some(items) = update.as_ref().filter(|v| !v.is_empty()) {
+        choices(&tx, Some(items))?
+    } else {
+        Choices::new()
+    };
+    let categories = checked(update, &available)?;
+    let saved = json!({"categories":categories,"version":auth::random_hex::<16>()});
+    put_setting(&tx, KEY, &saved)?;
+    tx.commit()?;
+    Ok(if full {
+        editor(saved, available)
+    } else {
+        saved
     })
 }
 
@@ -199,6 +235,13 @@ mod tests {
         assert_eq!(saved["categories"], options);
         assert!(current(&c)?.get("options").is_none());
         assert_eq!(save(&c, &request).unwrap_err().0, StatusCode::CONFLICT);
+        let mut compact =
+            json!({"version":saved["version"],"categories":options,"include_options":false});
+        let saved = save(&c, &compact)?;
+        assert_eq!(saved["categories"], options);
+        assert!(saved.get("options").is_none());
+        assert_eq!(save(&c, &compact).unwrap_err().0, StatusCode::CONFLICT);
+        compact["version"] = saved["version"].clone();
         let mut other = json!({"version":saved["version"],"categories":options});
         other["categories"][0]["groups"][0]["models"] = json!(["only-one"]);
         assert_eq!(save(&c, &other).unwrap_err().0, StatusCode::BAD_REQUEST);
@@ -207,6 +250,7 @@ mod tests {
             [],
         )?;
         assert_eq!(save(&c, &saved).unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(save(&c, &compact).unwrap_err().0, StatusCode::BAD_REQUEST);
         assert_eq!(get(&c)?["categories"], options);
         let empty = save(&c, &json!({"version":saved["version"], "categories":[]}))?;
         assert_eq!(configured(&c)?, Some(vec![]));

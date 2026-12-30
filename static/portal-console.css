@@ -2224,7 +2224,7 @@ a.dash-row:hover b { color:var(--console-accent); }
 .plaza-routes .plaza-line:focus-visible { outline-offset:-2px; }
 .plaza-routes .plaza-line[aria-pressed=true] { background:var(--plaza-selected); }
 .plaza-line[aria-pressed=true]::before { content:""; position:absolute; left:0; height:22px; width:2px; border-radius:2px; background:currentColor; }
-.plaza-line>span:nth-child(2),.plaza-current>span:first-child,.plaza-identity>div,.plaza-description>span { min-width:0; overflow-wrap:anywhere; }
+.plaza-line>span:nth-child(2),.plaza-current>span:nth-child(2),.plaza-identity>div,.plaza-description>span { min-width:0; overflow-wrap:anywhere; }
 .plaza-line small { margin-left:auto; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .plaza-line[aria-pressed=true] small { color:var(--console-ink); }
 .plaza-offer {
@@ -2251,7 +2251,23 @@ a.dash-row:hover b { color:var(--console-accent); }
 .plaza-identity p { margin-top:5px; color:var(--console-muted); }
 .plaza-group,.plaza-price { margin-top:28px; }
 .plaza-group>.plaza-label { margin:0 12px 10px; }
-.plaza-current { padding:10px 12px; border-radius:9px; border:1px solid color-mix(in srgb,var(--console-ink) 24%,transparent); background:var(--plaza-hover); gap:6px 12px; justify-content:space-between; flex-wrap:wrap; }
+.plaza-choices { display:grid; gap:3px; }
+.plaza-current {
+  padding:10px 12px; border-radius:9px; border:1px solid transparent; gap:4px 12px; cursor:pointer;
+  min-height:44px;
+}
+.plaza-current:hover,.plaza-current.is-selected { background:var(--plaza-hover); }
+.plaza-current.is-selected { border-color:color-mix(in srgb,var(--console-ink) 24%,transparent); }
+.plaza-current input { flex:none; width:16px; height:16px; margin:0; accent-color:var(--console-ink); cursor:pointer; }
+.plaza-current:has(input:focus-visible) { outline:2px solid var(--console-accent); outline-offset:1px; }
+.plaza-current small { font-size:13px; color:var(--console-muted); white-space:nowrap; }
+.plaza-current>span:last-child { margin-left:auto; font-variant-numeric:tabular-nums; white-space:nowrap; }
+@container plaza-sheet (max-width:480px) {
+  .plaza-current { display:grid; grid-template-columns:16px minmax(0,1fr) auto; padding:9px 6px; column-gap:8px; }
+  .plaza-current small { grid-column:2; }
+  .plaza-current>span:last-child { grid-column:3; grid-row:1/3; }
+  .plaza-current>span.plaza-offer { flex-wrap:wrap; max-width:95px; justify-content:end; }
+}
 .plaza-description { align-items:flex-start; margin:12px 14px 0; gap:12px; font-size:13px; color:var(--console-secondary); line-height:1.65; }
 .plaza-notice { white-space:pre-wrap; }
 .plaza-description + .plaza-description { margin-top:4px; }
@@ -2373,6 +2389,15 @@ a.dash-row:hover b { color:var(--console-accent); }
 .market-state[data-level=ok] { color:var(--console-positive); }
 .market-state:is([data-level=failed],[data-level=empty]) { color:var(--console-negative); }
 .market-state[data-level=slow],.market-notice { color:var(--console-warning); font-size:12px; }
+.monitor-progress {
+  display:flex; align-items:center; gap:8px 16px; flex-wrap:wrap; padding:12px 18px;
+  border:1px solid var(--console-line); border-radius:12px; background:var(--console-surface);
+  font-size:14px; color:var(--console-ink); font-variant-numeric:tabular-nums;
+}
+.monitor-progress progress { flex:1 1 90px; min-width:60px; height:8px; border:0; border-radius:4px; overflow:hidden; accent-color:var(--console-accent); }
+.monitor-progress progress::-webkit-progress-bar { background:var(--console-accent-soft); }
+.monitor-progress progress::-webkit-progress-value { background:var(--console-accent); }
+.monitor-progress span:last-child { color:var(--console-secondary); }
 .monitor-layout {display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:var(--ui-space)}
 .monitor-settings {display:flex;flex-direction:column;gap:16px;font-size:14px;color:var(--console-ink)}
 .monitor-settings h2,.monitor-report h2 {font-size:18px;margin:0;font-weight:600}
@@ -3899,7 +3924,7 @@ html.dark .channel-board-rate [data-level=good] { color:#54df68; }
 .model-directory .md-price > span { color:var(--console-muted); white-space:nowrap; }
 .model-directory tr:hover .md-price { background:transparent; }
 .model-directory .md-prices:hover .md-price strong { color:var(--console-accent); }
-.model-directory .md-col-routes a { display:block; width:fit-content; font-size:12px; }
+.model-directory .md-col-updated { font-variant-numeric:tabular-nums; }
 .model-directory .md-actions { display:flex; align-items:center; gap:8px; white-space:nowrap; }
 .model-directory .md-actions .md-link { display:inline-flex; align-items:center; gap:3px; min-height:32px; }
 .model-directory :is(a,.md-mode,.md-link):hover { text-decoration:underline; text-underline-offset:3px; }
@@ -3932,12 +3957,11 @@ html.dark .channel-board-rate [data-level=good] { color:#54df68; }
   .model-directory .md-table tr .md-col-move { grid-column:1; grid-row:1; padding:0; }
   .model-directory .md-table tr .md-col-model { grid-column:2; grid-row:1; }
   .model-directory .md-table .md-col-state { grid-column:3; grid-row:1; }
-  .model-directory .md-table tr td:is(.md-col-mode,.md-col-provider,.md-col-revision,.md-col-routes) { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; }
-  .model-directory .md-table tr td:is(.md-col-mode,.md-col-provider,.md-col-revision)::before { content:attr(data-label); color:var(--console-muted); font-size:12px; }
+  .model-directory .md-table tr td:is(.md-col-mode,.md-col-provider,.md-col-revision,.md-col-updated) { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; }
+  .model-directory .md-table tr td:is(.md-col-mode,.md-col-provider,.md-col-revision,.md-col-updated)::before { content:attr(data-label); color:var(--console-muted); font-size:12px; }
   .model-directory .md-table .md-col-actions { position:static; box-shadow:none; border-top:1px solid var(--console-rule); padding-top:6px; }
   .model-directory .md-actions { justify-content:space-around; }
   .model-directory .md-actions .md-link { min-height:38px; padding-inline:4px; }
-  .model-directory .md-col-routes small { max-width:100%; }
 }
 @container model-directory (max-width:500px) {
   .model-directory .md-stats { gap:8px; }

@@ -133,14 +133,27 @@ pub(crate) struct Monitor {
 }
 #[derive(Default)]
 struct State {
-    running: bool,
+    progress: Option<Progress>,
     next: i64,
     last: HashMap<Pair, i64>,
 }
+#[derive(Clone, Copy, serde::Serialize)]
+struct Progress {
+    completed: usize,
+    total: usize,
+    manual: bool,
+}
 struct Round(Arc<Monitor>);
+impl Round {
+    fn completed(&self) {
+        if let Some(progress) = &mut self.0.state.lock().unwrap().progress {
+            progress.completed += 1;
+        }
+    }
+}
 impl Drop for Round {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().running = false;
+        self.0.state.lock().unwrap().progress = None;
     }
 }
 pub fn config(c: &Connection) -> Result<Value> {
@@ -382,14 +395,18 @@ pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
             }
             let mut s = m.state.lock().unwrap();
             let at = now();
-            if s.running || (!manual && s.next > at) {
+            if s.progress.is_some() || (!manual && s.next > at) {
                 return Ok(None);
             }
             let pairs = s.due(c, &cfg, selected(c, &cfg)?, at, manual)?;
             if pairs.is_empty() && !manual {
                 return Ok(None);
             }
-            s.running = true;
+            s.progress = Some(Progress {
+                completed: 0,
+                total: pairs.len(),
+                manual,
+            });
             drop(s);
             Ok(Some((Round(m), pairs, cfg)))
         })
@@ -399,12 +416,12 @@ pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
     };
     let worker = app.clone();
     tokio::spawn(async move {
-        let _guard = guard;
         futures_util::stream::iter(pairs)
             .for_each_concurrent(4, |(ch, name)| async {
                 if let Err(e) = gateway::probe(&worker, ch, name, &cfg).await {
                     eprintln!("Probe failed: {e}");
                 }
+                guard.completed();
             })
             .await;
         if let Err(e) = worker
@@ -685,17 +702,22 @@ pub fn user(app: &App, c: &Connection, u: &Value) -> Result<Value> {
     Ok(json!({"interval":cfg["interval"],"rows":items,"summary":summary}))
 }
 pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> Result<Value> {
-    let running = app.monitor.state.lock().unwrap().running;
     match (cx.method.as_str(), path) {
-        ("GET", ["categories"]) => categories::get(c),
-        ("PUT", ["categories"]) => categories::save(c, &cx.body),
+        ("GET", ["categories"]) => return categories::get(c),
+        ("PUT", ["categories"]) => return categories::save(c, &cx.body),
+        _ => {}
+    }
+    let progress = app.monitor.state.lock().unwrap().progress;
+    match (cx.method.as_str(), path) {
         ("GET", ["settings"]) => read_snapshot(c, |c| {
             let cfg = config(c)?;
             let list = targets(c)?
                 .into_iter()
                 .map(|(name, chs)| json!({"model":name,"channels":chs,"default":true}))
                 .collect::<Vec<_>>();
-            Ok(json!({"settings":cfg,"running":running,"targets":list}))
+            Ok(
+                json!({"settings":cfg,"running":progress.is_some(),"progress":progress,"targets":list}),
+            )
         }),
         ("PUT", ["settings"]) => {
             let value = write(c, |tx| save(tx, uid, &cx.body))?;
@@ -726,7 +748,9 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
                 };
                 items.push(row);
             }
-            Ok(json!({"interval":cfg["interval"],"running":running,"rows":items}))
+            Ok(
+                json!({"interval":cfg["interval"],"running":progress.is_some(),"progress":progress,"rows":items}),
+            )
         }),
         _ => Err(Error::missing()),
     }

@@ -138,12 +138,15 @@ fn same_members(expected: &Value, stored: &Value) -> bool {
 // The list decodes supported_models, whereas the write snapshot reads the
 // stored JSON. Hash the same configuration on both paths before adding any
 // presentation fields or live inventory counts.
-fn group_version(group: &Value, rates: &Value, notice: &Value) -> String {
+fn group_version(group: &Value, rates: &Value, notice: &Value, line: &Value) -> String {
     let mut config = group.clone();
     config["supported_models"] = decode(&group["supported_models"], json!([]));
     config["user_rates"] = rates.clone();
     if !text(notice).is_empty() {
         config["plaza_notice"] = notice.clone();
+    }
+    if !text(line).is_empty() {
+        config["plaza_line"] = line.clone();
     }
     privacy::digest(&config.to_string())
 }
@@ -154,6 +157,7 @@ fn stored_group_version(c: &Connection, group: &Value) -> Result<String> {
         group,
         &user_rates(c, id)?,
         &plaza_notice(c, id)?,
+        &setting(c, &format!("group_plaza_line:{id}"), json!(""))?,
     ))
 }
 
@@ -163,18 +167,19 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
         let rules = channels::policies(c)?;
         let mut rates = BTreeMap::new();
         let mut notices = BTreeMap::new();
+        let mut lines = BTreeMap::new();
         for setting in rows(
             c,
             "SELECT g.id,s.key,s.value FROM groups g JOIN settings s
-             ON s.key IN ('group_user_rates:'||g.id,'group_plaza_notice:'||g.id)",
+             ON s.key IN ('group_user_rates:'||g.id,'group_plaza_notice:'||g.id,'group_plaza_line:'||g.id)",
             [],
         )? {
             let value =
                 serde_json::from_str(text(&setting["value"])).map_err(|_| Error::internal())?;
-            let map = if text(&setting["key"]).starts_with("group_plaza_notice:") {
-                &mut notices
-            } else {
-                &mut rates
+            let map = match text(&setting["key"]).split(':').next() {
+                Some("group_plaza_notice") => &mut notices,
+                Some("group_plaza_line") => &mut lines,
+                _ => &mut rates,
             };
             map.insert(int(&setting["id"]), value);
         }
@@ -202,8 +207,10 @@ fn group_inventory(c: &Connection, cx: &Call, path: &[&str]) -> Result<Value> {
             let gid = int(&g["id"]);
             let overrides = rates.remove(&gid).unwrap_or_else(|| json!({}));
             let notice = notices.remove(&gid).unwrap_or_else(|| json!(""));
-            g["config_version"] = json!(group_version(g, &overrides, &notice));
+            let line = lines.remove(&gid).unwrap_or_else(|| json!(""));
+            g["config_version"] = json!(group_version(g, &overrides, &notice, &line));
             g["plaza_notice"] = notice;
+            g["plaza_line"] = line;
             g["account_channels"] = json!(counts.remove(&gid).unwrap_or_default());
             g["user_rates"] = overrides;
             g["key_user_ids"] = decode(&g["key_user_ids"], json!([]));
@@ -318,10 +325,11 @@ pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Re
                     tx.execute("DELETE FROM model_pricing WHERE group_id=?", [*id])?;
                     let gid = int(&g["id"]);
                     tx.execute(
-                        "DELETE FROM settings WHERE key IN (?,?)",
+                        "DELETE FROM settings WHERE key IN (?,?,?)",
                         [
                             format!("group_user_rates:{gid}"),
                             format!("group_plaza_notice:{gid}"),
+                            format!("group_plaza_line:{gid}"),
                         ],
                     )?;
                     tx.execute("DELETE FROM groups WHERE id=?", [*id])?;
@@ -486,19 +494,25 @@ pub(crate) fn groups(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Re
         };
         bind_accounts(tx, id, &cx.body)?;
         set_rates(tx, id, &cx.body)?;
-        if let Some(notice) = cx.body.get("plaza_notice") {
-            let notice = notice
+        for (field, label, limit) in [
+            ("plaza_notice", "模型广场提示", 500),
+            ("plaza_line", "广场线路", 60),
+        ] {
+            let Some(value) = cx.body.get(field) else {
+                continue;
+            };
+            let value = value
                 .as_str()
-                .ok_or_else(|| Error::bad("模型广场提示须为文本"))?
+                .ok_or_else(|| Error::bad(format!("{label}须为文本")))?
                 .trim();
-            if notice.chars().count() > 500 {
-                return Err(Error::bad("模型广场提示最多 500 个字符"));
+            if value.chars().count() > limit {
+                return Err(Error::bad(format!("{label}最多 {limit} 个字符")));
             }
-            let key = format!("group_plaza_notice:{id}");
-            if notice.is_empty() {
+            let key = format!("group_{field}:{id}");
+            if value.is_empty() {
                 tx.execute("DELETE FROM settings WHERE key=?", [key])?;
             } else {
-                put_setting(tx, &key, &json!(notice))?;
+                put_setting(tx, &key, &json!(value))?;
             }
         }
         let mut result = json!({"ok":true,"id":id});

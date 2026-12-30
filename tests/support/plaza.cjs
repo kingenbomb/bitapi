@@ -17,10 +17,10 @@ module.exports = async function verifyPlaza(root) {
     const result=await loader();
     apply?.(result);
   }}),
-    api:async()=>({data,show_status:true,price_access:'visible'})});
+    api:async()=>({groups:[{group:'公开',group_id:1,data,show_status:true,price_access:'visible'}],show_status:true,price_access:'visible'})});
   const source = read('portal-pages.js');
   const body = source.slice(source.indexOf('  const Plaza = {'),source.indexOf('  /* ---- 在线体验 ----'));
-  const p = vm.runInContext(body+'\nPlaza.setup({})',ctx);
+  const p = vm.runInContext(body+'\nPlaza.setup({requestedView:"card"})',ctx);
   await p.reload();
   const names = ()=>Array.from(p.list.value,p.modelPath);
   p.toggle('channel','west');

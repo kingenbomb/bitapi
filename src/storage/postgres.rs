@@ -182,6 +182,14 @@ impl Pg {
             TransactionMode::Snapshot => {
                 return self.start("BEGIN ISOLATION LEVEL REPEATABLE READ");
             }
+            // Category edits only change one display setting. Keep group and channel
+            // configuration stable, but allow concurrent payer settlements. Read
+            // the version after taking lock 4 so competing editors see the winner.
+            TransactionMode::ChannelCategories => {
+                return self.start(&format!(
+                    "BEGIN ISOLATION LEVEL READ COMMITTED; SELECT {SHARED_BUSINESS_LOCK}; SELECT pg_advisory_xact_lock(186699102,4)"
+                ));
+            }
             // Acquire before touching any account row. The statement trigger
             // for direct updates can reacquire this same transaction lock.
             TransactionMode::AccountUpdate => {

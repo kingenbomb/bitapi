@@ -275,6 +275,9 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
             } else {
                 None
             };
+            if team.is_none() && cx.query("scope") == "public" {
+                return catalog::plaza(app, c, u);
+            }
             catalog::public(app, c, u, team.as_ref(), cx.query("previous_model"))
         }
         ("GET", ["media", "models"]) => Ok(json!({"items":catalog::media(c,u)?})),

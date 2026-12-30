@@ -1002,7 +1002,7 @@
 
   const NEW_GROUP = () => ({ name: "", rate_multiplier: 1, user_rates:{}, key_access:"exclusive", key_user_ids:[], account_ids:[],
     status: "disabled", billing_policy: "balance", concurrency_limit: 0, daily_limit: 0, weekly_limit: 0,
-    monthly_limit: 0, limit_unit: "requests", notes: "", plaza_notice: "" });
+    monthly_limit: 0, limit_unit: "requests", notes: "", plaza_line: "", plaza_notice: "" });
 
   async function adminGroups() {
     const { groups } = await api("GET", "/admin/groups");
@@ -1020,6 +1020,7 @@
       const show = ref(false);
       const busy = ref(false);
       const g = reactive(NEW_GROUP());
+      const plazaLines = computed(() => [...new Set(rows.value.filter(r => r.key_access === "public" && r.plaza_line).map(r => r.plaza_line))]);
       const modes=[{label:"公开",value:"public"},{label:"专属",value:"exclusive"}];
       const states=[{label:"已启用",value:"active"},{label:"已停用",value:"disabled"}];
       const panel=ref("edit"), grantPage=ref(1), grantSearch=ref("");
@@ -1199,6 +1200,7 @@
           monthly_limit: row.monthly_limit || 0,
           limit_unit: row.limit_unit || "requests",
           notes: row.notes || "",
+          plaza_line: row.plaza_line || "",
           plaza_notice: row.plaza_notice || "",
         });
         copiedFrom.value="";
@@ -1231,6 +1233,10 @@
           body.expected_user_rates=row.user_rates;
         }else{
           if(!g.name.trim())return msg.warning("请填写分组名");
+          if(g.key_access==="public"){
+            body.plaza_line=g.plaza_line.trim();
+            if(Array.from(body.plaza_line).length>60)return msg.warning("广场线路最多 60 个字符");
+          }
           Object.assign(body,{
             name:g.name.trim(), status:g.status, key_access:g.key_access,
             expected_key_user_ids:row?.key_user_ids||[],
@@ -1277,7 +1283,7 @@
         { key:"status",placeholder:"全部状态",options:states },
         { key:"billing_policy",placeholder:"计费策略",options:POLICY_OPTS,read:r=>r.billing_policy || "free" },
       ];
-      const searchText=r=>[r.name,"#"+r.id,r.notes,r.plaza_notice,...Object.keys(r.account_channels||{})].join(" ");
+      const searchText=r=>[r.name,"#"+r.id,r.notes,r.key_access==="public"?r.plaza_line:"",r.plaza_notice,...Object.keys(r.account_channels||{})].join(" ");
       const accountSummary=r=>{
         const list=Object.entries(r.account_channels||{});
         const count=list.reduce((total,[,n])=>total+n,0);
@@ -1310,7 +1316,7 @@
           {label:"专属倍率",short:"倍率",run:()=>openEdit(r,"rates")},
         ])),width:"246px" },
       ];
-      return Object.assign({ rows, cols, filters, searchText, show, busy, g, editing, submit,
+      return Object.assign({ rows, cols, filters, searchText, show, busy, g, plazaLines, editing, submit,
         openNew, close, copiedFrom, conflict, reloadEditor, channel, channelOptions, selecting, pickChannel, unbinding, rateOptions, rateRows, addRate, removeRate,
         panel, openEdit, editorTitle, saveLabel, target, states, grantOptions, grantPage, grantSearch, grantSize, visibleMembers, members,
         addUser, revokeUser, POLICY_OPTS, modes,accounts,users,linking,readError,readBindings,bound,focus }, s);
@@ -1323,7 +1329,7 @@
   <n-button type="primary" @click="openNew()">＋ 新建分组</n-button>
 </AdminIntro>
 <AdminList class="group-directory" title="全部分组" :rows="rows" :columns="cols" :filters="filters" :search-text="searchText"
-  placeholder="搜索名称、编号、说明或渠道" empty="暂无分组">
+  placeholder="搜索名称、编号、说明、线路或渠道" empty="暂无分组">
   <template #summary>
     <span>公开 <b>{{ rows.filter(r => r.key_access==='public').length }}</b></span>
     <span>专属 <b>{{ rows.filter(r => r.key_access==='exclusive').length }}</b></span>
@@ -1350,7 +1356,7 @@
     <n-pagination v-if="members.length>grantSize" v-model:page="grantPage" simple :item-count="members.length" :page-size="grantSize"/>
   </section>
   <template v-if="panel==='edit'">
-  <n-alert v-if="copiedFrom" type="info" :show-icon="false">已复制「{{copiedFrom}}」的可见范围、计费策略和限额。副本默认停用，请重新绑定账号并设置授权、专属价格和广场提示。</n-alert>
+  <n-alert v-if="copiedFrom" type="info" :show-icon="false">已复制「{{copiedFrom}}」的可见范围、计费策略和限额。副本默认停用，请重新绑定账号并设置授权、专属价格和广场展示信息。</n-alert>
   <section class="ae-block">
     <h3>基本信息</h3>
     <div class="ae-grid">
@@ -1365,11 +1371,18 @@
         <n-button text @click="revokeUser(target)">移除</n-button>
       </div>
       <label class="ae-full">分组说明<n-input v-model:value="g.notes" placeholder="选填，方便在后台区分不同用途"/></label>
+      <label v-if="g.key_access==='public'" class="ae-full">广场线路
+        <n-input v-model:value="g.plaza_line" :maxlength="60" show-count
+          :count-graphemes="text => Array.from(text).length" :input-props="{'aria-label':'广场线路',list:'group-plaza-lines'}"
+          placeholder="选填，留空按分组名独立展示"/>
+        <datalist id="group-plaza-lines"><option v-for="line in plazaLines" :key="line" :value="line"></option></datalist>
+        <small>线路名对游客可见。多个公开分组填写同一线路名，用户就能在该线路下切换分组。</small>
+      </label>
       <label class="ae-full">模型广场提示
         <n-input v-model:value="g.plaza_notice" type="textarea" :rows="2" :maxlength="500" show-count
           :count-graphemes="text => Array.from(text).length" :input-props="{'aria-label':'模型广场提示'}"
           placeholder="选填，可说明适用模型、峰值并发或使用建议"/>
-        <small>在模型广场的分组名称下方显示，仅本组用户可见。清空后保存即可移除。</small>
+        <small>{{g.key_access==='public'?'登录用户在模型广场选中该分组后可见。':'专属分组不在公开线路中展示。'}}清空后保存即可移除。</small>
       </label>
     </div>
   </section>
@@ -1628,7 +1641,7 @@
         {key:"price",title:"调用价格",width:302},
         {key:"provider",title:"原厂",width:120},
         {key:"revision",title:"版本",width:76},
-        {key:"routes",title:"渠道与 Key",width:140},
+        {key:"updated",title:"更新时间",width:176},
         {key:"actions",title:"操作",width:182},
       ],["move","model","actions"]));
       const modeLabel = (p,routes=[]) => {
@@ -1982,7 +1995,7 @@
         (p.model_pattern ? " · " + p.model_pattern : "");
       return { data, group, q, gid, provider, providers, rulesOpen, rulesEditor, closeRules, state, page, states, colors, counts, stateOpts, showTask, filtered, rows,
         viewing, detail, moreActions, act, MODE, removal, confirmRemoval,
-        directory, overview, grid, batching, toolsOpen, modeLabel, priceChips, openPrice, reordering, moveModel, stepModel,
+        directory, overview, grid, batching, toolsOpen, absTime, modeLabel, priceChips, openPrice, reordering, moveModel, stepModel,
         adjacent, moveOptions, drag, dropAt, startDrag, markDrop, dropModel, endDrag,
         draft,saving,edit,save,toggle,remaining,adminLink,rateText,source,select,POLICY,applyOfficial,
         tariff,priceModeOptions,priceChanged,priceExpanded,modelChoices,extraModels,priceModels,updatePriceModels,pastePriceModels,
@@ -2109,12 +2122,7 @@
               </template>
               <span v-else-if="col.key==='provider'" class="md-provider" :title="r.provider">{{r.provider||'—'}}</span>
               <template v-else-if="col.key==='revision'">{{r.revision?'v'+r.revision:'—'}}</template>
-              <template v-else-if="col.key==='routes'">
-                <button type="button" class="md-link" :disabled="busy" :aria-label="'渠道与 Key '+r.model" @click="edit(r,'routes')">{{r.routes.length?r.routes.filter(a=>a.active).length+' / '+r.routes.length+' 条启用':'绑定渠道'}}</button>
-                <small v-if="r.routes.length" :title="r.routes.map(a=>a.name).join(' · ')">{{r.routes.slice(0,3).map(a=>a.name).join(' · ')}}</small>
-                <a v-if="r.account_issue" :href="r.account_issue==='pending'?adminLink('pool',{channel:r.routes.length===1?r.routes[0].name:null}):adminLink('groups',{edit:gid})">{{r.account_issue==='pending'?'账号已停用或待检':'检查绑定账号与映射'}}</a>
-                <a :href="adminLink('logs',{model:r.model,group_id:gid,hours:168})">近 7 天调用</a>
-              </template>
+              <span v-else-if="col.key==='updated'" title="当前模型版本的保存时间">{{absTime(r.updated_at)}}</span>
               <div class="md-actions" v-else>
                 <button class="md-link" type="button" :disabled="busy" :aria-label="'详情 '+r.model" @click="viewing=r.model"><Ic name="eye" :size="16"/>详情</button>
                 <button class="md-link" type="button" :disabled="busy" :aria-label="'编辑 '+r.model" @click="edit(r)"><Ic name="pencil" :size="15"/>编辑</button>
@@ -2160,6 +2168,7 @@
         <span>{{a.active?'已启用':a.online?'本组不可用':'渠道停用'}} · 优先级 {{a.priority}}</span>
       </div>
       <p v-if="!detail.routes.length">尚未绑定渠道</p>
+      <a v-if="detail.account_issue" :href="detail.account_issue==='pending'?adminLink('pool',{channel:detail.routes.length===1?detail.routes[0].name:null}):adminLink('groups',{edit:gid})">{{detail.account_issue==='pending'?'账号已停用或待检':'检查绑定账号与映射'}}</a>
       <n-space>
         <n-button secondary size="small" :disabled="busy" @click="edit(detail,'routes')">渠道与 Key</n-button>
         <n-button secondary size="small" :disabled="busy" @click="edit(detail,'groups')">分组开关</n-button>
@@ -9771,7 +9780,7 @@
       const apply = data => {
         auto.value = data.categories === null;
         categories.value = data.categories || [];
-        options.value = data.options;
+        if (data.options) options.value = data.options;
         version.value = data.version;
         original.value = JSON.stringify(data.categories);
         conflict.value = false;
@@ -9848,7 +9857,10 @@
         if (busy.value || conflict.value || !dirty.value || issue.value) return;
         saving.value = true; problem.value = "";
         try {
-          apply(await api("PUT", path, {categories:payload.value,version:version.value}));
+          const saved = await api("PUT", path, {categories:payload.value,version:version.value,include_options:false},
+            {timeout:15000,timeoutMessage:"保存结果未确认，草稿已保留，请重新读取核对。"});
+          if (!saved.version) throw Error("保存结果未确认，草稿已保留，请重新读取核对。");
+          apply(saved);
           msg.success("渠道状态分类已保存");
         } catch (e) {
           conflict.value = e.status === 409;
@@ -9935,6 +9947,11 @@
     components: { Load, AdminIntro, ChannelCategories, Ic: P.Ic },
     setup() {
       const editingCategories = ref(false);
+      const starting = ref(false), progress = ref(null), pollError = ref("");
+      const readProgress = report => {
+        running.value = !!report.running;
+        progress.value = report.running ? report.progress : null;
+      };
       const config = ref(null), targets = ref([]), latest = ref([]), original = ref("");
       const busy = ref(false), running = ref(false), error = ref(""), search = ref(""), page = ref(1);
       // 可编辑行不把任意模型名用作响应式对象的属性。旧接口写入的非整分钟值原样保留。
@@ -9958,20 +9975,22 @@
         if (disposed) return;
         const current = invalidate();
         try {
-          const report = await api("GET","/admin/model-status");
+          const report = await api("GET","/admin/model-status",undefined,{timeout:15000,timeoutMessage:"读取检测进度超时。"});
           if (current !== revision) return;
           latest.value = report.rows;
-          running.value = report.running;
+          pollError.value = "";
+          readProgress(report);
           if (running.value) timer = setTimeout(results, 4000);
         } catch (e) {
           if (current !== revision) return;
-          error.value = e.message; running.value = false;
+          pollError.value = e.message;
+          if (running.value) timer = setTimeout(results, 6000);
         }
       };
       const state = useFetch(() => api("GET","/admin/model-status/settings"), data => {
         acceptSettings(data.settings,true);
         targets.value = data.targets;
-        running.value = data.running;
+        readProgress(data);
         results();
       });
       Vue.onUnmounted(()=>{ disposed=true; invalidate(); });
@@ -10066,7 +10085,7 @@
         return "";
       });
       const save = async () => {
-        if(busy.value || issue.value) return;
+        if(busy.value || starting.value || issue.value) return;
         const submitted = snapshot();
         const model_intervals = Object.fromEntries(customIntervals.value.map(row =>
           [row.model,row.minutes === null ? row.seconds : Number(row.minutes) * 60]));
@@ -10081,18 +10100,21 @@
         finally {busy.value=false;}
       };
       const run = async () => {
-        if(dirty.value || !config.value?.enabled || running.value || busy.value) return;
+        if(dirty.value || !config.value?.enabled || !selected.value.length || running.value || starting.value || busy.value) return;
         const current = invalidate();
-        running.value=true;error.value="";
+        starting.value=true; error.value="";
         try {
-          const r=await api("POST","/admin/model-status/run",{});
+          const r=await api("POST","/admin/model-status/run",{},
+            {timeout:15000,timeoutMessage:"启动结果未确认，请先查看检测进度。"});
           if (current !== revision) return;
-          msg.info(r.started?"已开始检测":"检测正在进行");
-          timer=setTimeout(results,2000);
+          running.value=true;
+          msg.info(r.started?"已开始检测":"已有检测在进行");
+          results();
         } catch(e) {
           if (current !== revision) return;
-          running.value=false;error.value=e.message;
-        }
+          error.value=e.message;
+          results();
+        } finally { starting.value=false; }
       };
       const rows=computed(()=>{
         const enabled=new Set(selected.value.map(r=>r.model));
@@ -10106,7 +10128,7 @@
       watch(search,()=>{ page.value=1; });
       const intervals=[5,10,15,30,60,120,360,720,1440].map(n=>({value:n*60,label:n<60?n+" 分钟":n/60+" 小时"}));
       const periods=[7,14,30,60,90].map(n=>({value:n,label:"近 "+n+" 天"}));
-      return {editingCategories,config,dirty,busy,running,issue,problem:error,save,run,changeScope,selected,choices,intervals,
+      return {editingCategories,config,dirty,busy,running,starting,progress,pollError,results,issue,problem:error,save,run,changeScope,selected,choices,intervals,
         intervalLabel,customIntervals,intervalOptions,addInterval,removeInterval,validMinutes,
         modelSearch,modelFilter,modelFilters,modelPage,modelRows,matched,activeMatches,pairCount,setModels,
         batchMinutes,batchValid,applyBatch,staleModels,clearStale,invalidInterval,locateInterval,
@@ -10117,15 +10139,23 @@
   <n-button @click="editingCategories=true">渠道状态分类</n-button>
   <a class="admin-link-btn" href="#/plaza?view=health">查看广场监测</a>
   <n-popconfirm @positive-click="run" positive-text="开始检测">
-    <template #trigger><n-button secondary :loading="running" :disabled="dirty||!config?.enabled||!selected.length||busy">立即检测</n-button></template>
+    <template #trigger><n-button secondary :loading="starting" :disabled="running||dirty||!config?.enabled||!selected.length||busy">立即检测</n-button></template>
     将请求已保存的监测模型，可能产生上游费用。确认开始吗？
   </n-popconfirm>
-  <n-button type="primary" @click="save" :disabled="!dirty||!!issue" :loading="busy">保存设置</n-button>
+  <n-button type="primary" @click="save" :disabled="starting||!dirty||!!issue" :loading="busy">保存设置</n-button>
 </AdminIntro>
 <ChannelCategories v-if="editingCategories" @close="editingCategories=false"/>
 <Load :loading="loading" :error="error" :on-retry="reload">
   <div class="console-page-stack" v-if="config">
     <n-alert v-if="problem||issue" type="error">{{problem||issue}}</n-alert>
+    <div v-if="running" class="monitor-progress" role="status">
+      <span>{{progress ? (progress.manual?'手动检测':'定时检测') : '后台检测'}}{{progress && progress.completed===progress.total ? ' · 正在整理结果' : '进行中'}}</span>
+      <template v-if="progress?.total">
+        <progress :value="progress.completed" :max="progress.total" aria-label="本轮检测进度"></progress>
+        <span>{{progress.completed}} / {{progress.total}} 项已完成</span>
+      </template>
+    </div>
+    <n-alert v-if="pollError" type="warning">{{pollError}} <n-button text @click="results">重新获取进度</n-button></n-alert>
     <div class="monitor-layout">
       <section class="console-panel monitor-settings">
         <h2>检测策略</h2>
@@ -10221,7 +10251,7 @@
           </p>
           <p v-else aria-live="polite">{{dirty?'有未保存的更改':'已保存'}} · {{customIntervals.length}} 个单独间隔</p>
         </div>
-        <n-button type="primary" @click="save" :disabled="!dirty||!!issue" :loading="busy">保存设置</n-button>
+        <n-button type="primary" @click="save" :disabled="starting||!dirty||!!issue" :loading="busy">保存设置</n-button>
       </footer>
     </section>
     <section class="console-panel monitor-report">
