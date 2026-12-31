@@ -104,6 +104,7 @@ impl Db {
                 c.prepare(sql)?;
             }
             write(&c, |tx| {
+                schema::install_books(tx)?;
                 for (table, columns) in schema::legacy_columns(tx.is_postgres()) {
                     let sql = if tx.is_postgres() {
                         format!(

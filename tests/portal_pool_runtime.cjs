@@ -189,6 +189,8 @@ const renderer = V.createRenderer({
   parentNode: n => n.parent, nextSibling: n => n.parent?.children[n.parent.children.indexOf(n) + 1] || null,
 });
 const app = renderer.createApp(component);
+const segmentSource = shared.slice(shared.indexOf("  const RubberSegment ="), shared.indexOf("  window.BitPortal = {"));
+app.component("RubberSegment", vm.runInContext(segmentSource + "\nRubberSegment", context));
 for (const name of new Set((component.template.match(/<n-[a-z-]+/g) || []).map(x => x.slice(1)))) {
   const pascal = name.split("-").map(s => s[0].toUpperCase() + s.slice(1)).join("");
   app.component(name, naive[pascal]);
@@ -596,6 +598,12 @@ const textOf = n => n.text + n.children.map(textOf).join(" ");
   assert(textOf(target).includes("Hello from the selected model!"));
   assert.equal(calls.find(call => /\/accounts\/\d+\/test$/.test(call.url)).body.model, "manual-fixture-model");
   assert.equal(calls.find(call => /\/accounts\/\d+\/test$/.test(call.url)).options.timeout, 35000);
+  assert.equal(instance.detail.tab, "stats");
+  const testsTab = nodesOf(target).find(n => n.type === "button" && textOf(n).trim() === "测试与计划");
+  testsTab.props.onClick();
+  await V.nextTick();
+  assert.equal(instance.detail.tab, "tests");
+  assert.equal(testsTab.props["aria-pressed"], true);
   for (const reopen of [false, true]) {
     const oldHistory = Promise.withResolvers();
     nextHistory = oldHistory.promise;

@@ -237,10 +237,10 @@
       <span v-else-if="data" class="rs-state" :class="{'is-live':latest && !paused && !error && !stale}">
         {{paused?'已暂停':error || stale || !latest?'等待更新':'每 '+data.interval_secs+' 秒刷新'}} · {{resolution}}
       </span>
-      <div class="rubber-segment rs-ranges" role="group" aria-label="趋势时间范围">
+      <RubberSegment class="rs-ranges" label="趋势时间范围">
         <button v-for="item in windows" :key="item.key" type="button"
           :aria-pressed="range===item" @click="switchRange(item)">{{item.label}}</button>
-      </div>
+      </RubberSegment>
     </header>
     <div v-if="!latest" class="rs-empty" role="status">
       {{error?'暂无可用读数，请点击刷新。':!data?'正在读取服务器资源…':'等待首次采样'}}

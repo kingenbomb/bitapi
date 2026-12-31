@@ -142,12 +142,8 @@ html:not(.dark) :is(.management-shell,.management-sidebar) {
 #management-actions:empty { display:none; }
 #management-actions > * { max-width:100%; }
 .management-sections { display:flex; align-items:flex-start; gap:10px; margin-bottom:var(--ui-space); }
-.management-sections .rubber-segment { background:var(--console-rule); border-radius:16px; }
-.management-sections .rubber-segment > button { min-height:34px; padding:6px 14px; font-size:14px; border-radius:12px; }
-.management-sections .rubber-segment > button[aria-pressed=true]:before {
-  box-shadow:0 1px 3px rgb(23 33 49 / 12%); background:var(--console-surface);
-}
-.management-sections .rubber-segment > button[aria-pressed=true] { color:var(--console-accent); font-weight:600; }
+.management-sections .rubber-segment > button { min-height:34px; padding:6px 14px; font-size:14px; }
+.management-sections .rubber-segment > button[aria-pressed=true] { color:var(--console-accent); }
 .management-current {
   display:flex; align-items:center; gap:8px; min-height:44px; width:100%; padding:8px 12px;
   border:1px solid var(--console-line); border-radius:8px; background:var(--console-surface);

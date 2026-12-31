@@ -140,6 +140,8 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 
 ## 控制台模块与静态资源
 
+将[记账与利润](operations.md#记账与利润)、[功能开关](operations.md#发布与可见范围)的后端与 `portal.html`、`portal-app.js`、完整静态资源一同发布。升级后重新加载设置页再保存，旧页面缺少新增开关会收到 409。核对系统设置的分段菜单、确认框和控制台入口。
+
 升级模型广场和渠道状态时同步发布程序、`portal.html`、`portal-app.js` 与完整 `static` 目录。服务启动时为 `model_status` 补齐可空列 `input_tokens` 和 `cache_read_tokens`，历史样本缺失的读数保持 `NULL`，不补零。广场线路、渠道状态分类与独立探测间隔沿用现有设置存储，无需建表。未配置时按分组名展示线路，渠道状态按供应商自动归类，沿用原检测间隔。PostgreSQL 保存分类时使用共享业务锁和独立的分类事务锁，取锁后校验版本，其他用户的用量结算可并行。登录后核对 `/portal#/plaza` 的公开分组、线路价格和 `/portal#/status` 的历史样本。不要用生产「立即检测」做发布自检。
 
 分模型缓存探测需同步发布服务、`portal-admin.js` 和 `portal-console.css`。沿用现有设置表保存 `plaza_monitor` 配置及 `plaza_monitor_cache_runs` 调度时间，无需迁移历史数据。升级后默认不附加探测。保存设置并重载页面，核对独立间隔、提示词及监测范围。
@@ -226,6 +228,8 @@ Compose 使用 `json-file`，每个容器单档 10 MiB，最多 3 档，新配�
 3. 核对插件运行环境、密钥文件权限和备份目录。匿名入口与访问控制见[运维手册](operations.md)。
 
 ## 升级与恢复
+
+升级前备份并验证主库。SQLite 和 PostgreSQL 启动时自动创建手工账表 `book_entries` 和平台费率表 `book_rates`。系统订单按查询时的收款凭据汇总，不回填手工账或改写余额。导入旧版 SQLite 主库时允许两表同时缺失，仅缺一张会拒绝导入。
 
 登录条款管理页从管理员接口读取版本及可选模板。升级时同步更新服务程序和 `static/portal-admin.js`。无需迁移数据库，升级不会自动发布协议。
 

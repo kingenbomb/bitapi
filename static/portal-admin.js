@@ -167,7 +167,7 @@
       } catch (e) { msg.error(e.message); }
       finally { busy.value = ""; }
     };
-    dlg.warning({ title: (on ? "上线" : "下线") + "渠道「" + r.name + "」",
+    dlg.confirm({ type: on ? "default" : "error", title: (on ? "上线" : "下线") + "渠道「" + r.name + "」",
       content: on ? "将恢复 " + (r.models.length - r.paused_models.length) + " 条模型路由。已下架或单独暂停的型号保持原状态。" :
         channelImpact(r) + "账号和渠道配置保留。",
       positiveText: on ? "确认上线" : "确认下线", negativeText: "取消", onPositiveClick: apply });
@@ -206,8 +206,9 @@
       const features = reactive({}), verify = reactive({}), sms = reactive({}), system = reactive({});
       const flags = window.BitGovernance.flags;
       const featureGroups = [
+        ["模型与渠道",["plaza","status"]],
+        ["费用与套餐",["recharge","redeem","orders","purchases","invoices","invite"]],
         ["控制台",["playground","media","teams","checkin","leaderboard"]],
-        ["钱包与交易",["recharge","redeem","purchases","invoices"]],
         ["官网与模型",["home","company","public_models","model_prices","prices_login","public_ranking","announcements"]],
       ];
       const scenes = [
@@ -407,7 +408,7 @@
       };
       const discard = () => {
         const a = section.value;
-        dlg.warning({ title: "放弃本分区的修改？", content: "重新读取「" + area.value.label + "」，其他分区的草稿仍会保留。",
+        dlg.confirm({ type: "error", title: "放弃本分区的修改？", content: "重新读取「" + area.value.label + "」，其他分区的草稿仍会保留。",
           positiveText: "重新载入", negativeText: "取消", onPositiveClick: async () => {
             busy.value = true;
             try { sync(await getSettings(), Object.keys(drafts[a]).map(k => dbKey(a,k))); errors[a] = ""; }
@@ -460,7 +461,7 @@
         const a = section.value, keys = activeKeys.value, d = drafts[a];
         if (busy.value || issues.value || !keys.length) return;
         const body = Object.fromEntries(keys.map(k => [dbKey(a,k),d[k]]));
-        dlg.warning({
+        dlg.confirm({
           title: "确认修改 · " + area.value.label, positiveText:"保存并生效", negativeText:"继续编辑",
           content: () => h("div", { class:"admin-review" }, [
             ...keys.map(k => h("div", [h("b", labels[k]),h("span",describe(k,baseline[a][k],false)),
@@ -472,7 +473,7 @@
       const resetKey = (k,label) => {
         if (busy.value) return;
         const a = section.value, value = cfg.value.defaults?.[k];
-        dlg.warning({ title:a==="gateway"?"恢复系统默认值":"恢复环境默认值", positiveText:"确认恢复", negativeText:"取消",
+        dlg.confirm({ type:"error", title:a==="gateway"?"恢复系统默认值":"恢复环境默认值", positiveText:"确认恢复", negativeText:"取消",
           content:label + " 将恢复为" + (value !== undefined && !secret(k) && k !== "disabled_channels" ? "「" +
             describe(k,value,false) + "」" : "部署时的配置") + "，立即生效。此项未保存的输入会被替换，其他修改保留。",
           onPositiveClick: () => persist(a,{},k) });
@@ -1269,7 +1270,7 @@
         }finally{busy.value=false;}
       };
 
-      const del = (row) => dlg.warning({
+      const del = (row) => dlg.confirm({ type:"error",
         title: "删除分组「" + row.name + "」",
         content: "删除后无法恢复，分组专属定价也将一并删除。如需暂停访问，请停用分组。",
         positiveText: "删除", negativeText: "取消",
@@ -2912,7 +2913,7 @@
       const quote = v => !v ? "缺价 · 无法调用" : [
         MODE[v.mode], v.tier==="context"?"区间 "+v.context_min+"–"+(v.context_max??"不限"):v.tier==="long"?"长档":v.mode==="per_request"?v.resolution:"", v.effort_multiplier!=null?"思考 ×"+v.effort_multiplier:"",v.time_multiplier!=null?"时段 ×"+v.time_multiplier:"", "$" + Number(v.amount.toPrecision(9)),
         v.pattern || v.source].filter(Boolean).join(" · ");
-      const importList = (list, label) => dlg.warning({
+      const importList = (list, label) => dlg.confirm({
         title: "合并导入定价", content: "将逐条校验 " + list.length + " 条价格，同名同分组规则会被覆盖。无效行跳过，其他规则保留。",
         positiveText: "确认导入", negativeText: "取消", onPositiveClick: () => doImport(list, label),
       });
@@ -2942,7 +2943,7 @@
       const doImport = (list, label) =>
         api("POST", "/admin/pricing/import", { pricing: list }).then((r) => {
           const skip = (r.skipped || []).length;
-          if (skip) dlg.warning({ title: "已导入 " + r.imported + " 条，跳过 " + skip + " 条",
+          if (skip) dlg.warning({ title: "已导入 " + r.imported + " 条，跳过 " + skip + " 条", positiveButtonProps:{type:"primary"},
             content: r.skipped.slice(0, 12).map(x => "第 " + x.row + " 行 " + x.error).join("、"), positiveText: "知道了" });
           else msg.success(label + "已导入 " + r.imported + " 条");
           return s.reload();
@@ -3417,9 +3418,9 @@
         </form>
         <div class="record-actions" style="margin:0 0 14px">
           <span>记账日期</span>
-          <div class="admin-segments rubber-segment" role="group" aria-label="记账日期">
+          <RubberSegment class="admin-segments" label="记账日期">
             <button type="button" v-for="n in [7,30,90,0]" :key="n" :aria-pressed="isRecent(n)" @click="recent(n)">{{n?'近 '+n+' 天':'累计'}}</button>
-          </div>
+          </RubberSegment>
           <n-date-picker style="max-width:100%" :value="form.range" @update:value="value=>{form.range=value;search()}" type="daterange" clearable start-placeholder="开始日期" end-placeholder="结束日期"/>
         </div>
         <Load :loading="loading" :error="error" :on-retry="reload">
@@ -3659,9 +3660,7 @@
           </div>
           <div class="record-actions" style="margin-bottom:12px">
             <span>密钥状态</span>
-            <div class="admin-segments rubber-segment" role="group" aria-label="密钥状态">
-              <button type="button" v-for="(label,key) in statuses" :key="key" :aria-pressed="filters.status===key" @click="filters.status=key">{{label}}</button>
-            </div>
+            <RubberSegment class="admin-segments" label="密钥状态" v-model:value="filters.status" :options="statuses"/>
             <span>匹配 {{count}} 把</span>
           </div>
           <div class="admin-mobile-list" v-if="count">
@@ -3722,7 +3721,8 @@
           })));
         }
       }
-      return {sections,nf};
+      const myInvoices = computed(() => window.BitSite.features.invoices===false ? "#/invoice?history=1" : "#/invoice");
+      return {sections,nf,myInvoices};
     },
     template:`<n-space vertical :size="16">
       <n-alert v-if="!sections.length" type="error">用户编号无效，无法查询关联记录</n-alert>
@@ -3746,7 +3746,7 @@
         </Load>
       </section>
       <a v-if="sections.length&&self" class="console-text-link" href="#/support">查看我的工单</a>
-      <a v-if="sections.length&&self" class="console-text-link" href="#/invoice">查看我的发票</a>
+      <a v-if="sections.length&&self" class="console-text-link" :href="myInvoices">查看我的发票</a>
     </n-space>`,
   };
 
@@ -4077,9 +4077,9 @@
           <span>至</span><input type="date" v-model="filters[to]" :aria-label="caption+'结束日期'" :min="filters[from]||undefined"/>
         </div>
       </div>
-      <div class="admin-segments rubber-segment" role="group" aria-label="密钥状态">
+      <RubberSegment class="admin-segments" label="密钥状态">
         <button v-for="[value,label] in statuses" :key="value" type="button" :aria-pressed="filters.status===value" @click="filters.status=value">{{label}}</button>
-      </div>
+      </RubberSegment>
     </form>
     <Load :loading="loading" :error="error" :on-retry="reload">
       <p class="ak-notice" v-if="info&&!enabled">用户已停用，无法新建或启用密钥。</p>
@@ -4282,7 +4282,7 @@
         if(granting&&group.status!=="active")return;
         const version=group.config_version;
         const key_user_ids=granting?[...group.key_user_ids,user.id]:group.key_user_ids.filter(id=>id!==user.id);
-        dlg.warning({
+        dlg.confirm({ type:granting?"default":"error",
           title:(granting?"授权":"撤销")+"专属分组 · "+group.name,
           content:user.email+" · #"+user.id+(granting?" 将能通过个人密钥使用此组的模型和定价。":" 绑定此组的个人密钥将停止访问。"),
           positiveText:granting?"确认授权":"确认撤销",negativeText:"取消",
@@ -4375,7 +4375,7 @@
         const action = {role:"角色",status:"状态"}[key];
         const hint = key === "role" ? (value === "admin" ? "管理员可管理全站用户、资金与系统设置。" : "该用户将失去管理员权限。") :
           value === "disabled" ? "该账号将无法继续登录和使用密钥。" : "恢复账号访问权限。";
-        dlg.warning({
+        dlg.confirm({ type:key==="status" && value==="active" ? "default" : "error",
           title: "调整用户" + action, positiveText:"确认变更", negativeText:"取消",
           content: () => h("div", {class:"admin-review"}, [
             h("p","#" + u.id + " · " + u.email),
@@ -4459,7 +4459,7 @@
         const length=Array.from(pw.value).length;
         if(length<6||length>128)return msg.warning("新密码长度应为 6 至 128 位");
         const u = cur.value;
-        dlg.warning({ title:"确认重置密码", content:"将重置 " + u.email + " 的登录密码，其既有会话将失效。",
+        dlg.confirm({ type:"error", title:"确认重置密码", content:"将重置 " + u.email + " 的登录密码，其既有会话将失效。",
           positiveText:"确认重置", negativeText:"取消", onPositiveClick: async () => {
             if(saving.value||cur.value?.id!==u.id||userTask.value!=="security")return;
             busy.pw = true;
@@ -4537,7 +4537,7 @@
     template: `
 <AdminIntro title="用户列表">
   <span>统计周期</span>
-  <div class="admin-segments rubber-segment" role="group" aria-label="统计周期"><button type="button" v-for="n in [7,30,90]" :key="n" :aria-pressed="days===n" @click="days=n">近 {{n}} 天</button></div>
+  <RubberSegment class="admin-segments" label="统计周期"><button type="button" v-for="n in [7,30,90]" :key="n" :aria-pressed="days===n" @click="days=n">近 {{n}} 天</button></RubberSegment>
   <n-button secondary :loading="loading" @click="reload">刷新</n-button>
 </AdminIntro>
 
@@ -4550,9 +4550,9 @@
   <div class="admin-split" style="margin-bottom:12px">
     <div class="record-actions">
       <span>用户范围</span>
-      <div class="admin-segments rubber-segment" role="group" aria-label="用户范围">
+      <RubberSegment class="admin-segments" label="用户范围">
         <button type="button" v-for="[key,label] in scopes" :key="key||'all'" :aria-pressed="filters.scope===key" @click="filters.scope=key">{{label}}</button>
-      </div>
+      </RubberSegment>
     </div>
     <n-select v-model:value="filters.sort" clearable style="width:164px" aria-label="用户列表排序" placeholder="最近加入优先" :options="userSort"/>
   </div>
@@ -4657,7 +4657,7 @@
               </span>
               <span><span :class="{'user-badge is-active':row.granted}">{{row.granted?'已授权':'未授权'}}</span>
                 <small v-if="!row.enabled">分组已停用</small></span>
-              <n-button size="small" secondary :type="row.granted?'warning':'primary'"
+              <n-button size="small" secondary :type="row.granted?'error':'primary'"
                 :loading="busy.grant===row.id" :disabled="saving||(!row.enabled&&!row.granted)"
                 :aria-label="(row.granted?'撤销授权 ':'授权 ')+row.name" @click="toggleGrant(row.id)">{{row.granted?'撤销授权':'授权'}}</n-button>
             </div>
@@ -4744,7 +4744,7 @@
           msg.success("已生成 "+fresh.value.length+" 个"+name);await list.reset();
         }catch(e){msg.error(e.message);}finally{busy.value=false;}
       };
-      const disable=r=>dlg.warning({title:"作废"+name,content:"作废 #"+r.id+"（"+mask(r.code)+"）后将无法使用。此操作不可撤销。",
+      const disable=r=>dlg.confirm({type:"error",title:"作废"+name,content:"作废 #"+r.id+"（"+mask(r.code)+"）后将无法使用。此操作不可撤销。",
         positiveText:"确认作废",negativeText:"取消",onPositiveClick:async()=>{
           try{await api("DELETE","/admin/codes/"+encodeURIComponent(r.code));picked.value=null;msg.success("已作废");}
           catch(e){msg.error(e.message);}
@@ -4785,10 +4785,10 @@
       </AdminIntro>
       <n-alert v-if="policy?.error" type="error">{{policy.error}} <n-button text @click="refresh">重试</n-button></n-alert>
       <div class="admin-surface admin-list">
-        <div v-if="!invite" class="admin-segments rubber-segment">
-          <button v-for="(label,s) in {manual:'手工发放',order:'订单内部码'}" :key="s" :aria-pressed="form.source===s"
+        <RubberSegment v-if="!invite" class="admin-segments" label="兑换码来源">
+          <button type="button" v-for="(label,s) in {manual:'手工发放',order:'订单内部码'}" :key="s" :aria-pressed="form.source===s"
             @click="form.source=s; form.code_id=null;form.state=null;search()">{{label}}</button>
-        </div>
+        </RubberSegment>
         <form class="record-search" @submit.prevent="search">
           <n-input v-model:value="form.q" clearable :placeholder="form.source==='order'?'商户订单号或用户邮箱':'编号、码、备注或邮箱'"/>
           <n-input v-model:value="form.user_id" clearable :placeholder="invite?'注册用户 ID':'兑换用户 ID'"/>
@@ -4948,7 +4948,7 @@
           .then(() => { msg.success(okText || "已更新"); return notify(); })
           .catch((e) => { msg.error(e.message); return s.reload(); });
 
-      const del = (r) => dlg.warning({
+      const del = (r) => dlg.confirm({ type:"error",
         title: "删除公告",
         content: "将删除「" + r.title + "」及它的已读记录。用户端立即不再显示," +
           "不可撤销。",
@@ -5226,9 +5226,9 @@
         </n-radio-group>
       </template>
       <div class="daily-meter">
-        <div class="meter-metrics rubber-segment" role="group" aria-label="趋势指标">
+        <RubberSegment class="meter-metrics" label="趋势指标">
           <button type="button" v-for="m in metrics" :key="m.key" :aria-pressed="metric.key===m.key" @click="metric=m">{{m.label}}</button>
-        </div>
+        </RubberSegment>
         <template v-if="selected">
           <div class="meter-summary">
             <div><span>{{metric.key==='users'?'累计活跃人次':metric.label+'合计'}}</span><strong>{{format(chart.sum)}}</strong></div>
@@ -5423,7 +5423,7 @@
       ].concat(aggCols("").slice(1));
 
       return Object.assign({ d, days, cards, cachePanel, refreshDashboard:()=>{s.reload();cachePanel.value?.load();}, poolChannels, poolError, pool, updatedAt, availableCount,
-        month:computed(()=>w("month")),aggCols,userCols,nf,adminLink,MONO,absTime,usageAmount:P.usageAmount,last,lastLink,recordSubject },s);
+        month:computed(()=>w("month")),rankTab:ref("users"),aggCols,userCols,nf,adminLink,MONO,absTime,usageAmount:P.usageAmount,last,lastLink,recordSubject },s);
     },
     template: `
 <Load :loading="loading" :error="error" :on-retry="reload">
@@ -5480,20 +5480,11 @@
 
     <ModelCachePanel ref="cachePanel" scope="site" default-range="week"/>
     <n-card class="console-table-card" size="small" title="消耗排行 · 近 7 天">
-      <n-tabs type="line" size="small" animated>
-        <n-tab-pane name="users" tab="用户">
-          <n-data-table :columns="userCols" :data="d.top_users || []" size="small"
-            :bordered="false" :scroll-x="640" :row-key="(r) => r.key"/>
-        </n-tab-pane>
-        <n-tab-pane name="models" tab="模型">
-          <n-data-table :columns="aggCols('模型')" :data="d.by_model || []" size="small"
-            :bordered="false" :scroll-x="640" :row-key="(r) => r.key"/>
-        </n-tab-pane>
-        <n-tab-pane name="channels" tab="渠道">
-          <n-data-table :columns="aggCols('渠道')" :data="d.by_channel || []" size="small"
-            :bordered="false" :scroll-x="640" :row-key="(r) => r.key"/>
-        </n-tab-pane>
-      </n-tabs>
+      <RubberSegment label="消耗排行" v-model:value="rankTab" :options="[
+        {key:'users',label:'用户'},{key:'models',label:'模型'},{key:'channels',label:'渠道'}]"/>
+      <n-data-table :key="rankTab" :columns="rankTab==='users'?userCols:aggCols(rankTab==='models'?'模型':'渠道')"
+        :data="(rankTab==='users'?d.top_users:rankTab==='models'?d.by_model:d.by_channel)||[]"
+        size="small" :bordered="false" :scroll-x="640" :row-key="(r) => r.key"/>
     </n-card>
 </div>
 </Load>`,
@@ -6521,7 +6512,7 @@
         } catch(e) { msg.error(e.message); }
         finally { saving.value = false; }
       };
-      const remove = (r) => dlg.warning({
+      const remove = (r) => dlg.confirm({ type:"error",
         title: "删除渠道「" + r.name + "」",
         content: channelImpact(r) + "同时删除号池中的 " + (r.pool.total || 0) + " 个账号。如需保留账号，可先下线。",
         positiveText: "删除", negativeText: "取消",
@@ -6769,11 +6760,11 @@
 <template v-if="!folded">
 <n-alert v-if="bind" style="margin-bottom:14px" type="info" closable @close="bind=''">正在接入 {{bind}}。可选择已有渠道的「绑定型号」，也可点击「接入上游渠道」。</n-alert>
 <div v-if="tools" class="pool-channel-tools">
-  <div class="pool-channel-scopes" role="group" aria-label="渠道状态">
+  <RubberSegment class="pool-channel-scopes" label="渠道状态">
     <button v-for="o in counts" type="button" :key="o.label" :aria-pressed="scope===o.value" @click="scope=o.value">
       {{o.label}} <b>{{nf(o.count)}}</b>
     </button>
-  </div>
+  </RubberSegment>
   <div class="admin-channel-filters">
     <n-input v-model:value="filter" clearable placeholder="搜索渠道、模型或上游地址"/>
     <n-select v-model:value="source" clearable :options="sources" placeholder="全部来源"/>
@@ -6782,10 +6773,10 @@
     <n-button secondary @click="reload" :loading="loading">刷新</n-button>
   </div>
   <div class="probe-bar">
-    <div class="admin-segments rubber-segment" aria-label="测活范围">
-      <button :aria-pressed="healthScope==='first'" @click="healthScope='first'">每渠道 1 个</button>
-      <button :aria-pressed="healthScope==='all'" @click="healthScope='all'">全部模型</button>
-    </div>
+    <RubberSegment class="admin-segments" label="测活范围">
+      <button type="button" :aria-pressed="healthScope==='first'" @click="healthScope='first'">每渠道 1 个</button>
+      <button type="button" :aria-pressed="healthScope==='all'" @click="healthScope='all'">全部模型</button>
+    </RubberSegment>
     <span>渠道熔断 <n-switch :value="circuitEnabled" :loading="circuitBusy" aria-label="渠道熔断总开关" @update:value="toggleCircuit"/></span>
     <span>列表内上线渠道 · {{healthCount}} 次请求，消耗上游额度</span>
     <n-button v-if="lastHealth" text type="primary" @click="testDlg=lastHealth">上次结果</n-button>
@@ -7431,9 +7422,9 @@
     <template #filters>
       <div class="admin-split">
         <div class="record-actions"><span class="catalog-meta">时间范围</span>
-        <div class="admin-segments rubber-segment" role="group" aria-label="快捷时间范围">
-          <button v-for="r in ranges" :key="r.h" :aria-pressed="preset===r.h" @click="selectRange(r.h)">{{r.label}}</button>
-        </div></div>
+        <RubberSegment class="admin-segments" label="快捷时间范围">
+          <button type="button" v-for="r in ranges" :key="r.h" :aria-pressed="preset===r.h" @click="selectRange(r.h)">{{r.label}}</button>
+        </RubberSegment></div>
         <div class="record-actions">
           <n-select v-if="withCheckins" aria-label="记录类型" class="latency-filter" :value="f.recordType" :options="recordTypes" @update:value="v=>{f.recordType=v;query()}"/>
           <n-select v-if="!checkinsOnly" aria-label="耗时筛选" class="latency-filter" :value="threshold" :options="latency" @update:value="v=>{threshold=v;query()}"/>
@@ -7444,13 +7435,13 @@
       </div>
       <div v-if="!checkinsOnly && !analysis && f.reason && f.reason!=='done'" class="record-actions" style="margin-top:12px">
         <span class="catalog-meta">异常原因</span>
-        <div class="admin-segments rubber-segment" role="group" aria-label="按异常原因筛选">
+        <RubberSegment class="admin-segments" label="按异常原因筛选">
           <button v-for="r in quickReasons" type="button" :key="r.value" :title="r.label"
             :aria-pressed="f.reason===r.value" :aria-disabled="!ready" @click="pickReason(r.value)">
             <span class="usage-ellipsis" style="max-width:min(14em,48vw)">{{r.label}}</span>
             <template v-if="ready && r.count!=null">{{' '+nf(r.count)+' 次'}}</template>
           </button>
-        </div>
+        </RubberSegment>
         <span v-if="ready && unfilterable" class="catalog-meta">其中 {{nf(unfilterable)}} 次历史异常的原因为空或 failed，仅计入全部异常，无法按原值单独筛选。</span>
       </div>
       <div class="admin-query" :class="{'checkin-query':checkinsOnly}" @keyup.enter="query">
@@ -7740,7 +7731,7 @@
         if(d.kind!=="user"&&d.enabled&&d.kind!=="restore"&&!(d[d.kind==="fixed"?"amount":d.kind]>0)){
           fault.value="启用前请填写大于 0 的数值";return;
         }
-        dlg.warning({title:"保存"+(d.title||"专属返利")+"？",
+        dlg.confirm({title:"保存"+(d.title||"专属返利")+"？",
           content:"将更新"+who+"的返利设置。已确定的固定奖励和已入账的金额不变。",
           positiveText:"确认保存",negativeText:"取消",onPositiveClick:async()=>{
             if(busy.value||editing.value!==d||!currentSession())return;
@@ -7764,7 +7755,7 @@
       <AdminIntro title="邀请返利" note="先开启全站奖励，再为个别用户设置不同的金额或比例。">
         <n-button type="primary" @click="switchTab('users')" v-if="tab!=='users'">设置专属返利</n-button>
       </AdminIntro>
-      <div class="console-tabs"><button v-for="(v,k) in sections" :key="k" :aria-pressed="tab===k" :class="{active:tab===k}" @click="switchTab(k)">{{v}}</button></div>
+      <RubberSegment class="console-tabs" label="邀请返利" :value="tab" :options="sections" @update:value="switchTab"/>
       <Load :loading="loading" :error="error" :on-retry="reload">
         <n-alert v-if="!data.global_rule" type="warning">服务端需加载新版返利接口。</n-alert>
         <section v-else-if="tab==='defaults'" class="admin-surface reward-defaults">
@@ -7793,7 +7784,7 @@
             </div>
           </template>
           <template v-else>
-            <div class="admin-split"><div class="admin-segments rubber-segment"><button v-for="(v,k) in tabs" :aria-pressed="viewing===k" @click="viewing=k;jump()">{{v}}</button></div>
+            <div class="admin-split"><RubberSegment class="admin-segments" label="邀请记录类型"><button type="button" v-for="(v,k) in tabs" :aria-pressed="viewing===k" @click="viewing=k;jump()">{{v}}</button></RubberSegment>
               <form class="record-actions" @submit.prevent="jump()"><n-input v-model:value="owner" clearable placeholder="邀请人 ID" style="width:190px"/>
               <n-button attr-type="submit">查询</n-button><n-button @click="owner=null;jump()">重置</n-button></form></div>
             <div class="ops-row" v-for="r in data.items" :key="r.id">
@@ -7949,7 +7940,7 @@
         return save("POST","catalog/"+tab+"s",data);
       };
       const listing=(v,enabled,order=v.position)=>save("PUT","catalog/listings/"+v.id,{revision:v.revision,position:order,enabled});
-      const toggle=v=>dlg.warning({title:(v.enabled?"停用":"启用")+pages[tab],
+      const toggle=v=>dlg.confirm({type:v.enabled?"error":"default",title:(v.enabled?"停用":"启用")+pages[tab],
         content:v.name+" · 版本 #"+v.id+"。"+(tab==="service"?"只影响新发布套餐可选的权益，不修改已发布的套餐。":"只影响新购，已购套餐按原版本执行。"),
         positiveText:v.enabled?"确认停用":"确认启用",negativeText:"取消",onPositiveClick:()=>listing(v,!v.enabled)});
       const columns=[
@@ -8159,7 +8150,7 @@
           picked.value=null;modal.value=null;note.value="";await list.reload();
         }catch(e){msg.error(e.message);}finally{busy.value=false;}
       };
-      const confirm=(r,retry)=>dlg.warning({title:retry?"重试履约":"查单并核对",
+      const confirm=(r,retry)=>dlg.confirm({title:retry?"重试履约":"查单并核对",
         content:"订单 "+r.out_trade_no+" · "+money(r.amount)+"。"+(retry?"将重新执行已收款订单的履约。":"将向支付渠道查询，核对成功后可能自动入账或开通订阅。"),
         positiveText:"确认执行",negativeText:"取消",onPositiveClick:()=>handle(retry?"checkout/orders/"+r.id+"/retry":"orders/"+encodeURIComponent(r.out_trade_no)+"/requery")});
       const type=r=>({completed:"success",pending:"warning",failed:"error",paid:"info",recharging:"info"})[r.display_status]||"default";
@@ -8213,7 +8204,7 @@
       </AdminIntro>
       <section :class="[readonly?'ops-panel':'admin-surface admin-list ops-panel',{'trade-orders':view==='orders'}]">
       <div v-if="readonly" class="ops-line"><span>交易类型</span>
-        <div class="admin-segments rubber-segment" role="group" aria-label="交易类型"><button v-for="(label,k) in pages" :key="k" type="button" :aria-pressed="view===k" @click="show(k)">{{label}}</button></div>
+        <RubberSegment class="admin-segments" label="交易类型" :value="view" :options="pages" @update:value="show"/>
       </div>
       <form :class="view==='orders'?'trade-search':'record-search'" @submit.prevent="search">
         <n-input v-model:value="form.uid" @update:value="v=>{if(v) form.org_id=null}" :input-props="{inputmode:'numeric','aria-label':'用户 ID'}" clearable placeholder="用户 ID"/>
@@ -8312,6 +8303,321 @@
           <n-button type="primary" @click="handle('checkout/checks/'+modal.id)" :loading="busy" :disabled="!note.trim()">确认已核对</n-button></div>
       </n-modal>
     </section></div>`
+  };
+
+  // 手工账与账户余额分开。现金用整数分，只有编辑和显示时换算为元。
+  const Books = {
+    components:{AdminIntro,AdminEditor,Load,Ic:P.Ic},
+    setup(){
+      const manual={purchase:"上游采购",sale:"线下卖额度",expense:"杂费",refund:"线下退款"};
+      const kinds={order:"系统订单",...manual};
+      const methods={wechat:"微信直充",alipay:"支付宝直充",card:"卡网购码",transfer:"转账",other:"其他"};
+      const paymentMethods={...methods,wechat:"微信",alipay:"支付宝",card:"卡网"};
+      const allMethods={...methods,order:"系统订单"};
+      const states={void:"已作废",unverified:"缺少收款凭据",unconverted:"待折算"};
+      const {channels,sources}=window.BitCommerce;
+      const name=p=>Object.hasOwn(channels,p)?channels[p]+" ("+p+")":p;
+      const currency=new Intl.NumberFormat("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
+      const yuan=fen=>fen==null?"—":(fen<0?"-¥":"¥")+currency.format(Math.abs(fen)/100);
+      const unitCost=new Intl.NumberFormat("zh-CN",{minimumFractionDigits:4,maximumFractionDigits:6});
+      const unitPrice=fen=>fen==null?"—":"¥"+(fen<0.0001?fmt(fen/100):unitCost.format(fen/100))+" / $1";
+      const sign=fen=>fen<0?"books-debit":fen>0?"books-credit":"";
+      const rateText=r=>r.bps/100+"% + "+yuan(r.fixed_fen)+" / 笔";
+      const {signal,currentSession}=P.usePageSession();
+      const data=ref(null),updated=ref(null),page=ref(1),size=20;
+      const blank={kind:null,platform:null,range:null}, filters=reactive({...blank});
+      const modal=ref(""),row=ref(null),busy=ref(false),issue=ref(""),alert=ref(null),draft=ref({}),rateField=ref(null);
+      const poll=P.usePollingGet(30000,()=>{if(!modal.value&&!state.loading.value) state.reload();});
+      let active={};
+      const state=useFetch(()=>poll.read("/admin/books"+qs({...active,page:page.value,size},{keepAll:true})),d=>{
+        if(!d?.summary) throw Error("未收到完整账目，请重试");
+        // 订单与手工账各自编号，同一页可同时出现两条 #1。
+        for(const item of d.items) P.restoreRecordIds(item,["id","actor_id","void_by"]);
+        P.restoreRowIds(d.rates,["id","actor_id"]);
+        const last=Math.max(1,Math.ceil(d.total/size));
+        if(page.value>last){page.value=last;Vue.nextTick(state.reload);return;}
+        data.value=d;
+        updated.value=Math.floor(Date.now()/1000);
+      });
+      const jump=n=>{page.value=n;return state.reload();};
+      function search(){
+        const {kind,platform,range}=filters;
+        active={kind,platform,...recordDate(range)};
+        return jump(1);
+      }
+      function reset(){Object.assign(filters,blank);return search();}
+      const platforms=computed(()=>data.value?.platforms.map(value=>({label:name(value),value}))||[]);
+      const suggestions=computed(()=>{
+        const list=draft.value.method==="order"
+          ? [...new Set([...Object.keys(channels).filter(k=>!["balance","mock"].includes(k)),...data.value.platforms])]
+          : data.value.platforms;
+        const q=draft.value.platform.trim().toLowerCase();
+        // 自动补全会将 label 写入输入框，渠道中文名仅用于菜单展示。
+        return list.filter(v=>name(v).toLowerCase().includes(q));
+      });
+      const isEntry=computed(()=>modal.value==="entry");
+      const choices=computed(()=>!isEntry.value?allMethods:draft.value.kind==="purchase"?methods:paymentMethods);
+      const withUnits=computed(()=>["sale","purchase"].includes(draft.value.kind));
+      const sale=computed(()=>draft.value.kind==="sale");
+      const stamp=computed(()=>Math.floor(new Date(draft.value.time).valueOf()/1000));
+      const matched=computed(()=>data.value.rates.find(r=>r.platform===draft.value.platform.trim() &&
+        r.method===draft.value.method && r.effective_at<=stamp.value));
+      let initial="",attempt=null;
+      function open(mode,item){
+        row.value=item;
+        issue.value="";
+        attempt=null;
+        const f={kind:"purchase",platform:filters.platform||"",method:"wechat",time:absTime(Math.floor(Date.now()/1000)).replace(" ","T"),
+          amount:"",fee:"",units:"",multiplier:"1",group:"",note:"",rate:"0",fixed:"0",mao:"",reason:""};
+        if(mode==="rate"&&item) Object.assign(f,{platform:item.platform,method:item.method,rate:String(item.bps/100),
+          fixed:String(item.fixed_fen/100),mao:String(item.mao_fen??"")});
+        draft.value=f;
+        initial=JSON.stringify(f);
+        modal.value=mode;
+        if(mode==="rate"&&item) Vue.nextTick(()=>rateField.value?.focus());
+      }
+      function conversion(){
+        const groups=data.value.by_platform.filter(p=>p.unconverted_count);
+        const platform=groups.length===1?groups[0].platform:"";
+        const current=data.value.rates.find(r=>r.platform===platform&&r.method==="order"&&r.effective_at<=Date.now()/1000);
+        open("rate",current||{platform,method:"order",bps:0,fixed_fen:0});
+      }
+      P.useAdminDraftGuard(computed(()=>busy.value||!!modal.value&&JSON.stringify(draft.value)!==initial));
+      // 输入框保留原始小数，不默默舍掉第三位或把清空的手续费当作零。
+      const hundredths=s=>/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(s.trim())?Math.round(Number(s)*100):NaN;
+      const real=s=>/^(?:\d+\.?\d*|\.\d+)$/.test(s.trim())?Number(s):NaN;
+      const validMoney=v=>v>=0&&v<=1e12;
+      const quote=computed(()=>{
+        const f=draft.value,amount=hundredths(f.amount),r=matched.value;
+        const auto=!f.fee.trim();
+        const fee=!auto?hundredths(f.fee):!r?0:validMoney(amount)?
+          Number((BigInt(amount)*BigInt(r.bps)+5000n)/10000n)+r.fixed_fen:NaN;
+        const net=validMoney(amount)&&amount>0&&(auto||validMoney(fee))?(sale.value?amount:-amount)-fee:null;
+        const units=real(f.units),multiplier=real(f.multiplier);
+        const cost=net!=null&&units>0&&multiplier>0&&f.kind==="purchase"?-net*multiplier/units:null;
+        return {amount,auto,fee,net,units,multiplier,cost};
+      });
+      function payload(){
+        const f=draft.value;
+        if(modal.value==="void"){
+          if(!f.reason.trim()) throw Error("请填写作废原因");
+          return {reason:f.reason.trim()};
+        }
+        const platform=f.platform.trim(),method=f.method;
+        if(!platform||platform.length>120) throw Error("请输入平台名称，最多 120 个字符");
+        if(!(stamp.value>0)) throw Error("请选择有效时间");
+        if(modal.value==="rate"){
+          const bps=hundredths(f.rate),fixed_fen=hundredths(f.fixed);
+          if(!(bps>=0&&bps<=10000)) throw Error("费率应在 0% 至 100% 之间，最多两位小数");
+          if(!validMoney(fixed_fen)) throw Error("请填写非负固定手续费，最多两位小数");
+          const mao_fen=method==="order"&&f.mao.trim()?real(f.mao):null;
+          if(mao_fen!=null&&(!(mao_fen>=0.000001&&mao_fen<=1e6)||(f.mao.trim().split(".")[1]?.length||0)>6))
+            throw Error("每毛折合金额应在 0.000001 至 1000000 分之间，最多六位小数");
+          return {platform,method,bps,fixed_fen,mao_fen,effective_at:stamp.value};
+        }
+        const {amount,fee,auto,units,multiplier}=quote.value;
+        if(!(validMoney(amount)&&amount>0)) throw Error("本金须大于 0，最多两位小数，上限 100 亿元");
+        if(!auto&&!validMoney(fee)) throw Error("手续费不能为负，最多两位小数，上限 100 亿元");
+        if(withUnits.value&&!(units>0&&units<=1e12&&multiplier>0&&multiplier<=1e12))
+          throw Error("请填写大于 0 的额度和分组倍率，上限为一万亿");
+        return {kind:f.kind,platform,method,occurred_at:stamp.value,amount_fen:amount,fee_fen:auto?null:fee,
+          units:withUnits.value?units:0,multiplier:withUnits.value?multiplier:1,
+          group_name:withUnits.value?f.group.trim():"",note:f.note.trim()};
+      }
+      async function submit(){
+        if(busy.value||!currentSession()) return;
+        issue.value="";
+        try{
+          const body=payload(),mode=modal.value;
+          const path=mode==="void"?"entries/"+row.value.id+"/void":mode==="rate"?"rates":"entries";
+          if(mode!=="void"){
+            const signature=JSON.stringify(body);
+            if(attempt?.signature!==signature) attempt={signature,key:crypto.getRandomValues(new Uint32Array(4)).join("-")};
+            body.idem_key=attempt.key;
+          }
+          busy.value=true;
+          const saved=await api("POST","/admin/books/"+path,body,{signal,reportBodyInterruptions:true});
+          if(!currentSession()) return;
+          if(!saved?.ok) throw Error("未收到保存结果，请核对账目后重试");
+          modal.value="";
+          if(mode==="entry"&&saved.fee_fen!=null&&saved.fee_fen!==quote.value.fee)
+            msg.warning("账目已保存，实际手续费为 "+yuan(saved.fee_fen)+"，与试算不同，请核对平台费率");
+          else msg.success(mode==="void"?"账目已作废":mode==="rate"?"平台费率已保存":"账目已保存");
+          if(mode==="entry") await jump(1);
+          else await state.reload();
+        }catch(e){
+          if(!currentSession()) return;
+          issue.value=e.message;
+          Vue.nextTick(()=>alert.value?.scrollIntoView({block:"nearest"}));
+        }
+        finally{busy.value=false;}
+      }
+      return {...state,filters,search,reset,jump,page,size,data,updated,summary:computed(()=>data.value?.summary),
+        platforms,suggestions,manual,kinds,kindOptions:recordOptions(kinds),methods,paymentMethods,allMethods,choices,states,open,conversion,alert,
+        modal,row,draft,isEntry,sale,withUnits,matched,quote,submit,busy,issue,rateField,
+        name,sources,rateText,yuan,unitPrice,sign,nf,absTime,adminLink};
+    },
+    template:`
+      <AdminIntro title="记账与利润" note="按现金收支计算，不按额度消耗确认利润。仅登记账目，不发放额度、不改余额，也不执行退款。">
+        <n-button :disabled="!data||!!error" @click="open('rate')">平台费率</n-button>
+        <n-button type="primary" :disabled="!data||!!error" @click="open('entry')"><template #icon><Ic name="plus" :size="16"/></template>记一笔</n-button>
+      </AdminIntro>
+      <section class="admin-surface admin-list books-page">
+        <form class="books-search" @submit.prevent="search">
+          <n-select aria-label="账目类型" v-model:value="filters.kind" :options="kindOptions" clearable placeholder="全部类型"/>
+          <n-select aria-label="平台筛选" v-model:value="filters.platform" :options="platforms" clearable filterable placeholder="全部平台"/>
+          <n-date-picker type="daterange" v-model:value="filters.range" clearable start-placeholder="开始日期" end-placeholder="结束日期"/>
+          <div class="record-actions">
+            <n-button attr-type="submit" type="primary" :loading="loading">查询</n-button>
+            <n-button @click="reset">重置</n-button>
+            <n-button @click="reload" :disabled="loading">刷新</n-button>
+          </div>
+        </form>
+        <Load :loading="loading" :error="error" :on-retry="reload">
+          <template v-if="summary">
+            <div class="books-totals" aria-label="现金收支">
+              <dl><dt>收入</dt><dd>{{yuan(summary.income_fen)}}</dd>
+                <div><dt>订单实收 · {{nf(summary.order_count)}} 笔</dt><dd>{{yuan(summary.order_fen)}}</dd></div>
+                <div><dt>线下卖额度</dt><dd>{{yuan(summary.sale_fen)}}</dd></div>
+              </dl>
+              <dl><dt>支出（含手续费）</dt><dd>{{yuan(summary.out_fen)}}</dd>
+                <div><dt>上游采购</dt><dd>{{yuan(summary.purchase_fen)}}</dd></div>
+                <div><dt>杂费及退款</dt><dd>{{yuan(summary.expense_fen+summary.refund_fen)}}</dd></div>
+                <div><dt>手续费</dt><dd>{{yuan(summary.fee_fen)}}</dd></div>
+              </dl>
+              <dl><dt>现金结余</dt><dd :class="sign(summary.profit_fen)">{{yuan(summary.profit_fen)}}</dd>
+                <p>收入减去支出。采购全额计入付款当天，未按额度消耗分摊。</p>
+              </dl>
+            </div>
+            <p v-if="summary.unverified_count||summary.unconverted_count||summary.void_count" class="books-excluded">
+              <b>未计入收支</b>
+              <span v-if="summary.unverified_count">{{summary.unverified_count}} 笔缺少收款凭据</span>
+              <span v-if="summary.unconverted_count">{{summary.unconverted_count}} 笔待折算，共 {{summary.unconverted_mao}} 毛
+                <n-button text type="primary" @click="conversion">设置折算</n-button>
+              </span>
+              <span v-if="summary.void_count">{{summary.void_count}} 笔已作废</span>
+            </p>
+            <details class="books-platforms" v-if="data.by_platform.length>1">
+              <summary>按平台查看收支（{{data.by_platform.length}}）</summary>
+              <table class="books-table" aria-label="各平台汇总">
+                <thead><tr><th>平台</th><th>收入</th><th>支出</th><th>其中手续费</th><th>现金结余</th></tr></thead>
+                <tbody><tr v-for="p in data.by_platform" :key="p.platform">
+                  <td class="books-wide" data-label="平台">{{name(p.platform)}}</td>
+                  <td data-label="收入">{{yuan(p.income_fen)}}</td><td data-label="支出">{{yuan(p.out_fen)}}</td>
+                  <td data-label="其中手续费">{{yuan(p.fee_fen)}}</td><td data-label="现金结余" :class="sign(p.profit_fen)">{{yuan(p.profit_fen)}}</td>
+                </tr></tbody>
+              </table>
+            </details>
+            <div class="admin-split admin-list-meta">
+              <div><b>账目明细</b>共 {{nf(data.total)}} 条</div>
+              <span class="ae-muted">订单自动更新 · {{absTime(updated).slice(11)}} 已刷新</span>
+            </div>
+            <table v-if="data.items.length" class="books-table books-lines" aria-label="账目明细">
+              <thead><tr><th>发生时间</th><th>类型与平台</th><th>本金</th><th>手续费</th><th>净额</th><th>额度与分组</th><th>操作</th></tr></thead>
+              <tbody><tr v-for="r in data.items" :key="r.kind+'-'+r.id" :class="{'books-void':r.state==='void'}">
+                <td data-label="发生时间">{{absTime(r.occurred_at).slice(0,10)}}<small>{{absTime(r.occurred_at).slice(11)}}</small></td>
+                <td data-label="类型与平台">
+                  <b>{{kinds[r.kind]}}</b><small>{{name(r.platform)}} · {{r.kind==='order'?sources[r.order_kind]:(r.kind==='purchase'?methods:paymentMethods)[r.method]}}</small>
+                  <small v-if="r.out_trade_no">{{r.out_trade_no}}</small>
+                  <small v-if="r.note">{{r.note}}</small>
+                  <small v-if="r.state==='void'">作废原因 · {{r.void_reason}}</small>
+                </td>
+                <td data-label="本金">{{yuan(r.amount_fen)}}
+                  <small v-if="r.mao!=null">{{r.mao}} 毛<span v-if="r.mao_fen!=null"> × {{r.mao_fen}} 分</span></small>
+                </td>
+                <td data-label="手续费">{{yuan(r.fee_fen)}}</td>
+                <td data-label="净额"><strong v-if="r.state==='posted'" :class="sign(r.net_fen)">{{r.net_fen>0?'+':''}}{{yuan(r.net_fen)}}</strong>
+                  <span v-else>{{states[r.state]}}</span>
+                </td>
+                <td data-label="额度与分组">
+                  <template v-if="r.units>0">{{'$'+r.units}} · {{r.multiplier}} 倍
+                    <small v-if="r.group_name">{{r.group_name}}</small>
+                    <small v-if="r.unit_cost_fen!=null">等效 {{unitPrice(r.unit_cost_fen)}}</small>
+                  </template><template v-else>—</template>
+                </td>
+                <td data-label="操作">
+                  <template v-if="r.kind==='order'">
+                    <a v-if="r.out_trade_no" class="console-text-link" :href="adminLink('trade',{number:r.out_trade_no})">查看订单</a>
+                    <small v-else>缺少订单号</small>
+                  </template>
+                  <n-button v-else-if="r.state==='posted'" text type="error" @click="open('void',r)">作废</n-button>
+                  <small v-else>由 #{{r.void_by}} 作废<br>{{absTime(r.void_at)}}</small>
+                </td>
+              </tr></tbody>
+            </table>
+            <n-empty v-else description="没有匹配的账目" style="padding:36px 0"/>
+            <div v-if="data.total>size" class="admin-pager admin-split">
+              <span>每页 {{size}} 条 · 第 {{page}} 页</span>
+              <n-pagination :page="page" :page-size="size" :item-count="data.total" :page-slot="5" :disabled="loading" @update:page="jump"/>
+            </div>
+          </template>
+        </Load>
+      </section>
+      <AdminEditor v-if="modal" :show="true" @update:show="modal=''" :busy="busy"
+        :title="isEntry?'记一笔':modal==='rate'?'平台费率':'作废账目'"
+        :action="isEntry?'保存账目':modal==='rate'?'保存费率':'确认作废'" :danger="modal==='void'"
+        :disabled="modal==='void'&&!draft.reason.trim()" @submit="submit">
+        <div class="books-form" :inert="busy">
+          <template v-if="modal==='void'">
+            <p>{{absTime(row.occurred_at)}} · {{row.platform}} · {{manual[row.kind]}} #{{row.id}}</p>
+            <p>作废后，净额 {{yuan(row.net_fen)}} 将从统计中扣除，原记录和原因仍可查看。不会改变余额或执行退款。</p>
+            <label>作废原因<n-input type="textarea" :rows="3" :maxlength="1000" v-model:value="draft.reason" placeholder="填写作废原因" :input-props="{'aria-label':'作废原因'}"/></label>
+          </template>
+          <template v-else>
+            <RubberSegment v-if="isEntry" label="记账类型" v-model:value="draft.kind" :options="manual"/>
+            <div class="ae-grid">
+              <label>平台
+                <n-auto-complete :get-show="()=>true" blur-after-select v-model:value="draft.platform" :options="suggestions" :render-label="o=>name(o.value)"
+                  :input-props="{'aria-label':'平台',maxlength:120}" :placeholder="draft.method==='order'?'选择或输入收款渠道标识':'选择或输入平台名称'"/>
+              </label>
+              <label>{{isEntry?'发生时间':'生效时间'}}
+                <input class="books-time" type="datetime-local" step="1" v-model="draft.time" :aria-label="isEntry?'发生时间':'生效时间'"/>
+              </label>
+              <div class="ae-full">
+                <RubberSegment label="收付方式" v-model:value="draft.method" :options="choices"/>
+                <p v-if="draft.method==='card'&&draft.kind==='purchase'" class="console-section-note">在外部卡网购买上游兑换码，按购码本金和实际到账额度记账。这里不会生成或兑换本站的码。</p>
+                <p v-if="draft.method==='order'" class="console-section-note">平台请填写订单的收款渠道标识，如 wechat 或 alipay。毛支付可在此设置折算。</p>
+              </div>
+              <template v-if="isEntry">
+                <label>本金（元）<n-input v-model:value="draft.amount" placeholder="不含手续费" :input-props="{inputmode:'decimal','aria-label':'本金（元）'}"/></label>
+                <label>手续费（元）<n-input v-model:value="draft.fee" clearable placeholder="留空自动计算，填 0 免收" :input-props="{inputmode:'decimal','aria-label':'手续费（元）'}"/></label>
+                <template v-if="withUnits">
+                  <label>{{sale?'售出额度（$）':'到账额度（$）'}}
+                    <n-input v-model:value="draft.units" :placeholder="sale?'实际售出额度':'充值后实际到账额度'" :input-props="{inputmode:'decimal','aria-label':sale?'售出额度（$）':'到账额度（$）'}"/>
+                  </label>
+                  <label>分组倍率<n-input v-model:value="draft.multiplier" placeholder="默认 1" :input-props="{inputmode:'decimal','aria-label':'分组倍率'}"/></label>
+                  <label>分组名称<n-input v-model:value="draft.group" :maxlength="120" placeholder="选填" :input-props="{'aria-label':'分组名称'}"/></label>
+                </template>
+                <label :class="{'ae-full':!withUnits}">备注<n-input v-model:value="draft.note" :maxlength="1000" placeholder="选填，如交易号或客户名称" :input-props="{'aria-label':'备注'}"/></label>
+                <div class="books-preview ae-full" aria-live="polite">
+                  <div><span>手续费 · {{!quote.auto?'本次手填':matched?rateText(matched):'未设费率，按 0 元'}}</span><b>{{quote.fee>=0?yuan(quote.fee):'—'}}</b></div>
+                  <div><span>{{sale?'实际收入':'实际支出'}}</span><strong>{{quote.net==null?'—':yuan(sale?quote.net:-quote.net)}}</strong></div>
+                  <div v-if="draft.kind==='purchase'"><span>等效单价 · 实际支出 × 倍率 ÷ 到账额度</span><b>{{unitPrice(quote.cost)}}</b></div>
+                </div>
+                <p class="ae-full ae-muted">只登记已发生的收支，不发放额度、不改余额，也不执行退款。</p>
+              </template>
+              <template v-else>
+                <label>费率（%）<n-input ref="rateField" v-model:value="draft.rate" placeholder="百分比，如 0.6" :input-props="{inputmode:'decimal','aria-label':'费率（%）'}"/></label>
+                <label>固定手续费（元）<n-input v-model:value="draft.fixed" placeholder="每笔固定金额" :input-props="{inputmode:'decimal','aria-label':'固定手续费（元）'}"/></label>
+                <label v-if="draft.method==='order'" class="ae-full">每毛折合（分）
+                  <n-input v-model:value="draft.mao" placeholder="留空则毛支付不计入收支" :input-props="{inputmode:'decimal','aria-label':'每毛折合（分）'}"/>
+                </label>
+                <p class="ae-full ae-muted">按本金乘以费率，四舍五入到分，再加固定手续费。每个平台和方式分别设置，手工账目保存后手续费不变。</p>
+                <p class="ae-full books-warning" v-if="draft.method==='order'">系统订单按完成时间匹配费率。将生效时间设在过去，会重算对应订单，可能改变历史收支和结余。</p>
+                <div v-if="data.rates.length" class="ae-full books-history">
+                  <b>费率历史</b>
+                  <div v-for="r in data.rates" :key="r.id">
+                    <div>{{name(r.platform)}} · {{allMethods[r.method]}}<small>{{absTime(r.effective_at)}} 生效</small></div>
+                    <span>{{rateText(r)}}<small v-if="r.mao_fen!=null">每毛 {{r.mao_fen}} 分</small></span>
+                    <n-button text type="primary" @click="open('rate',r)">套用</n-button>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </template>
+          <p class="books-debit" role="alert" v-if="issue" ref="alert">{{issue}}</p>
+        </div>
+      </AdminEditor>`,
   };
 
   // 仅允许已随站点发布的图标。目录、已安装卡片和详情共用同一组品牌标识。
@@ -8760,9 +9066,9 @@
     <div v-if="source!=='upload'" class="market-actions"><n-button size="small" @click="draft=urls.join(String.fromCharCode(10));editing=true">管理来源</n-button>
       <n-button size="small" secondary :loading="loading" @click="refresh(true)">刷新目录</n-button></div>
   </div>
-  <div class="market-sources" aria-label="插件来源">
-    <button v-for="s in sources" :key="s[0]" :aria-pressed="source===s[0]" @click="source=s[0]" :disabled="!!checking||saving">{{s[1]}}</button>
-  </div>
+  <RubberSegment class="market-sources" label="插件来源">
+    <button v-for="s in sources" :key="s[0]" type="button" :aria-pressed="source===s[0]" @click="source=s[0]" :disabled="!!checking||saving">{{s[1]}}</button>
+  </RubberSegment>
   <template v-if="source==='upload'">
     <input ref="picker" type="file" accept=".zip,.tgz,.tar.gz" hidden @change="upload($event.target.files);$event.target.value=''"/>
     <button type="button" class="market-drop" :class="{'is-over':hovering}" :disabled="!!checking||!!runtime"
@@ -8783,9 +9089,9 @@
     <n-select style="width:145px;flex:none" v-model:value="status" :options="inventory" aria-label="安装状态"/>
     <n-button attr-type="submit" type="primary" :disabled="remote?(source==='npm'&&!q?.trim()):!input" :loading="pending">{{source==='github'&&githubLink?'读取仓库':remote?'搜索':'查询 npm'}}</n-button>
   </form>
-  <div class="market-types" aria-label="插件分类">
-    <button v-for="t in types" :key="t.key" :aria-pressed="kind===t.key" @click="kind=t.key">{{t.label}} <span>{{t.n}}</span></button>
-  </div>
+  <RubberSegment class="market-types" label="插件分类">
+    <button v-for="t in types" :key="t.key" type="button" :aria-pressed="kind===t.key" @click="kind=t.key">{{t.label}} <span>{{t.n}}</span></button>
+  </RubberSegment>
   <n-modal v-model:show="editing" preset="card" title="管理目录来源" style="width:min(92vw,540px)">
     <p>内置目录始终保留。每行填写一个受信任的 GitHub Raw JSON 地址，最多 4 个。新增目录中的包可由管理员确认安装。</p>
     <n-input type="textarea" v-model:value="draft" :rows="5" placeholder="https://raw.githubusercontent.com/owner/repo/main/registry.json"/>
@@ -8936,7 +9242,7 @@
       function confirm(action){
         if(action==="uninstall" || (action==="options" && gateway.value)){
           const remove=action==="uninstall";
-          dlg.warning({title:remove?"卸载 "+item.name:"接入对话网关",
+          dlg.confirm({type:remove?"error":"default",title:remove?"卸载 "+item.name:"接入对话网关",
             content:remove?"该扩展及其本地设置将从已安装列表移除。":"启用后会向此中间件发送全站 Chat Completions 的内容。它可以修改请求、响应及模型选择。请确认信任当前版本。",
             positiveText:remove?"确认卸载":"确认接入",negativeText:"取消",onPositiveClick:()=>send(action)});
         }else send(action);
@@ -9310,7 +9616,7 @@
       }
       function toggleAuto(item,enabled) {
         if(!enabled)return updatePackage(item,"auto",{enabled:false});
-        dlg.warning({title:"为 "+item.name+" 开启自动更新？",
+        dlg.confirm({title:"为 "+item.name+" 开启自动更新？",
           content:"服务器每 6 小时检查一次"+(item.repository?" GitHub 默认分支，包括版本号不变的新提交":"发布源的最新版本")+"。更新会执行第三方代码，同一包内的插件会一起更新，保留各自的启停状态。仅对长期信任的来源开启。",
           positiveText:"信任并开启",negativeText:"取消",
           onPositiveClick:()=>updatePackage(item,"auto",{enabled:true,trusted:true})});
@@ -9318,7 +9624,7 @@
       function upgrade(item) {
         const target=item.update.latest;
         const permissions=target.permissions.length?" 声明权限包括 "+target.permissions.join("、")+"。":"";
-        dlg.warning({title:"将 "+item.name+" 升级到 "+versionLabel(target)+"？",
+        dlg.confirm({title:"将 "+item.name+" 升级到 "+versionLabel(target)+"？",
           content:"来源为 "+sourceNames[target.source]+"。本次安装会执行插件代码，保留原有配置和启停状态。"+permissions,
           positiveText:"确认升级",negativeText:"取消",
           onPositiveClick:()=>updatePackage(item,"upgrade",{target:target.integrity,trusted:true})});
@@ -9368,7 +9674,7 @@
           finally { busy.value=""; }
         };
         if (action!=="uninstall") return execute();
-        dlg.warning({title:"卸载"+item.name,content:"卸载后保留插件配置、已保存的密钥和检测记录。",
+        dlg.confirm({type:"error",title:"卸载"+item.name,content:"卸载后保留插件配置、已保存的密钥和检测记录。",
           positiveText:"确认卸载",negativeText:"取消",onPositiveClick:execute});
       }
       const providerAction = (item,action) => {
@@ -9395,7 +9701,8 @@
           action==="enable" ? "恢复 "+item.online+" 个渠道的调度。手动下线的渠道将继续保持下线。" :
           (item.active ? "停止向 "+item.online+" 个渠道分配新请求，已发起的请求会继续完成。" : "")+
           "保留渠道配置、已导入的 Key 和历史账单。"+(action==="uninstall"?"恢复使用前需要重新安装。":"");
-        dlg.warning({title:verb+item.name,content,positiveText:"确认"+verb,negativeText:"取消",onPositiveClick:execute});
+        dlg.confirm({type:action==="disable"||action==="uninstall"?"error":"default",
+          title:verb+item.name,content,positiveText:"确认"+verb,negativeText:"取消",onPositiveClick:execute});
       };
       const providerLink = p=>adminLink("pool",{provider:p.id});
       const history = async () => {
@@ -9481,7 +9788,7 @@
           "同一把 Key 只奖励一次，用户自建端点不参与奖励。"
           : "停止接收新的 Key。已入库的 Key 继续参与调度，奖励、贡献记录和配置保留。" +
             (action==="uninstall" ? "需要重新安装才能再次启用。" : "");
-        dlg.warning({title,content,positiveText:"确认"+title.slice(0,2),negativeText:"取消",
+        dlg.confirm({type:policy?"default":"error",title,content,positiveText:"确认"+title.slice(0,2),negativeText:"取消",
           onPositiveClick:()=>change(action,policy)});
       };
       const removing=ref(null), typed=ref("");
@@ -9520,7 +9827,7 @@
       }
       function toggleDeployed(p) {
         if (p.disabled) return operate(p,"enable");
-        dlg.warning({title:"停用"+p.name+"？",content:impact(p)+"之后可重新启用。",
+        dlg.confirm({type:"error",title:"停用"+p.name+"？",content:impact(p)+"之后可重新启用。",
           positiveText:"确认停用",negativeText:"取消",onPositiveClick:()=>operate(p,"disable")});
       }
       return {...state,items,tabs,q,scope,category,categories,list,current,pane,show,busy,form,contributions,
@@ -9542,9 +9849,9 @@
 <Load v-else :loading="loading" :error="error" :on-retry="reload">
   <InstallProgress v-if="installation" :initial="installation" :resumed="true" @finish="installation=null; reload()"/>
   <div class="plugin-bar">
-    <nav class="plugin-tabs" aria-label="插件列表">
+    <RubberSegment class="plugin-tabs" label="插件列表" role="navigation">
       <button v-for="t in tabs" :key="t.key" type="button" :aria-pressed="scope===t.key" @click="scope=t.key">{{t.label}} <span>{{t.count}}</span></button>
-    </nav>
+    </RubberSegment>
     <div class="admin-market-filter">
       <n-select v-model:value="category" clearable :options="categories" placeholder="全部分类"/>
       <n-input v-model:value="q" clearable placeholder="搜索名称、功能或模块" :input-props="{'aria-label':'搜索插件'}">
@@ -9891,7 +10198,8 @@
           problem.value = conflict.value ? "分类已被其他管理员修改。草稿已保留，请核对后重新读取。" : e.message;
         } finally { saving.value = false; }
       };
-      return {auto,categories,options,dirty,busy,loading,error,version,problem,conflict,saving,issue,groupIssue,
+      const showStatus = computed(() => window.BitSite.features.status!==false);
+      return {showStatus,auto,categories,options,dirty,busy,loading,error,version,problem,conflict,saving,issue,groupIssue,
         groupChoices,modelChoices,itemKey,addCategory,addGroup,chooseGroup,move,remove,close,refresh,reload,save};
     },
     template:`
@@ -9901,11 +10209,11 @@
       <div class="status-categories" v-if="version!==null">
         <div class="status-category-bar">
           <b>分类方式</b>
-          <div class="admin-segments rubber-segment" role="group" aria-label="分类方式">
+          <RubberSegment class="admin-segments" label="分类方式">
             <button type="button" :disabled="busy" :aria-pressed="auto" @click="auto=true">自动归类</button>
             <button type="button" :disabled="busy" :aria-pressed="!auto" @click="auto=false">自定义</button>
-          </div>
-          <a href="#/status" target="_blank" rel="noopener" class="console-text-link">查看渠道状态 ↗</a>
+          </RubberSegment>
+          <a v-if="showStatus" href="#/status" target="_blank" rel="noopener" class="console-text-link">查看渠道状态 ↗</a>
         </div>
         <p v-if="auto">按模型品牌自动归类，DeepSeek、MiniMax、Qwen 等归入「国产模型」。要修改分类名称或成员，请切换到「自定义」。{{dirty?'保存后会清除自定义分类。':''}}</p>
         <template v-else>
@@ -9923,7 +10231,7 @@
               <n-space align="center" :size="6">
                 <n-button quaternary :disabled="busy||!i" @click="move(categories,i,-1)" title="上移分类" :aria-label="'上移分类 '+(i+1)"><Ic name="arrowUp" :size="16"/></n-button>
                 <n-button quaternary :disabled="busy||i===categories.length-1" @click="move(categories,i,1)" title="下移分类" :aria-label="'下移分类 '+(i+1)"><Ic name="arrowDown" :size="16"/></n-button>
-                <n-popconfirm @positive-click="remove(categories,i)" positive-text="删除分类" negative-text="取消">
+                <n-popconfirm v-bind="$dangerConfirm" @positive-click="remove(categories,i)" positive-text="删除分类" negative-text="取消">
                   <template #trigger><n-button quaternary type="error" :disabled="busy">删除分类</n-button></template>
                   删除「{{category.name||'未命名分类'}}」及其展示配置？不会删除分组、模型或检测记录。
                 </n-popconfirm>
@@ -9941,7 +10249,7 @@
               <n-space :size="2">
                 <n-button quaternary :disabled="busy||!j" @click="move(category.groups,j,-1)" title="上移分组" aria-label="上移分组"><Ic name="arrowUp" :size="15"/></n-button>
                 <n-button quaternary :disabled="busy||j===category.groups.length-1" @click="move(category.groups,j,1)" title="下移分组" aria-label="下移分组"><Ic name="arrowDown" :size="15"/></n-button>
-                <n-popconfirm @positive-click="remove(category.groups,j)" positive-text="移除" negative-text="取消">
+                <n-popconfirm v-bind="$dangerConfirm" @positive-click="remove(category.groups,j)" positive-text="移除" negative-text="取消">
                   <template #trigger><n-button quaternary type="error" :disabled="busy">移除</n-button></template>
                   从该分类移除此分组和关联模型？
                 </n-popconfirm>
@@ -10184,7 +10492,8 @@
       watch(search,()=>{ page.value=1; });
       const intervals=[5,10,15,30,60,120,360,720,1440].map(n=>({value:n*60,label:n<60?n+" 分钟":n/60+" 小时"}));
       const periods=[7,14,30,60,90].map(n=>({value:n,label:"近 "+n+" 天"}));
-      return {editingCategories,config,dirty,busy,running,starting,progress,pollError,results,issue,problem:error,save,run,changeScope,selected,choices,intervals,
+      const showPlaza = computed(() => window.BitSite.features.plaza!==false);
+      return {showPlaza,editingCategories,config,dirty,busy,running,starting,progress,pollError,results,issue,problem:error,save,run,changeScope,selected,choices,intervals,
         intervalLabel,customIntervals,intervalOptions,addInterval,removeInterval,validMinutes,
         cacheProbes,setCacheProbe,invalidProbe,promptLength,updateModels,
         modelSearch,modelFilter,modelFilters,modelPage,modelRows,matched,activeMatches,pairCount,setModels,
@@ -10194,7 +10503,7 @@
     template:`
 <AdminIntro title="模型检测" note="配置自动检测和模型广场的可用率展示。">
   <n-button @click="editingCategories=true">渠道状态分类</n-button>
-  <a class="admin-link-btn" href="#/plaza?view=health">查看广场监测</a>
+  <a v-if="showPlaza" class="admin-link-btn" href="#/plaza?view=health">查看广场监测</a>
   <n-popconfirm @positive-click="run" positive-text="开始检测">
     <template #trigger><n-button secondary :loading="starting" :disabled="running||dirty||!config?.enabled||!selected.length||busy">立即检测</n-button></template>
     将请求已保存的监测模型，开启缓存探测的模型首次成功后会再请求一次。可能产生上游费用，确认开始吗？
@@ -10360,7 +10669,7 @@
   const Admin = {
     inheritAttrs: false,
     props: ["selectedTab"],
-    components: { ModelMonitor, PluginMarket, Referrals, Ledger, Governance: window.BitGovernance?.Admin, Catalog, Trade, Models, Settings: Settings, Groups: Groups, Pricing: Pricing,
+    components: { ModelMonitor, PluginMarket, Referrals, Ledger, Governance: window.BitGovernance?.Admin, Catalog, Trade, Books, Models, Settings: Settings, Groups: Groups, Pricing: Pricing,
       Users: Users, AdminKeys, Invites: Invites, Codes: Codes,
       Announcements: Announcements, Stats: Stats, Logs: Logs },
     // Pool 由后加载的 portal-pool.js 在 BitPortalPool 就绪后注册。
@@ -10377,6 +10686,7 @@
 <Referrals v-else-if="tab === 'referrals'"/>
 <Ledger v-else-if="tab === 'ledger'"/>
 <Trade v-else-if="tab === 'trade'"/>
+<Books v-else-if="tab === 'books'"/>
 <Pool v-else-if="tab === 'pool'"/>
 <PluginMarket v-else-if="tab === 'plugins'"/>
 <Settings v-else-if="tab === 'settings'" :requested-section="$attrs.requestedSection"/>
@@ -10481,7 +10791,8 @@
         const links=props.items.filter(r=>ids.includes(r.id)).reduce((n,r)=>n+r.references.length,0);
         if(action==="remove"&&links)return msg.warning("请先解除关联账号的代理绑定");
         const title={enable:"启用",disable:"停用",remove:"删除"}[action];
-        window.BitPortal.dlg.warning({title:title+" "+ids.length+" 个代理",content:links?"将影响 "+links+" 个绑定账号的后续调用。":"已选代理没有关联账号。",
+        window.BitPortal.dlg.confirm({type:action==="enable"?"default":"error",
+          title:title+" "+ids.length+" 个代理",content:links?"将影响 "+links+" 个绑定账号的后续调用。":"已选代理没有关联账号。",
           positiveText:"确认"+title,negativeText:"取消",onPositiveClick:()=>post("/batch",{action,ids})});
       };
       const check=async(ids)=>{

@@ -34,6 +34,7 @@ pub(crate) fn published(c: &Connection) -> Result<Value> {
             "home": true, "company": false, "public_models": true,
             "model_prices": true, "prices_login": false, "public_status": true,
             "announcements": true, "leaderboard": true, "public_ranking": false,
+            "plaza": true, "status": true, "orders": true, "invite": true,
             "playground": true, "media": true, "teams": true, "checkin": true,
             "recharge": prior_defaults, "redeem": true, "invoices": prior_defaults,
             "purchases": true

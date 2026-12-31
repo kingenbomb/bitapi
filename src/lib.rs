@@ -19,6 +19,7 @@ mod audit;
 mod auth;
 mod backup;
 pub mod balance_notice;
+mod books;
 mod calendar;
 mod cases;
 mod catalog;
@@ -916,6 +917,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                     "/api/wallet"
                     | "/api/model-status"
                     | "/api/admin/codes"
+                    | "/api/admin/books"
                     | "/api/admin/ledger/records"
                     | "/api/admin/audit"
                     | "/api/ops/audit"

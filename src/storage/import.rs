@@ -186,8 +186,13 @@ pub(crate) fn run(path: &Path, url: &str, privacy: bool) -> anyhow::Result<()> {
     } else {
         schema::definitions()?
     };
-    let names = tables(&base, privacy)?;
+    let mut names = tables(&base, privacy)?;
     let actual = tables(&snapshot, privacy)?;
+    // Older snapshots predate both tables. A partial pair is still an error.
+    if !privacy && !actual.contains("book_entries") && !actual.contains("book_rates") {
+        names.remove("book_entries");
+        names.remove("book_rates");
+    }
     ensure!(
         names == actual,
         "源库与当前版本表集合不一致，缺少 {} 张表，未知 {} 张表",

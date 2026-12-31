@@ -281,14 +281,17 @@
     discrete.dialog.destroyAll();
   }
   // 离散对话框在路由组件之外。关闭动画期间也不能借用新账号执行旧确认。
+  const sessionDialog = method => options => {
+    const owns = captureSession(), signal = sessionSignal();
+    const confirm = options.onPositiveClick;
+    return discrete.dialog[method]({ ...options,
+      onPositiveClick: confirm && ((...args) => !signal.aborted && owns() ? confirm(...args) : undefined) });
+  };
   const dlg = {
     ...discrete.dialog,
-    warning(options) {
-      const owns = captureSession(), signal = sessionSignal();
-      const confirm = options.onPositiveClick;
-      return discrete.dialog.warning({ ...options,
-        onPositiveClick: confirm && ((...args) => !signal.aborted && owns() ? confirm(...args) : undefined) });
-    },
+    // 默认对话框的图标和确认按钮都沿用主色，危险操作由调用方指定 error。
+    confirm: sessionDialog("create"),
+    warning: sessionDialog("warning"),
   };
 
   function copy(text, label, owns = captureSession()) {
@@ -1267,6 +1270,10 @@
   const go = (hash) => { location.hash = hash; };
 
   window.BitSite = Vue.reactive({ name: "bit-api", features: {} });
+  function balancePage() {
+    const { recharge, orders } = window.BitSite.features;
+    return recharge !== false ? "recharge" : orders !== false ? "orders" : null;
+  }
   const SETTINGS_NAV = [
     ["overview", "设置概览", "grid", "当前配置", "注册、邮件、充值与备份状态"],
     ["publish", "通用设置", "gear", "站点运营", "品牌、首页、联系信息与发布", "governance"],
@@ -1432,6 +1439,7 @@
     { key: "catalog", label: "商品与收银", icon: "subscription", group: "交易与财务", description: "发布服务和套餐版本，配置收款和订单规则" },
     { key: "referrals", label: "邀请返利", icon: "gift", group: "访问与计费", description: "设置邀请奖励与充值比例，核对消费分成与入账" },
     { key: "trade", label: "订单管理", icon: "subscription", group: "交易与财务", description: "核对收款、履约、异常回款和订阅用量" },
+    { key: "books", label: "记账与利润", icon: "coins", group: "交易与财务", description: "核对订单实收，登记上游采购、线下卖额度和手续费，查看现金结余" },
     { key: "governance", label: "通用设置", icon: "gear", group: "后台设置", description: "管理站点资料" },
     { key: "announcements", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
     { key: "invites", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },
@@ -1488,6 +1496,7 @@
     ]);
     group("交易与财务", "wallet", [
       ["订单管理", admin("trade","收款订单"), admin("trade","异常回款","unmatched"), ops("finance")],
+      ["", admin("books")],
       ["订阅管理", admin("trade","客户订阅","subscriptions")],
       ["", admin("codes")],
       ["", ops("invoices")],
@@ -1981,14 +1990,14 @@
     <n-alert v-else-if="trendError" type="error" :show-icon="false">{{ trendError }} <n-button text @click="loadTrend">重试趋势</n-button></n-alert>
     <template v-else-if="trend && hasCalls">
       <div v-if="!dashboard" class="cache-view">
-        <div class="rubber-segment" role="group" aria-label="缓存趋势视图">
+        <RubberSegment label="缓存趋势视图">
           <button type="button" :aria-pressed="layout==='tracks'" @click="layout='tracks'">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4l2-2 3 4 2-2h7M3 12h7l2-2 3 4 2-2h4M3 18h3l2-2 3 4 2-2h8"/></svg>分轨
           </button>
           <button type="button" :aria-pressed="layout==='overlay'" @click="layout='overlay'">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19l6-9 5 3 7-10M3 6l6 8 5-6 7 11"/></svg>叠加
           </button>
-        </div>
+        </RubberSegment>
         <span v-if="layout==='tracks'">各轨独立刻度，命中率按 0–100% 显示</span>
         <span v-else>左轴 Token，右轴命中率</span>
       </div>
@@ -2200,11 +2209,33 @@
 </div>`,
   };
 
+  // 普通菜单传路由或表单选项，也可直接传名称表。带图标、计数等的按钮使用默认插槽。
+  // 选中项由外层控制，路由回退或放弃跳转时，胶囊始终跟随实际选中值。
+  const RubberSegment = {
+    props: { label: {type:String, required:true}, value: [String,Number,Boolean], options:[Array,Object] },
+    emits:["update:value"],
+    computed:{
+      items() {
+        if (!Array.isArray(this.options))
+          return Object.entries(this.options || {}).map(([key,label]) => ({key,label}));
+        return this.options.map(({key,value,label,disabled}) => ({key:key ?? value,label,disabled}));
+      }
+    },
+    template:`<div class="rubber-segment" role="group" :aria-label="label">
+      <slot>
+        <button type="button" v-for="item in items" :key="item.key"
+          :aria-pressed="value === item.key" :disabled="item.disabled"
+          @click="$emit('update:value',item.key)">{{item.label}}</button>
+      </slot>
+    </div>`,
+  };
+
   window.BitPortal = {
+    RubberSegment,
     Load, useFetch, usePollingGet, when, options, rangeOptions, since, listStart,
     LiveUsageMetrics: LiveUsageMetrics, ModelCachePanel: ModelCachePanel, OverviewMetrics,
     selectedEndpoint, endpointOptions, ADMIN_NAV, OPS_NAV, SETTINGS_NAV, managementWorkspaces, useAdminDraftGuard, userLookup, adminPath,
-    isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreIdList, restoreMemberIds, keyRecords, loadKeys, poolStateLabel,
+    isRecordId, userIdValue, restoreRecordIds, restoreRowIds, restoreIdList, restoreMemberIds, keyRecords, loadKeys, poolStateLabel, balancePage,
     BASE: BASE, api: api, qs: qs, download: download, isTransportError: error => transportErrors.has(error),
     token: token, setToken: setToken, clearToken: clearToken, authHeaders: authHeaders, captureSession,
     usePageSession, sessionSignal, resetSessionUI,

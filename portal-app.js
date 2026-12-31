@@ -83,9 +83,9 @@
     routeEntry("recharge", "费用与套餐", "充值", "coins", "选择金额和支付方式，为账户充值", commerce("Recharge")),
     routeEntry("redeem", "费用与套餐", "兑换", "ticket", "使用兑换码并查看兑换记录", userScreen("Redeem")),
     routeEntry("orders", "费用与套餐", "订单管理", "list", "查看充值、赠送和订阅订单，核对入账进度", commerce("Orders"), ["tab", "query"]),
-    routeEntry("subscriptions", "费用与套餐", "订阅套餐", "subscription", "选购模型套餐，管理密钥绑定、额度和续费授权", commerce("Subscriptions")),
+    routeEntry("subscriptions", "费用与套餐", "订阅套餐", "subscription", "选购模型套餐，管理密钥绑定、额度和续费授权", commerce("Subscriptions"), ["history"]),
     routeEntry("invoice", "费用与套餐", "申请开票", "invoice", "申请发票，查看开票进度和历史记录",
-      screen("pages", () => window.BitService?.Center), ["id", "create", "order_no", "q", "title", "status", "unread", "offset"]),
+      screen("pages", () => window.BitService?.Center), ["id", "create", "order_no", "q", "title", "status", "unread", "offset", "history"]),
     routeEntry("invite", "费用与套餐", "邀请返利", "gift", "分享邀请链接，查看奖励到账和邀请记录", userScreen("Invite")),
 
     routeEntry("playground", "开发与集成", "在线体验", "chat", "选择模型开始对话，调用按当前计费方式结算", userScreen("Playground"), ["model", "api_key_id"]),
@@ -794,13 +794,14 @@ ${Ext.callbackView || ''}
     components: { Ic: P.Ic },
     setup(props, ctx) {
       const b = computed(() => props.bill || {});
-      return { b, POLICY, fmt, go: (p) => ctx.emit("nav", p) };
+      const target = computed(() => P.balancePage());
+      return { b, POLICY, fmt, target, go: () => ctx.emit("nav", target.value) };
     },
     template: `
-<n-popover trigger="hover" placement="bottom-end" content-class="flushpop"
+<n-popover :trigger="target?'hover':'click'" placement="bottom-end" content-class="flushpop"
   :show-arrow="false">
   <template #trigger>
-    <n-button class="console-balance-trigger" size="small" secondary round @click="go($site.features.recharge===false?'orders':'recharge')"
+    <n-button class="console-balance-trigger" size="small" secondary round @click="target && go()"
       :aria-label="'可用余额 $' + fmt(b.available)">
       <template #icon><Ic name="wallet" :size="15"/></template>
       <span class="console-wallet-value">
@@ -832,8 +833,8 @@ ${Ext.callbackView || ''}
       <span class="crk">分组 · 倍率</span>
       <span class="crv">{{ b.group || '—' }} ×{{ b.rate_multiplier ?? 1 }}</span>
     </div>
-    <n-button size="tiny" type="primary" block style="margin-top:11px"
-      @click="go($site.features.recharge===false?'orders':'recharge')">{{$site.features.recharge===false?'查看订单':'去充值'}}</n-button>
+    <n-button v-if="target" size="tiny" type="primary" block style="margin-top:11px"
+      @click="go">{{target==='orders'?'查看订单':'去充值'}}</n-button>
   </div>
 </n-popover>`,
   };
@@ -871,10 +872,10 @@ ${Ext.callbackView || ''}
         go: (p) => ctx.emit("nav", p) };
     },
     template: `
-<n-popover v-if="show" trigger="hover" placement="bottom-end"
+<n-popover v-if="show" :trigger="$site.features.purchases===false?'click':'hover'" placement="bottom-end"
   content-class="flushpop" :show-arrow="false">
   <template #trigger>
-    <n-button size="small" secondary round @click="go('subscriptions')">
+    <n-button size="small" secondary round @click="$site.features.purchases!==false && go('subscriptions')">
       <template #icon><Ic name="gauge" :size="15"/></template>
       <span style="display:inline-flex;align-items:center;gap:5px">
         <span style="display:inline-flex;gap:3px">
@@ -901,7 +902,7 @@ ${Ext.callbackView || ''}
       <span class="crv">{{ b.group || '—' }}
         {{ b.concurrency_limit ? '· ' + nf(b.concurrency_limit) : '' }}</span>
     </div>
-    <n-button size="tiny" block style="margin-top:11px"
+    <n-button v-if="$site.features.purchases!==false" size="tiny" block style="margin-top:11px"
       @click="go('subscriptions')">查看套餐</n-button>
   </div>
 </n-popover>`,
@@ -1006,10 +1007,10 @@ ${Ext.callbackView || ''}
       <small v-if="admin">{{canManage?'管理后台':'团队协作'}}</small>
     </PortalBrand>
   </a>
-  <div v-if="(canManage || staff) && !collapsed" class="console-workspace-switch rubber-segment" role="group" aria-label="切换工作区">
+  <RubberSegment v-if="(canManage || staff) && !collapsed" class="console-workspace-switch" label="切换工作区">
     <button type="button" :aria-pressed="!admin" :class="{active:!admin}" @click="$emit('nav','dashboard')">控制台</button>
     <button type="button" :aria-pressed="admin" :class="{active:admin}" @click="$emit('nav',canManage?'admin':'ops')">{{canManage?'管理后台':'团队协作'}}</button>
-  </div>
+  </RubberSegment>
   <nav ref="navRoot" class="console-navigation" aria-label="主导航">
     <n-menu v-if="collapsed" :value="active" :options="entries" collapsed
       :node-props="nodeProps" :collapsed-width="72" :collapsed-icon-size="18" @update:value="$emit('nav', $event)"/>
@@ -1133,6 +1134,7 @@ ${Ext.callbackView || ''}
 
     setup() {
       const route = ref(parseHash(location.hash));
+      const loadingSite = ref(true), siteReady = ref(false);
       const me = ref(null);
       const bill = ref(null);
       const anns = ref([]);
@@ -1167,12 +1169,25 @@ ${Ext.callbackView || ''}
          重定向时同步把 route 设成目标,避免首帧先画错页再跳。
          authed 也在这里刷:token() 不是响应式的,而登录、退出、被 401 踢
          最后都会改 hash,统一在守卫里取一次就够,不必各处自己同步。 */
+      const pageFeatures = {
+        plaza:"plaza", status:"status", recharge:"recharge", redeem:"redeem", orders:"orders",
+        subscriptions:"purchases", invoice:"invoices", invite:"invite", playground:"playground",
+        media:"media", leaderboard:"leaderboard", orgs:"teams",
+      };
       const allowed = (key, has) => {
         const flags = window.BitSite.features;
         if (key === "plaza" && !has) return flags.public_models !== false;
         if (key === "share") return has && (!me.value || me.value.share_enabled);
-        const feature = {recharge:"recharge",redeem:"redeem",orgs:"teams", media:"media", playground:"playground", leaderboard:"leaderboard"}[key];
+        const feature = pageFeatures[key];
         return !feature || flags[feature] !== false;
+      };
+      // 历史记录、已购权益和支付回跳不进入导航，也不能借此发起新申请。
+      const canVisit = ({path,query}, has) => {
+        if (allowed(path, has)) return true;
+        if (!has || query.has("create")) return false;
+        if (path === "invoice") return query.get("history") === "1" || !!P.userIdValue(query.get("id"));
+        if (path === "subscriptions") return query.get("history") === "1";
+        return path === "orders" && query.get("tab") === "all";
       };
       const guard = () => {
         syncIdentity();
@@ -1199,10 +1214,12 @@ ${Ext.callbackView || ''}
           r.query = new URLSearchParams();
           history.replaceState(null, "", "#/subscriptions");
         } else if (r.path === "wallet") {
+          // 钱包旧链接的目标取决于多个开关，首屏等配置就绪后再改写地址。
+          if (!siteReady.value) return;
           const view = r.query.get("view"), query = r.query.get("query")?.trim();
           const usage = view === "holds" && query;
           r.path = usage ? "usage" : view === "redeem" && allowed("redeem", true) ? "redeem"
-            : !view && allowed("recharge", true) ? "recharge" : "orders";
+            : !view && allowed("recharge", true) ? "recharge" : allowed("orders", true) ? "orders" : "dashboard";
           r.query = new URLSearchParams(usage ? {request_id:query,range:"all"}
             : r.path === "orders" ? view === "orders" && query ? {query} : {tab:"all"} : {});
           history.replaceState(null, "", "#/" + r.path + (r.query.size ? "?" + r.query : ""));
@@ -1236,11 +1253,12 @@ ${Ext.callbackView || ''}
           r.path = "status";
           history.replaceState(null, "", "#/status");
         }
+        const next = AUTHONLY[r.path] && r.query.get("next");
         const home = has
-          ? authDestination(AUTHONLY[r.path] && r.query.get("next"), r.query)
+          ? next && canVisit({path:next,query:r.query}, true) ? authDestination(next, r.query) : "dashboard"
           : "login" + loginQuery(authDestination(r.path, r.query));
         /* register?ref=CODE 属于 AUTHONLY,未登录也要放行,邀请码不能被守卫吞掉。 */
-        const bad = !r.path || !allowed(r.path, has) ||
+        const bad = !r.path || !canVisit(r, has) ||
           (!AUTHONLY[r.path] && !AUTHFLOW[r.path] && !pagesByKey.has(r.path) && !["admin", "ops"].includes(r.path)) ||
           (!has && !AUTHONLY[r.path] && !AUTHFLOW[r.path] && !OPEN[r.path]) ||
           (has && AUTHONLY[r.path]);
@@ -1320,8 +1338,13 @@ ${Ext.callbackView || ''}
         return management.value.find(page => page.sections.some(s => s.key === key));
       });
       const activeNav = computed(() => workspace.value?.key || path.value);
-      const sectionsOpen = ref(false);
-      watch([activeSection, narrow], () => { sectionsOpen.value = false; });
+      const sectionsOpen = ref(false), sectionButton = ref(null);
+      function closeSections() {
+        const returnFocus = narrow.value && document.activeElement?.closest?.("#management-tabs");
+        sectionsOpen.value = false;
+        if (returnFocus) nextTick(() => sectionButton.value?.focus());
+      }
+      watch([activeSection, narrow], closeSections);
       // 历史条目只持有本页的索引。翻页、重查原地更新，离开后仍可回查。
       function privateLogState(query, id) {
         const local = new URLSearchParams();
@@ -1359,7 +1382,7 @@ ${Ext.callbackView || ''}
         } else location.hash = url;
       }
       function switchSection(key) {
-        sectionsOpen.value = false;
+        closeSections();
         if (key === activeSection.value) return;
         if (isAdmin.value && adminTab.value === "logs") openLogSection(key,logQuery.value,false);
         else nav(sectionTarget(key));
@@ -1391,11 +1414,20 @@ ${Ext.callbackView || ''}
           ? query.toString() : path.value;
       });
       // 同一会话内沿用各路由的草稿复用规则。换号后销毁所有旧页面，包括已展开密钥的页面。
-      const pageKey = computed(() => sessionVersion.value + "|" + routeKey.value);
+      const pageKey = computed(() => {
+        // 保留同一历史链接时也要清除旧表单、报价和操作权限。
+        const historyOnly = ["invoice","subscriptions","orders"].includes(path.value) && !allowed(path.value, authed.value);
+        return sessionVersion.value + "|" + (historyOnly ? "history|" : "") + routeKey.value;
+      });
       const meta = computed(() => {
         if (workspace.value) {
           const section = workspace.value.sections.find(n => n.key === activeSection.value);
           return {title:section.label, sub:section.description, group:workspace.value.group};
+        }
+        if (!allowed(path.value, authed.value)) {
+          if (path.value === "invoice") return {title:"历史发票"};
+          if (path.value === "subscriptions") return {title:"我的订阅"};
+          if (path.value === "orders") return {title:"付款记录"};
         }
         const entry = pagesByKey.get(path.value);
         return { title: entry?.label || "", sub: entry?.description || "" };
@@ -1526,9 +1558,9 @@ ${Ext.callbackView || ''}
       window.addEventListener("bitapi:balance-changed", refreshIdentity);
       /* 管理台增删公告后顶栏铃铛要跟着变,同一套事件机制。 */
       window.addEventListener("bitapi:announcements-changed", loadAnn);
-      const loadingSite = ref(true);
       const refreshSite = async () => {
         const current = ++siteLoad;
+        if (!siteReady.value) loadingSite.value = true;
         try {
           const data = await api("GET", "/site");
           if (current !== siteLoad) return;
@@ -1538,6 +1570,7 @@ ${Ext.callbackView || ''}
           if (data.features.announcements === false) {
             resetAnnouncements();
           } else if (old === false) loadAnn();
+          siteReady.value = true;
           guard();
         } catch {
           // 站点资料不可用时保留最近一次已加载的品牌和菜单。
@@ -1545,7 +1578,14 @@ ${Ext.callbackView || ''}
           if (current === siteLoad) loadingSite.value = false;
         }
       };
-      window.addEventListener("bitapi:site-changed", refreshSite);
+      // 同一浏览器中，后台发布后同步更新打开的控制台。其他设备在重新聚焦时刷新。
+      const publishSite = () => {
+        refreshSite();
+        localStorage.setItem("bitapi_site_changed", String(Date.now()));
+      };
+      const syncSite = event => { if (event.key === "bitapi_site_changed") refreshSite(); };
+      window.addEventListener("bitapi:site-changed", publishSite);
+      window.addEventListener("storage", syncSite);
       window.addEventListener("focus", refreshSite);
 
       watchEffect(() => {
@@ -1554,7 +1594,7 @@ ${Ext.callbackView || ''}
 
       /* 未登录只留 OPEN 里那几页:其余点进去都会被守卫弹回登录,
          摆在菜单里等于给一排死链。 */
-      const consolePages = computed(() => NAV.filter(({key}) =>
+      const consolePages = computed(() => !siteReady.value ? [] : NAV.filter(({key}) =>
         (authed.value || OPEN[key]) && allowed(key, authed.value)
         && (key !== "share" || me.value?.share_enabled)));
       const workspacePages = computed(() => isAdmin.value || isOps.value ? management.value : consolePages.value);
@@ -1603,7 +1643,8 @@ ${Ext.callbackView || ''}
         window.removeEventListener("focus", focusIdentity);
         window.removeEventListener("bitapi:balance-changed", refreshIdentity);
         window.removeEventListener("bitapi:announcements-changed", loadAnn);
-        window.removeEventListener("bitapi:site-changed", refreshSite);
+        window.removeEventListener("bitapi:site-changed", publishSite);
+        window.removeEventListener("storage", syncSite);
         window.removeEventListener("focus", refreshSite);
       });
 
@@ -1716,8 +1757,8 @@ ${Ext.callbackView || ''}
       return { route, path, catalog, isAuth, page, pageKey, meta, me, bill, anns, annUnread,
         popup, collapsed, dark, authed, narrow, drawer, setSider, viewport, staffPages,
         theme, themeOverrides, navOptions, topBar, logout, POLICY, denied, loadAnn,
-        markRead, closePopup, canManage, checkingIdentity, loadingSite, isOps, isAdmin, adminTab, activeNav, workspace, activeSection, switchSection, pageProps, authDestination,
-        finder, finderPages, openFinder, filtersExpired, resetLogScope, sectionsOpen,
+        markRead, closePopup, canManage, checkingIdentity, loadingSite, siteReady, refreshSite, isOps, isAdmin, adminTab, activeNav, workspace, activeSection, switchSection, pageProps, authDestination,
+        finder, finderPages, openFinder, filtersExpired, resetLogScope, sectionsOpen, sectionButton,
         shortName, initial, avatar, roleText, showBalance, userMenu, onUserMenu,
         fmt: P.fmt, ic: ic,
         zhCN: naive.zhCN, dateZhCN: naive.dateZhCN,
@@ -1735,6 +1776,10 @@ ${Ext.callbackView || ''}
     :token="route.query.get('token') || ''"/>
   <Auth v-else :key="path" :mode="path" :ref0="route.query.get('ref') || ''" :next="authDestination(route.query.get('next'), route.query)"/>
 </AuthFrame>
+<n-spin v-else-if="loadingSite" class="console-loading" aria-label="正在加载站点设置"/>
+<n-result v-else-if="!siteReady" status="error" title="站点设置加载失败">
+  <template #footer><n-button @click="refreshSite">重新加载</n-button></template>
+</n-result>
 <n-layout v-else class="console-shell" :class="{'management-shell':isAdmin || isOps,'catalog-shell':catalog}" has-sider position="absolute">
   <a v-if="workspace" href="#management-main" class="management-skip"
     @click.prevent="$refs.managementMain.focus()">跳到页面内容</a>
@@ -1819,21 +1864,19 @@ ${Ext.callbackView || ''}
           <div id="management-actions"></div>
         </header>
         <div v-if="workspace.sections.length>1" class="management-sections">
-          <button v-if="narrow && workspace.sections.length>6" type="button" class="management-current"
+          <button v-if="narrow && workspace.sections.length>6" type="button" class="management-current" ref="sectionButton"
             :aria-expanded="sectionsOpen" aria-controls="management-tabs" @click="sectionsOpen=!sectionsOpen">
             {{meta.title}}<small>切换分区</small><Ic name="chevronDown" :size="16"/>
           </button>
-          <div id="management-tabs" v-show="!narrow || workspace.sections.length<=6 || sectionsOpen"
-            class="rubber-segment" role="group" :aria-label="workspace.label+'分区'">
-            <button v-for="section in workspace.sections" :key="section.key" type="button"
-              :aria-pressed="section.key===activeSection" @click="switchSection(section.key)">{{section.label}}</button>
-          </div>
+          <RubberSegment id="management-tabs" v-show="!narrow || workspace.sections.length<=6 || sectionsOpen"
+            :label="workspace.label+'分区'" :value="activeSection" :options="workspace.sections"
+            @update:value="switchSection"/>
         </div>
       </template>
       <div v-else-if="!isAdmin && !isOps && !catalog && !['dashboard','playground','leaderboard','media','orgs'].includes(path)" class="console-page-heading">
         <h1><PageTitle :text="meta.title" :key="path + (pageProps.tab || '')"/></h1>
       </div>
-    <n-spin v-if="loadingSite || ((isOps || path === 'admin' || path === 'share') && !me && authed && checkingIdentity)"/>
+    <n-spin v-if="(isOps || path === 'admin' || path === 'share') && !me && authed && checkingIdentity"/>
     <n-result v-else-if="denied" status="403" title="没有权限"
       description="当前账号没有此页面的权限。">
       <template #footer><n-button @click="nav('dashboard')">返回概览
@@ -1856,6 +1899,7 @@ ${Ext.callbackView || ''}
   const app = createApp(location.pathname === "/setup" ? SetupWizard : App);
   app.config.globalProperties.$site = window.BitSite;
   app.use(naive).use(P.UI).component("MetricValue", P.MetricValue)
+    .component("RubberSegment", P.RubberSegment)
     // 收银台通过 ref 调用。Vue 异步组件会将 ref 交给实际收银台。
     .component("Checkout", Vue.defineAsyncComponent(() => loadModule("pages").then(() => window.BitCommerce.Checkout)))
     .component("ReferralPanel", commerce("ReferralPanel"))

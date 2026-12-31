@@ -49,7 +49,6 @@
 .metric-footer { margin:16px 0 0; justify-content:space-between; font-size:14px; }
 .metric-section + :is(.admin-surface,.n-card,.pool-table-surface,.record-grid) { margin-top:var(--ui-space); }
 .metric-section .pool-sync { font-size:13px; }
-.pool-manager .pool-category-tabs button { border-radius:var(--console-radius); }
 .profile-summary > div:nth-child(2) { margin-right:auto; overflow-wrap:anywhere; }
 .console-content .team-panel .team-overview { margin:var(--ui-inset); }
 .console-content :is(.team-panel,.admin-list,.record-small,.ops-panel,.n-card) .metric-section article {
@@ -70,7 +69,6 @@
 .console-content .record-grid .admin-list-meta { margin:0 0 10px; }
 .console-content .record-grid .admin-list-meta b { font-size:16px; }
 .console-content .ops-panel .wallet-tabs { margin-bottom:16px; }
-.console-content .wallet-tabs button { font-size:14px; }
 .console-content .console-anchor-nav button { border-radius:8px; }
 .console-content .console-anchor-nav button:hover { color:var(--console-accent); background:var(--console-accent-soft); }
 .console-shell .console-content .art-panel header h1 { font-size:var(--console-heading); }
@@ -115,7 +113,6 @@ header.console-hero .console-hero-copy .console-eyebrow { flex-basis:100%; }
 .wallet-body { container:wallet / inline-size; }
 .wallet-search,.funds-list > div { display:flex; align-items:center; gap:12px; }
 .wallet-records .wallet-search { margin-bottom:0; padding-bottom:var(--ui-inset); border:0; }
-.wallet-records .wallet-tabs { gap:8px 20px; }
 .wallet-body .wallet-records { padding:12px var(--ui-inset) var(--ui-inset); }
 .wallet-records .ops-detail > summary .ops-row p { font-size:13px; }
 .wallet-records .ops-detail > summary .ops-row { font-size:14px; }
@@ -129,11 +126,6 @@ header.console-hero .console-hero-copy .console-eyebrow { flex-basis:100%; }
 .funds-list :is(span,small) { font:inherit; color:var(--console-secondary); }
 .funds-list b { font:500 14px/20px var(--mono); }
 .wallet-funds a { color:var(--console-accent); }
-@container wallet (max-width:800px) {
-  .wallet-records .wallet-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; }
-  .wallet-records .wallet-tabs button { padding:8px 0; border-radius:8px; font-size:13px; }
-  .wallet-records .wallet-tabs button[aria-pressed=true] { box-shadow:none; background:var(--console-accent-soft); }
-}
 @container wallet (max-width:510px) {
   .wallet-body .record-actions { width:100%; gap:6px; }
   .wallet-body .record-actions .n-button { flex:auto; padding:0 5px; min-height:36px; }

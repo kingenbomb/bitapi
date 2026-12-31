@@ -22,6 +22,7 @@
     });
     Object.assign(theme.Card, { borderRadius:color("radius"), titleFontWeight:"600" });
     Object.assign(theme.Button, { heightMedium:"36px", fontWeight:"500" });
+    theme.Popconfirm = { iconColor:primary };
     Object.assign(theme.Input, { color:P.dark.value ? soft : surface, colorFocus:surface, heightMedium:"36px" });
     Object.assign(theme.DataTable, { thColor:soft, tdColor:surface, thTextColor:ink, tdTextColor:secondary,
       borderColor:color("rule"), tdColorHover:soft, tdColorSorting:color("accent-soft"), thFontWeight:"500" });
@@ -227,6 +228,9 @@
     components:{ PIcon, MetricGrid:P.OverviewMetrics, MetricSection, InfoTip, ActionMenu, LookupInput, RecordPanel, FilterField,
       QueryActions, ColumnPicker, ColumnButton, RefreshButton, RecordPager, MetricsPill },
     install(app) {
+      app.config.globalProperties.$dangerConfirm = {
+        themeOverrides:{iconColor:"var(--console-negative)"}, positiveButtonProps:{type:"error"},
+      };
       for (const [name, component] of Object.entries(P.UI.components)) app.component(name, component);
     },
   };

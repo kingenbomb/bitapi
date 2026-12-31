@@ -1422,12 +1422,12 @@
     <n-button v-if="filters.pool_kind==='account' && !showGpt" secondary :disabled="!channelOptions.length" @click="openEditor(null)">新建账号</n-button>
     <n-button type="primary" @click="channelPanel.openNew()">接入上游渠道</n-button>
   </AdminIntro>
-  <div class="pool-category-tabs" role="tablist" aria-label="池分类">
-    <button v-for="kind in ['account','key']" :key="kind" role="tab" :aria-selected="filters.pool_kind===kind" :class="{active:filters.pool_kind===kind}" @click="switchPool(kind)">
+  <RubberSegment class="pool-category-tabs" role="tablist" label="池分类">
+    <button v-for="kind in ['account','key']" :key="kind" type="button" role="tab" :aria-selected="filters.pool_kind===kind" @click="switchPool(kind)">
       <strong>{{ kind==='account' ? '账号池' : 'Key 池' }}</strong><span>{{ summary.categories ? nf(summary.categories[kind]) : '—' }}</span>
       <small>{{ kind==='account' ? 'OAuth · 密码 · 会话账号' : 'API Key 凭据' }}</small>
     </button>
-  </div>
+  </RubberSegment>
 
   <MetricSection class="pool-metrics" label="账号状态" :items="[
     {label:filters.pool_kind==='key'?'全部 Key':'全部账号',icon:'layers',value:nf(counts.total),selected:!filters.status,select:()=>filters.status=null},
@@ -1479,7 +1479,7 @@
         <n-select v-model:value="sortChoice" :clearable="hasSort" aria-label="接入排序" :options="sortOptions" size="small" style="width:148px"/>
         <n-select v-model:value="autoSecs" size="small" style="width:142px" :options="[{label:'不自动刷新',value:0},...[5,10,15,30,60].map(n=>({label:n+' 秒自动刷新',value:n}))]"/>
         <n-text v-if="autoSecs" depth="3" style="font-size:11px">{{ countdown }}s</n-text>
-        <div class="admin-segments rubber-segment"><button :aria-pressed="layout==='list'" @click="layout='list'">列表</button><button :aria-pressed="layout==='cards'" @click="layout='cards'">卡片</button></div>
+        <RubberSegment class="admin-segments" label="号池显示方式" v-model:value="layout" :options="{list:'列表',cards:'卡片'}"/>
         <n-popover v-if="layout==='list'" trigger="click" placement="bottom-end"><template #trigger><ColumnButton/></template>
           <div class="pool-column-picker"><n-checkbox v-for="col in columnOptions" :key="col.key" :checked="!hidden.includes(col.key)" @update:checked="v=>changeColumn(col.key,v)">{{ col.title }}</n-checkbox></div>
         </n-popover>
@@ -1609,10 +1609,10 @@
 
   <n-modal v-model:show="test.show" preset="card" title="账号测试" class="pool-editor-modal" :mask-closable="!test.running" :close-on-esc="false" @esc="closeTestOnEsc" :closable="!test.running">
     <div v-if="test.row" class="pool-test-identity"><Ic name="user" :size="18"/><strong>{{ test.row.name }}</strong><span>#{{ test.row.id }}</span></div>
-    <div v-if="test.row && test.row.channel_type==='gpt'" class="pool-test-modes" role="group" aria-label="测试方式">
+    <RubberSegment v-if="test.row && test.row.channel_type==='gpt'" class="pool-test-modes" label="测试方式">
       <button type="button" :aria-pressed="test.kind==='chat'" :disabled="test.running || test.checking" @click="setTestKind('chat')"><Ic name="response" :size="16"/>对话测试</button>
       <button type="button" :aria-pressed="test.kind==='image'" :disabled="test.running || test.checking" @click="setTestKind('image')"><Ic name="image" :size="16"/>生图测试</button>
-    </div>
+    </RubberSegment>
     <div class="pool-model-picker"><n-select v-model:value="test.model" filterable :tag="test.row && modelCatalog[test.row.id]?.allow_custom === true" :disabled="test.running || test.checking" :loading="test.row && modelLoading[test.row.id]" :options="test.checking ? [] : modelsFor(test.row,test.kind)" placeholder="选择上游模型"/><n-button v-if="test.kind==='chat' && test.row && test.row.channel_type==='gpt'" secondary :disabled="test.running || test.checking || modelLoading[test.row.id] || modelScan(test.row).running" :loading="modelScan(test.row).running" @click="loadTestModels(test.row,true)" aria-label="检测可用模型">检测可用模型</n-button></div>
     <p class="pool-field-hint">{{ test.kind==='image' ? 'Web 生图使用此账号的 ChatGPT 登录凭据；Codex 生图使用所选对话模型的图片工具。' : test.checking ? '正在读取可测模型…' : modelHint(test.row) }}</p>
     <n-progress v-if="modelScan(test.row).running" type="line" :percentage="modelScan(test.row).total ? Math.round(100*modelScan(test.row).done/modelScan(test.row).total) : 0" :show-indicator="false" :height="3"/>
@@ -1646,9 +1646,12 @@
       <a :href="accountLogs(detail.row,'failed')">近 30 天异常</a>
       <a :href="accountLogs(detail.row,'switch')">近 30 天切出记录</a>
     </div>
-    <n-spin :show="detail.loading"><n-tabs v-model:value="detail.tab" type="line" animated>
-      <n-tab-pane v-if="detail.row?.channel_type==='gpt'" name="gpt" tab="上游操作"><GPTOperations v-if="detail.show && detail.tab==='gpt'" :key="detail.row.id" :row="detail.row" @saved="reload();openDetails(detail.row,'gpt')"/></n-tab-pane>
-      <n-tab-pane name="info" tab="基本信息"><template v-if="detail.row">
+    <n-spin :show="detail.loading"><RubberSegment label="账号详情" v-model:value="detail.tab" :options="[
+        ...(detail.row?.channel_type==='gpt'?[{key:'gpt',label:'上游操作'}]:[]),
+        {key:'info',label:'基本信息'},{key:'stats',label:'用量统计'},{key:'tests',label:'测试与计划'}
+      ]"/>
+      <GPTOperations v-if="detail.show && detail.row?.channel_type==='gpt' && detail.tab==='gpt'" :key="detail.row.id" :row="detail.row" @saved="reload();openDetails(detail.row,'gpt')"/>
+      <template v-if="detail.tab==='info' && detail.row">
         <section v-if="detail.row.channel_type==='gpt'" class="pool-upstream-panel" aria-label="GPT 上游资料与额度">
           <div class="pool-section-heading"><h3><Ic name="gauge" :size="17"/>上游套餐与额度</h3><n-button text size="small" :loading="!!syncing[detail.row.id]" @click="syncAccount(detail.row,true)">同步上游</n-button></div>
           <div class="pool-upstream-summary">
@@ -1667,8 +1670,8 @@
         </section></div>
         <details class="pool-credential-details"><summary><Ic name="key" :size="15"/>认证字段</summary><p>{{ detail.row.credential_fields.join(' · ') || '无' }}</p></details>
         <n-alert v-if="detail.row.last_error" type="warning" :show-icon="false" style="margin-top:16px">{{ detail.row.last_error }}</n-alert>
-      </template></n-tab-pane>
-      <n-tab-pane name="stats" tab="用量统计"><template v-if="detail.stats">
+      </template>
+      <template v-if="detail.tab==='stats' && detail.stats">
         <div class="pool-section-heading pool-stats-heading"><h3>本站调用概览</h3><span>近 30 天 · 此账号</span></div>
         <div class="pool-detail-metrics">
           <div><span><Ic name="response" :size="15"/>请求</span><strong>{{ nf(detail.stats.summary.requests) }}</strong></div>
@@ -1684,8 +1687,8 @@
           <section v-if="detail.stats.recent.length" class="pool-detail-section"><div class="pool-section-heading"><h3>最近请求</h3><span>最近 {{ detail.stats.recent.length }} 条</span></div><n-table size="small" :bordered="false"><thead><tr><th>时间</th><th>模型</th><th>输入 / 输出</th><th>耗时</th></tr></thead><tbody><tr v-for="r in detail.stats.recent" :key="r.id"><td>{{ clock(r.created_at) }}</td><td>{{ r.model }}</td><td>{{ nf(r.input_tokens) }} / {{ nf(r.output_tokens) }}</td><td>{{ (r.duration_ms/1000).toFixed(2) }} s</td></tr></tbody></n-table></section>
           <p class="pool-field-hint">仅统计已归属此账号的本站请求；上游用量与订阅额度见“基本信息”。</p>
         </template>
-      </template></n-tab-pane>
-      <n-tab-pane name="tests" tab="测试与计划"><template v-if="detail.row">
+      </template>
+      <template v-if="detail.tab==='tests' && detail.row">
         <section class="pool-plan-panel"><div class="pool-section-heading"><h3><Ic name="clock" :size="17"/>测试计划</h3><span>固定发送 hi，保存原文回答</span></div>
         <n-form label-placement="top" :show-feedback="false" class="pool-plan-form">
           <n-form-item label="测试模型"><div class="pool-model-picker"><n-select v-model:value="planForm.model" filterable :loading="!!modelLoading[detail.row.id]" :options="planOptions" placeholder="选择上游模型"/><n-button v-if="detail.row.channel_type==='gpt'" secondary :disabled="planBusy || savingPlan" :loading="!!modelLoading[detail.row.id] || !!modelScan(detail.row).running" @click="loadTestModels(detail.row,true)" aria-label="检测可用模型">检测可用模型</n-button></div></n-form-item>
@@ -1701,8 +1704,8 @@
           <div v-if="!detail.history.length" class="pool-history-empty"><Ic name="response" :size="21"/><span>测试后，这里会保留模型的实际回答</span></div>
           <details v-for="(r,index) in detail.history" :key="r.id" class="pool-test-record" :open="index===0"><summary><Ic :name="r.ok ? 'circleCheck' : 'alert'" :size="17" :class="r.ok ? 'is-success' : 'is-error'"/><strong>{{ r.kind==='image' ? '生图 · ' : '' }}{{ r.model }}</strong><time>{{ clock(r.created_at) }}</time><span>{{ (r.elapsed_ms/1000).toFixed(2) }} s</span><Ic name="chevronDown" :size="14"/></summary><div class="pool-test-record-body"><small>{{ r.prompt ? '发送：'+r.prompt : '旧版测试请求' }}</small><pre>{{ r.ok ? r.reply || '此条旧记录没有保存文本回答' : r.error }}</pre></div></details>
         </section>
-      </template></n-tab-pane>
-    </n-tabs></n-spin>
+      </template>
+    </n-spin>
   </n-drawer-content></n-drawer>
 
   <n-modal v-model:show="proxy.show" preset="card" title="添加或测试代理" class="pool-editor-modal">

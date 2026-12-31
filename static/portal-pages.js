@@ -48,10 +48,7 @@
     template:`
 <section class="dash-panel dash-mix">
   <header class="dash-head"><h2>今日模型分布</h2>
-    <div class="dash-segments rubber-segment" role="group" aria-label="模型占比指标">
-      <button type="button" :aria-pressed="metric==='reqs'" @click="metric='reqs'">请求数</button>
-      <button type="button" :aria-pressed="metric==='tokens'" @click="metric='tokens'">Token</button>
-    </div>
+    <RubberSegment class="dash-segments" label="模型占比指标" v-model:value="metric" :options="{reqs:'请求数',tokens:'Token'}"/>
   </header>
   <table v-if="rows.length" class="dash-distribution" aria-label="今日模型分布">
     <thead>
@@ -79,7 +76,7 @@
   <div v-else class="dash-blank dash-muted">
     <Ic name="cube" :size="24"/>
     <strong>今日暂无模型调用记录</strong>
-    <a class="dash-link" href="#/plaza">浏览模型广场<Ic name="chevronRight" :size="16"/></a>
+    <a v-if="$site.features.plaza!==false" class="dash-link" href="#/plaza">浏览模型广场<Ic name="chevronRight" :size="16"/></a>
   </div>
   <footer v-if="rows.length" class="dash-share-foot">
     <span :title="metric==='tokens'?'输入与输出合计，不含缓存':'请求总数'">
@@ -135,10 +132,11 @@
       const rate = n => n < 10 ? fmt(n, 2) : nf(Math.round(n));
       const metrics = computed(() => {
         const t = today.value, all = total.value, speed = perf.value, wallet = o.value;
+        const balance = P.balancePage();
         const detail = row => "输入 " + nf(row.input_tokens) + " · 输出 " + nf(row.output_tokens) + " · " + P.cacheSummary(row).note;
         return [
           { label:"可用余额", icon:"wallet", value:"$" + fmt(wallet.available), tone:wallet.available < 0 ? "danger" : "funds",
-            href:window.BitSite.features.recharge===false?"#/orders":"#/recharge", sub:"账面余额 $" + fmt(wallet.balance), hint:"可用余额已扣除预占金额。累计支出 " + P.usageAmount(wallet.total_spent) },
+            href:balance && "#/"+balance, sub:"账面余额 $" + fmt(wallet.balance), hint:"可用余额已扣除预占金额。累计支出 " + P.usageAmount(wallet.total_spent) },
           { label:"API 密钥", icon:"key", value:nf(keys.value.total), href:"#/keys", animate:true, sub:nf(keys.value.active) + " 把可用" },
           { label:"今日请求", icon:"pulse", value:nf(t.requests), animate:true, sub:"累计 " + nf(all.requests) + " 次", href:"#/usage" },
           { label:"今日计量费用", icon:"dollar", value:costLabel(t.actual_cost), title:P.usageAmount(t.actual_cost),
@@ -165,6 +163,8 @@
   <header class="dash-heading">
     <div><h1>工作台概览</h1><p>{{o.group?'参考分组 · '+o.group:'暂无可用分组'}}<template v-if="policyName"> · {{policyName}}</template>　北京时间 {{updated}} 更新</p></div>
     <div class="dash-actions">
+      <a v-if="$site.features.purchases===false && o.has_subscriptions" href="#/subscriptions?history=1" class="dash-link">我的订阅</a>
+      <a v-if="$site.features.invoices===false && o.has_invoices" href="#/invoice?history=1" class="dash-link">历史发票</a>
       <a href="#/keys" class="dash-link">管理 API 密钥</a>
       <n-tooltip v-if="$site.features.checkin!==false">
         <template #trigger><span tabindex="0">
@@ -443,7 +443,7 @@
       const setExp = (sec) => { dr.exp = sec ? Date.now() + sec * 1000 : null; };
 
       function remove(row) {
-        dlg.warning({
+        dlg.confirm({ type:"error",
           title: "删除密钥", positiveText: "删除", negativeText: "取消",
           content: locked(row) ? "确定删除已失效的密钥「" + (row.name || row.key_masked) + "」？" :
             "使用「" + (row.name || row.key_masked) +
@@ -455,7 +455,7 @@
       }
 
       function reportKey(row) {
-        dlg.warning({
+        dlg.confirm({ type:"error",
           title:"上报密钥失陷", content:"永久停用这把密钥并创建安全工单。需要继续调用时，请新建密钥。",
           positiveText:"停用并上报", negativeText:"取消",
           onPositiveClick:guarded(()=>api("POST","/keys/"+row.id+"/report",{note:"个人密钥疑似泄露，请协助核查。"})
@@ -559,7 +559,8 @@
         { title: "计费", key: "subscription_id", width: 98, render: r =>
             r.team && window.BitSite.features.teams===false ? "团队 · "+r.team :
             r.team&&!r.team_id ? "已退出 · "+r.team :
-            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"未绑定") },
+            !r.team && !r.subscription_id && window.BitSite.features.purchases===false ? (r.route_group_id?"分组计费":"未绑定") :
+            h("a",{class:"console-text-link",href:r.team?"#/orgs?team="+r.team_id:r.subscription_id?"#/subscriptions?history=1":"#/subscriptions"},r.team?"团队 · "+r.team:r.subscription_id?"订阅 #"+r.subscription_id:r.route_group_id?"分组计费":"未绑定") },
         { title: "可用模型", key: "allowed_models", width: 94, render: (r) =>
             tagList(r.allowed_models, "跟随分组", "74px",
               (scopeFor(r)?.models?.length ? scopeFor(r).models : ["无"]).map(
@@ -663,13 +664,13 @@
 <n-alert v-if="revoked.length" type="warning" :bordered="false">
   {{revoked.length}} 把旧密钥已吊销，无法恢复。
   <template v-if="revoked.some(k=>!k.team)">请点击「创建密钥」，手动选择分组并创建新密钥。</template>
-  <template v-if="revoked.some(k=>k.team)">请在对应团队中重新创建团队密钥。</template>
+  <template v-if="$site.features.teams!==false && revoked.some(k=>k.team)">请在对应团队中重新创建团队密钥。</template>
   请将客户端中的旧密钥替换为新密钥。
 </n-alert>
 <n-alert v-if="!teamId && !loading && !error && !groupOpts.length" type="warning" :bordered="false">
   暂无可用分组，请联系管理员启用公开分组或授权专属分组。
 </n-alert>
-<n-alert v-if="rows.some(k=>k.team && k.group_revoked && k.status!=='revoked')" type="warning" :bordered="false">
+<n-alert v-if="$site.features.teams!==false && rows.some(k=>k.team && k.group_revoked && k.status!=='revoked')" type="warning" :bordered="false">
   团队计费分组已变更或不可用。请先核对团队付款人的分组权限，再到对应团队重新创建密钥。
 </n-alert>
 <RecordPanel ref="records" :title="teamId?'团队密钥':'我的密钥'"
@@ -1530,9 +1531,7 @@ ${meterNotice}
     </div>
   </template>
   <div class="wallet-records ops-panel">
-<div class="wallet-tabs" aria-label="账户记录">
-      <button type="button" v-for="v in views" :key="v.value" :aria-pressed="view===v.value" @click="show(v.value)">{{v.label}}</button>
-    </div>
+    <RubberSegment class="wallet-tabs" label="账户记录" :value="view" :options="views" @update:value="show"/>
 
     <div v-if="previous" class="ops-line">
       <n-button size="small" secondary :disabled="loading" @click="backToRecords">← 返回{{walletViews[previous.key]}} · 第 {{previous.number}} 页</n-button>
@@ -1661,12 +1660,13 @@ ${meterNotice}
           <div v-if="!staff" class="ops-line">
             <n-button v-if="r.status==='pending' && r.resumable" type="primary" size="tiny" @click="cashier.act(r,'resume')">继续支付</n-button>
             <n-button v-if="['pending','failed','expired','paid','recharging'].includes(r.status)" size="tiny" @click="cashier.act(r,'query')">查单</n-button>
-            <n-popconfirm v-if="r.status==='pending'" @positive-click="cashier.act(r,'cancel')">
+            <n-popconfirm v-if="r.status==='pending'" v-bind="$dangerConfirm" @positive-click="cashier.act(r,'cancel')">
               <template #trigger><n-button size="tiny">取消订单</n-button></template>确认尚未支付？取消后收到款项需人工核对。</n-popconfirm>
             <a class="console-text-link" v-if="r.seat_user_id && $site.features.teams!==false" href="#/orgs">查看团队</a>
-            <a class="console-text-link" v-else-if="r.status==='completed' && r.version_id" href="#/subscriptions">查看订阅</a>
+            <a class="console-text-link" v-else-if="r.status==='completed' && r.version_id" href="#/subscriptions?history=1">查看订阅</a>
             <a class="console-text-link" :href="'#/support?kind=ticket&create=1&order_no='+encodeURIComponent(r.out_trade_no)">提交工单</a>
-            <a v-if="r.refunded || r.lock" class="console-text-link" :href="'#/support?q='+encodeURIComponent(r.out_trade_no)">查看售后记录</a>
+            <a v-if="r.lock==='invoice'" class="console-text-link" :href="'#/invoice?history=1&q='+encodeURIComponent(r.out_trade_no)">查看发票记录</a>
+            <a v-else-if="r.refunded || r.lock" class="console-text-link" :href="'#/support?q='+encodeURIComponent(r.out_trade_no)">查看售后记录</a>
             <a v-if="r.refundable>0" class="console-text-link" :href="'#/support?kind=refund&create=1&order_no='+encodeURIComponent(r.out_trade_no)">申请退款</a>
             <a v-if="r.billable>0 && $site.features.invoices!==false" class="console-text-link" :href="'#/invoice?create=1&order_no='+encodeURIComponent(r.out_trade_no)">开票</a>
           </div></div>
@@ -2008,10 +2008,7 @@ ${meterNotice}
       </div>
     </div>
     <div class="rank-filters">
-      <div class="rubber-segment" role="group" aria-label="排行榜统计范围">
-        <button v-for="r in ranges" :key="r.key" type="button" :aria-pressed="range===r.key"
-          @click="setRange(r.key)">{{r.label}}</button>
-      </div>
+      <RubberSegment label="排行榜统计范围" :value="range" :options="ranges" @update:value="setRange"/>
       <n-dropdown trigger="click" :options="metrics" :value="metric" @select="sort">
         <n-button class="rank-sort" :aria-label="'排序指标，按'+criterion.name+'降序排列'" aria-haspopup="menu">
           按{{criterion.name}}排序<Ic name="chevronDown" :size="15"/>
@@ -2150,7 +2147,7 @@ ${meterNotice}
 <referral-panel :inv="inv" :link="link" @transferred="toPage(1)"/>
 <InviteeList/>
 <n-card v-if="affTotal" class="console-table-card" size="small" title="返利入账记录">
-  <template #header-extra><a class="console-text-link" href="#/orders?tab=gifts">查看赠送账单</a></template>
+  <template v-if="$site.features.orders!==false" #header-extra><a class="console-text-link" href="#/orders?tab=gifts">查看赠送账单</a></template>
   <n-data-table :columns="cols" :data="affRows" :bordered="false" size="small"
     :scroll-x="598" :row-key="(r) => r.id"/>
   <div class="admin-pager admin-split"><span>共 {{affTotal}} 条</span>
@@ -2293,7 +2290,7 @@ ${meterNotice}
 <div class="console-page-stack">
 
 <MetricSection label="共享奖励" :items="[
-  {label:'累计奖励',icon:'gift',value:'$'+fmt(info.earned,4),href:'#/orders?tab=gifts'},
+  {label:'累计奖励',icon:'gift',value:'$'+fmt(info.earned,4),href:$site.features.orders===false?null:'#/orders?tab=gifts'},
   {label:'已获奖励的 Key',icon:'key',value:info.rewarded_count || 0,unit:'把',hint:'奖励按有效 Key 计算，同一把 Key 选择多个模型也只奖励一次。'}
 ]"/>
 <div class="console-workspace-grid share-workspace">
@@ -2480,7 +2477,7 @@ ${meterNotice}
         <div v-if="prefs.email" class="profile-line profile-entry">
           <span class="profile-expand">{{ prefs.email }} <n-tag type="success" size="small" :bordered="false">已验证</n-tag></span>
           <n-button v-if="prefs.can_email && prefs.enabled" :disabled="!!busy" @click="editing=!editing">{{ editing?'取消':'更换' }}</n-button>
-          <n-popconfirm @positive-click="remove"><template #trigger>
+          <n-popconfirm v-bind="$dangerConfirm" @positive-click="remove"><template #trigger>
             <n-button :disabled="!!busy" :loading="busy==='remove'">移除</n-button></template>移除后将无法收到余额提醒，确认移除？</n-popconfirm>
         </div>
         <template v-if="prefs.enabled && (!prefs.email || editing)">
@@ -2711,7 +2708,7 @@ ${meterNotice}
         msg.success(message);
         changed();
       });
-      const dropAvatar = () => dlg.warning({
+      const dropAvatar = () => dlg.confirm({ type:"error",
         title:"删除头像",content:"删除后将显示用户名首字。",positiveText:"删除",negativeText:"取消",
         onPositiveClick:() => update("avatar",{avatar:""},"已删除头像")
       });
@@ -3137,9 +3134,9 @@ ${meterNotice}
     template:`
 <Teleport to="#channel-status-tools">
   <div class="channel-board-tools">
-    <div class="rubber-segment" role="group" aria-label="可用性统计周期">
+    <RubberSegment label="可用性统计周期">
       <button v-for="n in periods" type="button" :key="n" :aria-pressed="days===n" @click="days=n">{{n}} 天</button>
-    </div>
+    </RubberSegment>
     <span class="channel-board-state" :data-grade="summary.grade" role="status">{{summary.text}}</span>
     <button type="button" class="channel-board-refresh" aria-label="刷新渠道状态" title="刷新渠道状态" :disabled="loading" @click="reload"><Ic name="refresh" :size="20"/></button>
     <button type="button" class="channel-board-auto" :aria-pressed="automatic" :aria-label="automatic?'暂停自动刷新':'启用自动刷新'" @click="toggleAuto">
@@ -3691,9 +3688,7 @@ ${meterNotice}
           <span>{{block.key==='hidden' ? '模型' : '价格'}}</span>
           <template v-if="block.key==='token' && contextOptions.length>1">
             <span>上下文</span>
-            <div class="rubber-segment" role="group" aria-label="上下文">
-              <button v-for="o in contextOptions" :key="o.value" type="button" :aria-pressed="contextSize===o.value" @click="contextSize=o.value">{{o.label}}</button>
-            </div>
+            <RubberSegment label="上下文" v-model:value="contextSize" :options="contextOptions"/>
           </template>
           <span v-if="block.unit" class="plaza-caption">美元额度 / {{block.unit}} · {{d.policy==='free'?'仅供参考':activeGroup.rate.mixed?'已按各模型当前倍率折算':'已按 '+activeGroup.rate.now+' 折算'}}</span>
           <a v-else-if="d.price_access==='login'" href="#/login?next=plaza" class="console-text-link plaza-caption">登录查看价格</a>
@@ -3774,10 +3769,10 @@ ${meterNotice}
         <n-select v-if="groupOptions.length>1" :value="d.group_id" :options="groupOptions" @update:value="id=>groupId=id"
           filterable size="small" style="width:160px;max-width:100%" aria-label="公开分组"/>
         <n-select v-model:value="sort" :options="showPrices?SORT_OPTS:SORT_OPTS.slice(0,2)" size="small" style="width:130px" aria-label="排序"/>
-        <div class="dash-segments rubber-segment" role="group" aria-label="模型展示方式">
+        <RubberSegment class="dash-segments" label="模型展示方式">
           <button v-if="canShowHealth" type="button" class="market-health-tab" aria-label="监测视图" title="监测视图" :aria-pressed="view==='health'" @click="view='health'"><Ic name="pulse" :size="16"/><span>监测</span></button>
           <button v-for="m in ['card','table']" :key="m" type="button" :aria-label="m==='card'?'卡片':'表格'" :aria-pressed="view===m" @click="view=m"><Ic :name="m==='card'?'grid':'list'" :size="16"/></button>
-        </div>
+        </RubberSegment>
       </div>
       <div class="market-explain">
         <template v-if="showPrices">
@@ -4043,7 +4038,8 @@ ${meterNotice}
       const model = ref("");
       const project = ref(null);
       const policy = ref(""), multiplier = ref(1), replacement = ref(null);
-      const keys = ref([]);
+      const usableKeys = ref([]);
+      const keys = computed(() => usableKeys.value.filter(k => !k.team || window.BitSite.features.teams!==false));
       const key = ref(routeParams().get("api_key_id") || "session");
       const plans = ref([]);
       const selectedKey = computed(() => key.value === "session" || key.value.startsWith("sub:")
@@ -4099,7 +4095,7 @@ ${meterNotice}
       const s = useFetch(() => Promise.all([api("GET", modelUrl), P.loadKeys(),api("GET","/subscriptions")]), ([r, info, subscriptions]) => {
         plans.value = subscriptions.items.filter(s=>s.state==="active");
         personal = r;
-        keys.value = P.keyRecords(info).filter(k => (!k.team || window.BitSite.features.teams!==false) && k.status === "active" && !k.expired && !k.quota_exhausted && !k.group_revoked);
+        usableKeys.value = P.keyRecords(info).filter(k => k.status === "active" && !k.expired && !k.quota_exhausted && !k.group_revoked);
         if(!scopedKey.value) showCatalog(personal);
         project.value = info.project;
       });
@@ -4306,7 +4302,7 @@ ${meterNotice}
       <span v-else-if="planId && !selectedPlan">绑定的订阅未生效，请更换计费方式。</span>
       <span v-else-if="model">当前密钥或套餐未授权该模型，请更换密钥或模型。</span>
       <span v-else>没有可用的对话模型。</span>
-      <a class="console-text-link" href="#/plaza">模型广场</a>
+      <a v-if="$site.features.plaza!==false" class="console-text-link" href="#/plaza">模型广场</a>
     </div>
     <div class="studio-compose">
       <n-input ref="composer" type="textarea" :bordered="false" :autosize="{minRows:2,maxRows:6}" v-model:value="draft"
@@ -4345,7 +4341,7 @@ ${meterNotice}
       <n-button secondary :disabled="busy" @click="temperature=maxTokens=null">恢复默认</n-button>
       <n-divider/>
       <div class="project-links">
-        <a class="console-text-link" :href="keysLink">管理密钥</a><a class="console-text-link" href="#/subscriptions">选择订阅套餐</a>
+        <a class="console-text-link" :href="keysLink">管理密钥</a><a v-if="$site.features.purchases!==false" class="console-text-link" href="#/subscriptions">选择订阅套餐</a>
         <a v-if="model && $site.features.home!==false && $site.features.public_models!==false" class="console-text-link" :href="guideLink(model)">接入代码</a>
       </div>
     </n-drawer-content>
@@ -4446,8 +4442,8 @@ ${meterNotice}
       <section class="art-panel">
         <header><div><h1><Ic :name="kind==='image'?'image':'cube'" :size="18"/>{{namesByKind[kind]}}游乐场</h1>
           </div>
-          <nav class="art-switch rubber-segment" aria-label="生成类型"><button type="button" v-for="(label,k) in namesByKind" :key="k" :disabled="busy"
-            :aria-pressed="k===kind" @click="kind=k">{{label}}</button></nav>
+          <RubberSegment class="art-switch" label="生成类型" role="navigation"><button type="button" v-for="(label,k) in namesByKind" :key="k" :disabled="busy"
+            :aria-pressed="k===kind" @click="kind=k">{{label}}</button></RubberSegment>
         </header>
         <div class="art-body">
           <div class="art-field"><b>模型</b>
@@ -4473,24 +4469,24 @@ ${meterNotice}
           <p v-if="!selected" class="art-help">{{chosen.rows.length?'请选择可用模型':'当前分组暂无可用模型，配置渠道和价格后即可生成'}}</p>
           <template v-if="kind==='image'">
             <div class="art-field"><b>尺寸比例</b>
-              <div class="art-segments rubber-segment"><button v-for="s in ['自动','1:1','2:3','3:2','自定义']" :key="s" :aria-pressed="s===ratio" :disabled="busy" @click="ratio=s">{{s}}</button></div>
+              <RubberSegment class="art-segments" label="尺寸比例"><button type="button" v-for="s in ['自动','1:1','2:3','3:2','自定义']" :key="s" :aria-pressed="s===ratio" :disabled="busy" @click="ratio=s">{{s}}</button></RubberSegment>
             </div>
             <div class="art-field"><div class="art-line"><b>分辨率</b><span>{{dimension.replace('x',' × ')||'由模型决定'}}</span></div>
               <n-input v-if="ratio==='自定义'" v-model:value="custom" :disabled="busy" placeholder="例如 1024x1024"/>
-              <div v-else class="art-segments rubber-segment">
-                <button v-for="s in ['自动','1K','2K','4K']" :key="s" :disabled="busy"
+              <RubberSegment v-else class="art-segments" label="分辨率">
+                <button type="button" v-for="s in ['自动','1K','2K','4K']" :key="s" :disabled="busy"
                   :aria-pressed="(ratio==='自动'?'自动':resolution)===s"
-                  @click="s==='自动' ? (ratio='自动') : (resolution=s,ratio=ratio==='自动'?'1:1':ratio)">{{s}}</button></div>
+                  @click="s==='自动' ? (ratio='自动') : (resolution=s,ratio=ratio==='自动'?'1:1':ratio)">{{s}}</button></RubberSegment>
               <p v-if="invalidSize" role="alert" class="art-help">按宽 x 高填写像素尺寸，例如 1024x1024</p>
 
             </div>
           </template>
           <div v-if="kind==='image'||countLimit>1" class="art-field"><b>{{kind==='image'?'图片数量':'生成数量'}}</b>
-            <div v-if="countLimit<=4" class="art-segments rubber-segment"><button v-for="i in countLimit" :key="i" :aria-pressed="i===n" :disabled="busy" @click="n=i">{{i}}</button></div>
+            <RubberSegment v-if="countLimit<=4" class="art-segments" label="生成数量"><button type="button" v-for="i in countLimit" :key="i" :aria-pressed="i===n" :disabled="busy" @click="n=i">{{i}}</button></RubberSegment>
             <n-input-number v-else v-model:value="n" :min="1" :max="countLimit" :precision="0" :disabled="busy"/>
           </div>
           <div v-if="kind==='image'" class="art-field"><b>格式</b>
-            <div v-if="formats.length||!selected" class="art-segments rubber-segment"><button v-for="s in ['png','jpeg','webp']" :key="s" :disabled="busy" :aria-pressed="s===format" @click="format=s">{{s.toUpperCase()}}</button></div>
+            <RubberSegment v-if="formats.length||!selected" class="art-segments" label="图片格式"><button type="button" v-for="s in ['png','jpeg','webp']" :key="s" :disabled="busy" :aria-pressed="s===format" @click="format=s">{{s.toUpperCase()}}</button></RubberSegment>
             <span v-else class="art-help">由渠道决定</span>
           </div>
           <div class="art-field" v-if="kind==='video'"><b>分辨率与时长</b>
@@ -4571,6 +4567,9 @@ ${meterNotice}
         polling?.abort(); polling = null;
       };
       const {currentSession} = usePageSession(stop);
+      watch(() => quote.value?.seat_user_id && window.BitSite.features.teams===false, disabled => {
+        if (disabled) quote.value = null;
+      });
       const close = () => {
         if (busy.value) return;
         stop(); quote.value = order.value = null; problem.value = "";
@@ -4649,9 +4648,9 @@ ${meterNotice}
         </template>
         <p v-if="['paid','recharging'].includes(order.status)">已收到款项，正在处理，请勿重复付款。</p>
         <p v-if="order.seat_user_id">成员 #{{order.seat_user_id}} 的团队席位已生效。</p>
-        <p v-else-if="order.status==='completed'">{{order.kind==='recharge'?'充值已到账':'订阅已生效，可在订阅套餐页绑定密钥。'}}</p>
+        <p v-else-if="order.status==='completed'">{{order.kind==='recharge'?'充值已到账':'订阅已生效，查看订阅即可绑定密钥。'}}</p>
         <n-button v-if="order.seat_user_id && $site.features.teams!==false" tag="a" href="#/orgs" @click="close">查看团队</n-button>
-        <n-button v-else-if="order.kind!=='recharge' && order.status==='completed'" tag="a" href="#/subscriptions" @click="close">查看订阅</n-button>
+        <n-button v-else-if="order.kind!=='recharge' && order.status==='completed'" tag="a" href="#/subscriptions?history=1" @click="close">查看订阅</n-button>
         <n-button v-else @click="close">关闭</n-button>
       </div>
       <n-alert v-if="problem" style="margin-top:12px" type="error">{{problem}}</n-alert>
@@ -4690,27 +4689,24 @@ ${meterNotice}
 <Checkout ref="cashier" @changed="reload"/>
 <section class="console-panel credit-page">
   <header><div><span>可用余额</span><strong>{{money(available)}}</strong></div>
-    <a class="console-text-link" href="#/orders"><Ic name="list" :size="16"/>充值账单</a>
+    <a v-if="$site.features.orders!==false" class="console-text-link" href="#/orders"><Ic name="list" :size="16"/>充值账单</a>
   </header>
   <Load :loading="loading" :error="error" :on-retry="reload">
     <form v-if="providers.length" class="credit-form" @submit.prevent="pay">
       <div>
         <h3>充值金额 <small>最低 {{money(minTopup)}}</small></h3>
-        <div class="credit-choice" role="group" aria-label="快捷金额">
+        <RubberSegment class="credit-choice" label="快捷金额">
           <button v-for="v in presets" :key="v" type="button" :aria-pressed="amount===v" @click="amount=v">\${{v}}</button>
-        </div>
+        </RubberSegment>
         <n-input-number v-model:value="amount" :min="minTopup" :precision="2" :show-button="false"
           :input-props="{'aria-label':'充值金额（美元）'}" placeholder="输入自定义金额"><template #prefix>$</template></n-input-number>
       </div>
       <div>
         <h3>支付方式</h3>
-        <div class="credit-choice methods" role="group" aria-label="支付方式">
-          <button v-for="p in providers" :key="p.value" type="button" :aria-pressed="provider===p.value"
-            @click="provider=p.value">{{p.label}}</button>
-        </div>
+        <RubberSegment class="credit-choice methods" label="支付方式" v-model:value="provider" :options="providers"/>
       </div>
       <footer>
-        <span>支付完成后可在充值账单查看到账状态。</span>
+        <span v-if="$site.features.orders!==false">支付完成后可在充值账单查看到账状态。</span>
         <n-button attr-type="submit" type="primary" :loading="busy" :disabled="!valid || !channel">
           {{valid ? '去支付 ' + money(amount) : '最低充值 ' + money(minTopup)}}
         </n-button>
@@ -4775,21 +4771,21 @@ ${meterNotice}
         visit,search,receipt,paid,payment,shortNo,numberOf,copy,reasonOf,absTime,money,channels,status,sources};
     },
     template:`
-<section class="console-panel customer-orders" aria-label="订单管理">
-  <Checkout ref="cashier" @changed="reload"/>
+<section class="console-panel customer-orders" :aria-label="$site.features.orders===false?'付款记录':'订单管理'">
+  <Checkout v-if="$site.features.orders!==false" ref="cashier" @changed="reload"/>
   <div class="order-toolbar">
-    <div class="order-types">
+    <div v-if="$site.features.orders!==false" class="order-types">
       <span>账单类型</span>
-      <div class="rubber-segment" role="group" aria-label="账单类型">
+      <RubberSegment label="账单类型">
         <button type="button" :aria-pressed="tab==='recharge'" @click="visit('recharge')">充值账单</button>
         <button type="button" :aria-pressed="gifts" @click="visit('gifts')">赠送账单</button>
-      </div>
+        <button type="button" :aria-pressed="tab==='all'" @click="visit('all')">全部订单</button>
+      </RubberSegment>
     </div>
     <div class="order-tools">
-      <button type="button" :aria-pressed="tab==='all'" @click="visit('all')">全部订单</button>
       <button type="button" :disabled="loading" @click="reload"><Ic name="refresh" :size="16"/>刷新账单</button>
-      <a href="#/support?kind=refund">退款管理</a>
-      <a v-if="$site.features.invoices!==false" href="#/invoice">发票管理</a>
+      <a v-if="$site.features.orders!==false" href="#/support?kind=refund">退款管理</a>
+      <a v-if="$site.features.orders!==false && $site.features.invoices!==false" href="#/invoice">发票管理</a>
     </div>
   </div>
   <form v-if="searching" class="order-search" @submit.prevent="search">
@@ -4834,8 +4830,10 @@ ${meterNotice}
             <td data-label="入账"><span v-if="paid(r)" class="order-badge"
               :class="r.status==='completed'&&(r.version_id||r.ledger_id)?'is-paid':'is-pending'">{{receipt(r)}}</span><template v-else>—</template></td>
             <td data-label="操作"><div class="order-actions">
-              <button v-if="r.status==='pending'&&r.resumable" type="button" @click="cashier.act(r,'resume')">继续支付</button>
-              <button v-if="['pending','failed','expired','paid','recharging'].includes(r.status)" type="button" @click="cashier.act(r,'query')">查单</button>
+              <template v-if="$site.features.orders!==false">
+                <button v-if="r.status==='pending'&&r.resumable" type="button" @click="cashier.act(r,'resume')">继续支付</button>
+                <button v-if="['pending','failed','expired','paid','recharging'].includes(r.status)" type="button" @click="cashier.act(r,'query')">查单</button>
+              </template>
               <button type="button" @click="detail=r">详情</button>
             </div></td>
           </template>
@@ -4863,12 +4861,15 @@ ${meterNotice}
       </div>
       <div class="ops-line">
         <a class="console-text-link" v-if="detail.seat_user_id&&$site.features.teams!==false" href="#/orgs">查看团队</a>
-        <a class="console-text-link" v-else-if="detail.version_id&&detail.status==='completed'" href="#/subscriptions">查看订阅</a>
+        <a class="console-text-link" v-else-if="detail.version_id&&detail.status==='completed'" href="#/subscriptions?history=1">查看订阅</a>
+        <a class="console-text-link" v-if="detail.lock==='invoice'" :href="'#/invoice?history=1&q='+encodeURIComponent(detail.out_trade_no)">查看发票记录</a>
+        <a class="console-text-link" v-else-if="detail.refunded||detail.lock" :href="'#/support?q='+encodeURIComponent(detail.out_trade_no)">查看售后记录</a>
+      </div>
+      <div v-if="$site.features.orders!==false" class="ops-line">
         <a class="console-text-link" :href="'#/support?kind=ticket&create=1&order_no='+encodeURIComponent(detail.out_trade_no)">提交工单</a>
-        <a class="console-text-link" v-if="detail.refunded||detail.lock" :href="'#/support?q='+encodeURIComponent(detail.out_trade_no)">查看售后记录</a>
         <a class="console-text-link" v-if="detail.refundable>0" :href="'#/support?kind=refund&create=1&order_no='+encodeURIComponent(detail.out_trade_no)">申请退款</a>
         <a class="console-text-link" v-if="detail.billable>0&&$site.features.invoices!==false" :href="'#/invoice?create=1&order_no='+encodeURIComponent(detail.out_trade_no)">开票</a>
-        <n-popconfirm v-if="detail.status==='pending'" @positive-click="cashier.act(detail,'cancel');detail=null">
+        <n-popconfirm v-if="detail.status==='pending'" v-bind="$dangerConfirm" @positive-click="cashier.act(detail,'cancel');detail=null">
           <template #trigger><n-button size="small">取消订单</n-button></template>
           确认尚未支付？取消后收到款项需人工核对。
         </n-popconfirm>
@@ -4989,7 +4990,7 @@ ${meterNotice}
     <div class="ops-stack" v-if="d.items">
       <section class="console-panel ops-panel">
         <div class="ops-line"><h3>我的订阅 · {{active.length}} 个生效中</h3>
-          <a class="console-text-link" href="#/orders?tab=all">查看订单</a>
+          <a v-if="$site.features.orders!==false" class="console-text-link" href="#/orders?tab=all">查看订单</a>
           <n-button size="small" @click="reload">刷新</n-button></div>
         <p class="console-section-note" v-if="$site.features.purchases===false">站点已暂停购买与续费。现有套餐仍可使用至到期，已授权的续费到期时若仍暂停，将停止续费。</p>
         <p class="console-section-note" v-else-if="!d.items.length">暂无订阅。</p>
@@ -5034,8 +5035,10 @@ ${meterNotice}
       <checkout ref="cashier" @changed="reload"/>
       <n-modal v-if="modal" :show="true" preset="card" style="width:min(480px,94vw)" title="扣费授权" @close="modal=null">
         <div class="ops-stack"><b>{{modal.name}} · 订阅 #{{modal.id}}</b>
-          <n-checkbox v-model:checked="modal.auto_renew" :disabled="!modal.auto_renew && $site.features.purchases===false">到期从账户余额自动续费，每 {{modal.spec.months}} 个月扣 {{money(modal.spec.price)}}</n-checkbox>
-          <p class="console-section-note">按已购版本延续。可用余额不足时停止续费，关闭授权不影响本期权益。</p>
+          <template v-if="$site.features.purchases!==false || d.items.some(s=>s.id===modal.id && s.auto_renew)">
+            <n-checkbox v-model:checked="modal.auto_renew" :disabled="!modal.auto_renew && $site.features.purchases===false">到期从账户余额自动续费，每 {{modal.spec.months}} 个月扣 {{money(modal.spec.price)}}</n-checkbox>
+            <p class="console-section-note">按已购版本延续。可用余额不足时停止续费，关闭授权不影响本期权益。</p>
+          </template>
           <n-checkbox v-model:checked="modal.overage">套餐剩余额度不足以覆盖预估费用时，允许整次调用按量扣余额</n-checkbox>
           <p class="console-section-note">超额调用使用届时的分组价格。单次调用不拆分，未授权时将拒绝超额请求。</p>
           <n-button type="primary" :loading="busy" @click="change">确认保存</n-button>
@@ -5090,7 +5093,7 @@ ${meterNotice}
         if(busy.value || !currentSession()) return;
         const count=row?1:available.value.length, amount=row?row.amount:d.value.available;
         if (!count || !amount) return;
-        window.BitPortal.dlg.warning({title:"返利额度转余额",
+        window.BitPortal.dlg.confirm({title:"返利额度转余额",
           content:"确认将 "+count+" 笔返利共 "+money(amount)+" 转入账户余额？",
           positiveText:"确认转入",negativeText:"取消",onPositiveClick:()=>transfer(row)});
       };
@@ -5253,6 +5256,7 @@ ${meterNotice}
       Vue.onUnmounted(()=>{generation++;invalidateDetail();});
       const permalink=()=>{
         const path=(staff?"#/ops":invoice?"#/invoice":"#/support")+qs({tab:staff?props.tab:null,kind:invoice?null:kind.value,...query,
+          history:!staff&&invoiceDisabled.value?1:null,
           pending:query.pending?1:null,offset:offset.value||null,id:item.value?.id}, {keepAll:true});
         history.replaceState(history.state,"",path);
       };
@@ -5332,7 +5336,7 @@ ${meterNotice}
           if(gen!==generation) return;
         }
         list.value=base;
-        if(!staff) {
+        if(!staff && !invoiceDisabled.value) {
           await readBasis();
           window.dispatchEvent(new CustomEvent("bitapi:balance-changed"));
         }
@@ -5424,7 +5428,7 @@ ${meterNotice}
   <aside v-if="!staff" class="ticket-sidebar">
     <header>
       <div class="ticket-line">
-        <h3 class="console-section-title">{{invoice?'开票申请':'我的工单'}}</h3>
+        <h3 class="console-section-title">{{invoiceDisabled?'历史发票':invoice?'开票申请':'我的工单'}}</h3>
         <span aria-live="polite">已加载 {{list.items.length}} 条{{noun}}</span>
       </div>
       <form class="ticket-line" @submit.prevent="search()">
@@ -5451,6 +5455,7 @@ ${meterNotice}
           <span class="ticket-icon"><Ic :name="invoice?'invoice':'headset'" :size="27"/></span>
           <strong>{{emptyHint?'没有匹配的'+noun:'这里还没有'+noun}}</strong>
           <n-button v-if="emptyHint" text type="primary" @click="switchTab(invoice?'invoice':'all')">清空筛选</n-button>
+          <p v-else-if="invoiceDisabled">这里会保留已有发票和处理记录。</p>
           <p v-else-if="invoice">选择可开票的实付订单，提交后在这里查看进度。</p>
           <p v-else>遇到问题时点击“新建工单”，<br>客服回复会显示在这里。</p>
         </div>
@@ -5490,9 +5495,9 @@ ${meterNotice}
       新开票申请已关闭，仍可查看历史票据。
       <a v-if="manage" class="console-text-link" href="#/admin?tab=settings&section=features">管理开票设置</a>
     </p>
-    <nav v-if="tabs.length" class="wallet-tabs" aria-label="工单类别">
-      <button v-for="k in tabs" :key="k" :aria-pressed="kind===k" @click="switchTab(k)">{{kinds[k]}}</button>
-    </nav>
+    <RubberSegment v-if="tabs.length" class="wallet-tabs" label="工单类别" role="navigation">
+      <button v-for="k in tabs" :key="k" type="button" :aria-pressed="kind===k" @click="switchTab(k)">{{kinds[k]}}</button>
+    </RubberSegment>
     <form class="ops-line case-filter" @submit.prevent="search()">
       <LookupInput v-model:value="filter.q" @search="search()" :input-props="{'aria-label':'搜索'+noun}"
         :placeholder="invoice?'申请编号、抬头、发票号或订单号':'工单编号、标题、订单号或请求号'"/>
@@ -5539,7 +5544,7 @@ ${meterNotice}
       <strong>选择一条{{noun}}</strong>
       <n-button v-if="entry" type="primary" size="small" :disabled="busy" @click="start(entry)">
         {{invoice?'申请开票':entry==='dispute'?'提出计费争议':'新建工单'}}</n-button>
-      <p v-else-if="!loading&&!error">当前无法新建{{noun}}</p>
+      <p v-else-if="!loading&&!error && !invoiceDisabled">当前无法新建{{noun}}</p>
       <nav v-if="!invoice&&entry" aria-label="售后申请">
         <n-button v-if="createKinds.includes('refund')" text size="tiny" @click="switchTab('refund')">可退本金与退款</n-button>
         <n-button v-if="createKinds.includes('dispute')&&entry!=='dispute'" text size="tiny" @click="start('dispute')">计费争议</n-button>
@@ -5573,7 +5578,7 @@ ${meterNotice}
       <div class="ops-row" v-for="o in basis.items" :key="o.id">
         <div><b>{{o.out_trade_no}}</b><p>{{absTime(o.completed_at)}} · {{channels[o.provider]||o.provider}}</p></div>
         <div>{{scopeLabel(o)}}<p>可退 {{money(o.refundable)}} · 已退或扣回 {{money(o.refunded)}}</p></div>
-        <div>可开票 {{o.billable}} {{o.unit}}<p>实收 {{o.pay_amount??'—'}} {{o.unit}}</p></div>
+        <div><template v-if="$site.features.invoices!==false">可开票 {{o.billable}} {{o.unit}}</template><p>实收 {{o.pay_amount??'—'}} {{o.unit}}</p></div>
       </div>
     </details>
   </section>
@@ -5585,7 +5590,7 @@ ${meterNotice}
           <p v-if="staff">{{item.user_id<0?'历史主体 #'+(-item.user_id):'用户 #'+item.user_id}}<template v-if="!invoice"> · {{item.assignee?'处理人 #'+item.assignee:'未分配'}} · {{levels[item.priority]}}优先级</template></p>
           <p v-if="item.parent_id">原申请 <button class="ops-code" @click="view(item.parent_id)">#{{item.parent_id}}</button></p>
           <p v-if="item.order_no">订单 {{item.order_no}}
-            <a v-if="!staff" class="console-text-link" :href="'#/orders?query='+encodeURIComponent(item.order_no)">查看订单</a>
+            <a v-if="!staff && $site.features.orders!==false" class="console-text-link" :href="'#/orders?query='+encodeURIComponent(item.order_no)">查看订单</a>
             <a v-if="staff&&can('finance')" class="console-text-link" :href="'#/ops?tab=finance&source=order&number='+encodeURIComponent(item.order_no)">查看订单</a></p>
           <p v-if="item.request_id">请求 {{item.request_id}}
             <a v-if="!staff||manage" class="console-text-link" :href="(staff?'#/admin?tab=logs&user_id='+item.user_id+'&':'#/usage?')+'request_id='+encodeURIComponent(item.request_id)">查看调用</a></p>
@@ -5647,13 +5652,13 @@ ${meterNotice}
             <n-button size="tiny" v-if="audit.offset+50<audit.total" @click="logs(audit.offset+50)">下一页</n-button>
           </template>
         </details>
-        <div class="ops-line" v-if="item.actions.length">
+        <div class="ops-line" v-if="item.actions.length && (staff || !invoiceDisabled)">
           <n-button v-for="a in item.actions" size="small" :disabled="busy" :key="a" @click="choose(a)"
             :type="(action||item.actions[0])===a?'primary':'default'">{{actionTitle(a)}}</n-button>
         </div>
         <p v-else class="console-section-note">当前阶段无需你操作。</p>
       </template>
-      <form :class="composing?'ticket-compose':'ops-stack'" v-if="!item || (action && action!=='claim')" @submit.prevent="submit" @paste="pasteImages">
+      <form :class="composing?'ticket-compose':'ops-stack'" v-if="(staff || !invoiceDisabled) && (!item || (action && action!=='claim'))" @submit.prevent="submit" @paste="pasteImages">
         <div class="ops-stack">
         <template v-if="!item">
           <template v-if="composing">
@@ -5794,6 +5799,10 @@ ${meterNotice}
   const flags = {
     home:["开放官网","关闭后，根地址转至控制台登录页。"],
     company:["关于与联系","在官网展示已填写的主体和联系方式。"],
+    plaza:["模型广场","控制登录后的模型广场入口。访客访问由「访客模型广场」控制。"],
+    status:["渠道状态","控制登录后的渠道状态入口。关闭后，后台模型检测仍按原策略运行。"],
+    orders:["订单管理","控制用户的订单管理入口。已付款订单仍会履约，支付返回后仍可核对结果。"],
+    invite:["邀请返利","控制用户的邀请返利入口。返利规则与已发奖励保持不变。"],
     public_models:["访客模型广场","允许未登录访客浏览模型目录。"],
     model_prices:["展示模型广场价格","在卡片、列表和详情中展示普通价、长档、缓存单价并允许试算。"],
     prices_login:["登录后才能查看价格","关闭时访客也能查看价格并试算。登录后按用户的生效分组展示。"],
@@ -5859,14 +5868,13 @@ ${meterNotice}
     },
     template:`<Load :loading="loading" :error="error" :on-retry="reload">
       <div class="ops-stack" v-if="draft">
-
+        <RubberSegment class="console-tabs" label="邮件服务" :value="tab" :options="tabs" @update:value="switchTab"/>
         <MetricSection v-if="tab!=='templates'" label="邮件服务" :items="[
           {label:'邮件发送',icon:'mail',value:!cfg.mail_enabled?'已停用':cfg.mail_configured?'已配置':'待配置'},
           {label:'运营告警通知',icon:'bell',value:d.current.reminders.alert?'已开启':'已关闭'},
           {label:'告警收件人',icon:'users',value:d.current.recipients.length,unit:'人'},
           {label:'最近 100 封失败',icon:'alert',value:d.failed,unit:'封'}
         ]"/>
-        <div class="console-tabs"><button v-for="(v,k) in tabs" :key="k" :class="{active:tab===k}" @click="switchTab(k)">{{v}}</button></div>
         <slot v-if="tab==='send'"/>
         <n-card size="small" title="客户提醒与运营告警" v-if="tab==='reminders'">
           <div class="config-toggle" v-for="(_,k) in draft.reminders"><div><strong>{{d.names[k]}}</strong>
@@ -6008,7 +6016,7 @@ ${meterNotice}
       <div class="ops-stack guard" v-if="f">
         <div class="admin-split">
           <div class="ops-line"><span>审计视图</span>
-            <div class="admin-segments rubber-segment" role="group" aria-label="审计视图"><button :aria-pressed="tab==='config'" @click="switchTab('config')">配置</button><button :aria-pressed="tab==='events'" @click="switchTab('events')">事件</button></div>
+            <RubberSegment class="admin-segments" label="审计视图" :value="tab" :options="{config:'配置',events:'事件'}" @update:value="switchTab"/>
           </div>
           <a class="admin-link-btn" href="#/admin?tab=settings">设置概览</a>
         </div>
@@ -6040,7 +6048,7 @@ ${meterNotice}
                 <p>固定规则无法判断完整语境，建议先查看事件再决定是否同步阻止。</p>
                 <div class="guard-rule" v-for="(name,k) in d.scanners" :key="k">
                   <div><span>{{name}}</span><small v-if="d.rule_hints?.[k]">{{d.rule_hints[k]}}</small></div>
-                  <div class="admin-segments rubber-segment" role="group" :aria-label="name"><button v-for="a in actions" :key="a.value" :aria-pressed="f.scanners[k]===a.value" @click="f.scanners[k]=a.value">{{a.label}}</button></div>
+                  <RubberSegment class="admin-segments" :label="name"><button type="button" v-for="a in actions" :key="a.value" :aria-pressed="f.scanners[k]===a.value" @click="f.scanners[k]=a.value">{{a.label}}</button></RubberSegment>
                 </div>
               </div>
             </div>
@@ -6092,7 +6100,7 @@ ${meterNotice}
         <n-modal :show="!!detail" title="提示词审计事件详情" preset="card" @update:show="v=>{if(!v)detail=null}" style="width:min(760px,94vw)">
           <div v-if="detail" class="ops-stack guard-detail">
             <div class="ops-line"><span>详情视图</span>
-              <div class="admin-segments rubber-segment" role="group" aria-label="事件详情视图"><button v-for="(v,k) in {summary:'审计摘要',risks:'具体风险',tech:'技术信息'}" :aria-pressed="panel===k" @click="panel=k">{{v}}</button></div>
+              <RubberSegment class="admin-segments" label="事件详情视图" v-model:value="panel" :options="{summary:'审计摘要',risks:'具体风险',tech:'技术信息'}"/>
             </div>
             <template v-if="panel==='summary'">
               <b>事件 #{{detail.id}} · {{outcome(detail)}} · {{risks[detail.risk]}}风险 · {{categories(detail.meta)}}</b>
@@ -6302,6 +6310,9 @@ ${meterNotice}
         failed.value="";target.value=null;
       };
       const close=()=>{if(busy.value)return;const joining=action.value==="joined";reset();if(joining)go(0);};
+      watch(()=>window.BitSite.features.purchases, on=>{
+        if(on===false && ["seat","pay"].includes(action.value)) reset();
+      });
       const open=async(op,item=null)=>{
         reset();target.value=item;action.value=op;
         form.value={name:op==="rename"?team.value.name:"",amount:item?.allocation||0,kind:"register",
@@ -6360,7 +6371,9 @@ ${meterNotice}
             if(location.hash!=="#/orgs"){go(0);return;}
           }
           if(op==="seat"){
-            quote.value=await api("POST","/checkout/quotes",{provider:"balance",kind:"purchase",seat_member_id:t.id,version_id:f.product});
+            const price=await api("POST","/checkout/quotes",{provider:"balance",kind:"purchase",seat_member_id:t.id,version_id:f.product});
+            if(action.value!=="seat")return;
+            quote.value=price;
             action.value="pay";return;
           }
           if(op==="pay"){
@@ -6405,7 +6418,8 @@ ${meterNotice}
         <h2><Ic name="wallet" :size="17"/>团队负责人余额</h2>
 
         <p v-if="team.owner">无席位的成员使用团队密钥时，从你的个人账户余额扣款。个人套餐不共享。</p>
-        <p v-else>{{mine.seat?'当前使用 '+mine.seat.name+' 席位，额度用完后停止调用。':'使用团队密钥时，由负责人分配额度或购买席位。'}}</p>
+        <p v-else-if="mine.seat">当前使用 {{mine.seat.name}} 席位，额度用完后停止调用。</p>
+        <p v-else>使用团队密钥时，由负责人分配额度{{ $site.features.purchases!==false?'或购买席位':'' }}。</p>
         <div v-if="team.owner" class="team-actions">
           <n-button v-if="$site.features.purchases!==false" type="primary" size="small" @click="open('seat')">为成员购买订阅套餐</n-button>
           <a v-if="$site.features.recharge!==false" href="#/recharge" class="team-link">为负责人充值 <Ic name="chevronRight" :size="14"/></a>
@@ -6452,7 +6466,7 @@ ${meterNotice}
     </div>
     <div class="team-panel team-start" v-else>
       <Ic name="users" :size="34"/><h2>创建你的团队</h2>
-      <p>邀请成员共用余额，按成员分配额度或购买套餐。已有邀请链接可以直接打开加入。</p>
+      <p>邀请成员共用余额，按成员分配额度{{ $site.features.purchases!==false?'或购买套餐':'' }}。已有邀请链接可以直接打开加入。</p>
       <n-button type="primary" round @click="open('create')">创建团队</n-button>
     </div>
   </Load>
@@ -6469,16 +6483,13 @@ ${meterNotice}
       </template>
       <template v-if="action==='invite'">
         <p>生成一次性邀请链接。请将链接发送给受邀人。</p>
-        <b>邀请类型</b><div class="art-segments rubber-segment">
-          <button type="button" :aria-pressed="form.kind==='register'" @click="form.kind='register'">注册链接</button>
-          <button type="button" :aria-pressed="form.kind==='existing'" @click="form.kind='existing'">已有用户</button>
-        </div>
+        <b>邀请类型</b><RubberSegment class="art-segments" label="邀请类型" v-model:value="form.kind" :options="{register:'注册链接',existing:'已有用户'}"/>
         <template v-if="form.kind==='existing'">
           <label>用户名<n-input v-model:value="form.username" placeholder="用户名"/></label>
           <label>邮箱<n-input v-model:value="form.email" placeholder="name@example.com"/></label>
         </template>
         <label>剩余到期时间<n-select v-model:value="form.days" :options="expiry"/></label>
-        <p>新成员默认无额度。分配额度后才能使用你的余额。为成员购买的套餐可立即使用。</p>
+        <p>新成员默认无额度。分配额度后才能使用你的余额。<template v-if="$site.features.purchases!==false">为成员购买的套餐可立即使用。</template></p>
         <p v-if="form.kind==='register'">仅适用于新注册的账号，仍须满足站点的注册条件。</p>
         <p v-if="!valid" class="team-error">请为已有用户提供用户名或邮箱。</p>
       </template>

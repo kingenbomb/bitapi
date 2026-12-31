@@ -183,13 +183,15 @@
     var s = value >= 1 ? value.toFixed(2) : value.toFixed(4);
     return "$" + s.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
   }
-  var canTry = false;
+  var canTry = false, canBrowse = true;
   var picker = document.getElementById("guide-model");
   function chooseModel() {
     var name = picker.value;
     MODEL.chat = name || "YOUR_MODEL_ID";
     var suffix = name ? "?model=" + encodeURIComponent(name) : "";
-    document.getElementById("guide-try").href = name && canTry ? "/portal#/playground" + suffix : "/portal#/plaza";
+    var guide = document.getElementById("guide-try");
+    guide.closest("li").hidden = !canBrowse && !(name && canTry);
+    guide.href = name && canTry ? "/portal#/playground" + suffix : "/portal#/plaza";
     document.getElementById("guide-key").href = "/portal#/keys" + suffix;
     document.querySelector(".code-note").lastChild.textContent = name
       ? "仅使用环境变量中的密钥。流式请求收到结束帧后可查询用量。"
@@ -219,10 +221,10 @@
     if (multiplier !== 1) note.push("已含 ×" + multiplier + " 倍率。");
     if (data.policy === "free") note.push("该分组当前免费，不扣余额。");
     else if (data.policy === "quota") note.push("该分组按配额限制用量。");
-    if (!rows.length) note.push("当前暂无可用模型，可稍后前往模型广场查看。");
+    if (!rows.length) note.push(canBrowse ? "当前暂无可用模型，可稍后前往模型广场查看。" : "当前暂无可用模型。");
     if (data.price_access && data.price_access !== "visible") {
       document.getElementById("n-price").closest(".stat").hidden = true;
-      note = [data.price_access === "login" ? "登录后可在模型广场查看价格。" : "当前展示可用模型。"];
+      note = [data.price_access === "login" && canBrowse ? "登录后可在模型广场查看价格。" : "当前展示可用模型。"];
     }
     set("statnote", note.join(""));
     var names = new Map();
@@ -274,8 +276,8 @@
     .catch(function () {
       picker.replaceChildren(new Option("模型目录加载失败，请刷新重试", ""));
       chooseModel();
-      set("statnote", "模型目录暂时无法加载，请稍后重试或前往模型广场查看。");
-      document.querySelector(".code-note").lastChild.textContent = "请从模型广场选择可用对话模型，替换 YOUR_MODEL_ID";
+      set("statnote", "模型目录暂时无法加载，请稍后重试。");
+      document.querySelector(".code-note").lastChild.textContent = "请用可用对话模型的名称替换 YOUR_MODEL_ID";
     });
   }
 
@@ -371,13 +373,20 @@
       aside.hidden=false;
     }
     canTry = flags.playground !== false;
+    const signedIn = document.cookie.split("; ").some(item => /^bitapi_csrf=.+/.test(item));
+    canBrowse = signedIn ? flags.plaza !== false : flags.public_models !== false;
+    if (!canBrowse) {
+      hide('a[href="/portal#/plaza"]:not(#guide-try),.faq-list details:nth-child(2)');
+      document.getElementById("guide-try").closest("li").hidden = true;
+      document.querySelector("#models .lead").textContent = "按量计费的模型以每百万 Token 的美元价格显示";
+    }
     if (!canTry) {
       set("guide-try", "查看模型");
       set("guide-note", "先确认可用模型与价格，再使用密钥接入");
     }
     if (flags.public_models) loadModels();
     else {
-      hide('#models,#hookup,.showcase,a[href="#models"],a[href="#hookup"],a[href="/portal#/plaza"]');
+      hide('#models,#hookup,.showcase,a[href="#models"],a[href="#hookup"]');
       document.querySelector(".faq-list details:nth-child(2) p").textContent="请先登录控制台，再查看所在分组的模型和价格。";
     }
     if (["#company","#ranking"].includes(location.hash)) document.querySelector(location.hash).scrollIntoView();

@@ -263,7 +263,7 @@
         <n-button type="primary" secondary size="small" :disabled="busy" @click="clear">
           <template #icon><Ic name="compose" :size="15"/></template>新对话
         </n-button>
-        <n-popconfirm v-if="sessions.length" @positive-click="clearAllSessions">
+        <n-popconfirm v-if="sessions.length" v-bind="$dangerConfirm" @positive-click="clearAllSessions">
           <template #trigger><n-button quaternary size="small" type="error" :disabled="busy">清空全部</n-button></template>
           删除当前计费方式的 {{sessions.length}} 条本机对话？
         </n-popconfirm>
@@ -293,7 +293,7 @@
             </button>
             <div class="studio-history-ops">
               <button type="button" title="重命名" aria-label="重命名" :disabled="busy" @click.stop="startRename(item)"><Ic name="pencil" :size="14"/></button>
-              <n-popconfirm @positive-click="removeSession(item.id)">
+              <n-popconfirm v-bind="$dangerConfirm" @positive-click="removeSession(item.id)">
                 <template #trigger><button type="button" title="删除" aria-label="删除" :disabled="busy" @click.stop><Ic name="trash" :size="14"/></button></template>
                 删除这条历史对话？
               </n-popconfirm>

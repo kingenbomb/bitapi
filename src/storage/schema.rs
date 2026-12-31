@@ -6,6 +6,7 @@ use std::{
 };
 
 const BASE: &str = include_str!("../schema.sql");
+const BOOKS: &str = include_str!("../books/schema.sql");
 pub(crate) const PRIVACY: &str = include_str!("../privacy.sql");
 
 #[cfg(feature = "indexed-usage")]
@@ -24,7 +25,16 @@ fn apply_sqlite_ddl(c: &rusqlite::Connection, ddl: &str) -> Result<()> {
 }
 
 pub(crate) fn create_sqlite_core(c: &Connection) -> Result<()> {
-    apply_sqlite_ddl(c.local()?, BASE)
+    apply_sqlite_ddl(c.local()?, BASE)?;
+    install_books(c)
+}
+
+pub(crate) fn install_books(c: &Connection) -> Result<()> {
+    if c.is_postgres() {
+        c.execute_batch(&pg_types(BOOKS))
+    } else {
+        c.execute_batch(BOOKS)
+    }
 }
 
 pub(crate) const KEY_GROUP_CUTOVER: &str = "api_key_group_cutover_v1";
@@ -130,7 +140,7 @@ pub(crate) fn install_projections(c: &Connection) -> Result<()> {
 }
 
 fn source() -> String {
-    format!("{}\n{}", BASE, crate::edition::current().schema)
+    format!("{BASE}\n{BOOKS}\n{}", crate::edition::current().schema)
 }
 static IDENTITIES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
     Regex::new(r"(?i)CREATE TABLE (?:IF NOT EXISTS )?(\w+)\s*\(\s*id\s+INTEGER PRIMARY KEY")

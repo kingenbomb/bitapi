@@ -152,6 +152,8 @@ mod postgres;
 use postgres::test_database;
 #[path = "support/balance_notice.rs"]
 mod balance_notice;
+#[path = "support/books.rs"]
+mod books;
 #[path = "support/indexes.rs"]
 mod indexes;
 #[path = "support/ledger_daily.rs"]
@@ -3480,6 +3482,32 @@ async fn site_switches_daily_rewards_and_single_use_codes() {
     let public = s.get("site").await;
     assert_eq!(public["notices"][0]["body"], "修改");
     assert!(public["notices"][0].get("by").is_none());
+    let mut switches = s.get("admin/settings").await["site"].clone();
+    let console = ["plaza", "status", "orders", "invite"];
+    for key in console {
+        assert_eq!(switches["features"][key], true);
+        switches["features"][key] = json!(false);
+    }
+    value(
+        s.client
+            .put(format!("{}/api/admin/site", s.root))
+            .bearer_auth(&s.admin)
+            .json(&switches)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let changed = s.get("site").await;
+    for key in console {
+        assert_eq!(changed["features"][key], false);
+    }
+    for key in ["public_models", "public_status"] {
+        assert_eq!(changed["features"][key], public["features"][key]);
+    }
+    let overview = s.get("overview").await;
+    assert_eq!(overview["has_subscriptions"], false);
+    assert_eq!(overview["has_invoices"], false);
     let policy = s.get("admin/settings").await["site"].clone();
     value(
         patch(json!({"checkin_enabled":false,"checkin_min":0.01,"checkin_max":0.01}))

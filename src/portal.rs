@@ -111,6 +111,7 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         }
         ("PUT", ["admin", "site"]) => write(c, |tx| site::publish(tx, &cx.body, uid)),
         (_, ["admin", "settings", tail @ ..]) => settings::handle(app, c, cx, uid, tail),
+        (_, ["admin", "books", tail @ ..]) => books::handle(c, cx, uid, tail),
         (_, ["admin", "codes", tail @ ..]) => rewards::codes(c, cx, tail),
         (_, ["admin", "checkout", "referrals", tail @ ..]) => referrals::handle(c, cx, uid, tail),
         ("GET", ["payment", "providers"]) => payment::providers(c),

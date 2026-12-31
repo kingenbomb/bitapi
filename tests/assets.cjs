@@ -20,7 +20,7 @@ test('plaza combines channel filters with other facets without duplicating model
 
 test('homepage routing controls share the SDK picker and each have a signal path', () => {
   const home = read('home.html');
-  assert.match(home, /src="\/static\/landing\.js"[\s\S]+src="\/static\/ui\/home\.js"/);
+  assert.match(home, /src="\/static\/landing\.js\?v=2"[\s\S]+src="\/static\/ui\/home\.js"/);
   assert.equal((home.match(/id="guide-model"/g) || []).length, 1);
   const nodes = [...home.matchAll(/data-model="(\w+)"/g)];
   assert.ok(nodes.length);

@@ -360,6 +360,20 @@ fn overview_summary(c: &Connection, u: &Value) -> Result<Value> {
     out["perf"] = json!({"rpm":per_minute(num(&t["requests"])),"tpm":per_minute(num(&t["input_tokens"])+num(&t["output_tokens"])),"avg_ms":t["avg_ms"],"samples":t["duration_samples"],"span_minutes":span});
     out["keys"] = keys;
     out["project"] = site::personal_project(uid);
+    out["has_subscriptions"] = json!(
+        scalar(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM customer_subscriptions WHERE user_id=?)",
+            [uid],
+        )? != 0
+    );
+    out["has_invoices"] = json!(
+        scalar(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM service_cases WHERE user_id=? AND kind='invoice')",
+            [uid],
+        )? != 0
+    );
     out["checkin"] = rewards::status(c, uid, false)?;
     out["latest_call"] = out["total"]["last_at"].clone();
     out["latest_call_detail"] = latest_call_detail(c, Some(uid), &out["latest_call"])?;
