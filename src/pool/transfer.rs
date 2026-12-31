@@ -34,7 +34,7 @@ fn nested(
 fn attach(c: &Connection, proxy: &Value) -> Result<i64> {
     let host = required(proxy, "host")?;
     let scheme = required(proxy, "protocol")?;
-    if !matches!(scheme, "http" | "https") || host.contains(['@', '/', '?', '#', '\\']) {
+    if !proxies::supported_scheme(scheme) || host.contains(['@', '/', '?', '#', '\\']) {
         return Err(Error::bad("无效的代理地址"));
     }
     let host = if host.contains(':') {
@@ -49,9 +49,10 @@ fn attach(c: &Connection, proxy: &Value) -> Result<i64> {
     let err = || Error::bad("代理格式无效");
     let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|_| err())?;
     if !text(&proxy["username"]).is_empty() {
-        url.set_username(text(&proxy["username"]))
+        // Account files contain decoded strings. URL setters escape delimiters but keep '%'.
+        url.set_username(&text(&proxy["username"]).replace('%', "%25"))
             .map_err(|_| err())?;
-        url.set_password(Some(text(&proxy["password"])))
+        url.set_password(Some(&text(&proxy["password"]).replace('%', "%25")))
             .map_err(|_| err())?;
     }
     let s = proxies::normalize(url.as_str()).ok_or_else(err)?;
@@ -65,6 +66,24 @@ fn attach(c: &Connection, proxy: &Value) -> Result<i64> {
     )?;
     Ok(int(&data["ids"][0]))
 }
+
+#[test]
+fn proxy_transfer_preserves_literal_percent_sequences() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(include_str!("../schema.sql"))?;
+    let id = attach(
+        &c,
+        &json!({"protocol":"socks5h","host":"proxy.test","port":1080,
+            "username":"user%40","password":"%25:@+&"}),
+    )?;
+    let row = one(&c, "SELECT url FROM pool_proxies WHERE id=?", [id])?;
+    let url = Url::parse(text(&row["url"])).unwrap();
+    assert_eq!(url.scheme(), "socks5h");
+    assert_eq!(unescape(url.username()), "user%40");
+    assert_eq!(unescape(url.password().unwrap()), "%25:@+&");
+    Ok(())
+}
+
 fn import_one(
     c: &Connection,
     input: &Value,

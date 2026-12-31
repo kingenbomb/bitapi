@@ -124,6 +124,7 @@ pub struct App {
     order_cursor: Arc<tokio::sync::Mutex<orders::ReconcileRange>>,
     client: reqwest::Client,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
+    proxy_checks: Arc<tokio::sync::Semaphore>,
     active: Arc<Mutex<HashMap<String, i64>>>,
     scheduler: Arc<gateway::scheduler::Scheduler>,
     gateway_shutdown: tokio::sync::watch::Sender<bool>,
@@ -327,6 +328,7 @@ impl App {
             alerts: Arc::new(alerts::Alerts::configured()),
             client: outbound::http_client().build()?,
             proxy_clients: Default::default(),
+            proxy_checks: Arc::new(tokio::sync::Semaphore::new(6)),
             monitor: Default::default(),
             resources: Default::default(),
             mcp: Default::default(),
@@ -788,9 +790,10 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
         }
         ("POST", "/api/data/export") => privacy::package::submit(&app, &user, &cx.body).await,
         ("POST", path)
-            if path.starts_with("/api/admin/proxy-pool/") && path.ends_with("/check") =>
+            if path.starts_with("/api/admin/proxy-pool/")
+                && (path.ends_with("/check") || path.ends_with("/quality")) =>
         {
-            proxies::check(&app, path).await
+            proxies::diagnostics::check(&app, path).await
         }
         ("POST", "/api/register/sms-code") => {
             registration::phone::challenge(&app, cx.clone()).await
@@ -825,7 +828,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
                 .trim_end_matches("/test")
                 .parse::<i64>()
                 .map_err(|_| Error::missing())?;
-            proxies::check(&app, &format!("/api/admin/proxy-pool/{id}/check")).await
+            proxies::check_gpt(&app, id).await
         }
         ("POST", "/admin/scan") => pool::legacy::scan(&app, cx.query("channel")).await,
         ("POST", path)

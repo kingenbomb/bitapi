@@ -10896,117 +10896,225 @@
     </details>
     <n-empty v-if="!d.versions?.length" description="暂无已发布的协议"/>`;
   const ProxyPool={
+    components:{Ic:window.BitPortal.Ic},
     props:["items","selected"],
     emits:["refresh","select","export"],
     setup(props,{emit}){
-      const q=ref(""),protocol=ref(null),state=ref(null),page=ref(1),size=ref(20),order=ref("new");
-      const form=ref(null),linked=ref(null),running=ref(false),error=ref(""),checking=ref(null);
+      const {signal,currentSession}=window.BitPortal.usePageSession();
+      const q=ref(""),protocol=ref(null),state=ref(null),page=ref(1),size=ref(20),order=ref("id"),descending=ref(true);
+      const form=ref(null),linked=ref(null),running=ref(false),error=ref("");
       const now=ref(Date.now()/1000),timer=setInterval(()=>now.value=Date.now()/1000,30000);
       onUnmounted(()=>clearInterval(timer));
-      const isExpired=row=>row.expires_at && row.expires_at<=now.value;
-      const status=r=>isExpired(r)?"expired":r.enabled?"active":"disabled";
+      const status=r=>r.expires_at&&r.expires_at<=now.value?"expired":r.enabled?"active":"disabled";
       const states={active:"启用",disabled:"停用",expired:"已过期"};
-      const protocols=options({http:"HTTP",https:"HTTPS"});
-      const orderOpts=options({new:"最新添加",latency:"延迟从低到高",links:"按绑定数量",expiry:"即将到期"});
+      const protocols=options({http:"HTTP",https:"HTTPS",socks5:"SOCKS5",socks5h:"SOCKS5H"});
+      const regions=new Intl.DisplayNames(["zh-CN"],{type:"region",fallback:"none"});
+      const regionName=code=>/^[A-Z]{2}$/.test(code)?regions.of(code)||code:code||"—";
+      const columns=[
+        ["name","名称"],["protocol","协议"],[null,"地址"],[null,"认证"],[null,"地理位置"],
+        ["links","账号数"],["latency_ms","延迟"],["expires_at","有效期"],["created_at","创建时间"],["status","状态"]
+      ];
+      const sortBy=key=>{descending.value=order.value===key?!descending.value:key==="created_at"||key==="links";order.value=key;};
       const filtered=computed(()=>{
         const term=(q.value||"").trim().toLowerCase();
-        const rows=props.items.filter(r=>(!protocol.value || protocol.value===r.protocol)&&(!state.value||state.value===status(r))&&
-          ["#"+r.id,r.name,r.address,r.region,r.exit_ip,...r.references.map(a=>a.channel)].join(" ").toLowerCase().includes(term));
-        const metric={new:r=>-r.id,links:r=>-r.references.length,latency:r=>r.latency_ms??Infinity,expiry:r=>r.expires_at||Infinity}[order.value];
-        return rows.sort((a,b)=>metric(a)-metric(b));
+        const rows=props.items.filter(r=>(!protocol.value||protocol.value===r.protocol)&&(!state.value||state.value===status(r))&&
+          ["#"+r.id,r.name,r.address,r.region,regionName(r.region),r.exit_ip,...r.references.map(a=>a.channel)].join(" ").toLowerCase().includes(term));
+        if(order.value==="id")return rows; // API 已按精确编号倒序排列。
+        const field=r=>order.value==="links"?r.references.length:order.value==="status"?status(r):r[order.value];
+        return rows.sort((a,b)=>{
+          const x=field(a),y=field(b);
+          if(x==null||y==null)return Number(x==null)-Number(y==null);
+          return (descending.value?-1:1)*(typeof x==="string"?x.localeCompare(y,"zh-CN"):x-y);
+        });
       });
       const visible=computed(()=>filtered.value.slice((page.value-1)*size.value,page.value*size.value));
-      Vue.watch([q,protocol,state,size,order],()=>{page.value=1;emit("select",[])});
-      const chosen=computed(()=>visible.value.filter(r=>props.selected.includes(r.id)));
       const select=ids=>emit("select",ids);
-      const reset=()=>{q.value="";state.value=null;protocol.value=null;order.value="new";};
+      Vue.watch([q,protocol,state,size,order,descending],()=>{page.value=1;select([]);});
+      Vue.watch(visible,rows=>{
+        page.value=Math.min(page.value,Math.ceil(filtered.value.length/size.value)||1);
+        const ids=props.selected.filter(id=>rows.some(r=>r.id===id));
+        if(ids.length!==props.selected.length)select(ids);
+      });
+      const chosen=computed(()=>visible.value.filter(r=>props.selected.includes(r.id)));
+      const reset=()=>{q.value="";state.value=null;protocol.value=null;order.value="id";descending.value=true;};
+      const exportList=()=>{
+        const ids=props.selected.length?props.selected:filtered.value.map(r=>r.id);
+        if(ids.length>500)return msg.warning("一次最多导出 500 个代理，请缩小范围或勾选代理");
+        emit("export",ids);
+      };
       const edit=(r={})=>{
         error.value="";
-        form.value={id:r.id||null,name:r.name||"",text:"",region:r.region||"",exit:r.exit_ip||"",enabled:r.enabled!==0,
-          expiry:r.expires_at?r.expires_at*1000:null,links:r.references?.length||0};
+        form.value={id:r.id||null,name:r.name||"",protocol:r.protocol||"http",address:r.address||"",
+          username:"",password:"",clearAuth:false,region:r.region||"",exit:r.exit_ip||"",enabled:r.enabled!==0&&r.enabled!==false,
+          expiry:r.expires_at?r.expires_at*1000:null,original:r};
       };
+      const importList=()=>{edit();Object.assign(form.value,{importing:true,text:""});};
+      const urls=computed(()=>form.value?.text?.split(/\r?\n/).map(v=>v.trim()).filter(Boolean)||[]);
+      const importFile=async event=>{
+        const r=form.value,file=event.target.files[0];
+        if(!file)return;
+        event.target.value="";
+        error.value="";
+        if(file.size>1024*1024){error.value="请使用不超过 1 MB 的文本文件";return;}
+        try{r.text=await file.text();}
+        catch{if(r===form.value)error.value="文件读取失败，请重新选择或直接粘贴地址";}
+      };
+      const changed=computed(()=>{
+        const r=form.value;
+        return !!r?.id && (r.address.trim()!==r.original.address||r.protocol!==r.original.protocol);
+      });
       const post=async(path,body)=>{
+        if(running.value)return;
         running.value=true;error.value="";
         try{
           await api("POST","/admin/proxy-pool"+path,body);
+          if(!currentSession())return;
           form.value=null;msg.success("代理池已更新");emit("refresh");
-        }catch(e){error.value=e.message;msg.error(e.message);}
+        }catch(e){if(currentSession()){error.value=e.message;msg.error(e.message);}}
         finally{running.value=false;}
       };
       const save=()=>{
-        const r=form.value;
-        return post("",{id:r.id,name:r.name,region:r.region,exit_ip:r.exit?.trim()||null,enabled:r.enabled,
-          expires_at:r.expiry?Math.floor(r.expiry/1000):null,urls:r.text.trim().split(/\r?\n/).map(v=>v.trim()).filter(Boolean)});
+        const r=form.value,old=r.original;
+        const body={id:r.id,name:r.name.trim(),enabled:r.enabled,expires_at:r.expiry?Math.floor(r.expiry/1000):null,urls:[]};
+        if((r.region||"").trim()!==(old.region||""))body.region=(r.region||"").trim()||null;
+        if((r.exit||"").trim()!==(old.exit_ip||""))body.exit_ip=(r.exit||"").trim()||null;
+        if(r.importing){
+          if(!urls.value.length||urls.value.length>200){error.value="一次可导入 1 至 200 个代理";return;}
+          body.urls=urls.value;
+        }else{
+          const address=r.address.trim(),user=r.clearAuth?"":r.username,password=r.clearAuth?"":r.password;
+          if(!address||/[\s@/?#\\]/.test(address)){error.value="请只填写主机与端口，协议和认证需分开填写";return;}
+          if(password&&!user){error.value="请填写认证用户名";return;}
+          if(changed.value&&old.authenticated&&!user&&!r.clearAuth){
+            error.value="协议或地址已变化，请重新输入认证信息，或勾选清除认证";return;
+          }
+          if(!r.id||changed.value||r.clearAuth||user){
+            const auth=user?encodeURIComponent(user)+":"+encodeURIComponent(password)+"@":"";
+            body.urls=[r.protocol+"://"+auth+address];
+          }
+        }
+        return post("",body);
       };
       const batch=(action,ids=props.selected)=>{
         const links=props.items.filter(r=>ids.includes(r.id)).reduce((n,r)=>n+r.references.length,0);
         if(action==="remove"&&links)return msg.warning("请先解除关联账号的代理绑定");
-        const title={enable:"启用",disable:"停用",remove:"删除"}[action];
+        const title={enable:"启用",disable:"停用",remove:"退役"}[action];
         window.BitPortal.dlg.confirm({type:action==="enable"?"default":"error",
-          title:title+" "+ids.length+" 个代理",content:links?"将影响 "+links+" 个绑定账号的后续调用。":"已选代理没有关联账号。",
+          title:title+" "+ids.length+" 个代理",content:action==="remove"?"退役将删除所选代理及其配置，操作无法撤销。":
+            links?"将影响 "+links+" 个绑定账号的后续调用。":"已选代理没有关联账号。",
           positiveText:"确认"+title,negativeText:"取消",onPositiveClick:()=>post("/batch",{action,ids})});
       };
-      const check=async(ids)=>{
+      const progress=ref(null),results=ref([]),index=ref(0),showReport=ref(false);
+      const report=computed(()=>results.value[index.value]?.report);
+      const labels={pass:"通过",warn:"告警",fail:"失败",challenge:"挑战"};
+      const tones={pass:"success",warn:"warning",fail:"error",challenge:"info"};
+      const resultOpts=computed(()=>results.value.map((r,value)=>({value,
+        label:r.name+" #"+r.id+" · "+(r.error?"未完成":r.report.score+" 分 · "+r.report.grade)})));
+      const probe=async(ids,full)=>{
+        if(running.value||!ids.length)return;
+        const jobs=ids.map(id=>({id,name:id==="direct"?"网关直连":props.items.find(r=>r.id===id)?.name,report:null,error:""}));
         running.value=true;
-        try{
-          let ok=0;
-          for(const id of ids){
-            checking.value=id;
-            const r=await api("POST","/admin/proxy-pool/"+id+"/check",{});
-            if(r.ok)ok++;
+        progress.value={label:ids[0]==="direct"?"直连检查":full?"质量检测":"测试连接",total:jobs.length,done:0,active:[]};
+        let next=0,ok=0;
+        const worker=async()=>{
+          while(next<jobs.length&&currentSession()){
+            const job=jobs[next++];
+            progress.value.active.push(job.id);
+            try{
+              const data=await api("POST","/admin/proxy-pool/"+job.id+(full?"/quality":"/check"),{},
+                {signal,timeout:20000,timeoutMessage:"检测超时，请重试"});
+              if(full)job.report=data;
+              else if(data.ok)ok++;
+            }catch(e){job.error=e.message;}
+            progress.value.active=progress.value.active.filter(id=>id!==job.id);
+            progress.value.done++;
           }
-          msg.info("检测完成 · "+ok+" / "+ids.length+" 已连通");
-        }catch(e){msg.error(e.message);}
-        finally{running.value=false;checking.value=null;emit("refresh");}
+        };
+        try{
+          await Promise.all(Array.from({length:Math.min(3,jobs.length)},worker));
+          if(!currentSession())return;
+          if(full){
+            results.value=jobs;index.value=0;showReport.value=true;
+          }else{
+            const failed=jobs.filter(r=>r.error);
+            const summary="测试完成，"+ok+" / "+jobs.length+" 已连通";
+            if(failed.length)msg.warning(summary+"，"+failed.length+" 个未完成。"+failed[0].error);
+            else msg.info(summary);
+          }
+          if(ids[0]!=="direct")emit("refresh");
+        }finally{progress.value=null;running.value=false;}
       };
-      return {q,protocol,state,states,protocols,stateOpts:options(states),order,orderOpts,reset,filtered,visible,chosen,select,
-        page,size,form,linked,running,error,checking,status,check,edit,save,batch,when};
+      const check=ids=>probe(ids,false),quality=(ids=["direct"])=>probe(ids,true);
+      return {q,protocol,state,states,protocols,stateOpts:options(states),order,descending,columns,sortBy,reset,filtered,visible,chosen,select,
+        page,size,form,linked,running,error,status,check,edit,save,batch,when,copy,regionName,changed,importList,importFile,urls,exportList,
+        progress,results,resultOpts,index,report,showReport,quality,labels,tones,narrow:window.BitPortal.narrow};
     },
     template:`
-    <div class="ops-stack">
+    <div class="ops-stack proxy-pool">
       <div class="admin-split"><div class="maas-record-meta"><b>代理 {{items.length}}</b>
         <span>启用 {{items.filter(r=>status(r)==='active').length}}</span>
         <span>已过期 {{items.filter(r=>status(r)==='expired').length}}</span></div>
-        <n-space><n-button secondary :disabled="running" @click="$emit('refresh')">刷新</n-button>
-          <n-button type="primary" :disabled="running" @click="edit()">＋ 添加代理</n-button></n-space>
+        <n-space :size="8">
+          <n-button :disabled="running" @click="$emit('refresh')"><template #icon><Ic name="refresh" :size="16"/></template>刷新</n-button>
+          <n-button :disabled="running" @click="importList"><template #icon><Ic name="arrowUp" :size="16"/></template>导入</n-button>
+          <n-button :disabled="running||!filtered.length" title="导出选中代理或当前筛选结果的脱敏绑定清单" @click="exportList"><template #icon><Ic name="arrowDown" :size="16"/></template>导出</n-button>
+          <n-button type="primary" :disabled="running" @click="edit()"><template #icon><Ic name="plus" :size="16"/></template>添加代理</n-button>
+        </n-space>
       </div>
-      <div class="maas-fields">
-        <n-input clearable v-model:value="q" placeholder="名称、地址、编号、地区或出口 IP"/>
-        <n-select clearable placeholder="全部协议" :options="protocols" v-model:value="protocol"/>
-        <n-select clearable placeholder="全部状态" :options="stateOpts" v-model:value="state"/>
-        <n-select :options="orderOpts" v-model:value="order"/>
+      <div class="proxy-tools">
+        <n-input clearable v-model:value="q" aria-label="搜索代理" placeholder="搜索名称、地址、地区或出口 IP"><template #suffix><Ic name="search" :size="16"/></template></n-input>
+        <n-select clearable aria-label="筛选协议" placeholder="全部协议" :options="protocols" v-model:value="protocol"/>
+        <n-select clearable aria-label="筛选状态" placeholder="全部状态" :options="stateOpts" v-model:value="state"/>
+        <n-button :disabled="running||!selected.length" @click="check(selected)">测试连接</n-button>
+        <n-button :disabled="running||!selected.length" @click="quality(selected)">批量质量检测</n-button>
+        <n-button :disabled="running" @click="quality()"><template #icon><Ic name="link" :size="16"/></template>直连检查</n-button>
+        <n-button type="error" :disabled="running||!selected.length" @click="batch('remove')">退役</n-button>
         <n-button secondary @click="reset">重置</n-button>
       </div>
-      <n-space v-if="selected.length" align="center"><b>已选 {{selected.length}}</b>
-        <n-button size="small" :disabled="running" @click="check(selected)">检测连接</n-button>
-        <n-button size="small" :disabled="running" @click="batch('enable')">启用</n-button>
-        <n-button size="small" :disabled="running" @click="batch('disable')">停用</n-button>
-        <n-button size="small" :disabled="running" @click="$emit('export')">预览导出</n-button>
-        <n-button size="small" type="error" secondary :disabled="running" @click="batch('remove')">删除</n-button>
+      <n-space v-if="selected.length||progress||results.length" align="center">
+        <template v-if="selected.length">
+          <b>已选 {{selected.length}} 个</b>
+          <n-button size="small" :disabled="running" @click="batch('enable')">启用</n-button>
+          <n-button size="small" :disabled="running" @click="batch('disable')">停用</n-button>
+        </template>
+        <span v-if="progress" role="status">{{progress.label}}中，已完成 {{progress.done}} / {{progress.total}}</span>
+        <n-button v-else-if="results.length" text type="primary" @click="showReport=true">查看上次报告（{{results.length}}）</n-button>
       </n-space>
-      <div class="maas-table"><table><thead><tr>
+      <div class="maas-table proxy-table"><table><thead><tr>
         <th><n-checkbox aria-label="全选本页" :checked="!!visible.length&&chosen.length===visible.length" :indeterminate="chosen.length>0&&chosen.length<visible.length"
           @update:checked="v=>select(v?visible.map(r=>r.id):[])"/></th>
-        <th>名称 / ID</th><th>协议与地址</th><th>出口 IP / 地区</th><th>绑定账号</th><th>连通性 / 延迟</th><th>状态</th><th>到期时间</th><th>操作</th>
+        <th v-for="[key,title] in columns" :key="title" scope="col" :aria-sort="key===order?(descending?'descending':'ascending'):null">
+          <button v-if="key" type="button" @click="sortBy(key)">{{title}}<Ic :name="key===order?(descending?'arrowDown':'arrowUp'):'swap'" :size="13"/></button>
+          <template v-else>{{title}}</template>
+        </th><th>操作</th>
       </tr></thead><tbody><tr v-for="r in visible" :key="r.id">
         <td><n-checkbox :aria-label="'选择代理 '+r.id" :checked="selected.includes(r.id)" @update:checked="v=>select(v?[...selected,r.id]:selected.filter(id=>id!==r.id))"/></td>
         <td><b>{{r.name}}</b><small>#{{r.id}}</small></td>
-        <td>{{r.address}}<small>{{r.protocol.toUpperCase()}} · {{r.authenticated?'已配置认证':'免认证'}}</small></td>
-        <td>{{r.exit_ip||'—'}}<small>{{r.region||'—'}}</small></td>
-        <td><n-button text type="primary" @click="linked=r">{{r.references.length}} 个</n-button></td>
-        <td :title="r.message||''"><span :class="{'admin-error':r.ok===0}">{{checking===r.id?'检测中':r.ok==null?'未检测':r.ok?r.latency_ms+' ms':'连接失败'}}</span>
-          <small v-if="r.checked_at">{{when(r.checked_at)}}</small></td>
-        <td><n-tag :type="status(r)==='active'?'success':status(r)==='expired'?'error':'default'" size="small" :bordered="false">{{states[status(r)]}}</n-tag></td>
-        <td>{{r.expires_at?when(r.expires_at):'长期有效'}}</td>
-        <td><n-space :wrap="false">
-          <n-button text type="primary" :disabled="running" @click="edit(r)">编辑</n-button>
-          <n-button text type="primary" :disabled="running" @click="check([r.id])">检测</n-button>
-          <n-button text :disabled="running" @click="batch(r.enabled?'disable':'enable',[r.id])">{{r.enabled?'停用':'启用'}}</n-button>
-          <n-button text type="error" :disabled="running||!!r.references.length" @click="batch('remove',[r.id])">删除</n-button>
-        </n-space></td>
+        <td><n-tag size="small" :bordered="false">{{r.protocol.toUpperCase()}}</n-tag></td>
+        <td><div class="proxy-address"><code>{{r.address}}</code>
+          <n-button text :aria-label="'复制地址 '+r.name" @click="copy(r.address,'地址已复制')"><Ic name="copy" :size="15"/></n-button>
+        </div></td>
+        <td>{{r.authenticated?'已配置认证':'免认证'}}<small v-if="r.authenticated">••••••</small></td>
+        <td><span v-if="r.region&&regionName(r.region)!==r.region" class="proxy-iso">{{r.region}}</span>{{regionName(r.region)}}<small>{{r.exit_ip||'—'}}</small>
+          <small v-if="r.ok===0&&r.exit_ip">上次记录</small></td>
+        <td><n-button text type="primary" @click="linked=r">{{r.references.length}} 个账号</n-button></td>
+        <td :title="r.message||''"><span v-if="progress?.active.includes(r.id)" role="status">检测中</span>
+          <span v-else-if="r.ok==null">未检测</span>
+          <n-tag v-else :type="!r.ok?'error':r.latency_ms>=1000?'warning':'success'" size="small" :bordered="false">{{r.ok?r.latency_ms+' ms':'连接失败'}}</n-tag>
+        </td>
+        <td>{{r.expires_at?when(r.expires_at):'永不过期'}}</td>
+        <td>{{when(r.created_at)}}<small v-if="r.checked_at">检测于 {{when(r.checked_at)}}</small></td>
+        <td><n-tag :type="status(r)==='active'?'success':status(r)==='expired'?'error':'default'" size="small" :bordered="false">{{states[status(r)]}}</n-tag>
+          <small><n-button text :disabled="running" @click="batch(r.enabled?'disable':'enable',[r.id])">{{r.enabled?'停用':'启用'}}</n-button></small></td>
+        <td><div class="proxy-actions">
+          <button type="button" :disabled="running" @click="check([r.id])"><Ic name="circleCheck" :size="16"/>测试连接</button>
+          <button type="button" :disabled="running" @click="quality([r.id])"><Ic name="shield" :size="16"/>质量检测</button>
+          <button type="button" :disabled="running" @click="edit(r)"><Ic name="pencil" :size="16"/>编辑</button>
+          <button class="admin-error" type="button" :disabled="running||!!r.references.length" :title="r.references.length?'请先解除账号绑定':'退役代理'" @click="batch('remove',[r.id])"><Ic name="trash" :size="16"/>退役</button>
+        </div></td>
       </tr></tbody></table></div>
-      <n-empty v-if="!visible.length" :description="items.length?'未找到匹配的代理':'暂无代理，支持一次粘贴多个地址'"/>
-      <div class="admin-split"><span>共 {{filtered.length}} 条</span><n-pagination v-model:page="page" v-model:page-size="size" show-size-picker :item-count="filtered.length" :page-sizes="[20,50,100]" @update:page="select([])"/></div>
+      <n-empty v-if="!visible.length" :description="items.length?'未找到匹配的代理':'暂无代理，可添加单个代理或批量导入'"/>
+      <div class="admin-split"><span>共 {{filtered.length}} 条</span><n-pagination v-model:page="page" v-model:page-size="size" :simple="narrow" show-size-picker :item-count="filtered.length" :page-sizes="[20,50,100]" @update:page="select([])"/></div>
     </div>
     <n-modal :show="!!linked" preset="card" title="绑定账号" style="width:min(540px,94vw)" @update:show="v=>{if(!v)linked=null}">
       <template v-if="linked"><p>{{linked.name}} · {{linked.address}}</p>
@@ -11014,21 +11122,84 @@
         <n-empty v-if="!linked.references.length" description="未绑定账号"/>
       </template>
     </n-modal>
-    <n-modal :show="!!form" :mask-closable="false" preset="card" :title="form?.id?'编辑代理':'添加代理'" style="width:min(610px,94vw)" @update:show="v=>{if(!v&&!running)form=null}">
-      <div v-if="form" class="ops-stack maas-editor">
-        <label>名称<n-input placeholder="选填，批量添加时自动编号" v-model:value="form.name" maxlength="100"/></label>
-        <label>代理地址<n-input v-if="form.id" type="password" placeholder="留空保留原地址和凭据" v-model:value="form.text"/>
-          <n-input v-else type="textarea" :rows="4" placeholder="每行一个 HTTP(S) 地址，最多 200 行" v-model:value="form.text"/></label>
-        <small>支持 http://用户名:密码@主机:端口 或 主机:端口。保存后只显示主机与端口。</small>
-        <div class="maas-fields"><label>地区<n-input clearable v-model:value="form.region" placeholder="手动标注"/></label>
-          <label>出口 IP<n-input clearable v-model:value="form.exit" placeholder="手动标注，可留空"/></label></div>
-        <label>到期时间<n-date-picker v-model:value="form.expiry" type="datetime" clearable placeholder="长期有效"/></label>
-        <n-space align="center"><n-switch v-model:value="form.enabled"/> 启用代理</n-space>
-        <n-alert v-if="form.links" type="warning">此修改将影响 {{form.links}} 个已绑定账号。</n-alert>
+    <n-modal :show="!!form" class="admin-editor" :mask-closable="false" :closable="!running" preset="card" :title="form?.importing?'导入代理':form?.id?'编辑代理':'添加代理'" @update:show="v=>{if(!v&&!running)form=null}">
+      <form v-if="form" class="ops-stack maas-editor proxy-editor" id="proxy-editor" @submit.prevent="save">
+        <label>名称<n-input :placeholder="form.importing?'选填，多个代理将自动编号':'选填，留空自动命名'" v-model:value="form.name" :maxlength="100"/></label>
+        <template v-if="form.importing">
+          <label>选择文本文件<input type="file" accept=".txt,text/plain" @change="importFile"/></label>
+          <label>代理地址（{{urls.length}} / 200）<n-input type="textarea" :rows="6" placeholder="每行一个地址，也可从文本文件导入" v-model:value="form.text"/></label>
+          <small>支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H。每行填写 协议://用户名:密码@主机:端口 或 主机:端口。保存后只显示主机与端口。</small>
+        </template>
+        <template v-else>
+          <div class="proxy-fields">
+            <label>协议<n-select v-model:value="form.protocol" :options="protocols" aria-label="代理协议"/></label>
+            <label>地址<n-input v-model:value="form.address" aria-label="代理地址" placeholder="主机:端口" autocomplete="off"/></label>
+          </div>
+          <div class="proxy-fields">
+            <label>认证用户名<n-input v-model:value="form.username" :disabled="form.clearAuth" autocomplete="off" placeholder="选填"/></label>
+            <label>认证密码<n-input v-model:value="form.password" :disabled="form.clearAuth" type="password" show-password-on="click" autocomplete="new-password" placeholder="选填"/></label>
+          </div>
+          <div v-if="form.original.authenticated" class="admin-split">
+            <small>{{changed?'地址或协议已修改，需重新填写认证或清除认证。':'已配置认证，用户名和密码均留空可保留原认证。'}}</small>
+            <n-checkbox v-model:checked="form.clearAuth">清除认证</n-checkbox>
+          </div>
+          <div class="proxy-fields">
+            <label>地理位置<n-input clearable v-model:value="form.region" placeholder="检测时自动识别，可手动标注"/></label>
+            <label>出口 IP<n-input clearable v-model:value="form.exit" placeholder="检测时自动识别，可手动标注"/></label>
+          </div>
+          <small v-if="changed">保存新地址后，将清除旧的检测结果及未修改的地理位置和出口 IP。</small>
+        </template>
+        <div class="proxy-fields">
+          <label>有效期<n-date-picker v-model:value="form.expiry" type="datetime" clearable placeholder="永不过期"/></label>
+          <div class="proxy-state">状态<n-space align="center"><n-switch aria-label="启用代理" v-model:value="form.enabled"/>{{form.enabled?'启用':'停用'}}</n-space></div>
+        </div>
+        <div v-if="form.id" class="proxy-fields proxy-facts">
+          <div>账号数 <b>{{form.original.references.length}} 个</b></div>
+          <div>延迟 <b>{{form.original.ok==null?'未检测':form.original.ok?form.original.latency_ms+' ms':'连接失败'}}</b></div>
+          <div>创建时间 <b>{{when(form.original.created_at)}}</b></div>
+          <div>检测时间 <b>{{when(form.original.checked_at)}}</b></div>
+        </div>
+        <n-alert v-if="form.original.references?.length" type="warning">此修改将影响 {{form.original.references.length}} 个已绑定账号。</n-alert>
         <n-alert v-if="error" type="error">{{error}}</n-alert>
-        <n-space justify="end"><n-button :disabled="running" @click="form=null">取消</n-button>
-          <n-button type="primary" :loading="running" :disabled="!form.id&&!form.text.trim()" @click="save">保存代理</n-button></n-space>
+      </form>
+      <template #footer><n-space v-if="form" justify="end">
+        <n-button :disabled="running" @click="form=null">取消</n-button>
+        <n-button type="primary" attr-type="submit" form="proxy-editor" :loading="running" :disabled="form.importing?!urls.length||urls.length>200:!form.address.trim()">{{form.importing?'确认导入':'保存代理'}}</n-button>
+      </n-space></template>
+    </n-modal>
+    <n-modal v-model:show="showReport" class="admin-editor" preset="card" :title="results[0]?.id==='direct'?'直连检查报告':'代理质量检测报告'">
+      <div class="ops-stack proxy-report">
+        <n-select v-if="results.length>1" aria-label="选择检测报告" filterable v-model:value="index" :options="resultOpts"/>
+        <n-alert v-if="results[index]?.error" type="error">{{results[index].name}} · {{results[index].error}}</n-alert>
+        <template v-else-if="report">
+          <div class="proxy-facts">
+            <div class="proxy-overview">
+              <div><strong>{{report.name}}</strong>
+                <div>通过 {{report.counts.pass}} 项，告警 {{report.counts.warn}} 项，失败 {{report.counts.fail}} 项，挑战 {{report.counts.challenge}} 项</div>
+              </div>
+              <div class="proxy-score"><strong>{{report.score}}</strong>等级 {{report.grade}}</div>
+            </div>
+            <div class="proxy-fields">
+              <div>出口 IP <b>{{report.exit_ip||'—'}}</b></div>
+              <div>出口地区 <b>{{regionName(report.region)}}</b></div>
+              <div>基础延迟 <b>{{report.latency_ms==null?'—':report.latency_ms+' ms'}}</b></div>
+              <div>检测时间 <b>{{when(report.checked_at)}}</b></div>
+            </div>
+          </div>
+          <div class="proxy-checks"><table>
+            <thead><tr><th>检测项</th><th>状态</th><th>HTTP</th><th>延迟</th><th>说明</th></tr></thead>
+            <tbody><tr v-for="item in report.items" :key="item.name">
+              <td>{{item.name}}</td>
+              <td><n-tag :type="tones[item.status]" size="small" :bordered="false">{{labels[item.status]}}</n-tag></td>
+              <td>{{item.http_status??'—'}}</td>
+              <td>{{item.latency_ms==null?'—':item.latency_ms+' ms'}}</td>
+              <td>{{item.message}}</td>
+            </tr></tbody>
+          </table></div>
+          <small class="console-section-note">仅测试网络连通性，不调用模型。基础连通性占 12 分，各服务占 22 分，告警计一半。</small>
+        </template>
       </div>
+      <template #footer><n-space justify="end"><n-button @click="showReport=false">关闭</n-button></n-space></template>
     </n-modal>`
   };
   const Ops = {
@@ -11050,14 +11221,35 @@
         value==null?"环境默认":field==="consumption_percent"?value+"%":label(String(value));
       const auditValue=(field,value)=>value==null?"—":field.endsWith("_at")?when(value):
         field==="balance"?window.BitCommerce.money(value):({admin:"管理员",user:"普通用户"})[value]||label(String(value));
-      const auditTitle=r=>{
-        const path=r.action.split(" ")[1]||"";
+      const auditColumns=Object.entries({
+        id:"审计编号",at:"时间",email:"操作者邮箱",action:"动作",target:"目标编号",result:"结果",http:"HTTP 状态码",
+        duration:"耗时",ip:"客户端 IP",actor:"操作者标识",role:"角色",auth:"认证方式",event:"动作标识",
+        method:"请求方法",path:"请求路径",request:"请求 ID",client:"客户端",fields:"提交字段",reason:"操作说明"
+      });
+      const auditView=r=>{
+        // Older rows can contain a standalone action label instead of an HTTP request.
+        const raw=r.action||"",request=raw.match(/^([A-Z]+)\s+(\/.*)$/);
+        const path=request?.[2]||(raw.startsWith("/")?raw:"");
         const [,scope,id]=path.replace(/^\/(?:api\/)?(?:admin|ops)/,"").split("/");
         const name=({settings:"站点设置",users:"用户管理",staff:"团队成员",orders:"订单核对",codes:r.code_id?"作废凭证":"凭证管理",
           checkout:path.endsWith("/referrals/consumption")?"消费分成设置":path.includes("/referrals")?"邀请返利":"订单履约",desk:"售后案件",plugins:"插件管理",
-          "model-status":"模型检测","proxy-pool":"代理池",channels:"渠道管理",models:"模型管理",groups:"用户分组",pricing:"价格配置",requests:"操作复核",
+          "model-status":"模型检测","proxy-pool":id==="direct"?"直连检查":path.endsWith("/quality")?"代理质量检测":path.endsWith("/check")?"测试代理连接":"代理池",
+          channels:"渠道管理",models:"模型管理",groups:"用户分组",pricing:"价格配置",requests:"操作复核",
           announcements:"公告",funds:"资金操作",pool:"号池管理",governance:"站点治理"})[scope];
-        return (name||"管理操作")+(r.code_id?" #"+r.code_id:/^\d+$/.test(id)?" #"+id:"");
+        const target=r.code_id||(/^\d+$/.test(id)?id:null);
+        const changes=[
+          ...(r.policy||[]).map(v=>[label(v.field),policyValue(v.field,v.before),policyValue(v.field,v.after)]),
+          ...(r.account||[]).map(v=>[auditLabel(v.field),auditValue(v.field,v.before),auditValue(v.field,v.after)])
+        ];
+        if(r.before&&r.after)changes.push(["团队岗位",labels(r.before.profiles),labels(r.after.profiles)],
+          ["限制权限",labels(r.before.denied),labels(r.after.denied)]);
+        return {
+          id:"#"+r.id,at:when(r.at),email:r.actor_email,actor:r.actor,role:r.actor_role==="admin"?"管理员":r.actor_role?"平台成员":"",
+          auth:authNames[r.auth_type]||r.auth_type,action:path?name||"管理操作":raw,target:target?"#"+target:"",
+          result:r.status>=400?"失败":r.status?"成功":"待记录",http:r.status||"",duration:r.duration_ms!=null?r.duration_ms+" ms":"",
+          ip:r.ip,method:request?.[1],path,event:r.event,request:r.request_id,client:r.user_agent,
+          fields:r.fields?.length?r.fields.map(auditLabel).join("、"):"",reason:r.reason,changes
+        };
       };
       const readFilters = () => {
         const keys = { customers:["q"], staff:["q"], audit:["q","email","event","ip","auth_type","actor","method","result"] }[tab] || [];
@@ -11134,7 +11326,7 @@
       const needsNote = computed(() => ["staff","freeze","restore","approve","reject"].includes(dialog.value?.action));
       const disabled = computed(() => (needsNote.value && !form.note.trim()) ||
         (dialog.value?.action === "terms" && !(form.title.trim() && form.language.trim() && form.content.trim())));
-      const preview = computed(() => rows.value.filter(r => selected.value.includes(r.id)));
+      const preview = computed(() => rows.value.filter(r => (dialog.value?.row?.ids||selected.value).includes(r.id)));
       const download = async () => {
         const data = await api("POST","/ops/proxies/export",{ids:preview.value.map(r => r.id),version:d.value.version});
         const file = URL.createObjectURL(new Blob(["\uFEFF",data.csv],{type:"text/csv;charset=utf-8"}));
@@ -11161,7 +11353,9 @@
         finally { busy.value = false; }
       };
       const clearAudit=()=>{Object.assign(filters,{email:"",ip:"",event:"",auth_type:null,minutes:null,actor:"",q:"",method:null,result:null,range:null});search();};
-      return {audit,authNames,authOpts:options(authNames),timeOpts,auditLabel,auditValue,policyValue,auditTitle,clearAudit,
+      const auditRows=computed(()=>rows.value.map(auditView));
+      const filterActor=actor=>{audit.value=null;filters.actor=actor;search();};
+      return {audit,auditColumns,auditRows,filterActor,authOpts:options(authNames),timeOpts,clearAudit,
         orderMoney:window.BitCommerce.money,payAmount:window.BitPortalAdmin.payAmount,
         payChannel:r=>r.provider==="sandbox_bank"?"模拟对公来款":window.BitCommerce.channels[r.provider]||r.provider||"—",
         results:options({success:"请求成功",failed:"请求失败",pending:"未记录结果"}),
@@ -11178,7 +11372,7 @@
   }))"/>
   <section class="console-panel ops-panel">
     <ProxyPool v-if="tab==='proxies'&&d.can_manage" :items="rows" :selected="selected" @select="ids=>selected=ids"
-      @refresh="search" @export="open('export')"/>
+      @refresh="search" @export="ids=>open('export',{ids})"/>
     <form v-if="tab!=='proxies'||!d.can_manage" :class="{'maas-audit-filter':tab==='audit'}" class="ops-line ops-filter" @submit.prevent="search">
       <n-radio-group v-if="tab==='staff'" :value="filters.team_only" @update:value="v=>{filters.team_only=v;filters.q='';search()}">
         <n-radio-button :value="true">团队名册</n-radio-button>
@@ -11287,39 +11481,38 @@
     <template v-if="tab==='terms'">` + termsView + `</template>
     <template v-if="tab==='audit'">
       <div class="maas-record-meta"><b>共 {{nf(d.total||0)}} 条</b><span>成功 {{nf(d.success||0)}}</span><span>失败 {{nf(d.failed||0)}}</span><span v-if="d.pending">待记录 {{d.pending}}</span></div>
-      <div class="maas-table"><table><thead><tr>
-        <th>时间</th><th>操作者</th><th>动作</th><th>结果</th><th>耗时</th><th>客户端 IP</th><th>操作</th>
-      </tr></thead><tbody><tr v-for="r in rows" :key="r.id">
-        <td>{{when(r.at)}}<small>#{{r.id}}</small></td>
-        <td><button class="admin-identity" @click="filters.actor=r.actor;search()">{{r.actor_email||r.actor}}</button>
-          <small>{{r.actor_role==='admin'?'管理员':r.actor_role?'平台成员':r.actor}} · {{authNames[r.auth_type]||'—'}}</small></td>
-        <td><b>{{auditTitle(r)}}</b><small v-if="r.event">{{r.event}}</small><small>{{r.action}}</small></td>
-        <td><n-tag size="small" :bordered="false" :type="r.status>=400?'error':r.status?'success':'default'">{{r.status>=400?'失败 · '+r.status:r.status?'成功 · '+r.status:'未记录'}}</n-tag></td>
-        <td>{{r.duration_ms!=null?r.duration_ms+' ms':'—'}}</td><td>{{r.ip||'—'}}</td>
-        <td><n-button text type="primary" @click="audit=r">详情</n-button></td>
-      </tr></tbody></table></div>
-      <n-modal :show="!!audit" preset="card" title="操作详情" style="width:min(680px,94vw)" @update:show="v=>{if(!v)audit=null}">
-      <template v-for="r in (audit?[audit]:[])" :key="r.id">
-        <b>#{{r.id}} · {{auditTitle(r)}} · {{when(r.at)}}</b>
-        <div class="maas-audit-body">
-          <div>操作者　{{r.actor_email||r.actor}} · {{r.actor}} · {{authNames[r.auth_type]||'—'}}</div>
-          <div>动作　{{r.event||'—'}} · {{r.action}}</div><div>响应　{{r.status||'—'}} · {{r.duration_ms!=null?r.duration_ms+' ms':'—'}}</div>
-          <div>请求 ID　{{r.request_id||'—'}}</div><div>客户端　{{r.user_agent||'—'}}</div>
-        </div>
-        <div class="audit-body">
-          <div>来源 IP　{{r.ip||'—'}}　<button class="admin-identity" @click="audit=null;filters.actor=r.actor;search()">仅看该操作人</button></div>
-          <div v-if="r.code_id">码编号　#{{r.code_id}}</div>
-          <div>提交字段　{{r.fields?.length?r.fields.map(auditLabel).join('、'):'—'}}</div>
-          <div v-if="r.reason">操作说明　{{r.reason}}</div>
-          <div v-for="v in r.policy" :key="v.field"><strong>{{label(v.field)}}</strong>　{{policyValue(v.field,v.before)}} → {{policyValue(v.field,v.after)}}</div>
-          <div v-for="v in r.account" :key="v.field"><strong>{{auditLabel(v.field)}}</strong>　{{auditValue(v.field,v.before)}} → {{auditValue(v.field,v.after)}}</div>
-          <template v-if="r.before && r.after">
-            <div>团队岗位　{{labels(r.before.profiles)}} → {{labels(r.after.profiles)}}</div>
-            <div>限制权限　{{labels(r.before.denied)}} → {{labels(r.after.denied)}}</div>
-          </template>
-          <div v-else-if="!r.account?.length && !r.policy?.length">未记录可展示的前后差异</div>
-        </div>
-      </template></n-modal>
+      <div class="maas-table audit-table" role="region" aria-label="操作审计记录" tabindex="0">
+        <table><thead><tr>
+          <th v-for="[key,title] in auditColumns" :key="key" scope="col">{{title}}</th>
+          <th scope="col">详情</th>
+        </tr></thead><tbody><tr v-for="r in auditRows" :key="r.id">
+          <td v-for="[key] in auditColumns" :key="key">
+            <n-tag v-if="key==='result'" size="small" :bordered="false" :type="r.http>=400?'error':r.http?'success':'default'">{{r.result}}</n-tag>
+            <button v-else-if="r.actor&&(key==='email'&&r.email||key==='actor'&&!r.email)" type="button" class="admin-identity" :title="'仅看该操作人 '+r[key]" @click="filterActor(r.actor)">{{r[key]}}</button>
+            <span v-else :title="r[key]||null">{{r[key]||'—'}}</span>
+          </td>
+          <td><n-button text type="primary" :aria-label="'查看审计 '+r.id+' 详情'" @click="audit=r">详情</n-button></td>
+        </tr></tbody></table>
+      </div>
+      <n-drawer class="audit-drawer" :show="!!audit" width="min(560px,100vw)" placement="right" @update:show="v=>{if(!v)audit=null}">
+        <n-drawer-content v-if="audit" title="操作详情" closable>
+          <table class="audit-fields" aria-label="操作信息">
+            <tbody><tr v-for="[key,title] in auditColumns" :key="key">
+              <th scope="row">{{title}}</th>
+              <td>{{audit[key]||'—'}}
+                <n-button v-if="key==='actor'&&audit.actor" text type="primary" @click="filterActor(audit.actor)">仅看该操作人</n-button>
+              </td>
+            </tr></tbody>
+          </table>
+          <table v-if="audit.changes.length" class="audit-changes" aria-label="操作前后差异">
+            <thead><tr><th scope="col">变更字段</th><th scope="col">变更前</th><th scope="col">变更后</th></tr></thead>
+            <tbody><tr v-for="[field,before,after] in audit.changes" :key="field">
+              <th scope="row">{{field}}</th><td>{{before}}</td><td>{{after}}</td>
+            </tr></tbody>
+          </table>
+          <p v-else class="console-section-note">未记录可展示的前后差异</p>
+        </n-drawer-content>
+      </n-drawer>
     </template>
     <n-empty v-if="tab!=='terms' && !(tab==='proxies'&&d.can_manage) && !rows.length" style="padding:44px 0" description="暂无匹配的记录"/>
     <div v-if="d.total!=null" class="ops-line ops-footer">

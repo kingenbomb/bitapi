@@ -154,6 +154,8 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 
 工作台和调用记录共用 `static/ui/logs.js` 校验最近调用。代理绑定和仪表盘跳转依赖新服务提供的精确编号。更新后检查相邻大编号能否分别跳转到对应记录，并确认在线体验重开对话后可看到最终账单。
 
+IP 管理和操作审计需同步更新服务、`static/portal-admin.js` 与 `static/portal-console.css`，沿用现有表结构。仅在管理员主动发起检测时，出口检查访问 `www.cloudflare.com/cdn-cgi/trace`，质量检测和直连检查还访问 `api.openai.com`、`api.anthropic.com`、`generativelanguage.googleapis.com`、`api.x.ai`。各项使用 HTTPS，单项最多等待 5 秒，不跟随跳转，不发送模型密钥或用户请求内容。直连检查使用网关出口，代理检查使用对应代理。
+
 更新[失败调用日志](operations.md#失败调用)时同步发布服务、日志脚本和样式以及 `static/ui/turn-bill.js`。沿用现有用量表，无需迁移或回填历史记录。反代应保留错误响应的 `X-Request-Id`。在隔离环境中暂停唯一模拟上游，核对 503 记录可查且不占用分组次数。
 
 二进制默认从工作目录读取 `home.html`、`portal.html`、`portal-app.js`、`mcp.html` 和整个 `static/`。自定义资源根目录用 `BITAPI_ASSETS`。前端无需打包，必须和服务一起更新。`node --test tests/assets.cjs` 检查资源引用、Git 跟踪状态和按需加载的模块关系。

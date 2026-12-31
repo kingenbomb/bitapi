@@ -1,4 +1,4 @@
-# 开源版检查入口。执行器见 .github/workflows/assurance.yml 的 gates 作业。
+# 开源版检查入口。.github/workflows/assurance.yml 的 verify 并行运行 Rust 和前端测试，gates 汇总检查。
 # 本地从仓库根目录按顺序运行，需要稳定版 Rust、Node.js 24 和 Bun。
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings

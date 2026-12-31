@@ -9,13 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  gates:
+  verify:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [rust, frontend]
     env:
       BITAPI_PRICING_URL: ""
       BITAPI_ALERT_WEBHOOK_URL: ""
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -26,13 +32,29 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.suite }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - name: 格式与静态检查
+        if: matrix.suite == 'rust'
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
       - name: Rust 单元与集成测试
+        if: matrix.suite == 'rust'
         run: cargo test --locked
       - name: 构建服务并验证前端与端到端流程
+        if: matrix.suite == 'frontend'
         run: |
           cargo build --locked
           node --test tests/*.cjs
+
+  gates:
+    needs: verify
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 确认全部检查通过
+        run: test "${{ needs.verify.result }}" = success
