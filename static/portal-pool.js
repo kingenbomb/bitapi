@@ -589,6 +589,12 @@
         page.value=1;
         clearSelection();
       };
+      const filterInventory = name => {
+        // A Key filter composes with the current search, just like the channel
+        // selector. Imports still focus the new inventory without old filters.
+        if (filters.pool_kind === "key") filters.channel = name;
+        else focusChannel(name);
+      };
       const channelsChanged = async (name) => {
         try {
           await loadOptions();
@@ -1389,7 +1395,7 @@
       const expiryMillis = computed({ get: () => editor.form.account_expires_at ? editor.form.account_expires_at * 1000 : null,
         set: (v) => { editor.form.account_expires_at = v ? Math.floor(v / 1000) : 0; } });
       return { rows, total, summary, filters, page, pageSize, sort, selected, allResults, loading, error, updatedAt, busy,
-        channelPanel,channelsChanged,closeConnect,focusChannel,channelsOnly,setupIds,syncMappings,setupImported,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
+        channelPanel,channelsChanged,closeConnect,focusChannel,filterInventory,channelsOnly,setupIds,syncMappings,setupImported,patShow, editKey, resetRow, layout, expanded, hasFilters, rowAction, menuOptions, stateLabel,
         autoSecs, countdown, hidden, options, editor, detail, test, planForm, batch, batchFields, batchForm, batchNumbers, batchEditIssue, proxy, pausing,
         showGpt: computed(() => filters.pool_kind === "account" && options.value.channels.some(c =>
           c.channel_type === "gpt" && (!filters.channel || filters.channel === c.name))),
@@ -1440,7 +1446,8 @@
   <div class="pool-table-surface">
     <div class="pool-filters">
       <n-input v-model:value="filters.q" clearable placeholder="搜索名称、账号、ID 或备注" aria-label="搜索账号"/>
-      <n-select v-model:value="filters.channel" clearable filterable placeholder="全部渠道" :options="channelOptions"/>
+      <n-select v-model:value="filters.channel" clearable filterable placeholder="全部渠道" :options="channelOptions"
+        :aria-label="filters.pool_kind==='key'?'按渠道筛选 Key':'按渠道筛选账号'"/>
       <n-button secondary :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起筛选':'更多筛选'}}</n-button>
       <n-button quaternary :disabled="!hasFilters && !hasSort" @click="resetList">重置</n-button>
       <template v-if="expanded">
@@ -1453,11 +1460,16 @@
     </div>
 
     <Channels ref="channelPanel" :pool-kind="filters.pool_kind" :channel="filters.channel" :layout="layout"
-      :refresh-pool="channelsChanged" @close="closeConnect" @focus-channel="focusChannel"/>
+      :refresh-pool="channelsChanged" @close="closeConnect" @focus-channel="filterInventory"/>
     <template v-if="!channelsOnly">
     <div class="pool-table-toolbar">
       <n-space :size="10" align="center">
-        <n-text depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
+        <n-button v-if="filters.pool_kind==='key' && filters.channel" size="small" type="primary" secondary
+          :aria-label="'清除 Key 渠道筛选 · '+filters.channel" @click="filterInventory(null)">
+          <span class="pool-channel-label">{{filters.channel}}</span><Ic name="xCircle" :size="14"/>
+        </n-button>
+        <n-text v-if="loading && !total" depth="3" role="status">正在查询…</n-text>
+        <n-text v-else depth="3">匹配 {{ nf(total) }} {{filters.pool_kind==='key'?'把 Key':'个账号'}} <span v-if="selected.length">· 已选 {{ nf(selected.length) }} 个</span></n-text>
         <n-button v-if="!selected.length && total" size="small" secondary type="primary"
           :disabled="loading || !!error || selectingAll" :loading="selectionAction==='edit'" @click="selectAllResults('edit')">批量修改筛选结果</n-button>
         <n-button v-if="!allResults && total>selected.length" text size="small" type="primary"

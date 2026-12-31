@@ -6676,6 +6676,15 @@
         if (k === "remove") return remove(r);
         location.hash = adminLink(k,{channel:r.name});
       };
+      const KeyFilter = ({row}) => {
+        if (!row.stateless_keys || (row.proxy && !row.pool.total)) return null;
+        const active = props.channel === row.name;
+        return h(naive.NButton, {
+          size:"tiny", type:"primary", secondary:!active,
+          "aria-label":active ? "取消筛选 " + row.name + " 的 Key" : "筛选 Key · " + row.name,
+          onClick:()=>emit("focus-channel", active ? null : row.name),
+        }, () => active ? "取消筛选" : "筛选 Key");
+      };
       const RowActions = ({row:r}) => h(naive.NSpace,{align:"center",size:12,wrap:false},()=>[
         !r.shared_key && !r.plugin_blocked && (r.stateless_keys || r.type==="gpt") ?
           h(naive.NButton,{size:"small",type:"primary",secondary:true,onClick:()=>r.type==="gpt"?openGPT():openKeys(r)},
@@ -6690,6 +6699,7 @@
         { title: "渠道", key: "name", minWidth: 214, render: (r) => stack(
             h(naive.NSpace, { size: 5, align: "center" }, () => [
               h("span", { style: Object.assign({}, MONO, { fontWeight: 600, fontSize: "14px" }) }, r.name),
+              r.stateless_keys ? h(KeyFilter,{row:r}) : null,
               tag(r.source === "data" ? "info" : "default", r.source === "data" ? "自建" : "内置"),
               r.shared_key ? tag("info", "共享 Key") : null,
               providerFor(r.type) ? h("a",{href:adminLink("plugins",{provider:r.type}),class:"console-text-link"},"反代插件") : null,
@@ -6729,7 +6739,7 @@
       ];
       return Object.assign({ rows, editing, isNew, form, saving, save, openNew, filter, view, bind, scope, counts, delta,
         ...tableView("channels",cols,["name","act","disabled"]),source,kind,sources,kinds,typeLabels,reset,adminLink,
-        RowActions,upstreams,tools,folded,busy,changed,loadDashboard,openEdit,openKeys,
+        RowActions,KeyFilter,upstreams,tools,folded,busy,changed,loadDashboard,openEdit,openKeys,
         closeEditor,changeDestination,pending,canSave,offerTest,
         setOn,busyCh,openRoute,routeChanged,routing,candidates,savingRoute,saveRouting,reloadRouting,
         keyDlg, keyText, importing, doImport, testDlg, healthScope, healthCount, availableCount, startHealth, lastHealth, closeTest,
@@ -6793,7 +6803,7 @@
     :single-line="true" :scroll-x="tableWidth" :max-height="330" :row-key="r=>r.name"/>
   <div v-else class="admin-channel-cards">
     <article v-for="r in view" :key="r.name">
-      <div class="admin-split"><b>{{r.name}}</b>
+      <div class="admin-split"><n-space align="center" :size="8"><b>{{r.name}}</b><component v-if="r.stateless_keys" :is="KeyFilter" :row="r"/></n-space>
         <n-switch :value="!r.disabled" :aria-label="'切换渠道 '+r.name" :loading="busyCh===r.name" :disabled="!!busyCh||r.plugin_blocked" @update:value="v=>setOn(r,v)"/></div>
       <p>{{r.source==='data'?'控制台创建':'内置渠道'}} · {{typeLabels[r.type]||r.type}} {{r.shared_key?' · 共享 Key':''}} {{r.plugin_blocked?' · 插件未启用':r.disabled?' · 已下线':''}}</p>
       <p v-if="r.source==='data'" class="admin-channel-url">{{r.config?.base_url}}</p>

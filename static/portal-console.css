@@ -1232,6 +1232,7 @@ html.dark .model-cache-trend-rate-axis { fill:#b798ff; }
 .pool-upstreams .admin-channel-url { display:block; max-width:min(36vw,490px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .pool-upstreams .admin-channel-cards .admin-channel-url { max-width:100%; }
 .pool-upstreams + .pool-table-toolbar { border-top:1px solid var(--console-line); }
+.pool-channel-label { max-width:min(42vw,180px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-right:6px; }
 @media(max-width:760px) {
   .pool-upstreams { padding:0 12px 12px; }
   .pool-upstreams .admin-channel-cards article { padding:12px; }

@@ -162,6 +162,8 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 
 升级前检查渠道名称是否适合公开。将服务和控制台资源一起发布，核对广场的渠道搜索、多选和重置。在「模型管理」选择分组后，「编辑」应打开当前模型的资料、绑定与授权，「定价」应带入同一型号的分组或全局规则。旧渠道、定价链接分别进入号池和模型管理。更新时同步发布 `portal.html`、`portal-app.js`、`static/portal-shared.js`、`static/portal-admin.js`、`static/portal-pool.js` 和 `static/portal-console.css`。用临时库创建无 Key 渠道，核对列表和卡片中的导入、编辑、开关和同名提示。模型改名、批量删除、授权例外和定价绑定使用现有 `catalog_changes` 表，无需单独迁移。服务需与 `portal.html`、`portal-app.js`、`portal-shared.js`、`portal-pages.js`、`portal-admin.js`、`portal-pool.js` 和 `portal-console.css` 一起发布。新版本立即按明确绑定的账号提供模型，未绑定账号的组将没有可用模型。发布前核对各组的账号范围。无需改写历史白名单或账单，专属倍率使用现有 `settings` 表。回退时须确保目标版本支持相同的账号范围、定价绑定和个人倍率。用 `node --test --test-name-pattern="channel models|model CRUD|model batch deletion|model availability|account groups|linked pricing|official pricing updates" tests/server_e2e.cjs` 在临时库验证改名、批量删除、映射恢复、可见性、持续绑定和历史用量。
 
+「筛选 Key」复用现有号池查询和预览接口，无需迁移。更新控制台资源后，在渠道列表和卡片中各筛选一次，核对结果标签与渠道下拉框一致。
+
 号池登录账号删除与定价批量删除依赖新版服务和预览接口。侧栏样式还需同步发布 `static/ui/console.css` 和 `static/studio/console.css`。更新后检查折叠导航及移动端抽屉。用临时库运行 `node --test --test-name-pattern="pricing batch preview" tests/server_e2e.cjs` 验证批量删除范围和变更记录。
 
 官方价使用现有 `catalog_changes` 与 `model_pricing.price_rules`，无单独迁移。将含初始价目表的服务和 `portal.html`、`static/portal-shared.js`、`static/portal-admin.js`、`static/portal-pages.js`、`static/portal-console.css` 同步上线。用旧版临时库升级，确认未绑定的型号价格不变，绑定的型号在改价后取新价。旧版无法管理官方价绑定。
