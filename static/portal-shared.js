@@ -403,6 +403,7 @@
      用户端与管理台共用一份,免得同一笔流水两处显示成两种词。 */
   const REASON = { refund:["info","原路退款"], chargeback:["warning","拒付扣回"], usage_correction:["success","计费更正"],
     rebate_reversal:["warning","返利冲正"], subscription:["info","订阅扣款"], recharge: ["info", "充值到账"], redeem: ["success", "兑换码"],
+    offline_recharge: ["info", "线下充值"], admin_gift: ["success", "赠送额度"],
     affiliate: ["warning", "邀请返利"], admin: ["error", "管理员调整"],
     grant:["success","赠款发放"], grant_expiry:["default","赠款到期"], compensate:["info","补偿"],
     adjust:["warning","复核调账"], plan:["default","购买套餐"], signup:["success","注册奖励"],
@@ -1439,7 +1440,7 @@
     { key: "catalog", label: "商品与收银", icon: "subscription", group: "交易与财务", description: "发布服务和套餐版本，配置收款和订单规则" },
     { key: "referrals", label: "邀请返利", icon: "gift", group: "访问与计费", description: "设置邀请奖励与充值比例，核对消费分成与入账" },
     { key: "trade", label: "订单管理", icon: "subscription", group: "交易与财务", description: "核对收款、履约、异常回款和订阅用量" },
-    { key: "books", label: "记账与利润", icon: "coins", group: "交易与财务", description: "核对订单实收，登记上游采购、线下卖额度和手续费，查看现金结余" },
+    { key: "books", label: "记账与利润", icon: "coins", group: "交易与财务", description: "核对订单实收、线下充值和赠送额度，登记上游采购和手续费，查看现金结余" },
     { key: "governance", label: "通用设置", icon: "gear", group: "后台设置", description: "管理站点资料" },
     { key: "announcements", label: "站点公告", icon: "bell", group: "站点运营", description: "编辑公告内容与通知方式" },
     { key: "invites", label: "注册邀请码", icon: "ticket", group: "站点运营", description: "发放与管理注册资格" },

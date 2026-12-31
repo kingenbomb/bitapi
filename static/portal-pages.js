@@ -1490,7 +1490,7 @@ ${meterNotice}
       </form>
       <div class="heading-line">
         <h3>资金构成 · USD</h3>
-        <InfoTip text="适用赠款优先抵扣。赠送、兑换和无法核实的入账不计入本金。"/>
+        <InfoTip text="适用的专项赠款优先抵扣。线下充值和管理员赠送的额度直接计入余额。只有可核实的充值订单计入实付本金。"/>
       </div>
       <div class="funds-list">
         <div><span>账面余额</span><b>{{usd(bal.balance)}}</b></div>
@@ -1502,7 +1502,8 @@ ${meterNotice}
         <div v-if="!staff"><span>其他不可退余额</span><b>{{usd(bal.other)}}</b></div>
         <div><span>当前欠费</span><b>{{usd(bal.debt)}}</b></div>
         <div><span>累计充值到账</span><b>{{usd(bal.recharged)}}</b></div>
-        <div><span>累计发放赠款</span><b>{{usd(bal.granted)}}</b></div>
+        <div><span>管理员累计赠送</span><b>{{usd(bal.admin_gift)}}</b></div>
+        <div><span>累计发放专项赠款</span><b>{{usd(bal.granted)}}</b></div>
         <div><span>累计补偿</span><b>{{usd(bal.compensated)}}</b></div>
         <div><span>累计支出</span><b>{{usd(bal.total_spent)}}</b></div>
         <slot name="extra"/>
@@ -4819,10 +4820,10 @@ ${meterNotice}
             <small v-else-if="!gifts&&(r.pay_amount_mao!=null||r.pay_amount_cny!=null)">{{payment(r)}}</small>
           </td>
           <template v-if="gifts">
-            <td data-label="赠送来源">{{reasonOf(r.reason)[1]}}</td>
+            <td data-label="赠送来源">{{reasonOf(r.reason)[1]}}<small v-if="r.reason==='admin_gift'">管理员转入普通余额</small></td>
             <td data-label="适用模型">{{r.grant_id?(r.model||'全部模型'):'—'}}</td>
             <td data-label="入账"><span class="order-badge is-paid">已到账</span></td>
-            <td data-label="有效期至">{{absTime(r.expires_at)}}</td>
+            <td data-label="有效期至">{{r.reason==='admin_gift'?'不限期':absTime(r.expires_at)}}</td>
           </template>
           <template v-else>
             <td data-label="支付方式">{{channels[r.provider]||r.provider||'—'}}</td>
@@ -5566,7 +5567,7 @@ ${meterNotice}
             <div><span>其他不可退余额</span><b>{{money(basis.other)}}</b></div>
             <div><span>售后冻结</span><b>{{money(basis.frozen)}}</b></div>
           </div>
-          仅退未消费的充值本金。赠送、兑换和无法核实的入账不计入本金。
+          仅退未消费的充值本金。线下充值、赠送、兑换和无法核实的入账不计入本金。
         </InfoTip>
       </div>
       <n-button v-if="!panel" type="primary" @click="start('refund')" :disabled="!basis.refundable">提交退款工单</n-button>

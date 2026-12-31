@@ -113,7 +113,7 @@
 
   // 编辑器统一处理关闭、保存状态和可滚动的表单区域。
   const AdminEditor = {
-    props: ["show", "title", "busy", "action", "wide", "cancel", "danger", "disabled"],
+    props: ["show", "title", "busy", "action", "wide", "cancel", "danger", "disabled", "hideCancel"],
     emits: ["update:show", "submit"],
     template: `
 <n-modal :show="show" preset="card" :title="title" :bordered="false" :class="['admin-editor',{'ae-wide':wide}]"
@@ -122,7 +122,7 @@
   <template #footer>
     <div class="ae-actions">
       <slot name="extra"/>
-      <n-button :disabled="busy" @click="$emit('update:show',false)">{{ cancel || '取消' }}</n-button>
+      <n-button v-if="!hideCancel" :disabled="busy" @click="$emit('update:show',false)">{{ cancel || '取消' }}</n-button>
       <n-button :type="danger ? 'error' : 'primary'" :loading="busy" :disabled="disabled" @click="$emit('submit')">{{ action }}</n-button>
     </div>
   </template>
@@ -4164,8 +4164,113 @@
 </AdminEditor>`,
   };
 
+  const UserCredit = {
+    components:{AdminEditor},
+    props:["user"],emits:["close","saved"],
+    setup(props,{emit}){
+      const {signal,currentSession}=P.usePageSession();
+      const kind=ref("sale"),units=ref(""),amount=ref(""),fee=ref(""),method=ref("wechat"),note=ref("");
+      const methods={wechat:"微信",alipay:"支付宝",transfer:"银行转账",other:"其他"};
+      const paid=computed(()=>kind.value==="sale");
+      const review=ref(null),receipt=ref(null),busy=ref(false),issue=ref(""),uncertain=ref(false);
+      const cash=n=>"¥"+(n/100).toFixed(2);
+      const fen=s=>/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(s.trim())?Math.round(Number(s)*100):NaN;
+      const net=computed(()=>fen(amount.value)-(fee.value.trim()?fen(fee.value):0));
+      watch([units,amount,fee,method,note],()=>{if(!review.value)issue.value="";},{flush:"sync"});
+      P.useAdminDraftGuard(computed(()=>!receipt.value&&!!(review.value||units.value||note.value||amount.value||fee.value)));
+      function choose(value){
+        if(kind.value===value)return;
+        kind.value=value;
+        amount.value=fee.value=units.value=note.value=issue.value="";
+        method.value="wechat";
+      }
+      function prepare(){
+        const qty=Number(units.value);
+        if(!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/.test(units.value.trim())||!(qty>0&&qty<=1e12))
+          return issue.value="到账额度须大于 0，最多六位小数，上限为一万亿。";
+        const body={kind:kind.value,units:qty,note:note.value.trim()};
+        if(paid.value){
+          const received=fen(amount.value),charge=fee.value.trim()?fen(fee.value):0;
+          if(!(received>0&&received<=1e12))return issue.value="请填写用户实际支付的人民币金额，最多两位小数，上限为 100 亿元。";
+          if(!(charge>=0&&charge<=received))return issue.value="手续费不能为负或超过收款金额，最多两位小数。";
+          Object.assign(body,{amount_fen:received,fee_fen:charge,method:method.value});
+        }
+        review.value={...body,idem_key:crypto.getRandomValues(new Uint32Array(4)).join("-")};
+      }
+      async function submit(){
+        if(busy.value||!currentSession())return;
+        if(receipt.value)return emit("close");
+        issue.value="";
+        if(!review.value)return prepare();
+        busy.value=true;
+        try{
+          const saved=await api("POST","/admin/users/"+props.user.id+"/credit",review.value,{signal,reportBodyInterruptions:true});
+          if(!currentSession())return;
+          if(!saved?.ok||!saved.ledger_id||!Number.isFinite(saved.balance))throw Error("未收到完整的到账结果");
+          P.restoreRecordIds(saved,["ledger_id"]);
+          receipt.value=saved;
+          emit("saved");
+        }catch(e){
+          if(!currentSession())return;
+          uncertain.value=uncertain.value||!(e.status>=400&&e.status<500);
+          issue.value=e.message+(uncertain.value?"。请重试原请求或核对流水，避免重新发放。":"");
+        }finally{busy.value=false;}
+      }
+      function cancel(){
+        if(busy.value)return;
+        if(review.value&&!receipt.value&&!uncertain.value){review.value=null;issue.value="";return;}
+        emit("close");
+      }
+      return {kind,units,method,methods,note,amount,fee,paid,net,choose,cash,review,busy,issue,receipt,uncertain,
+        cancel,submit,ledgerLink,recordMoney,adminLink};
+    },
+    template:`
+<AdminEditor :show="true" :title="receipt?'已到账并记账':review?'核对增加额度':'增加额度'" :busy="busy"
+  :action="receipt?'完成':!review?'核对信息':uncertain?'重试原请求':paid?'确认收款并加额度':'确认赠送'"
+  :hide-cancel="!!receipt" :cancel="review&&!uncertain?'返回修改':'关闭'" @update:show="cancel" @submit="submit">
+  <div class="books-form user-credit">
+    <div class="admin-split">
+      <div><strong>{{user.display_name||user.email}} · #{{user.id}}</strong>
+        <p v-if="user.display_name" class="ae-muted">{{user.email}}</p></div>
+      <span v-if="!receipt" class="ae-muted">当前余额 {{recordMoney(user.balance)}}</span></div>
+    <template v-if="!review">
+      <RubberSegment label="增加方式" :value="kind" @update:value="choose" :options="{sale:'付费充值',gift:'赠送额度'}"/>
+      <div class="ae-grid">
+        <template v-if="paid">
+          <div class="ae-full"><span>收款方式</span><RubberSegment label="收款方式" v-model:value="method" :options="methods"/></div>
+          <label>用户付款（元）<n-input v-model:value="amount" placeholder="实际收到的转账金额" :input-props="{inputmode:'decimal','aria-label':'用户付款（元）'}"/></label>
+          <label>手续费（元）<n-input v-model:value="fee" placeholder="无手续费可留空" :input-props="{inputmode:'decimal','aria-label':'手续费（元）'}"/></label>
+        </template>
+        <label class="ae-full">到账额度（$）<n-input v-model:value="units" placeholder="填入要增加的额度" :input-props="{inputmode:'decimal','aria-label':'到账额度（$）'}"/></label>
+        <label class="ae-full">内部备注<n-input v-model:value="note" :maxlength="1000" :placeholder="paid?'选填，如转账单号':'选填，如活动赠送原因'" :input-props="{'aria-label':'内部备注'}"/></label>
+        <p v-if="paid" class="ae-full ae-muted">请先确认已收到转账。{{net>=0&&amount.trim()?'扣费后实收 '+cash(net)+'。':''}}确认后将给用户增加额度，并自动记入线下充值。</p>
+        <p v-else class="ae-full ae-muted">赠送额度直接加入用户余额，单独记录赠送金额，不计入现金收入或支出。</p>
+      </div>
+    </template>
+    <template v-else>
+      <div class="books-preview">
+        <div><span>{{paid?'付费充值':'赠送额度'}}</span><strong>{{'+$'+review.units}}</strong></div>
+        <template v-if="paid">
+          <div><span>{{methods[review.method]}}收款</span><b>{{cash(review.amount_fen)}}</b></div>
+          <div><span>手续费</span><b>{{cash(review.fee_fen)}}</b></div>
+        </template>
+        <div><span>现金净收入</span><b>{{paid?cash(review.amount_fen-review.fee_fen):'不计收入'}}</b></div>
+        <div v-if="receipt"><span>入账后余额</span><b>{{recordMoney(receipt.balance)}}</b></div>
+      </div>
+      <p v-if="review.note">内部备注 · {{review.note}}</p>
+      <div v-if="receipt" class="admin-split">
+        <a class="console-text-link" :href="ledgerLink(receipt.ledger_id,user.id)">查看流水 #{{receipt.ledger_id}}</a>
+        <a class="console-text-link" :href="adminLink('books')">查看记账与利润</a>
+      </div>
+      <p v-else class="ae-muted">确认后额度立即到账并自动记账。请检查用户编号和额度，避免重复发放。</p>
+    </template>
+    <p v-if="issue" class="books-debit" role="alert">{{issue}}</p>
+  </div>
+</AdminEditor>`,
+  };
+
   const Users = {
-    components: { Load, AdminIntro, Ledger, UserSubscriptions, UserReferralHistory, UserKeys, UserTrace, UserCallLimits, Ic:P.Ic },
+    components: { Load, AdminIntro, Ledger, UserSubscriptions, UserReferralHistory, UserKeys, UserTrace, UserCallLimits, UserCredit, Ic:P.Ic },
     setup() {
       const {saved,save}=recordPosition("userDirectory");
       const rows = ref([]);
@@ -4405,7 +4510,8 @@
         const color = danger && !disabled ? "var(--console-negative)" : undefined;
         return {key,disabled,icon:()=>ic(icon,16,color),label:()=>h("span",{style:{color}},title)};
       };
-      const limitFor=ref(null);
+      const limitFor=ref(null),creditFor=ref(null),ledgerVersion=ref(0);
+      function creditSaved(){ledgerVersion.value++;s.reload();}
       const operations = r => [
         operation("groups","users","专属分组"),
         operation("referrals","gift","设置专属返利"),
@@ -4430,6 +4536,7 @@
             return h("div",{class:"user-row-actions"},r.status==="deleted"
               ? [action("关联记录","link",()=>openUser(r,"trace"))]
               : [
+                r.status==="active"&&h("button",{type:"button",class:"user-credit-action","aria-label":nameOf(r)+" 增加额度",onClick:()=>{creditFor.value=r;}},"加额度"),
                 action("编辑","pencil",()=>openUser(r)),
                 action("调用限制","sliders",()=>{limitFor.value=r;}),
                 h(naive.NDropdown,{trigger:"click",options:operations(r),placement:"bottom-end",
@@ -4504,7 +4611,7 @@
         {title:"个人密钥",key:"keys",width:92,align:"right",render:r=>r.activity?recordButton(nf(r.activity.keys),()=>openUser(r,"keys")):"—"},
         {title:"邀请码",key:"code",width:116,render:r=>r.custom_code||r.aff_code?recordButton(r.custom_code||r.aff_code,()=>copy(r.custom_code||r.aff_code,"已复制邀请码")):"—"},
         {title:"邀请人",key:"inviter",width:100,render:r=>r.inviter_id?recordLink("#"+r.inviter_id,adminLink("users",{user_id:r.inviter_id})):"—"},
-        {title:"操作",key:"act",width:124,fixed:"right",render:r=>h(UserActions,{row:r})},
+        {title:"操作",key:"act",width:180,fixed:"right",render:r=>h(UserActions,{row:r})},
       ];
       // 初始列按实际表格宽度排列。用户手选列后保留其选择。
       const directory=ref(null), space=ref(980);
@@ -4528,7 +4635,7 @@
       const jump = n => { page.value = n; s.reload(); };
       const resize = n => { pageSize.value = n; refresh(); };
       return {overview,segments,segment,days,userSort,scopes,advanced,moreCount,rows,total,page,q,draft,search,cur,userTask,recordTitle,toggleSection,limitFor,saving,accountStates,ratesPanel,openUser,closeDetails,protectedAdmin,
-        selectedId,detail:reactive(detail),callsLink,referralLink,recordMoney,
+        selectedId,detail:reactive(detail),callsLink,referralLink,recordMoney,creditFor,creditSaved,ledgerVersion,
         pw,busy,actor,grants,grantRows,grantPage,grantSize,grantSearch,grantTotal:computed(()=>matching.value.length),publicGroups,
         grantError,reading,changeGrant,toggleGrant,readGrants,rateGroup,rateGroups,personalRate,rateScope,currentRate,rateInput,editRate,saveRate,
         UserActions,directory,displayDate,maskedEmail,stateOf,resetPw,jump,adminLink,filters,roles,states,gopts,filtered,reset,
@@ -4616,6 +4723,7 @@
     <div class="admin-user-title">
       <i>{{nameOf(cur).slice(0,1).toUpperCase()}}</i>
       <span><b>{{nameOf(cur)}} <small>#{{cur.id}}</small></b><span v-if="cur.status!=='deleted'">{{cur.email}}</span></span>
+      <n-button v-if="cur.status==='active'" :disabled="saving" type="primary" secondary @click="creditFor=cur">增加额度</n-button>
     </div>
     <template v-if="recordTitle">
       <UserTrace v-if="userTask==='trace'" :key="cur.id" :user-id="cur.id" :self="actor===cur.id"/>
@@ -4623,7 +4731,7 @@
       <UserReferralHistory v-else-if="userTask==='referrals'" :key="cur.id" :user-id="cur.id"/>
       <template v-else-if="userTask==='usage'" :key="cur.id">
         <UserSubscriptions :user-id="cur.id"/>
-        <Ledger :user-id="cur.id"/>
+        <Ledger :key="ledgerVersion" :user-id="cur.id"/>
       </template>
     </template>
     <template v-else>
@@ -4692,6 +4800,7 @@
   </template>
 </n-modal>
 <UserCallLimits v-if="limitFor" :key="limitFor.id" :user-id="limitFor.id" :label="limitFor.email" standalone @closed="limitFor=null" @saved="reload"/>
+<UserCredit v-if="creditFor" :key="creditFor.id" :user="creditFor" @close="creditFor=null" @saved="creditSaved"/>
 `,
   };
   /* ---------------- tab 5 兑换码与订单 ---------------- */
@@ -5274,11 +5383,12 @@
         const got=[];
         if(orders.received_cny!=null)got.push("¥"+fmt(orders.received_cny));
         if(orders.received_mao!=null)got.push(nf(orders.received_mao)+" 毛");
-        const receipt="已完成 "+nf(orders.count)+" 笔订单"+(got.length?"，实收 "+got.join(" / "):"");
+        const receipt="已完成 "+nf(orders.count)+" 笔订单"+(got.length?"，实收 "+got.join(" / "):"")+
+          "。另有线下充值 "+nf(m.ledger?.offline_recharge?.count||0)+" 笔。";
         return [
           {id:"recharge",name:"充值到账",amount:m.recharge,info:receipt,y:16,path:"M28 16 C40 16 34 43 48 43"},
           {id:"redeem",name:"兑换码入账",amount:m.redeem,info:"包括自售和赠送的兑换码。",y:50,path:"M28 50 H48"},
-          {id:"promo",name:"营销赠出",amount:m.giveaway,info:"签到、注册赠额、返佣和手工加额。",y:84,path:"M28 84 C40 84 34 57 48 57"},
+          {id:"promo",name:"营销赠出",amount:m.giveaway,info:"签到、注册赠额、返佣、管理员赠送和历史手工加额。",y:84,path:"M28 84 C40 84 34 57 48 57"},
           {id:"usage",name:"消费扣款",amount:m.consumed,info:"调用时实际从用户余额中扣除的金额。",out:true,y:30,path:"M52 45 C65 45 60 30 72 30"},
           {id:"plan",name:"套餐售出",amount:m.plans,info:"用户用余额购买时长卡的金额。",out:true,y:70,path:"M52 55 C65 55 60 70 72 70"}
         ];
@@ -5374,8 +5484,8 @@
             sub:"今日新增 " + nf(users.value.new_today) + " · 总计 " + nf(users.value.total),
             hint:"近 7 天发起调用的用户 " + nf(users.value.active_week) + " 人，近 30 天新增 " + nf(users.value.new_month) + " 人。" },
           { label:"今日充值", icon:"wallet", tone:"funds", value:cash("recharge"), href:adminLink("trade"),
-            sub:nf(w("today").orders?.count||0) + " 笔 · 近 7 天 $" + fmt(w("week").recharge),
-            hint:"近 7 天实收 " + (orders.received_cny==null?"—":"¥"+fmt(orders.received_cny)) +
+            sub:"订单 "+nf(w("today").orders?.count||0)+" 笔 · 线下 "+nf(w("today").ledger?.offline_recharge?.count||0)+" 笔",
+            hint:"近 7 天到账 $"+fmt(w("week").recharge)+"，系统订单实收 " + (orders.received_cny==null?"—":"¥"+fmt(orders.received_cny)) +
               (orders.received_mao==null?"":" / "+nf(orders.received_mao)+" 毛") },
           { label:"今日余额实扣", icon:"dollar", value:cash("consumed"), tone:"money",
             sub:"近 7 天 $" + fmt(w("week").consumed), hint:"按余额流水中的调用扣款统计，不含套餐内用量。" },
@@ -8305,20 +8415,21 @@
     </section></div>`
   };
 
-  // 手工账与账户余额分开。现金用整数分，只有编辑和显示时换算为元。
+  // 订单、用户加额和手工账分别编号。现金用整数分，赠送额度单独展示。
   const Books = {
     components:{AdminIntro,AdminEditor,Load,Ic:P.Ic},
     setup(){
-      const manual={purchase:"上游采购",sale:"线下卖额度",expense:"杂费",refund:"线下退款"};
-      const kinds={order:"系统订单",...manual};
+      const manual={purchase:"上游采购",expense:"运营支出",refund:"线下退款"};
+      const kinds={order:"系统订单",sale:"线下充值",gift:"赠送额度",...manual};
       const methods={wechat:"微信直充",alipay:"支付宝直充",card:"卡网购码",transfer:"转账",other:"其他"};
       const paymentMethods={...methods,wechat:"微信",alipay:"支付宝",card:"卡网"};
       const allMethods={...methods,order:"系统订单"};
-      const states={void:"已作废",unverified:"缺少收款凭据",unconverted:"待折算"};
+      const states={posted:"已入账",void:"已作废",unverified:"缺少收款凭据",unconverted:"待折算"};
       const {channels,sources}=window.BitCommerce;
       const name=p=>Object.hasOwn(channels,p)?channels[p]+" ("+p+")":p;
       const currency=new Intl.NumberFormat("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
       const yuan=fen=>fen==null?"—":(fen<0?"-¥":"¥")+currency.format(Math.abs(fen)/100);
+      const quota=n=>n==null?"—":"$"+n.toLocaleString("en-US",{maximumSignificantDigits:15});
       const unitCost=new Intl.NumberFormat("zh-CN",{minimumFractionDigits:4,maximumFractionDigits:6});
       const unitPrice=fen=>fen==null?"—":"¥"+(fen<0.0001?fmt(fen/100):unitCost.format(fen/100))+" / $1";
       const sign=fen=>fen<0?"books-debit":fen>0?"books-credit":"";
@@ -8326,13 +8437,14 @@
       const {signal,currentSession}=P.usePageSession();
       const data=ref(null),updated=ref(null),page=ref(1),size=20;
       const blank={kind:null,platform:null,range:null}, filters=reactive({...blank});
-      const modal=ref(""),row=ref(null),busy=ref(false),issue=ref(""),alert=ref(null),draft=ref({}),rateField=ref(null);
+      const modal=ref(""),row=ref(null),busy=ref(false),issue=ref(""),alert=ref(null),rateField=ref(null);
+      const forms=ref({}),selected=ref("purchase"),draft=computed(()=>forms.value[selected.value]);
       const poll=P.usePollingGet(30000,()=>{if(!modal.value&&!state.loading.value) state.reload();});
       let active={};
       const state=useFetch(()=>poll.read("/admin/books"+qs({...active,page:page.value,size},{keepAll:true})),d=>{
         if(!d?.summary) throw Error("未收到完整账目，请重试");
-        // 订单与手工账各自编号，同一页可同时出现两条 #1。
-        for(const item of d.items) P.restoreRecordIds(item,["id","actor_id","void_by"]);
+        // 不同来源可以同时有一条 #1，不能跨来源检查重复编号。
+        for(const item of d.items) P.restoreRecordIds(item,["id","actor_id","void_by","user_id","org_id","ledger_id"]);
         P.restoreRowIds(d.rates,["id","actor_id"]);
         const last=Math.max(1,Math.ceil(d.total/size));
         if(page.value>last){page.value=last;Vue.nextTick(state.reload);return;}
@@ -8346,6 +8458,49 @@
         return jump(1);
       }
       function reset(){Object.assign(filters,blank);return search();}
+      // 按本页的实际内容显示列。未入账的记录没有净额，赠金没有现金收支。
+      const fields=[
+        {key:"time",title:"发生时间",value:r=>absTime(r.occurred_at)},
+        {key:"kind",title:"类型",value:r=>kinds[r.kind]},
+        {key:"state",title:"状态",value:r=>states[r.state]},
+        {key:"amount",title:"金额",numeric:true,value:r=>r.kind==="gift"?null:yuan(r.amount_fen)},
+        {key:"fee",title:"手续费",numeric:true,value:r=>r.kind==="gift"?null:yuan(r.fee_fen)},
+        {key:"net",title:"净额",numeric:true,value:r=>r.kind!=="gift"&&r.state==="posted"?(r.net_fen>0?"+":"")+yuan(r.net_fen):null},
+        {key:"units",title:"额度",numeric:true,value:r=>r.units>0?quota(r.units):null},
+        {key:"user",title:"用户",value:r=>r.user_label},
+        {key:"user_id",title:"用户编号",value:r=>r.user_id?"#"+r.user_id:null,href:r=>adminLink("users",{user_id:r.user_id})},
+        {key:"org",title:"历史主体",value:r=>r.org_label},
+        {key:"org_id",title:"历史主体编号",value:r=>r.org_id?"#"+r.org_id:null},
+        {key:"platform",title:"平台",value:r=>r.kind==="expense"||r.source==="credit"?null:name(r.platform)},
+        {key:"expense",title:"支出项目",value:r=>r.kind==="expense"?r.platform:null},
+        {key:"method",title:"支付方式",value:r=>r.kind==="gift"?"非现金":r.kind==="order"?null:(r.kind==="purchase"?methods:paymentMethods)[r.method]},
+        {key:"source",title:"记账来源",value:r=>({order:"订单系统",credit:"用户管理",manual:"手工登记"})[r.source]},
+        {key:"order_kind",title:"订单类型",value:r=>sources[r.order_kind]||r.order_kind},
+        {key:"order",title:"订单号",value:r=>r.source==="order"?r.out_trade_no||"缺少订单号":null,
+          href:r=>r.out_trade_no?adminLink("trade",{number:r.out_trade_no}):null},
+        {key:"ledger",title:"余额流水编号",value:r=>r.ledger_id?"#"+r.ledger_id:null,
+          href:r=>r.user_id||r.org_id?ledgerLink(r.ledger_id,r.user_id||"-"+r.org_id):null},
+        {key:"group",title:"分组名称",value:r=>r.group_name},
+        {key:"multiplier",title:"分组倍率",numeric:true,value:r=>r.units>0&&r.multiplier!=null?r.multiplier+" 倍":null},
+        {key:"price",title:"等效单价",numeric:true,value:r=>r.unit_cost_fen!=null?unitPrice(r.unit_cost_fen):null},
+        {key:"mao",title:"原额（毛）",numeric:true,value:r=>r.mao},
+        {key:"mao_fen",title:"每毛折合（分）",numeric:true,value:r=>r.mao_fen},
+        {key:"actor",title:"操作人编号",value:r=>r.actor_id?"#"+r.actor_id:null},
+        {key:"note",title:"备注",value:r=>r.note},
+        {key:"void_reason",title:"作废原因",value:r=>r.void_reason},
+        {key:"void_by",title:"作废人编号",value:r=>r.void_by?"#"+r.void_by:null},
+        {key:"void_at",title:"作废时间",value:r=>r.void_at?absTime(r.void_at):null},
+        {key:"action",title:"操作",value:r=>r.source==="manual"&&r.state==="posted"?"作废":null},
+      ];
+      const lines=computed(()=>data.value.items.map(item=>{
+        const cells={};
+        for(const field of fields){
+          const value=field.value(item);
+          if(value!=null&&value!=="") cells[field.key]={value,href:field.href?.(item)};
+        }
+        return {item,cells};
+      }));
+      const columns=computed(()=>fields.filter(field=>lines.value.some(line=>line.cells[field.key])));
       const platforms=computed(()=>data.value?.platforms.map(value=>({label:name(value),value}))||[]);
       const suggestions=computed(()=>{
         const list=draft.value.method==="order"
@@ -8357,8 +8512,8 @@
       });
       const isEntry=computed(()=>modal.value==="entry");
       const choices=computed(()=>!isEntry.value?allMethods:draft.value.kind==="purchase"?methods:paymentMethods);
-      const withUnits=computed(()=>["sale","purchase"].includes(draft.value.kind));
-      const sale=computed(()=>draft.value.kind==="sale");
+      const withUnits=computed(()=>draft.value.kind==="purchase");
+      const amountLabel=computed(()=>({purchase:"本金（元）",expense:"支出金额（元）",refund:"退款金额（元）"})[draft.value.kind]);
       const stamp=computed(()=>Math.floor(new Date(draft.value.time).valueOf()/1000));
       const matched=computed(()=>data.value.rates.find(r=>r.platform===draft.value.platform.trim() &&
         r.method===draft.value.method && r.effective_at<=stamp.value));
@@ -8371,8 +8526,14 @@
           amount:"",fee:"",units:"",multiplier:"1",group:"",note:"",rate:"0",fixed:"0",mao:"",reason:""};
         if(mode==="rate"&&item) Object.assign(f,{platform:item.platform,method:item.method,rate:String(item.bps/100),
           fixed:String(item.fixed_fen/100),mao:String(item.mao_fen??"")});
-        draft.value=f;
-        initial=JSON.stringify(f);
+        // 切换类型时分别保留草稿，避免把采购平台、金额或手续费带进运营支出。
+        forms.value={purchase:f};
+        if(mode==="entry"){
+          forms.value.expense={...f,kind:"expense",platform:""};
+          forms.value.refund={...f,kind:"refund",platform:""};
+        }
+        selected.value="purchase";
+        initial=JSON.stringify(forms.value);
         modal.value=mode;
         if(mode==="rate"&&item) Vue.nextTick(()=>rateField.value?.focus());
       }
@@ -8382,7 +8543,7 @@
         const current=data.value.rates.find(r=>r.platform===platform&&r.method==="order"&&r.effective_at<=Date.now()/1000);
         open("rate",current||{platform,method:"order",bps:0,fixed_fen:0});
       }
-      P.useAdminDraftGuard(computed(()=>busy.value||!!modal.value&&JSON.stringify(draft.value)!==initial));
+      P.useAdminDraftGuard(computed(()=>busy.value||!!modal.value&&JSON.stringify(forms.value)!==initial));
       // 输入框保留原始小数，不默默舍掉第三位或把清空的手续费当作零。
       const hundredths=s=>/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(s.trim())?Math.round(Number(s)*100):NaN;
       const real=s=>/^(?:\d+\.?\d*|\.\d+)$/.test(s.trim())?Number(s):NaN;
@@ -8392,7 +8553,7 @@
         const auto=!f.fee.trim();
         const fee=!auto?hundredths(f.fee):!r?0:validMoney(amount)?
           Number((BigInt(amount)*BigInt(r.bps)+5000n)/10000n)+r.fixed_fen:NaN;
-        const net=validMoney(amount)&&amount>0&&(auto||validMoney(fee))?(sale.value?amount:-amount)-fee:null;
+        const net=validMoney(amount)&&amount>0&&(auto||validMoney(fee))?-amount-fee:null;
         const units=real(f.units),multiplier=real(f.multiplier);
         const cost=net!=null&&units>0&&multiplier>0&&f.kind==="purchase"?-net*multiplier/units:null;
         return {amount,auto,fee,net,units,multiplier,cost};
@@ -8404,7 +8565,7 @@
           return {reason:f.reason.trim()};
         }
         const platform=f.platform.trim(),method=f.method;
-        if(!platform||platform.length>120) throw Error("请输入平台名称，最多 120 个字符");
+        if(!platform||platform.length>120) throw Error(f.kind==="expense"?"请填写支出项目，最多 120 个字符":"请输入平台名称，最多 120 个字符");
         if(!(stamp.value>0)) throw Error("请选择有效时间");
         if(modal.value==="rate"){
           const bps=hundredths(f.rate),fixed_fen=hundredths(f.fixed);
@@ -8416,7 +8577,7 @@
           return {platform,method,bps,fixed_fen,mao_fen,effective_at:stamp.value};
         }
         const {amount,fee,auto,units,multiplier}=quote.value;
-        if(!(validMoney(amount)&&amount>0)) throw Error("本金须大于 0，最多两位小数，上限 100 亿元");
+        if(!(validMoney(amount)&&amount>0)) throw Error("金额须大于 0，最多两位小数，上限 100 亿元");
         if(!auto&&!validMoney(fee)) throw Error("手续费不能为负，最多两位小数，上限 100 亿元");
         if(withUnits.value&&!(units>0&&units<=1e12&&multiplier>0&&multiplier<=1e12))
           throw Error("请填写大于 0 的额度和分组倍率，上限为一万亿");
@@ -8453,12 +8614,12 @@
         finally{busy.value=false;}
       }
       return {...state,filters,search,reset,jump,page,size,data,updated,summary:computed(()=>data.value?.summary),
-        platforms,suggestions,manual,kinds,kindOptions:recordOptions(kinds),methods,paymentMethods,allMethods,choices,states,open,conversion,alert,
-        modal,row,draft,isEntry,sale,withUnits,matched,quote,submit,busy,issue,rateField,
-        name,sources,rateText,yuan,unitPrice,sign,nf,absTime,adminLink};
+        platforms,suggestions,manual,kinds,kindOptions:recordOptions(kinds),allMethods,choices,open,conversion,alert,
+        modal,row,draft,selected,isEntry,amountLabel,withUnits,matched,quote,submit,busy,issue,rateField,
+        lines,columns,name,rateText,yuan,quota,unitPrice,sign,nf,absTime,adminLink};
     },
     template:`
-      <AdminIntro title="记账与利润" note="按现金收支计算，不按额度消耗确认利润。仅登记账目，不发放额度、不改余额，也不执行退款。">
+      <AdminIntro title="记账与利润" note="按现金收支计算。采购全额计入付款当天，未按额度消耗分摊。手工记账不改余额，也不执行退款。">
         <n-button :disabled="!data||!!error" @click="open('rate')">平台费率</n-button>
         <n-button type="primary" :disabled="!data||!!error" @click="open('entry')"><template #icon><Ic name="plus" :size="16"/></template>记一笔</n-button>
       </AdminIntro>
@@ -8475,20 +8636,21 @@
         </form>
         <Load :loading="loading" :error="error" :on-retry="reload">
           <template v-if="summary">
-            <div class="books-totals" aria-label="现金收支">
-              <dl><dt>收入</dt><dd>{{yuan(summary.income_fen)}}</dd>
-                <div><dt>订单实收 · {{nf(summary.order_count)}} 笔</dt><dd>{{yuan(summary.order_fen)}}</dd></div>
-                <div><dt>线下卖额度</dt><dd>{{yuan(summary.sale_fen)}}</dd></div>
-              </dl>
-              <dl><dt>支出（含手续费）</dt><dd>{{yuan(summary.out_fen)}}</dd>
-                <div><dt>上游采购</dt><dd>{{yuan(summary.purchase_fen)}}</dd></div>
-                <div><dt>杂费及退款</dt><dd>{{yuan(summary.expense_fen+summary.refund_fen)}}</dd></div>
-                <div><dt>手续费</dt><dd>{{yuan(summary.fee_fen)}}</dd></div>
-              </dl>
-              <dl><dt>现金结余</dt><dd :class="sign(summary.profit_fen)">{{yuan(summary.profit_fen)}}</dd>
-                <p>收入减去支出。采购全额计入付款当天，未按额度消耗分摊。</p>
-              </dl>
-            </div>
+            <dl class="books-totals" aria-label="现金收支与赠金">
+              <div><dt>现金收入</dt><dd>{{yuan(summary.income_fen)}}<small>订单与线下实收</small></dd></div>
+              <div><dt>现金支出</dt><dd>{{yuan(summary.out_fen)}}<small>含退款和手续费</small></dd></div>
+              <div class="books-balance"><dt>现金结余</dt><dd :class="sign(summary.profit_fen)">{{yuan(summary.profit_fen)}}<small>收入减去支出</small></dd></div>
+              <div class="books-gift"><dt>赠送额度</dt><dd>{{quota(summary.gift_units)}}<small>{{nf(summary.gift_count)}} 笔，不计入现金</small></dd></div>
+            </dl>
+            <dl class="books-parts" aria-label="现金收支分项">
+              <div><dt>订单实收</dt><dd>{{yuan(summary.order_fen)}}<small>{{nf(summary.order_count)}} 笔</small></dd></div>
+              <div><dt>线下实收</dt><dd>{{yuan(summary.sale_fen)}}<small>额度 {{quota(summary.sale_units)}}</small></dd></div>
+              <div><dt>上游采购</dt><dd>{{yuan(summary.purchase_fen)}}</dd></div>
+              <div><dt>运营支出</dt><dd>{{yuan(summary.expense_fen)}}</dd></div>
+              <div><dt>线下退款</dt><dd>{{yuan(summary.refund_fen)}}</dd></div>
+              <div><dt>手续费</dt><dd>{{yuan(summary.fee_fen)}}</dd></div>
+            </dl>
+            <p class="books-help">付费充值和赠金会自动记账。<a class="console-text-link" :href="adminLink('users')">去用户列表增加额度</a></p>
             <p v-if="summary.unverified_count||summary.unconverted_count||summary.void_count" class="books-excluded">
               <b>未计入收支</b>
               <span v-if="summary.unverified_count">{{summary.unverified_count}} 笔缺少收款凭据</span>
@@ -8500,51 +8662,36 @@
             <details class="books-platforms" v-if="data.by_platform.length>1">
               <summary>按平台查看收支（{{data.by_platform.length}}）</summary>
               <table class="books-table" aria-label="各平台汇总">
-                <thead><tr><th>平台</th><th>收入</th><th>支出</th><th>其中手续费</th><th>现金结余</th></tr></thead>
+                <thead><tr><th>平台</th><th>收入</th><th>支出</th><th>其中手续费</th><th>现金结余</th><th v-if="summary.sale_units">线下充值额度</th><th v-if="summary.gift_count">赠送额度</th></tr></thead>
                 <tbody><tr v-for="p in data.by_platform" :key="p.platform">
                   <td class="books-wide" data-label="平台">{{name(p.platform)}}</td>
                   <td data-label="收入">{{yuan(p.income_fen)}}</td><td data-label="支出">{{yuan(p.out_fen)}}</td>
                   <td data-label="其中手续费">{{yuan(p.fee_fen)}}</td><td data-label="现金结余" :class="sign(p.profit_fen)">{{yuan(p.profit_fen)}}</td>
+                  <td v-if="summary.sale_units" data-label="线下充值额度">{{quota(p.sale_units)}}</td>
+                  <td v-if="summary.gift_count" data-label="赠送额度">{{quota(p.gift_units)}}</td>
                 </tr></tbody>
               </table>
             </details>
             <div class="admin-split admin-list-meta">
               <div><b>账目明细</b>共 {{nf(data.total)}} 条</div>
-              <span class="ae-muted">订单自动更新 · {{absTime(updated).slice(11)}} 已刷新</span>
+              <span class="ae-muted">账目自动更新 · {{absTime(updated).slice(11)}} 已刷新</span>
             </div>
-            <table v-if="data.items.length" class="books-table books-lines" aria-label="账目明细">
-              <thead><tr><th>发生时间</th><th>类型与平台</th><th>本金</th><th>手续费</th><th>净额</th><th>额度与分组</th><th>操作</th></tr></thead>
-              <tbody><tr v-for="r in data.items" :key="r.kind+'-'+r.id" :class="{'books-void':r.state==='void'}">
-                <td data-label="发生时间">{{absTime(r.occurred_at).slice(0,10)}}<small>{{absTime(r.occurred_at).slice(11)}}</small></td>
-                <td data-label="类型与平台">
-                  <b>{{kinds[r.kind]}}</b><small>{{name(r.platform)}} · {{r.kind==='order'?sources[r.order_kind]:(r.kind==='purchase'?methods:paymentMethods)[r.method]}}</small>
-                  <small v-if="r.out_trade_no">{{r.out_trade_no}}</small>
-                  <small v-if="r.note">{{r.note}}</small>
-                  <small v-if="r.state==='void'">作废原因 · {{r.void_reason}}</small>
-                </td>
-                <td data-label="本金">{{yuan(r.amount_fen)}}
-                  <small v-if="r.mao!=null">{{r.mao}} 毛<span v-if="r.mao_fen!=null"> × {{r.mao_fen}} 分</span></small>
-                </td>
-                <td data-label="手续费">{{yuan(r.fee_fen)}}</td>
-                <td data-label="净额"><strong v-if="r.state==='posted'" :class="sign(r.net_fen)">{{r.net_fen>0?'+':''}}{{yuan(r.net_fen)}}</strong>
-                  <span v-else>{{states[r.state]}}</span>
-                </td>
-                <td data-label="额度与分组">
-                  <template v-if="r.units>0">{{'$'+r.units}} · {{r.multiplier}} 倍
-                    <small v-if="r.group_name">{{r.group_name}}</small>
-                    <small v-if="r.unit_cost_fen!=null">等效 {{unitPrice(r.unit_cost_fen)}}</small>
-                  </template><template v-else>—</template>
-                </td>
-                <td data-label="操作">
-                  <template v-if="r.kind==='order'">
-                    <a v-if="r.out_trade_no" class="console-text-link" :href="adminLink('trade',{number:r.out_trade_no})">查看订单</a>
-                    <small v-else>缺少订单号</small>
-                  </template>
-                  <n-button v-else-if="r.state==='posted'" text type="error" @click="open('void',r)">作废</n-button>
-                  <small v-else>由 #{{r.void_by}} 作废<br>{{absTime(r.void_at)}}</small>
-                </td>
-              </tr></tbody>
-            </table>
+            <div v-if="data.items.length" class="books-scroll" role="region" tabindex="0" aria-label="账目明细，可横向滚动">
+              <table class="books-table books-lines" aria-label="账目明细">
+                <thead><tr><th v-for="c in columns" :key="c.key" scope="col" :class="{'books-number':c.numeric}">{{c.title}}</th></tr></thead>
+                <tbody><tr v-for="{item:r,cells} in lines" :key="r.source+'-'+r.id" :class="{'books-void':r.state==='void'}">
+                  <td v-for="c in columns" :key="c.key" :data-label="c.title" :data-column="c.key"
+                      :class="{'books-number':c.numeric,'books-blank':!cells[c.key]}">
+                    <template v-if="!cells[c.key]">—</template>
+                    <n-button v-else-if="c.key==='action'" text type="error" @click="open('void',r)">作废</n-button>
+                    <a v-else-if="cells[c.key].href" class="console-text-link" :href="cells[c.key].href">{{cells[c.key].value}}</a>
+                    <strong v-else-if="c.key==='net'" :class="sign(r.net_fen)">{{cells[c.key].value}}</strong>
+                    <span v-else-if="c.key==='state'" :class="{'books-warning':r.state==='unconverted'||r.state==='unverified'}">{{cells[c.key].value}}</span>
+                    <template v-else>{{cells[c.key].value}}</template>
+                  </td>
+                </tr></tbody>
+              </table>
+            </div>
             <n-empty v-else description="没有匹配的账目" style="padding:36px 0"/>
             <div v-if="data.total>size" class="admin-pager admin-split">
               <span>每页 {{size}} 条 · 第 {{page}} 页</span>
@@ -8559,14 +8706,18 @@
         :disabled="modal==='void'&&!draft.reason.trim()" @submit="submit">
         <div class="books-form" :inert="busy">
           <template v-if="modal==='void'">
-            <p>{{absTime(row.occurred_at)}} · {{row.platform}} · {{manual[row.kind]}} #{{row.id}}</p>
+            <p>{{absTime(row.occurred_at)}} · {{row.platform}} · {{kinds[row.kind]}} #{{row.id}}</p>
             <p>作废后，净额 {{yuan(row.net_fen)}} 将从统计中扣除，原记录和原因仍可查看。不会改变余额或执行退款。</p>
             <label>作废原因<n-input type="textarea" :rows="3" :maxlength="1000" v-model:value="draft.reason" placeholder="填写作废原因" :input-props="{'aria-label':'作废原因'}"/></label>
           </template>
           <template v-else>
-            <RubberSegment v-if="isEntry" label="记账类型" v-model:value="draft.kind" :options="manual"/>
+            <RubberSegment v-if="isEntry" label="记账类型" v-model:value="selected" :options="manual"/>
             <div class="ae-grid">
-              <label>平台
+              <p v-if="draft.kind==='expense'" class="ae-full console-section-note">记录服务器、域名、网络等日常开支，计入支出并扣减现金结余。已登记的采购款、手续费和退款无需再填。</p>
+              <label v-if="draft.kind==='expense'">支出项目
+                <n-input v-model:value="draft.platform" :maxlength="120" :input-props="{'aria-label':'支出项目'}" placeholder="例如服务器月租"/>
+              </label>
+              <label v-else>平台
                 <n-auto-complete :get-show="()=>true" blur-after-select v-model:value="draft.platform" :options="suggestions" :render-label="o=>name(o.value)"
                   :input-props="{'aria-label':'平台',maxlength:120}" :placeholder="draft.method==='order'?'选择或输入收款渠道标识':'选择或输入平台名称'"/>
               </label>
@@ -8579,11 +8730,11 @@
                 <p v-if="draft.method==='order'" class="console-section-note">平台请填写订单的收款渠道标识，如 wechat 或 alipay。毛支付可在此设置折算。</p>
               </div>
               <template v-if="isEntry">
-                <label>本金（元）<n-input v-model:value="draft.amount" placeholder="不含手续费" :input-props="{inputmode:'decimal','aria-label':'本金（元）'}"/></label>
+                <label>{{amountLabel}}<n-input v-model:value="draft.amount" placeholder="不含手续费" :input-props="{inputmode:'decimal','aria-label':amountLabel}"/></label>
                 <label>手续费（元）<n-input v-model:value="draft.fee" clearable placeholder="留空自动计算，填 0 免收" :input-props="{inputmode:'decimal','aria-label':'手续费（元）'}"/></label>
                 <template v-if="withUnits">
-                  <label>{{sale?'售出额度（$）':'到账额度（$）'}}
-                    <n-input v-model:value="draft.units" :placeholder="sale?'实际售出额度':'充值后实际到账额度'" :input-props="{inputmode:'decimal','aria-label':sale?'售出额度（$）':'到账额度（$）'}"/>
+                  <label>到账额度（$）
+                    <n-input v-model:value="draft.units" placeholder="充值后实际到账额度" :input-props="{inputmode:'decimal','aria-label':'到账额度（$）'}"/>
                   </label>
                   <label>分组倍率<n-input v-model:value="draft.multiplier" placeholder="默认 1" :input-props="{inputmode:'decimal','aria-label':'分组倍率'}"/></label>
                   <label>分组名称<n-input v-model:value="draft.group" :maxlength="120" placeholder="选填" :input-props="{'aria-label':'分组名称'}"/></label>
@@ -8591,10 +8742,10 @@
                 <label :class="{'ae-full':!withUnits}">备注<n-input v-model:value="draft.note" :maxlength="1000" placeholder="选填，如交易号或客户名称" :input-props="{'aria-label':'备注'}"/></label>
                 <div class="books-preview ae-full" aria-live="polite">
                   <div><span>手续费 · {{!quote.auto?'本次手填':matched?rateText(matched):'未设费率，按 0 元'}}</span><b>{{quote.fee>=0?yuan(quote.fee):'—'}}</b></div>
-                  <div><span>{{sale?'实际收入':'实际支出'}}</span><strong>{{quote.net==null?'—':yuan(sale?quote.net:-quote.net)}}</strong></div>
+                  <div><span>实际支出</span><strong>{{quote.net==null?'—':yuan(-quote.net)}}</strong></div>
                   <div v-if="draft.kind==='purchase'"><span>等效单价 · 实际支出 × 倍率 ÷ 到账额度</span><b>{{unitPrice(quote.cost)}}</b></div>
                 </div>
-                <p class="ae-full ae-muted">只登记已发生的收支，不发放额度、不改余额，也不执行退款。</p>
+                <p class="ae-full ae-muted">只登记已发生的支出，不改余额，也不执行退款。付费充值和赠金请<a class="console-text-link" :href="adminLink('users')">去用户列表增加额度</a>，系统会自动记账。</p>
               </template>
               <template v-else>
                 <label>费率（%）<n-input ref="rateField" v-model:value="draft.rate" placeholder="百分比，如 0.6" :input-props="{inputmode:'decimal','aria-label':'费率（%）'}"/></label>

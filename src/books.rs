@@ -1,10 +1,11 @@
-//! Cash receipts and purchases are separate from customer balances and orders.
+//! Manual entries never change balances. Credits are posted by user management.
 use crate::storage::Connection;
 use crate::{Call, Error, Result, db};
 use serde_json::Value;
 
 mod entries;
 mod report;
+pub(crate) use entries::credit;
 
 pub(crate) fn handle(c: &Connection, cx: &Call, actor: i64, path: &[&str]) -> Result<Value> {
     match (cx.method.as_str(), path) {

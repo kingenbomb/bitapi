@@ -132,6 +132,90 @@ fn fee(amount_fen: i64, bps: i64, fixed_fen: i64) -> Result<i64> {
     i64::try_from(percent + i128::from(fixed_fen)).map_err(|_| Error::bad("手续费超出范围"))
 }
 
+// A credit is a single wallet operation. Never infer payment from an old adjustment
+// or an order, and never apply an upstream purchase rate to a customer receipt.
+pub(crate) fn credit(tx: &Connection, actor: i64, uid: i64, b: &Value) -> Result<Value> {
+    let key = field(b, "idem_key", 128, false)?;
+    let kind = required(b, "kind")?;
+    let note = field(b, "note", 1000, true)?;
+    let units = number(&b["units"], 0.)?;
+    if units <= 0. || (units * 1e6).round() / 1e6 != units {
+        return Err(Error::bad("增加额度须大于 0，最多保留六位小数"));
+    }
+    let fee = if b["fee_fen"].is_null() {
+        0
+    } else {
+        fen(&b["fee_fen"])?
+    };
+    let (amount, method, reason) = match kind {
+        "sale" => {
+            let amount = fen(&b["amount_fen"])?;
+            let method = required(b, "method")?;
+            if !matches!(method, "wechat" | "alipay" | "transfer" | "other") {
+                return Err(Error::bad("请选择线下收款方式"));
+            }
+            if amount == 0 || fee > amount {
+                return Err(Error::bad("收款金额须大于零，手续费不能超过收款金额"));
+            }
+            (amount, method, "offline_recharge")
+        }
+        "gift" => {
+            if !b["method"].is_null()
+                || fee != 0
+                || (!b["amount_fen"].is_null() && fen(&b["amount_fen"])? != 0)
+            {
+                return Err(Error::bad("赠送额度不能填写收款方式、金额或手续费"));
+            }
+            (0, "other", "admin_gift")
+        }
+        _ => return Err(Error::bad("请选择付费充值或赠送额度")),
+    };
+    let old = one(tx,
+        "SELECT b.kind,b.amount_fen,b.fee_fen,b.method,b.note,b.ledger_id,l.user_id,l.amount,l.balance_after
+         FROM book_credits b JOIN credit_ledger l ON l.id=b.ledger_id
+         WHERE b.actor_id=? AND b.idem_key=?",params![actor,key])?;
+    let replayed = !old.is_null();
+    let (ledger, balance) = if replayed {
+        if old["user_id"] != uid
+            || old["kind"] != kind
+            || old["amount"] != units
+            || old["amount_fen"] != amount
+            || old["fee_fen"] != fee
+            || old["method"] != method
+            || old["note"] != note
+        {
+            return Err(conflict());
+        }
+        (int(&old["ledger_id"]), old["balance_after"].clone())
+    } else {
+        let user = one(tx, "SELECT status,balance FROM users WHERE id=?", [uid])?;
+        if user.is_null() {
+            return Err(Error::missing());
+        }
+        if user["status"] != "active" {
+            return Err(Error::conflict("仅正常账户可以增加额度"));
+        }
+        let ledger = crate::wallet::credit(
+            tx,
+            uid,
+            units,
+            reason,
+            &format!("book-credit:{actor}:{key}"),
+            json!({"by":actor}),
+        )?;
+        let balance = one(tx, "SELECT balance FROM users WHERE id=?", [uid])?["balance"].clone();
+        if crate::num(&balance) <= crate::num(&user["balance"]) {
+            return Err(Error::conflict("增加额度低于当前余额可表示的精度"));
+        }
+        tx.execute("INSERT INTO book_credits(ledger_id,kind,amount_fen,fee_fen,method,note,actor_id,idem_key)
+                    VALUES(?,?,?,?,?,?,?,?)",params![ledger,kind,amount,fee,method,note,actor,key])?;
+        (ledger, balance)
+    };
+    let mut result = json!({"ok":true,"ledger_id":ledger,"balance":balance,"replayed":replayed});
+    api_fields::preserve_large_ids(&mut result, &["ledger_id"]);
+    Ok(result)
+}
+
 pub(super) fn record(tx: &Connection, actor: i64, b: &Value) -> Result<Value> {
     let key = field(b, "idem_key", 128, false)?;
     let kind = required(b, "kind")?;

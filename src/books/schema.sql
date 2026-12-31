@@ -21,6 +21,19 @@ CREATE TABLE IF NOT EXISTS book_entries (
 );
 CREATE INDEX IF NOT EXISTS ix_book_entries_recent ON book_entries(occurred_at DESC,id DESC);
 
+CREATE TABLE IF NOT EXISTS book_credits (
+    ledger_id INTEGER PRIMARY KEY REFERENCES credit_ledger(id),
+    kind TEXT NOT NULL CHECK(kind IN ('sale','gift')),
+    amount_fen INTEGER NOT NULL,
+    fee_fen INTEGER NOT NULL CHECK(fee_fen BETWEEN 0 AND amount_fen),
+    method TEXT NOT NULL CHECK(method IN ('wechat','alipay','transfer','other')),
+    note TEXT NOT NULL DEFAULT '',
+    actor_id INTEGER NOT NULL,
+    idem_key TEXT NOT NULL,
+    UNIQUE(actor_id,idem_key),
+    CHECK((kind='sale' AND amount_fen>0) OR (kind='gift' AND amount_fen=0 AND method='other'))
+);
+
 CREATE TABLE IF NOT EXISTS book_rates (
     id INTEGER PRIMARY KEY,
     platform TEXT NOT NULL,

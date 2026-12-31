@@ -188,10 +188,14 @@ pub(crate) fn run(path: &Path, url: &str, privacy: bool) -> anyhow::Result<()> {
     };
     let mut names = tables(&base, privacy)?;
     let actual = tables(&snapshot, privacy)?;
-    // Older snapshots predate both tables. A partial pair is still an error.
-    if !privacy && !actual.contains("book_entries") && !actual.contains("book_rates") {
-        names.remove("book_entries");
-        names.remove("book_rates");
+    // Accept snapshots before books, or before automatic credits. Reject
+    // partial schemas at either stage.
+    if !privacy && !actual.contains("book_credits") {
+        names.remove("book_credits");
+        if !actual.contains("book_entries") && !actual.contains("book_rates") {
+            names.remove("book_entries");
+            names.remove("book_rates");
+        }
     }
     ensure!(
         names == actual,

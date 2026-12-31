@@ -2683,6 +2683,15 @@ button.admin-user-title:hover b { color:var(--console-accent); }
 .user-row-actions button:is(:hover,:focus-visible,[aria-expanded="true"]) {
   color:var(--console-accent); background:var(--console-accent-soft);
 }
+.user-row-actions .user-credit-action {
+  width:auto; padding-inline:8px; white-space:nowrap; color:var(--console-accent); font-weight:600;
+}
+.admin-user-title > .n-button {margin-inline-start:auto;flex:none}
+.admin-editor .user-credit {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding-top:16px}
+.admin-editor .user-credit :is(p,.ae-grid) {margin:0}
+.user-credit .ae-full > .rubber-segment {margin-top:6px}
+.user-credit .admin-split {flex-wrap:wrap;gap:4px 12px}
+.user-credit .books-preview {padding-block:12px}
 .user-directory .admin-mobile-list .admin-split { flex-wrap:nowrap; }
 .user-directory .admin-mobile-list .admin-split > div:first-child { min-width:0; }
 .user-directory .admin-mobile-list :is(.admin-identity,small) {
@@ -4183,23 +4192,27 @@ html.dark .channel-board-rate [data-level=good] { color:#54df68; }
   .trade-card :is([data-column="created"],[data-column="paid"],[data-column="completed"]){grid-column:1/-1}
 }
 
-/* 现金账：收入与支出按同一列对齐，结余放在合计栏。 */
+/* 现金账：总览与收支分项分行，赠送额度以独立单位显示。 */
 .books-page {container:books / inline-size;font-variant-numeric:tabular-nums}
 .books-search {display:grid;grid-template-columns:1fr 1fr minmax(244px,1.55fr) auto;gap:10px;align-items:center}
 .books-search>* {min-width:0}
 .books-search .record-actions {gap:8px}
-.books-totals {
-  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0 0;padding:18px 0;
-  border-block:1px solid var(--console-line);color:var(--console-secondary);font-size:13px;
+.books-totals,.books-parts {
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:18px 0 0;
+  color:var(--console-secondary);font-size:13px;overflow-wrap:anywhere;
 }
-.books-totals dl {margin:0;padding-inline:clamp(10px,2.4cqw,36px);min-width:0;overflow-wrap:anywhere}
-.books-totals dl+dl {border-left:1px solid var(--console-line)}
-.books-totals dl:first-child {padding-left:0}
-.books-totals dl:last-child {padding-right:0}
-.books-totals dd {margin:0}
-.books-totals dl>dd {font-size:clamp(20px,2.5cqw,28px);line-height:1.35;font-weight:650;margin:3px 0 10px;color:var(--console-ink)}
-.books-totals dl>div,.books-preview>div {display:flex;justify-content:space-between;flex-wrap:wrap;gap:0 12px;margin-top:3px}
-.books-totals p {margin:0;line-height:1.7}
+.books-totals>div {padding:14px clamp(10px,1.5cqw,20px);background:var(--console-soft);border-radius:var(--console-radius)}
+.books-totals .books-balance {background:var(--console-accent-soft)}
+.books-totals .books-gift {background:color-mix(in srgb,var(--console-series-tokens) 9%,var(--console-surface))}
+.books-totals dd,.books-parts dd {margin:4px 0 0;color:var(--console-ink);font-size:clamp(19px,2.25cqw,28px);line-height:1.4;font-weight:650}
+.books-gift dd {color:var(--console-series-tokens)}
+.books-totals small,.books-parts small {display:block;margin-top:4px;font-size:12px;line-height:1.5;font-weight:400;color:var(--console-secondary)}
+.books-parts {margin-top:10px;grid-template-columns:repeat(6,minmax(0,1fr))}
+.books-parts>div {padding:10px clamp(10px,1.25cqw,16px);border:1px solid var(--console-line);border-radius:var(--ui-control-radius)}
+.books-parts dd {font-size:clamp(16px,1.6cqw,20px)}
+.books-help {margin:12px 0 0;font-size:13px;color:var(--console-secondary)}
+.books-help a,.books-lines a {font-size:inherit}
+.books-preview>div {display:flex;justify-content:space-between;flex-wrap:wrap;gap:0 12px;margin-top:3px}
 .books-excluded {display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;margin:12px 0 0}
 .books-warning,.books-excluded {color:var(--console-warning)}
 .books-platforms {margin:14px 0 20px;font-size:13px}
@@ -4207,19 +4220,27 @@ html.dark .channel-board-rate [data-level=good] { color:#54df68; }
 .books-table {width:100%;table-layout:fixed;border-collapse:collapse;text-align:right;font-size:14px;line-height:1.6}
 .books-table :is(td,th) {border-bottom:1px solid var(--console-rule);padding:12px 10px;overflow-wrap:anywhere}
 .books-table th {background:var(--console-soft);font-size:13px;font-weight:500;color:var(--console-secondary)}
-.books-table :is(td,th):first-child,.books-lines :is(td,th):nth-child(2) {text-align:left}
-.books-lines th:first-child {width:96px}
-.books-lines th:nth-child(2) {width:21%}
-.books-lines th:nth-child(6) {width:17%}
-.books-lines th:last-child {width:90px}
-.books-table small,.books-history small {display:block;color:var(--console-muted);font-size:12px;margin-top:3px}
-.books-table .books-void,.books-table .books-void small {color:var(--console-muted)}
-.books-page .books-credit,.books-totals dd.books-credit {color:var(--console-positive)}
-.books-page .books-debit,.books-totals dd.books-debit,.books-form .books-debit {color:var(--console-negative)}
+.books-table :is(td,th):first-child {text-align:left}
+.books-scroll {overflow-x:auto;max-width:100%}
+.books-lines {table-layout:auto;text-align:left;white-space:nowrap}
+.books-lines .books-number {text-align:right}
+.books-lines :is(td,th):first-child {position:sticky;left:0;z-index:1;box-shadow:1px 0 var(--console-rule)}
+.books-lines td:first-child {background:var(--console-surface)}
+.books-lines tr:hover td {background:var(--console-soft)}
+.books-lines :is([data-column="time"],[data-column="void_at"]) {white-space:normal;min-width:112px;max-width:116px;overflow-wrap:normal;word-break:keep-all}
+.books-lines :is([data-column="note"],[data-column="void_reason"],[data-column="expense"],[data-column="user"],
+                 [data-column="org"],[data-column="platform"],[data-column="order"],[data-column="group"]) {
+  white-space:normal;min-width:90px;max-width:230px;
+}
+.books-lines [data-column="kind"] {font-weight:600}
+.books-history small {display:block;color:var(--console-muted);font-size:12px;margin-top:3px}
+.books-table .books-void,.books-lines .books-blank {color:var(--console-muted)}
+.books-page .books-credit {color:var(--console-positive)}
+.books-page .books-debit,.books-form .books-debit {color:var(--console-negative)}
 .books-form {padding:2px 0 18px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .admin-editor .books-form .rubber-segment {display:flex}
 .books-form .rubber-segment>button {flex:1}
-.books-form :is(button,input,summary):focus-visible,.books-page summary:focus-visible {outline:2px solid var(--console-accent);outline-offset:2px}
+.books-form :is(button,input,summary,a):focus-visible,.books-page :is(summary,a,.books-scroll):focus-visible {outline:2px solid var(--console-accent);outline-offset:2px}
 .books-form .n-auto-complete {width:100%}
 .books-time {
   min-width:0;width:100%;box-sizing:border-box;min-height:34px;padding:4px 10px;font:400 14px var(--console-font);
@@ -4233,27 +4254,35 @@ html.dark .books-time {color-scheme:dark}
 .books-history>div {display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:center;padding-block:10px;border-top:1px solid var(--console-rule)}
 .books-history>b {display:block;margin-bottom:8px}
 .books-warning {font-size:13px;margin:0}
+@container books (max-width:940px) {
+  .books-parts {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
 @container books (max-width:850px) {
   .books-search {grid-template-columns:repeat(2,minmax(0,1fr))}
   .books-search .record-actions {justify-content:flex-end}
-  .books-table,.books-table tbody {display:block}
+  .books-table,.books-table tbody {display:block;white-space:normal}
   .books-table thead {position:absolute;clip-path:inset(50%);height:1px;overflow:hidden}
-  .books-table tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px;border-block-start:1px solid var(--console-line);padding-block:14px}
+  .books-table tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;border:1px solid var(--console-line);border-radius:var(--console-radius);padding:14px;margin-bottom:10px}
   .books-table tbody tr td {display:block;text-align:left;border:0;padding:0}
+  .books-lines td[data-column] {min-width:0;max-width:none;text-align:left}
+  .books-lines tbody tr td:first-child {position:static;box-shadow:none}
+  .books-lines tr:hover td {background:transparent}
+  .books-lines tbody tr td.books-blank {display:none}
   .books-table td::before {display:block;content:attr(data-label);font-size:12px;color:var(--console-muted);margin-bottom:2px}
-  .books-table .books-wide,.books-lines td:last-child {grid-column:1/-1}
-  .books-table.books-lines tr td:last-child {text-align:right}
-  .books-lines td:last-child::before {display:none}
+  .books-table .books-wide,.books-lines :is([data-column="time"],[data-column="order"],[data-column="note"],[data-column="void_reason"],[data-column="action"]) {grid-column:1/-1}
+  .books-lines tbody tr td[data-column="action"] {text-align:right}
+  .books-lines td[data-column="action"]::before {display:none}
+}
+@container books (max-width:700px) {
+  .books-totals {grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @container books (max-width:590px) {
   .books-search .n-date-picker,.books-search .record-actions {grid-column:1/-1}
   .books-search .record-actions>* {flex:1}
-  .books-totals {grid-template-columns:1fr 1fr;padding-block:12px;font-size:12px}
-  .books-totals dl:nth-child(2) {padding-right:0}
-  .books-totals dl:last-child {border:0;grid-column:1/-1;padding:10px 0 0;margin-top:10px;border-top:1px solid var(--console-rule)}
-  .books-totals dl>dd {font-size:18px;margin-bottom:5px}
-  .books-totals dl>div {gap:0 6px}
-  .books-totals dl>div dd {margin-left:auto}
+  .books-totals,.books-parts {gap:8px;font-size:12px}
+  .books-totals>div {padding-block:10px}
+  .books-totals dd {font-size:18px}
+  .books-parts {grid-template-columns:repeat(2,minmax(0,1fr));margin-top:8px}
 }
 @media(max-width:640px) {
   .books-form .rubber-segment>button {flex:1 1 40%;padding-inline:4px;min-height:40px}

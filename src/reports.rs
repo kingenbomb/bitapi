@@ -920,8 +920,10 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
             [start],
         )?;
         users[format!("active_{key}")] = totals["users"].clone();
-        windows[key] = json!({"usage":totals,"orders":orders,"ledger":ledger,"recharge":amt("recharge"),"redeem":amt("redeem"),
-            "consumed":-amt("usage"),"plans":-amt("plan"),"giveaway":amt("checkin")+amt("signup")+amt("affiliate")+admin_credits});
+        windows[key] = json!({"usage":totals,"orders":orders,"ledger":ledger,
+            "recharge":amt("recharge")+amt("offline_recharge"),"redeem":amt("redeem"),
+            "consumed":-amt("usage"),"plans":-amt("plan"),
+            "giveaway":amt("checkin")+amt("signup")+amt("affiliate")+amt("admin_gift")+admin_credits});
     }
     let total = aggregate(&tx, "usage_totals", &[])?;
     let balances = one(

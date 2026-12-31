@@ -2,6 +2,7 @@ use super::{StatusCode, TestSite, Value, close, db, json};
 
 const ENTRIES: &str = "admin/books/entries";
 const RATES: &str = "admin/books/rates";
+const CREDIT: &str = "admin/users/2/credit";
 
 async fn financial_state(s: &TestSite) -> [Vec<Value>; 4] {
     s.app
@@ -214,20 +215,256 @@ async fn orders_use_completed_receipts_and_rates_in_effect_on_completion_across_
     assert_eq!(financial_state(&s).await, original);
 }
 
-#[tokio::test]
-async fn only_admins_can_read_and_write_books_and_invalid_entries_are_rejected() {
+async fn site_with_member() -> TestSite {
     let s = TestSite::new().await;
     s.app.db.run(|c| {
         c.execute("INSERT INTO users(email,password_hash,group_id,aff_code,created_at)
             SELECT 'member@example.org',password_hash,group_id,'MEMBER',created_at FROM users WHERE id=1", [])?;
         Ok(())
     }).await.unwrap();
-    let login = s
+    s
+}
+
+async fn member_login(s: &TestSite) -> Value {
+    s.post(
+        "login",
+        json!({"email":"member@example.org","password":"only-test-pass"}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn admin_credits_post_once_and_only_paid_units_generate_cash() {
+    let s = site_with_member().await;
+    let sale = json!({"kind":"sale","method":"wechat","amount_fen":5000,"fee_fen":30,
+        "units":100,"note":"已收款","idem_key":"paid"});
+    let gift = json!({"kind":"gift","units":2.125,"idem_key":"bonus"});
+    let paid = s.post(CREDIT, sale.clone()).await;
+    let bonus = s.post(CREDIT, gift.clone()).await;
+    let paid_id = paid["ledger_id"].as_i64().unwrap();
+    let bonus_id = bonus["ledger_id"].as_i64().unwrap();
+    assert_ne!(paid_id, bonus_id);
+    // Retry the earlier sale after another credit. The original receipt must survive.
+    for (body, original, balance) in [(sale.clone(), &paid, 100.), (gift, &bonus, 102.125)] {
+        assert_eq!(original["ok"], true);
+        assert_eq!(original["replayed"], false);
+        close(&original["balance"], balance);
+        let retry = s.post(CREDIT, body).await;
+        assert_eq!(retry["replayed"], true);
+        assert_eq!(retry["ledger_id"], original["ledger_id"]);
+        close(&retry["balance"], balance);
+    }
+    for (field, changed) in [
+        ("amount_fen", json!(5001)),
+        ("fee_fen", json!(31)),
+        ("method", json!("transfer")),
+        ("units", json!(101)),
+        ("note", json!("另一笔")),
+    ] {
+        let mut conflict = sale.clone();
+        conflict[field] = changed;
+        reject(&s, CREDIT, conflict, StatusCode::CONFLICT).await;
+    }
+    reject(&s, "admin/users/1/credit", sale, StatusCode::CONFLICT).await;
+
+    let [users, ledger, orders, _] = financial_state(&s).await;
+    close(&users[0]["balance"], 1.);
+    close(&users[1]["balance"], 102.125);
+    assert!(orders.is_empty());
+    assert_eq!(ledger.len(), 3); // Original admin fixture and two member credits.
+    for (row, id, reason, units, balance) in [
+        (&ledger[1], paid_id, "offline_recharge", 100., 100.),
+        (&ledger[2], bonus_id, "admin_gift", 2.125, 102.125),
+    ] {
+        assert_eq!(row["id"], id);
+        assert_eq!(row["user_id"], 2);
+        assert_eq!(row["reason"], reason);
+        close(&row["amount"], units);
+        close(&row["balance_after"], balance);
+    }
+    let login = member_login(&s).await;
+    let wallet = |view: &str| {
+        s.client
+            .get(format!("{}/api/wallet?view={view}", s.root))
+            .bearer_auth(login["token"].as_str().unwrap())
+            .send()
+    };
+    let gifts = super::value(wallet("gifts").await.unwrap()).await;
+    assert_eq!(gifts["total"], 1);
+    assert_eq!(gifts["items"][0]["id"], bonus_id);
+    assert_eq!(gifts["items"][0]["reason"], "admin_gift");
+    assert!(gifts["items"][0]["grant_id"].is_null());
+    let statement = super::value(wallet("ledger").await.unwrap()).await;
+    close(&statement["summary"]["recharged"], 100.);
+    close(&statement["summary"]["admin_gift"], 2.125);
+    close(&statement["summary"]["granted"], 0.);
+    close(&statement["summary"]["balance"], 102.125);
+    let stats = s.get("admin/stats").await;
+    let week = &stats["windows"]["week"];
+    close(&week["recharge"], 101.); // Includes the admin's initial recharge.
+    close(&week["giveaway"], 2.125);
+    assert_eq!(week["orders"]["count"], 0);
+    let report = s.get("admin/books?size=1").await;
+    assert_eq!(report["total"], 2);
+    assert_eq!(report["items"].as_array().unwrap().len(), 1);
+    let totals = &report["summary"];
+    assert_eq!(totals["sale_fen"], 5000);
+    assert_eq!(totals["fee_fen"], 30);
+    assert_eq!(totals["profit_fen"], 4970);
+    assert_eq!(totals["gift_count"], 1);
+    close(&totals["sale_units"], 100.);
+    close(&totals["gift_units"], 2.125);
+    for (kind, id, units, net) in [("sale", paid_id, 100., 4970), ("gift", bonus_id, 2.125, 0)] {
+        let filtered = s.get(&format!("admin/books?kind={kind}")).await;
+        assert_eq!(filtered["total"], 1);
+        let row = &filtered["items"][0];
+        assert_eq!(row["source"], "credit");
+        assert_eq!(row["kind"], kind);
+        assert_eq!(row["ledger_id"], id);
+        assert_eq!(row["user_id"], 2);
+        close(&row["units"], units);
+        assert_eq!(row["net_fen"], net);
+        assert_eq!(filtered["summary"]["profit_fen"], net);
+        if kind == "gift" {
+            assert_eq!(filtered["summary"]["income_fen"], 0);
+            assert_eq!(filtered["summary"]["out_fen"], 0);
+            close(&filtered["summary"]["sale_units"], 0.);
+        } else {
+            assert_eq!(row["note"], "已收款");
+            assert_eq!(row["method"], "wechat");
+            assert_eq!(filtered["summary"]["gift_count"], 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_and_automatic_sales_with_identical_ids_and_times_stay_distinct() {
+    let s = site_with_member().await;
+    let receipt = s
         .post(
-            "login",
-            json!({"email":"member@example.org","password":"only-test-pass"}),
+            CREDIT,
+            json!({"kind":"sale","method":"alipay","amount_fen":3000,
+        "fee_fen":0,"units":20,"note":"用户加款","idem_key":"paid"}),
         )
         .await;
+    let before = financial_state(&s).await;
+    let time = s.get("admin/books").await["items"][0]["occurred_at"]
+        .as_i64()
+        .unwrap();
+    // The fixture already has one ledger row. Give the manual sale the same id as the credit.
+    s.post(
+        ENTRIES,
+        json!({"kind":"expense","platform":"shop","method":"other",
+        "amount_fen":50,"idem_key":"expense"}),
+    )
+    .await;
+    let manual = s
+        .post(
+            ENTRIES,
+            json!({"kind":"sale","platform":"shop","method":"transfer",
+        "units":7.5,"amount_fen":800,"occurred_at":time,"note":"历史收款","idem_key":"legacy"}),
+        )
+        .await;
+    let id = manual["id"].as_i64().unwrap();
+    assert_eq!(receipt["ledger_id"], id);
+    let mut sources = vec![];
+    for page in [1, 2] {
+        let view = s
+            .get(&format!(
+                "admin/books?kind=sale&since={time}&until={}&size=1&page={page}",
+                time + 1
+            ))
+            .await;
+        assert_eq!(view["total"], 2);
+        assert_eq!(view["summary"]["sale_fen"], 3800);
+        close(&view["summary"]["sale_units"], 27.5);
+        let row = &view["items"][0];
+        assert_eq!(row["id"], id);
+        sources.push(row["source"].as_str().unwrap().to_owned());
+        if row["source"] == "credit" {
+            assert_eq!(row["ledger_id"], id);
+            assert_eq!(row["user_id"], 2);
+            assert_eq!(row["note"], "用户加款");
+            close(&row["units"], 20.);
+        } else {
+            assert!(row["ledger_id"].is_null());
+            assert!(row["user_id"].is_null());
+            assert_eq!(row["note"], "历史收款");
+            close(&row["units"], 7.5);
+        }
+    }
+    sources.sort();
+    assert_eq!(sources, ["credit", "manual"]);
+    s.post(
+        &format!("{ENTRIES}/{id}/void"),
+        json!({"reason":"历史重复"}),
+    )
+    .await;
+    let after = s.get("admin/books?kind=sale").await;
+    assert_eq!(after["summary"]["void_count"], 1);
+    assert_eq!(after["summary"]["sale_fen"], 3000);
+    close(&after["summary"]["sale_units"], 20.);
+    assert_eq!(financial_state(&s).await, before);
+}
+
+#[tokio::test]
+async fn invalid_credits_and_failed_book_postings_leave_no_partial_credit() {
+    let s = site_with_member().await;
+    let before = financial_state(&s).await;
+    let gift = json!({"kind":"gift","units":12,"idem_key":"gift"});
+    let sale = json!({"kind":"sale","units":20,"amount_fen":3000,"fee_fen":5,
+        "method":"transfer","idem_key":"paid"});
+    for (body, field, invalid) in [
+        (&gift, "amount_fen", json!(1)),
+        (&gift, "fee_fen", json!(1)),
+        (&gift, "method", json!("wechat")),
+        (&gift, "units", json!(-1)),
+        (&gift, "idem_key", json!("")),
+        (&sale, "units", json!(0)),
+        (&sale, "units", json!(0.0000001)),
+        (&sale, "amount_fen", json!(0)),
+        (&sale, "amount_fen", json!(2.5)),
+        (&sale, "fee_fen", json!(-1)),
+        (&sale, "fee_fen", json!(3001)),
+        (&sale, "method", json!("card")),
+        (&sale, "kind", json!("purchase")),
+    ] {
+        let mut bad = body.clone();
+        bad[field] = invalid;
+        reject(&s, CREDIT, bad, StatusCode::BAD_REQUEST).await;
+    }
+    reject(
+        &s,
+        "admin/users/999/credit",
+        gift.clone(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(financial_state(&s).await, before);
+    assert_eq!(s.get("admin/books").await["total"], 0);
+
+    // Force a write failure at the final book insert in this disposable database.
+    s.post(CREDIT, sale).await;
+    let posted = financial_state(&s).await;
+    s.app
+        .db
+        .run(|c| {
+            c.execute_batch("CREATE UNIQUE INDEX fail_second_post ON book_credits(actor_id)")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    reject(&s, CREDIT, gift, StatusCode::CONFLICT).await;
+    assert_eq!(financial_state(&s).await, posted);
+    let report = s.get("admin/books").await;
+    assert_eq!(report["total"], 1);
+    assert_eq!(report["summary"]["gift_count"], 0);
+}
+
+#[tokio::test]
+async fn only_admins_can_read_and_write_books_and_invalid_entries_are_rejected() {
+    let s = site_with_member().await;
+    let login = member_login(&s).await;
     let token = login["token"].as_str().unwrap();
     let url = format!("{}/api/admin/books", s.root);
     assert_eq!(
@@ -241,6 +478,9 @@ async fn only_admins_can_read_and_write_books_and_invalid_entries_are_rejected()
     let id = s.post(ENTRIES, entry.clone()).await["id"].as_i64().unwrap();
     for request in [
         s.client.get(&url),
+        s.client
+            .post(format!("{}/api/{CREDIT}", s.root))
+            .json(&json!({"kind":"gift","units":10,"idem_key":"forbidden"})),
         s.client.post(format!("{url}/entries")).json(&entry),
         s.client.post(format!("{url}/rates")).json(&rate),
         s.client
@@ -254,6 +494,7 @@ async fn only_admins_can_read_and_write_books_and_invalid_entries_are_rejected()
     }
     for (field, invalid) in [
         ("kind", json!("order")),
+        ("kind", json!("gift")),
         ("amount_fen", json!(0.5)),
         ("units", json!(0)),
         ("fee_fen", json!(-1)),

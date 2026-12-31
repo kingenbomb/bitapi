@@ -7,7 +7,8 @@ use rusqlite::params;
 fn summary(c: &Connection, uid: i64) -> Result<(Value, principal::HistoryStamp)> {
     let mut s = wallet::funds(c, uid)?;
     let mut extra=one(c,"SELECT coalesce(sum(amount)+sum(amount_err),0) ledger_balance,
-        coalesce(sum(amount) FILTER(WHERE reason='recharge')+sum(amount_err) FILTER(WHERE reason='recharge'),0) recharged,
+        coalesce(sum(amount) FILTER(WHERE reason IN ('recharge','offline_recharge'))+sum(amount_err) FILTER(WHERE reason IN ('recharge','offline_recharge')),0) recharged,
+        coalesce(sum(amount) FILTER(WHERE reason='admin_gift')+sum(amount_err) FILTER(WHERE reason='admin_gift'),0) admin_gift,
         coalesce(sum(amount) FILTER(WHERE reason='compensate')+sum(amount_err) FILTER(WHERE reason='compensate'),0) compensated,
         coalesce(sum(amount) FILTER(WHERE reason='grant')+sum(amount_err) FILTER(WHERE reason='grant'),0) granted,
         CAST(coalesce(sum(entries),0) AS BIGINT) entries,
@@ -164,7 +165,7 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         "gifts"=>("l.id,l.created_at,l.amount,l.reason,g.id grant_id,g.model,g.remaining,g.expires_at","",
             "credit_ledger l LEFT JOIN wallet_grants g ON g.ledger_id=l.id AND g.user_id=l.user_id
              WHERE l.user_id=?1 AND (?2='' OR CAST(l.id AS TEXT)=?2) AND l.amount>0
-             AND l.reason IN ('grant','compensate','signup','checkin','affiliate','share_key')"),
+             AND l.reason IN ('grant','admin_gift','compensate','signup','checkin','affiliate','share_key')"),
         "redemptions"=>("id,created_at,amount,balance_after","",
             "credit_ledger WHERE user_id=?1 AND (?2='' OR CAST(id AS TEXT)=?2) AND reason='redeem'"),
         "ledger"=>(if staff{"id,created_at,amount,balance_after,reason,meta"}else{"id,created_at,amount,balance_after,reason,meta,idem_key"},"",
@@ -525,7 +526,7 @@ pub fn ledger_records(c: &Connection, cx: &Call) -> Result<Value> {
         ];
         if matches!(
             text(&r["reason"]),
-            "admin" | "grant" | "adjust" | "compensate"
+            "admin" | "offline_recharge" | "admin_gift" | "grant" | "adjust" | "compensate"
         ) {
             keys.extend(["by", "actor", "notes", "reason"]);
         }

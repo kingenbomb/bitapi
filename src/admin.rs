@@ -680,6 +680,9 @@ pub(crate) fn users(c: &Connection, cx: &Call, path: &[&str], actor: i64) -> Res
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(Error::missing)?;
     let b = &cx.body;
+    if cx.method == "POST" && matches!(path, [_, "credit"]) {
+        return wallet_write(c, id, |tx| books::credit(tx, actor, id, b));
+    }
     let new_hash = if path.len() == 2 && path[1] == "password" && cx.method == "POST" {
         let password = text(&b["new_password"]);
         if !(6..=128).contains(&password.chars().count()) {
