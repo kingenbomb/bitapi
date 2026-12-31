@@ -10553,7 +10553,7 @@
         return args;
       };
       applied.value = readFilters();
-      const url = () => (tab === "terms" ? "/terms" : "/ops/"+tab) + "?" +
+      const url = () => "/ops/"+tab+"?" +
         new URLSearchParams({...applied.value,offset:offset.value});
       const fetch = useFetch(() => {
         selected.value = [];
@@ -10602,7 +10602,8 @@
           terms:"发布协议新版本", withdraw:"停用当前协议", export:"导出代理绑定清单" };
         Object.assign(form, {profiles:[...(row.profiles || [])],denied:[...(row.denied || [])],note:"",
           title:row.title || "",language:row.language || "zh-CN",content:row.content || ""});
-        dialog.value = {action,title:titles[action],row,event};
+        const fromTemplate = action === "terms" && row === d.value.template;
+        dialog.value = {action,title:fromTemplate ? "从模板创建协议" : titles[action],row,event,fromTemplate};
         failed.value = "";
       };
       const needsNote = computed(() => ["staff","freeze","restore","approve","reject"].includes(dialog.value?.action));
@@ -10676,6 +10677,7 @@
       <n-select v-if="tab==='finance'" :value="filters.days" :options="rangeOptions" @update:value="v=>{filters.days=v;search()}"/>
       <template v-if="tab==='terms'">
         <n-button type="primary" @click="open('terms',active)">发布新版本</n-button>
+        <n-button v-if="d.template" @click="open('terms',d.template)">{{ d.template.title }}模板</n-button>
         <n-button v-if="active" @click="open('withdraw',active)">停用当前协议</n-button>
       </template>
       <template v-if="tab==='proxies'">
@@ -10819,10 +10821,17 @@
       申请 #{{ dialog.row.id }} · 为用户 #{{ dialog.row.target_id }} {{ label(dialog.row.action) }}<p>{{ dialog.row.note }}</p>
     </div>
     <template v-if="dialog.action==='terms'">
-      <label>标题<n-input v-model:value="form.title" :maxlength="100"/></label>
-      <label>文种<n-input v-model:value="form.language" :maxlength="16"/></label>
-      <label>协议正文<n-input v-model:value="form.content" type="textarea" :rows="9" :maxlength="30000" show-count/></label>
-      <p>发布后新用户注册需明确同意本版协议。</p>
+      <n-alert v-if="dialog.fromTemplate" type="info">模板尚未发布。请核对正文中的平台名称、联系邮箱和生效日期。</n-alert>
+      <div v-if="dialog.preview" class="ops-terms">
+        <strong>{{ form.title }}</strong> · {{ form.language }}
+        <p tabindex="0" aria-label="协议正文预览" style="max-height:42vh;overflow:auto">{{ form.content }}</p>
+      </div>
+      <template v-else>
+        <label>标题<n-input v-model:value="form.title" :maxlength="100"/></label>
+        <label>文种<n-input v-model:value="form.language" :maxlength="16"/></label>
+        <label>协议正文<n-input v-model:value="form.content" type="textarea" :rows="9" :maxlength="30000" show-count/></label>
+      </template>
+      <div class="console-section-note">确认发布后立即生效<span v-if="active">，替换当前第 {{ active.id }} 版</span>。新用户通过邮箱注册时需明确同意本版协议。</div>
     </template>
     <p v-if="dialog.action==='withdraw'">停用第 {{ dialog.row.id }} 版后，新用户注册不再要求同意协议，历史版本仍可查阅。</p>
     <div v-if="dialog.action==='export'">将导出 {{ preview.length }} 个代理的脱敏引用，不包含地址和凭据。
@@ -10831,9 +10840,10 @@
       <n-input v-model:value="form.note" type="textarea" :maxlength="240" show-count placeholder="请勿填写密码、密钥或其他凭据"/></label>
     <n-alert v-if="failed" type="error">{{ failed }}</n-alert>
     <n-space justify="end">
+      <n-button v-if="dialog.action==='terms'" :disabled="busy" @click="dialog.preview=!dialog.preview">{{ dialog.preview?'继续编辑':'预览' }}</n-button>
       <n-button :disabled="busy" @click="dialog=null">取消</n-button>
       <n-button type="primary" :loading="busy" :disabled="disabled" @click="submit">
-        {{ dialog.action==='approve'?'通过并执行':dialog.action==='export'?'下载 CSV':'确认' }}</n-button>
+        {{ dialog.action==='approve'?'通过并执行':dialog.action==='export'?'下载 CSV':dialog.action==='terms'?'确认发布':'确认' }}</n-button>
     </n-space>
   </div>
 </n-modal></Load>`

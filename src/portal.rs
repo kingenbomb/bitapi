@@ -4,6 +4,15 @@ use rusqlite::params;
 
 mod finance;
 
+fn published_terms(c: &Connection) -> Result<Value> {
+    let versions = rows(
+        c,
+        "SELECT id,title,content,language,active,created_at FROM portal_terms ORDER BY id DESC",
+        [],
+    )?;
+    Ok(json!({"versions":versions}))
+}
+
 fn me(c: &Connection, u: &Value) -> Result<Value> {
     let g = keys::effective_group(c, u)?;
     let uid = int(&u["id"]);
@@ -125,9 +134,16 @@ pub(crate) fn handle(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<
         }
         ("POST", ["checkin"]) => write(c, |tx| rewards::status(tx, uid, true)),
         ("POST", ["redeem"]) => rewards::redeem(app, c, cx, uid),
-        ("GET", ["terms"]) => Ok(
-            json!({"versions":rows(c,"SELECT id,title,content,language,active,created_at FROM portal_terms ORDER BY id DESC",[])?}),
-        ),
+        ("GET", ["terms"]) => published_terms(c),
+        ("GET", ["ops", "terms"]) if u["role"] == "admin" => {
+            let mut page = published_terms(c)?;
+            if let Some(policy) = edition::current().acceptable_use_policy {
+                page["template"] = json!({
+                    "title":"可接受使用政策","language":"zh-CN","content":policy.trim()
+                });
+            }
+            Ok(page)
+        }
         ("POST", ["ops", "terms"]) if u["role"] == "admin" => settings::terms(c, uid, &cx.body),
         ("GET", ["me"]) => me(c, u),
         ("GET", ["admin", "backup"]) => backup::status(app, c),

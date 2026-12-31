@@ -38,6 +38,8 @@ pub struct Edition {
     pub schema: &'static str,
     pub schema_checks: &'static [&'static str],
     pub extra_prices: &'static str,
+    /// Optional draft for administrators. Not part of the public terms history.
+    pub acceptable_use_policy: Option<&'static str>,
     pub site_defaults: bool,
     pub legacy_prices: bool,
     pub legacy_accounts: bool,
