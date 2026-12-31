@@ -22,6 +22,8 @@ CREATE INDEX IF NOT EXISTS ix_ledger_window ON credit_ledger(created_at, reason,
 CREATE INDEX IF NOT EXISTS ix_checkin_page ON credit_ledger(reason,created_at,id) WHERE reason='checkin';
 CREATE INDEX IF NOT EXISTS ix_adjustments_ledger ON usage_adjustments(ledger_id);
 CREATE INDEX IF NOT EXISTS ix_holds_user_page ON wallet_holds(user_id, id);
+-- Avoid parsing every historical debit if no reservation ever used a gift.
+CREATE INDEX IF NOT EXISTS ix_holds_gift_owner ON wallet_holds(user_id) WHERE gift_used<>0;
 CREATE INDEX IF NOT EXISTS ix_holds_created ON wallet_holds(user_id, created_at, reserved);
 CREATE INDEX IF NOT EXISTS ix_holds_settled ON wallet_holds(user_id, settled_at, paid);
 CREATE INDEX IF NOT EXISTS ix_holds_released ON wallet_holds(user_id, released_at, released);

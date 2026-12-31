@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 fn tables(c: &Source, privacy: bool) -> anyhow::Result<BTreeSet<String>> {
     // Rebuild derived counters in the destination, including the local probe
     // revision. No request survives an offline import.
-    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? OR name NOT IN ('usage_daily','usage_totals','monitor_inventory'))")?;
+    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? OR name NOT IN ('usage_daily','usage_totals','ledger_daily','ledger_global','ledger_revisions','monitor_inventory'))")?;
     Ok(s.query_map([privacy], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -70,7 +70,7 @@ fn missing_import_fields_are_scoped_to_their_table() {
 }
 
 fn copy(src: &Source, base: &Source, dst: &Connection, table: &str) -> anyhow::Result<u64> {
-    let Driver::Postgres(pg) = &dst.0 else {
+    let Driver::Postgres(pg) = &dst.driver else {
         anyhow::bail!("导入目标必须为 PostgreSQL")
     };
     let expected = columns(base, table)?;
@@ -230,11 +230,12 @@ pub(crate) fn run(path: &Path, url: &str, privacy: bool) -> anyhow::Result<()> {
     // previously upgraded source already includes the marker in settings.
     schema::upgrade_key_groups(&tx)?;
     schema::install_reports(&tx)?;
-    for name in names
-        .iter()
-        .map(String::as_str)
-        .chain(["usage_daily", "usage_totals"])
-    {
+    for name in names.iter().map(String::as_str).chain([
+        "usage_daily",
+        "usage_totals",
+        "ledger_daily",
+        "ledger_global",
+    ]) {
         tx.execute_batch(&format!("ANALYZE {name}"))?;
     }
     tx.commit()?;

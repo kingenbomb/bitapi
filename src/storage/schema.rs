@@ -125,7 +125,8 @@ pub(crate) fn install_reports(c: &Connection) -> Result<()> {
 }
 pub(crate) fn install_projections(c: &Connection) -> Result<()> {
     super::inventory::install(c)?;
-    super::daily::install(c)
+    super::daily::install(c)?;
+    super::ledger::install(c)
 }
 
 fn source() -> String {

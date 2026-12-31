@@ -1,6 +1,6 @@
 //! Reconstruct unused paid principal from settled ledger entries, never by
 //! applying current prices to historical requests.
-use crate::storage::Connection;
+use crate::storage::{Connection, ledger::History};
 use crate::{db::*, *};
 use rust_decimal::{Decimal as Money, prelude::ToPrimitive};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -116,9 +116,102 @@ impl Book {
         Ok(book)
     }
 }
-pub fn facts(c: &Connection, uid: i64) -> Result<Value> {
-    let funds = wallet::funds(c, uid)?;
-    let mut book = Book::load(c, uid)?;
+#[derive(Clone, Copy)]
+pub(crate) struct HistoryStamp {
+    pub entries: i64,
+    pub revision: i64,
+}
+
+// Without a paid order no ledger entry can allocate or restore principal.
+// Still check every balance transition in ID order, including after a gap:
+// an invalid historical amount must fail the request even on a broken chain.
+fn check_history(
+    c: &Connection,
+    uid: i64,
+    balance: Money,
+    display: Option<HistoryStamp>,
+) -> Result<bool> {
+    // Only the read-only statement snapshot may reuse a prefix. A new paid
+    // order always selects full allocation. Edits to historical dependencies
+    // change the owner's revision in their own transaction.
+    let revision = display.map(|stamp| stamp.revision).unwrap_or_default();
+    let empty = History {
+        uid,
+        revision,
+        through: None,
+        entries: 0,
+        previous: ZERO,
+        continuous: true,
+    };
+    let cached = c
+        .history
+        .get()
+        .filter(|h| display.is_some() && h.uid == uid && h.revision == revision);
+    let mut history = replay(c, cached.unwrap_or(empty))?;
+    if let Some(HistoryStamp { entries, .. }) = display {
+        if history.entries != entries {
+            // A lower id may commit late on PostgreSQL, or be inserted
+            // explicitly during a repair. Never trust a non-prefix.
+            if cached.is_some() {
+                history = replay(c, empty)?;
+            }
+            if history.entries != entries {
+                return Err(Error::conflict("流水汇总笔数与历史不一致"));
+            }
+        }
+        c.history.set(Some(history));
+    }
+    Ok(history.continuous && (history.previous - balance).abs() <= Money::new(1, 8))
+}
+
+fn replay(c: &Connection, mut h: History) -> Result<History> {
+    // Preserve the multiplicity of legacy adjustments just as in the full
+    // replay. Only a usage debit can require validation of a linked gift.
+    let tail = if h.through.is_some() {
+        " AND l.id>?2"
+    } else {
+        ""
+    };
+    let mut statement = c.prepare_cached(&format!(
+        "SELECT l.amount,l.balance_after,
+            CASE WHEN EXISTS(SELECT 1 FROM wallet_holds WHERE user_id=?1 AND gift_used<>0)
+              AND l.amount<0 AND l.reason='usage' AND l.meta IS NOT NULL THEN
+                (SELECT h.gift_used FROM wallet_holds h WHERE h.user_id=l.user_id
+                 AND h.request_id=CASE WHEN json_valid(l.meta) THEN json_extract(l.meta,'$.request_id') END)
+            END,l.id
+         FROM credit_ledger l LEFT JOIN usage_adjustments a ON a.ledger_id=l.id
+         WHERE l.user_id=?1{tail} ORDER BY l.id"
+    ))?;
+    let mut rows = match h.through {
+        None => statement.query([h.uid])?,
+        Some(id) => statement.query([h.uid, id])?,
+    };
+    let tolerance = Money::new(1, 8);
+    let decimal = |value: f64| {
+        if value == 0.0 {
+            Ok(ZERO)
+        } else {
+            dec(&json!(value))
+        }
+    };
+    while let Some(row) = rows.next_row()? {
+        let change = decimal(row.get(0)?)?;
+        let after = row.get::<Option<f64>>(1)?.map(decimal).transpose()?;
+        if let Some(gift) = row.get::<Option<f64>>(2)? {
+            decimal(gift)?;
+        }
+        let id = row.get::<i64>(3)?;
+        if h.through != Some(id) {
+            h.entries += 1;
+            h.through = Some(id);
+        }
+        h.continuous &= after.is_some_and(|n| (h.previous + change - n).abs() <= tolerance);
+        h.previous = after.unwrap_or(ZERO);
+    }
+    Ok(h)
+}
+
+fn allocate(c: &Connection, uid: i64, book: &mut Book, balance: Money) -> Result<bool> {
     let mut credits = HashMap::new();
     for (&oid, o) in &book.lots {
         if o.verified && o.order["kind"] == "recharge" {
@@ -218,7 +311,26 @@ pub fn facts(c: &Connection, uid: i64) -> Result<Value> {
             book.change(oid, delta);
         }
     }
-    continuous &= (previous - dec(&funds["balance"])?).abs() <= tolerance;
+    Ok(continuous && (previous - balance).abs() <= tolerance)
+}
+
+pub fn facts(c: &Connection, uid: i64) -> Result<Value> {
+    facts_with_funds(c, uid, &wallet::funds(c, uid)?, None)
+}
+
+pub(crate) fn facts_with_funds(
+    c: &Connection,
+    uid: i64,
+    funds: &Value,
+    display: Option<HistoryStamp>,
+) -> Result<Value> {
+    let mut book = Book::load(c, uid)?;
+    let balance = dec(&funds["balance"])?;
+    let continuous = if book.lots.is_empty() {
+        check_history(c, uid, balance, display)?
+    } else {
+        allocate(c, uid, &mut book, balance)?
+    };
     let mut principal = ZERO;
     for o in book.lots.values_mut() {
         o.unused = if continuous && o.verified {
@@ -260,4 +372,90 @@ pub fn facts(c: &Connection, uid: i64) -> Result<Value> {
         "manual_frozen":funds["manual_frozen"],"gift":funds["gifts"],"frozen":funds["after_sales"],"other":amount(other),
         "principal":amount(principal),"refundable":amount(total.min(room))}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_paid_lots_still_checks_each_transition_and_the_final_balance() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code) VALUES (1,'a','-','a');
+             INSERT INTO orders(user_id,out_trade_no,amount,provider,status)
+             VALUES (1,'expired',1,'mock','expired'),(1,'internal',2,'balance','completed');
+             INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,balance_after,created_at)
+             VALUES (1,2,99,'admin','foreign',NULL,1);",
+        )?;
+        assert_eq!(facts(&c, 1)?["verified_history"], true);
+        c.execute_batch(
+            "UPDATE users SET balance=0.3 WHERE id=1;
+             INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,balance_after,created_at)
+             VALUES (2,1,0.1,'admin','a',0.1,5),(3,1,0.2,'admin','b',0.3,1);",
+        )?;
+        let funds = wallet::funds(&c, 1)?;
+        let result = facts_with_funds(&c, 1, &funds, None)?;
+        assert_eq!(result, facts(&c, 1)?);
+        assert_eq!(result["items"], json!([]));
+        assert_eq!(result["verified_history"], true);
+        assert_eq!(result["principal"], 0.0);
+        assert_eq!(result["refundable"], 0.0);
+        assert_eq!(result["other"], 0.3);
+        for (after, verified) in [
+            (Some(0.10000001), true),
+            (Some(0.10000002), false),
+            (None, false),
+        ] {
+            c.execute(
+                "UPDATE credit_ledger SET balance_after=? WHERE id=2",
+                [after],
+            )?;
+            assert_eq!(facts(&c, 1)?["verified_history"], verified);
+        }
+        c.execute_batch(
+            "UPDATE credit_ledger SET balance_after=0.1 WHERE id=2;
+             UPDATE users SET balance=0.31 WHERE id=1;",
+        )?;
+        assert_eq!(facts(&c, 1)?["verified_history"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn no_lots_matches_full_replay_for_legacy_adjustments_and_malformed_money() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            r#"INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,balance_after,meta)
+             VALUES (1,1,1,'grant','a',1,NULL),(2,1,-1,'usage','b',0,'{"request_id":"hit"}');
+             INSERT INTO wallet_holds(user_id,request_id,model,policy,quote,created_at,units,
+                estimate,reserved,gift_reserved,key_reserved,state,gift_used)
+             VALUES (1,'hit','m','balance','{}',1,1,0,0,0,0,'settled',0.25),
+                    (2,'hit','m','balance','{}',1,1,0,0,0,0,'settled',1e40);"#,
+        )?;
+        let compare = |expected| {
+            let narrow = check_history(&c, 1, ZERO, None).map_err(|e| e.0);
+            let full = allocate(&c, 1, &mut Book::default(), ZERO).map_err(|e| e.0);
+            assert_eq!(narrow, full);
+            assert_eq!(narrow, expected);
+        };
+        compare(Ok(true));
+        c.execute_batch(
+            "INSERT INTO usage_adjustments(usage_id,amount,ledger_id)
+             VALUES (2,1,1),(3,1,1);",
+        )?;
+        compare(Ok(false));
+        c.execute_batch(
+            "UPDATE credit_ledger SET balance_after=NULL WHERE id=1;
+             UPDATE wallet_holds SET gift_used=1e40 WHERE user_id=1;",
+        )?;
+        compare(Err(StatusCode::CONFLICT));
+        c.execute_batch(
+            "UPDATE wallet_holds SET gift_used=0 WHERE user_id=1;
+             UPDATE credit_ledger SET amount=1e40 WHERE id=2;",
+        )?;
+        compare(Err(StatusCode::CONFLICT));
+        Ok(())
+    }
 }

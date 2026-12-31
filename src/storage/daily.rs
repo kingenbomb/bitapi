@@ -138,12 +138,29 @@ pub(crate) fn install(c: &Connection) -> Result<()> {
 // Only interpolate parsed integers. A rolling window includes full local days
 // and up to two non-overlapping boundary intervals from the original log.
 pub(crate) fn window(uid: Option<i64>, since: i64, until: Option<i64>) -> String {
-    query_window(uid, since, until, false)
+    projection(
+        uid,
+        since,
+        until,
+        &format!("{KEYS},{SUMS},first_at,last_at"),
+    )
 }
 pub(crate) fn breakdown(uid: Option<i64>, since: i64, until: Option<i64>) -> String {
-    query_window(uid, since, until, true)
+    projection(
+        uid,
+        since,
+        until,
+        "user_id,model,channel,requests,input_tokens,output_tokens,raw_tokens,tokens,cost,actual_cost,first_at",
+    )
 }
-fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: bool) -> String {
+// Both branches must emit the same columns. Callers supply SQL field lists,
+// never request parameters, so a compound query need not copy unused metrics.
+pub(crate) fn projection(
+    uid: Option<i64>,
+    since: i64,
+    until: Option<i64>,
+    columns: &str,
+) -> String {
     let owner = uid
         .map(|id| format!(" AND user_id={id}"))
         .unwrap_or_default();
@@ -198,13 +215,6 @@ fn query_window(uid: Option<i64>, since: i64, until: Option<i64>, breakdown: boo
             }
         }
     }
-    // Both windows need the same token projections. The admin dashboard
-    // includes cache, while personal model shares use input plus output.
-    let columns = if breakdown {
-        "user_id,model,channel,requests,input_tokens,output_tokens,raw_tokens,tokens,cost,actual_cost,first_at".to_owned()
-    } else {
-        format!("{KEYS},{SUMS},first_at,last_at")
-    };
     let mut sql = format!("SELECT {columns} FROM usage_daily WHERE {days}{owner}");
     for range in edges {
         sql.push_str(&format!(

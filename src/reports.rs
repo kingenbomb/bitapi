@@ -52,28 +52,83 @@ fn scope(uid: Option<i64>, start: i64) -> (String, Vec<Value>) {
 }
 const SNAP: &str =
     "(CASE WHEN json_valid(l.pricing_snapshot) THEN l.pricing_snapshot ELSE '{}' END)";
+const METRICS: &str = "user_id,requests,input_tokens,output_tokens,tokens,cost,actual_cost,
+        duration_ms,duration_samples,first_at,last_at,reason,cache_rows,cache,frt,frt_samples,long";
+const TOTALS: &str =
+    "SELECT coalesce(sum(requests),0) requests,count(distinct user_id) users,coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,
+        coalesce(sum(cache),0) cache_tokens,coalesce(sum(cache_rows),0) cache_rows,coalesce(sum(tokens),0) tokens,
+        coalesce(sum(cost),0) cost,coalesce(sum(actual_cost),0) actual_cost,coalesce(1.0*sum(duration_ms)/nullif(sum(duration_samples),0),0) avg_ms,
+        1.0*sum(frt)/nullif(sum(frt_samples),0) frt_ms,coalesce(sum(frt_samples),0) frt_samples,coalesce(sum(duration_samples),0) duration_samples,coalesce(sum(duration_samples),0) duration_rows,
+        coalesce(sum(duration_ms),0) duration_ms,min(first_at) first_at,max(last_at) last_at,coalesce(sum(long),0) long,
+        coalesce(sum(requests) FILTER(WHERE reason<>'done'),0) failed";
+const REASONS: &str = "(SELECT json_group_object(reason,n) FROM (SELECT reason,sum(requests) n FROM data GROUP BY reason))";
 fn aggregate(c: &Connection, source: &str, p: &[Value]) -> Result<Value> {
+    aggregate_with_reasons(c, source, p, REASONS)
+}
+fn aggregate_with_reasons(
+    c: &Connection,
+    source: &str,
+    p: &[Value],
+    reasons: &str,
+) -> Result<Value> {
     let materialization = if c.is_postgres() {
         "MATERIALIZED"
     } else {
         "NOT MATERIALIZED"
     };
-    let sql=format!("WITH data AS {materialization} (SELECT user_id,requests,input_tokens,output_tokens,tokens,cost,actual_cost,
-        duration_ms,duration_samples,first_at,last_at,reason,cache_rows,cache,frt,frt_samples,long FROM {source})
-        SELECT coalesce(sum(requests),0) requests,count(distinct user_id) users,coalesce(sum(input_tokens),0) input_tokens,coalesce(sum(output_tokens),0) output_tokens,
-        coalesce(sum(cache),0) cache_tokens,coalesce(sum(cache_rows),0) cache_rows,coalesce(sum(tokens),0) tokens,
-        coalesce(sum(cost),0) cost,coalesce(sum(actual_cost),0) actual_cost,coalesce(1.0*sum(duration_ms)/nullif(sum(duration_samples),0),0) avg_ms,
-        1.0*sum(frt)/nullif(sum(frt_samples),0) frt_ms,coalesce(sum(frt_samples),0) frt_samples,coalesce(sum(duration_samples),0) duration_samples,coalesce(sum(duration_samples),0) duration_rows,
-        coalesce(sum(duration_ms),0) duration_ms,min(first_at) first_at,max(last_at) last_at,coalesce(sum(long),0) long,
-        coalesce(sum(requests) FILTER(WHERE reason<>'done'),0) failed,(SELECT json_group_object(reason,n) FROM (SELECT reason,sum(requests) n FROM data GROUP BY reason)) end_reasons FROM data");
+    let sql = format!(
+        "WITH data AS {materialization} (SELECT {METRICS} FROM {source})
+        {TOTALS},{reasons} end_reasons FROM data"
+    );
     let mut r = one(c, &sql, params_from_iter(p.iter().map(bind)))?;
-    r["end_reasons"] = decode(&r["end_reasons"], json!({}));
+    decode_reasons(&mut r);
     Ok(r)
 }
-// The three dashboard rankings use the same rolling week. Project that
-// window once, especially the JSON snapshots on the first partial day.
-fn dashboard_rankings(c: &Connection, start: i64) -> Result<[Vec<Value>; 3]> {
-    let source = crate::storage::daily::breakdown(None, start, None);
+fn decode_reasons(row: &mut Value) {
+    let mut counts = decode(&row["end_reasons"], json!({}));
+    // An outcome found in the month can be absent from the week or today.
+    if let Some(map) = counts.as_object_mut() {
+        map.retain(|_, count| !count.is_null());
+    }
+    row["end_reasons"] = counts;
+}
+
+// The dashboard holds one snapshot for all three ranges. usage_totals has
+// exact last_at per owner/reason, including repairs and historical imports.
+// For a small outcome set SQLite can count them in the main scan instead of
+// reading the entire month and extracting the boundary snapshots twice.
+fn dashboard_reasons(c: &Connection, month: i64) -> Result<(String, Vec<Value>)> {
+    if !c.is_postgres() {
+        let args = rows(
+            c,
+            "SELECT DISTINCT reason FROM usage_totals WHERE last_at>=? LIMIT 9",
+            [month],
+        )?
+        .into_iter()
+        .map(|mut r| r["reason"].take())
+        .collect::<Vec<_>>();
+        // Keep the original grouping for non-string legacy values or many
+        // outcomes. Only parameter positions, never labels, enter the SQL.
+        if (1..=8).contains(&args.len()) && args.iter().all(Value::is_string) {
+            let counts = (1..=args.len())
+                .map(|i| format!("?{i},sum(requests) FILTER(WHERE reason=?{i})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            return Ok((format!("json_object({counts})"), args));
+        }
+    }
+    Ok((REASONS.into(), vec![]))
+}
+// The weekly headline and three rankings share one projection. This also
+// parses the JSON on the first partial day only once across all four reads.
+fn dashboard_week(
+    c: &Connection,
+    start: i64,
+    reasons: &str,
+    args: &[Value],
+) -> Result<(Value, [Vec<Value>; 3])> {
+    let source =
+        crate::storage::daily::projection(None, start, None, &format!("{METRICS},model,channel"));
     let top = |key: &str, limit: usize| {
         // Keep numeric user IDs separate from nullable text on both engines.
         let (id, label) = if key == "user_id" {
@@ -89,34 +144,58 @@ fn dashboard_rankings(c: &Connection, start: i64) -> Result<[Vec<Value>; 3]> {
         )
     };
     let sql = format!(
-        "WITH data AS MATERIALIZED (
-            SELECT user_id,model,channel,requests,input_tokens,output_tokens,tokens,cost,actual_cost FROM {source}
-         ), ranked AS ({} UNION ALL {} UNION ALL {})
-         SELECT t.*,u.email,u.display_name,u.status FROM ranked t LEFT JOIN users u ON u.id=t.user_id
+        "WITH data AS MATERIALIZED {source}, totals AS ({TOTALS},{reasons} end_reasons FROM data), ranked AS ({} UNION ALL {} UNION ALL {})
+         SELECT totals.*,t.dimension,t.user_id,t.label,u.email,u.display_name,u.status,
+             t.requests rank_requests,t.input_tokens rank_input_tokens,t.output_tokens rank_output_tokens,
+             t.tokens rank_tokens,t.cost rank_cost,t.actual_cost rank_actual_cost
+         FROM totals LEFT JOIN ranked t ON TRUE LEFT JOIN users u ON u.id=t.user_id
          ORDER BY t.dimension,t.actual_cost DESC,t.requests DESC",
         top("user_id", 10),
         top("channel", 20),
         top("model", 12)
     );
+    let mut totals = Value::Null;
     let mut rankings = [vec![], vec![], vec![]];
-    for mut row in rows(c, &sql, [])? {
-        let fields = row.as_object_mut().unwrap();
+    for mut result in rows(c, &sql, params_from_iter(args.iter().map(bind)))? {
+        // A left join keeps the zero-valued headline even for an empty week.
+        let fields = result.as_object_mut().unwrap();
         let dimension = fields.remove("dimension").unwrap();
         let label = fields.remove("label").unwrap();
+        let mut row = json!({});
+        for key in ["user_id", "email", "display_name", "status"] {
+            row[key] = fields.remove(key).unwrap();
+        }
+        for key in [
+            "requests",
+            "input_tokens",
+            "output_tokens",
+            "tokens",
+            "cost",
+            "actual_cost",
+        ] {
+            row[key] = fields.remove(&format!("rank_{key}")).unwrap();
+        }
+        if totals.is_null() {
+            totals = result;
+            decode_reasons(&mut totals);
+        }
+        if dimension.is_null() {
+            continue;
+        }
         if dimension == "user_id" {
             row["key"] = row["user_id"].clone();
             api_fields::preserve_large_ids(&mut row, &["user_id"]);
             rankings[0].push(row);
         } else {
             for k in ["user_id", "email", "display_name", "status"] {
-                fields.remove(k);
+                row.as_object_mut().unwrap().remove(k);
             }
             row[text(&dimension)] = label.clone();
             row["key"] = label;
             rankings[if dimension == "channel" { 1 } else { 2 }].push(row);
         }
     }
-    Ok(rankings)
+    Ok((totals, rankings))
 }
 fn series(c: &Connection, uid: Option<i64>, days: i64, today: i64) -> Result<Vec<Value>> {
     let start = today - (days - 1) * DAY;
@@ -762,6 +841,27 @@ pub fn live(c: &Connection, uid: Option<i64>) -> Result<Value> {
     d["timezone"] = json!("Asia/Shanghai");
     Ok(d)
 }
+// Rolling dashboard windows have no upper bound. Only the first incomplete
+// local day needs raw entries. Keep the range predicates indexable.
+fn ledger_window(c: &Connection, since: i64) -> Result<Vec<Value>> {
+    let start = calendar::day_start(since);
+    let boundary = if start == since {
+        start
+    } else {
+        start + calendar::DAY
+    };
+    let first = (boundary + calendar::OFFSET) / calendar::DAY;
+    rows(c,
+        "SELECT reason,CAST(sum(entries) AS BIGINT) AS count,sum(amount)+sum(amount_err) AS amount,sum(credits)+sum(credits_err) AS credits
+         FROM (
+           SELECT reason,entries,amount,amount_err,credits,credits_err FROM ledger_global WHERE day_no>=?1
+           UNION ALL
+           SELECT reason,1,amount,0,CASE WHEN amount>0 THEN amount ELSE 0 END,0
+           FROM credit_ledger INDEXED BY ix_ledger_window WHERE created_at>=?2 AND created_at<?3
+         ) l GROUP BY reason",
+        params![first,since,boundary])
+}
+
 pub fn stats(c: &Connection, days: i64) -> Result<Value> {
     let at = now();
     let today = day_start(at);
@@ -774,16 +874,19 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         "SELECT count(*) total,coalesce(sum(created_at>=?),0) new_today,coalesce(sum(created_at>=?),0) new_week,coalesce(sum(created_at>=?),0) new_month FROM users",
         params![today, week, month],
     )?;
+    let (reasons, args) = dashboard_reasons(&tx, month)?;
+    let (mut weekly, [top_users, by_channel, by_model]) =
+        dashboard_week(&tx, week, &reasons, &args)?;
     for (key, start) in [("today", today), ("week", week), ("month", month)] {
-        let totals = aggregate(&tx, &crate::storage::daily::window(None, start, None), &[])?;
+        let totals = if key == "week" {
+            weekly.take()
+        } else {
+            let source = crate::storage::daily::projection(None, start, None, METRICS);
+            aggregate_with_reasons(&tx, &source, &args, &reasons)?
+        };
         let mut ledger = json!({});
         let mut admin_credits = 0.;
-        for mut r in rows(
-            &tx,
-            "SELECT reason,count(*) count,sum(amount) amount,sum(amount) FILTER(WHERE amount>0) credits
-             FROM credit_ledger INDEXED BY ix_ledger_window WHERE created_at>=? GROUP BY reason",
-            [start],
-        )? {
+        for mut r in ledger_window(&tx, start)? {
             let k = text(&r["reason"]).to_string();
             // Manual debits affect the ledger net, not the amount given away.
             if k == "admin" {
@@ -819,7 +922,6 @@ pub fn stats(c: &Connection, days: i64) -> Result<Value> {
         [],
     )?;
     let latest = latest_call_detail(&tx, None, &total["last_at"])?;
-    let [top_users, by_channel, by_model] = dashboard_rankings(&tx, week)?;
     let out = json!({"generated_at":at,"windows":windows,"users":users,"latest_call":total["last_at"],"latest_call_detail":latest,"total_usage":total,"balances":balances,
         "series":series(&tx,None,days,today)?,"by_channel":by_channel,"by_model":by_model,"top_users":top_users});
     tx.commit()?;
@@ -1243,6 +1345,38 @@ pub fn export(c: &Connection, cx: &Call, uid: Option<i64>) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ledger_backfill_keeps_fractional_days_residuals_and_refuses_incomplete_triggers()
+    -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c.execute_batch(
+            "CREATE INDEX ix_ledger_window ON credit_ledger(created_at,reason,amount);
+             INSERT INTO credit_ledger(user_id,amount,reason,idem_key,created_at) VALUES
+             (1,1e12,'admin','a',0),(1,0.00001,'admin','b',57599.9),
+             (1,1,'grant','c',-28800.1),(1,2,'grant','d',-28800),
+             (1,7,'grant','undated',NULL);",
+        )?;
+        crate::db::write(&c, crate::storage::ledger::install)?;
+        crate::db::write(&c, crate::storage::ledger::install)?;
+        c.execute_batch(
+            "INSERT INTO credit_ledger(user_id,amount,reason,idem_key,created_at)
+             VALUES(1,-1e12,'admin','cancel',57600);",
+        )?;
+        let totals = ledger_window(&c, -28800)?;
+        let admin = totals.iter().find(|r| r["reason"] == "admin").unwrap();
+        assert_eq!(admin["count"], 3);
+        assert_eq!(admin["amount"], 0.00001);
+        assert_eq!(
+            totals.iter().find(|r| r["reason"] == "grant").unwrap()["amount"],
+            2.0
+        );
+        assert_eq!(ledger_window(&c, 57600)?[0]["count"], 1);
+        assert_eq!(ledger_window(&c, 57599)?[0]["count"], 2);
+        c.execute_batch("DROP TRIGGER ledger_revision_wallet_holds_update")?;
+        assert!(crate::db::write(&c, crate::storage::ledger::install).is_err());
+        Ok(())
+    }
 
     fn database() -> Result<Connection> {
         let c = Connection::open_in_memory()?;
@@ -1673,6 +1807,36 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_counts_only_present_outcomes_and_keeps_legacy_groups() -> Result<()> {
+        let c = database()?;
+        let day = today();
+        let odd = "custom ' ?1,😄";
+        c.execute(
+            "INSERT INTO usage_logs(user_id,created_at,pricing_snapshot)
+             VALUES(1,?1,?2),(1,?3,'invalid'),(1,?3,NULL),(2,?3,'{}')",
+            params![day - 10 * DAY, json!({"end_reason":odd}).to_string(), day],
+        )?;
+        let report = stats(&c, 7)?;
+        assert_eq!(report["windows"]["month"]["usage"]["end_reasons"][odd], 1);
+        for key in ["today", "week"] {
+            assert_eq!(
+                report["windows"][key]["usage"]["end_reasons"],
+                json!({"done":3})
+            );
+        }
+        c.execute(
+            "INSERT INTO usage_logs(user_id,created_at,pricing_snapshot) VALUES(2,?,?)",
+            params![day, r#"{"end_reason":42}"#],
+        )?;
+        assert_eq!(dashboard_reasons(&c, day)?.0, REASONS);
+        assert_eq!(
+            stats(&c, 7)?["windows"]["week"]["usage"]["end_reasons"]["42"],
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn dashboard_counts_cache_once_across_partial_and_full_days() -> Result<()> {
         let c = database()?;
         let at = today() - DAY + 300;
@@ -1688,8 +1852,13 @@ mod tests {
         assert_eq!(dash["series"][5]["tokens"], 1010);
         assert_eq!(dash["series"][6]["tokens"], 111);
         assert_eq!(series(&c, Some(1), 7, today())?[5]["tokens"], 1010);
-        let at_start = dashboard_rankings(&c, at)?;
-        let after_start = dashboard_rankings(&c, at + 1)?;
+        let (reasons, args) = dashboard_reasons(&c, at)?;
+        let (headline, at_start) = dashboard_week(&c, at, &reasons, &args)?;
+        let (_, after_start) = dashboard_week(&c, at + 1, &reasons, &args)?;
+        assert_eq!(headline, aggregate(&c, "usage_samples", &[])?);
+        let (empty, rankings) = dashboard_week(&c, at + 2 * DAY, &reasons, &args)?;
+        assert_eq!(empty, aggregate(&c, "usage_samples WHERE 0=1", &[])?);
+        assert!(rankings.iter().all(Vec::is_empty));
         for (i, (group, key)) in [
             ("top_users", "user_id"),
             ("by_channel", "channel"),

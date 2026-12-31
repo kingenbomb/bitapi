@@ -13,6 +13,7 @@ pub(crate) mod dialect;
 pub(crate) mod import;
 pub(crate) mod indexes;
 pub(crate) mod inventory;
+pub(crate) mod ledger;
 mod postgres;
 pub(crate) mod schema;
 use postgres::Pg;
@@ -68,14 +69,25 @@ enum TransactionMode {
     AccountUpdate,
     ChannelCategories,
 }
-pub struct Connection(Driver, Option<std::sync::Arc<crate::wallet::Journal>>);
+pub struct Connection {
+    driver: Driver,
+    journal: Option<std::sync::Arc<crate::wallet::Journal>>,
+    pub(crate) history: std::cell::Cell<Option<ledger::History>>,
+}
 
 impl Connection {
+    fn new(driver: Driver) -> Self {
+        Self {
+            driver,
+            journal: None,
+            history: Default::default(),
+        }
+    }
     pub(crate) fn bind_meters(&mut self, meters: Option<std::sync::Arc<crate::wallet::Journal>>) {
-        self.1 = meters;
+        self.journal = meters;
     }
     pub(crate) fn meters(&self) -> Option<&crate::wallet::Journal> {
-        self.1.as_deref()
+        self.journal.as_deref()
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let c = rusqlite::Connection::open(path)?;
@@ -86,26 +98,26 @@ impl Connection {
         if c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))? == 0 {
             c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         }
-        Ok(Self(Driver::Local(c), None))
+        Ok(Self::new(Driver::Local(c)))
     }
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         Self::open(":memory:")
     }
     pub(crate) fn postgres(url: &str) -> Result<Self> {
-        Ok(Self(Driver::Postgres(Box::new(Pg::connect(url)?)), None))
+        Ok(Self::new(Driver::Postgres(Box::new(Pg::connect(url)?))))
     }
     pub fn postgres_privacy(url: &str) -> Result<Self> {
         let mut pg = Pg::connect(url)?;
         pg.batch("SET search_path TO bitapi_privacy, bitapi")?;
         pg.privacy = true;
-        Ok(Self(Driver::Postgres(Box::new(pg)), None))
+        Ok(Self::new(Driver::Postgres(Box::new(pg))))
     }
     pub fn is_postgres(&self) -> bool {
-        matches!(self.0, Driver::Postgres(_))
+        matches!(self.driver, Driver::Postgres(_))
     }
     pub(crate) fn local(&self) -> Result<&rusqlite::Connection> {
-        match &self.0 {
+        match &self.driver {
             Driver::Local(c) => Ok(c),
             _ => Err(Error::bad("此操作仅支持 SQLite")),
         }
@@ -114,25 +126,25 @@ impl Connection {
         Ok(self.local()?.busy_timeout(d)?)
     }
     pub fn is_autocommit(&self) -> bool {
-        match &self.0 {
+        match &self.driver {
             Driver::Local(c) => c.is_autocommit(),
             Driver::Postgres(p) => p.reusable(),
         }
     }
     pub fn total_changes(&self) -> u64 {
-        match &self.0 {
+        match &self.driver {
             Driver::Local(c) => c.total_changes(),
             Driver::Postgres(p) => p.changes.get(),
         }
     }
     pub fn last_insert_rowid(&self) -> i64 {
-        match &self.0 {
+        match &self.driver {
             Driver::Local(c) => c.last_insert_rowid(),
             Driver::Postgres(p) => p.last_id.get(),
         }
     }
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        match &self.0 {
+        match &self.driver {
             Driver::Local(c) => Ok(c.execute_batch(sql)?),
             Driver::Postgres(p) => p.batch(sql),
         }
@@ -141,7 +153,7 @@ impl Connection {
         self.prepare_cached(sql)?.execute(args)
     }
     pub fn prepare_cached(&self, sql: &str) -> Result<Statement<'_>> {
-        match &self.0 {
+        match &self.driver {
             Driver::Local(c) => Ok(Statement::Local(c.prepare_cached(sql)?)),
             Driver::Postgres(p) => Ok(Statement::Postgres(p, p.prepare(sql)?)),
         }
@@ -177,7 +189,7 @@ impl Connection {
         self.begin(TransactionMode::ChannelCategories, None)
     }
     pub(crate) fn wallet_transaction(&self, uid: i64) -> Result<Transaction<'_>> {
-        match &self.0 {
+        match &self.driver {
             Driver::Postgres(p) if uid > 0 => {
                 p.begin_wallet(uid)?;
                 Ok(Transaction {
@@ -212,7 +224,7 @@ impl Connection {
         timeout: Duration,
         f: impl FnOnce(Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        match &self.0 {
+        match &self.driver {
             Driver::Postgres(_) => f(self.begin(mode, Some(timeout))?),
             Driver::Local(c) => {
                 let ms = c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
@@ -229,7 +241,7 @@ impl Connection {
         }
     }
     fn begin(&self, mode: TransactionMode, timeout: Option<Duration>) -> Result<Transaction<'_>> {
-        match &self.0 {
+        match &self.driver {
             Driver::Local(c) => c.execute_batch(match mode {
                 TransactionMode::Snapshot => "BEGIN",
                 TransactionMode::ExclusiveWrite
@@ -258,7 +270,7 @@ impl Deref for Transaction<'_> {
 impl Transaction<'_> {
     fn finish(&mut self, commit: bool) -> Result<()> {
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
-        match &self.connection.0 {
+        match &self.connection.driver {
             Driver::Local(c) => c.execute_batch(sql)?,
             Driver::Postgres(p) => p.finish(commit)?,
         }

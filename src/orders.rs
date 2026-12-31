@@ -469,6 +469,7 @@ mod tests {
     fn order_poll_and_lists_share_expiry_before_reconciliation() -> Result<()> {
         let c = Connection::open_in_memory()?;
         crate::storage::schema::create_sqlite_core(&c)?;
+        write(&c, crate::storage::ledger::install)?;
         c.execute_batch(
             "INSERT INTO orders(user_id,out_trade_no,amount,provider,status,expires_at)
              VALUES(1,'due',1,'mock','pending',unixepoch()),(1,'paid',1,'mock','paid',1),

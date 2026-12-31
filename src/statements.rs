@@ -4,15 +4,24 @@ use crate::wallet::observation;
 use crate::{db::*, *};
 use rusqlite::params;
 
-fn summary(c: &Connection, uid: i64) -> Result<Value> {
+fn summary(c: &Connection, uid: i64) -> Result<(Value, principal::HistoryStamp)> {
     let mut s = wallet::funds(c, uid)?;
-    let extra=one(c,"SELECT coalesce(sum(amount),0) ledger_balance,coalesce(sum(amount) FILTER(WHERE reason='recharge'),0) recharged,
-        coalesce(sum(amount) FILTER(WHERE reason='compensate'),0) compensated,coalesce(sum(amount) FILTER(WHERE reason='grant'),0) granted,
+    let mut extra=one(c,"SELECT coalesce(sum(amount)+sum(amount_err),0) ledger_balance,
+        coalesce(sum(amount) FILTER(WHERE reason='recharge')+sum(amount_err) FILTER(WHERE reason='recharge'),0) recharged,
+        coalesce(sum(amount) FILTER(WHERE reason='compensate')+sum(amount_err) FILTER(WHERE reason='compensate'),0) compensated,
+        coalesce(sum(amount) FILTER(WHERE reason='grant')+sum(amount_err) FILTER(WHERE reason='grant'),0) granted,
+        CAST(coalesce(sum(entries),0) AS BIGINT) entries,
+        coalesce((SELECT revision FROM ledger_revisions WHERE user_id=?1),0) revision,
         (SELECT count(*) FROM wallet_holds WHERE user_id=?1 AND state='pending') pending,
-        coalesce((SELECT warning FROM wallet_preferences WHERE user_id=?1),0) warning FROM credit_ledger WHERE user_id=?1",[uid])?;
-    s.as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
+        coalesce((SELECT warning FROM wallet_preferences WHERE user_id=?1),0) warning FROM ledger_daily WHERE user_id=?1",[uid])?;
+    let stamp = principal::HistoryStamp {
+        entries: int(&extra["entries"]),
+        revision: int(&extra["revision"]),
+    };
+    let fields = extra.as_object_mut().unwrap();
+    fields.remove("entries");
+    fields.remove("revision");
+    s.as_object_mut().unwrap().append(fields);
     s["user_id"] = json!(uid);
     s["currency"] = json!("USD");
     s["difference"] = json!(num(&s["balance"]) - num(&s["ledger_balance"]));
@@ -25,11 +34,19 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
     let mut trend: Vec<Value> = (0..7_i64)
         .map(|i| json!({"day":start+i*86400,"net":0,"reserved":0,"paid":0,"released":0}))
         .collect();
+    let first = (start + calendar::OFFSET) / calendar::DAY;
+    for row in rows(
+        c,
+        "SELECT day_no,sum(amount)+sum(amount_err) net FROM ledger_daily
+         WHERE user_id=? AND day_no>=? AND day_no<? GROUP BY day_no",
+        params![uid, first, first + 7],
+    )? {
+        trend[(int(&row["day_no"]) - first) as usize]["net"] = row["net"].clone();
+    }
     for (tbl, stamp, field, key) in [
         ("wallet_holds", "created_at", "reserved", "reserved"),
         ("wallet_holds", "settled_at", "paid", "paid"),
         ("wallet_holds", "released_at", "released", "released"),
-        ("credit_ledger", "created_at", "amount", "net"),
     ] {
         // Seven disjoint index ranges avoid sorting every event by a computed day.
         // A day with settlements of unknown value must still report NULL.
@@ -44,7 +61,7 @@ fn summary(c: &Connection, uid: i64) -> Result<Value> {
         }
     }
     s["trend"] = json!(trend);
-    Ok(s)
+    Ok((s, stamp))
 }
 const HOLD_COLUMNS:&str=concat!("h.id,h.request_id,h.model,h.policy,h.created_at,h.input_estimate,
     CASE WHEN ",wallet::missing_meter_sql!()," THEN 1 ELSE 0 END meter_missing,
@@ -169,7 +186,11 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
             params![uid, query],
         )
     };
-    let mut total = if matches!(view, "holds" | "pending" | "missing") {
+    // The ledger view is unfiltered. Its entry count is already computed
+    // alongside the statement amounts in this same snapshot.
+    let mut total = if view == "ledger" {
+        0
+    } else if matches!(view, "holds" | "pending" | "missing") {
         count(&format!("wallet_holds h WHERE {hold_filter}"), condition)?
     } else {
         count(from, condition)?
@@ -303,11 +324,15 @@ pub fn read(c: &Connection, cx: &Call, uid: i64, actor: Option<i64>) -> Result<V
         tx.commit()?;
         return Ok(json!({"items":items,"total":total}));
     }
-    let mut result = json!({"items":items,"total":total,"summary":summary(&tx,uid)?});
+    let (summary, stamp) = summary(&tx, uid)?;
+    if view == "ledger" {
+        total = stamp.entries;
+    }
+    let mut result = json!({"items":items,"total":total,"summary":summary});
     if let Some(actor) = actor {
         result["version"] = json!(funds::version(&tx, uid, actor)?);
     } else {
-        let basis = principal::facts(&tx, uid)?;
+        let basis = principal::facts_with_funds(&tx, uid, &result["summary"], Some(stamp))?;
         for key in ["principal", "refundable", "other", "verified_history"] {
             result["summary"][key] = basis[key].clone();
         }
@@ -747,6 +772,7 @@ mod tests {
     fn wallet_trend_keeps_event_days_owners_and_unknown_payments_separate() -> Result<()> {
         let c = Connection::open_in_memory()?;
         c.execute_batch(include_str!("schema.sql"))?;
+        write(&c, crate::storage::ledger::install)?;
         c.execute_batch(
             "INSERT INTO users(id,email,password_hash,aff_code) VALUES
             (1,'payer','-','a'),(2,'other','-','b')",
@@ -765,7 +791,7 @@ mod tests {
              VALUES(1,-2,'usage','a',?1+604799),(1,4,'grant','b',?1+604800)",
             [start],
         )?;
-        let trend = &summary(&c, 1)?["trend"];
+        let trend = &summary(&c, 1)?.0["trend"];
         assert_eq!(trend.as_array().unwrap().len(), 7);
         assert_eq!(trend[0]["reserved"], 3.0);
         assert_eq!(trend[0]["paid"], Value::Null);
@@ -777,9 +803,62 @@ mod tests {
     }
 
     #[test]
+    fn statement_prefix_rechecks_late_entries_edits_and_linked_history() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        write(&c, crate::storage::ledger::install)?;
+        c.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code,balance) VALUES(1,'x','-','x',2);
+             INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,balance_after)
+             VALUES (1,1,1,'admin','a',1),(3,1,1,'admin','b',2);",
+        )?;
+        let verify = || -> Result<bool> {
+            let tx = c.unchecked_transaction()?;
+            let (funds, stamp) = summary(&tx, 1)?;
+            assert!(funds.get("entries").is_none() && funds.get("revision").is_none());
+            let result = principal::facts_with_funds(&tx, 1, &funds, Some(stamp))?;
+            assert_eq!(result, principal::facts(&tx, 1)?);
+            tx.commit()?;
+            Ok(result["verified_history"] == true)
+        };
+        assert!(verify()?);
+        c.execute_batch(
+            r#"INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,balance_after,meta)
+             VALUES (4,1,-2,'usage','c',0,'{"request_id":"usage"}');
+             UPDATE users SET balance=0 WHERE id=1;"#,
+        )?;
+        assert!(verify()?);
+        c.execute_batch(
+            "INSERT INTO credit_ledger(id,user_id,amount,reason,idem_key,balance_after)
+             VALUES (2,1,0,'admin','late',NULL)",
+        )?;
+        assert!(!verify()?);
+        c.execute_batch("UPDATE credit_ledger SET balance_after=1 WHERE id=2")?;
+        assert!(verify()?);
+        c.execute_batch("BEGIN; DELETE FROM credit_ledger WHERE id=3; ROLLBACK;")?;
+        assert!(verify()?);
+        c.execute_batch(
+            "INSERT INTO usage_adjustments(usage_id,amount,ledger_id) VALUES (1,1,3),(2,1,3)",
+        )?;
+        assert!(!verify()?);
+        c.execute_batch("DELETE FROM usage_adjustments WHERE usage_id=2")?;
+        assert!(verify()?);
+        c.execute_batch(
+            "INSERT INTO wallet_holds(user_id,request_id,model,policy,quote,created_at,units,
+                estimate,reserved,gift_reserved,key_reserved,state,gift_used)
+             VALUES (1,'usage','m','balance','{}',1,1,0,0,0,0,'settled',1e40)",
+        )?;
+        assert_eq!(verify().unwrap_err().0, StatusCode::CONFLICT);
+        c.execute_batch("UPDATE wallet_holds SET gift_used=0 WHERE user_id=1")?;
+        assert!(verify()?);
+        Ok(())
+    }
+
+    #[test]
     fn only_active_admins_can_view_filtered_progress_on_missing_holds() -> Result<()> {
         let c = Connection::open_in_memory()?;
         c.execute_batch(include_str!("schema.sql"))?;
+        write(&c, crate::storage::ledger::install)?;
         c.execute_batch(
             "INSERT INTO users(id,email,password_hash,aff_code,role,status) VALUES
              (1,'payer@example.org','mock','payer','user','active'),

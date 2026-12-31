@@ -169,7 +169,8 @@ fn online_indexes_are_only_the_non_unique_report_indexes() {
             assert!(body.contains(INJECTED_ID));
         }
     }
-    assert_eq!(names.len(), 27);
+    assert_eq!(names.len(), 28);
+    assert!(names.contains("ix_holds_gift_owner"));
     assert!(names.contains("ix_pool_due"));
     assert!(names.contains("ix_checkin_page"));
     assert!(names.contains("ix_adjustments_ledger"));
