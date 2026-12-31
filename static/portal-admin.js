@@ -9979,16 +9979,22 @@
       const config = ref(null), targets = ref([]), latest = ref([]), original = ref("");
       const busy = ref(false), running = ref(false), error = ref(""), search = ref(""), page = ref(1);
       // 可编辑行不把任意模型名用作响应式对象的属性。旧接口写入的非整分钟值原样保留。
-      const customIntervals = ref([]);
-      const snapshot = () => JSON.stringify([config.value,customIntervals.value]);
-      const acceptSettings = ({model_intervals = {}, ...settings}, replace) => {
-        const entries = Object.entries(model_intervals).map(([model,seconds]) =>
-          seconds % 60 ? {model,seconds,minutes:null} : {model,minutes:String(seconds / 60)});
+      const customIntervals = ref([]), cacheProbes = ref([]);
+      const editableInterval = (model,seconds) => seconds % 60
+        ? {model,seconds,minutes:null} : {model,minutes:String(seconds / 60)};
+      const secondsOf = row => row.minutes === null ? row.seconds : Number(row.minutes) * 60;
+      const promptLength = (text="") => Array.from(text.trim()).length;
+      const snapshot = () => JSON.stringify([config.value,customIntervals.value,cacheProbes.value]);
+      const acceptSettings = ({model_intervals = {}, model_cache_probes = {}, ...settings}, replace) => {
+        const entries = Object.entries(model_intervals).map(([model,seconds]) => editableInterval(model,seconds));
+        const probes = Object.entries(model_cache_probes).map(([model,probe]) =>
+          ({...editableInterval(model,probe.interval),prompt:probe.prompt ?? ""}));
         if (replace) {
           config.value = settings;
           customIntervals.value = entries;
+          cacheProbes.value = probes;
         }
-        original.value = JSON.stringify([settings,entries]);
+        original.value = JSON.stringify([settings,entries,probes]);
       };
       const intervalLabel = seconds => seconds % 60
         ? Math.floor(seconds / 60) + " 分 " + seconds % 60 + " 秒"
@@ -10031,17 +10037,20 @@
       const modelSearch = ref(""), modelFilter = ref("all"), modelPage = ref(1), batchMinutes = ref("");
       const modelFilters = [
         {label:"全部模型",value:"all"},{label:"已选择",value:"selected"},
-        {label:"未选择",value:"off"},{label:"单独间隔",value:"custom"},
+        {label:"未选择",value:"off"},{label:"单独常规间隔",value:"custom"},{label:"已开缓存探测",value:"cache"},
       ];
       const intervalMap = computed(()=>new Map(customIntervals.value.map(item=>[item.model,item])));
+      const cacheMap = computed(()=>new Map(cacheProbes.value.map(item=>[item.model,item])));
       const staleModels = computed(()=>{
         const known = new Set(targets.value.map(r=>r.model));
-        return [...new Set([...(config.value?.models||[]),...intervalMap.value.keys()])].filter(m=>!known.has(m));
+        const configured = [...(config.value?.models||[]),...intervalMap.value.keys(),...cacheMap.value.keys()];
+        return [...new Set(configured)].filter(m=>!known.has(m));
       });
       const matched = computed(()=>{
         const q=modelSearch.value.trim().toLowerCase(), filter=modelFilter.value;
         return targets.value.filter(row=>{
           if (filter==="custom" && !intervalMap.value.has(row.model)) return false;
+          if (filter==="cache" && !cacheMap.value.has(row.model)) return false;
           if (filter==="selected" && !selectedNames.value.has(row.model)) return false;
           if (filter==="off" && selectedNames.value.has(row.model)) return false;
           return !q || row.model.toLowerCase().includes(q) || row.channels.some(ch=>ch.toLowerCase().includes(q));
@@ -10049,19 +10058,28 @@
       });
       const activeMatches = computed(()=>matched.value.filter(r=>selectedNames.value.has(r.model)));
       const modelRows = computed(()=>matched.value.slice((modelPage.value-1)*10,modelPage.value*10)
-        .map(r=>({...r,checked:selectedNames.value.has(r.model),override:intervalMap.value.get(r.model)})));
+        .map(r=>({...r,checked:selectedNames.value.has(r.model),override:intervalMap.value.get(r.model),probe:cacheMap.value.get(r.model)})));
       watch([modelSearch,modelFilter],()=>{ modelPage.value=1; }, {flush:"sync"});
       watch(()=>matched.value.length,n=>{ modelPage.value=Math.min(modelPage.value,Math.max(1,Math.ceil(n/10))); });
+      const updateModels = models => {
+        config.value.models = models;
+        cacheProbes.value = cacheProbes.value.filter(row=>selectedNames.value.has(row.model));
+      };
       const setModels = (checked,rows=matched.value) => {
         if (config.value.models == null) return;
         const models = new Set(config.value.models);
         for (const {model} of rows) checked ? models.add(model) : models.delete(model);
-        config.value.models = [...models];
+        updateModels([...models]);
       };
       const clearStale = () => {
         const removed = new Set(staleModels.value);
-        if (config.value.models) config.value.models=config.value.models.filter(m=>!removed.has(m));
+        updateModels(config.value.models?.filter(m=>!removed.has(m)) ?? null);
         customIntervals.value=customIntervals.value.filter(r=>!removed.has(r.model));
+      };
+      const setCacheProbe = (model,enabled) => {
+        if (!enabled) cacheProbes.value = cacheProbes.value.filter(row=>row.model!==model);
+        else if (selectedNames.value.has(model) && !cacheMap.value.has(model))
+          cacheProbes.value.push({model,minutes:"60",prompt:""});
       };
       const intervalOptions = computed(()=>{
         const used = new Set(customIntervals.value.map(row=>row.model));
@@ -10087,18 +10105,21 @@
       };
       const invalidInterval = computed(()=>customIntervals.value.find(row=>
         !selectedNames.value.has(row.model) || !validMinutes(row)));
-      const locateInterval = model => {
+      const invalidProbe = computed(()=>cacheProbes.value.find(row=>
+        !selectedNames.value.has(row.model) || !validMinutes(row) || promptLength(row.prompt)>1000));
+      const locateInterval = (model,filter="custom") => {
         modelSearch.value="";
-        modelFilter.value="custom";
+        modelFilter.value=filter;
         modelPage.value=Math.floor(matched.value.findIndex(r=>r.model===model)/10)+1;
       };
       const changeScope = value => {
-        config.value.models = value === "default" ? null : selected.value.map(r=>r.model);
+        updateModels(value === "default" ? null : selected.value.map(r=>r.model));
       };
       const issue = computed(()=>{
         const c=config.value;
         if(!c) return "";
-        if(!c.prompt?.trim()) return "请填写检测提示词";
+        if(!c.prompt?.trim()) return "请填写公用检测提示词";
+        if(promptLength(c.prompt)>1000) return "公用检测提示词最多 1000 个字符";
         if(!c.interval || !c.max_tokens) return "请填写间隔与输出上限";
         if(c.models && !c.models.length) return "请至少选择一个模型";
         if(c.models?.length>1000) return "最多可指定 1000 个监测模型";
@@ -10106,16 +10127,27 @@
         if(customIntervals.value.some(row=>!selectedNames.value.has(row.model)))
           return "单独设置间隔的模型已不在监测范围内，请重新选择该模型或移除对应设置";
         if(customIntervals.value.some(row=>!validMinutes(row))) return "单独检测间隔请填写 5 到 1440 之间的整数分钟";
+        const probe = invalidProbe.value;
+        if(probe) {
+          if(!selectedNames.value.has(probe.model)) return "缓存探测模型已不在监测范围内，请移除对应设置";
+          if(!validMinutes(probe)) return "缓存探测间隔请填写 5 到 1440 之间的整数分钟";
+          return "缓存探测提示词最多 1000 个字符";
+        }
         return "";
       });
       const save = async () => {
         if(busy.value || starting.value || issue.value) return;
         const submitted = snapshot();
-        const model_intervals = Object.fromEntries(customIntervals.value.map(row =>
-          [row.model,row.minutes === null ? row.seconds : Number(row.minutes) * 60]));
+        const model_intervals = Object.fromEntries(customIntervals.value.map(row => [row.model,secondsOf(row)]));
+        const model_cache_probes = Object.fromEntries(cacheProbes.value.map(row => {
+          const prompt = row.prompt.trim();
+          return [row.model,{interval:secondsOf(row),...(prompt ? {prompt} : {})}];
+        }));
         busy.value=true;error.value="";
         try {
-          const data = await api("PUT","/admin/model-status/settings",{...config.value,model_intervals});
+          const data = await api("PUT","/admin/model-status/settings",{
+            ...config.value,prompt:config.value.prompt.trim(),model_intervals,model_cache_probes,
+          });
           acceptSettings(data.settings, snapshot() === submitted);
           window.dispatchEvent(new Event("bitapi:site-changed"));
           msg.success(dirty.value ? "已保存提交的设置，还有新的改动待保存" : "检测设置已保存");
@@ -10154,6 +10186,7 @@
       const periods=[7,14,30,60,90].map(n=>({value:n,label:"近 "+n+" 天"}));
       return {editingCategories,config,dirty,busy,running,starting,progress,pollError,results,issue,problem:error,save,run,changeScope,selected,choices,intervals,
         intervalLabel,customIntervals,intervalOptions,addInterval,removeInterval,validMinutes,
+        cacheProbes,setCacheProbe,invalidProbe,promptLength,updateModels,
         modelSearch,modelFilter,modelFilters,modelPage,modelRows,matched,activeMatches,pairCount,setModels,
         batchMinutes,batchValid,applyBatch,staleModels,clearStale,invalidInterval,locateInterval,
         periods,rows,search,page,absTime,...state};
@@ -10164,7 +10197,7 @@
   <a class="admin-link-btn" href="#/plaza?view=health">查看广场监测</a>
   <n-popconfirm @positive-click="run" positive-text="开始检测">
     <template #trigger><n-button secondary :loading="starting" :disabled="running||dirty||!config?.enabled||!selected.length||busy">立即检测</n-button></template>
-    将请求已保存的监测模型，可能产生上游费用。确认开始吗？
+    将请求已保存的监测模型，开启缓存探测的模型首次成功后会再请求一次。可能产生上游费用，确认开始吗？
   </n-popconfirm>
   <n-button type="primary" @click="save" :disabled="starting||!dirty||!!issue" :loading="busy">保存设置</n-button>
 </AdminIntro>
@@ -10185,11 +10218,15 @@
         <h2>检测策略</h2>
         <label class="monitor-toggle">启用监测<n-switch aria-label="启用监测" v-model:value="config.enabled"/></label>
         <div class="monitor-fields">
-          <label>默认检测间隔<n-select v-model:value="config.interval" :options="intervals"/></label>
+          <label>默认常规间隔<n-select v-model:value="config.interval" :options="intervals"/></label>
           <label>输出上限（Token）<n-input-number v-model:value="config.max_tokens" :min="1" :max="1024" :precision="0"/></label>
         </div>
-        <label>检测提示词<n-input v-model:value="config.prompt" type="textarea" :rows="3" :maxlength="1000" show-count placeholder="请输入简短的测试提示词"/></label>
-        <p>检测会消耗上游额度。对话使用上方提示词，向量使用固定短文本，跳过图片、视频和语音生成。</p>
+        <label>
+          <span class="admin-split">公用检测提示词<span>{{promptLength(config.prompt)}} / 1000</span></span>
+          <n-input v-model:value="config.prompt" type="textarea" :rows="3" placeholder="请输入简短的测试提示词"
+            :status="!config.prompt?.trim()||promptLength(config.prompt)>1000?'error':undefined" :input-props="{'aria-label':'公用检测提示词'}"/>
+        </label>
+        <p>常规检测每次请求一次，会消耗上游额度。对话使用公用提示词，向量使用固定短文本，跳过图片、视频和语音生成。</p>
       </section>
       <section class="console-panel monitor-settings">
         <h2>广场展示</h2>
@@ -10208,12 +10245,13 @@
           <n-radio-button value="default">渠道默认</n-radio-button><n-radio-button value="pick">指定模型</n-radio-button>
         </n-radio-group>
       </header>
-      <p>{{config.models==null?'自动跟随渠道的可检测模型，切换到「指定模型」可手动勾选。':'只检测勾选的模型，最多 1000 个。'}}
-        同一模型的所有渠道共用间隔，可填 5 到 1440 的整数分钟。</p>
-      <n-select v-if="config.models!=null" v-model:value="config.models" multiple filterable clearable :max-tag-count="4"
+      <p>{{config.models==null?'自动跟随渠道的可检测模型，切换到「指定模型」可手动勾选。':'最多勾选 1000 个模型。取消勾选会清除该模型的缓存探测设置。'}}
+        同一模型的所有渠道共用设置，间隔可填 5 到 1440 的整数分钟。<br>
+        缓存探测独立计时，首次成功 1 秒后用相同提示词再请求一次，会额外消耗上游额度。与常规检测同时到期时只执行缓存探测。</p>
+      <n-select v-if="config.models!=null" :value="config.models" @update:value="models=>updateModels(models ?? [])" multiple filterable clearable :max-tag-count="4"
         aria-label="指定检测模型" placeholder="搜索并选择模型" :options="choices"/>
       <n-alert v-if="staleModels.length" type="warning">
-        已下线 {{staleModels.join('、')}} <n-button size="small" secondary @click="clearStale">移除已下线模型和对应间隔</n-button>
+        已下线 {{staleModels.join('、')}} <n-button size="small" secondary @click="clearStale">移除已下线模型和对应设置</n-button>
       </n-alert>
       <div class="monitor-filters">
         <n-input clearable v-model:value="modelSearch" placeholder="输入模型或渠道名称" :input-props="{'aria-label':'筛选检测模型或渠道'}"/>
@@ -10233,7 +10271,7 @@
             :input-props="{inputmode:'numeric','aria-label':'批量设置检测间隔（分钟）'}">
             <template #suffix>分钟</template>
           </n-input>
-          <n-button size="small" secondary :disabled="!activeMatches.length||!batchValid" @click="applyBatch">应用到匹配已选 ({{activeMatches.length}})</n-button>
+          <n-button size="small" secondary :disabled="!activeMatches.length||!batchValid" @click="applyBatch">设置常规间隔 ({{activeMatches.length}})</n-button>
         </div>
       </div>
       <div class="monitor-list">
@@ -10244,6 +10282,7 @@
             <small>{{r.channels.join(' · ')}}</small>
           </div>
           <div class="monitor-minutes">
+            <span v-if="r.checked">常规</span>
             <template v-if="r.override">
               <n-text type="error" v-if="!r.checked">不在检测范围内</n-text>
               <template v-else-if="r.override.minutes===null">
@@ -10262,6 +10301,29 @@
               <n-button size="small" secondary :aria-label="r.model+' 设置间隔'" @click="addInterval(r.model)">设置间隔</n-button>
             </template>
             <span v-else>未选择</span>
+            <label v-if="r.checked||r.probe" class="monitor-cache-switch">缓存探测
+              <n-switch size="small" :aria-label="r.model+' 缓存探测'" :value="!!r.probe" @update:value="v=>setCacheProbe(r.model,v)"/>
+            </label>
+          </div>
+          <div v-if="r.probe" class="monitor-cache-fields">
+            <div>
+              缓存探测间隔
+              <div class="monitor-minutes">
+                <template v-if="r.probe.minutes===null">
+                  {{intervalLabel(r.probe.seconds)}}
+                  <n-button size="small" text @click="r.probe.minutes=String(Math.ceil(r.probe.seconds/60))">改为整分钟</n-button>
+                </template>
+                <n-input v-else v-model:value="r.probe.minutes" size="small" :status="validMinutes(r.probe)?undefined:'error'" placeholder="5–1440"
+                  :input-props="{inputmode:'numeric','aria-label':r.model+' 缓存探测间隔（分钟）'}">
+                  <template #suffix>分钟</template>
+                </n-input>
+              </div>
+            </div>
+            <label>
+              <span class="admin-split">缓存探测提示词<span>{{promptLength(r.probe.prompt)}} / 1000</span></span>
+              <n-input v-model:value="r.probe.prompt" type="textarea" size="small" :rows="2" placeholder="留空使用公用检测提示词"
+                :status="promptLength(r.probe.prompt)>1000?'error':undefined" :input-props="{'aria-label':r.model+' 缓存探测提示词'}"/>
+            </label>
           </div>
         </div>
         <n-empty v-if="!modelRows.length" description="没有匹配的可检测模型"/>
@@ -10272,15 +10334,16 @@
           <b>已选 {{selected.length}} 个模型 · {{pairCount}} 个模型与渠道组合</b>
           <p v-if="issue||problem"><n-text type="error">{{issue||problem}}</n-text>
             <n-button v-if="invalidInterval&&!staleModels.length" text type="primary" @click="locateInterval(invalidInterval.model)">定位 {{invalidInterval.model}}</n-button>
+            <n-button v-else-if="invalidProbe&&!staleModels.length" text type="primary" @click="locateInterval(invalidProbe.model,'cache')">定位 {{invalidProbe.model}}</n-button>
           </p>
-          <p v-else aria-live="polite">{{dirty?'有未保存的更改':'已保存'}} · {{customIntervals.length}} 个单独间隔</p>
+          <p v-else aria-live="polite">{{dirty?'有未保存的更改':'已保存'}} · {{customIntervals.length}} 个单独常规间隔 · {{cacheProbes.length}} 个开启缓存探测</p>
         </div>
         <n-button type="primary" @click="save" :disabled="starting||!dirty||!!issue" :loading="busy">保存设置</n-button>
       </footer>
     </section>
     <section class="console-panel monitor-report">
       <header class="admin-split"><h2>检测结果</h2><n-input clearable v-model:value="search" placeholder="筛选模型或渠道" style="width:min(260px,100%)"/></header>
-      <div class="monitor-scroll"><table class="maas-table"><thead><tr><th>模型</th><th>渠道</th><th>检测状态</th><th>已保存间隔</th><th>最近检测</th><th>首字</th><th>耗时</th></tr></thead>
+      <div class="monitor-scroll"><table class="maas-table"><thead><tr><th>模型</th><th>渠道</th><th>检测状态</th><th>已保存常规间隔</th><th>最近检测</th><th>首字</th><th>耗时</th></tr></thead>
       <tbody><tr v-for="r in rows.slice((page-1)*20,page*20)" :key="r.key">
         <td>{{r.model}}</td><td>{{r.channel}}</td>
         <td><n-tag size="small" :bordered="false" :type="!r.enabled||!config.enabled||r.ok==null?'default':r.ok===1?'success':'warning'">{{!r.enabled?'未选择':!config.enabled?'已暂停':r.ok==null?'待检测':r.ok===1?'正常':r.ok===-1?'无可用账号':'失败'}}</n-tag></td>

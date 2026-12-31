@@ -142,6 +142,8 @@ sudo journalctl --namespace=+bit-api -u bit-api.service -n 50
 
 升级模型广场和渠道状态时同步发布程序、`portal.html`、`portal-app.js` 与完整 `static` 目录。服务启动时为 `model_status` 补齐可空列 `input_tokens` 和 `cache_read_tokens`，历史样本缺失的读数保持 `NULL`，不补零。广场线路、渠道状态分类与独立探测间隔沿用现有设置存储，无需建表。未配置时按分组名展示线路，渠道状态按供应商自动归类，沿用原检测间隔。PostgreSQL 保存分类时使用共享业务锁和独立的分类事务锁，取锁后校验版本，其他用户的用量结算可并行。登录后核对 `/portal#/plaza` 的公开分组、线路价格和 `/portal#/status` 的历史样本。不要用生产「立即检测」做发布自检。
 
+分模型缓存探测需同步发布服务、`portal-admin.js` 和 `portal-console.css`。沿用现有设置表保存 `plaza_monitor` 配置及 `plaza_monitor_cache_runs` 调度时间，无需迁移历史数据。升级后默认不附加探测。保存设置并重载页面，核对独立间隔、提示词及监测范围。
+
 个人资料升级会给已有 `personal_sessions` 和 `user_preferences` 补充登录方式、活跃时间与余额提醒字段，保留旧会话及登录提醒偏好。个人余额提醒默认关闭。站点的余额提醒开关默认开启，投递前核对 SMTP 与「余额不足提醒」模板。用临时账号和模拟邮箱验证收件地址，勿向真实用户试发。
 
 管理后台沿用现有入口和会话。将同一版本的服务、页面和完整静态目录一起发布，确保 `static/studio/console.css`、`static/theme-init.js` 和所有按需加载脚本都可用。更新后从「调用与用量 → 调用记录 → 模型调用分析」查一项已有模型并回查明细，确认服务返回 `by_model`，再用受限岗位核对查找功能和导航范围。无需另起管理站点或导入其他平台的数据。

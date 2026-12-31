@@ -156,6 +156,8 @@ mod balance_notice;
 mod indexes;
 #[path = "support/ledger_daily.rs"]
 mod ledger_daily;
+#[path = "support/monitor_cache.rs"]
+mod monitor_cache;
 #[path = "support/profile_sessions.rs"]
 mod profile_sessions;
 #[path = "support/ticket_feed.rs"]
@@ -4561,6 +4563,10 @@ async fn monitor_records_parallel_unavailable_channels() {
 async fn run_monitor(s: &TestSite) {
     let run = s.post("admin/model-status/run", json!({})).await;
     assert_eq!(run["started"], true);
+    wait_for_monitor(s).await;
+}
+
+async fn wait_for_monitor(s: &TestSite) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while s.get("admin/model-status").await["running"] != false {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;

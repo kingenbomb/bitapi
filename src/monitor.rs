@@ -20,6 +20,7 @@ struct State {
     progress: Option<Progress>,
     next: i64,
     last: HashMap<Pair, i64>,
+    cache_last: HashMap<Pair, i64>,
 }
 #[derive(Clone, Copy, serde::Serialize)]
 struct Progress {
@@ -44,7 +45,7 @@ pub fn config(c: &Connection) -> Result<Value> {
     let flags = &site::published(c)?["features"];
     let mut v = json!({"enabled":flags["probes"],"public":flags["public_status"],"visible":true,"days":90,
         "interval":opt("MODEL_STATUS_INTERVAL","3600").parse::<i64>().unwrap_or(3600).clamp(300,86400),
-        "models":null,"model_intervals":{},"max_tokens":32,"prompt":"Reply with the single word: pong"});
+        "models":null,"model_intervals":{},"model_cache_probes":{},"max_tokens":32,"prompt":"Reply with the single word: pong"});
     let s = setting(c, "plaza_monitor", Value::Null)?;
     for k in [
         "visible",
@@ -52,6 +53,7 @@ pub fn config(c: &Connection) -> Result<Value> {
         "models",
         "interval",
         "model_intervals",
+        "model_cache_probes",
         "max_tokens",
         "prompt",
     ] {
@@ -101,6 +103,23 @@ fn interval_for(cfg: &Value, model: &str) -> i64 {
         .as_i64()
         .unwrap_or_else(|| int(&cfg["interval"]))
         .clamp(300, 86400)
+}
+fn cache_interval(cfg: &Value, model: &str) -> Option<i64> {
+    cfg["model_cache_probes"][model]["interval"].as_i64()
+}
+fn probe_options(cfg: &Value, model: &str, cache: bool) -> Value {
+    let prompt = cache
+        .then(|| cfg["model_cache_probes"][model]["prompt"].as_str())
+        .flatten()
+        .unwrap_or_else(|| text(&cfg["prompt"]));
+    json!({"prompt":prompt,"max_tokens":cfg["max_tokens"],"cache_probe":cache})
+}
+pub(crate) fn cache_probe_current(c: &Connection, model: &str, options: &Value) -> Result<bool> {
+    let cfg = config(c)?;
+    Ok(cfg["enabled"] == true
+        && included(&cfg, model)
+        && cache_interval(&cfg, model).is_some()
+        && probe_options(&cfg, model, true) == *options)
 }
 pub(super) fn annotate_interval(sample: &mut Value, cfg: &Value, model: &str, at: i64) {
     if !sample.is_object() {
@@ -192,6 +211,44 @@ fn save(c: &Connection, uid: i64, b: &Value) -> Result<Value> {
         }
     }
     spec["model_intervals"] = Value::Object(intervals);
+    let existing;
+    let input = match b.get("model_cache_probes") {
+        Some(input) => input,
+        None => {
+            existing = config(c)?;
+            &existing["model_cache_probes"]
+        }
+    };
+    let mut cache_probes = json!({});
+    for (model, entry) in input
+        .as_object()
+        .ok_or_else(|| Error::bad("缓存检测设置格式无效"))?
+    {
+        if !known.contains_key(model) || !included(&spec, model) {
+            if b.get("model_cache_probes").is_none() {
+                continue;
+            }
+            return Err(Error::bad("只能为当前监测范围内的模型设置缓存检测"));
+        }
+        let Some(interval @ 300..=86400) = entry["interval"].as_i64() else {
+            return Err(Error::bad("缓存检测间隔须为 300 到 86400 之间的整数秒"));
+        };
+        let mut item = json!({"interval":interval});
+        if let Some(value) = entry.get("prompt") {
+            let prompt = value
+                .as_str()
+                .ok_or_else(|| Error::bad("缓存检测提示词须为文本"))?
+                .trim();
+            if prompt.chars().count() > 1000 {
+                return Err(Error::bad("缓存检测提示词不能超过 1000 个字符"));
+            }
+            if !prompt.is_empty() {
+                item["prompt"] = json!(prompt);
+            }
+        }
+        cache_probes[model] = item;
+    }
+    spec["model_cache_probes"] = cache_probes;
     let mut site = site::current(c)?;
     if site["features"]["probes"] != b["enabled"]
         || site["features"]["public_status"] != b["public"]
@@ -224,9 +281,24 @@ impl State {
         } else {
             latest_samples(c, &unseen, at)?
         };
+        // A normal sample and a cache sample have the same public shape. Keep
+        // the last paired run separately so restarts cannot replay the pair.
+        let saved = if self.cache_last.is_empty()
+            && pairs.iter().any(|p| cache_interval(cfg, &p.1).is_some())
+        {
+            let saved = setting(c, "plaza_monitor_cache_runs", json!([]))?;
+            serde_json::from_value::<Vec<(Pair, i64)>>(saved)
+                .map_err(|_| Error::internal())?
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        } else {
+            HashMap::new()
+        };
         let mut last = HashMap::with_capacity(pairs.len());
+        let mut cache_last = HashMap::new();
+        let mut cache_started = false;
         let mut due = Vec::new();
-        self.next = if pairs.is_empty() {
+        let mut next = if pairs.is_empty() {
             at + int(&cfg["interval"])
         } else {
             i64::MAX
@@ -238,16 +310,42 @@ impl State {
                 .get(&pair)
                 .copied()
                 .or_else(|| recent.get(&pair)?.get("checked_at")?.as_i64());
-            let start = match previous {
-                Some(t) if !manual && t + interval > at => t,
-                _ => {
-                    due.push(pair.clone());
-                    at
+            let regular_due = manual || previous.is_none_or(|t| t + interval <= at);
+            let mut cache_due = false;
+            if let Some(period) = cache_interval(cfg, &pair.1) {
+                let prior = self
+                    .cache_last
+                    .get(&pair)
+                    .or_else(|| saved.get(&pair))
+                    .copied();
+                // Start a new override at the next scheduled check, including
+                // an earlier cache deadline if the regular cadence is slower.
+                let deadline = prior
+                    .map(|t| t + period)
+                    .or_else(|| previous.map(|t| t + period.min(interval)))
+                    .unwrap_or(at);
+                cache_due = manual || deadline <= at;
+                next = next.min(if cache_due { at + period } else { deadline });
+                if cache_due {
+                    cache_last.insert(pair.clone(), at);
+                } else if let Some(start) = prior {
+                    cache_last.insert(pair.clone(), start);
                 }
-            };
-            self.next = self.next.min(start + interval);
+                cache_started |= cache_due;
+            }
+            if regular_due || cache_due {
+                due.push(pair.clone());
+            }
+            let start = previous.filter(|_| !regular_due).unwrap_or(at);
+            next = next.min(start + interval);
             last.insert(pair, start);
         }
+        if cache_started {
+            let runs = json!(cache_last.iter().collect::<Vec<_>>());
+            write(c, |tx| put_setting(tx, "plaza_monitor_cache_runs", &runs))?;
+        }
+        self.next = next;
+        self.cache_last = cache_last;
         self.last = last;
         Ok(due)
     }
@@ -286,8 +384,15 @@ pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
                 total: pairs.len(),
                 manual,
             });
+            let work = pairs
+                .into_iter()
+                .map(|pair| {
+                    let cache = s.cache_last.get(&pair) == Some(&at);
+                    (pair, cache)
+                })
+                .collect::<Vec<_>>();
             drop(s);
-            Ok(Some((Round(m), pairs, cfg)))
+            Ok(Some((Round(m), work, cfg)))
         })
         .await?;
     let Some((guard, pairs, cfg)) = started else {
@@ -296,11 +401,15 @@ pub async fn schedule(app: &App, manual: bool) -> Result<Value> {
     let worker = app.clone();
     tokio::spawn(async move {
         futures_util::stream::iter(pairs)
-            .for_each_concurrent(4, |(ch, name)| async {
-                if let Err(e) = gateway::probe(&worker, ch, name, &cfg).await {
-                    eprintln!("Probe failed: {e}");
+            .for_each_concurrent(4, |((ch, name), cache)| {
+                let options = probe_options(&cfg, &name, cache);
+                let (app, round) = (&worker, &guard);
+                async move {
+                    if let Err(e) = gateway::probe(app, ch, name, &options).await {
+                        eprintln!("Probe failed: {e}");
+                    }
+                    round.completed();
                 }
-                guard.completed();
             })
             .await;
         if let Err(e) = worker
@@ -659,6 +768,48 @@ pub fn handle(app: &App, c: &Connection, cx: &Call, uid: i64, path: &[&str]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_checks_share_a_due_slot_and_keep_independent_clocks() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        let cfg = json!({"interval":600,"prompt":"common","max_tokens":32,
+            "model_cache_probes":{"glm":{"interval":3600,"prompt":"custom"}}});
+        let pair = ("nv".to_owned(), "glm".to_owned());
+        let pairs = vec![pair.clone()];
+        let mut state = State::default();
+        for i in 0..=6 {
+            let at = 1000 + 600 * i;
+            assert_eq!(state.due(&c, &cfg, pairs.clone(), at, false)?, pairs);
+            assert_eq!(state.cache_last[&pair] == at, i == 0 || i == 6);
+            assert_eq!(state.next, at + 600);
+        }
+        c.execute_batch(
+            "INSERT INTO model_status(channel,model,ok,latency_ms,checked_at)
+            VALUES('nv','glm',1,5,5200)",
+        )?;
+        let mut restarted = State::default();
+        assert!(
+            restarted
+                .due(&c, &cfg, pairs.clone(), 5300, false)?
+                .is_empty()
+        );
+        assert_eq!(restarted.cache_last[&pair], 4600);
+        let mut faster = cfg;
+        faster["model_cache_probes"]["glm"]["interval"] = json!(900);
+        assert_eq!(
+            restarted.due(&c, &faster, pairs.clone(), 5500, false)?,
+            pairs
+        );
+        assert_eq!(restarted.next, 5800);
+        assert_eq!(restarted.cache_last[&pair], 5500);
+        assert_eq!(
+            restarted.due(&c, &faster, pairs.clone(), 5800, false)?,
+            pairs
+        );
+        assert_eq!(restarted.cache_last[&pair], 5500);
+        Ok(())
+    }
 
     #[test]
     fn independent_intervals_keep_manual_runs_and_restarts_from_repeating_probes() -> Result<()> {

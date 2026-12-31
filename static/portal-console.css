@@ -2377,6 +2377,13 @@ a.dash-row:hover b { color:var(--console-accent); }
 .monitor-model small {display:block;color:var(--console-muted);margin-top:4px}
 .monitor-model .n-checkbox .n-checkbox__label {white-space:normal;overflow-wrap:anywhere}
 .monitor-model .n-checkbox + small {padding-left:24px}
+.monitor-cache-switch {display:inline-flex;align-items:center;gap:8px;margin-left:8px}
+.monitor-cache-fields {
+  grid-column:1/-1;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:16px;
+  padding:12px;background:var(--console-soft);border-radius:10px;font-size:13px;
+}
+.monitor-cache-fields > * {display:grid;gap:6px;min-width:0}
+.monitor-settings label .admin-split span {color:var(--console-muted);font-variant-numeric:tabular-nums;font-size:12px}
 .monitor-models .n-pagination {align-self:flex-end}
 .monitor-footer {justify-content:space-between;overflow-wrap:anywhere}
 .monitor-footer p .n-button {margin-left:6px;white-space:normal;height:auto;max-width:100%}
@@ -2386,8 +2393,13 @@ a.dash-row:hover b { color:var(--console-accent); }
   .monitor-batch > div {width:100%}
   .monitor-batch .n-input {width:auto;flex:1;min-width:96px}
 }
-@container monitor (max-width:540px){
+@container monitor (max-width:640px){
   .monitor-model {grid-template-columns:minmax(0,1fr);gap:7px}
+  .monitor-cache-switch {margin-left:0}
+}
+@container monitor (max-width:540px){
+  .monitor-cache-fields {grid-template-columns:minmax(0,1fr);gap:10px}
+  .monitor-cache-fields > div {display:flex;align-items:center;flex-wrap:wrap}
   .monitor-filters {grid-template-columns:minmax(0,1fr)}
   .monitor-models .n-pagination {align-self:center;max-width:100%;flex-wrap:wrap}
   .monitor-footer > .n-button {width:100%}

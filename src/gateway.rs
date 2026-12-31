@@ -4031,12 +4031,82 @@ pub(crate) async fn probe(
     let worker = app.clone();
     let tag = channel.clone();
     let target = model.clone();
-    let route = app
+    let cache = options["cache_probe"] == true;
+    let expected = cache.then(|| options.clone());
+    let first = app
         .db
-        .run(move |c| prepare_monitor(&worker, c, &tag, &target))
+        .run(move |c| {
+            if let Some(expected) = expected
+                && !monitor::cache_probe_current(c, &target, &expected)?
+            {
+                return Ok(MonitorOutcome::Recorded(None));
+            }
+            prepare_monitor(&worker, c, &tag, &target)
+        })
         .await?;
-    let event = match route {
-        MonitorOutcome::Recorded(event) => event,
+    let source = record_probe_attempt(app, &channel, &model, options, first).await?;
+    if let Some((route, before)) = source.filter(|_| cache) {
+        // Do not hold a permit or a DB connection over the gap. The second
+        // request needs its own reservation on exactly the same upstream.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let worker = app.clone();
+        let target = model.clone();
+        let expected = options.clone();
+        let second = app
+            .db
+            .run(move |c| {
+                read_snapshot(c, |tx| {
+                    if !monitor::cache_probe_current(tx, &target, &expected)? {
+                        return Ok(None);
+                    }
+                    match diagnostics::check_probe(
+                        tx,
+                        &route,
+                        &target,
+                        RouteFor::Monitor,
+                        true,
+                        Some(&before),
+                    ) {
+                        Err(e) if e.0 == StatusCode::CONFLICT => return Ok(None),
+                        result => result?,
+                    }
+                    if !retry_route_available(
+                        tx,
+                        &worker,
+                        &route,
+                        &target,
+                        RouteFor::Monitor,
+                        true,
+                    )? {
+                        return Ok(None);
+                    }
+                    let candidate = ProbeCandidate::reserve(&worker, route);
+                    if candidate.busy() {
+                        return Ok(None);
+                    }
+                    let (route, guard) = candidate.permitted()?;
+                    Ok(Some(MonitorOutcome::Ready(Box::new((
+                        route, guard, before,
+                    )))))
+                })
+            })
+            .await?;
+        if let Some(second) = second {
+            record_probe_attempt(app, &channel, &model, options, second).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn record_probe_attempt(
+    app: &App,
+    channel: &str,
+    model: &str,
+    options: &Value,
+    outcome: MonitorOutcome,
+) -> Result<Option<(Route, Value)>> {
+    let (event, source) = match outcome {
+        MonitorOutcome::Recorded(event) => (event, None),
         MonitorOutcome::Ready(ready) => {
             let (mut route, guard, mut before) = *ready;
             let started = Instant::now();
@@ -4044,13 +4114,13 @@ pub(crate) async fn probe(
                 app,
                 &mut route,
                 &mut before,
-                &model,
+                model,
                 text(&options["prompt"]),
                 int(&options["max_tokens"]),
             )
             .await
             {
-                Err(e) if e.0 == StatusCode::CONFLICT => return Ok(()),
+                Err(e) if e.0 == StatusCode::CONFLICT => return Ok(None),
                 result => result?,
             };
             // Only an upstream 429 supplies a deadline. Keep the permit until
@@ -4069,10 +4139,13 @@ pub(crate) async fn probe(
             };
             let elapsed = started.elapsed().as_millis() as i64;
             let scheduler = app.scheduler.clone();
+            let channel = channel.to_owned();
+            let model = model.to_owned();
             app.db
                 .run(move |c| {
                     let _guard = cooldown_guard;
                     let mut injected_until = None;
+                    let mut success = false;
                     let event = write(c, |tx| {
                         if !monitor::tracks(tx, &model)? {
                             return Ok(None);
@@ -4096,6 +4169,7 @@ pub(crate) async fn probe(
                                 diagnostics::update_failure(tx, &route, 429, until)?;
                             }
                         }
+                        success = ok == 1;
                         store_sample(
                             tx,
                             &channel,
@@ -4109,7 +4183,7 @@ pub(crate) async fn probe(
                     if let Some(until) = injected_until {
                         scheduler.cool_injected(&route, until);
                     }
-                    Ok(event)
+                    Ok((event, success.then_some((route, before))))
                 })
                 .await?
         }
@@ -4117,7 +4191,7 @@ pub(crate) async fn probe(
     if let Some(id) = event {
         monitor::incidents::notify(app, id, None).await?;
     }
-    Ok(())
+    Ok(source)
 }
 
 #[cfg(test)]
