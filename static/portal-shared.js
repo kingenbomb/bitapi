@@ -835,6 +835,10 @@
       ctx: ctx,
       cacheRead: cacheRead,
       cacheWrite: cacheWrite,
+      // 与上游缓存报表一致，total_ctx 已包含缓存读写，只有读取算命中。
+      cacheHitRate: row.token_source === "upstream" && (end == null || end === "done") &&
+        ctx > 0 && cacheRead != null && cacheRead >= 0 && cacheRead <= ctx
+        ? 100 * cacheRead / ctx : null,
       cacheWriteTTLValid: snap.cache_write_ttl_valid,
       cacheWriteTTLSource: snap.cache_write_ttl_source,
       cacheWrite5m: snap.cache_write_ttl_valid ? snap.cache_write_5m_tokens : null,
@@ -976,24 +980,25 @@
     const output = r.o == null ? "未记录" : nf(r.o);
     const read = r.cacheRead == null ? r.cacheMissing : nf(r.cacheRead);
     const write = r.cacheWrite == null ? r.cacheMissing : nf(r.cacheWrite);
-    /* 两层账本：上层请求用量，下层缓存读写。方向图标承担标签，数值独立对齐。 */
-    const datum = (icon, value, tone, cached) => h("span", {
+    const hit = r.cacheHitRate == null ? "—" : r.cacheHitRate.toFixed(1) + "%";
+    const datum = (icon, value, tone, cached, text = nf(value)) => h("span", {
       class: ["usage-token-datum", cached ? "usage-token-cache" : null,
         cached && (value == null || value === 0) ? "is-muted" : null],
     }, [
       ic(icon, cached ? 18 : 14, dark.value ? CT[tone] : C[tone]),
-      h("span", { class: "usage-token-value" }, value == null ? "—" : nf(value)),
+      h("span", { class: "usage-token-value" }, value == null ? "—" : text),
     ]);
     return usageHint("输入 " + input + "；输出 " + output +
-      "；缓存读取 " + read + "；缓存写入 " + write,
+      "；缓存写 " + write + "；缓存命中率 " + hit + "；缓存读取 " + read,
       h("span", { class: "usage-tokens" }, [
         datum("arrowDown", r.i, "in"),
         datum("arrowUp", r.o, "out"),
-        datum("databaseRead", r.cacheRead, "cr", true),
         datum("databaseWrite", r.cacheWrite, "cw", true),
+        datum("databaseRead", r.cacheHitRate, "cr", true, hit),
       ]), { class: "usage-token-hint", tip: [tipRow("输入", input, CT.in), tipRow("输出", output, CT.out),
+        tipRow("缓存写", write, CT.cw),
+        tipRow("缓存命中率", hit, CT.cr),
         tipRow("缓存读取", read, CT.cr),
-        tipRow("缓存写入", write, CT.cw),
         ...(r.cacheWriteTTLValid ? cacheWriteParts(r).map(part => tipRow(part.label, nf(part.tokens), CT.cw)) : []),
         r.cacheWriteTTLValid === false ? h("div", { class: "usage-tip-note" },
           "上游写入分档不完整或与合计不符，按合计和基础写入价结算。") : null,

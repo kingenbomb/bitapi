@@ -49,7 +49,7 @@ assert.deepEqual(Array.from(hourly("upstream",30,70).writeTiers,t=>t.label),["�
 assert.equal(context.cacheWriteParts(hourly("request",0,100,false))[0].price,.3);
 console.log("Cache reads/writes, unknown counters and frozen 30m/12h billing display passed.");
 
-require("node:test")("admin cache account rows open and export exactly the selected calls", async () => {
+function loadLogs() {
   // Use the shipped Vue components and URL encoder. Only the HTTP replies and browser services are fixtures.
   const warnings = [];
   const env = vm.createContext({
@@ -65,6 +65,37 @@ require("node:test")("admin cache account rows open and export exactly the selec
   const P = env.window.BitPortal;
   P.UI = { components: {} };
   load("ui/logs.js");
+  return { env, P, load, warnings };
+}
+
+require("node:test")("personal and admin Token cells show writes then measured read hit rate", () => {
+  const { P } = loadLogs();
+  for (const user of [null, () => {}]) {
+    const column = P.usageColumns(() => {}, user, { value: true }, () => {}, !!user).find(c => c.key === "i");
+    const render = (snapshot, source = "upstream") => column.render(P.normUsage({
+      input_tokens: 71, output_tokens: 299, token_source: source,
+      pricing_snapshot: { cache_usage_version: 4, total_ctx: 55111, cache_read_tokens: 55040, ...snapshot },
+    }));
+    const values = cell => Array.from(cell.children.default().children, data => data.children[1].children);
+    const hit = render({});
+    assert.deepEqual(values(hit), ["71", "299", "—", "99.9%"]);
+    assert.match(hit.props.label, /缓存写 无有效上报；缓存命中率 99\.9%；缓存读取 55,040/);
+    const tips = hit.children.tip().slice(2, 5);
+    assert.deepEqual(Array.from(tips, row => row.children[1].children), ["无有效上报", "99.9%", "55,040"]);
+    assert.deepEqual(values(render({ total_ctx: 100, cache_write_tokens: 9, cache_read_tokens: 20 })),
+      ["71", "299", "9", "20.0%"]);
+    assert.deepEqual(values(render({ total_ctx: 71, cache_write_tokens: 0, cache_read_tokens: 0 })),
+      ["71", "299", "0", "0.0%"]);
+    for (const fields of [{ cache_read_tokens: null }, { cache_read_tokens: -1 }, { cache_read_tokens: 55112 },
+      { total_ctx: null }, { total_ctx: 0, cache_read_tokens: 0 }, { end_reason: "idle_timeout" }, { end_reason: "" }]) {
+      assert.equal(values(render(fields))[3], "—");
+    }
+    assert.equal(values(render({}, "estimate"))[3], "—");
+  }
+});
+
+require("node:test")("admin cache account rows open and export exactly the selected calls", async () => {
+  const { env, P, load, warnings } = loadLogs();
   const high = "9007199254740993", long = "9".repeat(80);
   const cases = [
     ["库存 #0", "account_id", "0", { upstream_account_id: 0 }],
