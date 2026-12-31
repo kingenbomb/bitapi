@@ -150,12 +150,12 @@ async fn value(r: reqwest::Response) -> Value {
 #[path = "support/postgres.rs"]
 mod postgres;
 use postgres::test_database;
-#[path = "support/ledger_daily.rs"]
-mod ledger_daily;
 #[path = "support/balance_notice.rs"]
 mod balance_notice;
 #[path = "support/indexes.rs"]
 mod indexes;
+#[path = "support/ledger_daily.rs"]
+mod ledger_daily;
 #[path = "support/profile_sessions.rs"]
 mod profile_sessions;
 #[path = "support/ticket_feed.rs"]
