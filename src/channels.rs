@@ -16,6 +16,16 @@ pub(crate) use native_chat::{
 pub(crate) mod selections;
 pub(crate) mod versions;
 
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 660;
+
+pub fn plugin_timeout_secs() -> u64 {
+    crate::opt("SEND_TIMEOUT", "")
+        .parse()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+}
+
 pub fn valid_model(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 256

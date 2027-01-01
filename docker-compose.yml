@@ -11,7 +11,7 @@ services:
     container_name: bit-api
     restart: unless-stopped
     # 预留上游尾帧和计量交接时间，长超时渠道需相应延长。
-    stop_grace_period: 5m
+    stop_grace_period: 13m
     # 仅轮转此容器的标准输出和错误日志，保留 docker compose logs。
     logging:
       driver: json-file

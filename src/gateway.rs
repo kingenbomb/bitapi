@@ -710,7 +710,7 @@ impl AccountRoute<'_> {
             transport,
         } = self.credential;
         let timeout = match int(&ch["timeout"]) {
-            0 => 180,
+            0 => channels::DEFAULT_TIMEOUT_SECS,
             t => t.clamp(1, 3600) as u64,
         };
         Route {
@@ -1041,6 +1041,39 @@ fn visit_routes<T: std::borrow::Borrow<Value>>(
 }
 
 #[test]
+fn routes_inherit_channel_timeout_only_when_unset_or_zero() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    let accounts = [json!({"id":1,"api_key":"fixture"})];
+    let mut ch = json!({
+        "name":"east","type":"openai","disabled":false,"kind":"chat","models":["alpha"]
+    });
+    for (setting, expected) in [
+        (None, 660),
+        (Some(0), 660),
+        (Some(180), 180),
+        (Some(900), 900),
+    ] {
+        if let Some(seconds) = setting {
+            ch["timeout"] = json!(seconds);
+        }
+        let mut actual = None;
+        visit_routes(
+            &c,
+            RouteFor::MountedProbe(Some(&accounts), None),
+            "alpha",
+            "chat",
+            [&ch],
+            |route| {
+                actual = Some(route.timeout);
+                false
+            },
+        )?;
+        assert_eq!(actual, Some(expected), "timeout={setting:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn probes_try_the_first_limited_account_before_batching_sparse_successors() -> Result<()> {
     let ch = json!({
         "name":"east","type":"openai","disabled":false,"kind":"chat","models":["alpha"],
@@ -1078,6 +1111,7 @@ fn probes_try_the_first_limited_account_before_batching_sparse_successors() -> R
             assert_eq!(route.headers, ch["headers"]);
             assert_eq!(route.param_override, ch["param_override"]);
             assert_eq!(route.url, "https://example.invalid/v1/responses");
+            assert_eq!(route.timeout, 660);
             assert!(route.responses_upstream);
             seen.push(route.aid);
             // A probe sees the first change when continuing past a busy

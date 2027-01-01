@@ -7053,7 +7053,7 @@
               placeholder='{"max_tokens":8192,"temperature":0.7}'/>
           </label>
           <n-grid :cols="2" :x-gap="12">
-            <n-gi><n-form-item label="超时 (秒，0 默认)" :show-feedback="false" label-placement="top">
+            <n-gi><n-form-item label="超时（秒，填 0 默认 660 秒）" :show-feedback="false" label-placement="top">
               <n-input-number v-model:value="form.timeout" :min="0" :max="3600" style="width:100%"/>
             </n-form-item></n-gi>
             <n-gi><n-form-item label="每号并发 (0 不限)" :show-feedback="false" label-placement="top">

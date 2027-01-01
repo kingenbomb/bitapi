@@ -376,7 +376,7 @@ fn overview(app: &App, c: &Connection, cx: &Call, u: &Value) -> Result<Value> {
         .map_err(|_| Error::internal())?
         .progress
         .is_some();
-    let mut out = json!({"items":items,"running":running,"interval":cfg["interval"],"max_bytes":audio::limit(),"timeout":opt("SEND_TIMEOUT","120").parse::<i64>().unwrap_or(120),"slow_ms":slow(),"summary":sums});
+    let mut out = json!({"items":items,"running":running,"interval":cfg["interval"],"max_bytes":audio::limit(),"timeout":channels::plugin_timeout_secs(),"slow_ms":slow(),"summary":sums});
     if api_fields::has(&staff::permissions(c, u)?, "incidents") {
         out["open"] = json!(scalar(
             c,

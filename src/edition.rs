@@ -22,7 +22,7 @@ pub mod identity {
 }
 pub mod channel {
     pub use crate::api_fields::has;
-    pub use crate::channels::{load, model_kind, valid_model};
+    pub use crate::channels::{load, model_kind, plugin_timeout_secs, valid_model};
     pub use crate::outbound::base;
 }
 pub mod payment {

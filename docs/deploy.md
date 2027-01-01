@@ -16,7 +16,7 @@ Rust 进程通过 Axum 提供控制台、管理后台与 API。主库支持 Post
 
 批量测试的模型预览和执行接口须与号池页面、`static/portal-console.css`、`static/portal-shared.js` 同步更新。升级后可打开测试预览核对模型与可测账号数，取消即可避免实际消耗。
 
-同步发布 `portal.html`、`static/portal-admin.js`、`static/portal-pages.js`、`static/portal-pool.js` 和 `static/ui/logs.js`。先摘流再停服。收到正常停服信号后，进程等待网关收完在途请求，包括客户端已断开但仍在等待用量的流。Compose 和 systemd 样板预留 5 分钟，按默认渠道超时 180 秒留出结算余量。较长渠道或多次故障转移须按最长处理时间再调高 `stop_grace_period` 或 `TimeoutStopSec`。
+同步发布 `portal.html`、`static/portal-admin.js`、`static/portal-pages.js`、`static/portal-pool.js` 和 `static/ui/logs.js`。先摘流再停服。收到正常停服信号后，进程等待网关收完在途请求，包括客户端已断开但仍在等待用量的流。Compose 和 systemd 样板预留 13 分钟，按默认渠道超时 660 秒留出结算余量。较长渠道或多次故障转移须按最长处理时间再调高 `stop_grace_period` 或 `TimeoutStopSec`。升级时核对已有反代的 `proxy_read_timeout`，样板为 720 秒。
 
 SQLite 和 PostgreSQL 部署都只运行一个服务进程，独占两份计量文件。常规文件默认是 `<BITAPI_DB>.meter.sqlite3`，应急文件默认是 `<BITAPI_DB>.meter-rescue.sqlite3`。可分别用 `BITAPI_METER_DIR`、`BITAPI_METER_RESCUE_DIR` 指向预先挂载的可写绝对目录。两个路径独立取默认值，改目录后文件名仍沿用 `BITAPI_DB` 的文件名和对应后缀。
 

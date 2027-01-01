@@ -46,6 +46,10 @@ Anthropic 的 5 小时和 7 天统一窗口在 `status` 为 `rejected`、`utiliz
 
 原生 GPT 的 WebSocket 默认关闭。在号池中编辑账号，选择「跨轮重连」可逐轮建立上游连接，选择「保持上游连接」只在同一客户端连接内复用。切换会话、账号、凭据、代理或覆盖请求头时重新连接。只有能识别终帧响应编号的上游连接可供下一轮复用。新一轮忽略明确属于上一轮的迟到帧和普通配额通知，错误仍按失败处理。网页专用生图和部分自定义传输选项不受支持。生图请使用支持该能力的兼容渠道。运行 `cargo test --locked --test rust_gateway native_authorization_single_use_and_streaming` 可用本地模拟服务检查会话隔离、连接复用和扣费。
 
+## 渠道超时
+
+在「号池管理 → 编辑渠道」设置超时。渠道接口的 `timeout` 以秒为单位，未填写或为 0 时默认 660 秒，显式设置的 1 至 3600 秒优先。已有渠道无需重新保存。OpenAI 兼容 HTTP 请求的超时包括读取流式响应的时间，收到首字后计时仍继续。模型监测沿用渠道超时，号池手动测活另有时间限制。
+
 ## 原生 Responses 的计量进度
 
 GPT 原生请求维持 `store:false`。OpenAI 的 [请求 ID](https://developers.openai.com/api/reference/overview) 可用于排查，[读取响应](https://developers.openai.com/api/reference/resources/responses/methods/retrieve/) 需要上游仍可读取的响应和对应的 `response_id`。网关不以请求 ID 代替响应 ID，不重放生成请求，也不把账号总用量分摊给单次调用。
