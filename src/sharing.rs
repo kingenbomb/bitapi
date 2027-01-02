@@ -636,17 +636,23 @@ pub(crate) fn inventory_meta_sql(postgres: bool) -> String {
     verification_sql(postgres, "coalesce(json_extract(meta,'$.shared_key'),0)")
 }
 
+pub(crate) fn postgres_verification(shared: &str, donated: &str) -> String {
+    format!(
+        "CASE WHEN {shared}<>0 OR {donated} THEN
+        jsonb_build_object('needs_verification',1,'shared_models',doc->'shared_models',
+            'verified_models',doc->'verified_models','probe_model',doc->'probe_model')::text END"
+    )
+}
+
 fn verification_sql(postgres: bool, shared: &str) -> String {
-    let fields = if postgres {
-        "jsonb_build_object('needs_verification',1,'shared_models',doc->'shared_models',
-            'verified_models',doc->'verified_models','probe_model',doc->'probe_model')::text"
-    } else {
-        "json_object('needs_verification',1,
+    let donated = donated_sql!("meta");
+    if postgres {
+        return postgres_verification(shared, donated);
+    }
+    let fields = "json_object('needs_verification',1,
             'shared_models',json_extract(meta,'$.shared_models'),
             'verified_models',json_extract(meta,'$.verified_models'),
-            'probe_model',json_extract(meta,'$.probe_model'))"
-    };
-    let donated = donated_sql!("meta");
+            'probe_model',json_extract(meta,'$.probe_model'))";
     format!("CASE WHEN {shared}<>0 OR {donated} THEN {fields} END")
 }
 

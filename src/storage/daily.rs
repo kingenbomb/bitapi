@@ -1,5 +1,5 @@
-//! Derived daily counters for reports only. The ledger, quotas and individual
-//! log entries keep using the source tables. Both editions share the projection.
+//! Derived daily counters for reports only. Calendar quotas use a separate
+//! projection because the counting rules and grouping keys differ.
 use super::Connection;
 use crate::Result;
 use crate::calendar::{self, DAY};

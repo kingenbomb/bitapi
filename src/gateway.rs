@@ -355,22 +355,34 @@ fn postgres_route_limits(
     )
 }
 
-// Keep flags before the ordered probe window. OFFSET 0 keeps the planner
-// from expanding the wide document at each reference. Only the three flags
-// go through the text json_extract conversion, leaving base.meta intact.
+// Match the text JSON adapter's boolean conversions without serializing and
+// reparsing a document for each field. The fields here are static SQL names.
+fn route_flag(field: &str) -> String {
+    format!(
+        "(CASE doc->'{field}' WHEN 'true'::jsonb THEN '1'
+        WHEN 'false'::jsonb THEN '0' ELSE doc->>'{field}' END)"
+    )
+}
+
+// Keep flags before the ordered probe window. OFFSET 0 keeps PostgreSQL from
+// expanding the metadata and credential parses at each reference.
 fn postgres_route_source(source: &str) -> String {
-    let verification = sharing::probe_meta_sql(true);
+    let donated = format!("coalesce({},'') NOT IN ('','0')", route_flag("shared_by"));
+    let verification = sharing::postgres_verification("?5", &donated);
+    let paused = route_flag("admin_paused");
+    let shared = route_flag("shared_key");
+    let confirmed = route_flag("cost_rate_confirmed");
     format!(
         "(SELECT * FROM {source}) base
          CROSS JOIN LATERAL (
-             SELECT doc->'model_routes' raw_routes,{verification} verification
-             FROM (SELECT doc,base.proxy_id,
-                          jsonb_build_object('admin_paused',doc->'admin_paused',
-                              'shared_by',doc->'shared_by','shared_key',doc->'shared_key')::text meta
-                   FROM (SELECT CASE WHEN json_valid(base.meta) THEN base.meta::jsonb END doc
-                         OFFSET 0) parsed
-                   OFFSET 0) flags
-             WHERE {ACCOUNT_FLAGS} OFFSET 0
+             SELECT doc->'model_routes' raw_routes,{verification} verification,
+                    {confirmed}::bigint cost_rate_confirmed,
+                    CASE WHEN json_valid(base.secret) THEN base.secret::jsonb END credential
+             FROM (SELECT CASE WHEN json_valid(base.meta) THEN base.meta::jsonb END doc
+                   OFFSET 0) parsed
+             WHERE coalesce({paused}::bigint,0)=0 AND (NOT ({donated}) OR ?4)
+               AND coalesce({shared}::bigint,0)=?5 AND (?5=0 OR coalesce(base.proxy_id,0)=0)
+             OFFSET 0
          ) selected"
     )
 }
@@ -425,13 +437,27 @@ const ACCOUNT_FLAGS: &str = concat!(
 // Both credential queries use the same proxy, account and secret projection.
 // Ranked probes have already checked the account and its mapping, so they
 // need neither routing metadata nor the original model selection.
-fn credential_columns(private: &str) -> String {
-    let api_key = pool::STATIC_KEY_SQL;
-    format!("id,identity,priority,concurrency,rate_multiplier,base_rpm,
-        json_extract(meta,'$.cost_rate_confirmed') cost_rate_confirmed,
+fn credential_columns(private: &str, parsed: bool) -> String {
+    let (rate, api_key, magpie) = if parsed {
+        (
+            "base.cost_rate_confirmed",
+            "CASE WHEN jsonb_typeof(credential->'api_key')='string' THEN nullif(credential->>'api_key','') END",
+            "CASE WHEN jsonb_typeof(credential->'magpie')='string' THEN credential->>'magpie' END",
+        )
+    } else {
+        (
+            "json_extract(meta,'$.cost_rate_confirmed')",
+            pool::STATIC_KEY_SQL,
+            "CASE WHEN json_type(secret,'$.magpie')='text' THEN json_extract(secret,'$.magpie') END",
+        )
+    };
+    format!(
+        "id,identity,priority,concurrency,rate_multiplier,base_rpm,
+        {rate} cost_rate_confirmed,
         coalesce({api_key},case when {private} then token end) api_key,
-        CASE WHEN json_type(secret,'$.magpie')='text' THEN json_extract(secret,'$.magpie') END magpie,
-        proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1) proxy")
+        {magpie} magpie,
+        proxy_id,(SELECT url FROM pool_proxies p WHERE p.id=base.proxy_id AND p.enabled=1) proxy"
+    )
 }
 
 // Decide from the actual transport. Native HTTP and WebSocket requests load
@@ -898,7 +924,7 @@ fn visit_routes<T: std::borrow::Borrow<Value>>(
                     String::new(),
                 )
             };
-            let fields = credential_columns("?6");
+            let fields = credential_columns("?6", postgres && !batch_native);
             let verification = if batch_native {
                 "NULL".to_owned()
             } else if postgres {
@@ -1835,6 +1861,30 @@ fn choose_and_claim(
     }
 }
 
+// Load the catalog under the shared business lock before serializing payments.
+// Eligibility, quota, replay and wallet decisions still run after the row locks.
+// A retry has an existing reservation: claim_probe locks the circuit row and
+// bind_lookup conditionally updates that exact hold. Neither changes a balance.
+fn with_route_catalog<T>(
+    c: &Connection,
+    payer: Option<i64>,
+    f: impl FnOnce(&Connection, Vec<Value>) -> Result<T>,
+) -> Result<T> {
+    let tx = if payer.is_some_and(|uid| uid <= 0) {
+        // Team reservations still require the cross-account write lock.
+        c.write_transaction()?
+    } else {
+        c.routing_transaction()?
+    };
+    let catalog = channels::load(&tx)?;
+    if let Some(uid) = payer.filter(|uid| *uid > 0) {
+        tx.lock_payer(uid)?;
+    }
+    let result = f(&tx, catalog)?;
+    tx.commit()?;
+    Ok(result)
+}
+
 #[derive(Clone)]
 struct RouteRequirements {
     is_image_edit: bool,
@@ -1850,18 +1900,12 @@ impl RouteRequirements {
         tx: &Connection,
         worker: &App,
         q: &Call,
-        who: &Identity,
+        audience: RouteFor<'_>,
         kind: &str,
-        session_key: Option<&str>,
+        catalog: Vec<Value>,
     ) -> Result<Vec<Route>> {
         let model = required(&q.body, "model")?;
-        let mut choices = routes(
-            tx,
-            RouteFor::User(&who.group, session_key),
-            model,
-            kind,
-            channels::load(tx)?,
-        )?;
+        let mut choices = routes(tx, audience, model, kind, catalog)?;
         choices.retain(|r| worker.scheduler.injected_ready(r));
         if choices.is_empty() {
             return Err(no_route());
@@ -1977,7 +2021,7 @@ async fn choose_probe(
     let (route, slot, token, rest, lookup) = app
         .db
         .run(move |c| {
-            write(c, |tx| {
+            with_route_catalog(c, None, |tx, catalog| {
                 let who = Identity::load(tx, &q, &worker)?;
                 if owner != (who.uid, who.kid, int(&who.group["id"])) {
                     return Err(Error::conflict("请求身份或分组已改变"));
@@ -1986,8 +2030,14 @@ async fn choose_probe(
                 check_model(tx, &who, model)?;
                 let hint = cache_session_key(&q, &who);
                 let key = crate::sha256_hex(format!("{hint}:{model}"));
-                let mut choices =
-                    requirements.candidates(tx, &worker, &q, &who, "chat", Some(&key))?;
+                let mut choices = requirements.candidates(
+                    tx,
+                    &worker,
+                    &q,
+                    RouteFor::User(&who.group, Some(&key)),
+                    "chat",
+                    catalog,
+                )?;
                 choices.retain(|r| {
                     remaining.contains(&scheduler::Target::from(r))
                         && unbounded_native(r, &q, "chat") == unbounded
@@ -2849,7 +2899,7 @@ async fn forward(
                 }
                 let mut empty = false;
                 let mut check_storage = false;
-                let result = db::wallet_write(c, payer, |tx| {
+                let result = with_route_catalog(c, Some(payer), |tx, catalog| {
                     connected()?;
                     worker.admit_growth()?;
                     let who = Identity::load(tx, &q, &worker)?;
@@ -2868,9 +2918,12 @@ async fn forward(
                             tx,
                             &worker,
                             &q,
-                            &who,
+                            RouteFor::User(
+                                &who.group,
+                                conversation.as_ref().map(|(_, k)| k.as_str()),
+                            ),
                             kind,
-                            conversation.as_ref().map(|(_, k)| k.as_str()),
+                            catalog,
                         )
                         .inspect_err(|e| empty = e.0 == StatusCode::SERVICE_UNAVAILABLE)?;
                     let preferred = if let Some((expected, preferred)) = &scope {
@@ -4231,6 +4284,37 @@ async fn record_probe_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "disposable PostgreSQL only"]
+    async fn reroute_and_independent_payers_share_the_business_lock() -> Result<()> {
+        let url = std::env::var("BITAPI_PG_TEST_URL").unwrap();
+        let target = crate::test_postgres::test_database(&url).await;
+        let owner = Connection::postgres(target.as_str())?;
+        crate::storage::schema::create(&owner)?;
+        owner.execute_batch(
+            "INSERT INTO users(id,email,password_hash,aff_code)
+            VALUES(1,'one@example.org','mock','one'),(2,'two@example.org','mock','two')",
+        )?;
+        let waiter = Connection::postgres(target.as_str())?;
+        waiter.execute_batch("SET lock_timeout='80ms'")?;
+        let route = |payer| with_route_catalog(&waiter, payer, |_, _| Ok(()));
+        let wallet = owner.wallet_transaction(1)?;
+        route(None)?;
+        route(Some(2))?;
+        for payer in [1, 0] {
+            assert_eq!(
+                route(Some(payer)).unwrap_err().0,
+                axum::http::StatusCode::CONFLICT
+            );
+            assert!(waiter.is_autocommit());
+        }
+        wallet.rollback()?;
+        let admin = owner.write_transaction()?;
+        assert_eq!(route(None).unwrap_err().0, axum::http::StatusCode::CONFLICT);
+        admin.rollback()?;
+        route(Some(1))
+    }
 
     #[test]
     fn retry_budget_distinguishes_cleared_and_inherited_fields() {

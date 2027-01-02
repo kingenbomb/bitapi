@@ -1,6 +1,6 @@
 //! One synchronous session per blocking job. SQL parameters are always bound by
 //! the driver. Privacy data uses a separate connection on the same driver.
-use crate::{Error, Result};
+use crate::{Error, Result, calendar};
 use futures_util::TryStreamExt;
 use rusqlite::{
     ToSql,
@@ -15,9 +15,29 @@ pub(crate) mod indexes;
 pub(crate) mod inventory;
 pub(crate) mod ledger;
 mod postgres;
+pub(crate) mod quota;
 pub(crate) mod schema;
 use postgres::Pg;
 pub(crate) use postgres::SHARED_BUSINESS_LOCK;
+
+// Signed day number rather than a midnight timestamp. Splitting off the
+// remainder avoids overflowing either end of the BIGINT range. NULL dates are
+// undated history, never part of a bounded window.
+fn day_number(at: &str, pg: bool) -> String {
+    // SQLite INTEGER affinity still accepts fractional Unix times. Floor
+    // before dividing so 23:59:59.9 belongs to the preceding local day.
+    let at = if pg {
+        at.to_owned()
+    } else {
+        format!("(CAST({at} AS BIGINT)-({at}<CAST({at} AS BIGINT)))")
+    };
+    let day = calendar::DAY;
+    let zone = calendar::OFFSET;
+    let next = day - zone;
+    format!(
+        "({at}/{day} + CASE WHEN {at}%{day}>={next} THEN 1 WHEN {at}%{day}<-{zone} THEN -1 ELSE 0 END)"
+    )
+}
 
 pub trait Params {
     fn values(self) -> Result<Vec<Value>>;
@@ -66,7 +86,7 @@ enum Driver {
 enum TransactionMode {
     Snapshot,
     ExclusiveWrite,
-    AccountUpdate,
+    SharedBusiness,
     ChannelCategories,
 }
 pub struct Connection {
@@ -143,24 +163,29 @@ impl Connection {
             Driver::Postgres(p) => p.last_id.get(),
         }
     }
+    #[track_caller]
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
         match &self.driver {
             Driver::Local(c) => Ok(c.execute_batch(sql)?),
             Driver::Postgres(p) => p.batch(sql),
         }
     }
+    #[track_caller]
     pub fn execute(&self, sql: &str, args: impl Params) -> Result<usize> {
         self.prepare_cached(sql)?.execute(args)
     }
+    #[track_caller]
     pub fn prepare_cached(&self, sql: &str) -> Result<Statement<'_>> {
         match &self.driver {
             Driver::Local(c) => Ok(Statement::Local(c.prepare_cached(sql)?)),
             Driver::Postgres(p) => Ok(Statement::Postgres(p, p.prepare(sql)?)),
         }
     }
+    #[track_caller]
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
         self.prepare_cached(sql)
     }
+    #[track_caller]
     pub fn query_row<T>(
         &self,
         sql: &str,
@@ -169,6 +194,7 @@ impl Connection {
     ) -> Result<T> {
         self.prepare_cached(sql)?.query_row(args, f)
     }
+    #[track_caller]
     pub fn query_optional<T>(
         &self,
         sql: &str,
@@ -187,6 +213,9 @@ impl Connection {
     }
     pub(crate) fn channel_categories_transaction(&self) -> Result<Transaction<'_>> {
         self.begin(TransactionMode::ChannelCategories, None)
+    }
+    pub(crate) fn routing_transaction(&self) -> Result<Transaction<'_>> {
+        self.begin(TransactionMode::SharedBusiness, None)
     }
     pub(crate) fn wallet_transaction(&self, uid: i64) -> Result<Transaction<'_>> {
         match &self.driver {
@@ -214,7 +243,7 @@ impl Connection {
         timeout: Duration,
         f: impl FnOnce(Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_timed_write(TransactionMode::AccountUpdate, timeout, f)
+        self.with_timed_write(TransactionMode::SharedBusiness, timeout, f)
     }
     // Bound the initial lock wait. SQLite's busy handler is session-wide,
     // so restore it on both success and error before returning to the pool.
@@ -245,7 +274,7 @@ impl Connection {
             Driver::Local(c) => c.execute_batch(match mode {
                 TransactionMode::Snapshot => "BEGIN",
                 TransactionMode::ExclusiveWrite
-                | TransactionMode::AccountUpdate
+                | TransactionMode::SharedBusiness
                 | TransactionMode::ChannelCategories => "BEGIN IMMEDIATE",
             })?,
             Driver::Postgres(p) => p.begin(mode, timeout)?,
@@ -268,6 +297,12 @@ impl Deref for Transaction<'_> {
     }
 }
 impl Transaction<'_> {
+    pub(crate) fn lock_payer(&self, uid: i64) -> Result<()> {
+        if let Driver::Postgres(p) = &self.connection.driver {
+            p.lock_payer(uid)?;
+        }
+        Ok(())
+    }
     fn finish(&mut self, commit: bool) -> Result<()> {
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
         match &self.connection.driver {
@@ -297,6 +332,7 @@ pub enum Statement<'a> {
     Postgres(&'a Pg, tokio_postgres::Statement),
 }
 impl Statement<'_> {
+    #[track_caller]
     pub fn execute(&mut self, args: impl Params) -> Result<usize> {
         let values = args.values()?;
         match self {
@@ -304,13 +340,19 @@ impl Statement<'_> {
             Self::Postgres(p, s) => p.execute(s, &values),
         }
     }
+    #[track_caller]
     pub fn query(&mut self, args: impl Params) -> Result<Rows<'_>> {
         let values = args.values()?;
         match self {
             Self::Local(s) => Ok(Rows::Local(s.query(rusqlite::params_from_iter(values))?)),
-            Self::Postgres(p, s) => Ok(Rows::Postgres(p, Box::pin(p.stream(s, &values)?))),
+            Self::Postgres(p, s) => {
+                let mut time = p.timer("query");
+                let rows = Box::pin(p.stream(&mut time, s, &values)?);
+                Ok(Rows::Postgres(p, rows, time))
+            }
         }
     }
+    #[track_caller]
     pub fn query_row<T>(
         &mut self,
         args: impl Params,
@@ -324,13 +366,19 @@ impl Statement<'_> {
 
 pub enum Rows<'a> {
     Local(rusqlite::Rows<'a>),
-    Postgres(&'a Pg, std::pin::Pin<Box<tokio_postgres::RowStream>>),
+    Postgres(
+        &'a Pg,
+        std::pin::Pin<Box<tokio_postgres::RowStream>>,
+        postgres::QueryTime,
+    ),
 }
 impl Rows<'_> {
     pub fn next_row(&mut self) -> Result<Option<Row<'_>>> {
         match self {
             Self::Local(r) => Ok(r.next()?.map(Row::Local)),
-            Self::Postgres(p, r) => p.wait(r.try_next())?.map(postgres::row).transpose(),
+            Self::Postgres(p, r, time) => {
+                p.wait(time, r.try_next())?.map(postgres::row).transpose()
+            }
         }
     }
 }

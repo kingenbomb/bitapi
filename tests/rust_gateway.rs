@@ -266,10 +266,13 @@ async fn offline_postgres_import_is_atomic_and_keeps_history() {
         c.execute("INSERT INTO usage_logs(user_id,model,input_tokens,output_tokens,created_at) VALUES(1,'x',1,1,110)",[])?;
         assert_eq!(c.last_insert_rowid(),91);
         assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,4);
+        assert_eq!(db::scalar(c,"SELECT sum(requests) FROM quota_daily",[])?,4);
+        assert_eq!(db::scalar(c,"SELECT sum(tokens) FROM quota_daily",[])?,24);
         c.execute("UPDATE usage_logs SET model='changed' WHERE id=1",[])?;
         assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_daily WHERE model='changed'",[])?,1);
         c.execute("DELETE FROM usage_logs WHERE id=91",[])?;
         assert_eq!(db::scalar(c,"SELECT sum(requests) FROM usage_totals",[])?,3);
+        assert_eq!(db::scalar(c,"SELECT sum(tokens) FROM quota_daily",[])?,22);
         Ok(())
     }).await.unwrap();
     let old =

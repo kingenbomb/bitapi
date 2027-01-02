@@ -22,6 +22,20 @@ SELECT archived_count, last_archived_time, failed_count, last_failed_time FROM p
 
 写入峰值、归档失败和落后的[复制槽](https://www.postgresql.org/docs/16/runtime-config-replication.html#RUNTIME-CONFIG-REPLICATION-SENDER)都可能让占用超过软阈值。持续增长时优先恢复归档或复制、扩容，按原恢复窗口保留外部归档。模板保留原复制槽和归档配置。勿手删 `pg_wal`、强制缩短复制保留或给恢复所需的文件设置硬配额。
 
+## 慢查询与锁等待
+
+应用记录单次数据库操作中累计等待驱动达到 250 毫秒的请求，也记录较短的锁超时、死锁、序列化冲突和语句取消。按时间与 `backend_pid` 对照 PostgreSQL 日志。用 `site` 找到部署版本的文件和行号，`op` 区分 `shared_business`、`exclusive_write`、`wallet`、`payer_rows` 及普通查询。这里的 `elapsed_ms` 包含排队、锁等待和读取结果的时间，不能当作 CPU 时间。应用的计时日志不输出 SQL 或绑定参数。
+
+需要保留阻塞者记录时，可在专用测试集群验证以下配置，再按站点的日志授权和容量策略决定是否启用。保持 `deadlock_timeout` 小于应用的 5 秒锁等待上限。数据库日志可能包含语句文本和字面量，应限制访问和留存。应用升级不修改集群配置。
+
+```conf
+log_lock_waits = on
+log_parameter_max_length = 0
+log_parameter_max_length_on_error = 0
+```
+
+遇到 `sqlstate=55P03`，在对应进程超时前查找 `still waiting` 和 `Process holding the lock`，再按阻塞进程号查同一时段。区分业务咨询锁 `(186699102,1)` 和用户行或事务锁。只看到等待方的超时记录时，不能据此认定持锁 SQL。
+
 ## 可选的独立文件日志
 
 已通过容器或系统服务收集并轮转 PostgreSQL 日志的站点保留原链路。仅当独立实例需要[文件收集器](https://www.postgresql.org/docs/16/runtime-config-logging.html#RUNTIME-CONFIG-LOGGING-WHERE)时，采用下列整套配置。它将日志目标设为 `stderr`，原有 syslog、CSV、JSON 消费方需先完成适配。旧目录不会被清理。

@@ -1,7 +1,7 @@
 //! Reporting only. The ledger remains authoritative for balances and refunds.
 mod revisions;
-use super::Connection;
-use crate::{Result, calendar};
+use super::{Connection, day_number as day};
+use crate::Result;
 
 // One verified prefix per pooled connection. Never shared between databases.
 #[derive(Clone, Copy)]
@@ -12,25 +12,6 @@ pub(crate) struct History {
     pub entries: i64,
     pub previous: rust_decimal::Decimal,
     pub continuous: bool,
-}
-
-// Signed day number rather than a midnight timestamp. Splitting off the
-// remainder avoids overflowing either end of the BIGINT range. NULL dates are
-// undated history, never part of a bounded window.
-fn day(at: &str, pg: bool) -> String {
-    // SQLite INTEGER affinity still accepts fractional Unix times. Floor
-    // before dividing so 23:59:59.9 belongs to the preceding local day.
-    let at = if pg {
-        at.to_owned()
-    } else {
-        format!("(CAST({at} AS BIGINT)-({at}<CAST({at} AS BIGINT)))")
-    };
-    let day = calendar::DAY;
-    let zone = calendar::OFFSET;
-    let next = day - zone;
-    format!(
-        "({at}/{day} + CASE WHEN {at}%{day}>={next} THEN 1 WHEN {at}%{day}<-{zone} THEN -1 ELSE 0 END)"
-    )
 }
 
 // Neumaier compensation keeps repeated small debits from drifting at the

@@ -107,7 +107,7 @@ pub(crate) async fn prepare(url: &str) -> anyhow::Result<()> {
     config.application_name("bit-api-indexes");
     let setup = "SET search_path TO bitapi; SET jit=off; SET lock_timeout='30s';
          SET statement_timeout='30min'; SET max_parallel_maintenance_workers=0";
-    let (client, _driver) = connect_session(config, setup, CONNECT_LIMIT).await?;
+    let (client, _driver, _) = connect_session(config, setup, CONNECT_LIMIT).await?;
     let check = timeout(INDEX_LIMIT, client.query_one(
         "SELECT current_setting('server_version_num')::integer >= 160000,
                 to_regclass('bitapi.usage_daily') IS NOT NULL AND to_regclass('bitapi.usage_totals') IS NOT NULL,

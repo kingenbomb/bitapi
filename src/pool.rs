@@ -1276,16 +1276,40 @@ fn unmatched_in_scope(
     Ok(unmatched)
 }
 
-// Inventory and routing use the same "base" alias. All batches in a
-// response must bind the same daily and rolling windows.
-pub(crate) fn quota_conditions_at(p: &mut Vec<Value>, at: i64) -> String {
-    let mut limits = String::new();
+// Bind in the public window order, but seek from the oldest enabled
+// boundary. A local day can start before or after the rolling five hours.
+fn spend_windows(p: &mut Vec<Value>, at: i64) -> (String, String) {
+    let mut starts = Vec::new();
+    let mut blocked = Vec::new();
     for (field, since) in QUOTA_WINDOWS {
-        p.push(json!(since(at)));
-        limits.push_str(&format!(" AND CASE WHEN base.{field}>0 THEN coalesce((SELECT sum(account_cost) FROM usage_logs
-            WHERE upstream_account_id=base.id AND id>coalesce(base.quota_reset_log_id,0) AND created_at>=?{} AND account_cost IS NOT NULL),0)<base.{field} ELSE TRUE END",p.len()));
+        let start = since(at);
+        p.push(json!(start));
+        let n = p.len();
+        starts.push((start, format!("WHEN base.{field}>0 THEN ?{n}")));
+        blocked.push(format!("(base.{field}>0 AND sum(u.account_cost) FILTER (WHERE u.created_at>=?{n})>=base.{field})"));
     }
-    limits
+    starts.sort_by_key(|v| v.0);
+    let cases = starts
+        .into_iter()
+        .map(|v| v.1)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (
+        format!("CASE {cases} ELSE 9223372036854775807 END"),
+        blocked.join(" OR "),
+    )
+}
+
+// One range scan per limited candidate. Keep the guard outside the subquery
+// so unlimited credentials never touch the usage table, even for a probe.
+pub(crate) fn quota_conditions_at(p: &mut Vec<Value>, at: i64) -> String {
+    let (start, blocked) = spend_windows(p, at);
+    format!(
+        " AND CASE WHEN {} THEN (SELECT CASE WHEN {blocked} THEN FALSE ELSE TRUE END
+         FROM usage_logs u WHERE u.upstream_account_id=base.id AND u.account_cost IS NOT NULL
+         AND u.id>coalesce(base.quota_reset_log_id,0) AND u.created_at>={start}) ELSE TRUE END",
+        *HAS_LIMITS
+    )
 }
 
 #[test]
@@ -1296,6 +1320,65 @@ fn quota_windows_at_local_midnight() {
         quota_conditions_at(&mut args, at);
         assert_eq!(json!(args), json!([0, day, at - 7 * 86400, at - 5 * 3600]));
     }
+}
+
+#[tokio::test]
+async fn account_spend_windows_match_individual_sums_across_midnight_and_resets() -> Result<()> {
+    let c = if let Ok(url) = std::env::var("BITAPI_PG_TEST_URL") {
+        let target = crate::test_postgres::test_database(&url).await;
+        let c = Connection::postgres(target.as_str())?;
+        crate::storage::schema::create(&c)?;
+        c
+    } else {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("schema.sql"))?;
+        c
+    };
+    let d = 10 * calendar::DAY - calendar::OFFSET;
+    c.execute_batch(
+        "INSERT INTO accounts(id,channel,identity,quota_limit,quota_daily_limit,
+        quota_weekly_limit,window_cost_limit,quota_reset_log_id) VALUES
+        (1,'east','total',8,0,0,0,0),(2,'east','week',0,0,4,0,0),
+        (3,'east','day',0,2,0,0,0),(4,'east','five',0,0,0,2,0),
+        (5,'east','mixed',0,2,0,3,0),(6,'east','reset',1,1,1,1,100),
+        (7,'east','unlimited',0,0,0,0,0),(8,'east','empty',1,1,1,1,0)",
+    )?;
+    for (i, offset) in [-7 * calendar::DAY, -18000, -1, 0, 1]
+        .into_iter()
+        .enumerate()
+    {
+        c.execute(
+            "INSERT INTO usage_logs(user_id,upstream_account_id,created_at,account_cost)
+            SELECT 1,id,?1,?2 FROM accounts WHERE id<8",
+            params![d + offset, [Some(5), Some(1), Some(1), Some(1), None][i]],
+        )?;
+    }
+    let accounts = rows(&c, "SELECT * FROM accounts", [])?;
+    let ids = accounts.iter().map(|v| int(&v["id"])).collect::<Vec<_>>();
+    for at in [d - 1, d, d + 1, d + 18000] {
+        let mut expected = HashSet::new();
+        for account in &accounts {
+            if over_limit_at(&c, account, at)? {
+                expected.insert(int(&account["id"]));
+            }
+        }
+        assert_eq!(over_limit_ids(&c, &ids, at)?, expected);
+        let mut args = Vec::new();
+        let limits = quota_conditions_at(&mut args, at);
+        let blocked = rows(
+            &c,
+            &format!("SELECT id FROM accounts base WHERE NOT (TRUE {limits})"),
+            params_from_iter(args.iter().map(bind)),
+        )?;
+        assert_eq!(
+            blocked
+                .iter()
+                .map(|v| int(&v["id"]))
+                .collect::<HashSet<_>>(),
+            expected
+        );
+    }
+    Ok(())
 }
 
 // Both callers bind the ordered candidate IDs as ?1. Materialize only the
@@ -1313,24 +1396,13 @@ pub(crate) static QUOTA_CANDIDATES: LazyLock<String> = LazyLock::new(|| {
 // covering index once per eligible account from its earliest active window.
 // Group directly in primary key order to avoid sorting the matching history.
 fn sqlite_blocked_accounts(args: &mut Vec<Value>, at: i64) -> String {
-    let mut starts = Vec::new();
-    let mut blocked = Vec::new();
-    for (field, since) in QUOTA_WINDOWS {
-        args.push(json!(since(at)));
-        let n = args.len();
-        starts.push(format!(
-            "CASE WHEN base.{field}>0 THEN ?{n} ELSE 9223372036854775807 END"
-        ));
-        blocked.push(format!("(base.{field}>0 AND sum(u.account_cost) FILTER (WHERE u.created_at>=?{n})>=base.{field})"));
-    }
+    let (start, blocked) = spend_windows(args, at);
     format!(
         "SELECT base.id FROM accounts base CROSS JOIN usage_logs u
          WHERE base.id IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))
             AND u.upstream_account_id=base.id AND u.account_cost IS NOT NULL
-            AND u.id>coalesce(base.quota_reset_log_id,0) AND u.created_at>=min({})
-         GROUP BY base.id HAVING {}",
-        starts.join(","),
-        blocked.join(" OR ")
+            AND u.id>coalesce(base.quota_reset_log_id,0) AND u.created_at>={start}
+         GROUP BY base.id HAVING {blocked}"
     )
 }
 

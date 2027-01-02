@@ -27,9 +27,11 @@ fn billing_summary(c: &Connection, u: &Value) -> Result<Value> {
     value["group"] = g["name"].clone();
     value["policy"] = g["billing_policy"].clone();
     value["group_status"] = g["status"].clone();
-    for (field, start) in periods(now()) {
+    let periods = periods(now());
+    let limits = periods.map(|(field, start)| (int(&g[field]), start));
+    let usage = crate::storage::quota::usage(c, uid, limits, text(&g["limit_unit"]))?;
+    for ((field, _), used) in periods.into_iter().zip(usage) {
         if int(&g[field]) > 0 {
-            let used = wallet::quota_usage(c, uid, start, text(&g["limit_unit"]))?;
             value[field] = g[field].clone();
             value[field.replace("_limit", "_used")] = json!(used);
         }

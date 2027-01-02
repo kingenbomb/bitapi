@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 fn tables(c: &Source, privacy: bool) -> anyhow::Result<BTreeSet<String>> {
     // Rebuild derived counters in the destination, including the local probe
     // revision. No request survives an offline import.
-    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? OR name NOT IN ('usage_daily','usage_totals','ledger_daily','ledger_global','ledger_revisions','monitor_inventory'))")?;
+    let mut s=c.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? OR name NOT IN ('usage_daily','usage_totals','quota_daily','ledger_daily','ledger_global','ledger_revisions','monitor_inventory'))")?;
     Ok(s.query_map([privacy], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -242,6 +242,7 @@ pub(crate) fn run(path: &Path, url: &str, privacy: bool) -> anyhow::Result<()> {
     for name in names.iter().map(String::as_str).chain([
         "usage_daily",
         "usage_totals",
+        "quota_daily",
         "ledger_daily",
         "ledger_global",
     ]) {

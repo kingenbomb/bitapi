@@ -380,6 +380,7 @@ pub(crate) fn row(r: &crate::storage::Row<'_>) -> Result<Value> {
     }
     Ok(Value::Object(out))
 }
+#[track_caller]
 pub fn rows(c: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut stmt = c.prepare_cached(sql)?;
     let mut data = stmt.query(args)?;
@@ -389,9 +390,11 @@ pub fn rows(c: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> 
     }
     Ok(values)
 }
+#[track_caller]
 pub fn one(c: &Connection, sql: &str, args: impl Params) -> Result<Value> {
     Ok(c.query_optional(sql, args, row)?.unwrap_or(Value::Null))
 }
+#[track_caller]
 pub fn scalar(c: &Connection, sql: &str, args: impl Params) -> Result<i64> {
     c.prepare_cached(sql)?.query_row(args, |r| r.get(0))
 }

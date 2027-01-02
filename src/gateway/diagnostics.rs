@@ -493,7 +493,7 @@ fn selection_query(postgres: bool) -> String {
 // without aggregating the usage of any successors. PostgreSQL materializes
 // the bounded quota results before joining to prevent nested-loop rescans.
 fn probe_credentials_sql(postgres: bool, limits: &str) -> String {
-    let fields = credential_columns("?2");
+    let fields = credential_columns("?2", false);
     if postgres {
         format!("{}, admitted AS MATERIALIZED (
                 SELECT id requested_id, CASE WHEN TRUE {limits} THEN id END available_id FROM eligible base)

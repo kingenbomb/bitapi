@@ -304,29 +304,6 @@ impl Principal {
         Ok(Self { key, team, user })
     }
 }
-// Subscription and explicitly authorized overage calls share a frozen source
-// in the usage snapshot. Skip JSON decoding for accounts without subscriptions
-// and continue counting legacy logs with no recorded source.
-pub(crate) fn quota_usage(c: &Connection, uid: i64, start: i64, unit: &str) -> Result<i64> {
-    let aggregate = if unit == "tokens" {
-        "coalesce(sum(input_tokens+output_tokens),0)"
-    } else {
-        "count(*)"
-    };
-    scalar(
-        c,
-        &format!(
-            "SELECT {aggregate} FROM usage_logs WHERE user_id=?1 AND created_at>=?2
-             AND coalesce(billing_mode,'')<>'unmetered'
-             AND (NOT EXISTS(SELECT 1 FROM customer_subscriptions WHERE user_id=?1)
-               OR coalesce(CASE WHEN json_valid(pricing_snapshot) THEN
-                 json_extract(pricing_snapshot,'$.subscription.source') END,'')
-                 NOT IN ('subscription','overage'))"
-        ),
-        params![uid, start],
-    )
-}
-
 impl Identity {
     pub fn load(c: &Connection, cx: &Call, app: &App) -> Result<Self> {
         let Some(principal) = Principal::authenticate(c, cx, app)? else {
@@ -439,8 +416,11 @@ impl Identity {
              AND NOT EXISTS(SELECT 1 FROM subscription_usage s WHERE s.hold_id=h.id)",
             params![unit, self.uid],
         )?;
-        for (limit, start) in limits.into_iter().filter(|(limit, _)| *limit > 0) {
-            let used = quota_usage(c, self.uid, start, unit)?;
+        let used = crate::storage::quota::usage(c, self.uid, limits, unit)?;
+        for ((limit, _), used) in limits.into_iter().zip(used) {
+            if limit <= 0 {
+                continue;
+            }
             let remaining = i128::from(limit) - i128::from(used) - i128::from(held);
             if remaining <= 0 {
                 return Err(Error::limited().with_log_reason("分组周期额度已用尽"));
@@ -1936,6 +1916,7 @@ mod tests {
     fn outstanding_holds_protect_cash_gifts_and_current_quota_windows() -> Result<()> {
         let c = Connection::open_in_memory()?;
         c.execute_batch(include_str!("schema.sql"))?;
+        crate::storage::quota::install(&c)?;
         c.execute_batch(
             "INSERT INTO users(id,email,password_hash,aff_code) VALUES(1,'test@example.org','mock','test');",
         )?;
@@ -2052,8 +2033,12 @@ mod tests {
              INSERT INTO subscription_usage(hold_id,subscription_id,period_id,version_id,source)
              VALUES(1,1,1,1,'subscription'),(2,1,1,1,'overage');",
         )?;
+        crate::storage::quota::install(&c)?;
         for (unit, used, held) in [("tokens", 8, 2), ("requests", 2, 1)] {
-            assert_eq!(quota_usage(&c, 1, 0, unit)?, used);
+            assert_eq!(
+                crate::storage::quota::usage(&c, 1, [(1, 0); 3], unit)?,
+                [used; 3]
+            );
             let mut owner = Identity {
                 uid: 1,
                 kid: 0,
