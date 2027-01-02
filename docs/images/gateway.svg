@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="300" viewBox="0 0 1120 300" role="img" aria-labelledby="title desc">
+  <title id="title">bit-api · 从客户端到模型服务</title>
+  <desc id="desc">应用通过 Chat Completions、Responses 或 Messages 发送请求。bit-api 检查权限和所需能力，再从可用的上游中选择适合的渠道。</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="0.6">
+      <stop stop-color="#0a142b"/>
+      <stop offset=".5" stop-color="#0e1b38"/>
+      <stop offset="1" stop-color="#091927"/>
+    </linearGradient>
+    <radialGradient id="bloom">
+      <stop stop-color="#295bfc" stop-opacity=".52"/>
+      <stop offset="1" stop-color="#2d65ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="12" y1="8" x2="24" y2="37" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6293ff"/>
+      <stop offset=".55" stop-color="#315fff"/>
+      <stop offset="1" stop-color="#173ee2"/>
+    </linearGradient>
+    <linearGradient id="flow">
+      <stop stop-color="#91acff"/>
+      <stop offset="1" stop-color="#497bff"/>
+    </linearGradient>
+    <linearGradient id="out">
+      <stop stop-color="#4f93ff"/>
+      <stop offset="1" stop-color="#5ce6d1"/>
+    </linearGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#94b5fa" opacity=".14"/>
+    </pattern>
+  </defs>
+  <rect width="1120" height="300" rx="24" fill="url(#sky)"/>
+  <rect width="1120" height="300" rx="24" fill="url(#grid)"/>
+  <ellipse cx="560" cy="150" rx="282" ry="150" fill="url(#bloom)"/>
+  <g fill="none" stroke="#90aeff" stroke-opacity=".2">
+    <circle cx="560" cy="150" r="134" stroke-dasharray="2 6"/>
+    <circle cx="560" cy="150" r="110"/>
+    <circle cx="560" cy="150" r="96"/>
+  </g>
+  <g fill="none" stroke-width="2">
+    <path stroke="url(#flow)" d="M344 74H376C426 74 404 150 456 150H475M344 150H475M344 226H376C426 226 404 150 456 150"/>
+    <path stroke="url(#out)" d="M645 150H664C716 150 694 74 744 74H776M645 150H776M664 150C716 150 694 226 744 226H776"/>
+  </g>
+  <g fill="#b7ceff">
+    <circle cx="386" cy="75" r="4"/>
+    <circle cx="454" cy="150" r="4"/>
+    <circle cx="377" cy="226" r="4"/>
+  </g>
+  <g fill="#82f5df">
+    <path d="M767 68l10 6-10 6zm0 76 10 6-10 6zm0 76 10 6-10 6z"/>
+    <circle cx="666" cy="150" r="4"/>
+  </g>
+  <rect x="475" y="65" width="170" height="170" rx="40" fill="#11244c" stroke="#82a5ff" stroke-width="1.5"/>
+  <rect x="526" y="91" width="68" height="68" rx="18" fill="#f5f9ff"/>
+  <g transform="translate(535 100) scale(1.25) translate(7 0) skewX(-19)" fill="url(#mark)">
+    <rect x="5" y="10" width="8.5" height="26" rx="3.4"/>
+    <rect x="16" y="3" width="8.5" height="26" rx="3.4"/>
+    <rect x="27" y="10" width="8.5" height="26" rx="3.4"/>
+  </g>
+  <text x="560" y="203" text-anchor="middle" font-family="Arial, sans-serif" font-weight="700" font-size="34" fill="#f5f9ff">bit-api</text>
+  <g fill="#122443" stroke="#345684">
+    <rect x="38" y="46" width="306" height="56" rx="14"/>
+    <rect x="38" y="122" width="306" height="56" rx="14"/>
+    <rect x="38" y="198" width="306" height="56" rx="14"/>
+  </g>
+  <g font-family="Consolas, 'Liberation Mono', monospace" font-size="19" fill="#e8efff">
+    <text x="60" y="80">/v1/chat/completions</text>
+    <text x="60" y="156">/v1/responses</text>
+    <text x="60" y="232">/v1/messages</text>
+  </g>
+  <g fill="#0f2937" stroke="#27615f">
+    <rect x="776" y="46" width="306" height="56" rx="14"/>
+    <rect x="776" y="122" width="306" height="56" rx="14"/>
+    <rect x="776" y="198" width="306" height="56" rx="14"/>
+  </g>
+  <g fill="none" stroke="#6ce1ce" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M811 62l11 6v12l-11 6-11-6V68zm-11 6 11 6 11-6m-11 6v12"/>
+    <path d="M799 159l9-19 9 19m-15-6h12m0-13 9 19"/>
+    <path d="M811 213q2 11 13 13-11 2-13 13-2-11-13-13 11-2 13-13Z"/>
+  </g>
+  <g fill="#e6fff9" font-family="Arial, sans-serif" font-size="21" font-weight="600">
+    <text x="842" y="81">OpenAI compatible</text>
+    <text x="842" y="157">Anthropic</text>
+    <text x="842" y="233">Gemini</text>
+  </g>
+</svg>
